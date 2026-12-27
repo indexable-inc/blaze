@@ -635,3 +635,109 @@ test "rust.mono native field reads stay on opposite sides of a write" {
     const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
     try t.expectEqual(37, run());
 }
+
+test "rust.mono literal link_name prefix resolves local and foreign symbols per target" {
+    const t = testing;
+    const start = fixture_source[0..comptime mem.indexOf(u8, fixture_source, "fn leaf").?];
+    const entry = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { leaf() }";
+    // ELF: `\x01foo` strips the prefix to `foo`, matching `#[no_mangle] foo`, while `\x01_foo` stays `_foo`.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{ .target = .sysv, .cfg = &.{.{ .key = "target_os", .value = "linux" }} };
+        try single(
+            a,
+            start ++
+                "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} }" ++
+                " unsafe extern \"C\" { #[link_name=\"\\x01handle\"] fn req(x:i32)->i32; #[link_name=\"\\x01ext_fn\"] fn ext(x:i32)->i32; #[link_name=\"\\x01_ext_u\"] fn ext_u(x:i32)->i32; #[link_name=\"\\x01ext_st\"] static ST:i32; }" ++
+                " fn leaf()->i32 { unsafe { req(30) + ext(1) + ext_u(2) + ST } }" ++ entry,
+            null,
+            &out,
+        );
+        try t.expectEqual(3, out.module.extern_syms.items.len);
+        try t.expectEqualStrings("ext_fn", out.module.extern_syms.items[0]);
+        try t.expectEqualStrings("_ext_u", out.module.extern_syms.items[1]);
+        try t.expectEqualStrings("ext_st", out.module.extern_syms.items[2]);
+    }
+    // Mach-O: `\x01_foo` matches `#[no_mangle] foo` (and normalizes to `foo` for `_foo`),
+    // while `\x01foo` keeps `\x01` (emitting literal `foo` with no `_`) and does not match `#[no_mangle] foo`.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{ .target = .apple_arm64, .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
+        try single(
+            a,
+            start ++
+                "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} #[unsafe(export_name=\"\\x01raw_sym\")] pub extern \"C\" fn raw_impl(x:i32)->i32{x} }" ++
+                " unsafe extern \"C\" { #[link_name=\"\\x01_handle\"] fn req(x:i32)->i32; #[link_name=\"\\x01raw_sym\"] fn call_raw(x:i32)->i32; #[link_name=\"\\x01handle\"] fn unprefixed(x:i32)->i32; #[link_name=\"\\x01_ext_fn\"] fn ext(x:i32)->i32; #[link_name=\"\\x01ext_st\"] static ST:i32; }" ++
+                " fn leaf()->i32 { unsafe { req(20) + call_raw(10) + unprefixed(1) + ext(2) + ST } }" ++ entry,
+            null,
+            &out,
+        );
+        try t.expectEqual(3, out.module.extern_syms.items.len);
+        try t.expectEqualStrings("\x01handle", out.module.extern_syms.items[0]);
+        try t.expectEqualStrings("ext_fn", out.module.extern_syms.items[1]);
+        try t.expectEqualStrings("\x01ext_st", out.module.extern_syms.items[2]);
+    }
+    // Mach-O `global_asm!` defines un-underscored literal symbols matched by `\x01raw` (not `raw`).
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{ .target = .apple_arm64, .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
+        try single(
+            a,
+            start ++
+                "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} " ++
+                "global_asm!(\".globl raw\\nraw: ret\"); " ++
+                "unsafe extern \"C\" { #[link_name=\"\\x01raw\"] fn call_raw(); fn raw(); #[link_name=\"\\x01_\"] fn under(); } " ++
+                "fn leaf()->i32 { unsafe { call_raw(); raw(); under(); } 1 }" ++ entry,
+            null,
+            &out,
+        );
+        try t.expectEqual(2, out.module.extern_syms.items.len);
+        try t.expectEqualStrings("raw", out.module.extern_syms.items[0]);
+        try t.expectEqualStrings("\x01_", out.module.extern_syms.items[1]);
+    }
+    // Linux literal section boundaries (`\x01__start_items`) resolve locally instead of importing.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{ .target = .sysv, .cfg = &.{.{ .key = "target_os", .value = "linux" }} };
+        try single(
+            a,
+            start ++
+                "#[used] #[unsafe(link_section=\"items\")] static A: i32 = 37; " ++
+                "unsafe extern \"C\" { #[link_name=\"\\x01__start_items\"] static FIRST: i32; } " ++
+                "fn leaf()->i32 { unsafe { FIRST } }" ++ entry,
+            null,
+            &out,
+        );
+        try t.expectEqual(0, out.module.extern_syms.items.len);
+    }
+    // Invalid literal names are rejected with `GapForeignName` on functions, statics, section bounds, and exports.
+    for ([_]S{
+        "unsafe extern \"C\" { #[link_name=\"\\x01\"] fn f()->i32; } fn leaf()->i32 { unsafe { f() } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01a\\x01b\"] fn f()->i32; } fn leaf()->i32 { unsafe { f() } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01a\\0b\"] fn f()->i32; } fn leaf()->i32 { unsafe { f() } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01a\\nb\"] fn f()->i32; } fn leaf()->i32 { unsafe { f() } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01a\\x7fb\"] fn f()->i32; } fn leaf()->i32 { unsafe { f() } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01foo?\"] fn f()->i32; } fn leaf()->i32 { unsafe { f() } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01\"] static S:i32; } fn leaf()->i32 { unsafe { S } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01a\\x01b\"] static S:i32; } fn leaf()->i32 { unsafe { S } }",
+        "unsafe extern \"C\" { #[link_name=\"\\x01section$start$a\\0b\"] static S:i32; } fn leaf()->i32 { unsafe { S } }",
+        "#[unsafe(export_name=\"\\x01\")] pub extern \"C\" fn bad()->i32 { 0 } fn leaf()->i32 { 1 }",
+        "#[unsafe(export_name=\"\\x01a\\x01b\")] pub extern \"C\" fn bad()->i32 { 0 } fn leaf()->i32 { 1 }",
+    }) |bad| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var out: Product = .{};
+        try t.expectError(
+            error.GapForeignName,
+            single(arena.allocator(), try mem.concat(arena.allocator(), u8, &.{ start, bad, entry }), null, &out),
+        );
+    }
+}

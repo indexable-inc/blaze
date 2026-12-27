@@ -1385,3 +1385,139 @@ test "rust.mono overlapping task loans carry no atomic reference count" {
         try testing.expect(word & 0x3f20_0c00 != 0x3820_0000);
     }
 }
+
+test "rust.code array literals lower deref coercions across heterogeneous references" {
+    const source =
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
+        \\#[lang="unsize"] trait Unsize<T: ?Sized> {}
+        \\#[lang="coerce_unsized"] trait CoerceUnsized<T> {}
+        \\impl<'a, 'b: 'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'b T {}
+        \\#[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
+        \\#[lang="deref_mut"] trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }
+        \\#[lang="panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
+        \\#[rustc_intrinsic] unsafe fn transmute<T, U>(x: T) -> U;
+        \\struct OwnedStr(&'static str);
+        \\impl Deref for OwnedStr { type Target = str; fn deref(&self) -> &str { self.0 } }
+        \\struct OwnedBytes([u8; 2]);
+        \\impl Deref for OwnedBytes { type Target = [u8]; fn deref(&self) -> &[u8] { &self.0 } }
+        \\struct MyBox<T>(T);
+        \\impl<T> Deref for MyBox<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+        \\impl<T> DerefMut for MyBox<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }
+        \\fn bytes(s: &str) -> &[u8] { unsafe { transmute(s) } }
+        \\fn sum_first_bytes(xs: &[&str]) -> i32 {
+        \\    (bytes(xs[0])[0] - b'a') as i32 + (bytes(xs[1])[0] - b'a') as i32
+        \\}
+        \\fn first<T>(xs: &[T]) -> &T { &xs[0] }
+        \\fn second<T>(xs: &[T]) -> &T { &xs[1] }
+        \\fn bump_all(xs: &mut [&mut i32]) -> i32 {
+        \\    *xs[0] += 10; *xs[1] += 20; *xs[0] + *xs[1]
+        \\}
+        \\fn f() -> i32 {
+        \\    let mut s = OwnedStr("c");
+        \\    let r1 = sum_first_bytes(&[&s, "e"]);
+        \\    let a: &str = *first(&[&s, "e"]);
+        \\    let r2a = (bytes(a)[0] - b'a') as i32;
+        \\    let b: &str = *second(&[&mut s, "g"]);
+        \\    let r2 = r2a + (bytes(b)[0] - b'a') as i32;
+        \\    let arr = [&s, "d"];
+        \\    let r3 = (bytes(arr[0])[0] - b'a') as i32 + (bytes(arr[1])[0] - b'a') as i32;
+        \\    let buf = OwnedBytes([4, 5]);
+        \\    let raw: &[u8] = &[6, 7];
+        \\    let b0: &[u8] = *first(&[&buf, raw]);
+        \\    let b1: &[u8] = *second(&[&buf, raw]);
+        \\    let r4 = (b0[0] + b1[1]) as i32;
+        \\    let mut mb = MyBox(3i32);
+        \\    let mut n = 4i32;
+        \\    let r5 = bump_all(&mut [&mut mb, &mut n]);
+        \\    let r6 = **first(&[&mut mb, &mut n]);
+        \\    if r1 == 6 && r2 == 8 && r3 == 5 && r4 == 11 && r6 == 13 { r5 } else { 0 }
+        \\}
+    ;
+    try expectSource(source, 37);
+}
+
+test "rust.code literal link_name calls local, foreign and archive symbols" {
+    const t = testing;
+    const prefix = if (@import("builtin").os.tag.isDarwin()) "\\x01_" else "\\x01";
+    try expectAcross(
+        "#[lang=\"sized\"] pub trait Sized {} #[lang=\"copy\"] pub trait Copy {} #[unsafe(no_mangle)] pub static BASE:i32 = 12;",
+        "#![no_main] use dep::Sized; mod local { #[unsafe(no_mangle)] pub extern \"C\" fn add_ten(x:i32)->i32 { x + 10 } #[unsafe(export_name=\"" ++
+            prefix ++
+            "exported_val\")] pub extern \"C\" fn hidden()->i32 { 5 } }" ++
+            " unsafe extern \"C\" { #[link_name=\"" ++
+            prefix ++
+            "add_ten\"] fn call_add(x:i32)->i32; #[link_name=\"" ++
+            prefix ++
+            "BASE\"] static REF_BASE:i32; fn exported_val()->i32; #[link_name=\"" ++
+            prefix ++
+            "abs\"] fn c_abs(x:i32)->i32; }" ++
+            " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { call_add(REF_BASE) + exported_val() + c_abs(-10) } }",
+        .{ .rust2024, .rust2024 },
+        37,
+    );
+    const start = mono.fixture[0..comptime mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const Case = struct {
+        target: @import("../../ir/ssa/mod.zig").convention.Target,
+        os: []const u8,
+        archive: mono.Archive,
+        decl: []const u8,
+        linked: bool,
+    };
+    for ([_]Case{
+        .{
+            .target = .sysv,
+            .os = "linux",
+            .archive = .{ .name = "answer", .bytes = @embedFile("x86_64-linux-gnu.a") },
+            .decl = "#[link(name=\"answer\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01answer\"] fn run()->i32; }",
+            .linked = true,
+        },
+        .{
+            .target = .win64,
+            .os = "windows",
+            .archive = .{ .name = "answer", .bytes = @embedFile("x86_64-windows-gnu.a") },
+            .decl = "#[link(name=\"answer\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01answer\"] fn run()->i32; }",
+            .linked = true,
+        },
+        .{
+            .target = .aapcs64,
+            .os = "linux",
+            .archive = .{ .name = "given", .bytes = @embedFile("archive_linux.a") },
+            .decl = "#[link(name=\"given\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01first\"] fn run(x:i32)->i32; }",
+            .linked = true,
+        },
+        .{
+            .target = .apple_arm64,
+            .os = "macos",
+            .archive = .{ .name = "given", .bytes = @embedFile("archive.a") },
+            .decl = "#[link(name=\"given\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01_first\"] fn run(x:i32)->i32; }",
+            .linked = true,
+        },
+        // On Mach-O, `\x01first` (without `_`) must not match the archive's `_first`.
+        .{
+            .target = .apple_arm64,
+            .os = "macos",
+            .archive = .{ .name = "given", .bytes = @embedFile("archive.a") },
+            .decl = "#[link(name=\"given\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01first\"] fn run(x:i32)->i32; }",
+            .linked = false,
+        },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{
+            .target = case.target,
+            .cfg = &.{.{ .key = "target_os", .value = case.os }},
+            .archives = &.{case.archive},
+        };
+        errdefer debug.print("{t} {s}: {?s}\n", .{ case.target, case.decl, out.fault });
+        const body = if (mem.eql(u8, case.archive.name, "answer"))
+            "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }"
+        else
+            "#[unsafe(no_mangle)] pub extern \"C\" fn from_rust(x:i32)->i32 { x + 6 } #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run(0) } }";
+        try compile.single(a, try mem.concat(a, u8, &.{ start, case.decl, body }), null, &out);
+        const missing = try @import("../mono/linked.zig").unlinked(&out.module);
+        try t.expectEqual(case.linked, missing == null);
+    }
+}

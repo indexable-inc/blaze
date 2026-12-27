@@ -310,7 +310,7 @@ pub const Imports = struct {
         for (symbols, self.ordinals) |symbol, *ordinal| {
             const import = try ssa.Import.parse(symbol);
             if (self.pool_size >= 1 << 23) return error.ImageTooLarge;
-            self.pool_size += import.name.len + @as(u64, if (import.name[0] == 1) 0 else 2);
+            self.pool_size += if (import.literal()) |lit| lit.len + 1 else import.name.len + 2;
             ordinal.* = if (libraries.len == 0) 1 else any;
             const path = import.library orelse continue;
             if (import.fromHost()) {
@@ -457,13 +457,19 @@ pub const Names = struct {
     pub const empty: Names = .{ .at = 0, .count = 0, .text = 0 };
     pub const row = 16;
 
-    pub fn of(at: u64, names: []const []const u8, starts: []const u32, code_len: u64) error{ImageTooLarge}!Names {
+    pub fn of(
+        at: u64,
+        names: []const []const u8,
+        starts: []const u32,
+        lens: []const u32,
+        code_len: u64,
+    ) error{ImageTooLarge}!Names {
         // An offset of zero means that there is no name.
         var text: u64 = 1;
         var count: u32 = 0;
         for (names, 0..) |name, i| {
-            if (hasCode(starts, i, code_len)) {
-                text += name.len + 2;
+            if (hasCode(starts, lens, i, code_len)) {
+                text += if (mem.cutPrefix(u8, name, "\x01")) |lit| lit.len + 1 else name.len + 2;
                 count = math.add(u32, count, 1) catch return error.ImageTooLarge;
             }
         }
@@ -472,7 +478,8 @@ pub const Names = struct {
     }
 
     /// A function that nothing calls keeps its number, but not its code.
-    fn hasCode(starts: []const u32, i: usize, code_len: u64) bool {
+    fn hasCode(starts: []const u32, lens: []const u32, i: usize, code_len: u64) bool {
+        if (lens.len == starts.len) return lens[i] != 0;
         return (if (i + 1 < starts.len) starts[i + 1] else code_len) > starts[i];
     }
 
@@ -489,6 +496,7 @@ pub const Names = struct {
         image: []u8,
         names: []const []const u8,
         starts: []const u32,
+        lens: []const u32,
         code: u64,
         code_len: u64,
     ) void {
@@ -496,14 +504,18 @@ pub const Names = struct {
         var w: Writer = .{ .buf = image, .pos = @intCast(self.at) };
         var text: Writer = .{ .buf = image[@intCast(self.textAt())..][0..self.text], .pos = 1 };
         for (names, starts, 0..) |name, start, i| {
-            if (hasCode(starts, i, code_len)) {
+            if (hasCode(starts, lens, i, code_len)) {
                 w.u32Le(@intCast(text.pos));
                 w.u8Byte(0x0e); // N_SECT: local, in the section
                 w.u8Byte(1); // __text
                 w.u16Le(0);
                 w.u64Le(PAGEZERO_SIZE + code + start);
-                text.u8Byte('_');
-                text.bytes(name);
+                if (mem.cutPrefix(u8, name, "\x01")) |lit| {
+                    text.bytes(lit);
+                } else {
+                    text.u8Byte('_');
+                    text.bytes(name);
+                }
                 text.u8Byte(0);
             }
         }
@@ -952,16 +964,23 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     const paths = [_][]const u8{ LIBSYSTEM_PATH, "@rpath/first.dylib", "@loader_path/second.dylib" };
     const symbols = [_][]const u8{
         "shared",              paths[1] ++ "!shared",       paths[2] ++ "!\x01_shared",
-        paths[1] ++ "!shared", LIBSYSTEM_PATH ++ "!shared",
+        paths[1] ++ "!shared", LIBSYSTEM_PATH ++ "!shared", "\x01plain",
+        "\x01_plain",
     };
-    const ordinals = [_]u8{ 1, 2, 3, 2, 1 };
+    const ordinals = [_]u8{ 1, 2, 3, 2, 1, 1, 1 };
+    const expected_names = [_][]const u8{ "_shared", "_shared", "_shared", "_shared", "_shared", "plain", "_plain" };
     for (symbols) |symbol| try code.extern_syms.append(a, try a.dupe(u8, symbol));
+    try code.words.appendSlice(a, &.{ 0xd65f03c0, 0xd65f03c0 });
+    code.code_words = 3;
+    try code.fn_byte_offsets.appendSlice(a, &.{ 4, 8 });
+    code.names = &.{ "plain", "\x01raw", "\x01_under" };
     const image = try emit(a, &code, 0, "imports");
     defer a.free(image);
     const header = mem.bytesToValue(m.mach_header_64, image[0..32]);
     var cmds = try m.LoadCommandIterator.init(&header, image[32..]);
     var count: usize = 0;
     var fixups: ?[]const u8 = null;
+    var symtab: ?m.symtab_command = null;
     while (try cmds.next()) |cmd| switch (cmd.hdr.cmd) {
         .LOAD_DYLIB => {
             try t.expectEqualStrings(paths[count], cmd.getDylibPathName());
@@ -971,16 +990,23 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
             const data = cmd.cast(m.linkedit_data_command).?;
             fixups = image[data.dataoff..][0..data.datasize];
         },
+        .SYMTAB => symtab = cmd.cast(m.symtab_command).?,
         else => {},
     };
+    const st = symtab orelse return error.MissingSymtab;
+    try t.expectEqual(3, st.nsyms);
+    for ([_][]const u8{ "_plain", "raw", "_under" }, 0..) |want, i| {
+        const strx = mem.readInt(u32, image[st.symoff + i * 16 ..][0..4], .little);
+        try t.expectEqualStrings(want, mem.sliceTo(image[st.stroff + strx ..], 0));
+    }
     try t.expectEqual(paths.len, count);
     const table = fixups orelse return error.MissingFixups;
     const imports = table[mem.readInt(u32, table[8..12], .little)..];
     const names = table[mem.readInt(u32, table[12..16], .little)..];
-    for (ordinals, 0..) |ordinal, i| {
+    for (ordinals, expected_names, 0..) |ordinal, expected_name, i| {
         const value = mem.readInt(u32, imports[i * 4 ..][0..4], .little);
         try t.expectEqual(ordinal, value & 0x1ff);
-        try t.expectEqualStrings("_shared", mem.sliceTo(names[value >> 9 ..], 0));
+        try t.expectEqualStrings(expected_name, mem.sliceTo(names[value >> 9 ..], 0));
     }
     // A name can have the mark that ends a library.
     const odd = try ssa.Import.parse("!stop! now?");
@@ -1005,7 +1031,11 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
             Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, false, list[0..rows.len], &.{}, .program),
         );
     }
-    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| {
+    for ([_][]const u8{
+        "",          "?",      "!",        "lib!",      "lib!?",      "a\x00b",
+        "\x01",      "\x01?",  "lib!\x01", "lib!\x01?", "\x01a\x01b", "\x01a\nb",
+        "\x01a\x7f", "a\x01b",
+    }) |bad| {
         try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, false, &.{}, &.{}, .program));
     }
 }

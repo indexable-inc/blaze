@@ -15,7 +15,11 @@ fn main() {
     }
     // `canonicalize` works, and the directories above tell only what is the same on every machine.
     let here = env::var("CARGO_MANIFEST_DIR").unwrap();
-    for own in [&here, &out] {
+    let home = env::var("HOME").unwrap();
+    let xdg_cache = env::var("XDG_CACHE_HOME").unwrap();
+    assert_eq!(Path::new(&xdg_cache), Path::new(&home).join("cache"));
+    assert_eq!(fs::canonicalize(&xdg_cache).unwrap(), Path::new(&xdg_cache));
+    for own in [&here, &out, &home] {
         assert_eq!(fs::canonicalize(own).unwrap(), Path::new(own));
         for above in Path::new(own).ancestors().skip(1).filter(|p| p.parent().is_some()) {
             let m = fs::metadata(above).unwrap();
@@ -23,6 +27,12 @@ fn main() {
             assert!(fs::read_dir(above).is_err() && fs::File::open(above).is_err(), "{above:?}");
         }
     }
+    let cache_probe = Path::new(&xdg_cache).join("probe");
+    fs::write(&cache_probe, "ok").unwrap();
+    assert_eq!(fs::read_to_string(&cache_probe).unwrap(), "ok");
+    let home_bin = Path::new(&home).join("probe_bin");
+    fs::copy(&rustc, &home_bin).unwrap();
+    assert_eq!(Command::new(&home_bin).output().unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
     for path in ["/etc", "/Users/Shared", "/Library", &format!("{here}x"), &here[..here.len() - 1]] {
         assert!(fs::metadata(path).is_err() && fs::symlink_metadata(path).is_err() && fs::canonicalize(path).is_err(), "{path}");
     }

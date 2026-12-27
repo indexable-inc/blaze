@@ -54,7 +54,9 @@ pub fn source(p: Pattern, i: u32, comptime Word: type) ?u32 {
 // has exactly the leading zeros set. Every stage must use its own input twice.
 fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
     const ones = math.maxInt(Word);
-    var v = p.with(inverse, .bit_xor, ones) orelse return null;
+    var v = p.with(inverse, .bit_xor, ones) orelse
+        (if (Word == u32) p.with(inverse, .bit_xor, math.maxInt(u64)) else null) orelse
+        return null;
     var shift: u64 = @bitSizeOf(Word) / 2;
     while (shift != 0) : (shift >>= 1) {
         if (p.ops[v] != .bit_or) return null;
@@ -93,9 +95,14 @@ fn countOf(p: Pattern, i: u32, comptime Word: type) ?Count {
     if (leading(p, Word, x)) |src| return .{ .kind = .leading, .wide = Word == u64, .src = src };
     if (p.ops[x] == .bit_and) {
         for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
-            const v = p.with(inv, .bit_xor, ones) orelse continue;
+            const v = p.with(inv, .bit_xor, ones) orelse
+                (if (Word == u32) p.with(inv, .bit_xor, math.maxInt(u64)) else null) orelse
+                continue;
             const dec = p.narrow(Word, diff) orelse continue;
-            if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) {
+            if (p.with(dec, .sub, 1) == v or
+                p.with(dec, .add, ones) == v or
+                (Word == u32 and p.with(dec, .add, math.maxInt(u64)) == v))
+            {
                 return .{ .kind = .trailing, .wide = Word == u64, .src = p.with(v, .bit_and, ones) orelse v };
             }
         }

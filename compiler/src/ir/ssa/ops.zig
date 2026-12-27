@@ -1,5 +1,6 @@
 //! Opcode semantics and operand layout for columnar SSA.
 const std = @import("std");
+const assert = std.debug.assert;
 pub const IrType = enum(u8) {
     void = 0,
     i1 = 1,
@@ -236,11 +237,11 @@ pub const Neon = enum(u8) {
 /// Reserved for decoding signed high multiplies in older SSA records.
 pub const SMULH = 0x534d0000;
 
-/// One instruction of an ARM processor that works on registers alone: what `encoded` holds in `aux`. It is the word
-/// without its registers, which follow from the operands. The result is in bits 0 to 4. The operands are in bits 5 to
-/// 9, 16 to 20 and 10 to 14, in this order. Until the registers are known, the two lowest bits of an operand's place
-/// say how much of it the instruction reads, see `reads`. That and which operands there are is all that code around it
-/// may ask: the word says what it does, and only for the processor.
+/// One instruction of a processor that works on registers alone: what `encoded` holds in `aux`.
+/// On AArch64 it is the instruction word without its registers, which follow from the operands: result in bits 0 to 4,
+/// operands in bits 5 to 9, 16 to 20 and 10 to 14; until the registers are known, the two lowest bits of an operand's
+/// place say how much of it the instruction reads, see `reads`. On x86-64 bits 21 to 31 carry a 128-bit SSE opcode and
+/// form (`X86`) while bits 1 to 20 remain zero so `takes` holds identically.
 pub const Encoded = packed struct(u32) {
     /// The first operand is in the register of the result, and the others follow. In the word this bit is zero.
     onto: bool,
@@ -250,6 +251,93 @@ pub const Encoded = packed struct(u32) {
     const places: [most]u5 = .{ 5, 16, 10 };
     /// How much of an operand it reads. A processor writes zeros above such a result, but nobody asks for that yet.
     pub const Part = enum(u2) { whole, low4, low8, _ };
+
+    /// x86-64 128-bit pure integer/crypto/shuffle register-only SSE instruction packed in bits 21..31
+    /// (disjoint from `fields` and `takes`). Excludes MXCSR-dependent FP ops and partial-result ops.
+    pub const X86 = struct {
+        pub const Kind = enum(u3) {
+            /// `0F 38 op /r` tied 2-op (`sha256msg1`, `sha256msg2`, `sha1msg1`, `sha1msg2`, `sha1nexte`).
+            op_0f38 = 1,
+            /// `0F 38 op /r` tied 3-op with implicit `xmm0` (`sha256rnds2`).
+            op_0f38_xmm0 = 2,
+            /// `66 0F 38 op /r` tied 2-op (`aesenc`, `pshufb`, ...) or non-tied 1-op (`aesimc`, `phminposuw`).
+            op_66_0f38 = 3,
+            /// `66 0F op /r` tied 2-op (`packssdw`, `pavgb`, `pmaddwd`, `psllw/d/q`, ...).
+            op_66_0f = 4,
+        };
+
+        const reserved_mask: u32 = 0x001f_fffe;
+        comptime {
+            assert(reserved_mask == ((@as(u32, 1) << 21) - 1) ^ 1);
+            assert((Encoded.fields(Encoded.most) & ~reserved_mask) == 1);
+        }
+
+        kind: Kind,
+        opcode: u8,
+        onto: bool,
+
+        /// Whether `(kind, opcode, onto)` names a pure, full-128-bit, non-MXCSR, non-flag SSE instruction.
+        pub fn isValid(self: X86) bool {
+            return switch (self.kind) {
+                .op_0f38 => self.onto and switch (self.opcode) {
+                    0xc8, 0xc9, 0xca, 0xcc, 0xcd => true,
+                    else => false,
+                },
+                .op_0f38_xmm0 => self.onto and self.opcode == 0xcb,
+                .op_66_0f38 => if (self.onto) switch (self.opcode) {
+                    0x00, 0x04, 0x08, 0x09, 0x0a, 0x0b, 0x2b, 0xcf, 0xdc, 0xdd, 0xde, 0xdf => true,
+                    else => false,
+                } else switch (self.opcode) {
+                    0x41, 0xdb => true,
+                    else => false,
+                },
+                .op_66_0f => self.onto and switch (self.opcode) {
+                    0x63,
+                    0x67,
+                    0x6b,
+                    0xd1,
+                    0xd2,
+                    0xd3,
+                    0xe0,
+                    0xe1,
+                    0xe2,
+                    0xe3,
+                    0xe4,
+                    0xe5,
+                    0xf1,
+                    0xf2,
+                    0xf3,
+                    0xf5,
+                    0xf6,
+                    => true,
+                    else => false,
+                },
+            };
+        }
+
+        pub fn encode(self: X86) Encoded {
+            assert(self.isValid());
+            const raw: u32 = @intFromBool(self.onto) |
+                (@as(u32, @backingInt(self.kind)) << 21) |
+                (@as(u32, self.opcode) << 24);
+            assert((raw & reserved_mask) == 0);
+            return @bitCast(raw);
+        }
+
+        pub fn decode(code: Encoded) ?X86 {
+            const raw = code.encode();
+            if ((raw & reserved_mask) != 0) return null;
+            const kind: Kind = switch (@as(u3, @truncate(raw >> 21))) {
+                1 => .op_0f38,
+                2 => .op_0f38_xmm0,
+                3 => .op_66_0f38,
+                4 => .op_66_0f,
+                else => return null,
+            };
+            const x: X86 = .{ .kind = kind, .opcode = @truncate(raw >> 24), .onto = code.onto };
+            return if (x.isValid()) x else null;
+        }
+    };
 
     /// The word with these registers. `sources`: without the operand that `onto` speaks of.
     pub fn with(self: Encoded, to: u5, sources: []const u5) u32 {
@@ -435,8 +523,22 @@ pub const VectorOp = enum(u8) {
     vmul_u8x16,
     /// The 16 bytes that begin `by` bytes into the first input, with the second behind it. The width is 16.
     vwindow,
+    /// Four 32-bit lanes picked from the first input by the 2-bit indices in the low byte of the second operand.
+    vshuf_u32x4,
     /// Add double lanes zero and one in that order.
     vsum_f64x2,
+    /// Pack two 128-bit vectors into a 256-bit vector (`(lo, hi, dst256)`).
+    vpair256,
+    /// Extract low 128-bit lane from a 256-bit vector (`(src256, dst128)`).
+    vlo128,
+    /// Extract high 128-bit lane from a 256-bit vector (`(src256, dst128)`).
+    vhi128,
+    /// Pack two 256-bit vectors into a 512-bit vector (`(lo256, hi256, dst512)`).
+    vpair512,
+    /// Extract low 256-bit lane from a 512-bit vector (`(src512, dst256)`).
+    vlo256,
+    /// Extract high 256-bit lane from a 512-bit vector (`(src512, dst256)`).
+    vhi256,
 
     /// For the instruction with this number of operands.
     pub fn encoded(onto: bool, operands: usize) VectorOp {
@@ -469,8 +571,16 @@ pub const VectorOp = enum(u8) {
         }
 
         pub fn encode(self: Turn, op: VectorOp) u32 {
-            std.debug.assert(op.immediate() and self.by != 0 and self.by < self.width);
+            assert(op.immediate() and self.by != 0 and self.by < self.width);
             return op.encode() | @as(u32, self.width + self.by) << 8;
+        }
+
+        pub fn encodeWide(self: Turn, op: VectorOp) u32 {
+            return self.encode(op) | wide_flag;
+        }
+
+        pub fn encodeWide512(self: Turn, op: VectorOp) u32 {
+            return self.encode(op) | wide512_flag;
         }
     };
 
@@ -483,7 +593,126 @@ pub const VectorOp = enum(u8) {
     }
 
     pub fn turn(aux: u32) ?Turn {
-        return .of(@truncate(aux >> 8));
+        return .of(@truncate((aux >> 8) & 0x7f));
+    }
+
+    /// Bit 15 marks a 256-bit wide vector instruction operating on 32-byte homes / YMM registers.
+    pub const wide_flag: u32 = 0x8000;
+    /// Bit 31 marks a 512-bit wide vector instruction operating on 64-byte homes / ZMM registers.
+    pub const wide512_flag: u32 = 0x8000_0000;
+
+    pub fn isWide(aux: u32) bool {
+        return (aux & wide_flag) != 0;
+    }
+
+    pub fn isWide512(aux: u32) bool {
+        return (aux & wide512_flag) != 0;
+    }
+
+    pub fn isWideAny(aux: u32) bool {
+        return (aux & (wide_flag | wide512_flag)) != 0;
+    }
+
+    pub fn vectorBytes(aux: u32) u32 {
+        return if (isWide512(aux)) 64 else if (isWide(aux)) 32 else 16;
+    }
+
+    pub fn encodeWide(self: VectorOp) u32 {
+        return self.encode() | wide_flag;
+    }
+
+    pub fn encodeWide512(self: VectorOp) u32 {
+        return self.encode() | wide512_flag;
+    }
+
+    /// Whether this operation accepts `wide_flag` for 256-bit execution.
+    pub fn supportsWide(self: VectorOp) bool {
+        return switch (self) {
+            .load,
+            .vload128,
+            .vstore128,
+            .splat,
+            .vsplat64,
+            .vsplat32,
+            .vand128,
+            .vor128,
+            .vxor128,
+            .vpick128,
+            .vadd_u8x16,
+            .vadd_u16x8,
+            .vadd_u32x4,
+            .vadd_u64x2,
+            .vsub_u8x16,
+            .vsub_u16x8,
+            .vsub_u32x4,
+            .vsub_u64x2,
+            .vmul_u8x16,
+            .vmul_u16x8,
+            .vmul_u32x4,
+            .vmul_u64x2,
+            .vmla_u32x4,
+            .vmla_f64x2,
+            .veq_u8x16,
+            .veq_u16x8,
+            .veq_u32x4,
+            .vgt_i8x16,
+            .vgt_i16x8,
+            .vgt_i32x4,
+            .vqadd_u8x16,
+            .vqadd_u16x8,
+            .vqadd_i8x16,
+            .vqadd_i16x8,
+            .vqsub_u8x16,
+            .vqsub_u16x8,
+            .vqsub_i8x16,
+            .vqsub_i16x8,
+            .vadd_f32x4,
+            .vadd_f64x2,
+            .vsub_f32x4,
+            .vsub_f64x2,
+            .vmul_f32x4,
+            .vmul_f64x2,
+            .vdiv_f32x4,
+            .vdiv_f64x2,
+            .vlow_u8x16,
+            .vlow_u16x8,
+            .vlow_u32x4,
+            .vlow_u64x2,
+            .vhigh_u8x16,
+            .vhigh_u16x8,
+            .vhigh_u32x4,
+            .vhigh_u64x2,
+            .vshl_u32x4,
+            .vshr_u32x4,
+            .vshr_i32x4,
+            .vshl_u64x2,
+            .vshr_u64x2,
+            .vshr_i64x2,
+            .vshli,
+            .vshri,
+            .vsari,
+            .vroli,
+            => true,
+            else => false,
+        };
+    }
+
+    /// Required byte width of operand `arg_index` when it denotes a vector home (`0` for scalar/non-home operands).
+    pub fn slotBytes(self: VectorOp, aux_val: u32, arg_index: usize) u32 {
+        if (self == .cas128) return 0;
+        const argc = self.arity();
+        if (arg_index >= argc) return 0;
+        const is_slot = (self.vectorResult() and arg_index + 1 == argc) or
+            (self == .vstore128 and arg_index == 1) or
+            !self.scalarInput(arg_index);
+        if (!is_slot) return 0;
+        return switch (self) {
+            .vpair256 => if (arg_index == 2) 32 else 16,
+            .vlo128, .vhi128 => if (arg_index == 0) 32 else 16,
+            .vpair512 => if (arg_index == 2) 64 else 32,
+            .vlo256, .vhi256 => if (arg_index == 0) 64 else 32,
+            else => vectorBytes(aux_val),
+        };
     }
 
     /// The bytes of a lane of an operation that shifts by lane.
@@ -512,12 +741,26 @@ pub const VectorOp = enum(u8) {
         } else byte;
     }
 
+    /// Whether the second operand is a scalar compile-time immediate (`shrn`, `vshuf_u32x4`).
+    pub fn hasConstArg(self: VectorOp) bool {
+        return self == .shrn or self == .vshuf_u32x4;
+    }
+
+    /// Whether `v` is in range for a compile-time immediate operand (`shrn`: 1..8, `vshuf_u32x4`: 0..255).
+    pub fn validConstArg(self: VectorOp, v: u64) bool {
+        return switch (self) {
+            .shrn => v >= 1 and v <= 8,
+            .vshuf_u32x4 => v <= 255,
+            else => false,
+        };
+    }
+
     /// Whether operand `i` is a scalar. Every other operand is a vector.
     pub fn scalarInput(self: VectorOp, i: usize) bool {
         if (self.sources()) |n| return i == n;
         return switch (self) {
             .splat, .vsplat64, .vsplat32, .viota64 => i == 0,
-            .shrn => i == 1,
+            .shrn, .vshuf_u32x4 => i == 1,
             .vwords => true,
             else => false,
         };
@@ -549,6 +792,12 @@ pub const VectorOp = enum(u8) {
             .vcode3,
             .vonto1,
             .vonto2,
+            .vpair256,
+            .vlo128,
+            .vhi128,
+            .vpair512,
+            .vlo256,
+            .vhi256,
             => false,
             else => true,
         };
@@ -636,6 +885,7 @@ pub const VectorOp = enum(u8) {
             .max,
             .min,
             .shrn,
+            .vshuf_u32x4,
             .tbl,
             .sum,
             .pmax,
@@ -669,6 +919,12 @@ pub const VectorOp = enum(u8) {
             .vcode3,
             .vonto1,
             .vonto2,
+            .vpair256,
+            .vlo128,
+            .vhi128,
+            .vpair512,
+            .vlo256,
+            .vhi256,
             => null,
         };
     }
@@ -688,6 +944,8 @@ pub const VectorOp = enum(u8) {
             .vwindow,
             .vwords,
             .vpick128,
+            .vpair256,
+            .vpair512,
             .vsub_u8x16,
             .vsub_u16x8,
             .vsub_u32x4,
@@ -745,6 +1003,7 @@ pub const VectorOp = enum(u8) {
             .max,
             .min,
             .shrn,
+            .vshuf_u32x4,
             .sum,
             .pmax,
             .rev16,
@@ -763,6 +1022,10 @@ pub const VectorOp = enum(u8) {
             .vcnt128,
             .vword0,
             .vword1,
+            .vlo128,
+            .vhi128,
+            .vlo256,
+            .vhi256,
             => false,
             .vadd_u64x2,
             .vmul_u64x2,
@@ -795,15 +1058,24 @@ pub const VectorOp = enum(u8) {
     const base: u32 = 0x4e450000;
 
     pub fn decode(aux: u32) ?VectorOp {
-        const at = aux & 0xff;
-        if (aux & ~@as(u32, 0xffff) != base or at >= @typeInfo(VectorOp).@"enum".field_names.len) return null;
+        if (isWide(aux) and isWide512(aux)) return null;
+        const raw = aux & ~wide512_flag;
+        const at = raw & 0xff;
+        if (raw & ~@as(u32, 0xffff) != base or at >= @typeInfo(VectorOp).@"enum".field_names.len) return null;
         const op: VectorOp = @fromBackingInt(@intCast(at));
-        return if (op.immediate() == (turn(aux) != null) and (op.immediate() or aux >> 8 & 0xff == 0)) op else null;
+        if (op.immediate()) {
+            const t = turn(raw) orelse return null;
+            if (op == .vwindow and t.width != 16) return null;
+            return op;
+        }
+        return if ((raw >> 8) & 0x7f == 0) op else null;
     }
 
     pub fn arity(self: VectorOp) u32 {
         if (self.sources()) |n| return n + 2;
-        return 1 + @as(u32, @intFromBool(self.binary() or self == .shrn)) + @as(u32, @intFromBool(self.vectorResult()));
+        return 1 +
+            @as(u32, @intFromBool(self.binary() or self.hasConstArg())) +
+            @as(u32, @intFromBool(self.vectorResult()));
     }
 
     pub fn resultType(self: VectorOp) IrType {
@@ -835,6 +1107,8 @@ pub const VectorOp = enum(u8) {
             .vand128,
             .vxor128,
             .vpick128,
+            .vpair256,
+            .vpair512,
             .veven_u8x16,
             .veven_u16x8,
             .veven_u32x4,
@@ -851,6 +1125,7 @@ pub const VectorOp = enum(u8) {
             .max,
             .min,
             .shrn,
+            .vshuf_u32x4,
             .sum,
             .rev16,
             .vload128,
@@ -867,6 +1142,10 @@ pub const VectorOp = enum(u8) {
             .vcnt128,
             .vword0,
             .vword1,
+            .vlo128,
+            .vhi128,
+            .vlo256,
+            .vhi256,
             => false,
             else => unreachable,
         };
@@ -897,6 +1176,7 @@ pub const VectorOp = enum(u8) {
             .or_,
             .xor,
             .tbl,
+            .vshuf_u32x4,
             .pmax,
             .rev16,
             .vload128,
@@ -916,6 +1196,12 @@ pub const VectorOp = enum(u8) {
             .vcnt128,
             .vwords,
             .vpick128,
+            .vpair256,
+            .vlo128,
+            .vhi128,
+            .vpair512,
+            .vlo256,
+            .vhi256,
             .veven_u8x16,
             .veven_u16x8,
             .veven_u32x4,
@@ -1078,7 +1364,7 @@ pub const Op = enum(u8) {
             .ret => .ret,
             .trap => .trap,
             else => {
-                std.debug.assert(!self.isTerminator());
+                assert(!self.isTerminator());
                 return null;
             },
         };
@@ -1169,6 +1455,14 @@ pub const Op = enum(u8) {
     /// A plain one. Reading twice is no more than reading once.
     pub fn isLoad(self: Op) bool {
         return self.accessWidth() != 0 and !self.isStore();
+    }
+
+    /// True for any instruction that reads memory (plain loads, SFI loads, `peek128`, `memchr`).
+    pub fn readsMemory(self: Op) bool {
+        return self.isLoad() or switch (self) {
+            .peek128, .memchr, .sfi_load8, .sfi_load64 => true,
+            else => false,
+        };
     }
 
     pub fn isStore(self: Op) bool {

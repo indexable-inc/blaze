@@ -187,7 +187,7 @@ pub fn absent(a: A, imports: []const []u8, libraries: []const S) !?struct { libr
     each: for (imports) |symbol| {
         const import = try Import.parse(symbol);
         if (import.weak or import.fromHost()) continue;
-        const name = mem.cutPrefix(u8, import.name, "\x01") orelse try mem.concat(a, u8, &.{ "_", import.name });
+        const name = import.literal() orelse try mem.concat(a, u8, &.{ "_", import.name });
         if (import.library) |path| {
             if (!system.has(path)) return .{ .library = path };
             if (try system.exports(path, name)) continue;
