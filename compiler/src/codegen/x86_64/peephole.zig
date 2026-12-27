@@ -1424,8 +1424,8 @@ fn instructionPass(
     }
 }
 
-const rsp_table_cap: u32 = 8;
-const rsp_window_insts: u32 = 16;
+const rsp_table_cap: u32 = 16;
+const rsp_window_insts: u32 = 64;
 
 const RspSlot = struct {
     disp: i64,
@@ -1433,17 +1433,77 @@ const RspSlot = struct {
     step: u32,
 };
 
+const PendingRspStore = struct {
+    disp: i64,
+    idx: u32,
+};
+
 const RspTable = struct {
     entries: [rsp_table_cap]RspSlot = undefined,
     len: u32 = 0,
+    pending: [rsp_table_cap]PendingRspStore = undefined,
+    pending_len: u32 = 0,
 
     fn reset(self: *RspTable) void {
         self.len = 0;
+        self.pending_len = 0;
+    }
+
+    fn clearPending(self: *RspTable) void {
+        self.pending_len = 0;
     }
 
     fn slotsOverlap(a: i64, b: i64) bool {
         const diff: i128 = @as(i128, a) - @as(i128, b);
         return diff > -8 and diff < 8;
+    }
+
+    fn readPending(self: *RspTable, disp: i64) void {
+        assert(self.pending_len <= rsp_table_cap);
+        var i: usize = 0;
+        while (i < self.pending_len) {
+            if (slotsOverlap(self.pending[i].disp, disp)) {
+                self.pending_len -= 1;
+                self.pending[i] = self.pending[self.pending_len];
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Eliminates an unread straight-line `[rsp + disp]` 64-bit store overwritten at the exact same
+    /// displacement, and tracks the new store when it is unpinned and not a branch target.
+    fn recordPendingStore(self: *RspTable, items: []Inst, incoming: []const u32, disp: i64, idx: u32) void {
+        assert(self.pending_len <= rsp_table_cap);
+        var i: usize = 0;
+        while (i < self.pending_len) {
+            const e = self.pending[i];
+            if (e.disp == disp) {
+                assert(!items[e.idx].dead);
+                assert(!items[e.idx].pinned);
+                assert(incoming[e.idx] == 0);
+                items[e.idx].dead = true;
+                self.pending_len -= 1;
+                self.pending[i] = self.pending[self.pending_len];
+            } else if (slotsOverlap(e.disp, disp)) {
+                self.pending_len -= 1;
+                self.pending[i] = self.pending[self.pending_len];
+            } else {
+                i += 1;
+            }
+        }
+        if (items[idx].pinned or incoming[idx] != 0) return;
+        if (self.pending_len == rsp_table_cap) {
+            var oldest: usize = 0;
+            for (1..self.pending_len) |k| {
+                if (self.pending[k].idx < self.pending[oldest].idx) oldest = k;
+            }
+            self.pending[oldest] = .{ .disp = disp, .idx = idx };
+        } else {
+            self.pending[self.pending_len] = .{ .disp = disp, .idx = idx };
+            self.pending_len += 1;
+        }
+        assert(self.pending_len <= rsp_table_cap);
     }
 
     fn killReg(self: *RspTable, reg: u4) void {
@@ -1506,9 +1566,10 @@ fn isMemorySync(it: *const Inst) bool {
     return at + 1 < it.len and it.bytes[at] == 0x0f and it.bytes[at + 1] == 0xae;
 }
 
-/// Multi-slot straight-line `[rsp + disp]` 64-bit store-to-load and load-to-load forwarding across up to 8 slots
-/// and a 16-instruction window. Any non-plain-RSP store, SP update, fence, call, or branch resets
-/// the table so aliasing stack pointers or synchronization can never observe stale values.
+/// Multi-slot straight-line `[rsp + disp]` 64-bit store-to-load forwarding, load-to-load forwarding,
+/// and overwritten dead-store elimination across up to 16 slots and a 64-instruction window.
+/// Any non-plain-RSP memory access, SP update, fence, call, or branch conservatively invalidates
+/// tracked slots so aliasing stack pointers or synchronization can never observe stale values.
 fn rspStoreForwardPass(
     items: []Inst,
     landing_pads: []u32,
@@ -1527,6 +1588,7 @@ fn rspStoreForwardPass(
             continue;
         }
         if (isPlainRspStore64(it)) {
+            table.recordPendingStore(items, incoming, it.step.disp, @intCast(i));
             table.record(it.step.disp, @intCast(it.step.a), live_step);
             continue;
         }
@@ -1544,18 +1606,25 @@ fn rspStoreForwardPass(
                     continue;
                 }
             }
+            table.readPending(it.step.disp);
             table.killReg(dst);
             table.record(it.step.disp, dst, live_step);
             continue;
         }
-        if (!it.pinned and isPlainRspAlu64(it)) {
+        if (isPlainRspAlu64(it)) {
             const dst: u4 = @intCast(it.step.rd);
-            if (table.lookup(it.step.disp, live_step)) |src| {
-                writeAluReg64(it, it.bytes[1] - 2, dst, src);
-                table.killReg(dst);
-                continue;
+            if (!it.pinned) {
+                if (table.lookup(it.step.disp, live_step)) |src| {
+                    writeAluReg64(it, it.bytes[1] - 2, dst, src);
+                    table.killReg(dst);
+                    continue;
+                }
             }
+            table.readPending(it.step.disp);
+            table.killReg(dst);
+            continue;
         }
+        if (it.step.kind == .load or it.step.base != NO) table.clearPending();
         switch (it.step.kind) {
             // Any store not matched by `isPlainRspStore64` (non-RSP, SIB, partial width, imm, xchg,
             // lock RMW, vector), any RSP update, or any call/syscall invalidates all tracked slots.
@@ -3581,28 +3650,52 @@ test "x86 peephole performs multi-slot RSP store-load forwarding with strict ali
         try optimize(arena.allocator(), a, &pad_buf, .{}, .strict, .{ .refs = &pad_refs, .landings = &landings });
         try testing.expectEqualSlices(u8, &pad_seq, pad_buf.items);
 
-        // 9 distinct non-overlapping stores evict the oldest slot (`[rsp+8]`) while keeping `[rsp+72]`.
+        // `rsp_table_cap + 1` distinct non-overlapping stores evict the oldest slot (`[rsp+8]`) while keeping the last.
         var evict: ArrayListUnmanaged(u8) = .empty;
         defer evict.deinit(a);
-        for (0..9) |k| {
+        const last_disp: u8 = @intCast((rsp_table_cap + 1) * 8);
+        for (0..rsp_table_cap + 1) |k| {
             try evict.appendSlice(a, &.{ 0x48, 0x89, 0x7c, 0x24, @intCast((k + 1) * 8) }); // mov [rsp+8*(k+1)], rdi
         }
         try evict.appendSlice(a, &.{ 0x48, 0x8b, 0x44, 0x24, 0x08 }); // mov rax, [rsp+8] (evicted -> stays load!)
-        try evict.appendSlice(a, &.{ 0x48, 0x8b, 0x54, 0x24, 0x48 }); // mov rdx, [rsp+72] (forwarded -> mov rdx, rdi!)
+        // mov rdx, [rsp+last] (forwarded -> mov rdx, rdi!)
+        try evict.appendSlice(a, &.{ 0x48, 0x8b, 0x54, 0x24, last_disp });
         try evict.append(a, 0xc3);
         try optimize(arena.allocator(), a, &evict, .{}, .strict, .{});
         try testing.expectEqual(@as(usize, 1), mem.count(u8, evict.items, "\x48\x8b\x44\x24\x08"));
-        try testing.expectEqual(@as(usize, 0), mem.count(u8, evict.items, "\x48\x8b\x54\x24\x48"));
+        const last_load = [_]u8{ 0x48, 0x8b, 0x54, 0x24, last_disp };
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, evict.items, &last_load));
 
-        // 16 intervening live instructions put the load at distance 17 (> `rsp_window_insts`), preventing forwarding.
+        // `rsp_window_insts` intervening live instructions put the load past the window, preventing forwarding.
         var far: ArrayListUnmanaged(u8) = .empty;
         defer far.deinit(a);
         try far.appendSlice(a, &.{ 0x48, 0x89, 0x7c, 0x24, 0x08 }); // mov [rsp+8], rdi
-        for (0..16) |_| try far.appendSlice(a, &.{ 0x48, 0x83, 0xc6, 0x01 }); // add rsi, 1
+        for (0..rsp_window_insts) |_| try far.appendSlice(a, &.{ 0x48, 0x83, 0xc6, 0x01 }); // add rsi, 1
         try far.appendSlice(a, &.{ 0x48, 0x8b, 0x44, 0x24, 0x08 }); // mov rax, [rsp+8] (expired -> stays load!)
         try far.append(a, 0xc3);
         try optimize(arena.allocator(), a, &far, .{}, .strict, .{});
         try testing.expectEqual(@as(usize, 1), mem.count(u8, far.items, "\x48\x8b\x44\x24\x08"));
+
+        // Overwritten straight-line `[rsp+8]` store whose only read was forwarded is eliminated,
+        // while an intervening non-RSP memory load preserves the earlier store.
+        var dse: ArrayListUnmanaged(u8) = .empty;
+        defer dse.deinit(a);
+        try dse.appendSlice(a, &.{ 0x48, 0x89, 0x7c, 0x24, 0x08 }); // mov [rsp+8], rdi (dead!)
+        try dse.appendSlice(a, &.{ 0x48, 0x33, 0x74, 0x24, 0x08 }); // xor rsi, [rsp+8] -> xor rsi, rdi
+        try dse.appendSlice(a, &.{ 0x48, 0x89, 0x74, 0x24, 0x08 }); // mov [rsp+8], rsi (overwrites!)
+        try dse.append(a, 0xc3);
+        try optimize(arena.allocator(), a, &dse, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, dse.items, "\x48\x89\x7c\x24\x08"));
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, dse.items, "\x48\x89\x74\x24\x08"));
+
+        var keep_dse: ArrayListUnmanaged(u8) = .empty;
+        defer keep_dse.deinit(a);
+        try keep_dse.appendSlice(a, &.{ 0x48, 0x89, 0x7c, 0x24, 0x08 }); // mov [rsp+8], rdi
+        try keep_dse.appendSlice(a, &.{ 0x48, 0x8b, 0x02 }); // mov rax, [rdx] (may alias [rsp+8]!)
+        try keep_dse.appendSlice(a, &.{ 0x48, 0x89, 0x74, 0x24, 0x08 }); // mov [rsp+8], rsi
+        try keep_dse.append(a, 0xc3);
+        try optimize(arena.allocator(), a, &keep_dse, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, keep_dse.items, "\x48\x89\x7c\x24\x08"));
     }
 
     // 5. Load-to-load forwarding and ALU `[rsp+disp]` forwarding across straight-line sequences.
