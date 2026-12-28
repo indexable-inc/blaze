@@ -92,13 +92,13 @@ const LibraryEdit = struct {
         const a = self.a;
         const io = self.io;
         // Why a library that is there is not that of its pins.
-        var refused: ?anyerror = null;
+        var refused: ?error{ WrongLibrary, PinsDisagree, BadPins } = null;
         const installed, const text = for (versions) |version| {
             const path = version.installed(a, io, home) catch |err| {
                 switch (err) {
                     // Whoever merges can move this one away, but not change what is committed.
-                    error.WrongLibrary => refused = err,
-                    error.PinsDisagree, error.BadPins => refused = refused orelse err,
+                    error.WrongLibrary => refused = error.WrongLibrary,
+                    error.PinsDisagree, error.BadPins => |pins| refused = refused orelse pins,
                     else => return err,
                 }
                 continue;
