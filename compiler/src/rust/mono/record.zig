@@ -156,6 +156,12 @@ pub const Record = struct {
         /// The answer is the program's: it makes this instance itself.
         private,
     },
+
+    pub fn clone(r: *const Record, a: A) A.Error!*const Record {
+        const own = try a.create(Record);
+        own.* = try copy(a, r.*);
+        return own;
+    }
 };
 
 /// What changes the code of every instance.

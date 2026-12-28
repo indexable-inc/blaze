@@ -1862,34 +1862,34 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
 }
 
 fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, requested: ?*Rows, sink: anytype) !u8 {
-    var arena: Arena = .init(general);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var local: Rows = .{ .a = a, .count_only = true };
+    var run_arena: Arena = .init(scratchBacking());
+    defer run_arena.deinit();
+    const run_a = run_arena.allocator();
+    var local: Rows = .{ .a = run_a, .count_only = true };
     var o = given.build;
     if (launch != null) {
         if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
         try confined.supported();
         if (given.member) |name| {
-            o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
-                try notDone(a, w, read_word, o.dir, err);
+            o.dir = (memberDir(run_a, io, o.dir, name, w) catch |err| {
+                try notDone(run_a, w, read_word, o.dir, err);
                 return 2;
             }) orelse return 1;
             o.single_package = true;
         }
         if (given.saved) return error.UnresolvedGrants;
     } else o.rows = requested orelse &local;
-    const isolated = try fetched(a, io, &o, w);
+    const isolated = try fetched(run_a, io, &o, w);
     const others = isolated or given.restricted;
     passes.left_out = o.without;
     o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
-    const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
-    // The program does not wait for this.
-    defer if (made.library) |l| done(l, w, o.stays);
     const args = launch orelse {
+        const made = try make(run_a, io, try store(o), testLibrary(), o, lease.pool, w);
+        // The program does not wait for this.
+        defer if (made.library) |l| done(l, w, o.stays);
         if (@TypeOf(sink) != void and made.status == 0) {
             for (made.programs) |file| try sink.program(file);
             for (made.modules) |file| try sink.program(file);
@@ -1900,22 +1900,41 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
         if (o.script_inputs) |trace| try trace.finish(made.status);
         return made.status;
     };
-    if (made.status != 0) return made.status;
-    if (made.programs.len != 1) {
-        try w.writeAll("the package has several programs: add --bin NAME\n");
-        return 1;
-    }
-    try w.flush();
+    const Launch = struct { file: S, package_dir: ?S, variables: @FieldType(confined.May, "variables") };
+    const ready: Launch = blk: {
+        var build_arena: Arena = .init(scratchBacking());
+        defer build_arena.deinit();
+        const build_a = build_arena.allocator();
+        const made = try make(build_a, io, try store(o), testLibrary(), o, lease.pool, w);
+        var library = made.library;
+        defer if (library) |l| done(l, w, o.stays);
+        if (made.status != 0) return made.status;
+        if (made.programs.len != 1) {
+            try w.writeAll("the package has several programs: add --bin NAME\n");
+            return 1;
+        }
+        try w.flush();
+        if (try machine_files.refused(build_a, io, made.programs[0], w)) return 1;
+        // One that others wrote gets only what it was granted.
+        const variables: @FieldType(confined.May, "variables") = if (!others)
+            if (try unitOf(build_a, made, made.programs[0], false)) |u|
+                try dupeEnv(run_a, u.package.env)
+            else
+                given.variables
+        else
+            given.variables;
+        const file = try run_a.dupe(u8, made.programs[0]);
+        const package_dir: ?S = if (made.alone) null else try run_a.dupe(u8, made.dir);
+        if (library) |l| {
+            library = null;
+            done(l, w, true);
+        }
+        break :blk .{ .file = file, .package_dir = package_dir, .variables = variables };
+    };
     var run_options = given;
     run_options.build.sample_run = o.sample_run;
-    // One that others wrote gets only what it was granted.
-    if (!others) {
-        if (try unitOf(a, made, made.programs[0], false)) |u| {
-            run_options.variables = u.package.env;
-        }
-    }
-    if (try machine_files.refused(a, io, made.programs[0], w)) return 1;
-    return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
+    run_options.variables = ready.variables;
+    return runFile(run_a, io, run_options, ready.package_dir, isolated, ready.file, args);
 }
 
 /// Session images and fetched programs receive only explicit grants.
@@ -1973,10 +1992,10 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
 }
 
 fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
-    var arena: Arena = .init(scratchBacking());
-    defer arena.deinit();
-    const a = arena.allocator();
-    var local: Rows = .{ .a = a, .count_only = true };
+    var run_arena: Arena = .init(scratchBacking());
+    defer run_arena.deinit();
+    const run_a = run_arena.allocator();
+    var local: Rows = .{ .a = run_a, .count_only = true };
     const rows = requested orelse &local;
     var o = asked.build;
     o.rows = rows;
@@ -1994,15 +2013,113 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
         if (builtin.os.tag == .windows) return error.GapConfinedRunner;
         var with_rows = asked;
         with_rows.build = o;
-        return @import("weak.zig").run(a, io, with_rows, lease.pool, w);
+        return @import("weak.zig").run(run_a, io, with_rows, lease.pool, w);
     }
-    o.select = try passed.Filter.of(a, args);
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| done(l, w, o.stays);
-    if (made.status != 0) return made.status;
+    const made = blk: {
+        var build_arena: Arena = .init(scratchBacking());
+        defer build_arena.deinit();
+        const build_a = build_arena.allocator();
+        o.select = try passed.Filter.of(build_a, args);
+        const built = try make(build_a, io, try store(o), testLibrary(), o, lease.pool, w);
+        var library = built.library;
+        defer if (library) |l| done(l, w, o.stays);
+        if (built.status != 0) return built.status;
+        const detached = try detachForRun(run_a, built);
+        if (library) |l| {
+            library = null;
+            done(l, w, true);
+        }
+        break :blk detached;
+    };
+    o.select = null;
     var with_rows = asked;
     with_rows.build = o;
-    return runMade(a, io, made, with_rows, args, w);
+    return runMade(run_a, io, made, with_rows, args, w);
+}
+
+fn dupeStrings(a: A, list: []const S) ![]const S {
+    if (list.len == 0) return &.{};
+    const out = try a.alloc(S, list.len);
+    for (out, list) |*to, item| to.* = try a.dupe(u8, item);
+    return out;
+}
+
+fn dupeEnv(a: A, list: @FieldType(confined.May, "variables")) !@FieldType(confined.May, "variables") {
+    if (list.len == 0) return &.{};
+    const Entry = meta.Elem(@FieldType(confined.May, "variables"));
+    const out = try a.alloc(Entry, list.len);
+    for (out, list) |*to, item| to.* = .{ .name = try a.dupe(u8, item.name), .value = try a.dupe(u8, item.value) };
+    return out;
+}
+
+/// Copies only the paths and unit metadata `runMade` and `runSuites` read,
+/// allowing the build arena and loaded compiler database to be freed first.
+fn detachForRun(a: A, made: Made) !Made {
+    const plan: ?session.Plan = if (made.plan) |p| blk: {
+        const PackageMeta = @FieldType(project.Unit, "package");
+        const TargetMeta = @FieldType(project.Unit, "target");
+        var packages: std.StringHashMapUnmanaged(PackageMeta) = .empty;
+        const units = try a.alloc(project.Unit, p.units.len);
+        for (units, p.units) |*to, u| {
+            const slot = try packages.getOrPut(a, u.package.dir);
+            if (!slot.found_existing) {
+                const targets = try a.alloc(TargetMeta, u.package.targets.len);
+                for (targets, u.package.targets) |*dst, src| {
+                    dst.* = .{ .name = try a.dupe(u8, src.name), .path = "", .kind = src.kind, .tests = src.tests };
+                }
+                const dir = try a.dupe(u8, u.package.dir);
+                slot.key_ptr.* = dir;
+                slot.value_ptr.* = .{
+                    .name = "",
+                    .version = "",
+                    .dir = dir,
+                    .targets = targets,
+                    .env = try dupeEnv(a, u.package.env),
+                    .test_writes = .{
+                        .root = try a.dupe(u8, u.package.test_writes.root),
+                        .paths = try dupeStrings(a, u.package.test_writes.paths),
+                        .project = u.package.test_writes.project,
+                    },
+                };
+            }
+            to.* = .{
+                .package = slot.value_ptr.*,
+                .target = .{
+                    .name = try a.dupe(u8, u.target.name),
+                    .path = "",
+                    .kind = u.target.kind,
+                    .tests = u.target.tests,
+                },
+                .crate_name = "",
+                .root = "",
+                .edition = u.edition,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = u.host,
+                .harness = u.harness,
+            };
+        }
+        break :blk .{ .units = units, .needed = &.{}, .built = &.{}, .ns = &.{}, .instructions = &.{} };
+    } else null;
+    return .{
+        .status = made.status,
+        .dir = try a.dupe(u8, made.dir),
+        .alone = made.alone,
+        .programs = try dupeStrings(a, made.programs),
+        .started = try dupeStrings(a, made.started),
+        .modules = try dupeStrings(a, made.modules),
+        .plan = plan,
+        .times = made.times,
+    };
+}
+
+fn appendStopped(a: A, to: *ArrayList(report.Where), from: []const report.Where) !void {
+    try to.ensureUnusedCapacity(a, from.len);
+    for (from) |at| to.appendAssumeCapacity(.{ .file = try a.dupe(u8, at.file), .line = at.line });
 }
 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
@@ -2394,9 +2511,7 @@ pub fn make(
     }
     var map: ?ProfileMap = null;
     var inventory: native.Inventory = .{ .a = if (build_options.result) |result| result.a else a };
-    var explanation = native.Explanation{ .filter = build_options.explain_only orelse "" };
     var optimization = Optimization{
-        .explanation = if (build_options.explain != null) &explanation else null,
         .freeze = build_options.freeze,
         .function = if (build_options.result) |result| result.function else null,
         .inventory = if (build_options.result != null) &inventory else build_options.inventory,
@@ -2649,7 +2764,7 @@ pub fn make(
     {
         return error.InvalidTarget;
     }
-    if (build_options.explain != null and (asked != 1 or entries.len != 0)) {
+    if (build_options.explain != null and (bins.items.len != 1 or entries.len != 0 or build_options.tests)) {
         try messages.writeAll("An explanation describes one program. Select it with --bin NAME.\n");
         return .{ .status = 1, .library = loaded_package.library };
     }
@@ -2669,11 +2784,24 @@ pub fn make(
     var status = if (loaded_package.report.starts()) 0 else loaded_package.report.status();
     var stopped: ArrayList(report.Where) = .empty;
     var linked = false;
-    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = loaded_package.judged };
+    var shelf_arena: Arena = .init(scratchBacking());
+    defer shelf_arena.deinit();
+    var shelf: instances.Shelf = .{
+        .a = shelf_arena.allocator(),
+        .io = io,
+        .home = home,
+        .own = loaded_package.judged,
+        .share = bins.items.len + entries.len > 1,
+    };
     for (bins.items, 0..) |unit_index, bin_index| {
         if (build_options.each and !clean[unit_index]) continue;
-        const own = loaded_package.package.plan.units[unit_index].target;
-        const name = if (loaded_package.package.plan.units[unit_index].harness) try testsOf(a, own) else own.name;
+        var target_arena: Arena = .init(scratchBacking());
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const unit = loaded_package.package.plan.units[unit_index];
+        const own = unit.target;
+        const root_crate = loaded_package.package.plan.built[unit_index].?;
+        const name = if (unit.harness) try testsOf(target_a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps)
             .{
                 .limits = build_options.limits,
@@ -2688,12 +2816,12 @@ pub fn make(
         else
             (if (bin_index < asked) build_options.output else null) orelse blk: {
                 // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
-                const place = if (loaded_package.package.plan.units[unit_index].harness)
-                    try fs.path.join(a, &.{ "deps", name })
+                const place = if (unit.harness)
+                    try fs.path.join(target_a, &.{ "deps", name })
                 else
                     name;
                 break :blk try placeFor(
-                    a,
+                    target_a,
                     io,
                     loaded_package.dir,
                     try @import("../rust/package/units.zig").program(a, loaded_package.dir, place, target.triple()),
@@ -2705,7 +2833,9 @@ pub fn make(
             .goal = build_options.goal,
             .select = if (built.unread) null else build_options.select,
         };
+        var explanation = native.Explanation{ .filter = build_options.explain_only orelse "" };
         var settings = optimization;
+        if (build_options.explain != null) settings.explanation = &explanation;
         const collect = (build_options.tests or build_options.sample_run) and
             target == .aarch64_macos and
             build_options.goal != .size and
@@ -2714,26 +2844,31 @@ pub fn make(
             build_options.output == null;
         if (collect) settings.map = &dest.sampler_map;
         settings.opportunistic = collect;
+        const private_crate: ?u32 = if (unit.harness or own.kind != .lib) @backingInt(root_crate.options.id) else null;
+        var target_stopped: ArrayList(report.Where) = .empty;
         const checked_program = try checkedProgram(
-            a,
+            target_a,
             io,
             home,
             target,
             loaded_package.db,
-            loaded_package.package.plan.built[unit_index].?,
+            root_crate,
             workers,
             messages,
-            &stopped,
+            &target_stopped,
             &shelf,
             policy,
             bin_index >= asked,
             settings,
             null,
             if (build_options.tests and bin_index < asked and build_options.output == null) &dest else null,
+            private_crate,
         ) orelse {
+            try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
             continue;
         };
+        try appendStopped(a, &stopped, target_stopped.items);
         linked = linked or checked_program.linked;
         times.lower += checked_program.lower_ns;
         times.native += checked_program.native_ns;
@@ -2754,14 +2889,14 @@ pub fn make(
             dest.owners = checked_program.product.module.functions.items.len;
             if (map) |profile| {
                 // Use the bytes just installed. Another build may replace the file.
-                const bytes = try image.install(a, io, out, checked_program.product.entry, name);
-                defer a.free(bytes);
-                const data = try profileMap(a, profile.template, image, bytes, dest.owners);
+                const bytes = try image.install(target_a, io, out, checked_program.product.entry, name);
+                defer target_a.free(bytes);
+                const data = try profileMap(target_a, profile.template, image, bytes, dest.owners);
                 writeSideFile(io, profile.file, data) catch |err| {
-                    try notDone(a, messages, "write", profile.file, err);
+                    try notDone(target_a, messages, "write", profile.file, err);
                     return .{ .status = 2, .library = loaded_package.library };
                 };
-            } else dest.write(a, io, image, checked_program.product.entry) catch |err| {
+            } else dest.write(target_a, io, image, checked_program.product.entry) catch |err| {
                 const origin = failed orelse return err;
                 try messages.print("not built: `{s}`: {t} {s}: {s}\n", .{
                     name,
@@ -2774,16 +2909,16 @@ pub fn make(
             };
         }
         if (build_options.explain) |file| writeSideFile(io, file, explanation.bytes) catch |err| {
-            try notDone(a, messages, "write", file, err);
+            try notDone(target_a, messages, "write", file, err);
             return .{ .status = 2, .library = loaded_package.library };
         };
         if (build_options.tests) {
             try passed.note(
-                a,
+                target_a,
                 io,
                 out,
                 checked_program.tests,
-                if (bin_index < asked) loaded_package.package.plan.built[unit_index].?.cases else null,
+                if (bin_index < asked) root_crate.cases else null,
             );
         }
         times.write += now() - start;
@@ -2791,10 +2926,14 @@ pub fn make(
     }
     var modules: ArrayList(S) = .empty;
     for (entries) |d| {
+        var target_arena: Arena = .init(scratchBacking());
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
         const root = loaded_package.db.crates.unkept[d.crate];
-        const name = try fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        const name = try fmt.allocPrint(target_a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        var target_stopped: ArrayList(report.Where) = .empty;
         const checked_program = try checkedProgram(
-            a,
+            target_a,
             io,
             home,
             target,
@@ -2802,29 +2941,32 @@ pub fn make(
             root,
             workers,
             messages,
-            &stopped,
+            &target_stopped,
             &shelf,
             null,
             false,
             .{ .goal = build_options.goal, .inventory = build_options.inventory },
             d,
             null,
+            null,
         ) orelse {
+            try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
             continue;
         };
+        try appendStopped(a, &stopped, target_stopped.items);
         times.lower += checked_program.lower_ns;
         times.native += checked_program.native_ns;
         const start = now();
         const out = build_options.output orelse
             try placeFor(
-                a,
+                target_a,
                 io,
                 loaded_package.dir,
                 try fmt.allocPrint(a, "{s}/target/blaze/{s}.dylib", .{ loaded_package.dir, name }),
             );
         try checked_program.image.?.writeLibrary(
-            a,
+            target_a,
             io,
             out,
             checked_program.product.loads.?.functions,
@@ -2957,7 +3099,7 @@ fn ownLibrary(u: *const project.Unit, dir: S) bool {
 
 /// The `#[blaze::module]` functions of the package's own libraries, or the one with this name.
 fn moduleEntries(a: A, db: *session.Database, p: *const project.Package, dir: S, only: ?S) ![]const Def {
-    var q = db.worker(a, 0);
+    var q = db.worker(db.a, 0);
     var out: ArrayList(Def) = .empty;
     for (p.roots) |i| {
         const u = p.plan.units[i];
@@ -3055,6 +3197,7 @@ pub fn program(
         .{ .goal = .build },
         null,
         null,
+        null,
     );
 }
 
@@ -3082,6 +3225,7 @@ fn checkedProgram(
     optimization: Optimization,
     entry: ?Def,
     dest: ?*TestOutput,
+    private_crate: ?u32,
 ) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
@@ -3117,7 +3261,7 @@ fn checkedProgram(
         );
         return null;
     }
-    var queries = db.worker(a, 0);
+    var queries = db.worker(db.a, 0);
     if (target != .x86_64_windows) {
         for (linked.crates) |c| {
             try @import("../rust/mono/linked.zig").named(
@@ -3130,18 +3274,24 @@ fn checkedProgram(
         }
     }
     const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
-    const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    var open_place = if (shelf) |s|
+        try s.open(a, scratchBacking(), db, root, &product, .{ .pool = workers }, private_crate)
+    else
+        null;
+    errdefer if (open_place) |p| p.kept.close();
     const early = dest != null and
-        place != null and
+        open_place != null and
         !external and
         policy == null and
         optimization.inventory == null and
         root.harness != Def.none;
     if (early) {
-        if (place.?.kept.proof) |proof| {
+        if (open_place.?.kept.proof) |proof| {
             const prepared = now();
             if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
-                try instances.Shelf.close(place.?, a, false);
+                const p = open_place.?;
+                open_place = null;
+                try instances.Shelf.close(p, a, false);
                 if (timing()) {
                     debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{
                         (prepared - start) / 1000,
@@ -3159,20 +3309,23 @@ fn checkedProgram(
             }
         }
     }
-    if (place) |p| product.kept = try p.kept.keeper();
+    if (open_place) |p| product.kept = try p.kept.keeper();
     const prepared = now();
     const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
     const lowered_code = now();
     product.kept = null;
-    if (early and refused == null) place.?.kept.watch(product.owners);
-    // The program is made in any case, so this only costs the next build time.
-    if (place) |p| {
-        instances.Shelf.close(p, a, refused == null) catch |err|
+    if (early and refused == null) open_place.?.kept.watch(product.owners);
+    const early_proof: ?reuse.Key = if (open_place) |p| blk: {
+        open_place = null;
+        instances.Shelf.close(p, a, refused == null) catch |err| {
+            if (err == error.OutOfMemory) return err;
             try diagnostics.print(
                 "the next build makes the functions of `{s}` again, because their file is not written: {t}\n",
                 .{ root.options.name, err },
             );
-    }
+        };
+        break :blk if (early) p.kept.proof else null;
+    } else null;
     if (refused) |err| {
         if (entry != null or optimization.function != null) {
             try diagnostics.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
@@ -3233,7 +3386,7 @@ fn checkedProgram(
     else
         try sampleProgram(a, &queries, &product, target);
     const symbols = measured.symbols;
-    if (if (early) place.?.kept.proof else null) |proof| {
+    if (early_proof) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module);
     } else if (dest) |d| {
         if (!external and
@@ -3462,7 +3615,7 @@ fn missing(
         "not built: `{s}` cannot be built yet. Of the functions found so far, {d} compile and these {d} do not; what those call is not known\n",
         .{ root.options.name, coverage.done.items.len, coverage.failures.items.len },
     );
-    var q = db.worker(a, 0);
+    var q = db.worker(db.a, 0);
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
@@ -7307,4 +7460,233 @@ test "rust.host two worktrees share native pack slots while keeping CARGO_MANIFE
     try t.expectEqual(1, broken_b.status);
     try t.expect(std.mem.find(u8, out.written(), "src/lib.rs") != null);
     try t.expect(std.mem.find(u8, out.written(), "wt-a") == null);
+}
+
+test "project.commands multi-target test and build release target arenas and preserve run modes" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (os_fast.envVar("BLAZE_STD") == null) return error.SkipZigTest;
+    defer @import("../rust/flow/drops/audit.zig").allow(.states);
+    const t = testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{ "app/src/bin", "app/tests" }) |path_name| try tmp.dir.createDirPath(t.io, path_name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\version = "1.0.0"
+        \\edition = "2024"
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
+        \\pub fn mix(seed: u64) -> u64 {
+        \\    let mut v = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        \\    v ^= v >> 17;
+        \\    v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        \\}
+        \\#[test]
+        \\fn lib_unit() {
+        \\    assert_ne!(mix(1), mix(2));
+        \\}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/bin/helper.rs", .data =
+        \\fn main() {
+        \\    println!("helper:{}", app::mix(7));
+        \\}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/bin/other.rs", .data =
+        \\fn main() {
+        \\    println!("other:{}", app::mix(9));
+        \\}
+    });
+    for (0..6) |i| {
+        const sub = try fmt.allocPrint(a, "app/tests/t{d}.rs", .{i});
+        const body = if (i == 0)
+            \\use std::process::Command;
+            \\#[test]
+            \\fn t0_runs_helper_and_tmpdir() {
+            \\    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+            \\    std::fs::write(tmp.join("ok.txt"), "yes").unwrap();
+            \\    assert_eq!(std::fs::read_to_string(tmp.join("ok.txt")).unwrap(), "yes");
+            \\    let out = Command::new(env!("CARGO_BIN_EXE_helper")).output().unwrap();
+            \\    assert!(out.status.success());
+            \\    assert!(String::from_utf8(out.stdout).unwrap().starts_with("helper:"));
+            \\}
+        else
+            try fmt.allocPrint(
+                a,
+                \\#[test]
+                \\fn t{d}_uses_lib_and_tmpdir() {{
+                \\    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+                \\    std::fs::write(tmp.join("n.txt"), "{d}").unwrap();
+                \\    assert_ne!(app::mix({d}), 0);
+                \\}}
+            ,
+                .{ i, i, i + 10 },
+            );
+        try tmp.dir.writeFile(t.io, .{ .sub_path = sub, .data = body });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    var driver: Persistent = try .init(t.io);
+    defer driver.deinit();
+    try driver.loadTestLibrary(dir);
+    driver.enter();
+    defer driver.exit();
+
+    // Persistent session: runTests with --list, --inventory, --why, stays=true, then repeat in the same session.
+    var list_events: Io.Writer.Allocating = .init(a);
+    var list_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n{s}\n", .{ list_out.written(), list_events.written() });
+    try t.expectEqual(0, try runTests(
+        t.io,
+        .{ .build = .{ .dir = dir, .stays = true }, .list = true, .events = &list_events.writer, .quiet = true },
+        &.{},
+        &list_out.writer,
+    ));
+    try t.expectEqual(7, std.mem.count(u8, list_events.written(), "\"listed\""));
+    try t.expect(std.mem.find(u8, list_events.written(), "\"complete\":true") != null);
+
+    var run_events: Io.Writer.Allocating = .init(a);
+    var run_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n{s}\n", .{ run_out.written(), run_events.written() });
+    try t.expectEqual(0, try runTests(
+        t.io,
+        .{ .build = .{ .dir = dir, .stays = true }, .why = true, .events = &run_events.writer, .quiet = true },
+        &.{},
+        &run_out.writer,
+    ));
+    try t.expectEqual(7, std.mem.count(u8, run_events.written(), "\"outcome\":\"ok\""));
+
+    // Second runTests in the same persistent session confirms the shared library survived `build_arena.deinit()`.
+    var rerun_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n", .{rerun_out.written()});
+    try t.expectEqual(0, try runTests(
+        t.io,
+        .{ .build = .{ .dir = dir, .stays = true }, .rerun = true, .quiet = true },
+        &.{},
+        &rerun_out.writer,
+    ));
+
+    // Multi-binary build and --explain on a single binary both succeed.
+    var build_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n", .{build_out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = dir, .stays = true }, &build_out.writer));
+    try t.expect(std.mem.find(u8, build_out.written(), "helper") != null);
+    try t.expect(std.mem.find(u8, build_out.written(), "other") != null);
+
+    const explain_path = try fs.path.join(a, &.{ dir, "explain.txt" });
+    var explain_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n", .{explain_out.written()});
+    try t.expectEqual(
+        0,
+        try build(
+            t.io,
+            .{ .dir = dir, .bin = "helper", .explain = explain_path, .explain_only = "main", .stays = true },
+            &explain_out.writer,
+        ),
+    );
+    try t.expect((try Io.Dir.cwd().statFile(t.io, explain_path, .{})).size > 0);
+
+    // Per-target arenas keep compilation output out of `make()`'s outer arena across targets.
+    var single_arena: Arena = .init(t.allocator);
+    defer single_arena.deinit();
+    var multi_arena: Arena = .init(t.allocator);
+    defer multi_arena.deinit();
+    var m1_out: Io.Writer.Allocating = .init(a);
+    var m6_out: Io.Writer.Allocating = .init(a);
+    const one_made = try make(
+        single_arena.allocator(),
+        t.io,
+        dir,
+        testLibrary(),
+        .{ .dir = dir, .tests = true, .bin = "t1", .target = Target.host.? },
+        driver.lease.pool,
+        &m1_out.writer,
+    );
+    try t.expectEqual(0, one_made.status);
+    try t.expectEqual(1, one_made.programs.len);
+    const six_made = try make(
+        multi_arena.allocator(),
+        t.io,
+        dir,
+        testLibrary(),
+        .{ .dir = dir, .tests = true, .target = Target.host.? },
+        driver.lease.pool,
+        &m6_out.writer,
+    );
+    try t.expectEqual(0, six_made.status);
+    try t.expectEqual(9, six_made.programs.len);
+    // Without per-target arenas, compiling 9 test binaries + helper in outer `a` would grow it by many MiB.
+    try t.expect(multi_arena.capacity() < single_arena.capacity() + (16 << 20));
+}
+
+test "project.commands detachForRun shares package metadata across units and releases source arena" {
+    const t = testing;
+    const TargetMeta = @FieldType(project.Unit, "target");
+    const unit_count = 24;
+    var run_arena: Arena = .init(t.allocator);
+    defer run_arena.deinit();
+    const detached = blk: {
+        var build_arena: Arena = .init(t.allocator);
+        defer build_arena.deinit();
+        const build_a = build_arena.allocator();
+        const targets = try build_a.alloc(TargetMeta, unit_count);
+        for (targets, 0..) |*dst, i| {
+            dst.* = .{
+                .name = try fmt.allocPrint(build_a, "t{d}", .{i}),
+                .path = "",
+                .kind = .@"test",
+                .tests = if (i == 0) .own else .harness,
+            };
+        }
+        const units = try build_a.alloc(project.Unit, unit_count);
+        for (units, 0..) |*u, i| {
+            u.* = .{
+                .package = .{
+                    .name = "pkg",
+                    .version = "0.1.0",
+                    .dir = try build_a.dupe(u8, "/tmp/pkg"),
+                    .targets = targets,
+                    .env = &.{.{ .name = "KEY", .value = "VAL" }},
+                    .test_writes = .{ .root = "/tmp/pkg", .paths = &.{"/tmp/pkg/out"}, .project = false },
+                },
+                .target = targets[i],
+                .crate_name = "",
+                .root = "",
+                .edition = .rust2024,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = false,
+                .harness = true,
+            };
+        }
+        const made: Made = .{
+            .status = 0,
+            .dir = try build_a.dupe(u8, "/tmp/pkg"),
+            .programs = &.{"/tmp/pkg/target/blaze/deps/t1-test-tests"},
+            .started = &.{"/tmp/pkg/target/blaze/helper"},
+            .plan = .{ .units = units, .needed = &.{}, .built = &.{}, .ns = &.{}, .instructions = &.{} },
+        };
+        break :blk try detachForRun(run_arena.allocator(), made);
+    };
+    const plan = detached.plan.?;
+    try t.expectEqual(unit_count, plan.units.len);
+    for (plan.units[1..]) |u| {
+        // Every unit in the same package shares the deduplicated target and env slices.
+        try t.expectEqual(plan.units[0].package.targets.ptr, u.package.targets.ptr);
+        try t.expectEqual(plan.units[0].package.env.ptr, u.package.env.ptr);
+        try t.expectEqual(plan.units[0].package.test_writes.paths.ptr, u.package.test_writes.paths.ptr);
+    }
+    try t.expectEqualStrings("KEY", plan.units[0].package.env[0].name);
+    try t.expectEqualStrings("VAL", plan.units[0].package.env[0].value);
+    const own = try ownHarnesses(run_arena.allocator(), plan.units, "/tmp/pkg");
+    try t.expectEqual(1, own.len);
+    try t.expectEqualStrings("t0", own[0]);
 }
