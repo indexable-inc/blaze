@@ -76,6 +76,10 @@ const Lines = struct {
     }
 };
 
+/// What `git diff` shows around a change, unless the file ends there.
+const context_lines = 3;
+const no_newline = "\\ No newline at end of file\n";
+
 /// A file that a patch changes: `old` is what is left of its text, and `new` is what the patch made of the rest.
 const Change = struct {
     path: S,
@@ -97,7 +101,8 @@ const Change = struct {
     }
 
     /// Applies one hunk, whose head goes on with `head` after `@@ -`. Its counts say where it ends. Both files must
-    /// have it where the head says: git looks for the place from the number in the new file.
+    /// have it where the head says: git looks for the place from the number in the new file. It has the lines around
+    /// its change that `git diff` gives it. With fewer, git can refuse it or put it elsewhere.
     fn hunk(self: *Change, a: A, lines: *Lines, head: S) !void {
         const old_range, const after = mem.cut(u8, head, " +") orelse return error.BadPatch;
         const new_range, _ = mem.cut(u8, after, " @@") orelse return error.BadPatch;
@@ -106,19 +111,26 @@ const Change = struct {
         if (old_before < self.old.taken) return self.unfit();
         while (self.old.taken < old_before) try self.append(a, self.old.next() orelse return self.unfit());
         if (self.made != new_before) return self.unfit();
+        const first = old_before == 0 and new_before == 0;
         var changes = false;
-        var last: u8 = ' ';
+        // The unchanged lines before the first change, then those after the last.
+        var around: u32 = 0;
         while (old_left != 0 or new_left != 0) {
             const line = lines.next() orelse return error.BadPatch;
             switch (line[0]) {
                 ' ', '-', '+' => {},
                 else => return error.BadPatch,
             }
-            last = line[0];
-            if (last != ' ') changes = true;
+            if (line[0] == ' ') {
+                around += 1;
+            } else {
+                if (!changes and !first and around < context_lines) return self.unfit();
+                changes = true;
+                around = 0;
+            }
             if (line[0] == '+' and isConflictMarker(line[1..])) return unsupported(self.path, line);
             // The line after this one can say that this one ends its file without a newline.
-            const text = line[1 .. line.len - @intFromBool(lines.nextAfter("\\ ") != null)];
+            const text = line[1 .. line.len - @intFromBool(lines.nextAfter(no_newline) != null)];
             if (line[0] != '+') {
                 if (old_left == 0) return error.BadPatch;
                 old_left -= 1;
@@ -131,8 +143,7 @@ const Change = struct {
             }
         }
         if (!changes) return error.BadPatch;
-        // Git takes a hunk that ends in a change only at the end of the file.
-        if (last != ' ' and self.old.rest.len != 0) return self.unfit();
+        if (self.old.rest.len != 0 and around < context_lines) return self.unfit();
     }
 
     /// How many lines stand before the hunk, and how many it has, which git leaves out if it is one.
@@ -154,13 +165,24 @@ fn isConflictMarker(line: S) bool {
     return line.len - rest.len == 7 and mem.findScalar(u8, "<|=>", line[0]) != null and ascii.isWhitespace(rest[0]);
 }
 
-/// Whether git takes the path of a new file. In an archive another one could lead out of the library's folder.
+/// Whether a new file can have this path. In an archive another one could lead out of the library's folder. Git also
+/// refuses what Windows takes for `.git`, such as `git~1` and `.git.`, so no name has a tilde, a colon or a backslash,
+/// or a dot at its end.
 fn isPath(path: S) bool {
+    if (mem.findAny(u8, path, "~:\\") != null) return false;
     var parts = mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
-        for ([_]S{ "", ".", "..", ".git" }) |refused| if (ascii.eqlIgnoreCase(part, refused)) return false;
+        if (part.len == 0 or part[part.len - 1] == '.' or ascii.eqlIgnoreCase(part, ".git")) return false;
     }
     return true;
+}
+
+/// Whether a file is where the new file `path` needs a folder, or the other way round.
+fn isCovered(files: *const Files, path: S) bool {
+    return for (files.keys()) |there| {
+        const short, const long = if (there.len < path.len) .{ there, path } else .{ path, there };
+        if (long.len > short.len and long[short.len] == '/' and mem.startsWith(u8, long, short)) break true;
+    } else false;
 }
 
 /// Says which change is refused, as a path or as git's lines about it.
@@ -193,11 +215,18 @@ pub fn patch(a: A, files: *Files, text: S) !void {
         var change: Change = .{ .path = path, .old = .{ .rest = file.bytes } };
         const source = if (added) "/dev/null\n" else try mem.concat(a, u8, &.{ "a/", to });
         const both = try mem.concat(a, u8, &.{ "a/", path, " b/", to });
-        if (added == files.contains(path) or !mem.eql(u8, from, source) or !mem.eql(u8, names, both)) {
+        if (added == files.contains(path) or
+            (added and isCovered(files, path)) or
+            !mem.eql(u8, from, source) or
+            !mem.eql(u8, names, both))
+        {
             return change.unfit();
         }
         if (!mem.startsWith(u8, lines.rest, "@@ -")) return error.BadPatch;
-        while (lines.nextAfter("@@ -")) |head| try change.hunk(a, &lines, head);
+        while (lines.nextAfter("@@ -")) |head| change.hunk(a, &lines, head) catch |err| {
+            if (err == error.BadPatch) say("A hunk of {s} is not what its head says: @@ -{s}", .{ path, head });
+            return err;
+        };
         while (change.old.next()) |line| try change.append(a, line);
         try files.put(a, path, .{ .bytes = change.new.items, .executable = file.executable });
     }
@@ -299,15 +328,20 @@ test "release: a patch adds files and changes lines" {
     var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const end = "\\ No newline at end of file\n";
+    const end = no_newline;
+    const ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
     const cases = [_]struct { S, S, S }{
-        .{ "one\ntwo\nthree\nfour\n", "@@ -2,2 +2,3 @@ f\n two\n+new\n three\n", "one\ntwo\nnew\nthree\nfour\n" },
-        .{ "one\ntwo\nthree\n", "@@ -2,2 +2,2 @@\n-two\n+changed\n three\n", "one\nchanged\nthree\n" },
-        .{ "a\nb\nc\n", "@@ -1,2 +1,3 @@\n a\n+x\n b\n@@ -3 +4 @@\n-c\n+d\n", "a\nx\nb\nd\n" },
-        .{ "a\nb\n", "@@ -2,0 +3 @@\n+x\n", "a\nb\nx\n" },
+        .{ ten, "@@ -2,6 +2,7 @@ f\n 2\n 3\n 4\n+new\n 5\n 6\n 7\n", "1\n2\n3\n4\nnew\n5\n6\n7\n8\n9\n10\n" },
+        .{ "one\ntwo\nthree\n", "@@ -1,3 +1,3 @@\n one\n-two\n+changed\n three\n", "one\nchanged\nthree\n" },
+        .{
+            ten,
+            "@@ -1,4 +1,5 @@\n 1\n+x\n 2\n 3\n 4\n@@ -7,4 +8,4 @@\n 7\n 8\n 9\n-10\n+ten\n",
+            "1\nx\n2\n3\n4\n5\n6\n7\n8\n9\nten\n",
+        },
+        .{ "a\nb\n", "@@ -1,2 +1,3 @@\n a\n b\n+x\n", "a\nb\nx\n" },
         .{ "one\ntwo\nthree", "@@ -1,3 +1,2 @@\n-one\n two\n three\n" ++ end, "two\nthree" },
-        .{ "a\nb", "@@ -2 +2 @@\n-b\n" ++ end ++ "+b\n", "a\nb\n" },
-        .{ "a\nb\n", "@@ -2 +2 @@\n-b\n+b\n" ++ end, "a\nb" },
+        .{ "a\nb", "@@ -1,2 +1,2 @@\n a\n-b\n" ++ end ++ "+b\n", "a\nb\n" },
+        .{ "a\nb\n", "@@ -1,2 +1,2 @@\n a\n-b\n+b\n" ++ end, "a\nb" },
         .{ "a\n", "@@ -1 +0,0 @@\n-a\n", "" },
         .{ "-- a/x\n", "@@ -1 +1 @@\n--- a/x\n+++ b/x\n", "++ b/x\n" },
         // These only look like conflict markers.
@@ -331,19 +365,27 @@ test "release: a patch that does not fit, or that its reader cannot carry, is re
     var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const end = "\\ No newline at end of file\n";
+    const end = no_newline;
+    const ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
     const names = "--- a/x\n+++ b/x\n";
     const new = "new file mode 100644\n";
     const cases = [_]struct { S, S, anyerror }{
         // The text around a hunk is not the file's.
         .{ "a\nc\n", names ++ "@@ -1,2 +1 @@\n a\n-b\n", error.PatchDoesNotFit },
         .{ "a\n", names ++ "@@ -3 +3 @@\n-c\n+d\n", error.PatchDoesNotFit },
-        .{ "a\nb\nc\nd\n", names ++ "@@ -2,2 +2,3 @@\n b\n+x\n c\n@@ -1 +5,2 @@\n+y\n d\n", error.PatchDoesNotFit },
-        .{ "a\nb\nc\n", names ++ "@@ -1,2 +1,3 @@\n a\n+x\n b\n@@ -3 +3 @@\n-c\n+d\n", error.PatchDoesNotFit },
-        .{ "a\n", names ++ "@@ -1,0 +3 @@\n+x\n", error.PatchDoesNotFit },
-        // Only at the end of the file can a hunk end in a change.
-        .{ "a\nb\n", names ++ "@@ -1 +1,2 @@\n a\n+x\n", error.PatchDoesNotFit },
-        .{ "a\nb\n", names ++ "@@ -1,0 +2 @@\n+x\n", error.PatchDoesNotFit },
+        .{ "a\nb\n", names ++ "@@ -1,2 +1,3 @@\n a\n+x\n b\n@@ -1 +4,2 @@\n+y\n a\n", error.PatchDoesNotFit },
+        .{
+            ten,
+            names ++ "@@ -1,4 +1,5 @@\n 1\n+x\n 2\n 3\n 4\n@@ -7,4 +7,4 @@\n 7\n 8\n 9\n-10\n+ten\n",
+            error.PatchDoesNotFit,
+        },
+        .{ "a\n", names ++ "@@ -1 +3,2 @@\n a\n+x\n", error.PatchDoesNotFit },
+        // A hunk with fewer lines around it than the file has.
+        .{ ten, names ++ "@@ -3,5 +3,6 @@\n 3\n 4\n+x\n 5\n 6\n 7\n", error.PatchDoesNotFit },
+        .{ ten, names ++ "@@ -2,5 +2,6 @@\n 2\n 3\n 4\n+x\n 5\n 6\n", error.PatchDoesNotFit },
+        .{ "a\n", names ++ "@@ -1,0 +2 @@\n+x\n", error.PatchDoesNotFit },
+        .{ "a\nb\n", names ++ "@@ -1,2 +1,3 @@\n a\n b\n+x\n@@ -2,0 +4 @@\n+y\n", error.PatchDoesNotFit },
+        .{ "a\n", new ++ "--- /dev/null\n+++ b/y\n@@ -0,0 +1 @@\n+x\n@@ -0,0 +2 @@\n+y\n", error.PatchDoesNotFit },
         // The head does not agree with itself or with the file.
         .{ "a\n", "diff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -0,0 +1 @@\n+x\n", error.PatchDoesNotFit },
         .{ "a\n", "diff --git a/y b/y\n--- /dev/null\n+++ b/y\n@@ -0,0 +1 @@\n+x\n", error.PatchDoesNotFit },
@@ -354,11 +396,14 @@ test "release: a patch that does not fit, or that its reader cannot carry, is re
         .{ "a\n", "+++ b/x\n@@ -1 +1 @@\n-a\n+x\n", error.PatchDoesNotFit },
         .{ "a\n", "diff --git a/x b/y\n" ++ names ++ "@@ -1 +1 @@\n-a\n+x\n", error.PatchDoesNotFit },
         // The end of the file is not where the patch says.
-        .{ "a\nb\nc\n", names ++ "@@ -1,2 +1,3 @@\n a\n+x\n" ++ end ++ " b\n", error.PatchDoesNotFit },
+        .{ "a\nb\n", names ++ "@@ -1,2 +1,3 @@\n a\n+x\n" ++ end ++ " b\n", error.PatchDoesNotFit },
         .{ "a\nb\n", names ++ "@@ -1,2 +1 @@\n a\n-b\n" ++ end, error.PatchDoesNotFit },
         .{ "a\nb\n", names ++ "@@ -1,2 +1,3 @@\n+new\n a\n b\n" ++ end, error.PatchDoesNotFit },
         .{ "a\nb", names ++ "@@ -1,2 +1,3 @@\n+new\n a\n b\n", error.PatchDoesNotFit },
-        .{ "a\nb", names ++ "@@ -2 +2,2 @@\n b\n" ++ end ++ "+c\n", error.PatchDoesNotFit },
+        .{ "a\nb", names ++ "@@ -1,2 +1,3 @@\n a\n b\n" ++ end ++ "+c\n", error.PatchDoesNotFit },
+        // One of both would have to be a file and a folder.
+        .{ "a\n", new ++ "--- /dev/null\n+++ b/x/y\n@@ -0,0 +1 @@\n+x\n", error.PatchDoesNotFit },
+        .{ "a\n", new ++ "--- /dev/null\n+++ b/src\n@@ -0,0 +1 @@\n+x\n", error.PatchDoesNotFit },
         // The hunk is not what its head says.
         .{ "a\nb\nc\nd\n", names ++ "@@ -1,4 +1,2 @@\n a\n-b\n", error.BadPatch },
         .{ "a\n", names ++ "@@ -1 +1,2 @@\n a\n+x\n b\n", error.BadPatch },
@@ -370,6 +415,7 @@ test "release: a patch that does not fit, or that its reader cannot carry, is re
         .{ "a\n", names ++ "@@ -1,0_1 +1 @@\n-a\n+x\n", error.BadPatch },
         .{ "a\n", names ++ "@@ -1 ++1 @@\n-a\n+x\n", error.BadPatch },
         .{ "a\n", names ++ "@@ -0 +1 @@\n-a\n+x\n", error.BadPatch },
+        .{ "a\n", names ++ "@@ -1 +1 @@\n-a\n+x\n\\ x\n", error.BadPatch },
         .{ "a\n", names, error.BadPatch },
         .{ "a\n", names ++ "@@ -1 +1 @@\n a\n", error.BadPatch },
         // Changes that this reader would lose.
@@ -385,6 +431,8 @@ test "release: a patch that does not fit, or that its reader cannot carry, is re
         .{ "a\n", new ++ "--- /dev/null\n+++ b/a name\t\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
         .{ "a\n", new ++ "--- /dev/null\n+++ b/../y\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
         .{ "a\n", new ++ "--- /dev/null\n+++ b/z/.GIT/y\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
+        .{ "a\n", new ++ "--- /dev/null\n+++ b/git~1/y\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
+        .{ "a\n", new ++ "--- /dev/null\n+++ b/.git./y\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
         .{ "a\n", names ++ "@@ -1 +1,2 @@\n+<<<<<<< ours\n a\n", error.UnsupportedLibraryPatch },
         .{ "a\n", names ++ "@@ -1 +1,2 @@\n+||||||| base\n a\n", error.UnsupportedLibraryPatch },
         .{ "a\n", names ++ "@@ -1 +1,2 @@\n+=======\n a\n", error.UnsupportedLibraryPatch },
@@ -393,6 +441,7 @@ test "release: a patch that does not fit, or that its reader cannot carry, is re
     for (cases) |case| {
         var files: Files = .empty;
         try files.put(a, "x", .{ .bytes = case[0] });
+        try files.put(a, "src/lib.rs", .{ .bytes = "" });
         const named = mem.startsWith(u8, case[1], "diff --git ");
         const refused = patch(
             a,
