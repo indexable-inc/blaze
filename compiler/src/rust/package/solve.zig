@@ -18,6 +18,8 @@ pub const Inputs = struct {
     together: ?*const m.Together = null,
     /// Set to what an error is about: the packages, and what one wants of the other.
     clash: ?*S = null,
+    /// When to give up.
+    tries: u32 = 1 << 14,
 };
 const State = struct {
     p: m.Package,
@@ -101,6 +103,24 @@ const Solver = struct {
         const to = s.in.clash orelse return err;
         if (to.len == 0) to.* = fmt.allocPrint(s.a, format, args) catch |full| return full;
         return err;
+    }
+
+    /// The pinned version of `name` that a machine with a newer index would choose here instead of `best`.
+    fn lost(s: *const Solver, name: S, req: sv.Req, records: []const Record, best: ?Record) ?S {
+        if (!s.in.lock.only) return null;
+        const selected = s.registry.get(name).?.items;
+        var top: ?sv.Version = if (best) |r| r.version else null;
+        var found: ?S = null;
+        var ids = s.in.lock.registry.keyIterator();
+        pins: while (ids.next()) |id| {
+            if (!eq(id.name, name) or !Lock.unknown(id.version, records)) continue;
+            const version = sv.Version.parse(id.version) catch unreachable;
+            if (!req.matches(version) or (top != null and version.order(top.?) != .gt)) continue;
+            for (selected) |prev| if (prev.v.compatible(version)) continue :pins;
+            top = version;
+            found = id.version;
+        }
+        return found;
     }
 
     fn enqueue(s: *Solver, id: usize) !void {
@@ -313,14 +333,12 @@ const Solver = struct {
             }
             if (best != null or !later) break;
         }
+        if (best == null) if (reuse) |id| return s.domain(id, host);
+        if (s.lost(d.package, req, records, best)) |pin| {
+            const text = "{s} {s} needs {s} {s}, and this machine does not have the {s} that blaze.lock pins";
+            return s.about(error.MissingIndex, text, .{ from.name, from.version, d.package, d.req, pin });
+        }
         const r = best orelse {
-            if (reuse) |id| return s.domain(id, host);
-            if (s.in.lock.only) {
-                if (try s.in.lock.lost(d.package, req, records)) |pin| {
-                    const text = "{s} {s} needs {s} {s}, and this machine does not have the {s} that blaze.lock pins";
-                    return s.about(error.MissingIndex, text, .{ from.name, from.version, d.package, d.req, pin });
-                }
-            }
             for (selected.items) |prev| try s.conflict.append(s.a, prev.id);
             const chosen = try s.a.alloc(S, selected.items.len);
             for (selected.items, chosen) |prev, *text| text.* = s.nodes.items[prev.id].p.version;
@@ -475,14 +493,12 @@ const Solver = struct {
     }
 };
 
-const tries = 1 << 14;
-
 pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
     if (in.roots.len == 0) return error.EmptyWorkspace;
     var decisions: ArrayList(Decision) = .empty;
     // There can be many tries, so each takes the memory of the one before. What the last one answers stays with `a`.
     var one: std.heap.ArenaAllocator = .init(a);
-    for (0..tries) |_| {
+    for (0..in.tries) |_| {
         _ = one.reset(.retain_capacity);
         var s: Solver = .{ .a = one.allocator(), .keep = a, .in = in, .decisions = &decisions };
         // What stopped the last try is not what stops this one.
@@ -495,7 +511,8 @@ pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
         };
     }
     if (in.clash) |to| {
-        to.* = try fmt.allocPrint(a, "no answer in {d} tries, and there are more. The last one: {s}", .{ tries, to.* });
+        const text = "no answer in {d} tries, and there are more. The last one: {s}";
+        to.* = try fmt.allocPrint(a, text, .{ in.tries, to.* });
     }
     return error.ResolutionBudget;
 }
@@ -605,6 +622,11 @@ test "rust.package a conflict goes back to every choice that it depends on" {
         .{ .name = "c", .package = "c" },
         .{ .name = "d", .package = "d" },
     } };
-    const nodes = try resolve(a, Crates{ .a = a, .all = all.items }, .{ .roots = &.{root} });
+    const crates: Crates = .{ .a = a, .all = all.items };
+    const nodes = try resolve(a, crates, .{ .roots = &.{root} });
     try t.expectEqualStrings("1.0.0", nodes[1].pkg.version);
+    var clash: S = "";
+    try t.expectError(error.ResolutionBudget, resolve(a, crates, .{ .roots = &.{root}, .clash = &clash, .tries = 9 }));
+    try t.expectStringStartsWith(clash, "no answer in 9 tries, and there are more. The last one: ");
+    try t.expectStringEndsWith(clash, "which no version chosen for another package is: 1.9.0");
 }

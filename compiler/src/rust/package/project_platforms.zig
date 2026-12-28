@@ -58,12 +58,18 @@ pub fn updateLockFrom(a: A, here: *graph.Cache, online: *graph.Cache, dir: S) !v
         // This machine has its answer, so it gets its lock.
         try run.write(here);
         const why = if (online.clash.len == 0) "" else try mem.concat(a, u8, &.{ ": ", online.clash });
-        const row = "{s}\nnote: could not look for newer versions: {t}{s}";
-        here.note = try fmt.allocPrint(a, row, .{ here.note, err, why });
+        const row = "note: could not look for newer versions: {t}{s}";
+        try note(a, here, run.unknown.items);
+        try note(a, here, try fmt.allocPrint(a, row, .{ err, why }));
         return;
     };
     here.note = online.note;
     here.clash = "";
+}
+
+fn note(a: A, c: *graph.Cache, line: S) !void {
+    if (line.len == 0) return;
+    c.note = if (c.note.len == 0) line else try mem.join(a, "\n", &.{ c.note, line });
 }
 
 const Kind = struct { name: S, testing: bool, all_features: bool };
@@ -179,6 +185,8 @@ const Run = struct {
     /// The registry can know better: a build is left out that newer versions could have an answer for, or the index
     /// here lacks a version that is pinned.
     old: bool = false,
+    /// Notes about those versions.
+    unknown: ArrayList(u8) = .empty,
     /// Written by the compiler, about a package whose own project has the lock.
     generated: bool = false,
 
@@ -195,7 +203,11 @@ const Run = struct {
         var pins = saved.registry.keyIterator();
         while (pins.next()) |pin| {
             const records = c.headers.get(pin.name) orelse continue;
-            r.old = r.old or try saved.lost(pin.name, try .parse("*"), records) != null;
+            if (!Lock.unknown(pin.version, records)) continue;
+            r.old = true;
+            const row = "{s}note: this machine does not know {s} {s}, which blaze.lock had";
+            const end = if (r.unknown.items.len == 0) "" else "\n";
+            try r.unknown.print(a, row, .{ end, pin.name, pin.version });
         }
         // Ends because each round has only pins of the round before, and goes on only with fewer.
         while (true) {
@@ -213,8 +225,7 @@ const Run = struct {
         if (r.generated) return;
         try project_lock.write(r.a, c.io, r.l.root, r.pins.values());
         if (r.gaps.of.count() == 0) return;
-        const left_out = try r.gaps.text(r.a);
-        c.note = if (c.note.len == 0) left_out else try mem.join(r.a, "\n", &.{ c.note, left_out });
+        try note(r.a, c, try r.gaps.text(r.a));
     }
 
     /// Adds the pins of each build as `lock` has it choose.

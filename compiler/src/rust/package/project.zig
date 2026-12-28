@@ -210,6 +210,8 @@ pub const Provider = struct {
     facts: StringHashMapUnmanaged(facts.Package) = .empty,
     /// By folder: the features that this build turns on. Every program of a project gets the same package.
     on: StringHashMapUnmanaged(Names) = .empty,
+    /// By folder: what `package` says of those that this build uses. The solver asks again with each try.
+    built: StringHashMapUnmanaged(m.Package) = .empty,
     opts: m.Options = .own,
     github_dirs: StringHashMapUnmanaged(S) = .empty,
     checkout_specs: StringHashMapUnmanaged(S) = .empty,
@@ -292,6 +294,7 @@ pub const Provider = struct {
 
     fn start(p: *Provider, chosen: []const Member, opts: m.Options) !void {
         p.on = .empty;
+        p.built = .empty;
         p.opts = opts;
         for (p.project.members) |member| {
             const known = p.factsOf(member);
@@ -530,8 +533,11 @@ pub const Provider = struct {
     }
 
     pub fn local(p: *Provider, dir: S) !m.Package {
-        if (p.by_dir.get(dir)) |member| return p.package(member, false);
-        return p.c.local(dir);
+        const member = p.by_dir.get(dir) orelse return p.c.local(dir);
+        if (p.built.get(dir)) |pkg| return pkg;
+        const pkg = try p.package(member, false);
+        try p.built.put(p.a, member.dir, pkg);
+        return pkg;
     }
 
     pub fn prepare(_: *Provider, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
@@ -561,7 +567,9 @@ pub const Provider = struct {
         var lock = try project_lock.preferences(p.a, c.io, place);
         return p.answer(roots, lock) catch |err| {
             // As in the solver, a pin of another platform can be wrong for this one in any way.
-            if (!lock.only or failure.mayPass(err)) return p.advise(err, root);
+            // What the package's own project has in vendor/ is not in the index.
+            const apart = about != null and failure.unfetched(err);
+            if (!lock.only or (failure.mayPass(err) and !apart)) return p.advise(err, root);
             const why = c.clash;
             lock.only = false;
             const free = p.answer(roots, lock);
@@ -576,7 +584,7 @@ pub const Provider = struct {
 
     /// Adds to what `err` is about that `blaze lock` can help, if it can.
     fn advise(p: *Provider, err: anyerror, root: S) anyerror {
-        if (err != error.VersionConflict and err != error.ResolutionBudget and !failure.unfetched(err)) return err;
+        if (!failure.conflict(err) and !failure.unfetched(err)) return err;
         p.c.clash = fmt.allocPrint(p.a, "{s}\nrun blaze lock {s}", .{ p.c.clash, root }) catch |full| return full;
         return err;
     }

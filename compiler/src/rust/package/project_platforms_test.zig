@@ -396,6 +396,20 @@ test "rust.package a build says what the lock lacks" {
     try t.expectError(error.AccessDenied, graph.plan(a, &closed, try f.root(), .own));
 }
 
+test "rust.package a lock is stale if a crate that lies in the project has another version" {
+    var f: Fixture = try .init(&uses_lib);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    try f.crate("lib", "[dependencies]\nfoo='1'\n");
+    try f.crateAt("foo", "1.5.0", "");
+    var c = try f.cache();
+    try updateLock(a, &c, try f.root());
+    try f.tmp.dir.rename("vendor/foo-1.5.0", f.tmp.dir, "vendor/foo-1.6.0", t.io);
+    try f.crateAt("foo", "1.6.0", "");
+    var changed = try f.cache();
+    try t.expectError(error.StaleProjectLock, graph.plan(a, &changed, try f.root(), .own));
+}
+
 test "rust.package a lock is stale also if a version for another platform fails in its own way" {
     var f: Fixture = try .init(&.{
         .{ "project.bl", "uses: (lib: \"1.0.0\", pinner: \"1.0.0\")" },
@@ -439,14 +453,16 @@ test "rust.package an error of the project itself is not a stale lock" {
     var alone = try f.cache();
     const b = try join(a, &.{ try f.root(), "b" });
     try t.expectError(error.UnknownFeature, graph.plan(a, &alone, b, .own));
-    try t.expectEqualStrings("foo 1.2.0 has no feature y", alone.clash);
+    try t.expectEqualStrings(
+        try fmt.allocPrint(a, "foo 1.2.0 has no feature y\nrun blaze lock {s}", .{try f.root()}),
+        alone.clash,
+    );
     for ([_]struct { uses: S, err: anyerror, why: S }{
         .{
             .uses = "uses: (p: (version: \"1.0.0\", features: [\"nope\"]), q: \"1.0.0\")",
             .err = error.UnknownFeature,
-            .why = "p 1.0.0 has no feature nope",
+            .why = try fmt.allocPrint(a, "p 1.0.0 has no feature nope\nrun blaze lock {s}", .{try f.root()}),
         },
-        // Here the registry can have it.
         .{
             .uses = "uses: (p: \"1.0.0\", q: \"1.0.1\")",
             .err = error.VersionConflict,
@@ -768,6 +784,14 @@ test "rust.package a project that the compiler wrote about a package chooses as 
         try t.expect(uses(units, "foo"));
         try t.expect(!uses(units, "nix"));
     }
+    // The crate that the package's project has in vendor/ is not in the index, and not needed.
+    try f.write("ws/project.bl", "uses: (lib: \"1.0.0\")");
+    try f.write("ws/tool/main.bl", "fn main() {}");
+    try f.library("ws/vendor/foo-1.6.0", "foo", "1.6.0", "");
+    var vendored = try known.cache();
+    try updateLock(a, &vendored, try join(a, &.{ try f.root(), "ws" }));
+    var called = try known.cache();
+    try t.expect(uses(try graph.plan(a, &called, try join(a, &.{ try f.root(), "call" }), .own), "foo"));
     // It also uses a project whose crate is not fetched yet. The lock of the first does not hide what helps.
     try f.write("other/project.bl", "uses: (bar: \"1.0.0\")");
     try f.write("other/kit/lib.bl", "pub fn go() { bar::run(); }");
@@ -799,28 +823,69 @@ test "rust.package a project lock is not written while a source is missing" {
 }
 
 test "rust.package a pin that this machine does not have is no stale lock, and blaze lock asks the registry for it" {
-    var f: Fixture = try .init(&uses_lib);
+    for ([_]struct { req: S, here: S, pinned: S }{
+        .{ .req = "1", .here = "1.2.0", .pinned = "1.5.0" },
+        .{ .req = "1.2.0-beta.1", .here = "1.2.0-beta.1", .pinned = "1.2.0-beta.2" },
+    }) |case| {
+        var f: Fixture = try .init(&uses_lib);
+        defer f.deinit();
+        const a = f.arena.allocator();
+        const old: Registry = .{ .f = &f, .place = "p/vendor/old" };
+        const new: Registry = .{ .f = &f, .place = "p/vendor/new" };
+        for ([_]Registry{ old, new }) |r| {
+            try r.publish("lib", "1.0.0", try fmt.allocPrint(a, "[dependencies]\nfoo='{s}'\n", .{case.req}));
+            try r.publish("foo", case.here, "");
+        }
+        try new.publish("foo", case.pinned, "");
+        var other = try new.cache();
+        try updateLock(a, &other, try f.root());
+        const saved = try f.lock();
+        var here = try old.cache();
+        try t.expectError(error.MissingIndex, graph.plan(a, &here, try f.root(), .own));
+        try t.expectEqualStrings(try fmt.allocPrint(
+            a,
+            "lib 1.0.0 needs foo {s}, and this machine does not have the {s} that blaze.lock pins\nrun blaze lock {s}",
+            .{ case.req, case.pinned, try f.root() },
+        ), here.clash);
+        var again = try old.cache();
+        var online = try new.cache();
+        try updateLockFrom(a, &again, &online, try f.root());
+        try t.expectEqualStrings(saved, try f.lock());
+
+        // Without the registry it writes what this machine has, and says what it lacks.
+        const nothing: Registry = .{ .f = &f, .place = "p/vendor/nothing" };
+        var alone = try old.cache();
+        var unreached = try nothing.cache();
+        try updateLockFrom(a, &alone, &unreached, try f.root());
+        try t.expectStringStartsWith(alone.note, try fmt.allocPrint(
+            a,
+            "note: this machine does not know foo {s}, which blaze.lock had\nnote: could not look for newer versions: ",
+            .{case.pinned},
+        ));
+    }
+}
+
+test "rust.package a build does not take the pin of another platform for a newer one that this machine does not have" {
+    var f: Fixture = try .init(&.{
+        .{ "project.bl", "uses: (lib: \"1.0.0\", pinner: \"1.0.0\")" },
+        .{ "main.bl", "#[cfg(windows)] use pinner::run as x; fn main() { lib::run(); }" },
+    });
     defer f.deinit();
     const a = f.arena.allocator();
     const old: Registry = .{ .f = &f, .place = "p/vendor/old" };
     const new: Registry = .{ .f = &f, .place = "p/vendor/new" };
     for ([_]Registry{ old, new }) |r| {
         try r.publish("lib", "1.0.0", "[dependencies]\nfoo='1'\n");
+        try r.publish("pinner", "1.0.0", "[dependencies]\nfoo='=1.2.0'\n");
         try r.publish("foo", "1.2.0", "");
     }
+    try new.publish("foo", "1.4.0", "");
     try new.publish("foo", "1.5.0", "");
     var other = try new.cache();
     try updateLock(a, &other, try f.root());
-    const saved = try f.lock();
+    try t.expect((try f.pins()).contains("foo 1.2.0"));
+    const linux: graph.Options = .{ .host = "x86_64-unknown-linux-gnu", .target = "x86_64-unknown-linux-gnu" };
     var here = try old.cache();
-    try t.expectError(error.MissingIndex, graph.plan(a, &here, try f.root(), .own));
-    try t.expectEqualStrings(try fmt.allocPrint(
-        a,
-        "lib 1.0.0 needs foo 1, and this machine does not have the 1.5.0 that blaze.lock pins\nrun blaze lock {s}",
-        .{try f.root()},
-    ), here.clash);
-    var again = try old.cache();
-    var online = try new.cache();
-    try updateLockFrom(a, &again, &online, try f.root());
-    try t.expectEqualStrings(saved, try f.lock());
+    try t.expectError(error.MissingIndex, graph.plan(a, &here, try f.root(), linux));
+    try t.expect(mem.find(u8, here.clash, "does not have the 1.5.0 that blaze.lock pins") != null);
 }

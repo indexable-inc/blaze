@@ -120,18 +120,13 @@ pub const Lock = struct {
         } else false;
     }
 
-    /// A version of `name` that is pinned and that `req` takes, but that `records` lack.
-    pub fn lost(self: *const Lock, name: S, req: semver.Req, records: []const Record) !?S {
-        var ids = self.registry.keyIterator();
-        pins: while (ids.next()) |id| {
-            if (!mem.eql(u8, id.name, name)) continue;
-            // A pin from Git has its source here.
-            const version = semver.Version.parse(id.version) catch continue;
-            if (!req.matches(version)) continue;
-            for (records) |r| if (mem.eql(u8, r.text, id.version)) continue :pins;
-            return id.version;
-        }
-        return null;
+    /// Whether a pinned `version` is of the registry, but its index here has only `records`. A pin from Git has its
+    /// source there, and a crate that lies in the project has no row in any index.
+    pub fn unknown(version: S, records: []const Record) bool {
+        _ = semver.Version.parse(version) catch return false;
+        return for (records) |r| {
+            if (r.line.len == 0 or mem.eql(u8, r.text, version)) break false;
+        } else true;
     }
 
     pub fn contains(self: *const Lock, name: S, version: S) bool {
