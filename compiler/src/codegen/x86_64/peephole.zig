@@ -715,6 +715,22 @@ fn isPlainRspAlu64(it: *const Inst) bool {
         it.step.c == it.step.rd;
 }
 
+/// True only for 64-bit `cmp [rsp + disp], r64` (`0x39`) or `cmp r64, [rsp + disp]` (`0x3b`).
+fn isPlainRspCmp64(it: *const Inst) bool {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 4) return false;
+    const rex = it.bytes[0];
+    if (rex != 0x48 and rex != 0x4c) return false;
+    if (it.bytes[1] != 0x39 and it.bytes[1] != 0x3b) return false;
+    return it.step.kind == .load and
+        it.step.width == 8 and
+        it.step.base == SP and
+        it.step.index == NO and
+        it.step.rd == NO and
+        it.step.rd2 == NO and
+        it.step.c < 16 and
+        it.step.c != 4;
+}
+
 fn writeAluReg64(it: *Inst, op_rr: u8, dst: u4, src: u4) void {
     const rex: u8 = 0x48 | (@as(u8, src >> 3) << 2) | (dst >> 3);
     it.bytes[0..3].* = .{ rex, op_rr, 0xc0 | (@as(u8, src & 7) << 3) | (dst & 7) };
@@ -1652,9 +1668,11 @@ fn isEpilogueAfterSpAdd(items: []const Inst, incoming: []const u32, sp_add_idx: 
 }
 
 /// Multi-slot straight-line `[rsp + disp]` 64-bit store-to-load forwarding, load-to-load forwarding,
-/// overwritten dead-store elimination, and dead return-slot store elimination before epilogue `add rsp, frame; ret`.
-/// Any non-plain-RSP memory access, SP update, fence, call, or branch conservatively invalidates
-/// tracked slots so aliasing stack pointers or synchronization can never observe stale values.
+/// ALU/CMP stack-operand forwarding, overwritten dead-store elimination, and dead return-slot store
+/// elimination before epilogue `add rsp, frame; ret`.
+/// Conditional jumps (`jcc`) clear pending dead-store candidates (taken targets may read `[rsp+disp]`)
+/// while keeping tracked slot values alive along unmerged fallthrough paths; any merge point,
+/// non-plain-RSP memory store, SP update, fence, call, or non-`jcc` boundary resets all tracked slots.
 fn rspStoreForwardPass(
     items: []Inst,
     landing_pads: []u32,
@@ -1668,6 +1686,12 @@ fn rspStoreForwardPass(
         if (it.dead) continue;
         live_step += 1;
         if (incoming[i] != 0) table.reset();
+        if (it.kind == .jcc) {
+            // Taken target may read `[rsp+disp]`, so prior stores are no longer dead-store
+            // candidates; fallthrough preserves all registers, memory, and `rsp`.
+            table.clearPending();
+            continue;
+        }
         if (it.kind != .normal or isBlockBoundary(it) or isMemorySync(it)) {
             table.reset();
             continue;
@@ -1719,6 +1743,25 @@ fn rspStoreForwardPass(
             }
             table.readPending(it.step.disp);
             table.killReg(dst);
+            continue;
+        }
+        if (isPlainRspCmp64(it)) {
+            const reg: u4 = @intCast(it.step.c);
+            assert(reg != 4);
+            if (!it.pinned) {
+                if (table.lookup(it.step.disp, live_step)) |val| {
+                    if (val == .reg) {
+                        assert(val.reg != 4);
+                        if (it.bytes[1] == 0x39) {
+                            writeAluReg64(it, 0x39, val.reg, reg);
+                        } else {
+                            writeAluReg64(it, 0x39, reg, val.reg);
+                        }
+                        continue;
+                    }
+                }
+            }
+            table.readPending(it.step.disp);
             continue;
         }
         if (it.step.kind == .sp_set and
@@ -4263,6 +4306,195 @@ test "x86 peephole performs multi-slot RSP store-load forwarding with strict ali
                 0xc3,
             }, alu_buf.items);
         }
+    }
+}
+
+test "x86 peephole forwards rsp loads and cmp across jcc fallthrough while preserving pre-jcc stores" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: redundant self-reload deleted and cross-reg reload forwarded across `jcc` fallthrough.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x28);
+        try x86.enc.storeRsp64(&code, a, .rsi, 0x20); // mov [rsp+0x20], rsi
+        try x86.enc.cmpReg64(&code, a, .rdi, .rdx);
+        try x86.enc.jccRel32(&code, a, .ae, 0);
+        const jae_end = code.items.len;
+        try x86.enc.loadRsp64(&code, a, .rsi, 0x20); // redundant -> deleted
+        try x86.enc.loadRsp64(&code, a, .rax, 0x20); // forwarded -> mov rax, rsi
+        try x86.enc.addReg64(&code, a, .rax, .rdi);
+        try x86.enc.addImm64(&code, a, .rsp, 0x28);
+        try x86.enc.ret(&code, a);
+        const cold_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jae_end, cold_off);
+        try x86.enc.loadRsp64(&code, a, .rax, 0x20); // taken target reads [rsp+0x20]
+        try x86.enc.addImm64(&code, a, .rsp, 0x28);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        // Fallthrough reloads (`mov rsi, [rsp+0x20]` = `48 8b 74 24 20`, `mov rax, [rsp+0x20]` = `48 8b 44 24 20`)
+        // are eliminated/forwarded; only the cold target's `mov rax, [rsp+0x20]` remains, and the pre-jcc store stays.
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x8b\x74\x24\x20"));
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x48\x8b\x44\x24\x20"));
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x48\x89\x74\x24\x20"));
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0x28);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(*const fn (u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try testing.expectEqual(@as(u64, 45), run(5, 40, 10)); // fallthrough: 40 + 5
+            try testing.expectEqual(@as(u64, 40), run(10, 40, 10)); // taken: loads [rsp+0x20] = 40
+        }
+    }
+
+    // 2. Positive: `cmp r64, [rsp+disp]` (`0x3b`) and `cmp [rsp+disp], r64` (`0x39`), covering
+    //    both `0x48` (low reg) and `0x4c` (high reg) REX prefixes and zero/disp8 stack offsets across `jcc`.
+    for ([_]struct { mem_on_lhs: bool, high_reg: bool, disp: i32 }{
+        .{ .mem_on_lhs = false, .high_reg = false, .disp = 0x08 },
+        .{ .mem_on_lhs = true, .high_reg = false, .disp = 0x08 },
+        .{ .mem_on_lhs = false, .high_reg = true, .disp = 0x00 },
+        .{ .mem_on_lhs = true, .high_reg = true, .disp = 0x00 },
+    }) |tc| {
+        const cmp_reg: x86.Reg = if (tc.high_reg) .r8 else .rdi;
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x18);
+        try x86.enc.storeRsp64(&code, a, .r9, tc.disp); // mov [rsp+disp], r9
+        try x86.enc.testReg64(&code, a, .rdx, .rdx);
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const jz_end = code.items.len;
+        if (tc.mem_on_lhs) {
+            try x86.enc.cmpMemBase64(&code, a, .rsp, tc.disp, cmp_reg); // cmp [rsp+disp], r -> cmp r9, r
+        } else {
+            try x86.enc.cmpBase64(&code, a, cmp_reg, .rsp, tc.disp); // cmp r, [rsp+disp] -> cmp r, r9
+        }
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.setccReg(&code, a, .b, .rax);
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        const cold_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jz_end, cold_off);
+        try x86.enc.movImm32(&code, a, .rax, 99);
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        const before_len = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        // Memory-operand `cmp` (`[rsp+disp]`) was shortened to 3-byte reg-reg `cmp` (`0x39`), plus `je rel32 -> rel8`.
+        try testing.expect(code.items.len < before_len - 4);
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x39\x7c\x24\x08"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x3b\x7c\x24\x08"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x4c\x39\x04\x24"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x4c\x3b\x04\x24"));
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0x18);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(
+                *const fn (u64, u64, u64, u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                0,
+            );
+            for ([_][2]u64{ .{ 3, 7 }, .{ 7, 7 }, .{ 9, 7 } }) |pair| {
+                const want: u64 = @intFromBool(if (tc.mem_on_lhs) pair[1] < pair[0] else pair[0] < pair[1]);
+                const got = if (tc.high_reg) run(0, 0, 1, 0, pair[0], pair[1]) else run(pair[0], 0, 1, 0, 0, pair[1]);
+                try testing.expectEqual(want, got);
+            }
+            try testing.expectEqual(@as(u64, 99), run(3, 0, 0, 0, 3, 7));
+        }
+    }
+
+    // 3. Negative 1: store before `jcc` is NOT deleted as dead even if overwritten on fallthrough.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x18);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08); // mov [rsp+8], rdi (MUST stay!)
+        try x86.enc.testReg64(&code, a, .rdx, .rdx);
+        try x86.enc.jccRel32(&code, a, .ne, 0);
+        const jne_end = code.items.len;
+        try x86.enc.storeRsp64(&code, a, .rsi, 0x08); // overwrites [rsp+8] on fallthrough
+        try x86.enc.loadRsp64(&code, a, .rax, 0x08);
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        const taken_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jne_end, taken_off);
+        try x86.enc.loadRsp64(&code, a, .rax, 0x08); // reads pre-jcc store!
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x48\x89\x7c\x24\x08"));
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0x18);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(*const fn (u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try testing.expectEqual(@as(u64, 22), run(11, 22, 0)); // fallthrough
+            try testing.expectEqual(@as(u64, 11), run(11, 22, 1)); // taken -> reads [rsp+8] = 11
+        }
+    }
+
+    // 4. Negative 2: fallthrough instruction that is also a jump target (`incoming != 0`) resets table.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.testReg64(&code, a, .rdx, .rdx);
+        try x86.enc.jccRel32(&code, a, .ne, 0);
+        const jmp_merge = code.items.len;
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        try x86.enc.testReg64(&code, a, .rsi, .rsi);
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const jz_cold = code.items.len;
+        const merge_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jmp_merge, merge_off);
+        try x86.enc.loadRsp64(&code, a, .rax, 0x08); // incoming != 0 -> MUST stay load!
+        try x86.enc.ret(&code, a);
+        const cold_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jz_cold, cold_off);
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x48\x8b\x44\x24\x08"));
+    }
+
+    // 5. Negative 3: non-`jcc` boundaries (`jmp`, `ret`) still reset the table.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.testReg64(&code, a, .rsi, .rsi);
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const jz_target = code.items.len;
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        try x86.enc.jmpRel32(&code, a, 0);
+        const jmp_done = code.items.len;
+        const target_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jz_target, target_off);
+        try x86.enc.loadRsp64(&code, a, .rax, 0x08); // preceded by `jmp` (and jump target) -> MUST stay load!
+        try x86.enc.ret(&code, a);
+        const done_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jmp_done, done_off);
+        try x86.enc.movImm32(&code, a, .rax, 1);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x48\x8b\x44\x24\x08"));
     }
 }
 
