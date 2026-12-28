@@ -477,7 +477,7 @@ test "loop_unswitch hoists escaping loop-defined const_u64 to preserve mandatory
 test "loop_unswitch counts the block of an escaping constant in its limit" {
     const a = testing.allocator;
     var most: usize = 0;
-    for (200..240) |unused| {
+    for (0..max_growth_insts) |unused| {
         var b = try ssa.SsaBuilder.init(a, "escape", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
