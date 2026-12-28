@@ -197,8 +197,6 @@ pub const Product = struct {
     archives: []const Archive = &.{},
     /// Dynamic libraries resolved by the linker step for this build.
     linked_dylibs: []const S = &.{},
-    /// True when the build pipeline already resolved per-crate `rustc-link-lib` entries.
-    linked_dylibs_resolved: bool = false,
     /// Set for code that a running program loads, in place of `entry`.
     loads: ?loaded.Module = null,
     entry: ssa.FnId = 0,
