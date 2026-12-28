@@ -14,7 +14,7 @@ const full = std.math.maxInt(u64);
 /// bound.
 const Counted = struct {
     phi: Id,
-    /// The counter, or its low bits when the source counts in a narrower type.
+    /// The counter, or its low/sign-extended bits when the source counts in a narrower type.
     tested: Id,
     mask: u64,
     from: Id,
@@ -24,6 +24,10 @@ const Counted = struct {
     outside: Block,
     /// The test is for the next turn, at the end of this one.
     ahead: bool = false,
+    /// The loop guard is signed (`cmp_lt` / `cmp_le`).
+    signed: bool = false,
+    /// Non-zero when `tested` is `asr(shl(phi, narrow_shift), narrow_shift)` (e.g. 32 for `i32`).
+    narrow_shift: u6 = 0,
 };
 
 /// Before the walk reads the phis of block `h`. Every value from outside of the loop has its range by then.
@@ -39,17 +43,36 @@ pub fn prove(s: *facts.Store, h: Block) !void {
 fn proveCounted(s: *facts.Store, h: Block, l: Counted, because: facts.Because) !bool {
     std.debug.assert(l.step >= 1);
     const from = s.of(l.from);
-    const limit = s.estimate(l.bound, 3).umax;
+    const bound_est = s.estimate(l.bound, 3);
     const overshoot = (l.step - 1) +| @intFromBool(l.inclusive);
-    // The counter is below its bound when `step` is added, so it does not wrap, and it only grows.
-    if (limit > full - overshoot) return false;
-    // A counter above its mask would start again from its low bits.
-    if (l.tested != l.phi and (l.step != 1 or limit > l.mask or from.umax > l.mask)) return false;
+    const limit: u64 = if (l.signed) blk: {
+        // Signed induction requires both start and bound to be non-negative so signed and unsigned order coincide.
+        if (from.smin < 0 or bound_est.smin < 0 or bound_est.smax < 0) return false;
+        const max_pos: u64 = if (l.narrow_shift != 0)
+            (@as(u64, 1) << @intCast(63 - l.narrow_shift)) - 1
+        else
+            @intCast(std.math.maxInt(i64));
+        const lim: u64 = @intCast(bound_est.smax);
+        if (lim > max_pos or overshoot > max_pos - lim) return false;
+        if (from.umax > max_pos) return false;
+        if (l.ahead and l.step > max_pos - from.umax) return false;
+        break :blk lim;
+    } else blk: {
+        const lim = bound_est.umax;
+        // The counter is below its bound when `step` is added, so it does not wrap, and it only grows.
+        if (lim > full - overshoot) return false;
+        // A counter above its mask would start again from its low bits.
+        if (l.tested != l.phi and (l.step != 1 or lim > l.mask or from.umax > l.mask)) return false;
+        break :blk lim;
+    };
     try s.settle(l.phi, .{ .umin = from.umin }, because);
     try s.precede(l.from, l.phi, 0, because);
     if (from.umax > limit) return true;
-    const past = if (l.ahead) @max(from.umax, limit -| 1) else limit +| overshoot;
-    const gap: i128 = if (l.ahead) -1 else overshoot;
+    const past = if (l.ahead)
+        @max(from.umax, if (l.inclusive) limit else limit -| 1)
+    else
+        limit +| overshoot;
+    const gap: i128 = if (l.ahead) (if (l.inclusive) 0 else -1) else overshoot;
     const fixed = l.bound < s.home.len and !s.tree.dominates(h, s.home[l.bound]);
     if (fixed and s.bounded(l.from, l.bound, gap)) try s.precede(l.phi, l.bound, gap, because);
     try s.settle(l.phi, .{ .umin = from.umin, .umax = past }, because);
@@ -151,6 +174,19 @@ fn find(s: *const facts.Store, h: Block) ?Counted {
     return above(s, h) orelse below(s, h);
 }
 
+/// If `id` is `asr(shl(src, sh), sh)` for `1 <= sh <= 63`, returns `{ src, sh }`.
+fn signExtended(s: *const facts.Store, id: Id) ?struct { src: Id, shift: u6 } {
+    const f = s.f;
+    if (id >= f.insts.len) return null;
+    const x = f.insts.get(id);
+    if (x.op != .asr or x.ty != .u64 or x.lhs >= f.insts.len) return null;
+    const by = s.of(x.rhs).single() orelse return null;
+    if (by == 0 or by >= 64) return null;
+    const up = f.insts.get(x.lhs);
+    if (up.op != .shl or up.ty != .u64 or s.of(up.rhs).single() != by) return null;
+    return .{ .src = unwrapCopy(f, up.lhs), .shift = @intCast(by) };
+}
+
 /// The test is at the only way back.
 fn below(s: *const facts.Store, h: Block) ?Counted {
     const f = s.f;
@@ -161,10 +197,28 @@ fn below(s: *const facts.Store, h: Block) ?Counted {
     if (end.op != .branch or end.rhs == end.aux or end.lhs >= f.insts.len) return null;
     const guard = f.insts.get(end.lhs);
     if (guard.op == .cmp_eq or guard.op == .cmp_ne) return until(s, h, last, guard, end);
-    if (guard.op != .cmp_ult or end.rhs != h) return null;
-    const l = counter(s, h, last, guard.lhs, guard.rhs, false) orelse return null;
-    // The first turn is not tested. If `from + step` can wrap, it would go on past zero.
-    return if (s.of(l.from).umax > full - l.step) null else l;
+    if (end.rhs != h) return null;
+    if (guard.op == .cmp_ult or guard.op == .cmp_ule) {
+        var l = counter(s, h, last, guard.lhs, guard.rhs, false) orelse return null;
+        l.inclusive = guard.op == .cmp_ule;
+        // The first turn is not tested. If `from + step` can wrap, it would go on past zero.
+        return if (s.of(l.from).umax > full - l.step) null else l;
+    }
+    if (guard.op == .cmp_lt or guard.op == .cmp_le) {
+        var tested = guard.lhs;
+        var sh: u6 = 0;
+        if (signExtended(s, guard.lhs)) |se| {
+            tested = se.src;
+            sh = se.shift;
+        }
+        var l = counter(s, h, last, tested, guard.rhs, false) orelse return null;
+        l.signed = true;
+        l.inclusive = guard.op == .cmp_le;
+        l.narrow_shift = sh;
+        if (sh != 0) l.mask = (@as(u64, 1) << @intCast(63 - sh)) - 1;
+        return l;
+    }
+    return null;
 }
 
 /// A loop that goes on until its counter is the bound. It gets there if the counter starts below it.
@@ -257,28 +311,37 @@ fn above(s: *const facts.Store, h: Block) ?Counted {
     if (end.op != .branch or end.rhs == end.aux or end.lhs >= f.insts.len) return null;
     const guard = f.insts.get(end.lhs);
     if (guard.op == .cmp_eq or guard.op == .cmp_ne) return until(s, h, null, guard, end);
-    if (guard.op != .cmp_ult and guard.op != .cmp_ule or guard.lhs >= f.insts.len) return null;
-    if (f.predsOf(end.rhs).len != 1) return null;
+    const is_signed = guard.op == .cmp_lt or guard.op == .cmp_le;
+    if (!is_signed and guard.op != .cmp_ult and guard.op != .cmp_ule) return null;
+    if (guard.lhs >= f.insts.len or f.predsOf(end.rhs).len != 1) return null;
     var l: Counted = .{
         .phi = guard.lhs,
         .tested = guard.lhs,
         .mask = full,
         .from = NONE,
         .bound = guard.rhs,
-        .inclusive = guard.op == .cmp_ule,
+        .inclusive = guard.op == .cmp_ule or guard.op == .cmp_le,
         .outside = NONE,
+        .signed = is_signed,
     };
     const tested = f.insts.get(guard.lhs);
-    if (tested.op == .bit_and) {
+    if (!is_signed and tested.op == .bit_and) {
         l.mask = s.of(tested.rhs).single() orelse return null;
         if (l.inclusive or tested.ty != .u64 or l.mask == 0 or l.mask & (l.mask +% 1) != 0) return null;
         l.phi = tested.lhs;
+    } else if (is_signed) {
+        if (signExtended(s, guard.lhs)) |se| {
+            l.phi = se.src;
+            l.narrow_shift = se.shift;
+            l.mask = (@as(u64, 1) << @intCast(63 - se.shift)) - 1;
+        }
     }
     if (l.phi >= f.insts.len) return null;
     const phi = f.insts.get(l.phi);
     if (phi.op != .phi or phi.aux != h or phi.ty != .u64) return null;
     var step_val: u64 = 0;
     var saw_back = false;
+    const narrow_low_mask: u64 = if (l.narrow_shift != 0) @as(u64, full) >> l.narrow_shift else full;
     for (f.phiArgsOf(l.phi)) |arg| {
         if (s.tree.rpo_num[arg.block] == NONE) return null;
         if (!s.tree.dominates(h, arg.block)) {
@@ -290,9 +353,27 @@ fn above(s: *const facts.Store, h: Block) ?Counted {
         saw_back = true;
         // Only where the test let the counter in.
         if (!s.tree.dominates(end.rhs, arg.block) or arg.value >= f.insts.len) return null;
-        const next = f.insts.get(arg.value);
+        var next_id = unwrapCopy(f, arg.value);
+        if (l.narrow_shift != 0 and next_id < f.insts.len) {
+            const nx = f.insts.get(next_id);
+            if (nx.op == .bit_and and nx.ty == .u64) {
+                if (s.of(nx.rhs).single() == narrow_low_mask) {
+                    next_id = unwrapCopy(f, nx.lhs);
+                } else if (s.of(nx.lhs).single() == narrow_low_mask) {
+                    next_id = unwrapCopy(f, nx.rhs);
+                }
+            }
+        }
+        const next = f.insts.get(next_id);
         if (next.op != .add or next.ty != .u64) return null;
-        const by = if (next.lhs == l.tested) next.rhs else if (next.rhs == l.tested) next.lhs else return null;
+        const n_lhs = unwrapCopy(f, next.lhs);
+        const n_rhs = unwrapCopy(f, next.rhs);
+        const by = if (n_lhs == l.tested or (l.narrow_shift != 0 and n_lhs == l.phi))
+            next.rhs
+        else if (n_rhs == l.tested or (l.narrow_shift != 0 and n_rhs == l.phi))
+            next.lhs
+        else
+            return null;
         // The test is one where it let the counter in.
         const c: u64 = if (by == end.lhs) 1 else (s.of(by).single() orelse return null);
         if (c == 0) return null;
@@ -323,9 +404,64 @@ fn proveBoundedPhis(s: *facts.Store, h: Block, counted_phi: Id, because: facts.B
     const ops = f.insts.items(.op);
     var phi = b.inst_start + 1;
     while (ops[phi] == .phi) : (phi += 1) {
-        if (phi == counted_phi or f.insts.items(.ty)[phi] != .u64) continue;
-        try proveBoundedPhi(s, h, phi, because);
+        if (phi == counted_phi) continue;
+        const ty = f.insts.items(.ty)[phi];
+        if (ty == .u64) {
+            try proveBoundedPhi(s, h, phi, because);
+        } else if (ty == .ptr) {
+            try proveBoundedPtrPhi(s, h, phi, because);
+        }
     }
+}
+
+/// Proves non-null / lower-bound invariance for pointer-stepping header phis (`ptr = phi(from, gep(ptr, c, stride))`)
+/// guarded by `ptr < bound` before each step so the pointer cannot wrap across 0.
+fn proveBoundedPtrPhi(s: *facts.Store, h: Block, phi: Id, because: facts.Because) !void {
+    const f = s.f;
+    var from: Id = NONE;
+    var max_step: u64 = 0;
+    var updates: [16]Block = undefined;
+    var n_updates: usize = 0;
+    for (f.phiArgsOf(phi)) |arg| {
+        if (s.tree.rpo_num[arg.block] == NONE) return;
+        if (!s.tree.dominates(h, arg.block)) {
+            if (from != NONE) return;
+            from = arg.value;
+            continue;
+        }
+        const val = unwrapCopy(f, arg.value);
+        if (val == phi) continue;
+        if (val >= f.insts.len) return;
+        const x = f.insts.get(val);
+        const step_bytes: u64 = if (x.op == .gep and unwrapCopy(f, x.lhs) == phi) blk: {
+            const c = s.of(x.rhs).single() orelse return;
+            const prod = @as(u128, c) * x.aux;
+            if (prod == 0 or prod > full) return;
+            break :blk @intCast(prod);
+        } else if (x.op == .add and unwrapCopy(f, x.lhs) == phi) blk: {
+            const c = s.of(x.rhs).single() orelse return;
+            if (c == 0) return;
+            break :blk c;
+        } else return;
+        if (n_updates >= updates.len) return;
+        updates[n_updates] = arg.block;
+        n_updates += 1;
+        max_step = @max(max_step, step_bytes);
+    }
+    if (from == NONE or n_updates == 0) return;
+    const from_r = s.of(from);
+    if (from_r.umin == 0) return;
+    // Check that every advancing backedge is guarded by `phi < bound` with `bound` unable to let `phi + step` wrap.
+    const end = f.terminator(h);
+    if (end.op != .branch or end.rhs == end.aux or end.lhs >= f.insts.len) return;
+    const guard = f.insts.get(end.lhs);
+    if (guard.op != .cmp_ult or unwrapCopy(f, guard.lhs) != phi) return;
+    if (f.predsOf(end.rhs).len != 1) return;
+    for (updates[0..n_updates]) |blk| if (!s.tree.dominates(end.rhs, blk)) return;
+    const bound_max = s.estimate(guard.rhs, 3).umax;
+    if (max_step > 1 and bound_max > full - (max_step - 1)) return;
+    try s.settle(phi, .{ .umin = from_r.umin }, because);
+    try s.precede(from, phi, 0, because);
 }
 
 const BackUpdate = struct {
