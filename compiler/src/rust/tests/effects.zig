@@ -1,5 +1,7 @@
 const std = @import("std");
 const rust = @import("../mod.zig");
+const effect = @import("../effect.zig");
+const Edition = @import("../ids.zig").Edition;
 const mono = rust.mono;
 const debug = std.debug;
 const heap = std.heap;
@@ -78,7 +80,7 @@ test "rust.ext_effects instances and witnesses" {
 }
 
 test "rust.ext_effects all three-function graphs agree with transitive closure" {
-    const row = @import("../effect.zig");
+    const row = effect;
     const graph = @import("../mono/effects/graph.zig");
     for (0..512) |pattern| {
         var arena = heap.ArenaAllocator.init(testing.allocator);
@@ -107,12 +109,12 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
         const seeds = [_]row.Row{ row.bit(.io), row.bit(.alloc), row.bit(.panic) };
         var local = seeds;
         const actual = try graph.settle(
-            @import("../effect.zig").Row,
+            effect.Row,
             arena.allocator(),
             &starts,
             edges[0..n],
             &local,
-            @import("../effect.zig").cycle,
+            effect.cycle,
         );
         for (0..3) |i| {
             var expected = seeds[i];
@@ -203,7 +205,7 @@ test "rust.ext_effects trust requires one nonempty reason" {
 }
 
 test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
-    const row = @import("../effect.zig");
+    const row = effect;
     const graph = @import("../mono/effects/graph.zig");
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -649,6 +651,83 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
     }
 }
 
+/// Compiles one file whose package has a limit.
+fn packaged(a: mem.Allocator, src: []const u8, out: *mono.Product, edition: Edition, limit: effect.PackageLimit) !void {
+    const file = struct {
+        threadlocal var text: []const u8 = "";
+
+        fn read(_: mem.Allocator, _: []const u8) ![]const u8 {
+            return text;
+        }
+    };
+    file.text = src;
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    const c = try s.add(.{
+        .id = @fromBackingInt(0),
+        .symbols = s.symbols,
+        .edition = edition,
+        .name = "entry",
+        .file = "entry.rs",
+        .read = file.read,
+        .limit = limit,
+    });
+    var db = try s.queries(1);
+    return mono.fromDatabase(a, &db, c, null, out, null);
+}
+
+test "rust.ext_effects the limit of a file or a package leaves what a derive makes to its callers" {
+    const prefix = header ++
+        "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose { fn drop(&mut self); } " ++
+        "#[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] trait Clone { fn clone(&self)->Self; } " ++
+        "#[rustc_builtin_macro] macro Clone($i:item) {} unsafe extern \"C\" { fn leaf()->i32; } struct Deep(i32); " ++
+        // The name in front of `may` is a word, not a path that the crate can take.
+        "mod blaze { pub mod may {} } " ++
+        "impl Clone for Deep { #[blaze::may(alloc, block)] fn clone(&self)->Deep {Deep(unsafe {leaf()})} } ";
+    const by_hand = "impl Clone for S {fn clone(&self)->S {S(self.0.clone())}} ";
+    const calls = "#[blaze::may(alloc, block)] " ++ entry ++ "{S(Deep(1)).clone().0.0}";
+    const refused = "Forbidden effect alloc in clone -> clone -> leaf (limit at ";
+    const bits = effect.bit(.alloc) | effect.bit(.block);
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "#[derive(Clone)] struct S(Deep); " ++ calls, null },
+        // Nobody else gets the exception without a word: not who says that something derived an impl.
+        .{ "struct S(Deep); #[automatically_derived] " ++ by_hand ++ calls, refused },
+        .{
+            "macro_rules! made {($s:ident) => {#[automatically_derived] impl Clone for $s {fn clone(&self)->$s {$s(self.0.clone())}}}} struct S(Deep); made!(S); " ++ calls,
+            refused,
+        },
+        .{
+            "#[derive(Clone)] struct S(Deep); fn twice(s:&S)->S {s.clone().clone()} #[blaze::may(alloc, block)] " ++
+                entry ++
+                "{twice(&S(Deep(1))).0.0}",
+            "Forbidden effect alloc in twice -> clone -> clone -> leaf (limit at ",
+        },
+    }) |case| {
+        for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze }) |edition| {
+            for ([_]effect.PackageLimit{ .{}, .{ .bits = bits, .file = "package.bl", .line = 7 } }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const inner = if (limit.bits == 0) "#![blaze::limit(alloc, block)]\n" else "";
+                var src = try mem.concat(a, u8, &.{ inner, prefix, case[0] });
+                if (edition == .blaze) src = try mem.replaceOwned(u8, a, src, "unsafe {", "unsafe(ffi) {");
+                var out: mono.Product = .{};
+                errdefer debug.print("{s} {d} {s}: {s}\n", .{
+                    @tagName(edition),
+                    limit.bits,
+                    case[0],
+                    out.fault orelse "",
+                });
+                const result = packaged(a, src, &out, edition, limit);
+                if (case[1]) |expected| {
+                    try testing.expectError(error.EffectViolation, result);
+                    try testing.expect(mem.startsWith(u8, out.fault.?, expected));
+                    if (limit.bits != 0) try testing.expect(mem.endsWith(u8, out.fault.?, "package.bl:7)"));
+                } else try result;
+            }
+        }
+    }
+}
+
 test "rust.ext_effects a generic function answers for its walk and not for what its caller gave" {
     const fixture = @import("unwinding.zig");
     const far =
@@ -700,7 +779,6 @@ test "rust.ext_effects a generic function answers for its walk and not for what 
 
 test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
     const graph = @import("../mono/effects/graph.zig");
-    const effect = @import("../effect.zig");
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
