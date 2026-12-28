@@ -77,6 +77,11 @@ const LibraryEdit = struct {
     fn start(self: LibraryEdit, source: S, change: S, changes: [3]S, edit: ?S) !void {
         const a = self.a;
         const io = self.io;
+        // A read-only marker says that blaze installed the library, and its installer loses the executable bits.
+        cwd().access(io, try fs.path.join(a, &.{ source, digest_mark }), .{ .write = true }) catch |err| {
+            if (!builtin.is_test) print("{s} was installed, and may lack its executable bits.\n", .{source});
+            return err;
+        };
         try cwd().createDir(io, self.root, .default_dir);
         _ = try self.git(&.{ "init", "-q" });
         // The library's own attributes could change the bytes that git stages, compares and archives.
@@ -360,8 +365,6 @@ const LibrarySample = struct {
             try self.fill(lib, rust);
             try put(a, self.io, lib, "src", try mem.concat(a, u8, &.{ line, "\n" }));
             try put(a, self.io, lib, digest_mark, digest ++ "\n");
-            const marker = try fs.path.join(a, &.{ lib, digest_mark });
-            try cwd().setFilePermissions(self.io, marker, .fromMode(0o444), .{});
         }
         try put(a, self.io, self.at, "src/store/pins.zig", try fmt.allocPrint(
             a,
@@ -562,4 +565,18 @@ test "release: write-library leaves the pins, patch and cache alone if the reade
         try t.expectEqualStrings(&try libraryDigest(before.text), (try entries.next(sample.io)).?.name);
         try t.expect(try entries.next(sample.io) == null);
     }
+}
+
+test "release: write-library does not start from an installed library, which lacks its executable bits" {
+    const t = testing;
+    const sample: *LibrarySample = try .init();
+    defer sample.deinit();
+    const a = sample.a;
+    _ = try sample.commit("left", .empty);
+    const before = try sample.state();
+    const marker = try fs.path.join(a, &.{ try sample.installed(), digest_mark });
+    try cwd().setFilePermissions(sample.io, marker, .fromMode(0o444), .{});
+    const edit = try sample.edited(try filesFrom(a, &.{.{ "src", "more\n" }}));
+    try t.expectError(error.AccessDenied, sample.write(edit));
+    try sample.expectUnchanged(before);
 }
