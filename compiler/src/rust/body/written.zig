@@ -28,10 +28,33 @@ pub fn stops(q: anytype, d: ids.Def) bool {
     return q.db.crates.inReuseKey()[d.crate].options.edition.isBlaze();
 }
 
-/// Whether they do so in this build. A function of the library can take this from the program it is in.
+/// Whether `d` inherits arithmetic overflow checks from the program that instantiates it.
+pub fn inherits(q: anytype, d: ids.Def) bool {
+    if (comptime !known(@TypeOf(q))) return false;
+    if (d.isMade()) return false;
+    const data = @import("../items/data.zig");
+    const nesting = @import("../nesting.zig");
+    var at = d;
+    var depth: u32 = 0;
+    while (depth < nesting.limit) : (depth += 1) {
+        if (data.hasAttribute(q, at, .rustc_inherit_overflow_checks)) return true;
+        const kind = q.kind(at);
+        if (kind != .closure and kind != .anon_const) return false;
+        at = q.parent(at) orelse return false;
+    }
+    return false;
+}
+
+/// Whether the crate of `d` preserves undefined-behavior checks for the program that instantiates it.
+pub fn preservesUb(q: anytype, d: ids.Def) bool {
+    if (comptime !known(@TypeOf(q))) return false;
+    if (d.isMade()) return false;
+    const root = q.db.crates.inReuseKey()[d.crate].table.root;
+    return @import("../items/data.zig").hasAttribute(q, root, .rustc_preserve_ub_checks);
+}
+
+/// Whether the crate of `d` itself checks `+` and the like in this build.
 pub fn overflows(q: anytype, d: ids.Def) bool {
     if (comptime !known(@TypeOf(q))) return false;
-    return stops(q, d) or
-        q.db.crates.inReuseKey()[d.crate].options.overflow or
-        @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
+    return stops(q, d) or q.db.crates.inReuseKey()[d.crate].options.overflow;
 }

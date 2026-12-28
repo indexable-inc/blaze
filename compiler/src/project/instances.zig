@@ -57,7 +57,13 @@ pub const Shelf = struct {
         h.update(root.options.name);
         h.update(std.mem.asBytes(&@as(u32, @backingInt(root.options.id))));
         h.update(if (product.target) |t| @tagName(t) else "");
-        h.update(&.{ @backingInt(try root.options.panics()), @intFromBool(db.obligations) });
+        const root_overflow = root.options.edition.isBlaze() or root.options.overflow;
+        h.update(&.{
+            @backingInt(try root.options.panics()),
+            @intFromBool(db.obligations),
+            @intFromBool(root_overflow),
+            @intFromBool(root.options.ub_checks),
+        });
         var name: verdicts.Key = undefined;
         h.final(&name);
         h = .init(.{});
@@ -85,6 +91,8 @@ pub const Shelf = struct {
             .panic = try root.options.panics(),
             .code = true,
             .obligations = db.obligations,
+            .overflow = root_overflow,
+            .ub_checks = root.options.ub_checks,
         });
         return .{ .shelf = s, .path = path, .kept = kept, .private_crate = private_crate };
     }

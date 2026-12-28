@@ -23,6 +23,7 @@ const glue = @import("glue.zig");
 const ends = @import("../code/dispatch.zig");
 const layouts = @import("../layout/mod.zig");
 const bodies = @import("../body/stored.zig");
+const written = @import("../body/written.zig");
 pub const Forms = @import("forms.zig").Forms;
 const names = @import("../names/crate.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -469,11 +470,11 @@ pub const Queue = struct {
         },
         // `known` decodes what is in `called`.
         .nothing = &.{
-            "a",                    "ahead",         "arena",     "asks",    "bounds",     "c",     "called_upcasts",
-            "compare",              "const_upcasts", "digests",   "edges",   "evaluating", "forms", "known",
-            "native_loader_import", "nested",        "open",      "opened",  "origins",    "out",   "outside",
-            "pages",                "panic",         "preparing", "program", "q",          "root",  "scratch",
-            "shared",               "ts",            "tupled",    "works",
+            "a",                    "ahead",         "arena",   "asks",      "bounds",     "c",     "called_upcasts",
+            "compare",              "const_upcasts", "digests", "edges",     "evaluating", "forms", "known",
+            "native_loader_import", "nested",        "open",    "opened",    "origins",    "out",   "outside",
+            "overflow",             "pages",         "panic",   "preparing", "program",    "q",     "root",
+            "scratch",              "shared",        "ts",      "tupled",    "ub_checks",  "works",
         },
     };
     comptime {
@@ -531,6 +532,10 @@ pub const Queue = struct {
     validity: code.validity.Known = .{},
 
     panic: @import("../package/cfg.zig").Panic = .abort,
+    /// Whether the program enables inherited overflow checks (`#[rustc_inherit_overflow_checks]`).
+    overflow: bool = false,
+    /// Whether the program enables preserved UB checks (`#![rustc_preserve_ub_checks]`).
+    ub_checks: bool = false,
     /// What becomes of the unwind edges of the body being prepared. `end`: no panic may leave it, and
     /// its cleanups do not run then, as in rustc.
     edges: enum { none, kept, end } = .none,
@@ -1725,6 +1730,30 @@ pub const Queue = struct {
         }
     }
 
+    /// Whether arithmetic in `d` is checked in this queue: always in constant evaluation, or when `d` inherits
+    /// overflow checks and the program enables them.
+    fn checkedGraph(self: *const Queue, d: Def) bool {
+        return self.program != null or (self.overflow and written.inherits(self.q, d));
+    }
+
+    /// Answer for `core::intrinsics::{overflow_checks,ub_checks}` inside `owner`. Constants always enable checks so
+    /// every crate sees one compile-time value; runtime honors crate options and inherited/preserved attributes.
+    pub fn runtimeCheck(self: *const Queue, owner: Def, kind: @FieldType(cfg.Rvalue, "runtime_check")) bool {
+        if (self.program != null) return true;
+        return switch (kind) {
+            .overflow => if (owner.isMade())
+                self.overflow
+            else
+                written.overflows(self.q, owner) or (self.overflow and written.inherits(self.q, owner)),
+            .ub => if (owner.isMade())
+                self.ub_checks
+            else
+                self.q.db.crates.inReuseKey()[owner.crate].options.ub_checks or
+                    (self.ub_checks and written.preservesUb(self.q, owner)),
+            .contracts => false,
+        };
+    }
+
     /// The graph that runs for `key`, and those of the closures in it. One graph serves all arguments,
     /// and `instance.zig` answers what it asks about them. Two things need the arguments earlier: the
     /// members that an `inline for` visits, and whether a type owes something that only the body can pay.
@@ -1737,10 +1766,10 @@ pub const Queue = struct {
         defer q.current = prev;
         q.current = d.owner();
         const checked = try self.checkedBody(d);
-        const in_const = self.program != null;
+        const checked_graph = self.checkedGraph(d);
         const whole: ?*const Family = if (checked.unrolled != 0) null else whole: {
             const prior = q.faults.items.len;
-            const found = graphs.graph(q, d, in_const) catch |err|
+            const found = graphs.graph(q, d, checked_graph) catch |err|
                 return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
             break :whole switch (found.*) {
                 .family => |*f| f,
@@ -1752,7 +1781,7 @@ pub const Queue = struct {
             };
         };
         if (whole) |f| if (!q.db.obligations or !try self.varies(d, checked)) return f;
-        const slot: Narrow = .{ .key = key, .in_const = in_const };
+        const slot: Narrow = .{ .key = key, .in_const = checked_graph };
         const r = q.reads;
         if (self.narrow.get(slot)) |known| {
             self.origins.narrow.met(r, slot);
@@ -1793,7 +1822,7 @@ pub const Queue = struct {
                 }
             }
         }
-        const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
+        const checks = self.checkedGraph(d) or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const output = try self.normalized(try graphs.declared(self.ts, q, d), key.args);
         var children: ArrayList(Body) = .empty;
         const result = flows.family(
@@ -2934,6 +2963,8 @@ pub fn fromDatabase(
         .ts = .{ .global = db.types.global, .local = local },
         .pool = .{ .allocator = a, .module = &out.module },
         .panic = try root.options.panics(),
+        .overflow = root.options.edition.isBlaze() or root.options.overflow,
+        .ub_checks = root.options.ub_checks,
         .root = root,
     };
     out.module.word = queue.ts.word();
@@ -2952,6 +2983,8 @@ pub fn fromDatabase(
             .target = out.target,
             .code = measurement == null or out.compare,
             .obligations = db.obligations,
+            .overflow = queue.overflow,
+            .ub_checks = queue.ub_checks,
         },
         db.types.global.own > 1 and try queue.type_names.clash(a, a, db.crates.inReuseKey()),
     );
