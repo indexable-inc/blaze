@@ -652,7 +652,8 @@ pub fn main(init: process.Init) !u8 {
     if (mem.eql(u8, command, library_name) and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
     } else if (mem.eql(u8, command, "sum") and rest.len == 1) {
-        print("{s}\n", .{try shared.librarySum(a, io, rest[0], pins.library_digest)});
+        var files = try shared.libraryFiles(a, io, rest[0], pins.library_digest);
+        print("{s}\n", .{try shared.librarySum(a, &files)});
     } else if (mem.eql(u8, command, "zig") and rest.len == 1) {
         inline for (pins.zigs) |zig| {
             try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));

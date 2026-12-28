@@ -165,8 +165,8 @@ pub fn libraryDigest(text: S) ![64]u8 {
 /// The archive says which files are executable, and Windows keeps no such bit.
 pub const keeps_executable_bit = builtin.os.tag != .windows;
 
-/// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
-pub fn librarySum(a: A, io: Io, from: S, expected: S) ![64]u8 {
+/// The files of a patched library on this disk.
+pub fn libraryFiles(a: A, io: Io, from: S, expected: S) !Files {
     if (!keeps_executable_bit) return error.NoExecutableBit;
     var files: Files = .empty;
     var dir = try cwd().openDir(io, from, .{ .iterate = true });
@@ -186,7 +186,12 @@ pub fn librarySum(a: A, io: Io, from: S, expected: S) ![64]u8 {
         },
         else => return error.LinkInLibrary,
     };
-    return sha256(try pack(a, &files, library_name));
+    return files;
+}
+
+/// The checksum of the archive that `library` makes of them, without a download.
+pub fn librarySum(a: A, files: *Files) ![64]u8 {
+    return sha256(try pack(a, files, library_name));
 }
 
 pub fn put(a: A, io: Io, to: S, name: S, text: S) !void {
