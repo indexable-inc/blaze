@@ -511,12 +511,8 @@ fn eager(
             false,
         );
         try c.raw.append(c.a, included.file);
-        const source = included.source;
-        var h = std.crypto.hash.Blake3.init(.{});
-        h.update(&c.included);
-        h.update(source);
-        h.final(&c.included);
-        return source;
+        c.unseen(included.source);
+        return included.source;
     }
     if (begin != stop) return error.UnsupportedEagerMacro;
     if (mem.eql(u8, name, "module_path")) return builtin.moduleName(c, c.table.enclosingModule(c.scope(scope)));

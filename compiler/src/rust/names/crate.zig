@@ -186,7 +186,7 @@ pub const Crate = struct {
     bytes: usize = 0,
     /// One of its files has no tree, so what else it seems to lack says nothing.
     lost: bool = false,
-    /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
+    /// Names what macros gave where no buffer shows it: see `unseen`.
     included: [32]u8 = @splat(0),
     /// Files whose very text an `include` macro gave.
     raw: List(Str) = .empty,
@@ -536,6 +536,14 @@ pub const Crate = struct {
 
     pub fn text(c: *const Crate, s: Symbol) Str {
         return c.symbols.get(s);
+    }
+
+    /// Notes `given`, which a macro gave inside another macro's arguments or as the value of an attribute.
+    pub fn unseen(c: *Crate, given: Str) void {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(&c.included);
+        h.update(given);
+        h.final(&c.included);
     }
 
     pub fn langItems(c: *const Crate) []const Item {

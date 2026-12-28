@@ -1157,6 +1157,7 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
             try c.fault(at, .invalid_attribute, name);
             continue;
         }
+        c.unseen(value);
         const sym = try c.intern(value);
         slot.* = sym;
         if (names != null) continue;

@@ -120,7 +120,8 @@ pub const Settings = struct {
     }
 };
 
-/// No key has it, so an answer about the crate must not follow from it. The test below names who may read it.
+/// No key of a stored body or instance has it, so none of those may follow from it. A verdict on the whole crate has
+/// `cfg` in its key. The test below names who may read it.
 pub const Unkeyed = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
 
@@ -235,6 +236,7 @@ test "rust.names only these files read what no key has" {
         .{ .file = "all_tests.zig", .why = "runs this test" },
         .{ .file = "rust/front.zig", .why = "gives it" },
         .{ .file = "project/recheck.zig", .why = "reads the crate again with an edit" },
+        .{ .file = "project/verdicts.zig", .why = "has the configuration in the key of a verdict" },
         .{ .file = "project/archives.zig", .why = "links, and looks for the archives in each build" },
         .{ .file = "rust/world/mod.zig", .why = "shows the configuration to a person" },
         .{ .file = "ladder/reduce.zig", .why = "makes a smaller program of the same configuration" },

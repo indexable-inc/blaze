@@ -15,6 +15,9 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 const mem = std.mem;
+const debug = std.debug;
+const fs = std.fs;
+const heap = std.heap;
 
 pub const Key = [32]u8;
 /// All zero, as in a new file, equals no key.
@@ -110,7 +113,7 @@ pub fn judge(
 ) !check.Report {
     if (own) |o| {
         if (o.edit) |edit| {
-            std.debug.assert(also == null);
+            debug.assert(also == null);
             return check.edited(a, backing, db, roots, team, edit, depth);
         }
     }
@@ -329,11 +332,14 @@ fn keysWith(a: A, plan: *const session.Plan, asked_keys: []const session.Key, at
     team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out }, Hashing.one);
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
         var h = Blake3.init(.{});
-        h.update("crate 4");
+        h.update("crate 5");
         h.update(&at.base);
         if (built) |c| {
             h.update(&asked_keys[i]);
             c.options.hash(&h);
+            // An item that a `cfg` left out has the same tokens as one that counts, and a lint level that `cfg_attr`
+            // gave is in none. `plan.asked` leaves out what a script printed, for the bodies that do not read it.
+            std.hash.autoHashStrat(&h, c.unkeyed.cfg, .DeepRecursive);
             h.update(&.{ @intFromBool(c.quotes), @intFromBool(c.procedural) });
             const faults = c.faults();
             h.update(mem.asBytes(&@as(u64, faults.len)));
@@ -505,14 +511,40 @@ test "rust.check a stored verdict is found again, and a damaged one is not" {
     }
 }
 
+const Unit = @import("../rust/package/mod.zig").Unit;
+
+/// For tests: a build script, and the library that is unit 1 of a plan where the script is unit 0.
+const script_unit: Unit = .{
+    .package = .{ .dir = "dep", .name = "dep", .version = "1.0.0" },
+    .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
+    .crate_name = "build",
+    .root = "build",
+    .edition = .rust2021,
+    .features = &.{},
+    .cfgs = &.{},
+    .env = &.{},
+    .run_env = &.{},
+    .dependencies = &.{},
+    .build_script = null,
+    .host = true,
+    .harness = false,
+};
+const built_by_script: Unit = unit: {
+    var unit = script_unit;
+    unit.target = .{ .kind = .lib, .name = "dep", .path = "lib.rs" };
+    unit.crate_name = "dep";
+    unit.root = "dep";
+    unit.build_script = 0;
+    break :unit unit;
+};
+
 test "rust.reuse a script that prints something else still finds what the last check left" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Unit = @import("../rust/package/mod.zig").Unit;
     const Fixture = struct {
         const below = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
             \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
@@ -524,32 +556,13 @@ test "rust.reuse a script that prints something else still finds what the last c
             return if (mem.eql(u8, file, "app")) "pub fn above() -> &'static str { dep::uses() }" else below;
         }
     };
-    const script: Unit = .{
-        .package = .{ .dir = "dep", .name = "dep", .version = "1.0.0" },
-        .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
-        .crate_name = "build",
-        .root = "build",
-        .edition = .rust2021,
-        .features = &.{},
-        .cfgs = &.{},
-        .env = &.{},
-        .run_env = &.{},
-        .dependencies = &.{},
-        .build_script = null,
-        .host = true,
-        .harness = false,
-    };
-    var dep = script;
-    dep.target = .{ .kind = .lib, .name = "dep", .path = "lib.rs" };
-    dep.crate_name = "dep";
-    dep.root = "dep";
-    dep.build_script = 0;
+    const dep = built_by_script;
     var app = dep;
     app.crate_name = "app";
     app.root = "app";
     app.build_script = null;
     app.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
-    const units = [_]Unit{ script, dep, app };
+    const units = [_]Unit{ script_unit, dep, app };
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
     var last: ?struct { keys: []const session.Key, place: Own.Place } = null;
     // How many bodies are checked after the script printed this. None the second time: each crate has its verdict.
@@ -560,7 +573,7 @@ test "rust.reuse a script that prints something else still finds what the last c
         .{ "three", 1 },
         .{ "one", 0 },
     }, 0..) |case, n| {
-        errdefer std.debug.print("step {d}\n", .{n});
+        errdefer debug.print("step {d}\n", .{n});
         var plan = try session.Plan.init(a, &units, &.{2});
         var digest: Key = undefined;
         Blake3.hash(case[0], &digest, .{});
@@ -608,14 +621,142 @@ test "rust.reuse a script that prints something else still finds what the last c
     }
 }
 
+test "rust.reuse a verdict counts only while the build script gives the crate the same" {
+    const t = std.testing;
+    const Directive = @import("../rust/host/directives.zig").Directive;
+    const Fixture = struct {
+        threadlocal var source: []const u8 = "";
+        threadlocal var made: []const u8 = "";
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            return if (mem.endsWith(u8, file, "made.rs")) made else source;
+        }
+
+        const Run = struct { key: Key, status: u8, known: bool };
+
+        /// Checks the crate of `worktree` after its script printed `printed` and wrote `made`.
+        fn run(a: A, at: At, worktree: []const u8, printed: []const Directive) !Run {
+            const package: @FieldType(Unit, "package") = .{
+                .dir = worktree,
+                .workspace = worktree,
+                .name = "dep",
+                .version = "1.0.0",
+            };
+            var units = [_]Unit{ script_unit, built_by_script };
+            for (&units) |*unit| unit.package = package;
+            units[1].root = try fs.path.join(a, &.{ worktree, "lib.rs" });
+            var plan = try session.Plan.init(a, &units, &.{1});
+            plan.printed = .{ .dir = worktree, .as = "" };
+            plan.scripts = &.{.{
+                .digest = @splat(0),
+                .out_dir = try fs.path.join(a, &.{ worktree, "out" }),
+                .ordered = printed,
+                .stdout = "",
+                .stderr = "",
+            }};
+            var front = try session.Session.init(a, &.{});
+            const root: check.Root = .{ .crate = (try plan.next(&front, read)).? };
+            try t.expectEqual(null, try plan.next(&front, read));
+            // An error of the expansion is in the key as it is, so it would hide what this test is about.
+            for (root.crate.faults()) |f| debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
+            try t.expectEqual(0, root.crate.faults().len);
+            var db = try front.queries(1);
+            const all = try keys(a, &plan, at, .{});
+            var own: Own = .{};
+            const found = try judge(a, t.allocator, t.io, &db, &.{root}, &plan, at, &own, .{}, .flow, null, null);
+            return .{ .key = all[1], .status = found.status(), .known = own.past == null };
+        }
+    };
+    const head = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+        \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! concat {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! include {()=>{}}
+        \\
+    ;
+    const copy = "#[lang=\"copy\"] pub trait Copy {} ";
+    const Given = struct { printed: []const Directive, made: []const u8 = "" };
+    var wrong: usize = 0;
+    for ([_]struct { source: []const u8, right: Given, wrong: Given }{
+        .{
+            .source = copy ++ "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn f() -> u8 { 256 }",
+            .right = .{ .printed = &.{.{ .cfg = "relaxed" }} },
+            .wrong = .{ .printed = &.{.{ .cfg = "strict" }} },
+        },
+        .{
+            .source = copy ++ "#[cfg(strict)] pub fn f() -> u8 { true }",
+            .right = .{ .printed = &.{.{ .cfg = "relaxed" }} },
+            .wrong = .{ .printed = &.{.{ .cfg = "strict" }} },
+        },
+        .{
+            .source = copy ++ "#[cfg(level=\"2\")] pub fn f() -> u8 { true }",
+            .right = .{ .printed = &.{.{ .cfg = "level=\"1\"" }} },
+            .wrong = .{ .printed = &.{.{ .cfg = "level=\"2\"" }} },
+        },
+        .{
+            .source = "#[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } " ++
+                "#[lang=env!(\"ONE\")] pub trait One {} #[lang=env!(\"TWO\")] pub trait Two {} " ++
+                "pub struct S; impl One for S {} " ++
+                "pub fn f(x: S) -> (S, S) { (x, x) }",
+            .right = .{ .printed = &.{
+                .{ .env = .{ .name = "ONE", .value = "copy" } },
+                .{ .env = .{ .name = "TWO", .value = "freeze" } },
+            } },
+            .wrong = .{ .printed = &.{
+                .{ .env = .{ .name = "ONE", .value = "freeze" } },
+                .{ .env = .{ .name = "TWO", .value = "copy" } },
+            } },
+        },
+        .{
+            .source = copy ++ "pub fn f() -> u8 { include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")) }",
+            .right = .{ .printed = &.{.{ .cfg = "same" }}, .made = "1" },
+            .wrong = .{ .printed = &.{.{ .cfg = "same" }}, .made = "true" },
+        },
+        .{
+            .source = copy ++ "pub fn f() -> u8 { include!(env!(\"MADE\")) }",
+            .right = .{ .printed = &.{.{ .env = .{ .name = "MADE", .value = "/one/made.rs" } }}, .made = "1" },
+            .wrong = .{ .printed = &.{.{ .env = .{ .name = "MADE", .value = "/two/made.rs" } }}, .made = "true" },
+        },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer debug.print("{s}\n", .{case.source});
+        const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
+        Fixture.source = try mem.concat(a, u8, &.{ head, case.source });
+        var first: ?Key = null;
+        // Another worktree and an unchanged script find the verdict. The other output is judged each time it comes.
+        for ([_]struct { []const u8, Given, u8, bool }{
+            .{ "/tmp/wt-a", case.right, 0, false },
+            .{ "/tmp/wt-a", case.right, 0, true },
+            .{ "/tmp/wt-b", case.right, 0, true },
+            .{ "/tmp/wt-b", case.wrong, 1, false },
+            .{ "/tmp/wt-a", case.wrong, 1, false },
+            .{ "/tmp/wt-b", case.right, 0, true },
+        }, 0..) |step, n| {
+            const worktree, const given, const status, const known = step;
+            Fixture.made = given.made;
+            const run = try Fixture.run(a, at, worktree, given.printed);
+            const same = mem.eql(u8, &run.key, &(first orelse run.key));
+            if (first == null) first = run.key;
+            if (run.status == status and run.known == known and same == (status == 0)) continue;
+            debug.print("{s}\nstep {d}: status {d}, known {}, the key of the first {}\n", .{
+                case.source, n, run.status, run.known, same,
+            });
+            wrong += 1;
+        }
+    }
+    try t.expectEqual(0, wrong);
+}
+
 test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while isolating CARGO_MANIFEST_DIR" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Unit = @import("../rust/package/mod.zig").Unit;
     const State = struct {
         threadlocal var source: []const u8 = "";
 
@@ -650,8 +791,8 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
             worktree: []const u8,
             src: []const u8,
         ) !struct { checked: usize, place: Own.Place, key: Key } {
-            const root_file = try std.fs.path.join(alloc, &.{ worktree, "src", "lib.rs" });
-            const manifest_path = try std.fs.path.join(alloc, &.{ worktree, "Cargo.toml" });
+            const root_file = try fs.path.join(alloc, &.{ worktree, "src", "lib.rs" });
+            const manifest_path = try fs.path.join(alloc, &.{ worktree, "Cargo.toml" });
             const units = [_]Unit{.{
                 .package = .{ .dir = worktree, .workspace = worktree, .name = "demo", .version = "1.0.0" },
                 .primary = true,
@@ -731,7 +872,7 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
 
 test "rust.reuse verdict content distinguishes decoded format_args builtin inputs across worktrees" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const names = @import("../rust/names/crate.zig");
@@ -753,7 +894,7 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
             .symbols = &symbols,
             .id = @fromBackingInt(0),
             .name = "demo",
-            .file = try std.fs.path.join(a, &.{ wt, "src", "lib.rs" }),
+            .file = try fs.path.join(a, &.{ wt, "src", "lib.rs" }),
             .printed = .{ .dir = wt, .as = "" },
             .read = State.read,
             .edition = .rust2024,
