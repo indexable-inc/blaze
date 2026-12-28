@@ -166,8 +166,8 @@ test "rust.front what a manifest says of a lint is part of a crate's key" {
     defer arena.deinit();
     const a = arena.allocator();
     const lints = [_]@import("package/model.zig").Lints{ .unsaid, .{ .ruled = .initFill(.allowed) } };
-    var keys: [lints.len]Key = undefined;
-    for (lints, &keys, 0..) |given, *key, i| {
+    var keys: [lints.len][2]Key = undefined;
+    for (lints, &keys, 0..) |given, *pair, i| {
         const unit: Unit = .{
             .package = .{ .name = "a", .version = "1.0.0", .lints = given },
             .target = .{ .kind = .lib, .name = "a", .path = "lib.rs" },
@@ -184,8 +184,10 @@ test "rust.front what a manifest says of a lint is part of a crate's key" {
             .harness = false,
         };
         const plan = try Plan.init(a, &.{unit}, &.{0});
-        key.* = (try plan.keys(a))[0];
-        for (keys[0..i]) |other| try std.testing.expect(!mem.eql(u8, &other, key));
+        pair.* = .{ (try plan.keys(a))[0], (try plan.asked(a))[0] };
+        for (keys[0..i]) |other| {
+            for (other, pair) |old, new| try std.testing.expect(!mem.eql(u8, &old, &new));
+        }
     }
 }
 
