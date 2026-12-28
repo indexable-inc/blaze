@@ -71,6 +71,7 @@ comptime {
     _ = @import("codegen/x86_64/processor.zig");
     _ = @import("codegen/x86_64/regalloc_decode.zig");
     _ = @import("codegen/x86_64/scalar.zig");
+    _ = @import("codegen/x86_64/vec_masks.zig");
     _ = @import("codegen/x86_64/vendor.zig");
     _ = @import("codegen/x86_64_tests.zig");
     _ = @import("codegen/x86_64_tests/native.zig");

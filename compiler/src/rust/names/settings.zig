@@ -19,9 +19,13 @@ fn Given(comptime name: Str) type {
 
 pub const Settings = struct {
     pub const unsaved = .{"read"};
-    /// Not in the key: numbers and stores of this run, and the crates around this one, which have keys of their own.
-    /// Where `printed` counts, `kept.zig` has it with the names of the files.
-    pub const elsewhere = .{ "symbols", "id", "read", "deps", "prelude", "libraries", "again", "shown", "printed" };
+    /// Not in the key: numbers, raw disk paths and stores of this run, and the crates around this one, which have keys
+    /// of their own. `printed_file` holds the portable root path, and where `printed` counts for locations, `kept.zig`
+    /// hashes each printed file name.
+    pub const elsewhere = .{
+        "symbols", "file",    "id", "read", "deps", "prelude", "libraries", "again",
+        "shown",   "printed",
+    };
 
     symbols: Given("symbols"),
     file: Str,
@@ -60,6 +64,9 @@ pub const Settings = struct {
     wide_atomics: bool,
     package_name: Str,
     package_version: Str,
+    /// `file` stripped of its worktree prefix when `printed` covers it, keeping the extension and workspace-relative
+    /// identity for post-expansion reuse keys.
+    printed_file: Str,
 
     pub fn of(a: A, o: Options) A.Error!Settings {
         var processor: std.ArrayList(Str) = .empty;
@@ -76,6 +83,7 @@ pub const Settings = struct {
             } else false,
             .package_name = variable(o, "CARGO_PKG_NAME"),
             .package_version = variable(o, "CARGO_PKG_VERSION"),
+            .printed_file = if (o.printed) |p| try p.file(a, o.file) else o.file,
         };
         var s: Settings = undefined;
         inline for (comptime meta.fieldNames(Settings)) |name| {
@@ -250,4 +258,52 @@ test "rust.names only these files read what no key has" {
         found += 1;
     }
     try t.expectEqual(readers.len, found);
+}
+
+test "rust.names settings hash strips worktree prefix via printed while keeping extension and relative path" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return "";
+        }
+
+        fn digest(s: Settings) [32]u8 {
+            var h: std.crypto.hash.Blake3 = .init(.{});
+            s.hash(&h);
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+    };
+    var symbols: crate.Symbols = undefined;
+    try symbols.init(a);
+    const base: Options = .{
+        .symbols = &symbols,
+        .id = @fromBackingInt(0),
+        .name = "app",
+        .file = "/work/wt-a/src/lib.rs",
+        .printed = .{ .dir = "/work/wt-a", .as = "" },
+        .read = Fixture.read,
+        .edition = .rust2024,
+    };
+    var wt_b = base;
+    wt_b.file = "/other/wt-b/src/lib.rs";
+    wt_b.printed = .{ .dir = "/other/wt-b", .as = "" };
+    var blaze_ext = wt_b;
+    blaze_ext.file = "/other/wt-b/src/lib.bl";
+    var sibling = wt_b;
+    sibling.file = "/other/wt-b/crates/b/src/lib.rs";
+
+    const a_settings = try Settings.of(a, base);
+    const b_settings = try Settings.of(a, wt_b);
+    const bl_settings = try Settings.of(a, blaze_ext);
+    const sib_settings = try Settings.of(a, sibling);
+
+    try t.expectEqualStrings("src/lib.rs", a_settings.printed_file);
+    try t.expectEqual(Fixture.digest(a_settings), Fixture.digest(b_settings));
+    try t.expect(!meta.eql(Fixture.digest(a_settings), Fixture.digest(bl_settings)));
+    try t.expect(!meta.eql(Fixture.digest(a_settings), Fixture.digest(sib_settings)));
 }

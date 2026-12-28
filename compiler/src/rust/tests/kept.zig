@@ -298,3 +298,118 @@ test "rust.mono native two programs share a new instance and save its original r
     try t.expectEqualStrings("area", after.made);
     try t.expectEqualSlices(u8, fresh.code, after.code);
 }
+
+test "rust.kept publish isolates shared records and read lanes from per-target arenas" {
+    const Arena = @import("../../fast/arena.zig");
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var outer: Arena = .init(t.allocator);
+    defer outer.deinit();
+    const a = outer.allocator();
+    text = program;
+    var s: Session = try .init(a, &.{});
+    const c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = read,
+        .edition = .rust2024,
+    });
+    var db = try s.queries(@intCast(pool.threadCount()));
+    var past: reuse.Past = .{ .key = @splat(7) };
+    const found = try check.program(
+        a,
+        t.allocator,
+        &db,
+        &.{.{ .crate = c, .known = false }},
+        .{ .pool = pool },
+        &past,
+        .graph,
+        null,
+    );
+    try t.expectEqual(0, found.status());
+    var shelf_arena: Arena = .init(t.allocator);
+    defer shelf_arena.deinit();
+    const shelf_a = shelf_arena.allocator();
+    var shared: Kept.Shared = .{};
+    var lanes: std.ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+    try lanes.appendSlice(shelf_a, past.lanes);
+    past.lanes = lanes.items;
+    var last: Left = .{};
+    var lanes_after_first: usize = 0;
+    for (0..2) |i| {
+        var target_arena: Arena = .init(t.allocator);
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const k = try Kept.open(target_a, t.allocator, &db, &past, @splat(9), &.{}, .{ .pool = pool });
+        defer k.close();
+        shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
+        try mono.fromDatabase(target_a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        try t.expect(k.used.items.len > 0);
+        for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+        _ = try k.finishLocal(target_a);
+        try k.publish(&shared, &past, &lanes, shelf_a, null);
+        if (i == 0) {
+            lanes_after_first = past.lanes.len;
+        } else {
+            // Target 1 reused every instance from `shared`, so no extra read lanes were cloned.
+            try t.expectEqual(lanes_after_first, past.lanes.len);
+            last.instances = try Built.aligned(a, (try k.save(target_a)).?);
+        }
+    }
+    // Disk-held records promote into `shared` without growing `past.lanes`, then serve the next target.
+    var disk_shared: Kept.Shared = .{};
+    var disk_lanes: std.ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+    var disk_past: reuse.Past = .{ .key = @splat(7), .facts = past.facts };
+    for (0..2) |_| {
+        var target_arena: Arena = .init(t.allocator);
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const k = try Kept.open(target_a, t.allocator, &db, &disk_past, @splat(9), last.instances, .{ .pool = pool });
+        defer k.close();
+        disk_shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
+        try mono.fromDatabase(target_a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        _ = try k.finishLocal(target_a);
+        try k.publish(&disk_shared, &disk_past, &disk_lanes, shelf_a, null);
+        try t.expect(disk_shared.entries.count() > 0);
+        try t.expectEqual(0, disk_past.lanes.len);
+    }
+    // Private crate filter excludes instances owned by the leaf crate from `shared`.
+    var private_shared: Kept.Shared = .{};
+    var private_lanes: std.ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+    var private_past: reuse.Past = .{ .key = @splat(7), .facts = past.facts };
+    {
+        var target_arena: Arena = .init(t.allocator);
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const k = try Kept.open(target_a, t.allocator, &db, &private_past, @splat(9), &.{}, .{ .pool = pool });
+        defer k.close();
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
+        try mono.fromDatabase(target_a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        _ = try k.finishLocal(target_a);
+        try k.publish(&private_shared, &private_past, &private_lanes, shelf_a, @backingInt(c.options.id));
+        try t.expectEqual(0, private_shared.entries.count());
+        try t.expectEqual(0, private_past.lanes.len);
+    }
+    const edited = try std.mem.replaceOwned(u8, a, program, "i32 = 3", "i32 = 4");
+    const after: Built = try .of(a, pool, edited, last, .asked);
+    const fresh: Built = try .of(a, pool, edited, .{}, .asked);
+    try t.expectEqualStrings("area", after.made);
+    try t.expectEqualSlices(u8, fresh.code, after.code);
+}

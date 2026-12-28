@@ -479,7 +479,7 @@ pub const Effects = struct {
         if (e.starts.items.len == 0) try e.starts.append(e.a, 0);
         while (e.owns.items.len < e.keys.items.len) {
             const i = e.owns.items.len;
-            _ = arena.reset(.retain_capacity);
+            _ = arena.reset(.{ .retain_with_limit = @import("../../../fast/arena.zig").scratch_kept });
             var own: Own = .{};
             const name = if (i < limit) e.names.items[i] else null;
             if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {

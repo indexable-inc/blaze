@@ -171,7 +171,7 @@ pub const Session = struct {
             s.made += 1;
             s.outside += 1;
             if (store.rows.contains(key) or s.pending.contains(key)) continue;
-            _ = scratch_arena.reset(.retain_capacity);
+            _ = scratch_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
             w = .{ .by = {}, .a = scratch_arena.allocator() };
             if (!try encode(&w, r, i, f)) continue;
             const copy = try sa.dupe(u8, w.bytes.items);

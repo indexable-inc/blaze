@@ -15,7 +15,7 @@ const testing = std.testing;
 pub const FnValId = [32]u8;
 pub const CompiledKey = [32]u8;
 
-pub const Flags = packed struct(u32) {
+pub const Flags = packed struct(u16) {
     is_pure: bool = false,
     is_leaf: bool = false,
     is_inline_candidate: bool = false,
@@ -23,7 +23,7 @@ pub const Flags = packed struct(u32) {
     readonly: bool = false,
     nounwind: bool = false,
     cold: bool = false,
-    _pad: u25 = 0,
+    _pad: u9 = 0,
 };
 
 pub const FnSummary = extern struct {
@@ -33,6 +33,7 @@ pub const FnSummary = extern struct {
     inline_cost: u32 = 0,
     clobber_mask: u32 = 0,
     flags: Flags = .{},
+    fp_clobber_mask: u16 = 0,
     const_ret: u64 = 0,
 
     pub fn inlineBodyHash(s: FnSummary) FnValId {
@@ -51,11 +52,12 @@ fn physicalAbi(h: *Blake3, f: *const ssa.Function) void {
 
 /// A direct call of an already optimized body uses only the physical
 /// signature and register kills. Optimizer decisions live in the caller SSA.
-pub fn callContract(f: *const ssa.Function, clobber_mask: u32) [32]u8 {
+pub fn callContract(f: *const ssa.Function, clobber_mask: u32, fp_clobber_mask: u16) [32]u8 {
     var h = Blake3.init(.{});
-    h.update("BZCALL01");
+    h.update("BZCALL02");
     physicalAbi(&h, f);
     h.update(dense.one(&clobber_mask));
+    h.update(dense.one(&fp_clobber_mask));
     return finish(&h);
 }
 
@@ -305,6 +307,9 @@ test "store.store_tests. fn_summary private body edits preserve caller keys, inl
     var changed = edited;
     changed.clobber_mask = 2;
     try testing.expect(!meta.eql(key, compiledKey(caller, &.{summaryHash(changed)}, .{}, 1, tag)));
+    var fp_changed = edited;
+    fp_changed.fp_clobber_mask = 1 << 3;
+    try testing.expect(!meta.eql(key, compiledKey(caller, &.{summaryHash(fp_changed)}, .{}, 1, tag)));
     try testing.expect(!meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 0, tag)));
     try testing.expect(!meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 1, "aarch64-linux")));
 }
@@ -357,7 +362,7 @@ test "store.store_tests. fn_summary direct calls depend on physical ABI and clob
     try f.insts.append(a, .{ .op = .ret, .ty = .void, .lhs = 0 });
     const first = summarize(&.{}, &f, &.{});
     const caller: FnValId = @splat(8);
-    const contract = callContract(&f, 3);
+    const contract = callContract(&f, 3, 0);
     const key = compiledKey(caller, &.{contract}, .{}, 1, "aarch64-macos");
     try t.expectEqual(first.fn_valid, first.inlineBodyHash());
     try t.expect(first.flags.is_pure and first.flags.readonly and first.flags.nounwind);
@@ -372,7 +377,7 @@ test "store.store_tests. fn_summary direct calls depend on physical ABI and clob
         const changed = summarize(&.{}, &f, &.{});
         try t.expect(!meta.eql(exclusive.fn_valid, changed.fn_valid));
         try t.expectEqual(attrs.cold, changed.flags.cold);
-        try t.expectEqual(contract, callContract(&f, 3));
+        try t.expectEqual(contract, callContract(&f, 3, 0));
     }
     f.attrs = .{ .inlining = .never };
     try t.expectEqual(@as(FnValId, @splat(0)), summarize(&.{}, &f, &.{}).inlineBodyHash());
@@ -381,8 +386,9 @@ test "store.store_tests. fn_summary direct calls depend on physical ABI and clob
     while (f.insts.len <= 48) try f.insts.append(a, .{ .op = .nop, .ty = .void });
     const large = summarize(&.{}, &f, &.{});
     try t.expect(!large.flags.is_inline_candidate and large.const_ret == 9);
-    try t.expectEqual(key, compiledKey(caller, &.{callContract(&f, 3)}, .{}, 1, "aarch64-macos"));
-    try t.expect(!meta.eql(key, compiledKey(caller, &.{callContract(&f, 7)}, .{}, 1, "aarch64-macos")));
+    try t.expectEqual(key, compiledKey(caller, &.{callContract(&f, 3, 0)}, .{}, 1, "aarch64-macos"));
+    try t.expect(!meta.eql(key, compiledKey(caller, &.{callContract(&f, 7, 0)}, .{}, 1, "aarch64-macos")));
+    try t.expect(!meta.eql(key, compiledKey(caller, &.{callContract(&f, 3, 1 << 3)}, .{}, 1, "aarch64-macos")));
 
     for (0..4) |change| {
         var changed = f;
@@ -394,7 +400,7 @@ test "store.store_tests. fn_summary direct calls depend on physical ABI and clob
             else => unreachable,
         }
         try t.expect(!meta.eql(large.fn_valid, summarize(&.{}, &changed, &.{}).fn_valid));
-        try t.expect(!meta.eql(contract, callContract(&changed, 3)));
+        try t.expect(!meta.eql(contract, callContract(&changed, 3, 0)));
     }
 }
 

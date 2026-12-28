@@ -23,6 +23,24 @@ pub const Place = struct {
 
     /// `through` also passes the copies that mark a borrow of an inlined call. They forward the same address.
     pub fn of(f: *const ssa.Function, ptr: Id, through: bool) Place {
+        return ofMode(f, ptr, through, true);
+    }
+
+    /// Like `of`, but refuses `reinterpret` ptr<->int casts at every derivation and phi step.
+    pub fn ofDirect(f: *const ssa.Function, ptr: Id, through: bool) Place {
+        return ofMode(f, ptr, through, false);
+    }
+
+    fn ofMode(f: *const ssa.Function, ptr: Id, through: bool, allow_reinterpret: bool) Place {
+        const p = linear(f, ptr, through, allow_reinterpret);
+        if (p.from >= f.insts.len or f.insts.items(.op)[p.from] != .phi) return p;
+        if (phiRoot(f, p.from, through, allow_reinterpret)) |root| {
+            return .{ .from = root, .at = 0, .known = false };
+        }
+        return p;
+    }
+
+    fn linear(f: *const ssa.Function, ptr: Id, through: bool, allow_reinterpret: bool) Place {
         var p: Place = .{ .from = ptr };
         for (0..hops) |_| {
             if (p.from >= f.insts.len) return p;
@@ -30,7 +48,7 @@ pub const Place = struct {
             if (!isWord(f, p.from)) return p;
             switch (x.op) {
                 .reinterpret => {
-                    if (!isWord(f, x.lhs)) return p;
+                    if (!allow_reinterpret or !isWord(f, x.lhs)) return p;
                     p.from = x.lhs;
                 },
                 .copy => {
@@ -66,6 +84,38 @@ pub const Place = struct {
             }
         }
         return .{ .from = ptr, .known = false };
+    }
+
+    /// Resolves single-root pointer phis (such as induction pointers `p = phi(base, p + stride)` or
+    /// `gap = phi(base, p)`) to their unique common base when every non-cyclic incoming edge agrees.
+    fn phiRoot(f: *const ssa.Function, start: Id, through: bool, allow_reinterpret: bool) ?Id {
+        std.debug.assert(start < f.insts.len);
+        std.debug.assert(f.insts.items(.op)[start] == .phi);
+        var seen: [16]Id = undefined;
+        var seen_len: usize = 1;
+        seen[0] = start;
+        var head: usize = 0;
+        var root: ?Id = null;
+        while (head < seen_len) : (head += 1) {
+            const args = f.phiArgsOf(seen[head]);
+            if (args.len == 0) return null;
+            for (args) |inc| {
+                if (inc.value >= f.insts.len or !isWord(f, inc.value)) return null;
+                const step = linear(f, inc.value, through, allow_reinterpret);
+                if (step.from >= f.insts.len or !isWord(f, step.from)) return null;
+                if (f.insts.items(.op)[step.from] == .phi) {
+                    if (std.mem.findScalar(Id, seen[0..seen_len], step.from) != null) continue;
+                    if (seen_len >= seen.len) return null;
+                    seen[seen_len] = step.from;
+                    seen_len += 1;
+                } else if (root) |r| {
+                    if (!Private.sameRoot(f, r, step.from)) return null;
+                } else {
+                    root = step.from;
+                }
+            }
+        }
+        return root;
     }
 
     fn isWord(f: *const ssa.Function, id: Id) bool {
@@ -108,14 +158,68 @@ pub const Place = struct {
         };
     }
 
-    /// True if `v` might itself be a derived pointer (e.g. `add.u64 s, 8`) or a pointer-typed/u64 parameter.
-    fn mayCarryAddress(f: *const ssa.Function, v: Id) bool {
-        if (v >= f.insts.len) return true;
-        if (f.insts.items(.ty)[v] == .ptr or isProvenanceBase(f, v)) return true;
-        return switch (f.insts.items(.op)[v]) {
-            .param, .add, .sub, .gep, .copy, .reinterpret, .select, .shl, .mul, .lsr => true,
-            else => false,
-        };
+    /// True if `start` might carry a pointer address (or pointer provenance through integer arithmetic).
+    /// Walks pure integer expressions iteratively with a fixed worklist so integer counters such as
+    /// `num_lt + (cmp as u64)` are recognized as address-free, while anything reaching `.ptr`, a provenance
+    /// base, `.param`, `.gep`, `.reinterpret`, memory loads, calls, or worklist overflow conservatively
+    /// returns `true`.
+    fn mayCarryAddress(f: *const ssa.Function, start: Id) bool {
+        var work: [16]Id = undefined;
+        var seen: [16]Id = undefined;
+        if (start >= f.insts.len) return true;
+        work[0] = start;
+        seen[0] = start;
+        var seen_len: usize = 1;
+        var head: usize = 0;
+        while (head < seen_len) : (head += 1) {
+            const v = work[head];
+            if (v >= f.insts.len) return true;
+            if (f.insts.items(.ty)[v] == .ptr or isProvenanceBase(f, v)) return true;
+            const x = f.insts.get(v);
+            switch (x.op) {
+                .const_u64,
+                .cmp_eq,
+                .cmp_ne,
+                .cmp_lt,
+                .cmp_le,
+                .cmp_ult,
+                .cmp_ule,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
+                => continue,
+                .phi => {
+                    const args = f.phiArgsOf(v);
+                    if (args.len == 0) return true;
+                    for (args) |inc| {
+                        if (!pushWork(&work, &seen, &seen_len, inc.value)) return true;
+                    }
+                },
+                .copy => {
+                    if (!pushWork(&work, &seen, &seen_len, x.lhs)) return true;
+                },
+                .add, .sub, .shl, .mul, .lsr, .asr, .bit_and, .bit_or, .bit_xor, .udiv, .sdiv, .urem => {
+                    if (!pushWork(&work, &seen, &seen_len, x.lhs)) return true;
+                    if (!pushWork(&work, &seen, &seen_len, x.rhs)) return true;
+                },
+                .select => {
+                    if (!pushWork(&work, &seen, &seen_len, x.rhs)) return true;
+                    if (!pushWork(&work, &seen, &seen_len, x.aux)) return true;
+                },
+                else => return true,
+            }
+        }
+        return false;
+    }
+
+    fn pushWork(work: *[16]Id, seen: *[16]Id, len: *usize, id: Id) bool {
+        if (std.mem.findScalar(Id, seen[0..len.*], id) != null) return true;
+        if (len.* >= work.len) return false;
+        work[len.*] = id;
+        seen[len.*] = id;
+        len.* += 1;
+        return true;
     }
 
     fn constant(f: *const ssa.Function, id: Id) ?u64 {
@@ -262,7 +366,41 @@ pub const Access = struct {
             if (b.base == .parameter) return !isExclusiveParam(f, b.root);
             return true;
         }
-        return !f.separate(a.root, b.root);
+        return !separateAncestors(f, a.root, b.root);
+    }
+
+    /// Walks enclosing Borrow scopes (e.g. `slice::as_mut_ptr` nested inside `partition(v: &mut [T], pivot: &T)`)
+    /// without crossing `reinterpret` ptr<->int casts; two pointers are separate if any pair of their
+    /// enclosing borrows are distinct inputs of the same call scope (with at least one exclusive) or
+    /// distinct exclusive parameters.
+    fn separateAncestors(f: *const ssa.Function, a_root: Id, b_root: Id) bool {
+        if (f.separate(a_root, b_root)) return true;
+        var ac: [8]Id = undefined;
+        var bc: [8]Id = undefined;
+        const an = borrowChain(f, a_root, &ac);
+        const bn = borrowChain(f, b_root, &bc);
+        for (ac[0..an]) |x| {
+            for (bc[0..bn]) |y| {
+                if (f.separate(x, y)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn borrowChain(f: *const ssa.Function, start: Id, out: *[8]Id) usize {
+        var cur = start;
+        var n: usize = 0;
+        while (n < out.len and cur < f.insts.len) {
+            out[n] = cur;
+            n += 1;
+            const inst = f.insts.get(cur);
+            if (inst.op != .copy or ssa.Borrow.decode(inst) == null) break;
+            // Step to the enclosing borrow/param without crossing ptr<->int reinterpret anywhere in the chain.
+            const next = Place.ofDirect(f, inst.lhs, false).from;
+            if (next == cur or next >= f.insts.len) break;
+            cur = next;
+        }
+        return n;
     }
 
     /// Byte-exact overlap for fixed-width accesses in the same activation (not for whole-object separation).
@@ -699,3 +837,199 @@ pub const LoopWrites = struct {
         return true;
     }
 };
+
+test "Place.of resolves chained single-root pointer phis and rejects mixed-base phis" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "phi_place", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const n = try b.param(2);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const eight = try b.constU64(8);
+    const p_borrow = try b.know(p, .{});
+    b.insts.items(.rhs)[p_borrow] = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8 });
+    b.insts.items(.aux)[p_borrow] = 1;
+    const q_borrow = try b.know(q, .{});
+    b.insts.items(.rhs)[q_borrow] = @bitCast(ssa.Borrow{ .input = 1, .frozen = true, .alignment = 8, .bytes = 8 });
+    b.insts.items(.aux)[q_borrow] = 1;
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, p_borrow);
+    try b.writeVar(2, entry, try b.add(p_borrow, eight));
+    try b.writeVar(3, entry, p_borrow);
+    try b.jump(header);
+
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    const gap = try b.readVar(1, header);
+    const right = try b.readVar(2, header);
+    const mixed = try b.readVar(3, header);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+    b.switchToBlock(body);
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.writeVar(1, body, right);
+    try b.writeVar(2, body, try b.add(right, eight));
+    try b.writeVar(3, body, q_borrow);
+    try b.jump(header);
+
+    b.switchToBlock(exit);
+    try b.ret(try b.add(try b.load64(gap, 0), try b.load64(mixed, 0)));
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+
+    // Look up final post-finish IDs (SsaBuilder.finish inserts block markers and renumbers instructions).
+    const ops = f.insts.items(.op);
+    const entry_blk = f.blocks.items[entry];
+    var borrows: [2]Id = undefined;
+    var bn: usize = 0;
+    for (entry_blk.inst_start..entry_blk.inst_end) |k| {
+        if (ops[k] == .copy and ssa.Borrow.decode(f.insts.get(k)) != null) {
+            borrows[bn] = @intCast(k);
+            bn += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), bn);
+    const f_p_borrow = borrows[0];
+    const f_q_borrow = borrows[1];
+
+    const exit_blk = f.blocks.items[exit];
+    var load_ptrs: [2]Id = undefined;
+    var ln: usize = 0;
+    for (exit_blk.inst_start..exit_blk.inst_end) |k| {
+        if (ops[k] == .load64) {
+            load_ptrs[ln] = f.insts.items(.lhs)[k];
+            ln += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), ln);
+    const f_gap = load_ptrs[0];
+    const f_mixed = load_ptrs[1];
+
+    // Chained phis (`gap` <- `right` <- `p_borrow`) resolve to `p_borrow` with `known == false`
+    // and separate cleanly from same-scope `q_borrow`.
+    const gap_place = Place.of(&f, f_gap, false);
+    try t.expectEqual(f_p_borrow, gap_place.from);
+    try t.expect(!gap_place.known);
+    const gap_acc = Access.init(&f, f_gap, 0, 8);
+    const q_acc = Access.init(&f, f_q_borrow, 0, 8);
+    try t.expect(!gap_acc.overlaps(q_acc, &f));
+
+    // Mixed-base phi (`p_borrow` vs `q_borrow`) stays unresolved and conservatively overlaps.
+    const mixed_place = Place.of(&f, f_mixed, false);
+    try t.expectEqual(f_mixed, mixed_place.from);
+    const mixed_acc = Access.init(&f, f_mixed, 0, 8);
+    try t.expect(mixed_acc.overlaps(q_acc, &f));
+}
+
+test "Place.of recognizes scaled integer counter offsets and enclosing borrow scopes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "scaled_counter_place", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const n = try b.param(2);
+    const zero = try b.constU64(0);
+    const three = try b.constU64(3);
+    const eight = try b.constU64(8);
+    const p_borrow = try b.know(p, .{});
+    b.insts.items(.rhs)[p_borrow] = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8 });
+    b.insts.items(.aux)[p_borrow] = 1;
+    // Nested reborrow (e.g. slice::as_mut_ptr) inside scope 1.
+    const p_inner = try b.know(p_borrow, .{});
+    b.insts.items(.rhs)[p_inner] = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8 });
+    b.insts.items(.aux)[p_inner] = 2;
+    // Reborrow hidden behind reinterpret + arithmetic must NOT inherit scope 1 separation.
+    const reint_addr = try b.reinterpret(try b.add(try b.reinterpret(p_borrow, .u64), eight), .ptr);
+    const p_reint_inner = try b.know(reint_addr, .{});
+    b.insts.items(.rhs)[p_reint_inner] = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8 });
+    b.insts.items(.aux)[p_reint_inner] = 3;
+    const q_borrow = try b.know(q, .{});
+    b.insts.items(.rhs)[q_borrow] = @bitCast(ssa.Borrow{ .input = 1, .frozen = true, .alignment = 8, .bytes = 8 });
+    b.insts.items(.aux)[q_borrow] = 1;
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.jump(header);
+
+    b.switchToBlock(header);
+    const count = try b.readVar(0, header);
+    const acc = try b.readVar(1, header);
+    try b.branch(try b.cmp(.cmp_ult, count, n), body, exit);
+
+    b.switchToBlock(body);
+    const step_bit = try b.cmp(.cmp_ult, count, n);
+    const next_count = try b.add(count, step_bit);
+    const good_addr = try b.add(p_inner, try b.shl(next_count, three));
+    const bad_addr = try b.add(p_inner, try b.shl(try b.add(n, count), three));
+    const v0 = try b.load64(good_addr, 0);
+    const v1 = try b.load64(bad_addr, 0);
+    const v2 = try b.load64(p_reint_inner, 0);
+    try b.writeVar(0, body, next_count);
+    try b.writeVar(1, body, try b.add(acc, try b.add(try b.add(v0, v1), v2)));
+    try b.jump(header);
+
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+
+    const ops = f.insts.items(.op);
+    const entry_blk = f.blocks.items[entry];
+    var borrows: [4]Id = undefined;
+    var bn: usize = 0;
+    for (entry_blk.inst_start..entry_blk.inst_end) |k| {
+        if (ops[k] == .copy and ssa.Borrow.decode(f.insts.get(k)) != null) {
+            borrows[bn] = @intCast(k);
+            bn += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 4), bn);
+    const f_p_inner = borrows[1];
+    const f_p_reint_inner = borrows[2];
+    const f_q_borrow = borrows[3];
+
+    const body_blk = f.blocks.items[body];
+    var loads: [3]Id = undefined;
+    var ln: usize = 0;
+    for (body_blk.inst_start..body_blk.inst_end) |k| {
+        if (ops[k] == .load64) {
+            loads[ln] = f.insts.items(.lhs)[k];
+            ln += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 3), ln);
+
+    // Pure integer counter `count + cmp` shifted by 3 resolves to `p_inner`, and enclosing scope 1
+    // separates `p_inner` (child of `p_borrow`) from `q_borrow`.
+    const good_acc = Access.init(&f, loads[0], 0, 8);
+    const q_acc = Access.init(&f, f_q_borrow, 0, 8);
+    try t.expectEqual(f_p_inner, good_acc.root);
+    try t.expect(!good_acc.overlaps(q_acc, &f));
+
+    // Parameter-derived offset `(n + count) << 3` conservatively stays unresolved because `n` may carry an address.
+    const bad_acc = Access.init(&f, loads[1], 0, 8);
+    try t.expect(bad_acc.overlaps(q_acc, &f));
+
+    // Inner borrow separated from `p_borrow` by `reinterpret -> add(8) -> reinterpret` must NOT inherit scope 1.
+    const reint_acc = Access.init(&f, f_p_reint_inner, 0, 8);
+    try t.expect(reint_acc.overlaps(q_acc, &f));
+}

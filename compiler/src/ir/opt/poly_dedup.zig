@@ -36,7 +36,7 @@ fn columns(f: *const ssa.Function) Columns {
     comptime {
         if (@import("builtin").cpu.arch.endian() != .little or
             @sizeOf(ssa.BlockInfo) != 16 or @sizeOf(ssa.PhiIncoming) != 8 or
-            @typeInfo(ssa.Function).@"struct".field_names.len != 15 or
+            @typeInfo(ssa.Function).@"struct".field_names.len != 16 or
             @typeInfo(ssa.Inst).@"struct".field_names.len != 5)
             @compileError("review SSA body key layout");
     }
@@ -214,6 +214,7 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
         if (dest != write) {
             // After the final lookup, aliases name already compacted owners.
             funcs[dest].profile_count +|= f.profile_count;
+            funcs[dest].profile_cold = funcs[dest].profile_cold and f.profile_cold;
             f.deinit(a);
             continue;
         }

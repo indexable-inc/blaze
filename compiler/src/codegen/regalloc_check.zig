@@ -89,6 +89,10 @@ pub const Step = struct {
     flags_out: bool = false,
     /// Overwrites or invalidates status flags without producing a reliable condition-code value.
     flags_clobber: bool = false,
+    /// Producer defines only CF and OF (e.g. x86 `mul`/`imul`); ZF/SF/PF are undefined.
+    flags_ovf_only: bool = false,
+    /// Consumer reads flags beyond CF/OF (e.g. ZF/SF/PF in `jz`/`jl`/`setne`/`cmove`).
+    flags_need_all: bool = false,
     disp: i64 = 0,
     imm: u64 = 0,
     /// insert, mask: bits of the old value that survive.
@@ -152,6 +156,7 @@ pub const Input = struct {
     patches: Patches = .{},
     landings: []const Landing = &.{},
     masks: ?[]const u32 = null,
+    fp_masks: ?[]const u16 = null,
     abi: Abi,
     /// The convention of each `ssa.convention.Choice`, if a call here can name one.
     named: []const Abi = &.{},
@@ -207,18 +212,25 @@ pub const Input = struct {
             else
                 abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
             // The mask describes a return. Unwinding restores only what the convention preserves.
-            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (callee < masks.len) {
-                // The result is the call's, also where the callee never returns and so writes none.
-                const ty = in.f.insts.items(.ty)[i];
-                const result: u64 = if (ty == .void or ty.isFloat())
-                    0
-                else if (ty.isPair() and !abi.shared)
-                    (@as(u64, 1) << @intCast(abi.result[0])) | (@as(u64, 1) << @intCast(abi.result[1]))
-                else
-                    @as(u64, 1) << @intCast(abi.result[0]);
-                const vectors = abi.volatiles & (@as(u64, 0xffff_ffff) << FP);
-                return (masks[callee] & abi.volatiles) | result | vectors | abi.linker;
-            },
+            .call => if (!in.f.unwinds(i) and in.f.callConvention(i) == .system)
+                if (in.masks) |masks| if (callee < masks.len) {
+                    // The result is the call's, also where the callee never returns and so writes none.
+                    const ty = in.f.insts.items(.ty)[i];
+                    const result: u64 = if (ty == .void or ty.isFloat())
+                        0
+                    else if (ty.isPair() and !abi.shared)
+                        (@as(u64, 1) << @intCast(abi.result[0])) | (@as(u64, 1) << @intCast(abi.result[1]))
+                    else
+                        @as(u64, 1) << @intCast(abi.result[0]);
+                    const vectors: u64 = if (in.fp_masks) |fp_masks| blk: {
+                        debug.assert(fp_masks.len == masks.len);
+                        const fp_res: u64 = fpResultMask(ty, abi.shared);
+                        const hi_vecs = abi.volatiles & (@as(u64, 0xffff_0000) << FP);
+                        const lo_vecs = ((@as(u64, fp_masks[callee]) | fp_res) << FP) & abi.volatiles;
+                        break :blk lo_vecs | hi_vecs;
+                    } else abi.volatiles & (@as(u64, 0xffff_ffff) << FP);
+                    return (masks[callee] & abi.volatiles) | result | vectors | abi.linker;
+                },
             else => {},
         }
         return abi.volatiles;
@@ -245,6 +257,19 @@ pub const Cursor = struct {
         return .{ .stack = k.stack };
     }
 };
+
+/// Which XMM registers (bits 0..15) a call result writes on return.
+pub fn fpResultMask(ty: ssa.IrType, shared: bool) u16 {
+    return switch (ty) {
+        .f32, .f64, .pair_if, .pair_fi => 0x0001,
+        .pair64 => if (shared) 0x0001 else 0,
+        .pair_ff => 0x0003,
+        .pair_quad => 0x0101,
+        .floats3 => 0x0007,
+        .floats4 => 0x000f,
+        else => 0,
+    };
+}
 
 /// Which result register carries each word of a value that has more than one.
 pub fn halfRegister(ty: ssa.IrType, half: u2) u4 {
@@ -441,6 +466,8 @@ const State = struct {
     upper_lost: u32 = 0,
     /// FP registers (`0..31`) whose upper 256 bits were cleared (`vzeroupper` or a `<64B` write) since block entry.
     upper256_lost: u32 = 0,
+    /// True when the current `FLAGS` cell was produced by an instruction defining only CF/OF (`mul`/`imul`).
+    flags_ovf_only: bool = false,
 };
 
 /// Whether the machine code of a block's last instruction leaves for other blocks.
@@ -1616,7 +1643,10 @@ pub fn For(comptime Isa: type) type {
                 },
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
-                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
+                    if (s.flags_out) {
+                        c.s.regs[FLAGS] = c.temp(0, 0);
+                        c.s.flags_ovf_only = false;
+                    }
                 },
                 .insert => {
                     const old = try c.raw(s.rd);
@@ -1665,7 +1695,10 @@ pub fn For(comptime Isa: type) type {
                     }
                     const d = try c.read(s.a);
                     c.write(s.rd, c.temp(d, 0));
-                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
+                    if (s.flags_out) {
+                        c.s.regs[FLAGS] = c.temp(d, 1);
+                        c.s.flags_ovf_only = false;
+                    }
                 },
                 .op => {
                     if (s.upper) if (c.word(s.a, 1)) |cell| return c.write(s.rd, cell);
@@ -1731,6 +1764,9 @@ pub fn For(comptime Isa: type) type {
                     }
                     var d = d0 | d1 | d2;
                     if (s.flags_in) {
+                        if (s.flags_need_all and c.s.flags_ovf_only) {
+                            return c.fail(.wrong_value, FLAGS, NONE, c.s.regs[FLAGS]);
+                        }
                         const f = try c.read(FLAGS);
                         if (s.order == .choose and
                             c.ops[c.last - 1] == .select and
@@ -1749,8 +1785,10 @@ pub fn For(comptime Isa: type) type {
                     if (s.rd2 != NO) c.write(s.rd2, c.temp(d, 1));
                     if (s.flags_out) {
                         c.s.regs[FLAGS] = c.temp(d, 1);
+                        c.s.flags_ovf_only = s.flags_ovf_only;
                     } else if (s.flags_clobber) {
                         c.s.regs[FLAGS] = .junk;
+                        c.s.flags_ovf_only = false;
                     }
                 },
                 .load => try c.load(s),
@@ -2105,6 +2143,7 @@ pub fn For(comptime Isa: type) type {
             const old = try c.read(s.c);
             defer if (s.flags_out) {
                 c.s.regs[FLAGS] = c.temp(c.seen, 1);
+                c.s.flags_ovf_only = false;
             };
             const offset = try c.frameAddress(s) orelse {
                 const d0 = try c.readBase(s);
@@ -2332,7 +2371,10 @@ pub fn For(comptime Isa: type) type {
             c.stored += 1;
             if (s.rd != NO) c.write(s.rd, c.temp(all, 0));
             if (s.rd2 != NO) c.write(s.rd2, c.temp(all, 1));
-            if (s.flags_out) c.s.regs[FLAGS] = c.temp(all, 1);
+            if (s.flags_out) {
+                c.s.regs[FLAGS] = c.temp(all, 1);
+                c.s.flags_ovf_only = false;
+            }
         }
 
         // ---- calls and returns ----
@@ -2361,6 +2403,7 @@ pub fn For(comptime Isa: type) type {
                 c.clobber(c.in.lost(i));
                 for (c.in.abi.result, 0..) |r, k| c.write(r, c.res(@intCast(k)));
                 c.s.regs[FLAGS] = c.res(2);
+                c.s.flags_ovf_only = false;
                 return;
             }
             if ((s.kind == .call) != (c.ops[i] == .call) or (s.kind == .call_reg and c.ops[i] != .call_indirect)) {
@@ -2403,10 +2446,10 @@ pub fn For(comptime Isa: type) type {
                 // Win64 returns nothing in RDX.
                 if (k == 1 and abi.shared) break;
                 if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
-                c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+                if (lost >> @intCast(FP + k) & 1 != 0) c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
             for (abi.result.len..@max(abi.result.len, tys[i].parts())) |k| {
-                c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+                if (lost >> @intCast(FP + k) & 1 != 0) c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
         }
 
@@ -2439,15 +2482,22 @@ pub fn For(comptime Isa: type) type {
                     .low, .entry => cell,
                     else => .junk,
                 });
-                if (r >= FP and r < FLAGS) {
-                    const bit: u32 = @as(u32, 1) << @intCast(r - FP);
-                    c.s.wide_fp &= ~bit;
-                    c.s.wide512_fp &= ~bit;
-                    c.s.upper_lost |= bit;
-                    c.s.upper256_lost |= bit;
-                }
             }
+            // Calls never preserve upper YMM/ZMM lanes (callees may execute vzeroupper).
+            for (0..16) |k| {
+                const r: u8 = FP + @as(u8, @intCast(k));
+                const bit: u32 = @as(u32, 1) << @intCast(k);
+                const cell = c.s.regs[r];
+                const wide_obj = cell.tag == .object and c.lhs[cell.val] > 16;
+                const wide_tmp = cell.tag == .temp and (c.s.wide_fp & bit) != 0;
+                if (wide_obj or wide_tmp) c.write(r, .junk);
+            }
+            c.s.wide_fp = 0;
+            c.s.wide512_fp = 0;
+            c.s.upper_lost = 0xffff_ffff;
+            c.s.upper256_lost = 0xffff_ffff;
             c.s.regs[FLAGS] = .junk;
+            c.s.flags_ovf_only = false;
             c.s.kmask = @splat(.junk);
             c.s.kmask_width = @splat(0);
         }
@@ -2591,6 +2641,7 @@ pub fn For(comptime Isa: type) type {
             c.s.wide512_fp &= other.wide512_fp;
             c.s.upper_lost |= other.upper_lost;
             c.s.upper256_lost |= other.upper256_lost;
+            c.s.flags_ovf_only = (c.s.flags_ovf_only or other.flags_ovf_only) and c.s.regs[FLAGS].tag != .junk;
             c.s.written |= other.written;
             c.s.guard = guard;
         }
@@ -2680,7 +2731,10 @@ pub fn For(comptime Isa: type) type {
                     c.s.upper_lost |= l.narrow_fp;
                     c.s.wide512_fp &= ~l.narrow256_fp;
                     c.s.upper256_lost |= l.narrow256_fp;
-                    if (l.flags) c.s.regs[FLAGS] = .junk;
+                    if (l.flags) {
+                        c.s.regs[FLAGS] = .junk;
+                        c.s.flags_ovf_only = false;
+                    }
                 }
             }
         }
@@ -2743,7 +2797,12 @@ pub fn For(comptime Isa: type) type {
 
         fn branchTo(c: *Self, s: Step, stop: u32) Error!void {
             var d = try c.read(s.a);
-            if (s.flags_in) d |= try c.read(FLAGS);
+            if (s.flags_in) {
+                if (s.flags_need_all and c.s.flags_ovf_only) {
+                    return c.fail(.wrong_value, FLAGS, NONE, c.s.regs[FLAGS]);
+                }
+                d |= try c.read(FLAGS);
+            }
             if (s.kind == .cond) c.s.guard |= d;
             defer if (s.kind == .jump) {
                 c.s.live = false;
@@ -3301,9 +3360,9 @@ pub fn For(comptime Isa: type) type {
             if (c.fp_chain_val != NONE and c.fp_chain_pos != c.last) {
                 return c.fail(.result_not_in_home, NONE, c.fp_chain_pos, .junk);
             }
-            const overflow = ssa.overflow.group(c.in.f, c.first, c.last - 1) != null;
+            const overflow = c.overflowGroup();
             const flags = c.s.regs[FLAGS];
-            const compared = c.answers(overflow);
+            const compared = c.answers(overflow != null);
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
@@ -3312,13 +3371,13 @@ pub fn For(comptime Isa: type) type {
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
-                if (overflow) {
+                if (overflow) |ovf| {
                     // Both results depend on the same operands. The arithmetic
                     // writes its word and flags together. A boolean written
                     // after that may reuse any register, even the word's.
                     if (!compared or cell.tag != .temp) continue;
-                    const result = if (cell.val > flags.val) c.last - 1 else c.first;
-                    if (i != result) continue;
+                    const result: ?u32 = if (cell.val > flags.val) c.last - 1 else ovf.value;
+                    if (result == null or i != result.?) continue;
                 }
                 // Forwarded FP chains never certify intermediate values: only the final result is committed.
                 if (i < c.last - 1 and c.fp_chain_val != NONE) continue;
@@ -3344,6 +3403,16 @@ pub fn For(comptime Isa: type) type {
             if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) {
                 return c.fail(.operand_not_read, NONE, c.first, .junk);
             }
+        }
+
+        fn overflowGroup(c: *const Self) ?struct { value: ?u32 } {
+            const last = c.last - 1;
+            if (last <= c.first) return null;
+            if (ssa.overflow.group(c.in.f, c.first, last) != null) return .{ .value = c.first };
+            if (ssa.overflow.group32(c.in.f, c.first, last)) |g| return .{ .value = g.value };
+            if (ssa.overflow.mulGroup(c.in.f, c.first, last)) |g| return .{ .value = g.value };
+            if (ssa.overflow.unsignedAddSub(c.in.f, c.first, last)) |g| return .{ .value = g.value };
+            return null;
         }
 
         /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on

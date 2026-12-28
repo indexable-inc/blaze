@@ -82,6 +82,10 @@ pub fn fullCallerSaved(mode: CodegenMode) u32 {
     return ssa.convention.of(if (mode == .native_windows) .win64 else .sysv).clobbers.gp;
 }
 
+pub fn fullFpCallerSaved(mode: CodegenMode) u16 {
+    return @intCast(ssa.convention.of(if (mode == .native_windows) .win64 else .sysv).clobbers.fp);
+}
+
 const Bytes = ArrayListUnmanaged(u8);
 // The patch index counts output elements (bytes here, u32 words on Arm).
 // For rel32 it names the first byte of the displacement, for a thread-local the first byte of `thread_site`.
@@ -109,6 +113,7 @@ pub const FunctionCode = struct {
     unwinding: ?tables.Frame = null,
     is_leaf: bool = true,
     clobber_mask: u32 = 0,
+    fp_clobber_mask: u16 = 0,
 
     pub const Saved = struct {
         bytes: []u8,
@@ -117,6 +122,7 @@ pub const FunctionCode = struct {
         frame: u32,
         unwinding: ?saved.Frame,
         mask: u32,
+        fp_mask: u16,
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
             for (x.refs) |*ref| {
@@ -137,6 +143,7 @@ pub const FunctionCode = struct {
             .frame = size,
             .unwinding = saved.Frame.of(&r.unwinding),
             .mask = r.clobber_mask,
+            .fp_mask = r.fp_clobber_mask,
         };
     }
 
@@ -150,30 +157,40 @@ pub const FunctionCode = struct {
             .unwinding = if (x.unwinding) |u| u.unpack() else null,
             .is_leaf = is_leaf,
             .clobber_mask = x.mask,
+            .fp_clobber_mask = x.fp_mask,
         };
     }
 
-    fn summarize(r: *const FunctionCode, masks: []const u32, full_mask: u32) u32 {
+    fn summarize(
+        r: *const FunctionCode,
+        masks: []const u32,
+        fp_masks: []const u16,
+        full_mask: u32,
+        full_fp_mask: u16,
+    ) decode.ClobberMasks {
+        assert(masks.len == fp_masks.len);
+        const full: decode.ClobberMasks = .{ .gp = full_mask, .fp = full_fp_mask };
         // A return through a landing pad passed the unwinder, which keeps no volatile registers.
-        if (r.bytes.items.len == 0 or r.landings.items.len != 0) return full_mask;
+        if (r.bytes.items.len == 0 or r.landings.items.len != 0) return full;
         for (r.refs.items) |ref| {
-            if (ref == .external) return full_mask;
+            if (ref == .external) return full;
         }
-        var mask = decode.clobberMask(r.bytes.items, r.refs.items, full_mask);
+        var out = decode.clobberMasks(r.bytes.items, r.refs.items, full_mask, full_fp_mask);
         for (r.refs.items) |ref| switch (ref) {
             .call => |p| {
-                if (p.callee >= masks.len) return full_mask;
-                mask |= masks[p.callee];
+                if (p.callee >= masks.len) return full;
+                out.gp |= masks[p.callee];
+                out.fp |= fp_masks[p.callee];
             },
             .global => |p| if (p.target == .thread) {
-                mask |= thread_lost;
+                out.gp |= thread_lost;
             } else {
-                mask |= @as(u32, 1) << p.rd;
+                out.gp |= @as(u32, 1) << p.rd;
             },
-            inline .function, .data => |p| mask |= @as(u32, 1) << p.rd,
+            inline .function, .data => |p| out.gp |= @as(u32, 1) << p.rd,
             .external => unreachable,
         };
-        return mask & full_mask;
+        return .{ .gp = out.gp & full_mask, .fp = out.fp & full_fp_mask };
     }
 };
 
@@ -185,6 +202,7 @@ const CompileFn = *const fn (
     CodegenMode,
     CpuFeatures,
     ?[]const u32,
+    ?[]const u16,
     *FunctionCode,
     ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32;
@@ -193,7 +211,9 @@ const Batch = struct {
     mode: CodegenMode,
     cpu: CpuFeatures,
     full_abi: u32,
+    full_fp_abi: u16,
     masks: ?[]const u32,
+    fp_masks: ?[]const u16,
     results: []FunctionCode,
     order: []usize,
     lower: CompileFn,
@@ -205,8 +225,9 @@ const Batch = struct {
     }
 
     /// What a callee loses is known now. Whether it is rare was known before.
-    fn learn(mask: *u32, result: *const FunctionCode) void {
+    fn learn(mask: *u32, fp_mask: *u16, result: *const FunctionCode) void {
         mask.* = (mask.* & frequency.rare) | result.clobber_mask;
+        fp_mask.* = result.fp_clobber_mask;
     }
 
     fn heavier(m: *const ssa.Module, i: usize, j: usize) bool {
@@ -221,12 +242,13 @@ const Batch = struct {
         const f = &self.module.functions.items[i];
         const result = &self.results[i];
         result.clobber_mask = self.full_abi;
+        result.fp_clobber_mask = self.full_fp_abi;
         if (f.absent()) {
             result.frame = 0;
             return;
         }
         if (self.store) |store| {
-            const found = store.take(a, i, f, self.masks, result) catch |err| {
+            const found = store.take(a, i, f, self.masks, self.fp_masks, result) catch |err| {
                 result.frame = err;
                 return;
             };
@@ -238,6 +260,7 @@ const Batch = struct {
             self.mode,
             self.cpu,
             self.masks,
+            self.fp_masks,
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
@@ -247,7 +270,11 @@ const Batch = struct {
         }
         if (result.frame) |_| {
             if (f.machine == null and f.convention == .system) {
-                if (self.masks) |masks| result.clobber_mask = result.summarize(masks, self.full_abi);
+                if (self.masks) |masks| {
+                    const learned = result.summarize(masks, self.fp_masks.?, self.full_abi, self.full_fp_abi);
+                    result.clobber_mask = learned.gp;
+                    result.fp_clobber_mask = learned.fp;
+                }
             }
         } else |_| {}
     }
@@ -255,6 +282,10 @@ const Batch = struct {
     fn dispatch(self: *Batch, a: Allocator, team: ?*work_pool.WorkPool, jobs: []usize) void {
         if (jobs.len == 0) return;
         if (team) |pool| {
+            if (jobs.len == 1) {
+                self.emit(general, jobs[0]);
+                return;
+            }
             mem.sortUnstable(usize, jobs, self.module, heavier);
             self.order = jobs;
             pool.parallelForLpt(jobs.len, self, run);
@@ -269,26 +300,13 @@ const Batch = struct {
         team: ?*work_pool.WorkPool,
         order: []usize,
         masks: []u32,
+        fp_masks: []u16,
     ) CodegenError!void {
         assert(order.len == self.results.len);
         assert(masks.len == self.results.len);
-        if (team != null) {
-            // Only publish leaf masks after workers join. Non-leaf targets
-            // retain the full ABI throughout the parallel caller pass.
-            var count: usize = 0;
-            for (self.results, 0..) |*result, i| {
-                if (result.is_leaf) {
-                    learn(&masks[i], result);
-                } else {
-                    assert(count < order.len);
-                    order[count] = i;
-                    count += 1;
-                }
-            }
-            self.dispatch(a, team, order[0..count]);
-            return;
-        }
-        // Small serial modules propagate transitive masks without pool barriers.
+        assert(fp_masks.len == self.results.len);
+        // Propagate transitive GP and FP masks bottom-up in deterministic dependency waves.
+        // Every wave's jobs are mutually independent, so parallel and serial builds learn identical masks.
         var scratch_arena = heap.ArenaAllocator.init(a);
         defer scratch_arena.deinit();
         const scratch = scratch_arena.allocator();
@@ -302,7 +320,7 @@ const Batch = struct {
         var end: usize = 0;
         for (self.results, 0..) |*result, i| {
             if (result.is_leaf) {
-                learn(&masks[i], result);
+                learn(&masks[i], &fp_masks[i], result);
                 continue;
             }
             non_leaves += 1;
@@ -322,10 +340,10 @@ const Batch = struct {
         var start: usize = 0;
         while (start < end) {
             const jobs = order[start..end];
-            self.dispatch(a, null, jobs);
+            self.dispatch(a, team, jobs);
             start = end;
             for (jobs) |i| {
-                learn(&masks[i], &self.results[i]);
+                learn(&masks[i], &fp_masks[i], &self.results[i]);
                 for (nodes[i].callers.items) |caller| {
                     assert(nodes[caller].remaining > 0);
                     nodes[caller].remaining -= 1;
@@ -346,7 +364,7 @@ const Batch = struct {
             end += 1;
         }
         assert(end == non_leaves);
-        self.dispatch(a, null, order[start..end]);
+        self.dispatch(a, team, order[start..end]);
     }
 };
 
@@ -449,12 +467,16 @@ fn compileImpl(
         result.landings.deinit(backing);
     };
     const full_abi = fullCallerSaved(mode);
+    const full_fp_abi = fullFpCallerSaved(mode);
     const masks = if (ipra and !mode.isSfi() and count != 0) try a.alloc(u32, count) else null;
     defer if (masks) |table| a.free(table);
+    const fp_masks = if (masks != null) try a.alloc(u16, count) else null;
+    defer if (fp_masks) |table| a.free(table);
     if (masks) |table| {
         for (table, m.functions.items) |*mask, *f| {
             mask.* = full_abi | if (f.attrs.cold or f.attrs.noreturn_) frequency.rare else 0;
         }
+        @memset(fp_masks.?, full_fp_abi);
     }
     const order = try a.alloc(usize, count);
     defer a.free(order);
@@ -470,7 +492,9 @@ fn compileImpl(
         .mode = mode,
         .cpu = cpu,
         .full_abi = full_abi,
+        .full_fp_abi = full_fp_abi,
         .masks = masks,
+        .fp_masks = fp_masks,
         .results = results,
         .order = &.{},
         .lower = lower,
@@ -484,7 +508,7 @@ fn compileImpl(
         }
     }
     batch.dispatch(a, team, order[0..first]);
-    if (masks) |table| try batch.callers(a, team, order, table);
+    if (masks) |table| try batch.callers(a, team, order, table, fp_masks.?);
 
     // Worker completion order cannot change layout or error precedence.
     for (results) |result| {
@@ -713,5 +737,125 @@ test "x86 native store callers survive private leaf edits and invalidate on clob
         try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
         try t.expectEqualDeep(expected.unwind, actual.unwind);
         for (actual.unwind.entries, 0..) |entry, i| try t.expectEqual(i != 16, entry.at != null);
+    }
+}
+
+test "x86 native store invalidates callers when leaf FP clobbers expand (serial and parallel)" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const Case = struct { touch_xmm: bool = false, value: u64 = 11, hits: usize };
+
+    // Serial (2 functions): private constant edit reuses FP caller; touching XMM in leaf invalidates caller.
+    for ([_]Case{
+        .{ .value = 11, .hits = 0 },
+        .{ .value = 11, .hits = 2 },
+        .{ .value = 29, .hits = 1 },
+        .{ .touch_xmm = true, .hits = 0 },
+        .{ .touch_xmm = true, .hits = 2 },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        var leaf = try ssa.SsaBuilder.init(a, "dep_fp", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        const x = try leaf.param(0);
+        const y = try leaf.param(1);
+        if (case.touch_xmm) {
+            const fx = try leaf.convertFloat(x, .f64, false);
+            const fy = try leaf.convertFloat(y, .f64, false);
+            const f1 = try leaf.fadd(fx, fy);
+            const f2 = try leaf.fmul(fx, f1);
+            const f3 = try leaf.fsub(f2, fy);
+            try leaf.ret(try leaf.convertFloat(try leaf.fadd(f1, try leaf.fadd(f2, f3)), .u64, false));
+        } else {
+            try leaf.ret(try leaf.add(x, try leaf.constU64(case.value)));
+        }
+        const dep = try m.addFunction(a, try leaf.finish());
+
+        var caller = try ssa.SsaBuilder.init(a, "caller_fp", &.{ .f64, .f64, .f64, .u64 }, .f64);
+        defer caller.deinit();
+        caller.switchToBlock(try caller.createBlock());
+        const f0 = try caller.param(0);
+        const f1 = try caller.param(1);
+        const f2 = try caller.param(2);
+        const n = try caller.param(3);
+        const k = try caller.call(dep, .u64, &.{ n, try caller.constU64(3) });
+        const fk = try caller.convertFloat(k, .f64, false);
+        try caller.ret(try caller.fadd(try caller.fadd(f0, f1), try caller.fadd(f2, fk)));
+        _ = try m.addFunction(a, try caller.finish());
+
+        var cache = try saved.Store.open(a, t.io, root, .{ .name = "x86-fp-ipra-serial" }, .x86_64_linux, .{}, &m);
+        const expected = try x86.compileModule(a, &m, .native);
+        const actual = try x86.compileStored(a, &m, .native, .{}, &cache);
+        try t.expectEqual(case.hits, cache.pack.hits);
+        try t.expectEqualSlices(u8, expected.bytes.items, actual.bytes.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+    }
+
+    // Parallel transitive (18 functions >= 16): `fp_client[0..15] -> mid(16) -> leaf(17)` propagates
+    // transitive FP clobber masks across dependency waves and invalidates all 17 callers when leaf touches XMM.
+    for ([_]Case{
+        .{ .touch_xmm = false, .hits = 0 },
+        .{ .touch_xmm = false, .hits = 18 },
+        .{ .touch_xmm = true, .hits = 0 },
+        .{ .touch_xmm = true, .hits = 18 },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        for (0..16) |i| {
+            var b = try ssa.SsaBuilder.init(a, "fp_client", &.{ .f64, .f64, .f64, .u64 }, .f64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const f0 = try b.param(0);
+            const f1 = try b.param(1);
+            const f2 = try b.param(2);
+            const n = try b.param(3);
+            const k = try b.call(16, .u64, &.{ n, try b.constU64(i + 1) });
+            const fk = try b.convertFloat(k, .f64, false);
+            try b.ret(try b.fadd(try b.fadd(f0, f1), try b.fadd(f2, fk)));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        var mid = try ssa.SsaBuilder.init(a, "mid_int", &.{ .u64, .u64 }, .u64);
+        defer mid.deinit();
+        mid.switchToBlock(try mid.createBlock());
+        const mx = try mid.param(0);
+        const my = try mid.param(1);
+        const mr = try mid.call(17, .u64, &.{ mx, my });
+        try mid.ret(try mid.add(mr, try mid.constU64(1)));
+        _ = try m.addFunction(a, try mid.finish());
+
+        var leaf = try ssa.SsaBuilder.init(a, "dep_fp_par", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        const x = try leaf.param(0);
+        const y = try leaf.param(1);
+        if (case.touch_xmm) {
+            const fx = try leaf.convertFloat(x, .f64, false);
+            const fy = try leaf.convertFloat(y, .f64, false);
+            const f1 = try leaf.fadd(fx, fy);
+            const f2 = try leaf.fmul(fx, f1);
+            const f3 = try leaf.fsub(f2, fy);
+            try leaf.ret(try leaf.convertFloat(try leaf.fadd(f1, try leaf.fadd(f2, f3)), .u64, false));
+        } else {
+            try leaf.ret(try leaf.add(x, y));
+        }
+        _ = try m.addFunction(a, try leaf.finish());
+
+        var cache = try saved.Store.open(a, t.io, root, .{ .name = "x86-fp-ipra-parallel" }, .x86_64_linux, .{}, &m);
+        const expected = try x86.compileModule(a, &m, .native);
+        const actual = try x86.compileStored(a, &m, .native, .{}, &cache);
+        try t.expectEqual(case.hits, cache.pack.hits);
+        try t.expectEqualSlices(u8, expected.bytes.items, actual.bytes.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+        try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
+        // When leaf is pure integer, parallel transitive IPRA gives client 0 zero XMM stack frame!
+        if (!case.touch_xmm) try t.expectEqual(@as(u32, 0), actual.fn_frame_sizes.items[0]);
     }
 }

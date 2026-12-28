@@ -26,10 +26,16 @@ pub fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {
 }
 
 pub fn source(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    return p.sourceShifted(i, Word, 0);
+}
+
+pub fn sourceShifted(p: Pattern, i: u32, comptime Word: type, extra_shift: u6) ?u32 {
     const ones = math.maxInt(Word);
+    const shift = @as(u64, @bitSizeOf(Word) - 8) + extra_shift;
+    if (shift >= @bitSizeOf(Word)) return null;
     // The multiply accumulates byte totals modulo the word width. Without
     // truncation, shifting the full product would leave extra high bits.
-    const product = p.narrow(Word, p.with(i, .lsr, @bitSizeOf(Word) - 8) orelse return null) orelse return null;
+    const product = p.narrow(Word, p.with(i, .lsr, shift) orelse return null) orelse return null;
     const bytes = p.with(product, .mul, 0x0101010101010101 & ones) orelse return null;
     const sum = p.narrow(Word, p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null) orelse
         return null;
@@ -86,12 +92,17 @@ pub const Count = struct { kind: enum { ones, leading, trailing }, wide: bool, s
 
 /// The count that `i` is, as `rust/mono/bits.zig` and most programs write it.
 pub fn count(p: Pattern, i: u32) ?Count {
-    return p.countOf(i, u64) orelse p.countOf(i, u32);
+    return p.countShifted(i, 0);
 }
 
-fn countOf(p: Pattern, i: u32, comptime Word: type) ?Count {
+/// Same as `count`, allowing an extra right-shift folded into the final `lsr` (e.g. `ctz(x) >> 2` -> `>> 58`).
+pub fn countShifted(p: Pattern, i: u32, extra_shift: u6) ?Count {
+    return p.countOfShifted(i, u64, extra_shift) orelse p.countOfShifted(i, u32, extra_shift);
+}
+
+fn countOfShifted(p: Pattern, i: u32, comptime Word: type, extra_shift: u6) ?Count {
     const ones = math.maxInt(Word);
-    const x = p.source(i, Word) orelse return null;
+    const x = p.sourceShifted(i, Word, extra_shift) orelse return null;
     if (leading(p, Word, x)) |src| return .{ .kind = .leading, .wide = Word == u64, .src = src };
     if (p.ops[x] == .bit_and) {
         for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
@@ -243,6 +254,7 @@ pub fn markDead(f: *const Function, kinds: anytype, counts: []u32) void {
                 counts[f.insts.items(.rhs)[i]] -= 1;
                 kinds[i] = .dead;
             },
+            .const_u64 => kinds[i] = .dead,
             else => {},
         }
     }
