@@ -492,6 +492,17 @@ pub fn For(comptime Config: type) type {
                 callee_clobbers: ?[]const u32,
                 given: []const webs_.Given,
             ) CodegenError!Plan {
+                return initWithFp(scratch, func, mode, callee_clobbers, null, given);
+            }
+
+            pub fn initWithFp(
+                scratch: Allocator,
+                func: *const Function,
+                mode: CodegenMode,
+                callee_clobbers: ?[]const u32,
+                fp_clobbers: ?[]const u16,
+                given: []const webs_.Given,
+            ) CodegenError!Plan {
                 const profile = try frequency.profile(
                     scratch,
                     func,
@@ -534,6 +545,7 @@ pub fn For(comptime Config: type) type {
                         webs,
                         wishes.items,
                         callee_clobbers,
+                        fp_clobbers,
                     ),
                     .saves = &.{},
                 };
@@ -1327,6 +1339,7 @@ pub fn For(comptime Config: type) type {
                 webs: webs_.Webs,
                 moves: []const webs_.Wish,
                 masks: ?[]const u32,
+                fp_masks: ?[]const u16,
             ) !Placing {
                 const n = func.insts.len;
                 const chunks = alive_.chunksOf(func);
@@ -1364,13 +1377,13 @@ pub fn For(comptime Config: type) type {
                 if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
                 @memset(self.where, .{});
                 @memset(self.slot_of, NONE);
-                try self.readCalls(masks);
+                try self.readCalls(masks, fp_masks);
                 try self.readWishes(moves);
                 if (two_address and mode == .native) try self.readHints();
                 return self;
             }
 
-            fn readCalls(self: *Placing, masks: ?[]const u32) !void {
+            fn readCalls(self: *Placing, masks: ?[]const u32, fp_masks: ?[]const u16) !void {
                 const ops = self.func.insts.items(.op);
                 var calls: ArrayListUnmanaged(Call) = .empty;
                 const first = try self.a.alloc(u32, self.chunks + 1);
@@ -1378,7 +1391,10 @@ pub fn For(comptime Config: type) type {
                     if (i % 32 == 0) first[i / 32] = @intCast(calls.items.len);
                     if (op != .call and op != .call_indirect and op != .thread_addr and !losesRegisters(op)) continue;
                     const lost = callMask(self.func, i, if (op == .call) self.func.callArgsOf(i).len else 0, masks);
-                    const fp_lost: u16 = if (has_fp_bank and self.native) Config.fpClobbers(self.func, i) else 0;
+                    const fp_lost: u16 = if (has_fp_bank and self.native)
+                        Config.fpClobbers(self.func, i, fp_masks)
+                    else
+                        0;
                     if (lost == 0 and fp_lost == 0) continue;
                     try calls.append(self.a, .{
                         .at = @intCast(i),
@@ -2487,7 +2503,7 @@ test "regalloc two-address hints coalesce dying lhs into dst without overriding 
             return CALLEE_REGS_NATIVE;
         }
 
-        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
             return 0;
         }
     });
@@ -2657,7 +2673,7 @@ test "regalloc spill promotion keeps a heavily-read loop invariant in a register
             return CALLEE_REGS_NATIVE;
         }
 
-        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
             return 0;
         }
     });
@@ -2876,7 +2892,7 @@ test "regalloc straight-line eviction keeps heavily-reused state in registers ov
             return CALLEE_REGS_NATIVE;
         }
 
-        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
             return 0;
         }
     });
@@ -3004,7 +3020,7 @@ const TightColdArch = For(struct {
         return CALLEE_REGS_NATIVE;
     }
 
-    pub fn fpClobbers(_: *const Function, _: usize) u16 {
+    pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
         return 0;
     }
 });
