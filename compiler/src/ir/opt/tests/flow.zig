@@ -1525,3 +1525,89 @@ test "jump threading resolves a join branch whose comparison was computed in a d
     try t.expect(saw_phi);
     try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
 }
+
+test "flow proves narrow signed add/sub overflow dead after sign-extended bound and keeps unsafe cases" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]struct { is_sub: bool, bit_mask: bool, safe: bool }{
+        .{ .is_sub = false, .bit_mask = false, .safe = true },
+        .{ .is_sub = false, .bit_mask = true, .safe = true },
+        .{ .is_sub = true, .bit_mask = false, .safe = true },
+        .{ .is_sub = false, .bit_mask = false, .safe = false },
+        .{ .is_sub = true, .bit_mask = false, .safe = false },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "narrow_ovf", &.{.u64}, .i1);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.bitAnd(try b.param(0), try b.constU64(0xffff_ffff));
+        const sext = try b.asr(try b.shl(x, try b.constU64(32)), try b.constU64(32));
+        // Safe add: `sext < 6` (`[-2^31, 5]`, +1 fits). Unsafe add: `sext >= 0` (`[0, 2^31-1]`, +1 can wrap).
+        // Safe sub: `-6 < sext` (`[-5, 2^31-1]`, -1 fits). Unsafe sub: `sext < 6` (`i32::MIN - 1` wraps).
+        const cond = if (!case.is_sub and case.safe)
+            try b.cmp(.cmp_le, try b.constU64(6), sext)
+        else if (case.is_sub and case.safe)
+            try b.cmp(.cmp_le, sext, try b.constU64(@bitCast(@as(i64, -6))))
+        else if (!case.is_sub)
+            try b.cmp(.cmp_lt, sext, try b.constU64(0))
+        else
+            try b.cmp(.cmp_le, try b.constU64(6), sext);
+        try b.branch(cond, exit, body);
+        b.switchToBlock(body);
+        const one = try b.constU64(1);
+        const raw = if (case.is_sub) try b.sub(x, one) else try b.add(x, one);
+        const v = try b.bitAnd(raw, try b.constU64(0xffff_ffff));
+        const both = try b.bitAnd(try b.bitXor(x, v), try b.bitXor(one, if (case.is_sub) x else v));
+        const ovf = if (case.bit_mask)
+            try b.cmp(.cmp_ne, try b.bitAnd(both, try b.constU64(0x8000_0000)), try b.constU64(0))
+        else
+            try b.cmp(.cmp_ule, try b.constU64(0x8000_0000), both);
+        try b.ret(ovf);
+        b.switchToBlock(exit);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(body).lhs;
+        try t.expectEqual(case.safe, f.insts.items(.op)[ret_val] == .const_u64);
+        if (case.safe) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+}
+
+test "flow proves umulh zero from transitive order upper bounds" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]bool{ true, false }) |safe| {
+        var b = try ssa.SsaBuilder.init(a, "mul_bound", &.{ .u64, .u64, .u64 }, .i1);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const check_n = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const idx = try b.param(0);
+        const n = try b.param(1);
+        const stride = try b.param(2);
+        const cap = try b.constU64(if (safe) 1_000_000 else (@as(u64, 1) << 40));
+        try b.branch(try b.cmp(.cmp_ule, n, cap), check_n, exit);
+        b.switchToBlock(check_n);
+        try b.branch(try b.cmp(.cmp_ult, idx, n), body, exit);
+        b.switchToBlock(body);
+        const s = try b.bitAnd(stride, try b.constU64(if (safe) 0xffff else 0xffff_ffff));
+        const hi = try b.umulh(idx, s);
+        const ovf = try b.cmp(.cmp_ne, hi, try b.constU64(0));
+        try b.ret(ovf);
+        b.switchToBlock(exit);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(body).lhs;
+        try t.expectEqual(safe, f.insts.items(.op)[ret_val] == .const_u64);
+        if (safe) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+}
