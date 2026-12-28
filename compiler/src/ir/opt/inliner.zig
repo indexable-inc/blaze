@@ -467,7 +467,7 @@ fn collectNativeCandidates(
             var has_encoded = v.has_encoded;
             if (v.has_stack) {
                 if (failed_compact.get(id)) continue;
-                _ = scratch.reset(.retain_capacity);
+                _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
                 has_encoded = try compactVectorLeaf(a, scratch.allocator(), view, id) orelse {
                     failed_compact.set(id);
                     continue;
@@ -533,7 +533,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
             graphs,
         );
         if (!found.any) return;
-        _ = scratch.reset(.retain_capacity);
+        _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         try call_graph.stopCycles(scratch.allocator(), graphs);
         const caller_cap = if (found.any_tiny) tiny_caller_limit else native_caller_limit;
 
@@ -547,7 +547,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
             {
                 continue;
             }
-            _ = scratch.reset(.retain_capacity);
+            _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             const tmp = scratch.allocator();
             const pick = try selectNativeSites(
                 tmp,

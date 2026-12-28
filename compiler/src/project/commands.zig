@@ -187,7 +187,7 @@ fn acquire(io: Io) !pool.SharedPoolLease {
 }
 
 fn threads() !u32 {
-    return try pool.requestedJobs() orelse @intCast(try std.Thread.getCpuCount());
+    return pool.defaultJobs();
 }
 
 /// What a command takes from earlier checks of the package.
