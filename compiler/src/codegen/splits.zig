@@ -297,7 +297,7 @@ pub fn For(comptime Ra: type) type {
                 const tys = s.f.insts.items(.ty);
                 const home = s.plan.alive.home;
                 for (s.webOf(w)) |v| {
-                    if (!tys[v].isIntOrPtr() or ops[v] == .const_u64) return false;
+                    if (!tys[v].isIntOrPtr() or s.plan.placing.isRematWeb(v)) return false;
                     if (ops[v] == .param and home[v] != 0) return false;
                 }
                 return (s.cuts.items.len + 1) * s.f.blocks.items.len <= most_places;
@@ -1314,7 +1314,7 @@ pub fn For(comptime Ra: type) type {
                 for (0..n) |v| {
                     if (plan.alive.of(v).len == 0) continue;
                     web_size[webs.find(@intCast(v))] += 1;
-                    if (plan.at(@intCast(v)).tag == .spill and tys[v].isIntOrPtr() and ops[v] != .const_u64 and
+                    if (plan.at(@intCast(v)).tag == .spill and tys[v].isIntOrPtr() and !p.isRematWeb(@intCast(v)) and
                         !(ops[v] == .param and plan.alive.home[v] != 0))
                     {
                         cand_count += 1;
@@ -1579,7 +1579,7 @@ pub fn For(comptime Ra: type) type {
                             self.plan.alive.home[victim] != b or
                             victim >= reload_pos or
                             !tys[victim].isIntOrPtr() or
-                            ops[victim] == .const_u64 or
+                            p.isRematWeb(victim) or
                             ops[victim] == .phi or
                             ops[victim] == .caught or
                             isCmpOp(ops[victim]) or
@@ -1943,7 +1943,7 @@ pub fn For(comptime Ra: type) type {
                 var cands: ArrayList(Id) = .empty;
                 for (0..f.insts.len) |v| {
                     if (plan.alive.of(v).len == 0 or plan.at(@intCast(v)).tag != .spill) continue;
-                    if (!tys[v].isIntOrPtr() or ops[v] == .const_u64) continue;
+                    if (!tys[v].isIntOrPtr() or plan.placing.isRematWeb(@intCast(v))) continue;
                     if (ops[v] == .param and plan.alive.home[v] != 0) continue;
                     if (self.usesOf(@intCast(v)).len == 0) continue;
                     try cands.append(tmp, @intCast(v));

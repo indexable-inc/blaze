@@ -19,6 +19,7 @@ pub const Landing = @import("common.zig").Landing;
 const NONE = ssa.NONE;
 const debug = std.debug;
 const math = std.math;
+const meta = std.meta;
 
 /// Locations: 0..31 general, 32..63 vector, 64 flags, then tracked slots.
 pub const FP = 32;
@@ -410,6 +411,13 @@ fn fitsIn32(ty: ssa.IrType) bool {
 
 /// `low`: only the low half of what the location had where the block begins, as a call leaves it.
 /// `deps`: operands of the current group this value was computed from.
+const Const = union(enum) {
+    bits: u64,
+    fn_ptr: u32,
+    str_ptr: u32,
+    global_addr: u32,
+};
+
 pub const Cell = packed struct(u64) {
     tag: Tag,
     deps: u28 = 0,
@@ -512,7 +520,7 @@ pub fn For(comptime Isa: type) type {
         undo: List(Slot) = .empty,
         in_edge: bool = false,
 
-        consts: List(u64) = .empty,
+        consts: List(Const) = .empty,
         /// Words of the vector registers that calls, returns and entry code fill by halves.
         joined: List([2]Cell) = .empty,
         deferred: []bool,
@@ -961,8 +969,13 @@ pub fn For(comptime Isa: type) type {
             if (want.tag != .id) return false;
             const v = want.val;
             return switch (cell.tag) {
-                .constant => c.ops[v] == .const_u64 and c.in.f.constValueAt(v) == c.consts.items[cell.val],
-                .addr => if (c.objectAt(v)) |base| base == cell.val else false,
+                .constant => switch (c.consts.items[cell.val]) {
+                    .bits => |k| c.ops[v] == .const_u64 and c.in.f.constValueAt(v) == k,
+                    .fn_ptr => |target| c.ops[v] == .fn_ptr and c.aux[v] == target,
+                    .str_ptr => |off| c.ops[v] == .str_ptr and c.lhs[v] == off,
+                    .global_addr => |off| c.ops[v] == .global_addr and c.lhs[v] == off,
+                },
+                .addr => if (c.addrOfValue(v)) |base| base == cell.val else false,
                 else => false,
             };
         }
@@ -1002,8 +1015,21 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn constant(c: *Self, v: u64) Error!Cell {
+            try c.consts.append(c.a, .{ .bits = v });
+            return .{ .tag = .constant, .val = @intCast(c.consts.items.len - 1) };
+        }
+
+        fn symConstant(c: *Self, v: Const) Error!Cell {
             try c.consts.append(c.a, v);
             return .{ .tag = .constant, .val = @intCast(c.consts.items.len - 1) };
+        }
+
+        fn constBits(c: *const Self, cell: Cell) ?u64 {
+            if (cell.tag != .constant) return null;
+            return switch (c.consts.items[cell.val]) {
+                .bits => |k| k,
+                else => null,
+            };
         }
 
         fn raw(c: *Self, r: u8) Error!Cell {
@@ -1028,11 +1054,12 @@ pub fn For(comptime Isa: type) type {
             switch (cell.tag) {
                 .in, .low, .low32 => if (cell.val == r) return cell,
                 .constant => if (cell.val >= c.const_begin) return cell,
+                .addr => {},
                 else => return cell,
             }
             const from_in = cell.tag == .in or cell.tag == .low or cell.tag == .low32;
             if (from_in and c.ofHome(cell.val, null) != null) return cell;
-            const v = c.ofHome(r, if (cell.tag == .constant) cell else null) orelse return cell;
+            const v = c.ofHome(r, if (cell.tag == .constant or cell.tag == .addr) cell else null) orelse return cell;
             if (cell.tag == .low32 and !fitsIn32(c.in.f.insts.items(.ty)[v])) return cell;
             if (from_in) try c.need(c.block, cell.val, id(v));
             c.s.regs[r] = id(v);
@@ -1118,10 +1145,11 @@ pub fn For(comptime Isa: type) type {
                             break :blk @as(u28, 1) << @intCast(k);
                         }
                     }
+                    const bits = c.constBits(cell) orelse return c.fail(.wrong_constant, r, NONE, cell);
                     if (!c.own_consts and
-                        c.own != c.consts.items[cell.val] and
-                        c.farOffset() != c.consts.items[cell.val] and
-                        !c.reductionConstant(r, c.consts.items[cell.val]))
+                        c.own != bits and
+                        c.farOffset() != bits and
+                        !c.reductionConstant(r, bits))
                     {
                         return c.fail(.wrong_constant, r, NONE, cell);
                     }
@@ -1172,15 +1200,22 @@ pub fn For(comptime Isa: type) type {
             };
         }
 
-        /// Equal constants are one operand: no code can tell them apart.
+        /// Equal constants, symbols, or frame addresses are one operand: no code can tell them apart.
+        fn sameValue(c: *const Self, x: u32, v: u32) bool {
+            if (x == v) return true;
+            const op = c.ops[v];
+            if (op == .const_u64) return c.ops[x] == .const_u64 and c.in.f.constValueAt(x) == c.in.f.constValueAt(v);
+            if (op == .fn_ptr) return c.ops[x] == .fn_ptr and c.aux[x] == c.aux[v];
+            if (op == .str_ptr or op == .global_addr) return c.ops[x] == op and c.lhs[x] == c.lhs[v];
+            if (c.addrOfValue(v)) |av| {
+                if (c.addrOfValue(x)) |ax| return ax == av;
+            }
+            return false;
+        }
+
         fn leaf(c: *const Self, v: u32) ?u28 {
-            const literal = c.ops[v] == .const_u64;
             for (c.ids[0..c.n], 0..) |x, k| {
-                if (x == v or
-                    (literal and c.ops[x] == .const_u64 and c.in.f.constValueAt(x) == c.in.f.constValueAt(v)))
-                {
-                    return @as(u28, 1) << @intCast(k);
-                }
+                if (c.sameValue(x, v)) return @as(u28, 1) << @intCast(k);
             }
             return null;
         }
@@ -1207,10 +1242,15 @@ pub fn For(comptime Isa: type) type {
                 return l | r;
             }
             if (c.leaf(v)) |bit| {
-                if (c.ops[v] == .const_u64 and c.twin(c.home(v) orelse return bit) == null) {
-                    if (c.n_twins == c.twins.len) return c.fail(.unsupported, NONE, v, .junk);
-                    c.twins[c.n_twins] = .{ .v = v, .bit = bit };
-                    c.n_twins += 1;
+                if (c.ids[@ctz(bit)] != v) {
+                    const dup = for (c.twins[0..c.n_twins]) |t| {
+                        if (t.v == v) break true;
+                    } else false;
+                    if (!dup) {
+                        if (c.n_twins == c.twins.len) return c.fail(.unsupported, NONE, v, .junk);
+                        c.twins[c.n_twins] = .{ .v = v, .bit = bit };
+                        c.n_twins += 1;
+                    }
                 }
                 return bit;
             }
@@ -1469,14 +1509,52 @@ pub fn For(comptime Isa: type) type {
             };
         }
 
+        /// Frame offset of a stack object or an interior/end `add(stack_alloc, const_u64)` address.
+        fn addrOfValue(c: *const Self, v: u32) ?i64 {
+            if (c.objectAt(v)) |base| return base;
+            if (c.ops[v] == .add and c.in.f.insts.items(.ty)[v].byteWidth() == 8) {
+                for ([_][2]u32{ .{ c.lhs[v], c.rhs[v] }, .{ c.rhs[v], c.lhs[v] } }) |p| {
+                    if (p[0] >= c.ops.len or p[1] >= c.ops.len) continue;
+                    if (c.ops[p[0]] != .stack_alloc or c.ops[p[1]] != .const_u64) continue;
+                    const base = c.objectAt(p[0]) orelse continue;
+                    const k = c.in.f.constValueAt(p[1]);
+                    if (k > c.lhs[p[0]] or k > (1 << 28)) continue;
+                    return base + @as(i64, @intCast(k));
+                }
+            }
+            return null;
+        }
+
+        /// Bounds `[lo, hi)` of the stack object owned or pointed into by `v`.
+        fn objectBounds(c: *const Self, v: u32) ?[2]i64 {
+            if (c.objectAt(v)) |base| return .{ base, base + c.lhs[v] };
+            if (c.ops[v] == .add and c.in.f.insts.items(.ty)[v].byteWidth() == 8) {
+                for ([_][2]u32{ .{ c.lhs[v], c.rhs[v] }, .{ c.rhs[v], c.lhs[v] } }) |p| {
+                    if (p[0] >= c.ops.len or p[1] >= c.ops.len) continue;
+                    if (c.ops[p[0]] != .stack_alloc or c.ops[p[1]] != .const_u64) continue;
+                    const base = c.objectAt(p[0]) orelse continue;
+                    const k = c.in.f.constValueAt(p[1]);
+                    if (k > c.lhs[p[0]] or k > (1 << 28)) continue;
+                    return .{ base + @as(i64, @intCast(k)), base + c.lhs[p[0]] };
+                }
+            }
+            return null;
+        }
+
         /// The operand whose object contains [offset, offset + width).
         fn object(c: *Self, offset: i64, width: u8) ?u28 {
             for (c.ids[0..c.n], 0..) |v, k| {
-                const base = c.objectAt(v) orelse continue;
-                if (offset < base or offset + width > base + c.lhs[v]) continue;
+                const bounds = c.objectBounds(v) orelse continue;
+                if (offset < bounds[0] or offset + width > bounds[1]) continue;
                 const bit = @as(u28, 1) << @intCast(k);
                 c.seen |= bit;
                 return bit;
+            }
+            for (c.twins[0..c.n_twins]) |t| {
+                const bounds = c.objectBounds(t.v) orelse continue;
+                if (offset < bounds[0] or offset + width > bounds[1]) continue;
+                c.seen |= t.bit;
+                return t.bit;
             }
             return null;
         }
@@ -1509,8 +1587,8 @@ pub fn For(comptime Isa: type) type {
             if (if (s.kind == .store) !op.isStore() else !op.isLoad()) return null;
             if (s.width != op.accessWidth()) return null;
             const ptr = c.lhs[u];
-            if (ptr >= c.ops.len or c.ops[ptr] != .stack_alloc) return null;
-            const base = c.objectAt(ptr) orelse return null;
+            if (ptr >= c.ops.len) return null;
+            const base = c.addrOfValue(ptr) orelse return null;
             const ssa_off: i64 = if (s.kind == .store) c.aux[u] else c.rhs[u];
             if (offset != base + ssa_off) return null;
             const bit = c.leaf(ptr) orelse return null;
@@ -1606,8 +1684,10 @@ pub fn For(comptime Isa: type) type {
                         try c.settled(s.a);
                     // Narrow moves (e.g. 32-bit movd) preserve at most 32 bits; GPR->FP moves carry at most 64 bits.
                     if (s.width < 8) {
-                        const is_reduction_const = val.tag == .constant and
-                            c.reductionConstant(s.rd, c.consts.items[val.val]);
+                        const is_reduction_const = if (c.constBits(val)) |bits|
+                            c.reductionConstant(s.rd, bits)
+                        else
+                            false;
                         const narrowing = c.block != NONE and
                             ((c.ops[c.first] == .reinterpret and fitsIn32(c.in.f.insts.items(.ty)[c.first])) or
                                 (c.inlineCall(c.first) and s.rd >= FP and s.a < FP and !is_reduction_const));
@@ -1624,7 +1704,10 @@ pub fn For(comptime Isa: type) type {
                             .id => if (!fitsIn32(c.in.f.insts.items(.ty)[val.val])) {
                                 val = .junk;
                             },
-                            .constant => val = try c.constant(c.consts.items[val.val] & 0xffff_ffff),
+                            .constant => val = if (c.constBits(val)) |bits|
+                                try c.constant(bits & 0xffff_ffff)
+                            else
+                                .junk,
                             .in, .low => val = .{ .tag = .low32, .val = val.val },
                             .temp => if (c.fp_chain_val != NONE and val.val == c.fp_chain_val and
                                 c.fp_chain_pos > c.first and c.in.f.insts.items(.ty)[c.fp_chain_pos - 1] != .f32)
@@ -1650,8 +1733,8 @@ pub fn For(comptime Isa: type) type {
                 },
                 .insert => {
                     const old = try c.raw(s.rd);
-                    if (old.tag != .constant) return c.fail(.wrong_value, s.rd, NONE, old);
-                    c.write(s.rd, try c.constant(c.consts.items[old.val] & s.keep | s.imm));
+                    const bits = c.constBits(old) orelse return c.fail(.wrong_value, s.rd, NONE, old);
+                    c.write(s.rd, try c.constant(bits & s.keep | s.imm));
                 },
                 .sp_set => c.s.sp = blk: {
                     const cell = try c.raw(s.a);
@@ -1677,7 +1760,7 @@ pub fn For(comptime Isa: type) type {
                 },
                 .mask => {
                     const cell = try c.raw(s.a);
-                    if (cell.tag == .constant) return c.write(s.rd, try c.constant(c.consts.items[cell.val] & s.keep));
+                    if (c.constBits(cell)) |bits| return c.write(s.rd, try c.constant(bits & s.keep));
                     if (c.block == NONE) return c.convertArgument(s);
                     c.write(s.rd, c.temp(try c.read(s.a), 0));
                 },
@@ -1710,18 +1793,20 @@ pub fn For(comptime Isa: type) type {
                         else => {},
                     };
                     if (c.block == NONE) return c.fail(.wrong_value, s.a, NONE, .junk);
+                    if (c.in.abi.x86 and s.a == NO and s.b == NO and s.c == NO and s.rd != NO and s.rd < FP) {
+                        if (try c.consumeRipSymPatch(s.rd)) |sym| {
+                            c.write(s.rd, sym);
+                            return;
+                        }
+                    }
                     const a_val: u32 = if (s.a < FLAGS and c.s.regs[s.a].tag == .temp) c.s.regs[s.a].val else NONE;
                     const b_val: u32 = if (s.b < FLAGS and c.s.regs[s.b].tag == .temp) c.s.regs[s.b].val else NONE;
-                    const b_const_bits: ?u64 = if (s.b < FLAGS and c.s.regs[s.b].tag == .constant)
-                        c.consts.items[c.s.regs[s.b].val]
-                    else
-                        null;
+                    const b_const_bits: ?u64 = if (s.b < FLAGS) c.constBits(c.s.regs[s.b]) else null;
                     const is_fneg_step = c.in.abi.x86 and s.rd >= FP and s.rd < FLAGS and
                         c.fp_chain_pos < c.last and c.ops[c.fp_chain_pos] == .fneg;
                     const is_vec_bcast_const = c.in.abi.x86 and s.a < FP and s.b == NO and s.c == NO and
                         s.rd >= FP and s.rd < FLAGS and
-                        c.s.regs[s.a].tag == .constant and
-                        c.reductionConstant(s.rd, c.consts.items[c.s.regs[s.a].val]);
+                        (if (c.constBits(c.s.regs[s.a])) |bits| c.reductionConstant(s.rd, bits) else false);
                     const d0 = if (is_vec_bcast_const) @as(u28, 0) else try c.read(s.a);
                     // An `fneg` sign-bit mask shares bits with `-0.0`; validate it via `b_const_bits`
                     // in `checkFpChainStep` without attributing a `-0.0` literal leaf to `fneg`'s result.
@@ -2386,15 +2471,14 @@ pub fn For(comptime Isa: type) type {
             if (s.kind == .syscall) {
                 if (c.ops[i] != .syscall or c.inlineCall(i)) return c.fail(.unsupported, NONE, NONE, .junk);
                 const number = c.s.regs[c.in.abi.syscall_number];
-                if (number.tag != .constant) return c.fail(.wrong_argument, c.in.abi.syscall_number, NONE, number);
+                if (c.constBits(number) == null) return c.fail(.wrong_argument, c.in.abi.syscall_number, NONE, number);
                 for (c.in.f.callArgsOf(i), 0..) |v, k| {
                     const r = c.in.abi.syscall_args[k];
                     // Linux spells MAP_PRIVATE | MAP_ANONYMOUS differently.
                     const cell = c.s.regs[r];
                     if (k == 3 and
                         c.ops[v] == .const_u64 and
-                        cell.tag == .constant and
-                        c.consts.items[cell.val] == 0x22)
+                        c.constBits(cell) == 0x22)
                     {
                         continue;
                     }
@@ -2593,12 +2677,35 @@ pub fn For(comptime Isa: type) type {
 
         fn patched(c: *Self, comptime name: []const u8, value: u32) Error!void {
             const list = @field(c.in.patches, name);
-            const k = std.meta.fieldIndex(Patches, name).?;
+            const k = meta.fieldIndex(Patches, name).?;
             if (c.used[k] == list.len) return c.fail(.wrong_patch, NONE, NONE, .junk);
             const p = list[c.used[k]];
             c.used[k] += 1;
             if (p.pos != c.pos or p.value != value) return c.fail(.wrong_patch, p.rd, NONE, .junk);
             if (p.rd != NO) c.write(p.rd, c.temp(0, 0));
+        }
+
+        fn hasRipSymPatch(c: *const Self) bool {
+            inline for (.{ "fn_ptr", "str_ptr", "global_addr" }) |name| {
+                const list = @field(c.in.patches, name);
+                const k = meta.fieldIndex(Patches, name).?;
+                if (c.used[k] < list.len and list[c.used[k]].pos == c.pos) return true;
+            }
+            return false;
+        }
+
+        fn consumeRipSymPatch(c: *Self, rd: u8) Error!?Cell {
+            inline for (.{ "fn_ptr", "str_ptr", "global_addr" }) |name| {
+                const list = @field(c.in.patches, name);
+                const k = meta.fieldIndex(Patches, name).?;
+                if (c.used[k] < list.len and list[c.used[k]].pos == c.pos) {
+                    const p = list[c.used[k]];
+                    if (p.rd != NO and p.rd != rd) return c.fail(.wrong_patch, p.rd, NONE, .junk);
+                    c.used[k] += 1;
+                    return try c.symConstant(@unionInit(Const, name, p.value));
+                }
+            }
+            return null;
         }
 
         // ---- control flow ----
@@ -3065,6 +3172,9 @@ pub fn For(comptime Isa: type) type {
             if (until == c.pos) switch (op) {
                 // No code: either nothing to do or folded into a later user.
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop, .const_u64 => return,
+                .fn_ptr, .str_ptr, .global_addr => return if (c.in.locs[first].tag == .remat or
+                    c.in.locs[first].tag == .none)
+                {} else c.fail(.result_not_in_home, NONE, first, .junk),
                 .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler })))
                     c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
@@ -3077,6 +3187,7 @@ pub fn For(comptime Isa: type) type {
                     return;
                 },
                 else => {
+                    if (op == .add and c.in.locs[first].tag == .remat and c.addrOfValue(first) != null) return;
                     // A private broadcast may fold into the product. Defer the
                     // freshly allocated slot so any ordinary use still fails.
                     if (op == .vector and last == first + 1 and c.vectorOp(first) == .vsplat64) {
@@ -3176,11 +3287,11 @@ pub fn For(comptime Isa: type) type {
             else
                 null;
             switch (op) {
-                .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
+                .fn_ptr => if (!c.in.abi.x86) try c.patched("fn_ptr", c.aux[first]),
                 .thread_addr => {
                     // What the call loses may be saved first.
                     const list = c.in.patches.thread_addr;
-                    const k = c.used[std.meta.fieldIndex(Patches, "thread_addr").?];
+                    const k = c.used[meta.fieldIndex(Patches, "thread_addr").?];
                     while (k < list.len and c.pos < @min(until, list[k].pos)) {
                         const s = try c.next();
                         if (s.kind != .store and s.kind != .vzeroupper) return c.fail(.unsupported, NONE, NONE, .junk);
@@ -3190,7 +3301,8 @@ pub fn For(comptime Isa: type) type {
                     c.clobber(c.in.abi.thread);
                     try c.patched("thread_addr", c.lhs[first]);
                 },
-                inline .str_ptr, .global_addr, .extern_addr => |tag| try c.patched(@tagName(tag), c.lhs[first]),
+                .extern_addr => try c.patched("extern_addr", c.lhs[first]),
+                inline .str_ptr, .global_addr => |tag| if (!c.in.abi.x86) try c.patched(@tagName(tag), c.lhs[first]),
                 else => {},
             }
             var jt_norm_checked = false;
@@ -3205,7 +3317,11 @@ pub fn For(comptime Isa: type) type {
                 }
                 const s = try c.next();
                 if (fixed) |regs| {
-                    if (s.kind == .op or (atomic and (s.kind == .load or s.kind == .store) and s.base == regs[0])) {
+                    const is_rip_remat = s.kind == .op and c.in.abi.x86 and
+                        s.a == NO and s.b == NO and s.c == NO and c.hasRipSymPatch();
+                    if ((!is_rip_remat and s.kind == .op) or
+                        (atomic and (s.kind == .load or s.kind == .store) and s.base == regs[0]))
+                    {
                         fixed = null;
                         const args = [_]u32{ c.lhs[first], c.rhs[first], c.aux[first] };
                         for (regs, args, 0..) |r, v, k| {
@@ -3487,6 +3603,7 @@ pub fn For(comptime Isa: type) type {
             const need_deps = c.group_deps[i] & ~c.const_leaves;
             switch (op) {
                 .const_u64 => return c.holds(cell, id(i)) == true,
+                .fn_ptr, .str_ptr, .global_addr => if (c.in.abi.x86) return c.holds(cell, id(i)) == true,
                 // Untouched since the pad began, which only the unwinder enters.
                 .caught => return cell.tag == .in and cell.val == c.in.abi.result[0],
                 .copy, .reinterpret => if (try c.isCopy(cell, c.lhs[i])) return true,
