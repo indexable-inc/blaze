@@ -179,9 +179,10 @@ fn isConflictMarker(line: S) bool {
 
 /// Whether a new file can have this path. In an archive another one could lead out of the library's folder. Git also
 /// refuses what Windows takes for `.git`, such as `git~1`, `.git.` and `.git `, so no name has a tilde, a colon, a
-/// backslash or a space, or a dot at its end. In a name with a tab or a carriage return, git quotes it.
+/// backslash or a space, or a dot at its end. It quotes a name with a quote or a control character, and `patch` takes
+/// no quoted name.
 fn isPath(path: S) bool {
-    if (mem.findAny(u8, path, "~:\\ \t\r") != null) return false;
+    for (path) |c| if (ascii.isControl(c) or mem.findScalar(u8, "~:\\ \"", c) != null) return false;
     var parts = mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or part[part.len - 1] == '.' or ascii.eqlIgnoreCase(part, ".git")) return false;
@@ -209,7 +210,10 @@ pub fn unsupported(change: S, why: S) error{UnsupportedLibraryPatch} {
 /// Applies a patch of git, which may only add files of text and change their lines. Anything else in it is an error,
 /// and so is an added conflict marker: it is text like any other, so that no comparison of the result finds it.
 pub fn patch(a: A, files: *Files, text: S) !void {
-    if (!mem.endsWith(u8, text, "\n")) return error.BadPatch;
+    if (!mem.endsWith(u8, text, "\n")) {
+        say("The patch does not end with a newline.\n", .{});
+        return error.BadPatch;
+    }
     var lines: Lines = .{ .rest = text };
     while (lines.nextAfter("diff --git ")) |names| {
         const added = lines.nextAfter("new file mode 100644\n") != null;
@@ -235,7 +239,11 @@ pub fn patch(a: A, files: *Files, text: S) !void {
         }
         if (lines.atEnd()) return unsupported(names, "it has no hunk");
         while (lines.nextAfter("@@ -")) |head| change.hunk(a, &lines, head) catch |err| {
-            if (err == error.BadPatch) say("A hunk of {s} is not what its head says: @@ -{s}", .{ path, head });
+            switch (err) {
+                error.BadPatch => say("A hunk of {s} is not what its head says: @@ -{s}", .{ path, head }),
+                error.UnsupportedLibraryPatch => say("That is in the hunk @@ -{s}", .{head}),
+                else => {},
+            }
             return err;
         };
         if (!lines.atEnd()) {
@@ -463,6 +471,8 @@ test "release: a patch that does not fit, or that its reader cannot carry, is re
         .{ "a\n", new ++ "--- /dev/null\n+++ b/.git./y\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
         .{ "a\n", new ++ "--- /dev/null\n+++ b/.git /y\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
         .{ "a\n", new ++ "--- /dev/null\n+++ b/a\tb\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
+        .{ "a\n", new ++ "--- /dev/null\n+++ b/a\"b\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
+        .{ "a\n", new ++ "--- /dev/null\n+++ b/a\x01b\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
         .{ "a\n", new ++ "--- /dev/null\n+++ b/y\r\n@@ -0,0 +1 @@\n+x\n", error.UnsupportedLibraryPatch },
         .{ "a\n", names ++ "@@ -1 +1,2 @@\n+<<<<<<< ours\n a\n", error.UnsupportedLibraryPatch },
         .{ "a\n", names ++ "@@ -1 +1,2 @@\n+||||||| base\n a\n", error.UnsupportedLibraryPatch },
