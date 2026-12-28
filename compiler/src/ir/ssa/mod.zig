@@ -525,6 +525,8 @@ pub const Function = struct {
     param_noalias_mask: u32 = 0,
     /// Applied after restoring the front-end product. Zero means no samples.
     profile_count: u64 = 0,
+    /// True when `attrs.cold` was inferred from zero out-of-line profile samples rather than source `#[cold]`.
+    profile_cold: bool = false,
     system_heap: SystemHeap = .unknown,
     name: []const u8,
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
@@ -686,8 +688,9 @@ pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
 /// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
 /// A name that has a `!` itself is spelled `!name`.
+/// A leading `\x01` marks a verbatim linker symbol name (suppressing target prefixing such as Mach-O's `_`).
 /// `?` at the end marks one that may be absent: its address is then zero.
-/// Both are part of the spelling so that interning, cache keys and images cannot lose it.
+/// All three are part of the spelling so that interning, cache keys and images cannot lose them.
 pub const Import = struct {
     /// Reserved import source. A source library name cannot contain a slash.
     pub const host_path = "/@host";
@@ -700,13 +703,28 @@ pub const Import = struct {
     name: []const u8,
     weak: bool = false,
 
-    pub fn parse(symbol: []const u8) error{InvalidSymbol}!Import {
-        const text = mem.cutSuffix(u8, symbol, "?") orelse symbol;
+    /// The verbatim linker symbol name after a leading `\x01` prefix, or null for a normal C name.
+    pub fn literal(i: Import) ?[]const u8 {
+        return mem.cutPrefix(u8, i.name, "\x01");
+    }
+
+    /// The linker symbol name on targets without a leading C underscore prefix (ELF, PE/COFF, Wasm).
+    pub fn symbol(i: Import) []const u8 {
+        return i.literal() orelse i.name;
+    }
+
+    pub fn parse(raw: []const u8) error{InvalidSymbol}!Import {
+        const text = mem.cutSuffix(u8, raw, "?") orelse raw;
         if (text.len == 0 or mem.findScalar(u8, text, 0) != null) return error.InvalidSymbol;
-        const weak = text.len != symbol.len;
-        const at = mem.findScalar(u8, text, '!') orelse return .{ .name = text, .weak = weak };
-        if (at + 1 == text.len) return error.InvalidSymbol;
-        return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
+        const weak = text.len != raw.len;
+        const library: ?[]const u8, const name: []const u8 = if (mem.findScalar(u8, text, '!')) |at| blk: {
+            if (at + 1 == text.len) return error.InvalidSymbol;
+            break :blk .{ if (at == 0) null else text[0..at], text[at + 1 ..] };
+        } else .{ null, text };
+        const body = mem.cutPrefix(u8, name, "\x01") orelse name;
+        if (body.len == 0) return error.InvalidSymbol;
+        for (body) |b| if (b < 0x20 or b == 0x7f) return error.InvalidSymbol;
+        return .{ .library = library, .name = name, .weak = weak };
     }
 
     /// A bare name stands for a library that nobody found. Code can call it, and no image can load it.

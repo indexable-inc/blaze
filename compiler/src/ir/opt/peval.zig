@@ -17,6 +17,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Plan = @import("rewrite.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
+const work_pool = @import("../../fast/work_pool.zig");
 const Allocator = std.mem.Allocator;
 const Module = ssa.Module;
 const Function = ssa.Function;
@@ -27,6 +28,7 @@ const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const mem = std.mem;
+const heap = std.heap;
 
 const max_domain: usize = 16;
 
@@ -331,6 +333,121 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
     return plan.emit(.{ .op = load_op, .ty = ty, .lhs = addr, .rhs = 0 });
 }
 
+fn hasEligibleCall(module: *const Module, f: *const Function, fn_idx: usize) bool {
+    const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
+    const auxs = f.insts.items(.aux);
+    const n_fns = module.functions.items.len;
+    var pos: usize = 0;
+    while (mem.findScalarPos(Op, ops, pos, .call)) |i| {
+        pos = i + 1;
+        if (f.unwinds(i)) continue;
+        const target = auxs[i];
+        if (target >= n_fns or target == fn_idx) continue;
+        const callee = &module.functions.items[target];
+        if (callee.machine != null or callee.blocks.items.len == 0 or callee.attrs.noreturn_ or callee.attrs.cold) {
+            continue;
+        }
+        const ty = tys[i];
+        const is_pair = ty == .pair64;
+        if (!is_pair and !ty.isInt() and !ty.isFloat()) continue;
+        if (ty.isPair() and !is_pair) continue;
+        const cargs = f.callArgsOf(i);
+        if (cargs.len != @as(usize, callee.param_count) + @intFromBool(is_pair)) continue;
+        return true;
+    }
+    return false;
+}
+
+/// Read-only probe returning true iff `partialEvalFunc` will fold at least one call in `fn_idx`.
+fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize) !bool {
+    const f = &module.functions.items[fn_idx];
+    if (f.machine != null or
+        f.attrs.cold or
+        f.blocks.items.len == 0 or
+        f.blocks.items[0].inst_start != 0 or
+        f.insts.len > 4096)
+    {
+        return false;
+    }
+    if (!hasEligibleCall(module, f, fn_idx)) return false;
+
+    const env = try EntryEnv.build(scratch, module, f);
+    const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
+    const auxs = f.insts.items(.aux);
+
+    for (ops, 0..) |op, i| {
+        if (op != .call or f.unwinds(i)) continue;
+        const target = auxs[i];
+        if (target >= module.functions.items.len or target == fn_idx) continue;
+        const callee = &module.functions.items[target];
+        if (callee.machine != null or callee.blocks.items.len == 0 or callee.attrs.noreturn_ or callee.attrs.cold) {
+            continue;
+        }
+        const ty = tys[i];
+        const is_pair = ty == .pair64;
+        if (!is_pair and !ty.isInt() and !ty.isFloat()) continue;
+        if (ty.isPair() and !is_pair) continue;
+
+        const cargs = f.callArgsOf(i);
+        const param_off: usize = @intFromBool(is_pair);
+        if (cargs.len != @as(usize, callee.param_count) + param_off) continue;
+
+        var dom = Domain{};
+        var ok = true;
+        for (cargs[param_off..]) |arg_id| {
+            _ = evalArgExpr(&env, f, arg_id, &dom, 0, 8) catch {
+                ok = false;
+                break;
+            };
+        }
+        if (!ok) continue;
+
+        var all_ok = true;
+        for (0..dom.count) |k| {
+            var interp = env.interp;
+            var run_args: [ssa.MAX_PARAMS + 1]Val = undefined;
+            if (is_pair) {
+                run_args[0] = .{ .slot = interp.allocate(16, 16) catch {
+                    all_ok = false;
+                    break;
+                } };
+            }
+            for (cargs[param_off..], 0..) |arg_id, ai| {
+                run_args[ai + param_off] = evalArgExpr(&env, f, arg_id, &dom, @intCast(k), 8) catch {
+                    all_ok = false;
+                    break;
+                };
+            }
+            if (!all_ok) break;
+            const ret = interp.call(target, run_args[0..cargs.len]) catch {
+                all_ok = false;
+                break;
+            };
+            if (is_pair) {
+                const w0 = interp.load(run_args[0], 0, 8) catch {
+                    all_ok = false;
+                    break;
+                };
+                const w1 = interp.load(run_args[0], 8, 8) catch {
+                    all_ok = false;
+                    break;
+                };
+                if (w0 != .word or w1 != .word) {
+                    all_ok = false;
+                    break;
+                }
+            } else if (ret != .word) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (all_ok) return true;
+    }
+    return false;
+}
+
 fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: usize) !bool {
     const f = &module.functions.items[fn_idx];
     if (f.machine != null or
@@ -341,7 +458,7 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
     {
         return false;
     }
-    if (mem.findScalar(Op, f.insts.items(.op), .call) == null) return false;
+    if (!hasEligibleCall(module, f, fn_idx)) return false;
 
     const env = try EntryEnv.build(scratch, module, f);
     var plan = Plan{ .a = scratch, .base = f.insts.len };
@@ -447,16 +564,85 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
 
 /// Run bounded partial evaluation and finite-domain table synthesis over all active functions.
 pub fn runModule(a: Allocator, module: *Module, modified: ?[]bool) !u32 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    return runModuleWithTeam(a, module, modified, null);
+}
+
+/// Parallelized module-level partial evaluation. Probes read-only across `team`, then commits
+/// only matching functions (and any downstream callers if a callee shrank) in deterministic order.
+pub fn runModuleWithTeam(
+    a: Allocator,
+    module: *Module,
+    modified: ?[]bool,
+    team: ?*work_pool.WorkPool,
+) !u32 {
+    const n = module.functions.items.len;
+    if (n == 0) return 0;
+    var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
-    var count: u32 = 0;
-    for (0..module.functions.items.len) |i| {
+    const s = arena.allocator();
+
+    var active = try s.alloc(usize, n);
+    var active_n: usize = 0;
+    for (0..n) |i| {
         if (modified) |mask| {
             if (!mask[i]) continue;
             mask[i] = false;
         }
-        _ = arena.reset(.retain_capacity);
-        if (try partialEvalFunc(a, arena.allocator(), module, i)) {
+        active[active_n] = i;
+        active_n += 1;
+    }
+    if (active_n == 0) return 0;
+
+    if (team == null or active_n < ssa.jobs.team_min) {
+        var local = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer local.deinit();
+        var count: u32 = 0;
+        for (active[0..active_n]) |i| {
+            _ = local.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            if (try partialEvalFunc(a, local.allocator(), module, i)) {
+                if (modified) |mask| mask[i] = true;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    const hits = try s.alloc(bool, n);
+    @memset(hits, false);
+    const ProbeBatch = struct {
+        module: *const Module,
+        hits: []bool,
+        failed: ssa.jobs.First(anyerror),
+
+        fn run(self: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
+            if (self.failed.skips(id)) return;
+            const ok = probeFunc(core.allocator(), self.module, id) catch |err| {
+                self.failed.put(lane, id, err);
+                return;
+            };
+            if (ok) self.hits[id] = true;
+        }
+    };
+    var batch: ProbeBatch = .{
+        .module = module,
+        .hits = hits,
+        .failed = try .init(s, team),
+    };
+    try ssa.jobs.each(team, module, active[0..active_n], &batch, ProbeBatch.run);
+    try batch.failed.check();
+
+    const first_pos: usize = for (active[0..active_n], 0..) |i, pos| {
+        if (hits[i]) break pos;
+    } else return 0;
+
+    // Commit in exact ascending function order from the first hit onward so rodata table
+    // offsets and fuel-sensitive downstream evaluations match serial execution bit-for-bit.
+    var local = heap.ArenaAllocator.init(heap.smp_allocator);
+    defer local.deinit();
+    var count: u32 = 0;
+    for (active[first_pos..active_n]) |i| {
+        _ = local.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+        if (try partialEvalFunc(a, local.allocator(), module, i)) {
             if (modified) |mask| mask[i] = true;
             count += 1;
         }

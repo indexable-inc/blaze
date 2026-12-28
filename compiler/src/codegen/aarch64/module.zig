@@ -19,6 +19,7 @@ const function = @import("function.zig");
 const compileFunction = function.compileFunction;
 const enc = @import("enc.zig");
 const unwind_tables = @import("../unwind_tables.zig");
+const fn_layout = @import("../fn_layout.zig");
 
 const regalloc = @import("regalloc.zig");
 const frequency = @import("../../ir/ssa/mod.zig").frequency;
@@ -58,7 +59,9 @@ const FnCompiled = struct {
         mask: u32,
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
-            for (x.calls) |*p| if (!p.rebind(f)) return false;
+            inline for (.{ x.calls, x.addresses, x.rodata, x.globals, x.externs }) |patches| {
+                for (patches) |*p| if (!p.rebind(f)) return false;
+            }
             return true;
         }
     };
@@ -153,7 +156,7 @@ const CompileBatch = struct {
             return;
         }
         if (batch.store) |store| {
-            const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, result) catch |err| {
+            const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, null, result) catch |err| {
                 result.frame = err;
                 return;
             };
@@ -280,7 +283,7 @@ pub fn compileOptimizedModuleFused(
     var dirty: []bool = undefined;
     _ = try opt.rounds(allocator, module, .{}, &dirty);
     defer allocator.free(dirty);
-    return emit(true, true, allocator, module, mode, cpu, dirty, null);
+    return emit(true, true, allocator, module, mode, cpu, dirty, null, false);
 }
 
 /// Compiles an entire `Module` into a flat, position-independent AArch64 image
@@ -300,7 +303,7 @@ pub fn compileFullAbi(
     mode: CodegenMode,
     cpu: types.CpuFeatures,
 ) CodegenError!CompiledModule {
-    return emit(false, false, allocator, module, mode, cpu, null, null);
+    return emit(false, false, allocator, module, mode, cpu, null, null, false);
 }
 
 pub fn compileStored(
@@ -310,7 +313,18 @@ pub fn compileStored(
     cpu: types.CpuFeatures,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
-    return emit(false, true, a, m, mode, cpu, null, store);
+    return emit(false, true, a, m, mode, cpu, null, store, false);
+}
+
+pub fn compileStoredWithLayout(
+    a: Allocator,
+    m: *const Module,
+    mode: CodegenMode,
+    cpu: types.CpuFeatures,
+    store: ?*saved.Store,
+    order_functions: bool,
+) CodegenError!CompiledModule {
+    return emit(false, true, a, m, mode, cpu, null, store, order_functions);
 }
 
 fn emit(
@@ -322,6 +336,7 @@ fn emit(
     cpu: types.CpuFeatures,
     pending: ?[]bool,
     store: ?*saved.Store,
+    order_functions: bool,
 ) (if (fused) anyerror else CodegenError)!CompiledModule {
     try regalloc_check.signatures(module);
     var out: CompiledModule = .{};
@@ -333,6 +348,7 @@ fn emit(
         out.extern_syms.appendAssumeCapacity(try allocator.dupe(u8, sym));
     }
     try out.fn_byte_offsets.ensureTotalCapacity(allocator, module.functions.items.len);
+    try out.fn_byte_lens.ensureTotalCapacity(allocator, module.functions.items.len);
     try out.fn_frame_sizes.ensureTotalCapacity(allocator, module.functions.items.len);
 
     var scratch_arena = heap.ArenaAllocator.init(allocator);
@@ -394,13 +410,41 @@ fn emit(
 
         // Publish all offsets before workers copy. Each relocation only
         // writes its own function, so patch directly in the destination.
-        var total: usize = 0;
-        for (results, module.functions.items) |*result, *f| {
+        for (results) |*result| {
             out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
-            if (f.machine) |x| total = mem.alignForward(usize, total, @max(1, x.alignment / 4));
-            out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
+            const byte_len = math.cast(u32, result.words.items.len * 4) orelse return error.AdrOutOfRange;
+            out.fn_byte_lens.appendAssumeCapacity(byte_len);
+        }
+        const layout_order = if (order_functions and !mode.isSfi() and count > 2)
+            try fn_layout.order(scratch, module, out.fn_byte_lens.items)
+        else blk: {
+            const seq = try scratch.alloc(u32, count);
+            for (seq, 0..) |*slot, i| slot.* = @intCast(i);
+            break :blk seq;
+        };
+        out.fn_byte_offsets.items.len = count;
+        var total: usize = 0;
+        for (layout_order) |id| {
+            const result = &results[id];
+            const f = &module.functions.items[id];
+            if (f.machine) |x| {
+                const align_words = @max(1, x.alignment / 4);
+                const aligned = mem.alignForward(u64, total, align_words);
+                if (aligned > math.maxInt(u32) / 4) return error.AdrOutOfRange;
+                total = @intCast(aligned);
+            }
+            if (total > math.maxInt(u32) / 4) return error.AdrOutOfRange;
+            out.fn_byte_offsets.items[id] = @intCast(total * 4);
             total += result.words.items.len;
             if (total > math.maxInt(u32) / 4) return error.AdrOutOfRange;
+        }
+        const slot_ends = try scratch.alloc(u32, count);
+        for (layout_order, 0..) |id, pos| {
+            const next_word: usize = if (pos + 1 < layout_order.len)
+                out.fn_byte_offsets.items[layout_order[pos + 1]] / 4
+            else
+                total;
+            slot_ends[id] = @intCast(next_word);
         }
         if (store) |s| try s.capture(results);
         const padded = mem.alignForward(usize, total, @max(1, module.rodata_alignment / 4));
@@ -411,6 +455,7 @@ fn emit(
         const Merge = struct {
             results: []const FnCompiled,
             offsets: []const u32,
+            slot_ends: []const u32,
             words: []u32,
             rodata: i64,
             failures: []?anyerror,
@@ -421,7 +466,7 @@ fn emit(
                     const result = &m.results[i];
                     const base = m.offsets[i] / 4;
                     @memcpy(m.words[base..][0..result.words.items.len], result.words.items);
-                    const end = if (i + 1 < m.offsets.len) m.offsets[i + 1] / 4 else m.words.len;
+                    const end = m.slot_ends[i];
                     @memset(m.words[base + result.words.items.len .. end], 0xd503201f); // NOP
                     for (result.calls.items) |cp| {
                         const at = base + cp.word_idx;
@@ -463,6 +508,7 @@ fn emit(
         var merge = Merge{
             .results = results,
             .offsets = out.fn_byte_offsets.items,
+            .slot_ends = slot_ends,
             .words = out.words.items,
             .rodata = @intCast(padded * 4),
             .failures = failures,
@@ -471,7 +517,9 @@ fn emit(
         for (failures) |failure| if (failure) |err| return @errorCast(err);
         if (module.personality != null and !mode.isSfi()) {
             var list: std.ArrayList(unwind_tables.Function) = try .initCapacity(scratch, count);
-            for (results, out.fn_byte_offsets.items) |*r, start| {
+            for (layout_order) |id| {
+                const r = &results[id];
+                const start = out.fn_byte_offsets.items[id];
                 if (r.words.items.len != 0) list.appendAssumeCapacity(.{
                     .start = start,
                     .end = start + @as(u32, @intCast(r.words.items.len * 4)),

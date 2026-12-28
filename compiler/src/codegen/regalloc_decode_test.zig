@@ -116,22 +116,26 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                         n += 1;
                     },
                     x86_enc.Cond => args[k] = .ne,
-                    // Shift counts and narrow displacements.
-                    u8, i8 => args[k] = 7,
+                    x86_enc.Scale => args[k] = @fromBackingInt(@intCast(vector & 3)),
+                    // Shift counts, bit positions, and narrow displacements.
+                    u6, u8, i8 => args[k] = 7,
                     u4 => args[k] = vector,
                     else => args[k] = @intCast(number),
                 };
                 try @call(.auto, @field(x86_enc, name), args);
                 const use: Use = comptime if (named(name, .{ "loadBase8", "loadRsp8" }))
                     "ur" // The upper bits stay.
-                else if (starts(name, .{ "mov", "load", "lea", "pop" }))
-                    "wr"
-                else if (starts(name, .{ "cmp", "test", "push", "store", "call", "jmp" }))
-                    "rr"
+                else if (starts(name, .{
+                    "mov",  "load", "lea",  "pop",    "imulImm", "shlx",  "sarx",  "shrx", "rorx",
+                    "andn", "blsr", "blsi", "blsmsk", "bzhi",    "tzcnt", "lzcnt", "bsf",  "bsr",
+                }))
+                    "wrr"
+                else if (starts(name, .{ "cmp", "test", "bt", "push", "store", "call", "jmp" }))
+                    "rrr"
                 else if (starts(name, .{ "mulReg", "imulWide", "div", "idiv" }))
                     "r"
                 else
-                    "ur";
+                    "urr";
                 var extra = Seen{ .reads = 0, .writes = 0, .sp = mem.find(u8, name, "Rsp") != null };
                 if (comptime starts(name, .{ "mulReg", "imulWide" })) extra = .{ .reads = 1, .writes = 5, .sp = false };
                 if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };
@@ -523,7 +527,12 @@ fn around(
         in.params[0] = try b.select(.u64, in.params[1], in.params[0], in.params[2]);
     }
     const v = if (vector) |lanes| blk: {
-        const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
+        const second = if (lanes.hasConstArg())
+            try b.constU64(if (lanes == .shrn) 4 else 0x0e)
+        else if (lanes.binary())
+            try in.p(1)
+        else
+            ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
         const out = if (lanes.immediate()) turned: {
             if (lanes == .vwindow) {
@@ -568,20 +577,16 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
     return switch (op) {
-        .veven_u8x16,
-        .veven_u16x8,
-        .veven_u32x4,
-        .vodd_u8x16,
-        .vodd_u16x8,
-        .vodd_u32x4,
-        .vpairs_u8x16,
-        .vpairs_u16x8,
-        .vpairs_u32x4,
-        => true,
-        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or
-            op.immediate() and op != .vwindow or
-            op.shifts() != null or
-            op.sources() != null,
+        .eq, .and_, .or_, .xor, .pmax, .rev16 => true,
+        else => op.sources() != null,
+    };
+}
+
+/// These require x86-64 AVX2 (256-bit YMM).
+fn avx2Only(op: ssa.VectorOp) bool {
+    return switch (op) {
+        .vpair256, .vlo128, .vhi128, .vpair512, .vlo256, .vhi256 => true,
+        else => false,
     };
 }
 
@@ -621,6 +626,7 @@ const Sweep = struct {
                 answer catch |err| {
                     if (mode.isSfi() and err != error.WrongAllocation and err != error.WrongPeephole) continue;
                     if (vector) |lanes| {
+                        if (err == error.UnsupportedOp and avx2Only(lanes)) continue;
                         if (Mode == x86.CodegenMode and err == error.UnsupportedOp and neonOnly(lanes)) continue;
                     }
                     s.bad += 1;
@@ -818,7 +824,7 @@ fn Planter(comptime D: type) type {
                 if (s.shared) {
                     self.plant(in, .{ .isa = isa, .bases = .{ private, s.base } });
                 } else if (s.kind == .load and s.base != check.NO) private = s.base;
-                if (s.order == .arith and s.a >= FP and s.a != s.b and s.b < 64) {
+                if (s.order == .arith and (s.a >= FP or s.b == 1) and s.a != s.b and s.b < 64) {
                     self.plant(in, .{ .isa = isa, .at = pos });
                 }
                 if (self.words and s.kind == .store and s.width == 8 and s.base != SP) {
@@ -857,13 +863,15 @@ test "the allocation check reads every instruction and the order of every lane o
             decode.witness = &planter.witness;
             defer decode.witness = null;
             compile(a, &m, isa) catch |err| {
+                if (err == error.UnsupportedOp and avx2Only(op)) continue;
                 if (err == error.UnsupportedOp and isa == 1 and neonOnly(op)) continue;
                 bad += 1;
                 debug.print("{t}: {t}\n", .{ op, err });
                 continue;
             };
-            // On x86-64 a shift of each input makes a window, and what joins them has no order.
-            const ordered = op.ordered() and !(op == .vwindow and isa == 1);
+            // On x86-64 windows, table lookups, and narrow per-lane shifts combine inputs without ordered vector ops.
+            const ordered = op.ordered() and
+                !((op == .vwindow or op == .tbl or (op.shifts() orelse 8) < 8) and isa == 1);
             if (planter.unread == 0 and (!ordered or planter.refused != 0 and planter.missed == 0)) continue;
             bad += 1;
             debug.print("{t}: {d} instructions unread, {d} exchanged inputs pass\n", .{
@@ -883,5 +891,93 @@ fn compile(a: Allocator, m: *const ssa.Module, isa: usize) !void {
     } else {
         var out = try x86.compileModule(a, m, .native);
         out.deinit(a);
+    }
+}
+
+test "promoted vector checker handles coalesced .load and rejects omitted binary arithmetic" {
+    const a = testing.allocator;
+    // Coalesced .load between two promoted vector slots whose lifetimes meet at the copy.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "load_coalesce", &.{.ptr}, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p = try b.param(0);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, p, ssa.NONE, s0);
+        _ = try b.vector(.load, s0, ssa.NONE, s1);
+        _ = try b.vector(.vstore128, s1, p, ssa.NONE);
+        try b.ret(ssa.NONE);
+        _ = try m.addFunction(a, try b.finish());
+        var out = try x86.compileModule(a, &m, .native);
+        out.deinit(a);
+    }
+    // Fault injection: keep s0 and s1 live so s2 gets a distinct register (`movdqa s2, s0; paddd s2, s1`),
+    // then replace `paddd s2, s1` with `movdqa xmm1, s1` so both inputs are read and s2 holds a fresh temp
+    // with only s0's dependency. The checker must reject the missing arithmetic dependency.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "omit_arith", &.{.ptr}, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p = try b.param(0);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        const s2 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, p, ssa.NONE, s0);
+        _ = try b.vector(.vload128, try b.add(p, try b.constU64(16)), ssa.NONE, s1);
+        _ = try b.vector(.vadd_u32x4, s0, s1, s2);
+        _ = try b.vector(.vstore128, s2, p, ssa.NONE);
+        _ = try b.vector(.vstore128, s0, try b.add(p, try b.constU64(32)), ssa.NONE);
+        _ = try b.vector(.vstore128, s1, try b.add(p, try b.constU64(48)), ssa.NONE);
+        try b.ret(ssa.NONE);
+        _ = try m.addFunction(a, try b.finish());
+
+        const DropArith = struct {
+            const Isa = struct {
+                isa: x86_decode.Decoder,
+                at: u32,
+
+                pub fn decode(self: @This(), pos: u32) ?Step {
+                    const s = self.isa.decode(pos) orelse return null;
+                    if (pos == self.at) return .{ .kind = .move, .rd = FP + 1, .a = s.b, .next = s.next };
+                    return s;
+                }
+            };
+            witness: x86_decode.Witness = .{ .see = see },
+            refused: u32 = 0,
+            missed: u32 = 0,
+
+            fn see(w: *x86_decode.Witness, in: check.Input, isa: x86_decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                var arena: heap.ArenaAllocator = .init(testing.allocator);
+                defer arena.deinit();
+                var pos: u32 = 0;
+                while (pos < in.end) {
+                    const s = isa.decode(pos) orelse return;
+                    if (s.kind == .op and s.rd >= FP + 4 and s.b >= FP + 4) {
+                        var fault: check.Fault = .{};
+                        if (check.For(Isa).run(arena.allocator(), in, .{ .isa = isa, .at = pos }, &fault)) |_| {
+                            self.missed += 1;
+                        } else |_| {
+                            self.refused += 1;
+                        }
+                    }
+                    pos = s.next;
+                }
+            }
+        };
+        var probe: DropArith = .{};
+        x86_decode.witness = &probe.witness;
+        defer x86_decode.witness = null;
+        var out = try x86.compileModule(a, &m, .native);
+        out.deinit(a);
+        try testing.expect(probe.refused > 0);
+        try testing.expectEqual(@as(u32, 0), probe.missed);
     }
 }

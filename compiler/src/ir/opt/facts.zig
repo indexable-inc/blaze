@@ -13,6 +13,8 @@ const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 const math = std.math;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 const full = math.maxInt(u64);
 const lowest = math.minInt(i64);
 const highest = math.maxInt(i64);
@@ -163,7 +165,7 @@ ranges: []Range,
 /// The range at the definition, which later branches do not narrow.
 settled: []Range,
 why: []Because,
-orders: std.ArrayList(Order) = .empty,
+orders: ArrayList(Order) = .empty,
 /// The newest order that starts at each value, and the newest that ends there.
 first: []u32,
 last: []u32,
@@ -171,18 +173,22 @@ last: []u32,
 taken: []Id,
 sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
 /// Words that a value was compared with and is not, where its range has room for them, as for the tag of an enum.
-bars: std.ArrayList(struct { id: Id, not: u64 }) = .empty,
+bars: ArrayList(struct { id: Id, not: u64 }) = .empty,
+/// Signed intervals proved for sign-extended narrow integers (`asr(shl(id, shift), shift)`).
+narrow: ArrayList(struct { id: Id, shift: u6, smin: i64, smax: i64 }) = .empty,
+/// Unsigned products `(a, b)` proved not to overflow 64 bits (`umulh(a, b) == 0`), with optional `mul(a, b)` value.
+mul_safe: ArrayList(struct { a: Id, b: Id, prod: Id }) = .empty,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
 /// The arms of a `select` when its condition is false and when it is true, as its definition found them.
 arms: std.AutoHashMapUnmanaged(Id, struct { of: ssa.Inst, ranges: [2]Range }) = .empty,
-undo: std.ArrayList(Undo) = .empty,
+undo: ArrayList(Undo) = .empty,
 block: Block = 0,
 /// Set while a pass asks what an edge would mean, and so what is learned holds nowhere else.
 supposing: bool = false,
 
 const Undo = struct { id: Id, range: Range, because: Because };
-pub const Mark = struct { undo: usize, bars: usize, block: Block };
+pub const Mark = struct { undo: usize, bars: usize, narrow: usize, mul_safe: usize, block: Block };
 
 pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const n = f.insts.len;
@@ -223,6 +229,8 @@ pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
     s.arms.deinit(s.a);
     s.bars.deinit(s.a);
+    s.narrow.deinit(s.a);
+    s.mul_safe.deinit(s.a);
     s.undo.deinit(s.a);
     s.a.free(s.home);
     s.a.free(s.ranges);
@@ -236,7 +244,13 @@ pub fn deinit(s: *Store) void {
 }
 
 pub fn mark(s: *const Store) Mark {
-    return .{ .undo = s.undo.items.len, .bars = s.bars.items.len, .block = s.block };
+    return .{
+        .undo = s.undo.items.len,
+        .bars = s.bars.items.len,
+        .narrow = s.narrow.items.len,
+        .mul_safe = s.mul_safe.items.len,
+        .block = s.block,
+    };
 }
 
 pub fn leave(s: *Store, m: Mark) void {
@@ -246,6 +260,8 @@ pub fn leave(s: *Store, m: Mark) void {
         s.why[u.id] = u.because;
     }
     s.bars.shrinkRetainingCapacity(m.bars);
+    s.narrow.shrinkRetainingCapacity(m.narrow);
+    s.mul_safe.shrinkRetainingCapacity(m.mul_safe);
     s.block = m.block;
 }
 
@@ -284,7 +300,9 @@ pub fn known(s: *const Store, id: Id) ?u64 {
     if (id >= s.f.insts.len) return null;
     const x = s.f.insts.get(id);
     if (!x.op.isCompare()) return null;
-    return @intFromBool(s.decide(x.op, x.lhs, x.rhs) orelse return null);
+    if (s.decide(x.op, x.lhs, x.rhs)) |v| return @intFromBool(v);
+    if (s.overflowTest(x)) |test_| if (s.overflows(test_)) |v| return @intFromBool(v == test_.truth);
+    return null;
 }
 
 /// The range of a value whose definition the walk may not have reached, or did before it learned more, from what it is
@@ -334,10 +352,39 @@ pub fn learn(s: *Store, id: Id, r: Range, because: Because) !void {
             try s.undo.append(s.a, .{ .id = at, .range = old, .because = s.why[at] });
             s.ranges[at] = new;
             s.why[at] = because;
+            try s.recordNarrowSigned(at, new);
         }
         const op = s.f.insts.items(.op)[at];
         if (op != .copy and op != .reinterpret) return;
         at = s.f.insts.items(.lhs)[at];
+    }
+}
+
+/// If `at` is `asr(shl(src, k), k)` (sign-extension of a narrow signed integer), remember its narrowed
+/// signed interval on `src` (and through any redundant low-bit mask) so signed overflow checks on `src`
+/// can prove safety when `src` is stored zero-extended in a 64-bit register.
+fn recordNarrowSigned(s: *Store, at: Id, r: Range) !void {
+    const x = s.f.insts.get(at);
+    if (x.op != .asr or s.wide(x)) return;
+    const by = s.settledOf(x.rhs).single() orelse return;
+    if (by == 0 or by >= 64 or x.lhs >= s.f.insts.len) return;
+    const up = s.f.insts.get(x.lhs);
+    if (up.op != .shl or s.wide(up) or s.settledOf(up.rhs).single() != by) return;
+    const sh: u6 = @intCast(by);
+    const bound = @as(i128, 1) << @intCast(63 - sh);
+    if (r.smin < -bound or r.smax >= bound) return;
+    if (r.smin <= -bound and r.smax >= bound - 1) return;
+    const src = s.plain(up.lhs);
+    try s.narrow.append(s.a, .{ .id = src, .shift = sh, .smin = r.smin, .smax = r.smax });
+    const mask: u64 = @as(u64, full) >> sh;
+    if (checks.made(s.f, src, .bit_and)) |masked| {
+        const inner = if (s.settledOf(masked.rhs).single() == mask)
+            masked.lhs
+        else if (s.settledOf(masked.lhs).single() == mask)
+            masked.rhs
+        else
+            return;
+        try s.narrow.append(s.a, .{ .id = s.plain(inner), .shift = sh, .smin = r.smin, .smax = r.smax });
     }
 }
 
@@ -346,9 +393,18 @@ pub fn define(s: *Store, id: Id) !void {
     if (!s.word(id)) return;
     try s.learn(id, s.transfer(id), .operation);
     const x = s.f.insts.get(id);
-    if (x.op == .select and !s.supposing) try s.learn(id, try s.chosen(id, x), .operation);
+    if (x.op == .select and !s.supposing) {
+        try s.learn(id, try s.chosen(id, x), .operation);
+        try s.rememberSelect(id, x);
+    }
     s.settled[id] = s.settled[id].meet(s.ranges[id]);
     try s.remember(id, x);
+    if (x.op == .add and !s.supposing and x.ty == .u64 and s.word(x.lhs) and s.word(x.rhs)) {
+        if (s.boundedMulAdd(x.lhs, x.rhs)) |info| {
+            try s.precede(id, info.prod, -1, .operation);
+            try s.precede(info.mul_side, id, 0, .operation);
+        }
+    }
     if (x.op == .sub and
         !s.supposing and
         !s.wide(x) and
@@ -360,6 +416,29 @@ pub fn define(s: *Store, id: Id) !void {
         if (entry.found_existing) return;
         entry.value_ptr.* = s.taken[x.rhs];
         s.taken[x.rhs] = id;
+    }
+}
+
+/// Records `min(a, b) <= a, b` and `a, b <= max(a, b)` (unsigned and signed) as difference orders so
+/// transitive bounds checks through `n.min(slice.len())` or `a.max(b)` need no extra walk.
+fn rememberSelect(s: *Store, id: Id, x: ssa.Inst) !void {
+    if (s.wide(x) or x.lhs >= s.f.insts.len or !s.word(x.rhs) or !s.word(x.aux)) return;
+    const c = s.f.insts.get(x.lhs);
+    const signed = switch (c.op) {
+        .cmp_ult, .cmp_ule => false,
+        .cmp_lt, .cmp_le => true,
+        else => return,
+    };
+    const cl = s.plain(c.lhs);
+    const cr = s.plain(c.rhs);
+    const r = s.plain(x.rhs);
+    const a = s.plain(x.aux);
+    if (cl == r and cr == a) {
+        if (!s.ordered(id, x.rhs, 0, signed, s.block)) try s.order(id, x.rhs, 0, signed, .operation);
+        if (!s.ordered(id, x.aux, 0, signed, s.block)) try s.order(id, x.aux, 0, signed, .operation);
+    } else if (cl == a and cr == r) {
+        if (!s.ordered(x.rhs, id, 0, signed, s.block)) try s.order(x.rhs, id, 0, signed, .operation);
+        if (!s.ordered(x.aux, id, 0, signed, s.block)) try s.order(x.aux, id, 0, signed, .operation);
     }
 }
 
@@ -377,7 +456,7 @@ fn remember(s: *Store, id: Id, x: ssa.Inst) !void {
         const step = s.shift(x, null) orelse return;
         try s.precede(id, x.lhs, step, .operation);
         try s.precede(x.lhs, id, -step, .operation);
-    } else if (x.op == .sub and !s.fits(x, s.block) and s.fits(x, null))
+    } else if (x.op == .sub and !s.fits(id, x, s.block) and s.fits(id, x, null))
         try s.precede(id, x.lhs, -@as(i128, s.of(x.rhs).umin), .operation);
 }
 
@@ -485,6 +564,21 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
                 const gap = -@as(i128, @intFromBool((x.op == .cmp_lt) == at.truth));
                 try s.lower(if (at.truth) x.lhs else x.rhs, if (at.truth) x.rhs else x.lhs, gap, because);
             },
+            .adds_c => if (!s.wide(x) and s.word(x.lhs) and s.word(x.rhs)) {
+                const l = s.of(x.lhs);
+                const r = s.of(x.rhs);
+                if (!at.truth) {
+                    if (r.umin > 0) try s.learn(x.lhs, .upTo(full - r.umin), because);
+                    if (l.umin > 0) try s.learn(x.rhs, .upTo(full - l.umin), because);
+                } else {
+                    if (r.umax > 0) try s.learn(x.lhs, .{ .umin = (full - r.umax) + 1 }, because);
+                    if (l.umax > 0) try s.learn(x.rhs, .{ .umin = (full - l.umax) + 1 }, because);
+                }
+            },
+            .subs_b => if (!s.wide(x)) {
+                try s.less(if (at.truth) x.lhs else x.rhs, if (at.truth) x.rhs else x.lhs, at.truth, because);
+                for ([_]Id{ x.lhs, x.rhs }) |side| try s.moved(side, because);
+            },
             else => {},
         }
     }
@@ -542,11 +636,57 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
     }
     try s.precede(x, y, 0, because);
     try s.precede(y, x, 0, because);
-    // `x & mask == c` tells the bits under the mask.
-    const c = s.of(y).single() orelse return;
-    if (!s.word(x) or s.f.insts.items(.op)[x] != .bit_and) return;
-    const mask = s.of(s.f.insts.items(.rhs)[x]).single() orelse return;
-    try s.learn(s.f.insts.items(.lhs)[x], .{ .zeros = mask & ~c, .ones = mask & c }, because);
+    try s.order(x, y, 0, true, because);
+    try s.order(y, x, 0, true, because);
+    // `v & mask == c` and `v >> k == c` tell the bits of `v`.
+    for ([_][2]Id{ .{ x, y }, .{ y, x } }) |pair| {
+        const c = s.of(pair[1]).single() orelse continue;
+        if (!s.word(pair[0])) continue;
+        const v = s.f.insts.get(pair[0]);
+        if (s.wide(v)) continue;
+        if (v.op == .bit_and) {
+            if (s.of(v.rhs).single()) |mask| {
+                try s.learn(v.lhs, .{ .zeros = mask & ~c, .ones = mask & c }, because);
+            } else if (s.of(v.lhs).single()) |mask| {
+                try s.learn(v.rhs, .{ .zeros = mask & ~c, .ones = mask & c }, because);
+            }
+        } else if (v.op == .lsr) {
+            const by = s.of(v.rhs).single() orelse continue;
+            if (by >= 64) continue;
+            const k: u6 = @intCast(by);
+            if (c > @as(u64, full) >> k) continue;
+            const low_mask: u64 = if (k == 0) 0 else (@as(u64, 1) << k) - 1;
+            // High bits from k up match `c`; left-shifting fills the low k bits with 0 (unconstrained in both masks).
+            const high_zeros = (~c) << k;
+            std.debug.assert(high_zeros & low_mask == 0);
+            var r: Range = .{
+                .umin = c << k,
+                .umax = (c << k) | low_mask,
+                .zeros = high_zeros,
+                .ones = c << k,
+            };
+            r.tighten();
+            try s.learn(v.lhs, r, because);
+        } else if (v.op == .umulh and c == 0) {
+            const la = s.of(v.lhs);
+            const lb = s.of(v.rhs);
+            if (lb.umin > 0) try s.learn(v.lhs, .upTo(full / lb.umin), because);
+            if (la.umin > 0) try s.learn(v.rhs, .upTo(full / la.umin), because);
+            // Record relational no-overflow product `(a, b)` and any adjacent `mul(a, b)` value.
+            const blk = s.f.blocks.items[s.home[pair[0]]];
+            const lo = @max(blk.inst_start + 1, pair[0] -| 3);
+            const hi = @min(blk.inst_end - 1, pair[0] + 4);
+            var prod: Id = NONE;
+            for (lo..hi) |k| {
+                const m = s.f.insts.get(k);
+                if (m.op == .mul and m.ty == .u64 and pairs(m, v.lhs, v.rhs)) {
+                    prod = @intCast(k);
+                    break;
+                }
+            }
+            try s.mul_safe.append(s.a, .{ .a = s.plain(v.lhs), .b = s.plain(v.rhs), .prod = prod });
+        }
+    }
 }
 
 fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
@@ -559,13 +699,23 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         }
         if (r.umin == c) r.umin += 1;
         if (r.umax == c) r.umax -= 1;
+        const sc: i64 = @bitCast(c);
+        if (r.smin == sc and r.smin < r.smax) r.smin += 1;
+        if (r.smax == sc and r.smin < r.smax) r.smax -= 1;
         r.tighten();
         try s.learn(pair[0], r, because);
-        // One bit that is not clear is set.
+        // One bit that is not clear is set; `a >> k != 0` means `a >= 1 << k`.
         const v = pair[0];
-        if (c != 0 or !s.word(v) or s.f.insts.items(.op)[v] != .bit_and) continue;
-        const mask = s.of(s.f.insts.items(.rhs)[v]).single() orelse continue;
-        if (@popCount(mask) == 1) try s.learn(s.f.insts.items(.lhs)[v], .{ .ones = mask, .umin = mask }, because);
+        if (c != 0 or !s.word(v)) continue;
+        const inst = s.f.insts.get(v);
+        if (s.wide(inst)) continue;
+        if (inst.op == .bit_and) {
+            const mask = s.of(inst.rhs).single() orelse continue;
+            if (@popCount(mask) == 1) try s.learn(inst.lhs, .{ .ones = mask, .umin = mask }, because);
+        } else if (inst.op == .lsr) {
+            const by = s.of(inst.rhs).single() orelse continue;
+            if (by < 64) try s.learn(inst.lhs, .{ .umin = @as(u64, 1) << @intCast(by) }, because);
+        }
     }
     // What gives another word than it was added to is not zero.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
@@ -623,9 +773,59 @@ fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {
     if (high >= step) try s.learn(x, .upTo(high - step), because);
     if (low <= full - @as(u64, step)) try s.learn(y, .{ .umin = low + step }, because);
     try s.precede(x, y, -@as(i128, step), because);
+    try s.checkedOrder(x, y, strict, because);
     // What is left of p without q is at least that: q is as far below p.
     if (s.remainder(y)) |v| if (s.of(y).umin > 0) try s.precede(v.rhs, v.lhs, -@as(i128, s.of(y).umin), because);
     if (s.remainder(x)) |v| if (s.of(x).umax <= highest) try s.precede(v.lhs, v.rhs, s.of(x).umax, because);
+}
+
+/// Unsigned wrap checks for `low < high` (`strict`) or `low <= high` (`!strict`):
+/// - `a <= a +% b` (and `a < a +% b`) iff `a + b <= full` (no unsigned wrap)
+/// - `(a +% b) < a` iff `a + b >= 2^64` (unsigned wrap)
+/// - `(a -% b) <= a` iff `b <= a` (no unsigned underflow)
+fn checkedOrder(s: *Store, low: Id, high: Id, strict: bool, because: Because) !void {
+    if (!strict) {
+        const yv = s.f.insts.get(high);
+        if (yv.op == .add and yv.ty == .u64 and s.word(yv.lhs) and s.word(yv.rhs) and
+            (s.plain(low) == s.plain(yv.lhs) or s.plain(low) == s.plain(yv.rhs)))
+        {
+            const la = s.of(yv.lhs);
+            const lb = s.of(yv.rhs);
+            if (lb.umin > 0) try s.learn(yv.lhs, .upTo(full - lb.umin), because);
+            if (la.umin > 0) try s.learn(yv.rhs, .upTo(full - la.umin), because);
+            try s.precede(yv.lhs, high, -@as(i128, lb.umin), because);
+            try s.precede(yv.rhs, high, -@as(i128, la.umin), because);
+            if (lb.single()) |c| try s.precede(high, yv.lhs, c, because);
+            if (la.single()) |c| try s.precede(high, yv.rhs, c, because);
+            const sum_min = @as(u128, la.umin) + lb.umin;
+            const sum_max = @as(u128, la.umax) + lb.umax;
+            if (sum_min <= full) {
+                var yr: Range = .{ .umin = @intCast(sum_min), .umax = @intCast(@min(sum_max, full)) };
+                yr.tighten();
+                try s.learn(high, yr, because);
+            }
+        }
+        const xv = s.f.insts.get(low);
+        if (xv.op == .sub and xv.ty == .u64 and s.word(xv.lhs) and s.word(xv.rhs) and
+            s.plain(high) == s.plain(xv.lhs))
+        {
+            const lb = s.of(xv.rhs);
+            try s.precede(xv.rhs, xv.lhs, 0, because);
+            try s.precede(low, xv.lhs, -@as(i128, lb.umin), because);
+            if (lb.single()) |c| try s.precede(xv.lhs, low, c, because);
+        }
+        return;
+    }
+    // `low < high` with `low == add(a, b)` and `high == a` (or `b`) means `(a +% b) < a`, i.e. `a + b >= 2^64`.
+    const xv = s.f.insts.get(low);
+    if (xv.op == .add and xv.ty == .u64 and s.word(xv.lhs) and s.word(xv.rhs) and
+        (s.plain(high) == s.plain(xv.lhs) or s.plain(high) == s.plain(xv.rhs)))
+    {
+        const la = s.of(xv.lhs);
+        const lb = s.of(xv.rhs);
+        if (lb.umax > 0) try s.learn(xv.lhs, .{ .umin = (full - lb.umax) + 1 }, because);
+        if (la.umax > 0) try s.learn(xv.rhs, .{ .umin = (full - la.umax) + 1 }, because);
+    }
 }
 
 /// A value from before that is `p - q`.
@@ -667,10 +867,9 @@ pub fn overflow(s: *const Store, x: ssa.Inst) ?checks.Test {
 
 fn overflowTest(s: *const Store, x: ssa.Inst) ?checks.Test {
     if (x.op == .cmp_eq or x.op == .cmp_ne) {
-        return .{
-            .of = s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs) orelse return null,
-            .truth = x.op == .cmp_ne,
-        };
+        if (s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs)) |prod_ovf| {
+            return .{ .of = prod_ovf, .truth = x.op == .cmp_ne };
+        }
     }
     const left = s.of(x.lhs);
     const right = s.of(x.rhs);
@@ -685,13 +884,39 @@ fn product(s: *const Store, high: Id, sign: Id) ?Overflow {
     return if (pairs(low, h.lhs, h.rhs)) .{ .op = .mul, .a = h.lhs, .b = h.rhs, .result = spread.lhs } else null;
 }
 
+/// Tightest signed range `[smin, smax]` of `id` interpreted at width `sign` (`1 << (width - 1)`).
+fn signedAt(s: *const Store, id: Id, sign: u64) ?Range {
+    const r = s.of(id);
+    if (sign == checks.word_sign) return r;
+    const bound: i128 = sign;
+    const mask = sign | (sign - 1);
+    const sh: u6 = @intCast(@clz(sign));
+    var smin: i64 = @intCast(-bound);
+    var smax: i64 = @intCast(bound - 1);
+    if (r.smin >= -bound and r.smax < bound) {
+        smin = @max(smin, r.smin);
+        smax = @min(smax, r.smax);
+    } else if (r.umin >= sign and r.umax <= mask) {
+        smin = @max(smin, @as(i64, @intCast(@as(i128, r.umin) - 2 * bound)));
+        smax = @min(smax, @as(i64, @intCast(@as(i128, r.umax) - 2 * bound)));
+    }
+    const base = s.plain(id);
+    const narrow_items = s.narrow.items;
+    for (narrow_items[narrow_items.len -| barred_most..]) |one| {
+        if (one.id == base and one.shift == sh) {
+            smin = @max(smin, one.smin);
+            smax = @min(smax, one.smax);
+        }
+    }
+    if (smin > smax) return null;
+    return .within(smin, smax);
+}
+
 /// Whether `a op b` overflows, if it is the same whenever control is here.
 fn overflows(s: *const Store, t: checks.Test) ?bool {
-    const a = s.of(t.of.a);
-    const b = s.of(t.of.b);
+    const a = s.signedAt(t.of.a, t.sign) orelse return null;
+    const b = s.signedAt(t.of.b, t.sign) orelse return null;
     const bound: i128 = t.sign;
-    // Only when both original inputs fit does the test concern their mathematical values.
-    if (@min(a.smin, b.smin) < -bound or @max(a.smax, b.smax) >= bound) return null;
     const low, const high = ends(t.of.op, a, b);
     if (low >= -bound and high < bound) return false;
     return if (high < -bound or low >= bound) true else null;
@@ -751,15 +976,16 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
             if (x == y) return gap == 0;
             if (@as(i128, l.smax) - r.smin <= gap) return true;
             if (@as(i128, l.smin) - r.smax > gap) return false;
-            if (s.ordered(x, y, gap, true, null)) return true;
-            if (s.ordered(y, x, -1 - gap, true, null)) return false;
+            if (s.signedBounded(x, y, gap)) return true;
+            if (s.signedBounded(y, x, -1 - gap)) return false;
             // Below the sign bit both orders are the same.
             const top = @as(u64, 1) << 63;
             if (l.umax >= top or r.umax >= top) return null;
             return s.decide(if (op == .cmp_lt) .cmp_ult else .cmp_ule, x, y);
         },
         .adds_c => {
-            if (@as(u128, l.umax) + r.umax <= full) return false;
+            if (@as(u128, s.most(x, null)) + s.most(y, null) <= full) return false;
+            if (s.boundedMulAdd(x, y) != null) return false;
             return if (@as(u128, l.umin) + r.umin > full) true else null;
         },
         else => return null,
@@ -773,6 +999,32 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
 pub fn bounded(s: *const Store, x: Id, y: Id, gap: i128) bool {
     var walk: Walk = .{ .s = s, .goal = y, .fuel = @intCast(choices.limits.proof) };
     return walk.show(x, y, gap, null, @intCast(choices.limits.reach));
+}
+
+fn signedBounded(s: *const Store, x: Id, y: Id, gap: i128) bool {
+    var fuel: u8 = 32;
+    return s.signedWalk(x, y, gap, 6, &fuel);
+}
+
+fn signedWalk(s: *const Store, x: Id, y: Id, gap: i128, left: u8, fuel: *u8) bool {
+    if (x == y) return gap >= 0;
+    if (!s.word(x) or !s.word(y)) return false;
+    if (@as(i128, s.of(x).smax) - s.of(y).smin <= gap) return true;
+    if (left == 0 or fuel.* == 0) return false;
+    fuel.* -= 1;
+    var next = s.first[x];
+    while (next != NONE) {
+        const o = s.orders.items[next];
+        next = o.next;
+        if (o.signed and s.holds(o, null) and s.signedWalk(o.b, y, gap - o.gap, left - 1, fuel)) return true;
+    }
+    next = s.last[y];
+    while (next != NONE) {
+        const o = s.orders.items[next];
+        next = o.before;
+        if (o.signed and s.holds(o, null) and s.signedWalk(x, o.a, gap - o.gap, left - 1, fuel)) return true;
+    }
+    return false;
 }
 
 const Walk = struct {
@@ -816,15 +1068,22 @@ const Walk = struct {
             .copy => return w.show(v.lhs, y, gap, at, left),
             .add, .sub => {
                 const step = s.shift(v, at) orelse {
-                    if (v.op == .sub) return s.fits(v, at) and w.show(v.lhs, y, gap, at, left - 1);
+                    if (v.op == .sub) {
+                        return s.fits(x, v, at) and
+                            w.show(v.lhs, y, gap + @as(i128, s.rangeAt(v.rhs, at).umin), at, left - 1);
+                    }
                     if (w.room(v, at, left)) |p| if (w.show(p, y, gap, at, left - 1)) return true;
-                    if (!s.fits(v, at)) return false;
+                    if (!s.fits(x, v, at)) return false;
+                    const r_max = s.rangeAt(v.rhs, at).umax;
+                    if (r_max < full and w.show(v.lhs, y, gap - @as(i128, r_max), at, left - 1)) return true;
+                    const l_max = s.rangeAt(v.lhs, at).umax;
+                    if (l_max < full and w.show(v.rhs, y, gap - @as(i128, l_max), at, left - 1)) return true;
                     // `a + (y - c)` is not above `y` where `a` is not above `c`: a place in what is left of a slice.
                     for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
                         const part = s.f.insts.get(pair[1]);
                         if (part.op != .sub or part.ty != .u64) continue;
                         if (w.show(part.lhs, y, 0, at, left - 1) and w.show(pair[0], part.rhs, gap, at, left - 1) and
-                            (s.fits(part, at) or w.show(part.rhs, part.lhs, 0, at, left - 1))) return true;
+                            (s.fits(pair[1], part, at) or w.show(part.rhs, part.lhs, 0, at, left - 1))) return true;
                     }
                     return false;
                 };
@@ -864,8 +1123,9 @@ const Walk = struct {
             .copy => return w.show(x, v.lhs, gap, at, left),
             .add, .sub => {
                 const step = s.shift(v, at) orelse
-                    return v.op == .add and (s.fits(v, at) or w.room(v, at, left) != null) and
-                        (w.show(x, v.lhs, gap, at, left - 1) or w.show(x, v.rhs, gap, at, left - 1));
+                    return v.op == .add and (s.fits(y, v, at) or w.room(v, at, left) != null) and
+                        (w.show(x, v.lhs, gap + @as(i128, s.rangeAt(v.rhs, at).umin), at, left - 1) or
+                            w.show(x, v.rhs, gap + @as(i128, s.rangeAt(v.lhs, at).umin), at, left - 1));
                 return w.show(x, v.lhs, gap + step, at, left - 1);
             },
             .select => {
@@ -976,24 +1236,35 @@ fn shift(s: *const Store, v: ssa.Inst, at: ?Block) ?i128 {
 }
 
 /// Whether the result is what the integers give.
-fn fits(s: *const Store, v: ssa.Inst, at: ?Block) bool {
+fn fits(s: *const Store, id: Id, v: ssa.Inst, at: ?Block) bool {
     const l = s.rangeAt(v.lhs, at);
     const r = s.rangeAt(v.rhs, at);
     if (v.op == .add) {
         if (@as(u128, l.umax) + r.umax <= full) return true;
+        if (id != NONE and (s.ordered(v.lhs, id, 0, false, at) or s.ordered(v.rhs, id, 0, false, at))) return true;
         return @as(i128, s.most(v.lhs, at)) + r.umax <= full or @as(i128, s.most(v.rhs, at)) + l.umax <= full;
     }
-    return l.umin >= r.umax or v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false, at);
+    if (l.umin >= r.umax) return true;
+    if (v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false, at)) return true;
+    return id != NONE and v.lhs != NONE and s.ordered(id, v.lhs, 0, false, at);
 }
 
 /// The greatest that `id` can be at the end of `at` or where the pass stands, also by what it is known to be below.
 fn most(s: *const Store, id: Id, at: ?Block) u64 {
+    return s.mostDepth(id, at, 2);
+}
+
+fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8) u64 {
     var all: i128 = s.rangeAt(id, at).umax;
-    var next = if (id < s.first.len) s.first[id] else NONE;
-    while (next != NONE) {
+    if (depth == 0 or id >= s.first.len) return @intCast(@max(all, 0));
+    var next = s.first[id];
+    var steps: u8 = 0;
+    while (next != NONE and steps < 16) : (steps += 1) {
         const o = s.orders.items[next];
         next = o.next;
-        if (!o.signed and s.holds(o, at)) all = @min(all, @as(i128, s.rangeAt(o.b, at).umax) + o.gap);
+        if (!o.signed and s.holds(o, at)) {
+            all = @min(all, @as(i128, s.mostDepth(o.b, at, depth - 1)) + o.gap);
+        }
     }
     return @intCast(@max(all, 0));
 }
@@ -1075,7 +1346,17 @@ pub fn transfer(s: *const Store, id: Id) Range {
             return r;
         },
         .global_addr, .str_ptr => return .{ .umin = 1 },
-        .gep => return if (s.within(x.lhs, x.rhs, x.aux)) .{ .umin = 1 } else .top,
+        .gep => {
+            const base_r = s.of(x.lhs);
+            if (x.aux == 0 or s.of(x.rhs).single() == 0) return base_r;
+            const off_r = arithmetic(.mul, s.of(x.rhs), .exact(x.aux));
+            var r = arithmetic(.add, base_r, off_r);
+            if (r.umin == 0 and s.within(x.lhs, x.rhs, x.aux)) {
+                r.umin = 1;
+                r.tighten();
+            }
+            return r;
+        },
         else => return .top,
     }
     if (x.ty != .u64 and x.ty != .i1 and x.ty != .ptr) return .top;
@@ -1090,18 +1371,150 @@ pub fn transfer(s: *const Store, id: Id) Range {
     }
     if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
     if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+    // For any power-of-two mask M = 2^k - 1, `((p +% M) & ~M) -% p == (-%p) & M <= M` for all 64-bit `p`.
+    if (x.op == .sub and (x.ty == .u64 or x.ty == .ptr)) {
+        if (alignSlackMask(s, x.lhs, x.rhs)) |mask| r.umax = @min(r.umax, mask);
+    }
+    if (x.op == .umulh or x.op == .mul) {
+        if (x.op == .umulh and s.mulNoOverflow(x.lhs, x.rhs)) return .exact(0);
+        const l_max = @min(s.of(x.lhs).umax, s.most(x.lhs, null));
+        const r_max = @min(s.of(x.rhs).umax, s.most(x.rhs, null));
+        const prod = @as(u128, l_max) * r_max;
+        if (x.op == .umulh) {
+            r.umax = @min(r.umax, @as(u64, @intCast(prod >> 64)));
+        } else if (prod <= full) {
+            r.umax = @min(r.umax, @as(u64, @intCast(prod)));
+        }
+    }
     r.tighten();
     return r;
 }
 
-/// Whether `base + at * size` is the address of an element of a slice that the caller lent. Such an address is not
-/// zero: the elements lie one after the other below the end of memory, and nothing is at zero.
+/// If `lhs` is `((rhs +% M) & ~M)` for a power-of-two alignment mask `M = 2^k - 1`, returns `M`.
+fn alignSlackMask(s: *const Store, lhs: Id, rhs: Id) ?u64 {
+    if (lhs >= s.f.insts.len) return null;
+    const masked = s.f.insts.get(lhs);
+    if (masked.op != .bit_and or s.wide(masked)) return null;
+    const base_rhs = s.plain(rhs);
+    for ([_][2]Id{ .{ masked.lhs, masked.rhs }, .{ masked.rhs, masked.lhs } }) |and_pair| {
+        const hi_mask = s.of(and_pair[1]).single() orelse continue;
+        const m = ~hi_mask;
+        if (m == 0 or m == full or (m & (m +% 1)) != 0) continue;
+        if (and_pair[0] >= s.f.insts.len) continue;
+        const added = s.f.insts.get(and_pair[0]);
+        if (added.op != .add or s.wide(added)) continue;
+        for ([_][2]Id{ .{ added.lhs, added.rhs }, .{ added.rhs, added.lhs } }) |add_pair| {
+            if (s.of(add_pair[1]).single() == m and s.plain(add_pair[0]) == base_rhs) return m;
+        }
+    }
+    return null;
+}
+
+/// True when an active dominating `umulh(a, b) == 0` proves `x * y <= a * b <= full`.
+fn mulNoOverflow(s: *const Store, x: Id, y: Id) bool {
+    const items = s.mul_safe.items;
+    const start = items.len -| 32;
+    var i = items.len;
+    while (i > start) {
+        i -= 1;
+        const e = items[i];
+        if ((s.bounded(x, e.a, 0) and s.bounded(y, e.b, 0)) or
+            (s.bounded(x, e.b, 0) and s.bounded(y, e.a, 0))) return true;
+    }
+    return false;
+}
+
+/// Recognizes `mul(r, stride) + col` where an active dominating `umulh(a, b) == 0` with `prod = mul(a, b)` proves
+/// `r < a`, `stride == b`, `col < b` (or symmetric), hence `r * b + col <= a * b - 1 = prod - 1 < 2^64`.
+fn boundedMulAdd(s: *const Store, lhs: Id, rhs: Id) ?struct { prod: Id, mul_side: Id } {
+    const items = s.mul_safe.items;
+    if (items.len == 0) return null;
+    const start = items.len -| 32;
+    for ([_][2]Id{ .{ lhs, rhs }, .{ rhs, lhs } }) |pair| {
+        const m_id = s.plain(pair[0]);
+        if (m_id >= s.f.insts.len) continue;
+        const m = s.f.insts.get(m_id);
+        if (m.op != .mul or m.ty != .u64) continue;
+        const col = pair[1];
+        var i = items.len;
+        while (i > start) {
+            i -= 1;
+            const e = items[i];
+            if (e.prod == NONE or !s.tree.dominates(s.home[e.prod], s.block)) continue;
+            if (s.of(e.a).umax == 0 or s.of(e.b).umax == 0) continue;
+            for ([_][2]Id{ .{ m.lhs, m.rhs }, .{ m.rhs, m.lhs } }) |mp| {
+                const r = mp[0];
+                const stride = s.plain(mp[1]);
+                if (stride == e.b and s.bounded(r, e.a, -1) and s.bounded(col, e.b, -1)) {
+                    return .{ .prod = e.prod, .mul_side = pair[0] };
+                }
+                if (stride == e.a and s.bounded(r, e.b, -1) and s.bounded(col, e.a, -1)) {
+                    return .{ .prod = e.prod, .mul_side = pair[0] };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Whether `base + at * size` lies strictly within a live non-null object (slice, borrowed aggregate, stack slot,
+/// string literal, or field inside a valid slice element). Such an address cannot wrap to zero.
 fn within(s: *const Store, base: Id, at: Id, size: u32) bool {
-    if (base >= s.f.insts.len or s.f.insts.items(.op)[base] != .param) return false;
-    const proof = s.f.borrow(base) orelse return false;
-    if (!proof.counted or proof.bytes != size) return false;
-    const count = s.input(@as(u32, proof.input) + 1) orelse return false;
-    return s.bounded(at, count, -1);
+    if (size == 0) return false;
+    if (withinBase(s, base, at, size, 0)) return true;
+    // Field offset within a valid element of a slice/object: `gep(gep(base, idx, elem_size), field, size)`.
+    const root = s.plain(base);
+    if (root < s.f.insts.len) {
+        const x = s.f.insts.get(root);
+        if (x.op == .gep and x.aux > 0) {
+            const field_bytes = @as(u128, s.of(at).umax) * size;
+            if (field_bytes < x.aux and withinBase(s, x.lhs, x.rhs, x.aux, field_bytes)) return true;
+        }
+    }
+    return false;
+}
+
+fn withinBase(s: *const Store, base: Id, at: Id, size: u32, extra_bytes: u128) bool {
+    if (base >= s.f.insts.len or size == 0) return false;
+    // Check borrow annotations on `base` directly before peeling plain copies.
+    if (s.f.borrow(base)) |proof| {
+        if (withinBorrow(s, base, proof, at, size, extra_bytes)) return true;
+    }
+    const root = s.plain(base);
+    if (root != base) {
+        if (s.f.borrow(root)) |proof| {
+            if (withinBorrow(s, root, proof, at, size, extra_bytes)) return true;
+        }
+    }
+    const x = s.f.insts.get(root);
+    const total_bytes = (@as(u128, s.of(at).umax) * size) +| extra_bytes;
+    return switch (x.op) {
+        .stack_alloc => total_bytes < x.lhs,
+        .str_ptr => total_bytes < x.rhs,
+        else => false,
+    };
+}
+
+fn withinBorrow(s: *const Store, base: Id, proof: ssa.Borrow, at: Id, size: u32, extra_bytes: u128) bool {
+    if (proof.counted) {
+        if (s.f.insts.items(.op)[base] != .param) return false;
+        const count = s.input(@as(u32, proof.input) + 1) orelse return false;
+        if (proof.bytes == size and extra_bytes < size) return s.bounded(at, count, -1);
+        // Byte offset `idx * elem_size` into a counted slice parameter.
+        if (size == 1 and proof.bytes > 0 and extra_bytes < proof.bytes) {
+            const at_root = s.plain(at);
+            if (at_root < s.f.insts.len) {
+                const mx = s.f.insts.get(at_root);
+                if (mx.op == .mul and mx.ty == .u64) {
+                    if (s.of(mx.rhs).single() == proof.bytes and s.bounded(mx.lhs, count, -1)) return true;
+                    if (s.of(mx.lhs).single() == proof.bytes and s.bounded(mx.rhs, count, -1)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    const whole = proof.whole();
+    return whole > 0 and (@as(u128, s.of(at).umax) * size) +| extra_bytes < whole;
 }
 
 /// How many elements there are at most in the slice whose length the parameter is: no value is larger than half of
@@ -1196,7 +1609,7 @@ fn written(s: *const Store, id: Id) Range {
 }
 
 fn choice(s: *const Store, x: ssa.Inst) Range {
-    if (s.of(x.lhs).single()) |c| return s.of(if (c != 0) x.rhs else x.aux);
+    if (s.known(x.lhs)) |c| return s.of(if (c != 0) x.rhs else x.aux);
     if (!s.word(x.rhs) or !s.word(x.aux)) return .top;
     return s.of(x.rhs).join(s.of(x.aux));
 }
@@ -1342,4 +1755,124 @@ test "facts arithmetic holds for every word of small ranges" {
             }
         }
     }
+}
+
+test "facts proves relational umulh zero, bounded 2D index and non-null stack gep" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "grid_safe", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const checked = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    const fail = try b.createBlock();
+    b.switchToBlock(entry);
+    const rows = try b.param(0);
+    const cols = try b.param(1);
+    const col = try b.param(2);
+    const len = try b.param(3);
+    const prod = try b.mul(rows, cols);
+    const hi = try b.umulh(rows, cols);
+    const no_ovf = try b.cmp(.cmp_eq, hi, try b.constU64(0));
+    const col_ok = try b.cmp(.cmp_ult, col, cols);
+    const len_ok = try b.cmp(.cmp_ule, prod, len);
+    try b.branch(try b.bitAnd(try b.bitAnd(no_ovf, col_ok), len_ok), checked, fail);
+    b.switchToBlock(checked);
+    const slot = try b.stackAlloc(64, 8);
+    try b.writeVar(0, checked, try b.constU64(0));
+    try b.writeVar(1, checked, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const r = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    try b.branch(try b.cmp(.cmp_ult, r, rows), body, exit);
+    b.switchToBlock(body);
+    const r_hi = try b.umulh(r, cols);
+    const idx = try b.add(try b.mul(r, cols), col);
+    const carry = try b.addsC(try b.mul(r, cols), col);
+    const in_bounds = try b.cmp(.cmp_ult, idx, len);
+    const slot_elem = try b.gep(slot, try b.bitAnd(r, try b.constU64(7)), 8);
+    const ptr_nonnull = try b.cmp(.cmp_ne, try b.reinterpret(slot_elem, .u64), try b.constU64(0));
+    const next_acc = try b.add(acc, try b.add(try b.add(r_hi, carry), try b.add(in_bounds, ptr_nonnull)));
+    try b.writeVar(1, body, next_acc);
+    try b.writeVar(0, body, try b.add(r, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    b.switchToBlock(fail);
+    try b.ret(try b.constU64(0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("flow.zig").run(a, &f, a, false);
+    try ssa.validateFunc(a, &f, null);
+    // `r_hi` folds to 0, `carry` folds to 0, `in_bounds` folds to 1, `ptr_nonnull` folds to 1.
+    try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .umulh));
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .adds_c));
+}
+
+test "signed narrow i32 counted loop proves 7 * i < 64" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "i32_shift_bound", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    const i_sext = try b.asr(try b.shl(i, try b.constU64(32)), try b.constU64(32));
+    try b.branch(try b.cmp(.cmp_lt, i_sext, try b.constU64(10)), body, exit);
+    b.switchToBlock(body);
+    const shift_amt = try b.mul(i, try b.constU64(7));
+    const shift_ok = try b.cmp(.cmp_ult, shift_amt, try b.constU64(64));
+    try b.writeVar(1, body, try b.add(acc, try b.add(x, shift_ok)));
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("flow.zig").run(a, &f, a, false);
+    try ssa.validateFunc(a, &f, null);
+    // Header `cmp_lt` narrows to signless `cmp_ult`; body `cmp_ult(7 * i, 64)` folds away to constant 1.
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .cmp_lt));
+    try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .cmp_ult));
+}
+
+test "nested gep exceeding fixed-size object extent is not claimed non-null" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "oob_nested_gep", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const slot = try b.stackAlloc(9, 1);
+    const inner = try b.gep(slot, try b.constU64(1), 8); // byte offset 8 < 9
+    const outer = try b.gep(inner, try b.constU64(1), 4); // combined offset 12 >= 9
+    const cmp = try b.cmp(.cmp_ne, try b.reinterpret(outer, .u64), try b.constU64(0));
+    try b.ret(cmp);
+    var f = try b.finish();
+    defer f.deinit(a);
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+    var st = try init(a, &f, &tree);
+    defer st.deinit();
+    const info = f.blocks.items[0];
+    var outer_id: Id = NONE;
+    for (info.inst_start + 1..info.inst_end - 1) |i| {
+        try st.define(@intCast(i));
+        if (f.insts.items(.op)[i] == .gep and f.insts.items(.aux)[i] == 4) outer_id = @intCast(i);
+    }
+    try t.expect(outer_id != NONE);
+    try t.expectEqual(@as(u64, 0), st.of(outer_id).umin);
 }

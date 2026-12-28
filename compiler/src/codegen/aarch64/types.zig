@@ -135,6 +135,8 @@ pub const CompiledModule = struct {
     code_words: u32 = 0,
     /// Byte offset of each function in the flat image (always 4-byte aligned).
     fn_byte_offsets: ArrayListUnmanaged(u32) = .empty,
+    /// Exact compiled byte length of each function (0 if absent).
+    fn_byte_lens: ArrayListUnmanaged(u32) = .empty,
     fn_frame_sizes: ArrayListUnmanaged(u32) = .empty,
     /// One for each function, or none at all. The caller keeps them.
     names: []const []const u8 = &.{},
@@ -190,6 +192,7 @@ pub const CompiledModule = struct {
         allocator.free(self.unwind.entries);
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
+        self.fn_byte_lens.deinit(allocator);
         self.fn_frame_sizes.deinit(allocator);
         self.global_patches.deinit(allocator);
         for (self.extern_syms.items) |sym| allocator.free(sym);

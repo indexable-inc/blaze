@@ -96,16 +96,21 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const check_usage = "blaze check [--fresh] [--rust-version VERSION] [DIR | FILE.rs]";
+const features_usage = " [--no-default-features] [--features LIST] [--all-features]";
+const check_usage = "blaze check [--fresh] [--rust-version VERSION]" ++ features_usage ++ " [DIR | FILE.rs]";
 const opt_usage = " [--opt build|speed|size]";
 const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++
+    features_usage ++
     opt_usage ++
     " [--explain FILE [--explain-only TEXT]] [--without PASS,...] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++
+    features_usage ++
     opt_usage ++
     " [-- ARGS]\n  --inventory emits JSON lines before and during execution, --list stops after discovery. Use name filters or --exact. Require finished.complete=true.\nblaze test --weak [--limit N] [DIR]\n  Changes the code in up to N places (default 50), one at a time in a copy, and lists the changes that no test notices.";
 const run_usage =
-    "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|audio|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]\n  --grant audio: to play sound. On macOS the program may ask you, under its own name, for the right to hear other programs. It has that only if you say yes, and macOS may remember the answer for the program's path, where a later build lies too.";
+    "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++
+    features_usage ++ opt_usage ++
+    " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|audio|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]\n  --grant audio: to play sound. On macOS the program may ask you, under its own name, for the right to hear other programs. It has that only if you say yes, and macOS may remember the answer for the program's path, where a later build lies too.";
 
 fn pkgs(args: []const Bytes, stdout: *Io.Writer) !u8 {
     if (args.len > 1) return diagnose(usage_mark ++ pkgs_usage, .{});
@@ -158,7 +163,8 @@ fn mergeDriver(a: Allocator, io: Io, args: []const Bytes) !u8 {
 /// One line a command, so that two branches can each add one.
 const protocol = @import("cli/session.zig");
 const cells = @import("cli/session_cmd.zig");
-const help = cells.help ++ protocol.help ++
+const daemon = @import("cli/daemon.zig");
+const help = cells.help ++ protocol.help ++ daemon.help ++
     check_usage ++ "\n" ++
     "blaze lock [DIR]\n" ++
     from_cargo_usage ++ "\n" ++
@@ -207,10 +213,8 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
             return 129;
         };
     }
-    const json = for (args) |arg| {
-        if (eq(arg, "--json")) break true;
-    } else false;
     const ci = os_fast.lookupEnv(init.minimal.environ, "CI") != null;
+    if (eq(cmd, "daemon")) return daemon.command(a, io, init.minimal.environ, args, stdout, stderr, question);
     if (eq(cmd, "session")) {
         if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
         if (args.len == 1 and eq(args[0], "--help")) {
@@ -218,6 +222,25 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
             return 0;
         }
         return cells.run(a, io, args);
+    }
+    if (try daemon.route(a, init.minimal.environ, argv)) |routed| {
+        if (eq(routed.cmd, "build") and wasm_cmd.requested(routed.args)) {
+            return wasm_cmd.run(a, io, routed.args, stdout);
+        }
+        if (try daemon.tryForward(
+            a,
+            io,
+            init.minimal.environ,
+            routed.cmd,
+            routed.args,
+            ci,
+            routed.explicit,
+            stdout,
+            stderr,
+        )) |rc| {
+            return rc;
+        }
+        return question(a, io, ci, routed.cmd, routed.args, stdout, stderr, null);
     }
     if (eq(cmd, "check") or eq(cmd, "test") or eq(cmd, "world")) {
         return question(a, io, ci, cmd, args, stdout, stderr, null);
@@ -248,12 +271,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
     if (eq(cmd, "build")) {
         // One file that names its exports on the command line. A package names them in its source.
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
-        const capture = args.len != 0 and eq(args[0], "--script-inputs");
-        var o = commands.BuildOptions.parse(args[@intFromBool(capture)..]) orelse
-            return diagnose(usage_mark ++ build_usage, .{});
-        var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
-        if (capture) o.script_inputs = &report;
-        return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
+        return question(a, io, ci, cmd, args, stdout, stderr, null);
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "__live_server")) return @import("cli/live_server.zig").serve(a, io, args);
@@ -537,15 +555,26 @@ fn question(
         if (eq(arg, "--json")) json = true;
     }
     if (eq(cmd, "check")) {
-        var o = commands.checkOptions(args) orelse return usageError(stderr, usage_mark ++ check_usage, .{});
+        var o = try commands.checkOptions(a, args) orelse return usageError(stderr, usage_mark ++ check_usage, .{});
         o.stays = state != null;
         return projectCommand(a, io, .{ .check = o }, stderr, json, ci);
+    }
+    if (eq(cmd, "build")) {
+        const capture = args.len != 0 and eq(args[0], "--script-inputs");
+        var o = try commands.BuildOptions.parse(a, args[@intFromBool(capture)..]) orelse
+            return usageError(stderr, usage_mark ++ build_usage, .{});
+        o.stays = state != null;
+        var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
+        if (capture) o.script_inputs = &report;
+        return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
     }
     if (eq(cmd, "world")) {
         const o = try commands.WorldOptions.parse(a, args) orelse
             return usageError(
                 stderr,
-                "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached] | --duplicates | --facts[=KIND] [--definition ID]]",
+                "usage: blaze world DIR [--bin NAME]" ++
+                    features_usage ++
+                    " [--tests | --both] [--graphs [--reached] | --duplicates | --facts[=KIND] [--definition ID]]",
                 .{},
             );
         return commands.world(io, o, stdout, stderr);

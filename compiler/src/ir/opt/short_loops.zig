@@ -9,6 +9,8 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
 const cost = @import("cost.zig");
+const facts = @import("facts.zig");
+const induction = @import("induction.zig");
 const repair = @import("repair.zig");
 const thread = @import("thread.zig");
 const relocate = @import("inliner.zig").relocate;
@@ -50,13 +52,15 @@ pub fn run(a: A, f: *F, module: ?*const ssa.Module, scratch: A) !bool {
     const s = arena.allocator();
     const tree = try ssa.computeDominators(s, f);
     var budget = cost.shortLoopGrowth(f.insts.len);
+    var raw_budget = cost.shortLoopGrowth(f.insts.len);
     var found: ArrayList(Loop) = .empty;
     // An outer turn can give a nested loop its own starting counter. Rehearse that loop
     // on the next pass, after the copies have acquired those constants.
     var claimed = try std.DynamicBitSetUnmanaged.initEmpty(s, f.blocks.items.len);
+    var store: ?facts.Store = null;
     for (tree.rpo_order) |h| {
         if (claimed.isSet(h)) continue;
-        const loop = try match(s, f, module, &tree, h, &budget) orelse continue;
+        const loop = try match(s, f, module, &tree, &store, h, &budget, &raw_budget) orelse continue;
         for (loop.blocks) |b| claimed.set(b);
         try found.append(s, loop);
     }
@@ -82,7 +86,16 @@ pub fn run(a: A, f: *F, module: ?*const ssa.Module, scratch: A) !bool {
     return true;
 }
 
-fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo, h: Block, budget: *usize) !?Loop {
+fn match(
+    s: A,
+    f: *const F,
+    module: ?*const ssa.Module,
+    tree: *const ssa.DomInfo,
+    store: *?facts.Store,
+    h: Block,
+    budget: *usize,
+    raw_budget: *usize,
+) !?Loop {
     const preds = f.predsOf(h);
     if (h == 0 or preds.len != 2) return null;
     const back = [2]bool{ tree.dominates(h, preds[0]), tree.dominates(h, preds[1]) };
@@ -90,7 +103,9 @@ fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo
     const latch = preds[@intFromBool(back[1])];
     const pre = preds[@intFromBool(back[0])];
     if (tree.rpo_num[pre] == NONE) return null;
-    if (double(f.terminator(pre)) or double(f.terminator(latch))) return null;
+    const pre_term = f.terminator(pre);
+    if (pre_term.op != .jump and (pre_term.op != .branch or double(pre_term))) return null;
+    if (double(f.terminator(latch))) return null;
 
     var blocks: ArrayList(Block) = .empty;
     try blocks.append(s, h);
@@ -119,6 +134,14 @@ fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo
             return t.rpo_num[x] < t.rpo_num[y];
         }
     }.less);
+    // Reject irreducible inner cycles: every non-header predecessor (other than the single allowed
+    // inner test backedge into `latch`) must precede its successor in RPO order so rehearsal sees
+    // all phi inputs before evaluating the block.
+    for (blocks.items[1..]) |m| {
+        for (f.predsOf(m)) |p| {
+            if (tree.rpo_num[p] >= tree.rpo_num[m] and !(nested and m == latch)) return null;
+        }
+    }
     // A cleanup can itself call a function that unwinds. Each new unwind
     // edge needs a pad of its own, all the way down the cleanup chain.
     var k: usize = 0;
@@ -143,8 +166,25 @@ fn match(s: A, f: *const F, module: ?*const ssa.Module, tree: *const ssa.DomInfo
     }
     var left: usize = @min(budget.*, cost.short_local_insts);
     const before = left;
-    const turns = try rehearse(s, f, module, h, latch, nested, blocks.items, sizes, &left) orelse return null;
+    var raw_left: usize = @min(raw_budget.*, cost.short_local_insts);
+    const raw_before = raw_left;
+    const turns = try rehearse(
+        s,
+        f,
+        module,
+        tree,
+        store,
+        h,
+        pre,
+        latch,
+        nested,
+        blocks.items,
+        sizes,
+        &left,
+        &raw_left,
+    ) orelse return null;
     budget.* -= before - left;
+    raw_budget.* -= raw_before - raw_left;
     return .{ .header = h, .pre = pre, .latch = latch, .blocks = blocks.items, .turns = turns };
 }
 
@@ -190,14 +230,19 @@ fn rehearse(
     s: A,
     f: *const F,
     module: ?*const ssa.Module,
+    tree: *const ssa.DomInfo,
+    store: *?facts.Store,
     h: Block,
+    pre: Block,
     latch: Block,
     nested: bool,
     blocks: []const Block,
     sizes: []const usize,
     left: *usize,
+    raw_left: *usize,
 ) !?[]const Turn {
     var known: AutoHashMapUnmanaged(Id, ?Known) = .empty;
+    var bounds: ?HeaderBounds = null;
     const head = f.blocks.items[h];
     var phis: ArrayList(struct { start: Id, again: Id, value: ?Known }) = .empty;
     var phi = head.inst_start + 1;
@@ -228,8 +273,9 @@ fn rehearse(
                 if (ways.open(from, b)) break true;
             } else false;
             if (!ways.reached[k]) continue;
-            if (size > left.*) return null;
-            left.* -= size;
+            if (size > raw_left.*) return null;
+            raw_left.* -= size;
+            var residual: usize = 0;
             for (info.inst_start + 1..info.inst_end - 1) |i| {
                 const id: Id = @intCast(i);
                 const op = f.insts.items(.op)[i];
@@ -248,12 +294,39 @@ fn rehearse(
                     }
                 }
                 if (read) |word| try reads.append(s, .{ .id = id, .word = word });
-                try known.put(s, id, if (read) |word| .constant(word) else value(f, &known, id));
+                const val = if (read) |word| Known.constant(word) else try evalInst(
+                    s,
+                    f,
+                    tree,
+                    store,
+                    &bounds,
+                    h,
+                    pre,
+                    blocks,
+                    &known,
+                    id,
+                );
+                try known.put(s, id, val);
+                if (Known.word(val) == null) {
+                    residual += switch (op) {
+                        .phi, .const_u64, .copy, .nop, .jump, .unwind, .caught => 0,
+                        .call, .call_indirect, .syscall => cost.short_loop_call,
+                        else => 1,
+                    };
+                }
             }
             const end = f.terminator(b);
-            if (end.op != .branch) continue;
-            const c = Known.word(of(f, &known, end.lhs)) orelse continue;
-            said.* = c != 0;
+            if (end.op == .branch) {
+                if (Known.word(of(f, &known, end.lhs))) |c| {
+                    said.* = c != 0;
+                } else {
+                    residual += 1;
+                }
+            } else if (end.op != .jump and end.op != .unwind) {
+                residual += 1;
+            }
+            if (residual > left.*) return null;
+            left.* -= residual;
         }
         if (!direct and before - left.* > cost.short_loop_insts) return null;
         try turns.append(s, .{ .says = says, .reads = reads.items });
@@ -267,6 +340,159 @@ fn rehearse(
         if (!moves) return null;
     }
     return null;
+}
+
+/// Ranges of loop-invariant values valid on entry to header `h` (dominator chain + unique entry edge `pre -> h`).
+const HeaderBounds = struct {
+    store: *facts.Store,
+    ranges: AutoHashMapUnmanaged(Id, facts.Range) = .empty,
+
+    fn query(hb: *HeaderBounds, s: A, f: *const F, tree: *const ssa.DomInfo, h: Block, pre: Block, v: Id) !facts.Range {
+        if (hb.ranges.get(v)) |r| return r;
+        const case = hb.store.suppose();
+        defer hb.store.forget(case);
+        var chain: ArrayList(Block) = .empty;
+        var cur = h;
+        while (cur != 0 and chain.items.len < f.blocks.items.len) {
+            try chain.append(s, cur);
+            const dom = tree.idom[cur];
+            if (dom == NONE or dom == cur) break;
+            cur = dom;
+        }
+        try chain.append(s, 0);
+        var idx = chain.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const blk = chain.items[idx];
+            hb.store.block = blk;
+            const preds = f.predsOf(blk);
+            if (blk != 0 and preds.len == 1) try assumeEdge(hb.store, f, preds[0], blk);
+            if (blk != h) {
+                const info = f.blocks.items[blk];
+                for (info.inst_start + 1..info.inst_end - 1) |i| {
+                    const id: Id = @intCast(i);
+                    try hb.store.learn(id, hb.store.settled[id], .operation);
+                }
+            }
+        }
+        hb.store.block = h;
+        try assumeEdge(hb.store, f, pre, h);
+        const r = hb.store.estimate(v, 3).meet(hb.store.settled[v]);
+        try hb.ranges.put(s, v, r);
+        return r;
+    }
+};
+
+fn assumeEdge(st: *facts.Store, f: *const F, from: Block, to: Block) !void {
+    const x = f.terminator(from);
+    if (x.op != .branch or x.rhs == x.aux) return;
+    const taken = x.rhs == to;
+    try st.assume(x.lhs, taken, .{ .edge = .{ .branch = f.blocks.items[from].inst_end - 1, .taken = taken } });
+}
+
+fn ensureFacts(s: A, f: *const F, tree: *const ssa.DomInfo, slot: *?facts.Store) !*facts.Store {
+    if (slot.*) |*st| return st;
+    var st = try facts.init(s, f, tree);
+    const order = try s.alloc(Block, tree.rpo_order.len);
+    for (tree.rpo_order) |b| order[tree.tin[b]] = b;
+    var open: ArrayList(struct { last: u32, before: facts.Mark }) = .empty;
+    for (order, 0..) |b, at| {
+        while (open.items.len != 0 and open.getLast().last < at) st.leave(open.pop().?.before);
+        try open.append(s, .{ .last = tree.tout[b], .before = st.mark() });
+        st.block = b;
+        const preds = f.predsOf(b);
+        if (b != 0 and preds.len == 1) try assumeEdge(&st, f, preds[0], b);
+        try induction.prove(&st, b);
+        const info = f.blocks.items[b];
+        for (info.inst_start + 1..info.inst_end - 1) |i| try st.define(@intCast(i));
+        for (f.terminator(b).edges()) |to| {
+            if (to == NONE or f.insts.items(.op)[f.blocks.items[to].inst_start + 1] != .phi) continue;
+            const case = st.suppose();
+            defer st.forget(case);
+            try assumeEdge(&st, f, b, to);
+            var phi = f.blocks.items[to].inst_start + 1;
+            while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
+                const px = f.insts.get(phi);
+                for (f.phiArgsOf(phi), st.incoming[px.lhs..][0..px.rhs]) |arg, *range| {
+                    if (arg.block == b) range.* = st.of(arg.value);
+                }
+            }
+        }
+    }
+    while (open.items.len != 0) st.leave(open.pop().?.before);
+    slot.* = st;
+    return &slot.*.?;
+}
+
+fn evalInst(
+    s: A,
+    f: *const F,
+    tree: *const ssa.DomInfo,
+    store: *?facts.Store,
+    bounds: *?HeaderBounds,
+    h: Block,
+    pre: Block,
+    blocks: []const Block,
+    known: *const AutoHashMapUnmanaged(Id, ?Known),
+    id: Id,
+) !?Known {
+    if (value(f, known, id)) |k| return k;
+    const x = f.insts.get(id);
+    switch (x.op) {
+        .cmp_ult, .cmp_ule, .cmp_lt, .cmp_le => {},
+        else => return null,
+    }
+    if (x.lhs >= f.insts.len or x.rhs >= f.insts.len) return null;
+    if (f.insts.items(.ty)[x.lhs] != .u64 or f.insts.items(.ty)[x.rhs] != .u64) return null;
+    const lc = Known.word(of(f, known, x.lhs));
+    const rc = Known.word(of(f, known, x.rhs));
+    if ((lc == null) == (rc == null)) return null;
+    const inv = if (lc != null) x.rhs else x.lhs;
+    // Only query range bounds for strictly loop-invariant operands dominating `h`.
+    if (inBlocks(f, blocks, inv)) return null;
+    const hb = if (bounds.*) |*b_ptr| b_ptr else blk: {
+        bounds.* = .{ .store = try ensureFacts(s, f, tree, store) };
+        break :blk &bounds.*.?;
+    };
+    const r = try hb.query(s, f, tree, h, pre, inv);
+    if (lc) |c| {
+        return switch (x.op) {
+            .cmp_ult => if (c >= r.umax) .constant(0) else if (c < r.umin) .constant(1) else null,
+            .cmp_ule => if (c > r.umax) .constant(0) else if (c <= r.umin) .constant(1) else null,
+            .cmp_lt => blk: {
+                const sc: i64 = @bitCast(c);
+                break :blk if (sc >= r.smax) .constant(0) else if (sc < r.smin) .constant(1) else null;
+            },
+            .cmp_le => blk: {
+                const sc: i64 = @bitCast(c);
+                break :blk if (sc > r.smax) .constant(0) else if (sc <= r.smin) .constant(1) else null;
+            },
+            else => unreachable,
+        };
+    }
+
+    const c = rc.?;
+    return switch (x.op) {
+        .cmp_ult => if (r.umax < c) .constant(1) else if (r.umin >= c) .constant(0) else null,
+        .cmp_ule => if (r.umax <= c) .constant(1) else if (r.umin > c) .constant(0) else null,
+        .cmp_lt => blk: {
+            const sc: i64 = @bitCast(c);
+            break :blk if (r.smax < sc) .constant(1) else if (r.smin >= sc) .constant(0) else null;
+        },
+        .cmp_le => blk: {
+            const sc: i64 = @bitCast(c);
+            break :blk if (r.smax <= sc) .constant(1) else if (r.smin > sc) .constant(0) else null;
+        },
+        else => unreachable,
+    };
+}
+
+fn inBlocks(f: *const F, blocks: []const Block, v: Id) bool {
+    for (blocks) |b| {
+        const info = f.blocks.items[b];
+        if (v >= info.inst_start and v < info.inst_end) return true;
+    }
+    return false;
 }
 
 /// Where one turn can go.
@@ -398,9 +624,34 @@ fn value(f: *const F, known: *const AutoHashMapUnmanaged(Id, ?Known), id: Id) ?K
 }
 
 fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes: *u32) !void {
-    const map = try s.alloc(Id, f.insts.len);
+    const old_inst_len = f.insts.len;
+    const old_blk_len = f.blocks.items.len;
+    // Identify loop-defined `const_u64` values used outside `loop.blocks` so they are hoisted into the
+    // turn-0 header block (which strictly dominates every turn and exit) rather than merged by
+    // SSA repair into exit phis (which would invalidate mandatory-constant operands like `vshuf_u32x4`).
+    const hoisted_const = try s.alloc(Id, old_inst_len);
+    @memset(hoisted_const, NONE);
+    var escaped_consts: ArrayList(Id) = .empty;
+    for (0..old_blk_len) |bi| {
+        if (mem.findScalar(Block, loop.blocks, @intCast(bi)) != null) continue;
+        const info = f.blocks.items[bi];
+        for (info.inst_start + 1..info.inst_end) |u| {
+            var inputs = f.operands(u);
+            while (inputs.next()) |input| {
+                const v = input.value;
+                if (v >= old_inst_len or hoisted_const[v] != NONE) continue;
+                if (f.insts.items(.op)[v] != .const_u64) continue;
+                if (inBlocks(f, loop.blocks, v)) {
+                    hoisted_const[v] = v;
+                    try escaped_consts.append(s, v);
+                }
+            }
+        }
+    }
+
+    const map = try s.alloc(Id, old_inst_len);
     for (map, 0..) |*id, i| id.* = @intCast(i);
-    const to = try s.alloc(Block, f.blocks.items.len);
+    const to = try s.alloc(Block, old_blk_len);
     const head = f.blocks.items[loop.header];
     var before = loop.pre;
     for (loop.turns, 0..) |now, turn| {
@@ -426,6 +677,7 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
                 map[i] = id;
                 id += 1;
             }
+            if (turn == 0 and b == loop.header) id += @intCast(escaped_consts.items.len);
             id += 1 + @as(Id, @intFromBool(said != null));
         }
         for (loop.blocks, says) |b, said| {
@@ -454,7 +706,29 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
                 }
                 std.debug.assert(map[i] == f.insts.len);
                 try f.insts.append(a, x);
-                if (x.op != .block) try copies.append(s, .{ .value = @intCast(i), .block = new, .copy = map[i] });
+                if (x.op != .block and f.insts.items(.op)[i] != .const_u64) {
+                    try copies.append(s, .{ .value = @intCast(i), .block = new, .copy = map[i] });
+                }
+            }
+            if (turn == 0 and b == loop.header and escaped_consts.items.len != 0) {
+                for (escaped_consts.items) |orig_c| {
+                    const new_c: Id = @intCast(f.insts.len);
+                    try f.insts.append(a, f.insts.get(orig_c));
+                    hoisted_const[orig_c] = new_c;
+                }
+                // Redirect all outside uses before `thread.arrive` copies exit phi inputs.
+                for (0..old_blk_len) |bi| {
+                    if (mem.findScalar(Block, loop.blocks, @intCast(bi)) != null) continue;
+                    const oinfo = f.blocks.items[bi];
+                    for (oinfo.inst_start + 1..oinfo.inst_end) |u| {
+                        var inputs = f.operands(u);
+                        while (inputs.next()) |input| {
+                            if (input.value < old_inst_len and hoisted_const[input.value] != NONE) {
+                                input.set(f, @intCast(u), hoisted_const[input.value]);
+                            }
+                        }
+                    }
+                }
             }
             var end = f.terminator(b);
             const old = end;
@@ -881,5 +1155,200 @@ test "an interpreter with a constant program becomes what the program says" {
             if (x.op == .call and f.unwinds(i)) try order.append(a, x.aux);
         }
         try t.expectEqualSlices(u32, &.{ 0, 1, 1, 0 }, order.items);
+    }
+}
+
+test "small upper-bounded early-exit loop fully unrolls and folds 7 * i shifts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "varint_min10", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const early = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const ptr = try b.param(0);
+    const len = try b.param(1);
+    const ten = try b.constU64(10);
+    const limit = try b.select(.u64, try b.cmp(.cmp_ult, len, ten), len, ten);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    try b.branch(try b.cmp(.cmp_ult, i, limit), body, exit);
+    b.switchToBlock(body);
+    const byte = try b.load8(try b.gep(ptr, i, 1), 0);
+    const next_acc = try b.bitOr(
+        acc,
+        try b.shl(try b.bitAnd(byte, try b.constU64(0x7f)), try b.mul(i, try b.constU64(7))),
+    );
+    try b.branch(try b.cmp(.cmp_ult, byte, try b.constU64(0x80)), early, latch);
+    b.switchToBlock(early);
+    try b.ret(next_acc);
+    b.switchToBlock(latch);
+    try b.writeVar(1, latch, next_acc);
+    try b.writeVar(0, latch, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.ret(try b.constU64(0));
+
+    const orig = try b.finish();
+    defer {
+        var o = orig;
+        o.deinit(a);
+    }
+    var opt = try orig.clone(a);
+    defer opt.deinit(a);
+
+    try t.expect(try run(a, &opt, null, a));
+    try ssa.validateFunc(a, &opt, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &opt);
+    try ssa.validateFunc(a, &opt, null);
+    // Fully unrolled: no `mul` remains and no natural loop headers remain.
+    try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, opt.insts.items(.op), .mul));
+    var tree = try ssa.computeDominators(a, &opt);
+    defer tree.deinit(a);
+    const nodes = try @import("loop_tree.zig").build(a, &opt, &tree);
+    defer a.free(nodes);
+    for (nodes) |n| try t.expect(!n.header);
+
+    const m: ssa.Module = .{};
+    const samples = [_][]const u8{
+        &.{0x42},
+        &.{ 0xa1, 0x7e },
+        &.{ 0xef, 0xfd, 0xb5, 0xf5, 0x0f },
+        &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 },
+        &.{ 0x80, 0x80 },
+    };
+    for (samples) |bytes| {
+        var interp_orig = ssa.Interp.init(a, &m, .{ .fuel = 1 << 16 });
+        var interp_opt = ssa.Interp.init(a, &m, .{ .fuel = 1 << 16 });
+        const s0 = try interp_orig.allocate(@intCast(bytes.len), 1);
+        const s1 = try interp_opt.allocate(@intCast(bytes.len), 1);
+        for (bytes, 0..) |byte_val, idx| {
+            try interp_orig.store(.{ .slot = s0 }, @intCast(idx), 1, .{ .word = byte_val });
+            try interp_opt.store(.{ .slot = s1 }, @intCast(idx), 1, .{ .word = byte_val });
+        }
+        const r0 = try interp_orig.run(&orig, &.{ .{ .slot = s0 }, .{ .word = bytes.len } });
+        const r1 = try interp_opt.run(&opt, &.{ .{ .slot = s1 }, .{ .word = bytes.len } });
+        try t.expectEqual(try r0.bits(), try r1.bits());
+    }
+}
+
+test "short_loops refuses irreducible inner cycles instead of folding incomplete phis" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "irred", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const blk_a = try b.createBlock();
+    const blk_b = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const mode = try b.param(0);
+    const n = try b.param(1);
+    const limit = try b.add(try b.bitAnd(n, try b.constU64(1)), try b.constU64(1));
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    try b.writeVar(2, head, try b.constU64(0));
+    try b.branch(mode, blk_a, blk_b);
+    b.switchToBlock(blk_a);
+    const tv = try b.readVar(2, blk_a);
+    try b.branch(try b.cmp(.cmp_ult, tv, limit), blk_b, latch);
+    b.switchToBlock(blk_b);
+    try b.writeVar(1, blk_b, try b.add(try b.readVar(1, blk_b), try b.constU64(1)));
+    try b.writeVar(2, blk_b, try b.constU64(2));
+    try b.jump(blk_a);
+    b.switchToBlock(latch);
+    const next_i = try b.add(i, try b.constU64(1));
+    try b.writeVar(0, latch, next_i);
+    try b.branch(try b.cmp(.cmp_ult, next_i, try b.constU64(2)), head, exit);
+    try b.sealBlock(head);
+    try b.sealBlock(blk_a);
+    try b.sealBlock(blk_b);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(!try run(a, &f, null, a));
+}
+
+test "short_loops refuses unwind preheaders and preserves escaping const_u64 operands" {
+    const t = std.testing;
+    const a = t.allocator;
+    // 1. Preheader ending in `call; unwind(head, pad)` must be skipped.
+    {
+        var b = try ssa.SsaBuilder.init(a, "unwind_pre_short", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pad = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const lim = try b.bitAnd(try b.param(0), try b.constU64(1));
+        try b.writeVar(0, entry, try b.constU64(0));
+        _ = try b.call(0, .void, &.{});
+        try b.unwind(head, pad);
+        b.switchToBlock(pad);
+        _ = try b.caught(.cleanup);
+        try b.trap();
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, lim), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(i);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expect(!try run(a, &f, null, a));
+        try ssa.validateFunc(a, &f, null);
+    }
+    // 2. Escaping header-defined `const_u64` used by `vshuf_u32x4` after unrolled bounded loop stays a constant.
+    {
+        var b = try ssa.SsaBuilder.init(a, "vshuf_short", &.{ .u64, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const lim = try b.bitAnd(try b.param(0), try b.constU64(3));
+        const ptr = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const mask = try b.constU64(0x1b);
+        try b.branch(try b.cmp(.cmp_ult, i, lim), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        const vec = try b.load128(.u8x16, ptr, 0);
+        const shuf = try b.v128(.vshuf_u32x4, vec, mask);
+        try b.store128(ptr, shuf, 0);
+        try b.ret(null);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try ssa.validateFunc(a, &f, null);
+        try t.expect(try run(a, &f, null, a));
+        try ssa.validateFunc(a, &f, null);
     }
 }

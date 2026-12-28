@@ -361,7 +361,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
 
         /// The words of a vector that was made of words, a vector of the two words of another, and `vector_rules`.
         /// True when nothing is left of the instruction.
-        pub fn vector(self: *const Self, i: ValueId) !bool {
+        pub fn vector(self: *const Self, i: ValueId, block_start: ValueId) !bool {
             const insts = &self.func.insts;
             const x = insts.get(i);
             const op = ssa.VectorOp.decode(x.aux) orelse return false;
@@ -378,11 +378,52 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                         return true;
                     },
                     .turned => |turned| {
+                        // Folding `or`/`xor` of two shifts into `vroli` is only profitable when neither shift
+                        // stays live for another reader (except half-width rotations, which lower to a single
+                        // `REV` instruction on AArch64).
+                        if (release and
+                            (op == .vor128 or op == .vxor128) and
+                            ssa.VectorOp.decode(turned.aux) == .vroli and
+                            !isHalfRotate(ssa.VectorOp.turn(turned.aux).?) and
+                            (try self.useCount(x.lhs) > 1 or try self.useCount(x.rhs) > 1))
+                        {
+                            return false;
+                        }
                         // A vector has the type of its operation. Sixteen bytes are the same register under each.
                         insts.items(.aux)[i] = turned.aux;
                         insts.items(.ty)[i] = ssa.VectorOp.decode(turned.aux).?.valueType();
                         insts.items(.lhs)[i] = self.canonical[turned.of];
                         insts.items(.rhs)[i] = self.canonical[turned.of];
+                        self.stats.folded += 1;
+                        return false;
+                    },
+                    .turned_twice => |turned| {
+                        const of = self.canonical[turned.of];
+                        const first_ty = ssa.VectorOp.decode(turned.first).?.valueType();
+                        const existing = if (release) self.lookupTurn(first_ty, of, turned.first) else NONE;
+                        // A live half-width rotation lowers to a single `REV` on AArch64 and cannot
+                        // share a materialized shift; keep the rotation operand while still lowering
+                        // any variable outer shift to its immediate form (`turned.aux`).
+                        const keep_half_rot = existing == NONE and
+                            release and
+                            x.lhs < insts.len and
+                            insts.items(.op)[x.lhs] == .v128 and
+                            ssa.VectorOp.decode(insts.items(.aux)[x.lhs]) == .vroli and
+                            isHalfRotate(ssa.VectorOp.turn(insts.items(.aux)[x.lhs]).?) and
+                            try self.useCount(x.lhs) > 1;
+                        const first_id = if (existing != NONE)
+                            existing
+                        else if (keep_half_rot)
+                            x.lhs
+                        else blk: {
+                            const anchor = self.shiftAnchor(i, block_start, x.lhs, of);
+                            break :blk try self.turnedBefore(anchor, first_ty, of, turned.first) orelse x.lhs;
+                        };
+                        if (first_id == x.lhs and x.aux == turned.aux) return false;
+                        insts.items(.aux)[i] = turned.aux;
+                        insts.items(.ty)[i] = ssa.VectorOp.decode(turned.aux).?.valueType();
+                        insts.items(.lhs)[i] = first_id;
+                        insts.items(.rhs)[i] = first_id;
                         self.stats.folded += 1;
                         return false;
                     },
@@ -406,6 +447,38 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             }
             const from = self.at(x.lhs);
             switch (op) {
+                .vroli => if (release) {
+                    // If one half of a non-half-width rotation is already computed above `i`, reuse it via
+                    // `vor128` instead of lowering `vroli` and recomputing the same shift twice.
+                    // Half-width rotations stay `vroli` because AArch64 lowers them to a single `REV`.
+                    if (ssa.VectorOp.turn(x.aux)) |t| {
+                        std.debug.assert(t.by > 0);
+                        std.debug.assert(t.by < t.width);
+                        if (isHalfRotate(t)) return false;
+                        const ty = ssa.VectorOp.vshli.valueType();
+                        const shl_aux = (ssa.VectorOp.Turn{ .width = t.width, .by = t.by }).encode(.vshli);
+                        const shr_aux = (ssa.VectorOp.Turn{ .width = t.width, .by = t.width - t.by }).encode(.vshri);
+                        const has_shl = self.lookupTurn(ty, x.lhs, shl_aux);
+                        const has_shr = self.lookupTurn(ty, x.lhs, shr_aux);
+                        if (has_shl != NONE or has_shr != NONE) {
+                            const left = if (has_shl != NONE)
+                                has_shl
+                            else
+                                try self.turnedBefore(i, ty, x.lhs, shl_aux) orelse return false;
+                            const right = if (has_shr != NONE)
+                                has_shr
+                            else
+                                try self.turnedBefore(i, ty, x.lhs, shr_aux) orelse return false;
+                            insts.items(.aux)[i] = ssa.VectorOp.vor128.encode();
+                            insts.items(.ty)[i] = ssa.VectorOp.vor128.valueType();
+                            insts.items(.lhs)[i] = left;
+                            insts.items(.rhs)[i] = right;
+                            self.stats.folded += 1;
+                            return false;
+                        }
+                    }
+                    return false;
+                } else return false,
                 .vword0, .vword1 => {
                     if (from.op != .v128) return false;
                     const word = switch (ssa.VectorOp.decode(from.aux) orelse return false) {
@@ -640,6 +713,33 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 stats.folded += 1;
                 return;
             }
+            if (foldThreeWay(&known, cur_op, a, b)) |found| switch (found) {
+                .constant => |v| return self.constant(i, ty, v),
+                .cmp => |to| {
+                    cur_op = to.op;
+                    a = canonical[to.lhs];
+                    b = canonical[to.rhs];
+                    if (cur_op.isCommutative()) {
+                        const a_is_c = is_const.get(a);
+                        const b_is_c = is_const.get(b);
+                        if ((a_is_c and !b_is_c) or (a_is_c == b_is_c and a > b)) {
+                            const tmp = a;
+                            a = b;
+                            b = tmp;
+                        }
+                    }
+                    ops[i] = cur_op;
+                    tys[i] = .i1;
+                    lhss[i] = a;
+                    rhss[i] = b;
+                    stats.strength_reduced += 1;
+                    if (is_const.get(a) and is_const.get(b)) {
+                        if (ssa.meaning.binary(cur_op, const_val[a], const_val[b])) |v| {
+                            return self.constant(i, ty, v);
+                        }
+                    }
+                },
+            };
             // The target has one instruction for a count of bits, whose last step is a shift. It stays apart from the
             // next one.
             while (if (cur_op == .lsr and self.total(a))
@@ -703,23 +803,31 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             });
         }
 
-        /// Two instructions for one are worth it if one of those that the old one read goes with it.
-        fn worth(self: *const Self, to: @FieldType(rules.Replacement, "op")) !bool {
-            if (to.l != .inner and to.r != .inner and (to.third orelse to.l) != .inner) return true;
+        fn ensureUses(self: *const Self) !void {
+            if (self.uses.len != 0) return;
             const f = self.func;
-            if (self.uses.len == 0) {
-                self.uses.* = try self.scratch.alloc(u32, f.insts.len);
-                @memset(self.uses.*, 0);
-                for (0..f.insts.len) |i| {
-                    var inputs = f.operands(i);
-                    while (inputs.next()) |input| {
-                        if (input.value < f.insts.len) {
-                            self.uses.*[input.value] += 1;
-                        }
+            self.uses.* = try self.scratch.alloc(u32, f.insts.len);
+            @memset(self.uses.*, 0);
+            for (0..f.insts.len) |i| {
+                var inputs = f.operands(i);
+                while (inputs.next()) |input| {
+                    if (input.value < f.insts.len) {
+                        self.uses.*[input.value] += 1;
                     }
                 }
             }
-            for (to.freed) |id| if (id < f.insts.len and self.uses.*[id] <= 1) return true;
+        }
+
+        fn useCount(self: *const Self, id: ValueId) !u32 {
+            try self.ensureUses();
+            return if (id < self.uses.len) self.uses.*[id] else 0;
+        }
+
+        /// Two instructions for one are worth it if one of those that the old one read goes with it.
+        fn worth(self: *const Self, to: @FieldType(rules.Replacement, "op")) !bool {
+            if (to.l != .inner and to.r != .inner and (to.third orelse to.l) != .inner) return true;
+            try self.ensureUses();
+            for (to.freed) |id| if (id < self.uses.len and self.uses.*[id] <= 1) return true;
             return false;
         }
 
@@ -790,6 +898,52 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 try gvnInsert(self.gvn.slots, self.gvn.slots.len - 1, self.gvn.undo, self.scratch, key, id);
                 if (x.op.isCompare()) self.gvn.is_bool.set(id);
             }
+            return id;
+        }
+
+        fn isHalfRotate(turn: ssa.VectorOp.Turn) bool {
+            return turn.width != 8 and 2 * turn.by == turn.width;
+        }
+
+        /// Place a newly materialized inner shift before a same-block `vroli` of `of` when
+        /// `dce_layout`'s per-block ascending `before` order allows it, so the next pass can share it.
+        fn shiftAnchor(self: *const Self, i: ValueId, block_start: ValueId, src: ValueId, of: ValueId) ValueId {
+            const ops = self.func.insts.items(.op);
+            if (src <= block_start or src >= i or src >= ops.len or ops[src] != .v128) return i;
+            if (ssa.VectorOp.decode(self.func.insts.items(.aux)[src]) != .vroli) return i;
+            if (self.func.insts.items(.lhs)[src] != of) return i;
+            for (self.added.items) |entry| if (entry.before > src and entry.before <= i) return i;
+            return src;
+        }
+
+        fn lookupTurn(self: *const Self, ty: IrType, of: ValueId, aux: u32) ValueId {
+            return gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, .{
+                .op = @backingInt(Op.v128),
+                .ty = @backingInt(ty),
+                .lhs = of,
+                .rhs = of,
+                .aux = aux,
+            });
+        }
+
+        /// The inner vector shift of a rule: an identical one standing above `i`, or a new one before it.
+        fn turnedBefore(self: *const Self, i: ValueId, ty: IrType, of: ValueId, aux: u32) !?ValueId {
+            const x: Inst = .{ .op = .v128, .ty = ty, .lhs = of, .rhs = of, .aux = aux };
+            const key: GvnKey = .{
+                .op = @backingInt(x.op),
+                .ty = @backingInt(ty),
+                .lhs = of,
+                .rhs = of,
+                .aux = aux,
+            };
+            if (release) {
+                const same = gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, key);
+                if (same != NONE) return same;
+            }
+            if (release and self.added.items.len >= self.gvn.slots.len / 2) return null;
+            const id = self.room() orelse return null;
+            try self.added.append(self.scratch, .{ .inst = x, .before = i });
+            if (release) try gvnInsert(self.gvn.slots, self.gvn.slots.len - 1, self.gvn.undo, self.scratch, key, id);
             return id;
         }
 
@@ -1136,6 +1290,200 @@ fn otherAddend(f: *const rules.Facts, sum: ValueId, old: ValueId) ?ValueId {
     return other;
 }
 
+const ThreeWay = struct {
+    signed: bool,
+    a: ValueId,
+    b: ValueId,
+    lt_val: u64,
+    eq_val: u64,
+    gt_val: u64,
+};
+
+const ThreeWayFold = union(enum) {
+    constant: u64,
+    cmp: struct { op: Op, lhs: ValueId, rhs: ValueId },
+};
+
+const Rel = enum { lt, eq, gt };
+
+fn isIntCompare(op: Op) bool {
+    return switch (op) {
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => true,
+        else => false,
+    };
+}
+
+fn cmpSignedness(op: Op) ?bool {
+    return switch (op) {
+        .cmp_lt, .cmp_le => true,
+        .cmp_ult, .cmp_ule => false,
+        else => null,
+    };
+}
+
+fn evalCmpRel(op: Op, swapped: bool, rel: Rel) bool {
+    const r: Rel = if (!swapped) rel else switch (rel) {
+        .lt => .gt,
+        .eq => .eq,
+        .gt => .lt,
+    };
+    return switch (op) {
+        .cmp_eq => r == .eq,
+        .cmp_ne => r != .eq,
+        .cmp_lt, .cmp_ult => r == .lt,
+        .cmp_le, .cmp_ule => r != .gt,
+        else => unreachable,
+    };
+}
+
+fn validThreeWayOperands(f: *const rules.Facts, a: ValueId, b: ValueId) bool {
+    if (a >= f.ops.len or b >= f.ops.len) return false;
+    return f.tys[a] != .u16 and f.tys[b] != .u16 and !f.tys[a].isFloat() and !f.tys[b].isFloat();
+}
+
+fn matchThreeWaySelect(f: *const rules.Facts, v: ValueId) ?ThreeWay {
+    const cond1 = f.lhs[v];
+    const t1 = f.rhs[v];
+    const f1 = f.aux[v];
+    if (cond1 >= f.ops.len) return null;
+    const op1 = f.ops[cond1];
+    if (!isIntCompare(op1)) return null;
+    const inner_on_false = f.is_const.get(t1) and !f.is_const.get(f1);
+    const inner_on_true = f.is_const.get(f1) and !f.is_const.get(t1);
+    if (!inner_on_false and !inner_on_true) return null;
+    const inner = if (inner_on_false) f1 else t1;
+    const outer_c = f.values[if (inner_on_false) t1 else f1];
+    if (inner >= f.ops.len) return null;
+    var cond2: ValueId = NONE;
+    var ct2: u64 = 1;
+    var cf2: u64 = 0;
+    if (f.ops[inner] == .select) {
+        if (f.tys[inner] != .u64) return null;
+        const t2 = f.rhs[inner];
+        const f2 = f.aux[inner];
+        if (!f.is_const.get(t2) or !f.is_const.get(f2)) return null;
+        cond2 = f.lhs[inner];
+        ct2 = f.values[t2];
+        cf2 = f.values[f2];
+    } else if (isIntCompare(f.ops[inner])) {
+        cond2 = inner;
+    } else return null;
+    if (cond2 >= f.ops.len) return null;
+    const op2 = f.ops[cond2];
+    if (!isIntCompare(op2)) return null;
+    const a = f.lhs[cond1];
+    const b = f.rhs[cond1];
+    if (!validThreeWayOperands(f, a, b)) return null;
+    const l2 = f.lhs[cond2];
+    const r2 = f.rhs[cond2];
+    const swapped2 = if (l2 == a and r2 == b) false else if (l2 == b and r2 == a) true else return null;
+    const s1 = cmpSignedness(op1);
+    const s2 = cmpSignedness(op2);
+    if (s1 == null and s2 == null) return null;
+    if (s1 != null and s2 != null and s1.? != s2.?) return null;
+    const signed = s1 orelse s2.?;
+    var out: [3]u64 = undefined;
+    inline for ([_]Rel{ .lt, .eq, .gt }, 0..) |rel, idx| {
+        const c1 = evalCmpRel(op1, false, rel);
+        const c2 = evalCmpRel(op2, swapped2, rel);
+        const inner_val = if (c2) ct2 else cf2;
+        out[idx] = if (inner_on_false) (if (c1) outer_c else inner_val) else (if (c1) inner_val else outer_c);
+    }
+    return .{ .signed = signed, .a = a, .b = b, .lt_val = out[0], .eq_val = out[1], .gt_val = out[2] };
+}
+
+/// Recognizes a three-way integer comparison returning distinct values for `a < b`, `a == b`, and `a > b`:
+/// `(a < b) - (b < a)` (or `<=`), select chains, and optional low-byte mask / sign-extension / negation wrappers.
+fn matchThreeWay(f: *const rules.Facts, start: ValueId) ?ThreeWay {
+    const Wrap = union(enum) { mask: u64, sext: u6, neg };
+    var wraps: [4]Wrap = undefined;
+    var n_wraps: usize = 0;
+    var v = start;
+    while (n_wraps < wraps.len and v < f.ops.len and f.tys[v] == .u64) {
+        switch (f.ops[v]) {
+            .bit_and => {
+                if (!f.is_const.get(f.rhs[v])) break;
+                wraps[n_wraps] = .{ .mask = f.values[f.rhs[v]] };
+                n_wraps += 1;
+                v = f.lhs[v];
+            },
+            .asr => {
+                if (!f.is_const.get(f.rhs[v])) break;
+                const up = f.lhs[v];
+                if (up >= f.ops.len or f.ops[up] != .shl or f.tys[up] != .u64 or !f.is_const.get(f.rhs[up])) break;
+                const k = f.values[f.rhs[v]] & 63;
+                if (k == 0 or k != (f.values[f.rhs[up]] & 63)) break;
+                wraps[n_wraps] = .{ .sext = @intCast(k) };
+                n_wraps += 1;
+                v = f.lhs[up];
+            },
+            .sub => {
+                if (f.is_const.get(f.lhs[v]) and f.values[f.lhs[v]] == 0) {
+                    wraps[n_wraps] = .neg;
+                    n_wraps += 1;
+                    v = f.rhs[v];
+                } else break;
+            },
+            else => break,
+        }
+    }
+    if (v >= f.ops.len or f.tys[v] != .u64) return null;
+    var tw: ThreeWay = switch (f.ops[v]) {
+        .sub => blk: {
+            const c0 = f.lhs[v];
+            const c1 = f.rhs[v];
+            if (c0 >= f.ops.len or c1 >= f.ops.len) return null;
+            const op0 = f.ops[c0];
+            if (op0 != f.ops[c1]) return null;
+            const signed = cmpSignedness(op0) orelse return null;
+            const a = f.lhs[c0];
+            const b = f.rhs[c0];
+            if (f.lhs[c1] != b or f.rhs[c1] != a or !validThreeWayOperands(f, a, b)) return null;
+            break :blk .{ .signed = signed, .a = a, .b = b, .lt_val = 1, .eq_val = 0, .gt_val = math.maxInt(u64) };
+        },
+        .select => matchThreeWaySelect(f, v) orelse return null,
+        else => return null,
+    };
+    while (n_wraps > 0) {
+        n_wraps -= 1;
+        const w = wraps[n_wraps];
+        inline for (.{ &tw.lt_val, &tw.eq_val, &tw.gt_val }) |slot| {
+            slot.* = switch (w) {
+                .mask => |m| slot.* & m,
+                .sext => |k| @bitCast(@as(i64, @bitCast(slot.* << k)) >> k),
+                .neg => 0 -% slot.*,
+            };
+        }
+    }
+    return tw;
+}
+
+/// Folds an integer comparison of a three-way comparison against a constant into a single scalar comparison or
+/// constant.
+fn foldThreeWay(f: *const rules.Facts, op: Op, lhs: ValueId, rhs: ValueId) ?ThreeWayFold {
+    if (!isIntCompare(op)) return null;
+    const rhs_const = f.is_const.get(rhs) and !f.is_const.get(lhs);
+    const lhs_const = f.is_const.get(lhs) and !f.is_const.get(rhs);
+    if (!rhs_const and !lhs_const) return null;
+    const tw = matchThreeWay(f, if (rhs_const) lhs else rhs) orelse return null;
+    const c_val = f.values[if (rhs_const) rhs else lhs];
+    var bits: u3 = 0;
+    inline for ([_]u64{ tw.lt_val, tw.eq_val, tw.gt_val }, 0..) |val, bit| {
+        const res = if (rhs_const) ssa.meaning.binary(op, val, c_val).? else ssa.meaning.binary(op, c_val, val).?;
+        if (res != 0) bits |= @as(u3, 1) << bit;
+    }
+    return switch (bits) {
+        0b000 => .{ .constant = 0 },
+        0b111 => .{ .constant = 1 },
+        0b010 => .{ .cmp = .{ .op = .cmp_eq, .lhs = tw.a, .rhs = tw.b } },
+        0b101 => .{ .cmp = .{ .op = .cmp_ne, .lhs = tw.a, .rhs = tw.b } },
+        0b001 => .{ .cmp = .{ .op = if (tw.signed) .cmp_lt else .cmp_ult, .lhs = tw.a, .rhs = tw.b } },
+        0b011 => .{ .cmp = .{ .op = if (tw.signed) .cmp_le else .cmp_ule, .lhs = tw.a, .rhs = tw.b } },
+        0b100 => .{ .cmp = .{ .op = if (tw.signed) .cmp_lt else .cmp_ult, .lhs = tw.b, .rhs = tw.a } },
+        0b110 => .{ .cmp = .{ .op = if (tw.signed) .cmp_le else .cmp_ule, .lhs = tw.b, .rhs = tw.a } },
+    };
+}
+
 test "a masked threshold drops only bits below a power of two" {
     const a = testing.allocator;
     for ([_]Op{ .cmp_ult, .cmp_ule }) |op| {
@@ -1159,6 +1507,189 @@ test "a masked threshold drops only bits below a power of two" {
             const mask = f.insts.get(result.lhs);
             try testing.expectEqual(Op.bit_and, mask.op);
             try testing.expectEqual(@as(u64, 0x1a0), f.insts.get(mask.rhs).constVal());
+        }
+    }
+}
+
+test "a right shift of a rotation shares the left shift without duplicating it" {
+    for ([_]bool{ false, true }) |direct_roli| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "shift_rot", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.load128(.u32x4, try b.param(0), 0);
+        const s13 = try b.v128(.vsplat64, try b.constU64(0x0000_000d_0000_000d), NONE);
+        const rot = if (direct_roli)
+            try b.turned(.vroli, x, .{ .width = 32, .by = 7 })
+        else blk: {
+            const s7 = try b.v128(.vsplat64, try b.constU64(0x0000_0007_0000_0007), NONE);
+            const s25 = try b.v128(.vsplat64, try b.constU64(0x0000_0019_0000_0019), NONE);
+            break :blk try b.v128(.vor128, try b.v128(.vshl_u32x4, x, s7), try b.v128(.vshr_u32x4, x, s25));
+        };
+        const shifted = try b.v128(.vshr_u32x4, rot, s13);
+        try b.store128(try b.param(1), rot, 0);
+        try b.store128(try b.param(2), shifted, 0);
+        try b.ret(null);
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        // Pass 1 rewrites `shri(roli)` to `shri(shli)` (anchored before `roli`); pass 2 expands `roli`
+        // to `vor128(shli, shri)`; pass 3 verifies fixed-point stability with no refolding oscillation.
+        _ = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        _ = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        const stable = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        try testing.expectEqual(@as(u32, 0), stable.folded);
+        try ssa.validateFunc(a, f, null);
+        var shli_count: u32 = 0;
+        var roli_count: u32 = 0;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+            if (op != .v128) continue;
+            const vop = ssa.VectorOp.decode(aux) orelse continue;
+            if (vop == .vshli) shli_count += 1;
+            if (vop == .vroli) roli_count += 1;
+        }
+        try testing.expectEqual(@as(u32, 1), shli_count);
+        try testing.expectEqual(@as(u32, 0), roli_count);
+        var interp = ssa.Interp.init(a, &m, .{});
+        const in_slot = try interp.allocate(16, 16);
+        const out_rot_a = try interp.allocate(16, 16);
+        const out_sh_a = try interp.allocate(16, 16);
+        const out_rot_b = try interp.allocate(16, 16);
+        const out_sh_b = try interp.allocate(16, 16);
+        try interp.store(.{ .slot = in_slot }, 0, 8, .{ .word = 0x8123_4567_89ab_cdef });
+        try interp.store(.{ .slot = in_slot }, 8, 8, .{ .word = 0x0f1e_2d3c_4b5a_6978 });
+        _ = try interp.call(orig_id, &.{ .{ .slot = in_slot }, .{ .slot = out_rot_a }, .{ .slot = out_sh_a } });
+        _ = try interp.call(opt_id, &.{ .{ .slot = in_slot }, .{ .slot = out_rot_b }, .{ .slot = out_sh_b } });
+        for ([_]u32{ 0, 8 }) |off| {
+            try testing.expectEqual(
+                try (try interp.load(.{ .slot = out_rot_a }, off, 8)).bits(),
+                try (try interp.load(.{ .slot = out_rot_b }, off, 8)).bits(),
+            );
+            try testing.expectEqual(
+                try (try interp.load(.{ .slot = out_sh_a }, off, 8)).bits(),
+                try (try interp.load(.{ .slot = out_sh_b }, off, 8)).bits(),
+            );
+        }
+    }
+    // Half-width rotations lower to a single REV on AArch64 and must stay `vroli` without
+    // materializing a redundant `vshli`, while still converting a constant-splat outer shift to `vshri`.
+    for ([_]bool{ false, true }) |splat_shift| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "half_rot", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.load128(.u32x4, try b.param(0), 0);
+        const rot = try b.turned(.vroli, x, .{ .width = 32, .by = 16 });
+        const shifted = if (splat_shift)
+            try b.v128(.vshr_u32x4, rot, try b.v128(.vsplat64, try b.constU64(0x0000_0014_0000_0014), NONE))
+        else
+            try b.turned(.vshri, rot, .{ .width = 32, .by = 20 });
+        try b.store128(try b.param(1), rot, 0);
+        try b.store128(try b.param(2), shifted, 0);
+        try b.ret(null);
+        var f = try b.finish();
+        _ = try @import("pass.zig").optimizePass(.release, a, &f, a, &.{}, false, null);
+        _ = try @import("pass.zig").optimizePass(.release, a, &f, a, &.{}, false, null);
+        try ssa.validateFunc(a, &f, null);
+        var roli_count: u32 = 0;
+        var shli_count: u32 = 0;
+        var shri_count: u32 = 0;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+            if (op != .v128) continue;
+            const vop = ssa.VectorOp.decode(aux) orelse continue;
+            if (vop == .vroli) roli_count += 1;
+            if (vop == .vshli) shli_count += 1;
+            if (vop == .vshri) shri_count += 1;
+        }
+        try testing.expectEqual(@as(u32, 1), roli_count);
+        try testing.expectEqual(@as(u32, 0), shli_count);
+        try testing.expectEqual(@as(u32, 1), shri_count);
+    }
+}
+
+test "comparisons against a three-way comparison fold to a single scalar comparison" {
+    const a = testing.allocator;
+    const Form = enum { sub_ult, sub_lt, sub_ule, sub_le, mask8_ult, mask8_lt, sext8_lt, neg_ult, select_lt };
+    const cmp_ops = [_]Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
+    const consts = [_]u64{ 0, 1, 255, math.maxInt(u64), 2 };
+    const corners = [_]u64{ 0, 1, 2, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, math.maxInt(u64) };
+    for (std.enums.values(Form)) |form| {
+        for (cmp_ops) |cmp_op| {
+            for (consts) |cval| {
+                for ([_]bool{ false, true }) |const_lhs| {
+                    var b = try ssa.SsaBuilder.init(a, "three_way", &.{ .u64, .u64 }, .i1);
+                    defer b.deinit();
+                    b.switchToBlock(try b.createBlock());
+                    const x = try b.param(0);
+                    const y = try b.param(1);
+                    const ord = switch (form) {
+                        .sub_ult => try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y)),
+                        .sub_lt => try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y)),
+                        .sub_ule => try b.sub(try b.cmp(.cmp_ule, y, x), try b.cmp(.cmp_ule, x, y)),
+                        .sub_le => try b.sub(try b.cmp(.cmp_le, y, x), try b.cmp(.cmp_le, x, y)),
+                        .mask8_ult => try b.bitAnd(
+                            try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y)),
+                            try b.constU64(0xff),
+                        ),
+                        .mask8_lt => try b.bitAnd(
+                            try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y)),
+                            try b.constU64(0xff),
+                        ),
+                        .sext8_lt => blk: {
+                            const raw = try b.bitAnd(
+                                try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y)),
+                                try b.constU64(0xff),
+                            );
+                            const sh = try b.constU64(56);
+                            break :blk try b.asr(try b.shl(raw, sh), sh);
+                        },
+                        .neg_ult => try b.sub(
+                            try b.constU64(0),
+                            try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y)),
+                        ),
+                        .select_lt => try b.select(
+                            .u64,
+                            try b.cmp(.cmp_lt, x, y),
+                            try b.constU64(math.maxInt(u64)),
+                            try b.select(.u64, try b.cmp(.cmp_eq, x, y), try b.constU64(0), try b.constU64(1)),
+                        ),
+                    };
+                    const k = try b.constU64(cval);
+                    const res = if (const_lhs) try b.cmp(cmp_op, k, ord) else try b.cmp(cmp_op, ord, k);
+                    try b.ret(res);
+                    var m: ssa.Module = .{};
+                    defer m.deinit(a);
+                    const orig_id = try m.addFunction(a, try b.finish());
+                    const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+                    const f = &m.functions.items[opt_id];
+                    errdefer std.debug.print(
+                        "failed form={s} cmp={s} cval={d} const_lhs={} ops={any}\n",
+                        .{ @tagName(form), @tagName(cmp_op), cval, const_lhs, f.insts.items(.op) },
+                    );
+                    _ = try @import("pipeline.zig").optimizeFunc(a, f);
+                    try ssa.validateFunc(a, f, null);
+                    var cmps: u32 = 0;
+                    for (f.insts.items(.op)) |op| {
+                        if (op.isCompare()) cmps += 1;
+                        try testing.expect(op != .sub and op != .select and op != .bit_and);
+                    }
+                    try testing.expect(cmps <= 1);
+                    for (corners) |vx| {
+                        for (corners) |vy| {
+                            var vm = ssa.Interp.init(a, &m, .{});
+                            const want = try (try vm.call(orig_id, &.{ .{ .word = vx }, .{ .word = vy } })).bits();
+                            const got = try (try vm.call(opt_id, &.{ .{ .word = vx }, .{ .word = vy } })).bits();
+                            try testing.expectEqual(want, got);
+                        }
+                    }
+                }
+            }
         }
     }
 }
