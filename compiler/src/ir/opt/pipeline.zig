@@ -148,6 +148,12 @@ pub fn optimize(
     if (told and passes.hasSlots() and try passes.slots()) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
     if (told) try passes.narrow(3) else if (moved and try passes.loads()) try passes.scalar();
+    // Unswitch compact loops on hoisted invariant branches before late short-loop unrolling, IVSR, and vectorization.
+    if (to.last and try passes.unswitch()) try passes.narrow(2);
+    // Late short-loop unrolling catches loops whose trip bound or body size settled after `narrow` / `unswitch`.
+    if (to.last and try passes.short()) try passes.narrow(2);
+    // Strength-reduce counted-loop `mul(iv, stride)` into additive PHIs before vectorization / 4x unrolling.
+    if (to.last and try passes.ivsr()) try passes.narrow(2);
     // Only now do the call and all reads name the same pointer without borrow copies.
     if (to.last and runs(.temporary)) {
         if (to.module) |m| {
@@ -340,6 +346,34 @@ const Passes = struct {
             }
         }
         return any;
+    }
+
+    /// Unswitches compact loops on hoisted loop-invariant branches, simplifying dead arms between rounds.
+    fn unswitch(p: *Passes) !bool {
+        if (!runs(.loop_unswitch)) return false;
+        var any = false;
+        for (0..3) |_| {
+            p.begin();
+            const changed = try @import("loop_unswitch.zig").run(p.allocator, p.func, p.scratch.allocator());
+            try p.done("loop_unswitch", changed);
+            if (!changed) break;
+            any = true;
+            try p.scalar();
+            _ = try p.blocks();
+        }
+        return any;
+    }
+
+    /// Strength-reduces counted-loop `mul(iv, stride)` into additive loop-carried PHIs.
+    fn ivsr(p: *Passes) !bool {
+        if (!runs(.ivsr)) return false;
+        p.begin();
+        const changed = try @import("ivsr.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("ivsr", changed);
+        if (!changed) return false;
+        try p.scalar();
+        _ = try p.blocks();
+        return true;
     }
 
     fn once(p: *Passes) !bool {

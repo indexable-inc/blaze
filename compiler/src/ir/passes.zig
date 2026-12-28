@@ -37,6 +37,10 @@ pub const Pass = enum {
     wanted_bits,
     /// A loop of a few turns, whose number is known, is written out.
     short_loops,
+    /// Compact loops with a loop-invariant branch are cloned into specialized arms.
+    loop_unswitch,
+    /// Counted-loop `mul(iv, stride)` expressions become additive loop-carried induction PHIs.
+    ivsr,
     /// The turns of a loop that do not touch each other are done several at once.
     loop_lanes,
     /// Straight-line adjacent scalar stores and their expression trees are combined into vector operations.
