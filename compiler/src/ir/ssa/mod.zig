@@ -686,6 +686,172 @@ pub const Function = struct {
 
 pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
+/// Whole-program virtual call world built from monomorphization, consumed by `ir/opt/devirt.zig`
+/// and cleared once inlining finishes so library records and native packs stay program-independent.
+pub const Devirt = struct {
+    pub const OpenReason = enum(u8) {
+        none,
+        library,
+        loaded_module,
+        open_crate,
+        dynamic_loader,
+        linked_dylib,
+        foreign_edge,
+        no_principal,
+        method_where_clause,
+        unseen_target,
+        track_caller,
+        specialization,
+        too_many_targets,
+        absent,
+        signature_mismatch,
+    };
+
+    pub const Target = struct {
+        vtable_offset: u32,
+        span_offset: u32,
+        span_len: u32,
+        callee: FnId,
+        type_digest: u64,
+        impl_crate: u32,
+        crates_start: u32 = 0,
+        crates_len: u32 = 0,
+        refused: OpenReason = .none,
+    };
+
+    pub const Site = struct {
+        slot: u32,
+        slot_offset: u32,
+        open: OpenReason = .none,
+        closed: bool = false,
+        targets_start: u32 = 0,
+        targets_len: u32 = 0,
+        concrete_count: u32 = 0,
+        principal_digest: u64 = 0,
+        digest: u64 = 0,
+    };
+
+    pub const Visibility = struct {
+        crate_count: u32 = 0,
+        crate_words: u32 = 0,
+        sees_bits: []const u64 = &.{},
+        fn_crate: []const u32 = &.{},
+        fn_takes_world: []const bool = &.{},
+
+        pub fn sees(self: Visibility, caller_crate: u32, target_crate: u32) bool {
+            if (target_crate == NONE) return true;
+            if (caller_crate >= self.crate_count or target_crate >= self.crate_count) return false;
+            const row = @as(usize, caller_crate) * self.crate_words;
+            return (self.sees_bits[row + (target_crate / 64)] & (@as(u64, 1) << @intCast(target_crate % 64))) != 0;
+        }
+    };
+
+    world_digest: u64 = 0,
+    program_open: OpenReason = .none,
+    sites: []const Site = &.{},
+    targets: []const Target = &.{},
+    target_crates: []const u32 = &.{},
+    visibility: Visibility = .{},
+
+    pub fn deinit(self: *Devirt, a: Allocator) void {
+        if (self.sites.len != 0) a.free(self.sites);
+        if (self.targets.len != 0) a.free(self.targets);
+        if (self.target_crates.len != 0) a.free(self.target_crates);
+        if (self.visibility.sees_bits.len != 0) a.free(self.visibility.sees_bits);
+        if (self.visibility.fn_crate.len != 0) a.free(self.visibility.fn_crate);
+        if (self.visibility.fn_takes_world.len != 0) a.free(self.visibility.fn_takes_world);
+        self.* = .{};
+    }
+
+    pub fn clone(self: Devirt, a: Allocator) Allocator.Error!Devirt {
+        var out: Devirt = .{
+            .world_digest = self.world_digest,
+            .program_open = self.program_open,
+            .visibility = .{
+                .crate_count = self.visibility.crate_count,
+                .crate_words = self.visibility.crate_words,
+            },
+        };
+        errdefer out.deinit(a);
+        if (self.sites.len != 0) out.sites = try a.dupe(Site, self.sites);
+        if (self.targets.len != 0) out.targets = try a.dupe(Target, self.targets);
+        if (self.target_crates.len != 0) out.target_crates = try a.dupe(u32, self.target_crates);
+        if (self.visibility.sees_bits.len != 0) {
+            out.visibility.sees_bits = try a.dupe(u64, self.visibility.sees_bits);
+        }
+        if (self.visibility.fn_crate.len != 0) {
+            out.visibility.fn_crate = try a.dupe(u32, self.visibility.fn_crate);
+        }
+        if (self.visibility.fn_takes_world.len != 0) {
+            out.visibility.fn_takes_world = try a.dupe(bool, self.visibility.fn_takes_world);
+        }
+        return out;
+    }
+
+    /// Returns whether `caller_crate` can see `target`'s impl crate and all nominal type crates.
+    pub fn targetVisible(self: *const Devirt, caller_crate: u32, target: Target) bool {
+        if (self.visibility.crate_count == 0 or caller_crate == NONE) return true;
+        if (!self.visibility.sees(caller_crate, target.impl_crate)) return false;
+        const extra = self.target_crates[target.crates_start..][0..target.crates_len];
+        for (extra) |c| {
+            if (!self.visibility.sees(caller_crate, c)) return false;
+        }
+        return true;
+    }
+
+    /// Rejects two worlds that claim the same `world_digest` while carrying different site rows.
+    pub fn checkConsistent(a: *const Devirt, b: *const Devirt) error{ConflictingDevirtWorld}!void {
+        if (a.world_digest == 0 or a.world_digest != b.world_digest) return;
+        if (a.sites.len != b.sites.len) return error.ConflictingDevirtWorld;
+        for (a.sites, b.sites) |sa, sb| {
+            if (sa.digest != sb.digest or sa.principal_digest != sb.principal_digest) {
+                return error.ConflictingDevirtWorld;
+            }
+        }
+    }
+
+    /// Removes per-site `load32.aux` tags once devirtualization rounds have finished.
+    pub fn clearTags(module: *Module) void {
+        if (module.devirt.sites.len == 0) return;
+        for (module.functions.items) |*f| {
+            if (f.absent()) continue;
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, *aux| {
+                if (op == .load32 and aux.* != NONE) aux.* = NONE;
+            }
+        }
+    }
+
+    /// Removes per-site `load32.aux` tags without mutating functions whose instruction columns
+    /// are still shared with `borrowed_from` (or clones any tagged function when `borrowed_from == null`).
+    pub fn clearTagsCow(
+        allocator: Allocator,
+        module: *Module,
+        borrowed_from: ?*const Module,
+    ) Allocator.Error!void {
+        if (module.devirt.sites.len == 0) return;
+        for (module.functions.items, 0..) |*f, idx| {
+            if (f.absent()) continue;
+            var has_tag = false;
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+                if (op == .load32 and aux != NONE) {
+                    has_tag = true;
+                    break;
+                }
+            }
+            if (!has_tag) continue;
+            const shared = if (borrowed_from) |src|
+                idx < src.functions.items.len and
+                    f.insts.items(.aux).ptr == src.functions.items[idx].insts.items(.aux).ptr
+            else
+                true;
+            if (shared) f.* = try f.clone(allocator);
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, *aux| {
+                if (op == .load32 and aux.* != NONE) aux.* = NONE;
+            }
+        }
+    }
+};
+
 /// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
 /// A name that has a `!` itself is spelled `!name`.
 /// A leading `\x01` marks a verbatim linker symbol name (suppressing target prefixing such as Mach-O's `_`).
@@ -905,6 +1071,7 @@ pub const Module = struct {
     /// Bytes of an address in memory. A register holds a shorter one without a sign.
     word: u8 = 8,
     vtable_entries: ArrayListUnmanaged(VtableEntry) = .empty,
+    devirt: Devirt = .{},
     rodata: ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
     globals: ArrayListUnmanaged(u8) = .empty,
@@ -958,6 +1125,7 @@ pub const Module = struct {
         for (self.sections.items) |s| s.deinit(allocator);
         self.sections.deinit(allocator);
         self.vtable_entries.deinit(allocator);
+        self.devirt.deinit(allocator);
         self.extern_sym_map.deinit(allocator);
         for (self.extern_syms.items) |name| allocator.free(name);
         self.extern_syms.deinit(allocator);

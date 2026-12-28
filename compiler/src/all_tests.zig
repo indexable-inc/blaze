@@ -361,6 +361,7 @@ comptime {
     _ = @import("rust/tests/code_facts.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
+    _ = @import("rust/tests/devirt.zig");
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/effects_own.zig");
     _ = @import("rust/tests/flow.zig");

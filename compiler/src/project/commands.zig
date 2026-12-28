@@ -3282,6 +3282,16 @@ fn checkedProgram(
             );
         }
     }
+    {
+        var dylibs: ArrayList(S) = .empty;
+        for (linked.libraries.keys()) |lib| try dylibs.append(a, lib);
+        for (linked.needed.items) |need| {
+            try dylibs.append(a, need.soname);
+            try dylibs.append(a, need.name);
+        }
+        product.linked_dylibs = dylibs.items;
+        product.linked_dylibs_resolved = true;
+    }
     const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
     var open_place = if (shelf) |s|
         try s.open(a, scratchBacking(), db, root, &product, .{ .pool = workers }, private_crate)

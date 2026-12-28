@@ -353,6 +353,11 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         @memset(effects_dirty[before..module.functions.items.len], true);
     }
     // Inlining leaves most callees unreachable; drop them before post-inlining passes and final cleanup.
+    if (opts.borrowed) {
+        try ssa.Devirt.clearTagsCow(allocator, module, null);
+    } else {
+        ssa.Devirt.clearTags(module);
+    }
     try @import("reach.zig").run(allocator, module, .functions);
     std.debug.assert(module.functions.items.len <= changes.len);
     for (module.functions.items, 0..) |*f, i| {
