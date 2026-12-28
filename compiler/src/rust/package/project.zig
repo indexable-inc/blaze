@@ -576,8 +576,10 @@ pub const Provider = struct {
         };
     }
 
-    /// For a project in `root` that the compiler wrote about the package in `dir`: as the lock of that one's project
-    /// says, with the vendor/ beside it. If they do not fit all that it names, or are stale, without them.
+    /// For a project in `root` that the compiler wrote about the package in `dir`: from the pins of that one's project
+    /// and the vendor/ beside them. If these give no answer for all that it names, without that vendor/, and the pins
+    /// are only preferred. Without a `blaze.lock` there, its vendor/ is not for us: it can be of a Cargo workspace, and
+    /// `blaze lock` in `root` does not look in it. Only a build of that project checks the digests of its lock.
     fn answerAbout(p: *Provider, roots: []const m.Package, root: S, dir: S) ![]m.Node {
         const home = try graph.workspaceDir(p.a, p.c, dir);
         var lock = try project_lock.preferences(p.a, p.c.io, home);
