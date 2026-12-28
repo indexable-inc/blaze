@@ -185,7 +185,10 @@ const Emitter = struct {
             };
             const saves = e.allocation.savesAt(i);
             for (saves) |x| {
-                if (x.store and x.place.tag == .spill) try emitStoreToLoc(e.allocator, e.code, x.place, x.register);
+                assert(x.register < 32);
+                if (x.store and x.place.tag == .spill) {
+                    try emitStoreToLoc(e.allocator, e.code, x.place, @intCast(x.register));
+                }
             }
             switch (try e.emitSelected(e.machine.get(i), i, blk.inst_end, &held)) {
                 .done => |last| i = last,
@@ -196,7 +199,8 @@ const Emitter = struct {
             assert(i == first);
             for (saves) |x| {
                 if (x.load) {
-                    const r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, x.place, x.register);
+                    assert(x.register < 32);
+                    const r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, x.place, @intCast(x.register));
                     assert(r == x.register);
                 }
             }

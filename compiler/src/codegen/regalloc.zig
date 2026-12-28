@@ -291,7 +291,7 @@ pub threadlocal var withheld: u32 = 0;
 /// Around instruction `at`: what `register` holds goes to `place` before it, and comes back behind it.
 pub const Save = struct {
     at: u32,
-    register: u5,
+    register: u8,
     place: Loc,
     store: bool = true,
     load: bool,
@@ -1706,9 +1706,10 @@ pub fn For(comptime Config: type) type {
                 var calls = self.crossed(web);
                 while (calls.next()) |c| {
                     if (c.fp_lost == 0) continue;
+                    const price: i64 = if (self.saveable(c)) self.savePrice(web, w.spans, c) else never;
                     for ([_][]const u5{ self.fp_pool, self.fp_kept }) |pool| {
                         for (pool) |r| {
-                            if (c.fp_lost >> @intCast(r) & 1 != 0) cost[r] = never;
+                            if (c.fp_lost >> @intCast(r) & 1 != 0) cost[r] = @min(never, cost[r] + price);
                         }
                     }
                 }
@@ -1897,19 +1898,24 @@ pub fn For(comptime Config: type) type {
                 self.save_buf.items.len = 0;
                 for (order) |web| {
                     const loc = self.where[web];
-                    if (loc.tag != .reg or
-                        loc.val >= fp_base or
-                        mem.findScalar(u5, self.kept, @intCast(loc.val)) != null)
+                    if (loc.tag != .reg) continue;
+                    const is_fp = has_fp_bank and loc.val >= fp_base;
+                    if (!is_fp and (loc.val >= fp_base or mem.findScalar(u5, self.kept, @intCast(loc.val)) != null)) {
                         continue;
-                    const r: u5 = @intCast(loc.val);
+                    }
+                    const reg_id: u8 = @intCast(loc.val);
                     var calls = self.crossed(web);
                     while (calls.next()) |c| {
-                        if (c.lost >> @intCast(r) & 1 == 0) continue;
+                        const clobbered = if (is_fp)
+                            c.fp_lost >> @intCast(loc.val - fp_base) & 1 != 0
+                        else
+                            c.lost >> @intCast(loc.val) & 1 != 0;
+                        if (!clobbered) continue;
                         const spans = self.webs.web[web].spans;
                         const away = try self.memory(web);
                         try self.save_buf.append(self.a, .{
                             .at = c.at,
-                            .register = r,
+                            .register = reg_id,
                             .place = away,
                             .load = c.pad == NONE or self.returns(web, c.at),
                         });
@@ -1918,7 +1924,7 @@ pub fn For(comptime Config: type) type {
                         if (!alive_.holds(spans, alive_.reads(start))) continue;
                         try self.save_buf.append(self.a, .{
                             .at = start + 1,
-                            .register = r,
+                            .register = reg_id,
                             .place = away,
                             .store = false,
                             .load = true,
