@@ -10,6 +10,7 @@ const Run = paths.Run;
 const count = paths.count;
 const IdMap = @import("../../map.zig").Map;
 const A = std.mem.Allocator;
+const assert = std.debug.assert;
 const mem = std.mem;
 const paths = @import("../paths.zig");
 const none = std.math.maxInt(u32);
@@ -186,6 +187,13 @@ fn Audit(comptime Pass: type) type {
             return .{ .id = id };
         }
 
+        /// `find`, for what ends or is written as one value. No run does: the graph validator refuses it.
+        fn findValue(s: *S, p: g.Place) !?u32 {
+            const found = try s.find(p, false) orelse return null;
+            assert(found.run == null);
+            return found.id;
+        }
+
         fn down(s: *S, id: u32, step: g.Projection, create: bool) !?u32 {
             const n = s.nodes.items[id];
             const key = Key.of(s.ts, n.t, id, step) orelse return null;
@@ -244,7 +252,7 @@ fn Audit(comptime Pass: type) type {
 
         fn write(s: *S, p: g.Place) !void {
             if (p.path.len == 0) s.values[@backingInt(p.local)] = .{};
-            const id = (try s.find(p, false) orelse return).id;
+            const id = try s.findValue(p) orelse return;
             if (try s.owed(id)) return error.DropLeak;
             s.set(id, true);
         }
@@ -293,8 +301,8 @@ fn Audit(comptime Pass: type) type {
                     if (x.place.path.len != 0) return;
                     const l = @backingInt(x.place.local);
                     if (x.value == .discriminant) {
-                        if (try s.find(x.value.discriminant, false)) |found| {
-                            s.values[l] = .{ .tag = .enumeration, .v = found.id };
+                        if (try s.findValue(x.value.discriminant)) |id| {
+                            s.values[l] = .{ .tag = .enumeration, .v = id };
                         }
                     }
                     if (l >= s.flags and
@@ -381,7 +389,7 @@ fn Audit(comptime Pass: type) type {
                     },
                     .drop => |x| {
                         if (x.shell) {
-                            const id = (try s.find(x.place, false)).?.id;
+                            const id = (try s.findValue(x.place)).?;
                             if (s.parts[id].live == 0) return error.DropTwice;
                             s.parts[id].live = 0;
                             if (try s.owed(id)) return error.DropLeak;

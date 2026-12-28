@@ -711,23 +711,24 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     try audit.expect(.{ .drop_with = 24 });
 }
 
+/// Runs a program whose items stand after `contexts`.
+fn expectValue(expected: i32, items: []const u8, body: []const u8) !void {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    errdefer debug.print("{s}\n{s}\n fault {?s}\n", .{ items, body, out.fault });
+    const text = try mem.concat(a, u8, &.{ header, contexts, items, "\n", entry, "{ ", body, " }" });
+    try rust.compile.single(a, text, null, &out);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
+    defer code.deinit();
+    const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
+    try testing.expectEqual(expected, main());
+}
+
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
-        var arena = heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var out: mono.Product = .{};
-        errdefer debug.print("{s}\n{s}\n fault {?s}\n", .{ case[1], case[2], out.fault });
-        try rust.compile.single(
-            a,
-            try mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }),
-            null,
-            &out,
-        );
-        var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
-        defer code.deinit();
-        const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
-        try testing.expectEqual(case[0], main());
+        try expectValue(case[0], case[1], case[2]);
     }
     try audit.expect(.{ .drop_with = 16 });
 }
@@ -822,6 +823,59 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
         try unwind.run(arena.allocator(), case[0], case[1], false);
         if (!unwind.no_runtime) try audit.expect(.{ .drop_with = case[2] });
     }
+}
+
+test "rust.ext_effects a run of no elements leaves the value around the array to its context" {
+    const fixture =
+        \\#[lang="owned_box"] struct Box<T>(*mut T); impl<T> D for Box<T> { fn drop(&mut self) {} }
+        \\struct Plain(i32); struct Noisy(*mut i32, i32);
+        \\impl D for Noisy { fn drop(&mut self) { unsafe { *self.0 = *self.0 * 10 + self.1; } } }
+        \\struct In<T>(T);
+        \\#[blaze::linear] struct Val<T> { a: T, b: i32 }
+        \\impl<T> With<&mut Heap> for Val<T> { fn end(self, h: &mut Heap) { let Val { a: _, b } = self; h.0 = h.0 * 10 + b; } }
+        \\
+    ;
+    inline for (.{
+        // The array, what holds it, its place there, and the digits of the elements that drop after the value ended.
+        .{ "[Plain; 2]", "", "[Plain(1), Plain(2)]", "v.a", 0 },
+        .{ "In<[Plain; 2]>", "", "In([Plain(1), Plain(2)])", "v.a.0", 0 },
+        .{
+            "Box<[Plain; 2]>",
+            "let mut k = Keep { value: [Plain(1), Plain(2)] }; ",
+            "Box(&raw mut k.value)",
+            "*v.a",
+            0,
+        },
+        .{ "[Noisy; 2]", "", "[Noisy(p, 1), Noisy(p, 2)]", "v.a", 12 },
+        .{ "In<[Noisy; 2]>", "", "In([Noisy(p, 1), Noisy(p, 2)])", "v.a.0", 12 },
+        .{
+            "Box<[Noisy; 2]>",
+            "let mut k = Keep { value: [Noisy(p, 1), Noisy(p, 2)] }; ",
+            "Box(&raw mut k.value)",
+            "*v.a",
+            12,
+        },
+    }) |row| {
+        const make = row[1] ++ "let v = Val { a: " ++ row[2] ++ ", b: 3 }; ";
+        inline for (.{ "", "ref " }) |mode| {
+            inline for (.{
+                "[" ++ mode ++ "r @ .., _, _]",
+                "[_, " ++ mode ++ "r @ .., _]",
+                "[_, _, " ++ mode ++ "r @ ..]",
+            }) |pattern| {
+                const take = "let " ++ pattern ++ " = " ++ row[3] ++ "; ";
+                try expectValue(3000 + row[4], fixture ++
+                    "fn f(h: &mut Heap, p: *mut i32) { " ++
+                    make ++
+                    take ++
+                    "}", "let mut h = Heap(0); let mut n = 0; f(&mut h, &raw mut n); h.0 * 1000 + n");
+                try run(&.{
+                    .{ linear_drop, contexts ++ fixture ++ "fn f(v: Val<" ++ row[0] ++ ">) { " ++ take ++ "}", "0" },
+                }, false);
+            }
+        }
+    }
+    try audit.expect(.{ .drop_with = 36 });
 }
 
 test "rust.ext_effects a linear value taken apart after a call may not leave a field that needs drop" {

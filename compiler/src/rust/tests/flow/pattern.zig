@@ -285,11 +285,27 @@ test "rust.flow a run of an array's elements moves and is borrowed apart from th
     });
 }
 
-test "rust.flow a run of an array reports the move that made it unavailable" {
+// `z` is the move that rustc names. Of parts beside each other it is the latest one, and it is a part before what lies
+// within another.
+test "rust.flow a value moved in part reports the move that rustc names" {
     const std = @import("std");
     const flow = @import("../flow.zig");
     for ([_][]const u8{
+        "fn f<T>(a:(T,T)){let (x,_)=a; let (_,z)=a; let y=a;}",
+        "fn f<T>(a:(T,T)){let (_,x)=a; let (z,_)=a; let y=&a;}",
+        "fn f<T>(a:P<T>){let P{a:x,..}=a; let P{b:z,..}=a; let y=a;} struct P<T>{a:T,b:T}",
+        "fn f<T>(a:(T,(T,T))){let (z,_)=a; let (_,(x,_))=a; let y=a;}",
+        "fn f<T>(a:((T,T),(T,T))){let ((z,_),_)=a; let (_,(x,_))=a; let y=a;}",
+        // An assignment gives a part its place in that order too, and its drop moves nothing.
+        "fn f<T>(mut a:(T,T),t:T){a.0=t; let (_,z)=a; let (x,_)=a; let y=a;}",
+        "fn f<T>(mut a:((T,T),T),t:T){let (z,_)=a; a.0.0=t;}",
+        // A move of what is around the part counts, and one of an earlier iteration only if none comes before the loop.
+        "fn f<T>(a:((T,T),T),c:bool){let ((z,_),_)=a; while c {let (x,_)=a;} let ((y,_),_)=a;}",
+        "fn f<T>(a:((T,T),T),c:bool){if c {let (z,_)=a;} loop {let ((x,_),_)=a;}}",
         "fn f<T>(a:[T;3]){let [_,_,z]=a; let [x,_,_]=a; let [_,y@..]=a;}",
+        "fn f<T>(a:[T;3]){let [_,_,x]=a; let [_,z,_]=a; let [_,ref y@..]=a;}",
+        "fn f<T>(a:[T;4]){let [_,_,x,_]=a; let [_,z,_,_]=a; let [_,ref y@..]=a;}",
+        "fn f<T>(a:[T;4]){let [_,_,x,_]=a; let [_,z,_,_]=a; let y=a;}",
         "fn f<T,U>(a:[(T,U);3]){let [_,_,(z,_)]=a; let [(_,x),_,_]=a; let [_,ref y@..]=a;}",
         "fn f<T>(a:[T;3]){let [_,z@..]=a; let y=a;}",
         "fn f<T>(a:[T;3]){let [_,z@..]=a; let [y@..,_]=a;}",

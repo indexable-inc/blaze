@@ -13,6 +13,7 @@ const Work = @import("../order.zig").Work;
 const States = @import("../states.zig").States;
 const Masks = @import("../states.zig").Masks;
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 
 const Word = struct {
     unavailable: u64 = 0,
@@ -30,12 +31,13 @@ const Word = struct {
 
 /// Where a path's bit is and where those of the paths below it are. A local has the bit of its number; the other
 /// paths follow in preorder, so what is below one of them is a range. Only paths that can move have a bit.
-const Path = struct { bit: u32, first: u32, end: u32 };
+const Path = struct { bit: u32, first: u32, end: u32, up: ?g.Local };
 const Paths = struct {
     ids: IdMap(Key, g.Local) = .empty,
     /// Locals, then the paths of `ids`. None when there are only locals.
     nodes: []Path = &.{},
-    /// Nonlocal paths in bit order. The index names the part within its parent.
+    /// Nonlocal paths in bit order. The index names the part within its parent. The latest part of a parent comes
+    /// first.
     order: []const Child = &.{},
 
     const Child = struct { id: g.Local, index: u32 };
@@ -75,6 +77,8 @@ const Paths = struct {
             if (value == .move) try self.intern(a, ts, b, value.move);
             return;
         }
+        // Only the order needs it: rustc gives a place its path where it is first assigned or moved.
+        if (T == g.Statement and value == .assign) try self.intern(a, ts, b, value.assign.place);
         if (T == g.Terminator and value == .drop) try self.intern(a, ts, b, value.drop.place);
         switch (@typeInfo(T)) {
             .@"union" => switch (value) {
@@ -105,15 +109,15 @@ const Paths = struct {
         }
         var next: u32 = @intCast(locals);
         for (self.nodes[0..locals], size[0..locals], 0..) |*node, below, l| {
-            node.* = .{ .bit = @intCast(l), .first = next, .end = next + below };
+            node.* = .{ .bit = @intCast(l), .first = next, .end = next + below, .up = null };
             next += below;
         }
         // `size` says from here on how much of the range is taken.
         @memset(size[0..locals], 0);
         for (self.nodes[locals..], around[locals..], size[locals..]) |*node, up, *mine| {
-            const bit = self.nodes[up].first + size[up];
             size[up] += mine.* + 1;
-            node.* = .{ .bit = bit, .first = bit + 1, .end = bit + 1 + mine.* };
+            const bit = self.nodes[up].end - size[up];
+            node.* = .{ .bit = bit, .first = bit + 1, .end = bit + 1 + mine.*, .up = @fromBackingInt(up) };
             mine.* = 0;
         }
         const order = try a.alloc(Child, self.ids.count());
@@ -129,7 +133,7 @@ const Paths = struct {
 const Plan = @import("../linear.zig").Plan;
 const teardown = @import("../teardown.zig");
 const Analysis = struct {
-    const Taken = struct { origin: Origin, ty: ?ty.Ty };
+    const Taken = struct { origin: Origin, ty: ty.Ty };
     const Trace = struct { path: g.Local, predecessor: bool = false, taken: ?Taken = null };
     plan: Plan,
     ts: ty.Types,
@@ -231,46 +235,73 @@ const Analysis = struct {
         return self.states.get(i / 64).moved >> @truncate(i) & 1 != 0;
     }
 
-    /// The exact descendant to trace, before the rejected access changes the row.
-    fn partial(self: *Analysis, id: g.Local) ?g.Local {
-        if (self.paths.nodes.len == 0) return null;
+    /// Something below it moved on its own.
+    fn broken(self: *Analysis, id: g.Local) bool {
+        if (self.paths.nodes.len == 0) return false;
         const node = self.paths.nodes[@backingInt(id)];
         var it: Masks = .{ .at = node.first, .end = node.end };
-        while (it.next()) |m| {
-            const bits = self.states.get(m.word).moved & m.bits;
-            if (bits != 0) return self.paths.order[m.word * 64 + @ctz(bits) - self.body.locals.len].id;
+        while (it.next()) |m| if (self.states.get(m.word).moved & m.bits != 0) return true;
+        return false;
+    }
+
+    /// The moved path below it that rustc names: the latest part that moved whole, else one within the earliest part
+    /// that is broken.
+    fn partial(self: *Analysis, id: g.Local) ?g.Local {
+        if (!self.broken(id)) return null;
+        var around = id;
+        // Ends, because each turn goes one level down to a path that is broken itself.
+        while (true) {
+            const node = self.paths.nodes[@backingInt(around)];
+            var at = node.first;
+            while (at < node.end) {
+                const child = self.paths.order[at - self.body.locals.len].id;
+                if (self.moved(child)) return child;
+                if (self.broken(child)) around = child;
+                at = self.paths.nodes[@backingInt(child)].end;
+            }
         }
-        return null;
+    }
+
+    /// It moved, alone or with what is around it.
+    fn away(self: *Analysis, id: g.Local) bool {
+        var at = id;
+        while (!self.moved(at)) at = self.above(at) orelse return false;
+        return true;
+    }
+
+    fn above(self: *Analysis, id: g.Local) ?g.Local {
+        return if (self.paths.nodes.len == 0) null else self.paths.nodes[@backingInt(id)].up;
+    }
+
+    /// Whether a move of `id` takes `path`.
+    fn covers(self: *Analysis, id: g.Local, path: g.Local) bool {
+        var at = path;
+        while (at != id) at = self.above(at) orelse return false;
+        return true;
     }
 
     fn gone(self: *Analysis, id: g.Local) ?g.Local {
         return if (self.moved(id)) id else self.partial(id);
     }
 
-    /// A borrow can span far more elements than have paths. Skip each child's whole subtree.
+    /// The moved path that rustc names for a run: in the latest element of it that is not whole.
     fn missing(self: *Analysis, id: g.Local, reach: Run) ?g.Local {
-        if (self.paths.nodes.len == 0) return null;
+        if (!self.broken(id)) return null;
         const node = self.paths.nodes[@backingInt(id)];
-        if (reach.to - reach.from <= node.end - node.first) {
-            for (reach.from..reach.to) |i| {
-                const child = self.paths.ids.get(Run.key(@backingInt(id), i)) orelse continue;
-                if (self.gone(child)) |path| return path;
-            }
-        } else {
-            var at = node.first;
-            while (at < node.end) {
-                const child = self.paths.order[at - self.body.locals.len];
-                if (reach.has(child.index)) {
-                    if (self.gone(child.id)) |path| return path;
-                }
-                at = self.paths.nodes[@backingInt(child.id)].end;
-            }
+        var at = node.first;
+        while (at < node.end) {
+            const child = self.paths.order[at - self.body.locals.len];
+            if (reach.has(child.index)) if (self.gone(child.id)) |path| return path;
+            at = self.paths.nodes[@backingInt(child.id)].end;
         }
         return null;
     }
 
     fn divided(self: *Analysis, place: g.Place) bool {
-        return self.partial((self.part(place) orelse return false).id) != null;
+        const found = self.part(place) orelse return false;
+        // Only a value that ends as a whole is asked about, and no run does.
+        assert(found.run == null);
+        return self.broken(found.id);
     }
 
     /// The path of a place that a move or a drop can take, or the elements of it that the place is a run of.
@@ -284,6 +315,18 @@ const Analysis = struct {
             t = g.stepType(self.ts, t, step) catch return null;
         }
         return .{ .id = id };
+    }
+
+    /// The deepest path on the way to a place.
+    fn closest(self: *Analysis, place: g.Place) g.Local {
+        var id = place.local;
+        var t = self.body.locals[@backingInt(id)].ty;
+        for (self.body.projection(place)) |step| {
+            const key = Key.of(self.ts, t, @backingInt(id), step) orelse break;
+            id = self.paths.ids.get(key) orelse break;
+            t = g.stepType(self.ts, t, step) catch break;
+        }
+        return id;
     }
 
     fn clear(self: *Analysis, id: g.Local) void {
@@ -335,7 +378,7 @@ const Analysis = struct {
             if (path) |id| {
                 const key = Key.of(self.ts, t, @backingInt(id), step);
                 if (self.moved(id)) {
-                    self.movedFrom(place, t, id);
+                    self.movedFrom(place, t, self.closest(place));
                 } else if (key == null and !unavailable) {
                     // A computed index can reach any element. A pattern reaches only its run.
                     const lost = if (Run.of(self.ts, t, step)) |reach| self.missing(id, reach) else self.partial(id);
@@ -371,6 +414,8 @@ const Analysis = struct {
         w.moved &= ~mask;
     }
 
+    /// `t` is the type that a move takes. A drop has none: the assignment after it, not the drop, is what a fault is
+    /// about.
     fn consume(self: *Analysis, place: g.Place, t: ?ty.Ty) !void {
         const found = self.part(place) orelse return error.PartialMove;
         if (place.path.len == 0) self.word(found.id).unavailable |= bit(found.id);
@@ -381,16 +426,19 @@ const Analysis = struct {
 
     fn take(self: *Analysis, id: g.Local, t: ?ty.Ty) void {
         if (self.trace) |trace| {
-            if (trace.path == id and (trace.predecessor or self.fault == null)) {
-                trace.taken = .{ .origin = self.origin, .ty = t };
+            if (t) |moving| {
+                if (self.covers(id, trace.path) and (trace.predecessor or self.fault == null)) {
+                    trace.taken = .{ .origin = self.origin, .ty = moving };
+                }
             }
         }
         const at = self.bitOf(id);
         self.states.at(at / 64).moved |= @as(u64, 1) << @truncate(at);
     }
 
-    /// Trace just the rejected path back through the settled rows. Keeping a source
-    /// location per bit in the dataflow state would charge every successful body.
+    /// Trace just the rejected path, and what is around it, back through the settled rows. Keeping a source location
+    /// per bit in the dataflow state would charge every successful body. `work` gives earlier blocks first, so a move
+    /// of an earlier iteration is named only if none comes before the loop.
     fn movedAt(self: *Analysis, from: u32, local: g.Local) !?Taken {
         var trace: Trace = .{ .path = local };
         self.trace = &trace;
@@ -402,11 +450,11 @@ const Analysis = struct {
             if (trace.predecessor) self.seen[at] = false;
             const block = self.order.blocks[at];
             self.states.load(@backingInt(block));
-            const before = self.moved(local);
+            const before = self.away(local);
             self.fault = null;
             trace.taken = null;
             try self.transfer(block);
-            if (trace.predecessor and !self.moved(local)) continue;
+            if (trace.predecessor and !self.away(local)) continue;
             if (trace.taken) |taken| return taken;
             trace.predecessor = true;
             if (before) for (self.order.before(at)) |prev| self.work.put(prev);
@@ -431,7 +479,7 @@ const Analysis = struct {
                 if (step == .deref and self.ts.tag(t) != .adt) return;
                 t = g.stepType(self.ts, t, step) catch return;
             }
-            if (id) |field| if (self.gone(field) != null) self.clear(field);
+            if (id) |field| if (self.moved(field) or self.broken(field)) self.clear(field);
             return;
         }
         const w = self.word(local);
@@ -761,10 +809,8 @@ fn pass(
                 const path = analysis.failed_path orelse return out;
                 const taken = try analysis.movedAt(at, path) orelse return out;
                 out.related = taken.origin;
-                if (taken.ty) |t| {
-                    out.taken = taken.origin;
-                    out.taken_type = t;
-                }
+                out.taken = taken.origin;
+                out.taken_type = taken.ty;
             }
             return out;
         }
