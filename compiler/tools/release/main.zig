@@ -20,6 +20,7 @@ const heap = std.heap;
 const mem = std.mem;
 const process = std.process;
 const testing = std.testing;
+const ArrayList = std.ArrayList;
 
 const digest_mark = "DIGEST";
 const library_name = "library";
@@ -120,7 +121,7 @@ fn patch(a: A, files: *Files, text: S) !void {
     var path: S = "";
     var old = mem.splitScalar(u8, "", '\n');
     var at: usize = 1;
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     while (true) {
         const line = lines.next();
         if (line == null or mem.startsWith(u8, line.?, "diff --git ")) {
@@ -721,7 +722,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
 
 /// The names of the packages that have a program, in order.
 fn withProgram(a: A, io: Io, packages: S) ![]const S {
-    var names: std.ArrayList(S) = .empty;
+    var names: ArrayList(S) = .empty;
     var dir = try cwd().openDir(io, packages, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
@@ -804,6 +805,7 @@ pub fn main(init: process.Init) !u8 {
         try LibraryEdit.run(
             a,
             io,
+            init.environ_map,
             ".",
             init.environ_map.get("HOME") orelse return error.NoHome,
             if (rest.len == 1) rest[0] else null,
@@ -928,22 +930,25 @@ const LibraryEdit = struct {
     a: A,
     io: Io,
     root: S,
+    git_env: *const process.Environ.Map,
+
+    /// What git gets for a repository that this tool makes. Without a home it finds none of the user's settings, which
+    /// change the bytes of a diff, or with `core.fsmonitor` lose what `write-library` stages from another folder.
+    fn isolatedGitEnv(a: A, user: *const process.Environ.Map) !process.Environ.Map {
+        var env: process.Environ.Map = .init(a);
+        if (user.get("PATH")) |path| try env.put("PATH", path);
+        try env.put("GIT_CONFIG_NOSYSTEM", "1");
+        try env.put("GIT_ATTR_NOSYSTEM", "1");
+        return env;
+    }
 
     fn git(self: LibraryEdit, args: []const S) !S {
-        const argv = try mem.concat(
-            self.a,
-            S,
-            &.{
-                &.{
-                    "git",                  "-c",                           "user.name=release",
-                    "-c",                   "user.email=release@localhost", "-c",
-                    "commit.gpgsign=false", "-c",                           "core.hooksPath=/dev/null",
-                    "-c",                   "rerere.enabled=false",
-                },
-                args,
-            },
-        );
-        const r = try execute(self.a, self.io, argv, self.root);
+        const who = [_]S{ "git", "-c", "user.name=release", "-c", "user.email=release@localhost" };
+        const r = try process.run(self.a, self.io, .{
+            .argv = try mem.concat(self.a, S, &.{ &who, args }),
+            .cwd = .{ .path = self.root },
+            .environ_map = self.git_env,
+        });
         if (!passes(r)) {
             if (!builtin.is_test) print("{s}{s}", .{ r.stdout, r.stderr });
             return error.GitFailed;
@@ -959,22 +964,127 @@ const LibraryEdit = struct {
         return self.git(&.{ "commit-tree", try self.git(&.{"write-tree"}), "-p", parent, "-m", "source" });
     }
 
-    fn diff(self: LibraryEdit, up: S) !S {
-        return mem.concat(
-            self.a,
-            u8,
-            &.{
-                try self.git(&.{
-                    "diff",            "--cached",        "--no-renames", "--no-ext-diff", "--full-index",
-                    "--src-prefix=a/", "--dst-prefix=b/", up,
-                }),
-                "\n",
-            },
-        );
+    fn diff(self: LibraryEdit, algorithm: S, context: S, path: S) !S {
+        const text = try self.git(&.{
+            "-c",           "core.quotePath=false", "diff",            "--cached", "--no-renames", algorithm, context,
+            "--full-index", "--src-prefix=a/",      "--dst-prefix=b/", "up",       "--",           path,
+        });
+        return mem.concat(self.a, u8, &.{ text, "\n" });
     }
 
-    fn run(a: A, io: Io, at: S, home: S, edit: ?S) !void {
-        const here: LibraryEdit = .{ .a = a, .io = io, .root = at };
+    fn supported(text: S) bool {
+        validatePatch(text) catch return false;
+        return true;
+    }
+
+    fn take(rest: *S, next: S) S {
+        const end = if (mem.find(u8, rest.*, next)) |at| at + 1 else rest.len;
+        const part = rest.*[0..end];
+        rest.* = rest.*[end..];
+        return part;
+    }
+
+    // Between hunks, every old line maps to the new line at the same offset. Two diffs of the same index
+    // can switch there if they agree on both coordinates, even if their hunks include different context.
+    const Gap = struct {
+        first: i64,
+        last: i64,
+        offset: i64,
+
+        fn after(range: S) !i64 {
+            var parts = mem.splitScalar(u8, range, ',');
+            const start: i64 = try fmt.parseInt(u32, parts.first(), 10);
+            return start + if (parts.next()) |n| try fmt.parseInt(u32, n, 10) else @as(u32, 1);
+        }
+
+        fn next(rest: *S) !Gap {
+            const hunk = take(rest, "\n@@ -");
+            const eof = std.math.maxInt(i64);
+            if (rest.len == 0) return .{ .first = eof, .last = eof, .offset = 0 };
+            var ranges = mem.tokenizeAny(u8, hunk, "@ -+");
+            const old = try after(ranges.next() orelse return error.BadPatch);
+            const new = try after(ranges.next() orelse return error.BadPatch);
+            var following = mem.tokenizeAny(u8, rest.*, "@ -,");
+            const last = try fmt.parseInt(u32, following.next() orelse return error.BadPatch, 10);
+            return .{ .first = old, .last = last, .offset = new - old };
+        }
+    };
+
+    fn matchingHunks(file: *S, alt: *S) !S {
+        const first = file.*;
+        const other = alt.*;
+        var left = try Gap.next(file);
+        var right = try Gap.next(alt);
+        while (left.offset != right.offset or left.first > right.last or right.first > left.last) {
+            if (left.last < right.last) left = try Gap.next(file) else right = try Gap.next(alt);
+        }
+        const original = first[0 .. first.len - file.len];
+        const replacement = other[0 .. other.len - alt.len];
+        return if (!supported(original) and supported(replacement)) replacement else original;
+    }
+
+    fn replacements(a: A, first: S, other: S, narrower: bool) !S {
+        var out: ArrayList(u8) = .empty;
+        var files = first;
+        var alternatives = other;
+        while (files.len != 0) {
+            var file = take(&files, "\ndiff --git ");
+            var alt = take(&alternatives, "\ndiff --git ");
+            if (!mem.eql(u8, mem.sliceTo(file, '\n'), mem.sliceTo(alt, '\n'))) return error.BadPatch;
+            if (supported(file)) {
+                try out.appendSlice(a, file);
+            } else if (narrower or supported(alt)) {
+                try out.appendSlice(a, alt);
+            } else {
+                try out.appendSlice(a, take(&file, "\n@@ -"));
+                _ = take(&alt, "\n@@ -");
+                while (file.len != 0) try out.appendSlice(a, try matchingHunks(&file, &alt));
+            }
+        }
+        if (alternatives.len != 0) return error.BadPatch;
+        return out.items;
+    }
+
+    fn body(self: LibraryEdit) !S {
+        const methods = [_]S{ "--histogram", "--diff-algorithm=myers", "--patience", "--minimal" };
+        var text: S = "";
+        for ([_]S{ "-U3", "-U2", "-U1" }) |context| {
+            for (methods, 0..) |method, i| {
+                const other = try self.diff(method, context, ".");
+                text = if (text.len == 0) other else try replacements(self.a, text, other, i == 0);
+                if (supported(text)) return text;
+            }
+        }
+        try validatePatch(text);
+        return text;
+    }
+
+    fn filesOf(self: LibraryEdit, tree: S) !Files {
+        var tar: Io.Reader = .fixed(try self.git(&.{ "archive", "--format=tar", tree }));
+        return unpack(self.a, &tar, "");
+    }
+
+    /// The checksum of the archive that `library` will make. It has only upstream and the patch, so an edit that its
+    /// reader loses, such as an executable bit, must stop here, before a pin names an archive that nobody can make.
+    fn archiveSum(self: LibraryEdit, text: S) ![64]u8 {
+        const want = try self.filesOf(try self.git(&.{"write-tree"}));
+        var made = try self.filesOf("up");
+        try patch(self.a, &made, text);
+        for (want.keys(), want.values()) |path, file| {
+            if (made.get(path)) |same| {
+                if (same.executable == file.executable and mem.eql(u8, same.bytes, file.bytes)) continue;
+            }
+            if (!builtin.is_test) print("The patch cannot carry the change of {s}.\n", .{path});
+            return error.UnsupportedLibraryPatch;
+        }
+        if (made.count() != want.count()) return error.UnsupportedLibraryPatch;
+        return sha256(try pack(self.a, &made, library_name));
+    }
+
+    fn run(a: A, io: Io, user: *const process.Environ.Map, at: S, home: S, edit: ?S) !void {
+        // The archive says which files are executable, and Windows keeps no such bit.
+        if (builtin.os.tag == .windows) return error.NoExecutableBit;
+        const here: LibraryEdit = .{ .a = a, .io = io, .root = at, .git_env = user };
         const ours = try here.git(&.{ "rev-parse", "HEAD" });
         const theirs = if (edit == null) try here.git(&.{ "rev-parse", "MERGE_HEAD" }) else "";
         const base = if (edit == null) try here.git(&.{ "merge-base", ours, theirs }) else ours;
@@ -1004,7 +1114,8 @@ const LibraryEdit = struct {
             ours,
             if (edit == null) theirs else &fmt.bytesToHex(random, .lower),
         });
-        const work: LibraryEdit = .{ .a = a, .io = io, .root = root };
+        const env = try isolatedGitEnv(a, user);
+        const work: LibraryEdit = .{ .a = a, .io = io, .root = root, .git_env = &env };
         const continuing = edit == null and
             if (cwd().access(io, try fs.path.join(a, &.{ root, ".git/MERGE_HEAD" }), .{}))
                 true
@@ -1054,12 +1165,13 @@ const LibraryEdit = struct {
             }
         }
         _ = try work.git(&.{ "update-index", "--force-remove", digest_mark });
-        const digest = sha256(try work.diff("up"));
+        const edits = try work.body();
+        const digest = sha256(edits);
         try put(a, io, root, digest_mark, try mem.concat(a, u8, &.{ &digest, "\n" }));
         _ = try work.git(&.{ "add", "-f", digest_mark });
-        const text = try work.diff("up");
+        const text = try mem.concat(a, u8, &.{ try work.diff("--histogram", "-U3", digest_mark), edits });
         if (!mem.eql(u8, &try libraryDigest(text), &digest)) return error.WrongLibrary;
-        try validatePatch(text);
+        const sum = try work.archiveSum(text);
         const out = try fmt.allocPrint(a, ".zig-cache/out-{s}", .{fmt.bytesToHex(random, .lower)});
         try cwd().createDir(io, out, .default_dir);
         defer cwd().deleteTree(io, out) catch |err| print("cleanup {s}: {s}\n", .{ out, @errorName(err) });
@@ -1068,7 +1180,6 @@ const LibraryEdit = struct {
             "-a",
             try mem.concat(a, u8, &.{ "--prefix=", try cwd().realPathFileAlloc(io, out, a), "/" }),
         });
-        const sum = try librarySum(a, io, out, &digest);
         const path = try fs.path.join(a, &.{ at, "src/store/pins.zig" });
         const updated = try repin(a, try cwd().readFileAlloc(io, path, a, .unlimited), &digest, &sum);
         const dest = try fs.path.join(a, &.{ home, ".blaze/library", &digest });
@@ -1104,7 +1215,7 @@ fn repin(a: A, text: S, digest: S, sum: S) !S {
 const Part = enum { common, ours, base, theirs };
 
 fn pinSide(a: A, text: S, digest: S, sum: S, side: Part) !S {
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     var part: Part = .common;
     var library_block = false;
     var found = false;
@@ -1167,8 +1278,79 @@ test "release: merge and diff3 preserve shared lines and refuse unrelated pin ch
     try testing.expectError(error.BadPins, repin(a, "<<<<<<< ours\n" ++ left, "a", "b"));
 }
 
+const LibrarySample = struct {
+    a: A,
+    io: Io,
+    home: S,
+    at: S,
+    env: process.Environ.Map,
+
+    fn init(a: A, io: Io, dir: Io.Dir) !LibrarySample {
+        try dir.createDirPath(io, "compiler/.zig-cache");
+        try dir.createDirPath(io, "compiler/src/store");
+        const home = try dir.realPathFileAlloc(io, ".", a);
+        const user = try testing.environ.createMap(a);
+        const sample: LibrarySample = .{
+            .a = a,
+            .io = io,
+            .home = home,
+            .at = try fs.path.join(a, &.{ home, "compiler" }),
+            .env = try LibraryEdit.isolatedGitEnv(a, &user),
+        };
+        _ = try sample.repo().git(&.{ "init", "-q", home });
+        return sample;
+    }
+
+    fn repo(self: *const LibrarySample) LibraryEdit {
+        return .{ .a = self.a, .io = self.io, .root = self.at, .git_env = &self.env };
+    }
+
+    fn commit(self: *const LibrarySample, line: S) !S {
+        const a = self.a;
+        const body = try mem.concat(a, u8, &.{
+            "diff --git a/src b/src\nnew file mode 100644\n--- /dev/null\n+++ b/src\n@@ -0,0 +1 @@\n+",
+            line,
+            "\n",
+        });
+        const digest = sha256(body);
+        try put(a, self.io, self.at, "library.patch", try mem.concat(a, u8, &.{
+            "diff --git a/DIGEST b/DIGEST\nnew file mode 100644\n--- /dev/null\n+++ b/DIGEST\n@@ -0,0 +1 @@\n+",
+            &digest,
+            "\n",
+            body,
+        }));
+        try put(a, self.io, self.at, "src/store/pins.zig", try fmt.allocPrint(
+            a,
+            "pub const library_digest = \"{s}\";\npub const library: Input = .{{\n    .name = \"library\",\n    .sha256 = \"{s}\",\n}};\n",
+            .{ digest, digest },
+        ));
+        _ = try self.repo().git(&.{ "add", "library.patch", "src/store/pins.zig" });
+        _ = try self.repo().git(&.{ "commit", "-qm", line });
+        return self.repo().git(&.{ "rev-parse", "HEAD" });
+    }
+
+    fn installed(self: *const LibrarySample) !S {
+        const digest = try libraryDigest(try self.patch());
+        return fs.path.join(self.a, &.{ self.home, ".blaze/library", &digest, library_name });
+    }
+
+    fn install(self: *const LibrarySample, line: S) !S {
+        const lib = try self.installed();
+        try cwd().createDirPath(self.io, lib);
+        const digest = try libraryDigest(try self.patch());
+        try put(self.a, self.io, lib, digest_mark, try mem.concat(self.a, u8, &.{ &digest, "\n" }));
+        try put(self.a, self.io, lib, "src", try mem.concat(self.a, u8, &.{ line, "\n" }));
+        return lib;
+    }
+
+    fn patch(self: *const LibrarySample) !S {
+        const path = try fs.path.join(self.a, &.{ self.at, "library.patch" });
+        return cwd().readFileAlloc(self.io, path, self.a, .unlimited);
+    }
+};
+
 test "release: merge source conflicts once and resume from the resolved index" {
-    if (builtin.os.tag == .windows) return;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1176,69 +1358,183 @@ test "release: merge source conflicts once and resume from the resolved index" {
     const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const at = try fs.path.join(a, &.{ home, "compiler" });
-    try tmp.dir.createDirPath(io, "compiler/.zig-cache");
-    try tmp.dir.createDirPath(io, "compiler/src/store");
-    const repo: LibraryEdit = .{ .a = a, .io = io, .root = at };
-    _ = try repo.git(&.{ "init", "-q", ".." });
-    const source = "diff --git a/src b/src\nnew file mode 100644\n--- /dev/null\n+++ b/src\n@@ -0,0 +1 @@\n+";
-    var base: S = undefined;
-    var left: S = undefined;
-    for ([_]S{ "base", "left", "right" }, 0..) |name, i| {
-        if (i == 2) _ = try repo.git(&.{ "checkout", "-q", "--detach", base });
-        const body = try mem.concat(a, u8, &.{ source, name, "\n" });
-        const digest = sha256(body);
-        const text = try mem.concat(
-            a,
-            u8,
-            &.{
-                "diff --git a/DIGEST b/DIGEST\nnew file mode 100644\n--- /dev/null\n+++ b/DIGEST\n@@ -0,0 +1 @@\n+",
-                &digest,
-                "\n",
-                body,
-            },
-        );
-        try put(a, io, at, "library.patch", text);
-        try put(
-            a,
-            io,
-            at,
-            "src/store/pins.zig",
-            try fmt.allocPrint(
-                a,
-                "pub const library_digest = \"{s}\";\npub const library: Input = .{{\n    .name = \"library\",\n    .sha256 = \"{s}\",\n}};\n",
-                .{ digest, digest },
-            ),
-        );
-        if (i == 1) {
-            const lib = try fs.path.join(a, &.{ home, ".blaze/library", &digest, "library" });
-            try cwd().createDirPath(io, lib);
-            try put(a, io, lib, "DIGEST", try mem.concat(a, u8, &.{ &digest, "\n" }));
-            try put(a, io, lib, "src", "left\n");
-        }
-        _ = try repo.git(&.{ "add", "library.patch", "src/store/pins.zig" });
-        _ = try repo.git(&.{ "commit", "-qm", name });
-        if (i == 0) base = try repo.git(&.{ "rev-parse", "HEAD" });
-        if (i == 1) left = try repo.git(&.{ "rev-parse", "HEAD" });
-    }
-    const right = try repo.git(&.{ "rev-parse", "HEAD" });
+    const sample: LibrarySample = try .init(a, io, tmp.dir);
+    const repo = sample.repo();
+    const base = try sample.commit("base");
+    const left = try sample.commit("left");
+    _ = try sample.install("left");
+    _ = try repo.git(&.{ "checkout", "-q", "--detach", base });
+    const right = try sample.commit("right");
     try t.expectError(error.GitFailed, repo.git(&.{ "merge", "--no-commit", left }));
-    try t.expectError(error.SourceConflict, LibraryEdit.run(a, io, at, home, null));
-    const work: LibraryEdit = .{
-        .a = a,
-        .io = io,
-        .root = try fmt.allocPrint(a, "{s}/.zig-cache/library-{s}-{s}", .{ at, right, left }),
-    };
+    try t.expectError(error.SourceConflict, LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, null));
+    var work = repo;
+    work.root = try fmt.allocPrint(a, "{s}/.zig-cache/library-{s}-{s}", .{ sample.at, right, left });
     try put(a, io, work.root, "src", "both\n");
     _ = try work.git(&.{ "add", "src" });
-    try LibraryEdit.run(a, io, at, home, null);
-    const merged = try tmp.dir.readFileAlloc(io, "compiler/library.patch", a, .unlimited);
-    const lib = try fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(merged), "library" });
+    try LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, null);
+    const lib = try sample.installed();
     try t.expectEqualStrings(
         "both\n",
         try cwd().readFileAlloc(io, try fs.path.join(a, &.{ lib, "src" }), a, .unlimited),
     );
-    try LibraryEdit.run(a, io, at, home, lib);
-    try t.expectEqualStrings(merged, try tmp.dir.readFileAlloc(io, "compiler/library.patch", a, .unlimited));
+    const merged = try sample.patch();
+    try LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, lib);
+    try t.expectEqualStrings(merged, try sample.patch());
+}
+
+test "release: write-library makes the same patch whatever the user set for git" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var patches: [2]S = undefined;
+    for (&patches, [_]bool{ false, true }) |*made, set| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const sample: LibrarySample = try .init(a, io, tmp.dir);
+        _ = try sample.commit("left");
+        const edited = try fs.path.join(a, &.{ sample.home, "edited" });
+        const lib = try sample.install("left");
+        const old = "title\n\nold\na\nb\nb\nstop\n";
+        const new = "title\n\nnew\nb\na\nfinish\n";
+        try put(a, io, lib, "notes", old);
+        try LibraryEdit.copy(a, io, lib, edited);
+        try put(a, io, edited, "notes", new);
+        try put(a, io, edited, "Acafé.rs", "ok\n");
+        try put(a, io, edited, "src", "more\n");
+        var user = try LibraryEdit.isolatedGitEnv(a, &sample.env);
+        if (set) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "config", .data =
+                \\[core]
+                \\    fsmonitor = true
+                \\[diff]
+                \\    suppressBlankEmpty = true
+                \\    context = 0
+                \\    algorithm = minimal
+                \\
+            });
+            try user.put("GIT_CONFIG_GLOBAL", try fs.path.join(a, &.{ sample.home, "config" }));
+        }
+        try LibraryEdit.run(a, io, &user, sample.at, sample.home, edited);
+        made.* = try sample.patch();
+        try t.expect(mem.find(u8, made.*, "\n \n-old\n+new\n") != null);
+        try t.expect(mem.endsWith(u8, made.*, "\n+more\n"));
+        var files: Files = .empty;
+        try files.put(a, "notes", .{ .bytes = old });
+        try patch(a, &files, made.*);
+        try t.expectEqualStrings(new, files.get("notes").?.bytes);
+        try t.expectEqualStrings("ok\n", (files.get("Acafé.rs") orelse return error.MissingFile).bytes);
+        const sum = sha256(try pack(a, &files, library_name));
+        const pinned = try tmp.dir.readFileAlloc(io, "compiler/src/store/pins.zig", a, .unlimited);
+        try t.expect(mem.find(u8, pinned, &sum) != null);
+    }
+    try t.expectEqualStrings(patches[0], patches[1]);
+}
+
+test "release: write-library keeps replacements even when Git splits off a deletion" {
+    const notes = "old\nitem\nitem\nend\n";
+    const changed = "new\nitem\nitem\nold\nend\n";
+    const letters = "A\nB\nB\n";
+    const reordered = "B\nA\nC\n";
+    const near = "1\n2\n3\n4\n5\n";
+    const far = near ++ "6\n7\n8\n9\n10\n";
+    try checkLibraryEdits(&.{
+        .{ .name = "notes", .old = notes, .new = changed },
+        .{ .name = "letters", .old = letters, .new = reordered },
+        .{ .name = "values", .old = "60\n200\n", .new = "200\n200\n60\n201\n" },
+        .{ .name = "separate", .old = notes ++ far ++ letters, .new = changed ++ far ++ reordered },
+        .{ .name = "nearby", .old = notes ++ near ++ letters, .new = changed ++ near ++ reordered },
+    });
+}
+
+test "release: write-library combines replacements with different amounts of context" {
+    const gap = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    try checkLibraryEdits(&.{.{
+        .name = "sort",
+        .old = "a\nb\nc\n" ++ gap ++ "min\nfive\nmin\nmax\nsixty\ntwo hundred\n",
+        .new = "d\nc\na\nc\nc\nb\n" ++ gap ++ "five\nmin\nfour\nfive\nsix\nfive\nsix\nmin\nmax\nsixty\ntwo hundred\n",
+    }});
+}
+
+test "release: write-library omits an unchanged final line without a newline from the context" {
+    try checkLibraryEdits(&.{.{
+        .name = "bindings",
+        .old = "first\nsecond\nlast",
+        .new = "first\nextra\nsecond\nlast",
+    }});
+}
+
+fn checkLibraryEdits(files: []const struct { name: S, old: S, new: S }) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const sample: LibrarySample = try .init(a, io, tmp.dir);
+    _ = try sample.commit("left");
+    const lib = try sample.install("left");
+    const edited = try fs.path.join(a, &.{ sample.home, "edited" });
+    var applied: Files = .empty;
+    for (files) |file| {
+        try put(a, io, lib, file.name, file.old);
+        try applied.put(a, file.name, .{ .bytes = file.old });
+    }
+    try LibraryEdit.copy(a, io, lib, edited);
+    for (files) |file| try put(a, io, edited, file.name, file.new);
+    const user: process.Environ.Map = .init(a);
+    try LibraryEdit.run(a, io, &user, sample.at, sample.home, edited);
+    const made = try sample.patch();
+    try patch(a, &applied, made);
+    for (files) |file| try t.expectEqualStrings(file.new, applied.get(file.name).?.bytes);
+    try LibraryEdit.run(a, io, &user, sample.at, sample.home, try sample.installed());
+    try t.expectEqualStrings(made, try sample.patch());
+}
+
+test "release: write-library leaves the pins, patch and cache alone if the reader loses an edit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const cases = [_]struct { name: S, file: File }{
+        .{ .name = "A café.rs", .file = .{ .bytes = "spaced\n" } },
+        .{ .name = "A\".rs", .file = .{ .bytes = "quoted\n" } },
+        .{ .name = ".keep", .file = .{ .bytes = "" } },
+        .{ .name = "A.sh", .file = .{ .bytes = "run\n", .executable = true } },
+    };
+    for (cases) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const sample: LibrarySample = try .init(a, io, tmp.dir);
+        _ = try sample.commit("left");
+        const before = try sample.patch();
+        const pin_path = "compiler/src/store/pins.zig";
+        const old_pins = try tmp.dir.readFileAlloc(io, pin_path, a, .unlimited);
+        const digest = try libraryDigest(before);
+        const lib = try sample.install("left");
+        const edited = try fs.path.join(a, &.{ sample.home, "edited" });
+        try LibraryEdit.copy(a, io, lib, edited);
+        try put(a, io, edited, case.name, case.file.bytes);
+        if (case.file.executable) {
+            try cwd().setFilePermissions(io, try fs.path.join(a, &.{ edited, case.name }), .executable_file, .{});
+        }
+        try t.expectError(
+            error.UnsupportedLibraryPatch,
+            LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, edited),
+        );
+        try t.expectEqualStrings(before, try sample.patch());
+        try t.expectEqualStrings(old_pins, try tmp.dir.readFileAlloc(io, pin_path, a, .unlimited));
+        try t.expectEqualStrings(&digest ++ "\n", try tmp.dir.readFileAlloc(io, "edited/DIGEST", a, .unlimited));
+        var cache = try tmp.dir.openDir(io, ".blaze/library", .{ .iterate = true });
+        defer cache.close(io);
+        var entries = cache.iterate();
+        try t.expectEqualStrings(&digest, (try entries.next(io)).?.name);
+        try t.expect(try entries.next(io) == null);
+    }
 }
