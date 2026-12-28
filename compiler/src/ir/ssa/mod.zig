@@ -374,6 +374,8 @@ pub const Machine = struct {
     refs: []Ref,
     /// Object fields whose values depend on the final address of a segment.
     fields: []const Field = &.{},
+    /// Call frame instructions from `.cfi_startproc` ... `.cfi_endproc` blocks in `code`.
+    cfi: []const Cfi = &.{},
     frame: u32,
     /// Where the code is that a text in the source stands for, without what the compiler put around it.
     text: [2]u32 = @splat(0),
@@ -383,6 +385,16 @@ pub const Machine = struct {
     touches: enum(u8) { unknown, registers, state, storage } = .unknown,
     /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
     one: ?One = null,
+
+    /// One `.cfi_startproc` ... `.cfi_endproc` range within `code`, with encoded DWARF CFA bytes.
+    pub const Cfi = struct {
+        start: u32,
+        end: u32,
+        /// `.cfi_startproc simple`: omit the ABI's default CIE initial rules.
+        simple: bool = false,
+        /// DWARF CFA bytecode (code alignment factor 1, data alignment factor -8).
+        cfa: []const u8,
+    };
 
     /// Operands from the memory of the first parameter, and the result to that of the second one.
     pub const One = struct {
