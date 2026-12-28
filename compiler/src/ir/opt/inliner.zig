@@ -298,7 +298,7 @@ fn classifyVectorLeaf(f: *const ssa.Function) ?struct { has_stack: bool, has_enc
             switch (op) {
                 .param => {},
                 .global_addr, .extern_addr, .thread_addr => return null,
-                .load128, .store128, .v128 => has_vector = true,
+                .load128, .store128, .v128, .vfma => has_vector = true,
                 .encoded => {
                     if (!f.insts.items(.ty)[i].isVector()) return null;
                     has_vector = true;
@@ -1758,6 +1758,7 @@ fn straight(f: *ssa.Function, limit: usize) bool {
                 .syscall,
                 .vector,
                 .encoded,
+                .vfma,
                 .memchr,
                 .peek128,
                 .phi,

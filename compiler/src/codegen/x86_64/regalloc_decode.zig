@@ -430,11 +430,35 @@ pub const Decoder = struct {
         return s;
     }
 
-    /// The x86-64 128-bit SSE (or VEX-128 for `66 0F 38` / `66 0F`) instruction `code` with any XMM0..15 registers,
-    /// or null if the bytes do not match.
+    /// The x86-64 128-bit SSE (or VEX-128 for `66 0F 38` / `66 0F`) or 256-bit VEX (`vex256_*`) instruction `code`
+    /// with any XMM/YMM0..15 registers, or null if the bytes do not match.
     pub fn given(self: Decoder, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
         if (words) return null;
         const x86 = ssa.Encoded.X86.decode(code) orelse return null;
+        if (x86.isWide256()) {
+            if (x86.onto or sources != 2) return null;
+            var r = Reader{ .code = self.code, .at = pos };
+            const first = r.byte();
+            if (first != 0xc4 and first != 0xc5) return null;
+            const want_map: u8 = if (x86.kind == .vex256_66_0f) 1 else 2;
+            const want_w: u1 = if (x86.kind == .vex256_66_0f38_w1) 1 else 0;
+            const v = readVex(&r, first);
+            if (v.map != want_map or v.pp != 1 or v.w != want_w or !v.wide_vec or v.x != 0) return null;
+            if (v.op != x86.opcode) return null;
+            const modrm_byte = r.byte();
+            if (r.short or (modrm_byte & 0xc0) != 0xc0 or r.at - pos > 15) return null;
+            const rd = vec(((modrm_byte >> 3) & 7) | (v.r << 3));
+            const rm = vec((modrm_byte & 7) | (v.b << 3));
+            return .{
+                .kind = .op,
+                .next = r.at,
+                .rd = rd,
+                .a = vec(v.vvvv),
+                .b = rm,
+                .order = .arith,
+                .width = 32,
+            };
+        }
         const want_sources: u8 = if (x86.kind == .op_0f38_xmm0) 2 else 1;
         if (sources != want_sources) return null;
         var r = Reader{ .code = self.code, .at = pos };
@@ -443,7 +467,7 @@ pub const Decoder = struct {
             const want_map: u8 = switch (x86.kind) {
                 .op_66_0f38 => 2,
                 .op_66_0f => 1,
-                .op_0f38, .op_0f38_xmm0 => return null,
+                .op_0f38, .op_0f38_xmm0, .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => return null,
             };
             const v = readVex(&r, first);
             if (v.map != want_map or v.pp != 1 or v.w != 0 or v.wide_vec or v.x != 0) return null;
@@ -467,6 +491,7 @@ pub const Decoder = struct {
                 b = r.byte();
             },
             .op_0f38, .op_0f38_xmm0 => {},
+            .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => unreachable,
         }
         if ((b & 0xf0) == 0x40) {
             if ((b & 0x0a) != 0) return null;
@@ -477,6 +502,7 @@ pub const Decoder = struct {
         switch (x86.kind) {
             .op_0f38, .op_0f38_xmm0, .op_66_0f38 => if (r.byte() != 0x38) return null,
             .op_66_0f => {},
+            .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => unreachable,
         }
         if (r.byte() != x86.opcode) return null;
         const modrm_byte = r.byte();
@@ -1439,11 +1465,11 @@ fn decodeVexBody(
             return .{ .kind = .op, .rd = reg_x, .a = rm_x, .b = vvvv_x, .width = vec_width, .order = .arith };
         }
         if (wide_vec) {
-            if (op == 0x38) {
+            if (op == 0x38 or op == 0x18) {
                 _ = r.byte();
                 return .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = 32, .order = .arith };
             }
-            if (op == 0x39 and vvvv == 0) {
+            if ((op == 0x39 or op == 0x19) and vvvv == 0) {
                 _ = r.byte();
                 return .{ .kind = .op, .rd = rm_x, .a = reg_x, .width = 16 };
             }
@@ -1451,8 +1477,27 @@ fn decodeVexBody(
         return null;
     }
     if (map == 2 and pp == 1) {
-        if (op == 0xa8 or op == 0xb8) {
-            return .{ .kind = .op, .rd = reg_x, .a = reg_x, .b = vvvv_x, .c = rm_x, .width = vec_width };
+        if (op == 0xb8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = reg_x,
+                .b = vvvv_x,
+                .c = rm_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
+        }
+        if (op == 0xa8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = rm_x,
+                .b = reg_x,
+                .c = vvvv_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
         }
         if (w == 0 and vvvv == 0) switch (op) {
             0x18, 0x58, 0x59, 0x78, 0x79 => return .{ .kind = .op, .rd = reg_x, .a = rm_x, .width = vec_width },
@@ -1463,16 +1508,29 @@ fn decodeVexBody(
                 .{ .kind = .op, .rd = reg_x, .a = reg_x, .b = vvvv_x, .c = rm_x }
             else
                 null,
-            0x00 => if (w == 0)
+            0x00,
+            0x04,
+            0x08,
+            0x09,
+            0x0a,
+            0x0b,
+            0x0c,
+            0x0d,
+            0x16,
+            0x2b,
+            0x36,
+            0x46,
+            0xcf,
+            0xdc,
+            0xdd,
+            0xde,
+            0xdf,
+            => if (w == 0)
                 .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width, .order = .arith }
             else
                 null,
             0x40 => if (w == 0) .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width } else null,
             0x45, 0x47 => .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width, .order = .arith },
-            0x46 => if (w == 0)
-                .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width, .order = .arith }
-            else
-                null,
             else => null,
         };
     }
@@ -1573,14 +1631,33 @@ fn decodeVexBody(
             .b = rm_x,
             .width = vec_width,
         },
-        0x74...0x76, 0xd4, 0xd5, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => .{
+        0x74...0x76,
+        0xd4,
+        0xd5,
+        0xda,
+        0xdb,
+        0xdc,
+        0xdd,
+        0xde,
+        0xe0,
+        0xe3,
+        0xe4,
+        0xe5,
+        0xeb,
+        0xec,
+        0xed,
+        0xf4,
+        0xf5,
+        0xf6,
+        0xfc...0xfe,
+        => .{
             .kind = .op,
             .rd = reg_x,
             .a = vvvv_x,
             .b = rm_x,
             .width = vec_width,
         },
-        0x60...0x62, 0x64...0x6b, 0x6c, 0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => .{
+        0x60...0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => .{
             .kind = .op,
             .rd = reg_x,
             .a = vvvv_x,
@@ -1714,8 +1791,27 @@ fn decodeEvex(r: *Reader) ?Step {
     }
 
     if (map == 2 and pp == 1) {
-        if (op == 0xa8 or op == 0xb8) {
-            return .{ .kind = .op, .rd = reg_x, .a = reg_x, .b = vvvv_x, .c = rm_x, .width = vec_width };
+        if (op == 0xb8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = reg_x,
+                .b = vvvv_x,
+                .c = rm_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
+        }
+        if (op == 0xa8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = rm_x,
+                .b = reg_x,
+                .c = vvvv_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
         }
         if (vvvv == 0) switch (op) {
             0x54 => return if (w == 0) .{ .kind = .op, .rd = reg_x, .a = rm_x, .width = vec_width } else null,

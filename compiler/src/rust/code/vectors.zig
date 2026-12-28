@@ -365,24 +365,28 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
         .splat, .sqrt, .recipe, .widen, .narrow, .fold, .signs => unreachable,
         .fused => {
             const z = try address(c, args[2]);
-            // The instruction adds to its destination, which may be a factor.
-            const sum = try temporary(c);
+            const vty: ssa.IrType = if (op.lane == 4) .f32x4 else .f64x2;
             var i: u32 = 0;
-            while (i < op.size) : (i += 16) {
-                if (op.size - i < 16) {
-                    // One lane, with zeros beside it.
-                    const factors = [2]V{ try temporary(c), try temporary(c) };
-                    for ([3]V{ sum, factors[0], factors[1] }, [3]V{ z, x, y }) |to, from| {
-                        try b.store64(to, try b.load64(from, i), 0);
-                        try b.store64(to, try b.constU64(0), 8);
-                    }
-                    _ = try b.vector(.vmla_f64x2, factors[0], factors[1], sum);
-                    try b.store64(base, try b.load64(sum, 0), i);
-                    break;
+            while (i < op.size) {
+                const n = piece(op.size - i);
+                if (n == registers.bytes) {
+                    const v = try b.vfma(
+                        vty,
+                        try b.load128(vty, x, i),
+                        try b.load128(vty, y, i),
+                        try b.load128(vty, z, i),
+                    );
+                    try b.store128(base, v, i);
+                } else {
+                    const v = try b.vfma(
+                        vty,
+                        try take(c, x, i, n),
+                        try take(c, y, i, n),
+                        try take(c, z, i, n),
+                    );
+                    try give(c, base, i, n, v);
                 }
-                try b.store128(sum, try b.load128(.f64x2, z, i), 0);
-                _ = try b.vector(.vmla_f64x2, try at(c, x, i), try at(c, y, i), sum);
-                try b.store128(base, try b.load128(.f64x2, sum, 0), i);
+                i += n;
             }
         },
         .shuffle => |len| return shuffle(

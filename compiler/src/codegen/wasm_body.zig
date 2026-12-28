@@ -981,6 +981,7 @@ pub const Body = struct {
             .stack_alloc,
             => return error.UnsupportedWasmControlFlow,
             .encoded,
+            .vfma,
             .argument_area,
             .sfi_load8,
             .sfi_load64,

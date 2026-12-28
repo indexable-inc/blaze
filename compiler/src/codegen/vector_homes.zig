@@ -39,6 +39,10 @@ const Builder = struct {
         return b.encoded(op.encode(), ty, args);
     }
 
+    fn vectorWide(b: *Builder, op: ssa.VectorOp, ty: ssa.IrType, args: []const Id) !void {
+        return b.encoded(op.encodeWide(), ty, args);
+    }
+
     fn encoded(b: *Builder, aux: u32, ty: ssa.IrType, args: []const Id) !void {
         const start: u32 = @intCast(b.out.call_args.items.len);
         try b.out.call_args.appendSlice(b.a, args);
@@ -57,6 +61,7 @@ const Builder = struct {
     }
 
     const slot: ssa.Inst = .{ .op = .stack_alloc, .ty = .ptr, .lhs = 16, .rhs = 16 };
+    const slot32: ssa.Inst = .{ .op = .stack_alloc, .ty = .ptr, .lhs = 32, .rhs = 16 };
 };
 
 /// `no ^ (mask & (yes ^ no))`: the bits of `yes` where the mask has ones, of `no` where it has zeros.
@@ -100,6 +105,11 @@ pub const Pick = struct {
             .v128 => {
                 uses[l] += 1;
                 uses[r] += 1;
+            },
+            .vfma => {
+                uses[l] += 1;
+                uses[r] += 1;
+                uses[f.insts.items(.aux)[i]] += 1;
             },
             .encoded => for (f.callArgsOf(@intCast(i))) |v| {
                 uses[v] += 1;
@@ -148,7 +158,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     var count: usize = 0;
     for (tys, ops) |t, op| count += @intFromBool(t.isVector() or op == .store128 or op == .v128);
     if (count == 0) return null;
-    if (source.insts.len + 8 * count >= NONE or source.call_args.items.len + 5 * count >= NONE) {
+    if (source.insts.len + 12 * count >= NONE or source.call_args.items.len + 16 * count >= NONE) {
         return error.UnsupportedOp;
     }
     ssa.validateFunc(a, source, null) catch |err| switch (err) {
@@ -304,9 +314,32 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 try b.encoded(x.aux, op.resultType(), args[0..op.arity()]);
                 continue;
             }
+            if (x.op == .vfma) {
+                const vop: ssa.VectorOp = if (x.ty == .f32x4) .vmla_f32x4 else .vmla_f64x2;
+                try b.home(id);
+                try b.vector(.vload128, .void, &.{ x.aux, id });
+                try b.vector(vop, .void, &.{ x.lhs, x.rhs, id });
+                continue;
+            }
             if (x.op == .encoded and x.ty.isVector()) {
                 const code: ssa.Encoded = @bitCast(x.aux);
                 const args = source.callArgsOf(id);
+                if (ssa.Encoded.X86.decode(code)) |x86| {
+                    if (x86.isWide256()) {
+                        const a32 = try b.fresh(Builder.slot32);
+                        const b32 = try b.fresh(Builder.slot32);
+                        const r32 = try b.fresh(Builder.slot32);
+                        try b.vector(.vpair256, .void, &.{ args[0], args[1], a32 });
+                        try b.vector(.vpair256, .void, &.{ args[2], args[3], b32 });
+                        var lo_code = code;
+                        lo_code.onto = false;
+                        const word = try b.fresh(ssa.Inst.makeConst(.u64, lo_code.encode()));
+                        try b.vectorWide(.vcode2, .void, &.{ a32, b32, word, r32 });
+                        try b.home(id);
+                        try b.vector(if (code.onto) .vhi128 else .vlo128, .void, &.{ r32, id });
+                        continue;
+                    }
+                }
                 const word = try b.fresh(ssa.Inst.makeConst(.u64, x.aux));
                 try b.home(id);
                 if (code.onto) try b.vector(.vload128, .void, &.{ args[0], id });

@@ -505,7 +505,7 @@ const Emitter = struct {
                 e.call_patches,
             ),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
-            .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
+            .v128, .vfma, .load128, .peek128, .store128 => return error.UnsupportedOp,
             .encoded => try e.calls.encoded(i),
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i),

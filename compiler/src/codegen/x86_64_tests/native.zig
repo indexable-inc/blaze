@@ -51,6 +51,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.syscall(39, &.{});
     const packet = try b.load128(.u8x16, ptr, 0);
     try b.store128(ptr, try b.v128(.vxor128, packet, packet), 0);
+    const fpacket = try b.load128(.f32x4, ptr, 0);
+    try b.store128(ptr, try b.vfma(.f32x4, fpacket, fpacket, fpacket), 0);
     // Only the optimizer makes one, from an address and a distance as a load has them.
     const peeked = try b.load128(.u8x16, ptr, 0);
     b.insts.items(.op)[peeked] = .peek128;
