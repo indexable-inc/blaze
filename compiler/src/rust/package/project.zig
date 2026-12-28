@@ -591,18 +591,36 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     const result = try resolve(&provider, l, chosen, opts, write, &external);
     // What the package there pins, its own project checks.
     if (generated(provider.project) != null) return result;
-    if (write) {
+    const sync = @import("project_lock.zig").sync;
+    const custom_features = !opts.default_features or opts.all_features or opts.features.len != 0;
+    if (!write) {
+        // Most projects have identical pins with and without the test harness.
+        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root) or custom_features, &c.clash) catch |err| {
+            if (err != error.StaleProjectLock or !eq(l.dir, l.root) or custom_features) return err;
+            // Only extra lines can belong to another configuration or platform.
+            try sync(a, c.io, l.root, external.items, false, true, &c.clash);
+            c.clash = "";
+            var other = opts;
+            other.testing = !opts.testing;
+            _ = try resolve(&provider, l, chosen, other, false, &external);
+            var all = opts;
+            all.all_features = true;
+            all.testing = true;
+            _ = try resolve(&provider, l, chosen, all, false, &external);
+            // What is left is for another platform, whose crates may not be on this machine.
+            try sync(a, c.io, l.root, external.items, false, true, &c.clash);
+        };
+    } else {
         for (cfg.platforms) |platform| {
-            // One lock serves every platform, with and without the tests, and each choice of features.
             var use = opts;
             use.target = platform.triple;
             for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |set| {
                 use.testing, use.all_features = set;
-                _ = try resolve(&provider, l, chosen, use, write, &external);
+                _ = try resolve(&provider, l, chosen, use, true, &external);
             }
         }
+        try sync(a, c.io, l.root, external.items, true, false, &c.clash);
     }
-    try @import("project_lock.zig").sync(a, c.io, l.root, external.items, write, &c.clash);
     return result;
 }
 
