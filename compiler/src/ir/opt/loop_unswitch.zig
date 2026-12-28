@@ -252,39 +252,11 @@ fn matchLoop(
 }
 
 fn unswitch(a: A, f: *F, s: A, plan: Plan, copies: *ArrayList(repair.Copy)) !void {
+    const pre = try cfg.constantsBefore(a, f, s, .{ .from = plan.pre, .to = plan.header }, plan.blocks);
     const old_inst_len = f.insts.len;
-    const old_blk_len = f.blocks.items.len;
 
-    // Identify loop-defined `const_u64` values that escape the loop so they are hoisted to `disp`
-    // rather than merged via exit phis (which would violate mandatory-constant operands such as `vshuf_u32x4`).
-    const in_plan = try Bitset.init(s, old_blk_len);
-    for (plan.blocks) |b| in_plan.set(b);
-    const hoisted_const = try s.alloc(Id, old_inst_len);
-    @memset(hoisted_const, NONE);
-    var escaped_consts: ArrayList(Id) = .empty;
-    for (0..old_blk_len) |bi| {
-        if (in_plan.get(bi)) continue;
-        const info = f.blocks.items[bi];
-        for (info.inst_start + 1..info.inst_end) |u| {
-            var inputs = f.operands(u);
-            while (inputs.next()) |input| {
-                const v = input.value;
-                if (v >= old_inst_len or hoisted_const[v] != NONE) continue;
-                if (f.insts.items(.op)[v] != .const_u64) continue;
-                const def_in_plan = for (plan.blocks) |pb| {
-                    const pinfo = f.blocks.items[pb];
-                    if (v > pinfo.inst_start and v < pinfo.inst_end) break true;
-                } else false;
-                if (def_in_plan) {
-                    hoisted_const[v] = v;
-                    try escaped_consts.append(s, v);
-                }
-            }
-        }
-    }
-
-    // 1. Append dispatch block `disp`: defines `c1 = 1`, `c0 = 0`, any hoisted escaping constants, and branches.
-    const disp: Block = @intCast(old_blk_len);
+    // 1. Append dispatch block `disp`: defines `c1 = 1`, `c0 = 0`, and branches.
+    const disp: Block = @intCast(f.blocks.items.len);
     const clone_base: Block = disp + 1;
     const clone_header: Block = clone_base;
 
@@ -294,14 +266,9 @@ fn unswitch(a: A, f: *F, s: A, plan: Plan, copies: *ArrayList(repair.Copy)) !voi
     try f.insts.append(a, ssa.Inst.makeConst(.u64, 1));
     const c0: Id = @intCast(f.insts.len);
     try f.insts.append(a, ssa.Inst.makeConst(.u64, 0));
-    for (escaped_consts.items) |orig_c| {
-        const new_c: Id = @intCast(f.insts.len);
-        try f.insts.append(a, f.insts.get(orig_c));
-        hoisted_const[orig_c] = new_c;
-    }
     try f.insts.append(a, .{ .op = .branch, .ty = .void, .lhs = plan.cond, .rhs = plan.header, .aux = clone_header });
     const disp_preds_start: u32 = @intCast(f.block_preds.items.len);
-    try f.block_preds.append(a, plan.pre);
+    try f.block_preds.append(a, pre);
     try f.blocks.append(a, .{
         .inst_start = disp_start,
         .inst_end = @intCast(f.insts.len),
@@ -309,36 +276,9 @@ fn unswitch(a: A, f: *F, s: A, plan: Plan, copies: *ArrayList(repair.Copy)) !voi
         .preds_len = 1,
     });
 
-    // Rewrite outside uses of hoisted constants to point at `disp`'s dominating copy.
-    if (escaped_consts.items.len != 0) {
-        for (0..old_blk_len) |bi| {
-            if (in_plan.get(bi)) continue;
-            const info = f.blocks.items[bi];
-            for (info.inst_start + 1..info.inst_end) |u| {
-                var inputs = f.operands(u);
-                while (inputs.next()) |input| {
-                    if (input.value < old_inst_len and hoisted_const[input.value] != NONE) {
-                        input.set(f, @intCast(u), hoisted_const[input.value]);
-                    }
-                }
-            }
-        }
-    }
-
     // Redirect `pre -> header` to `pre -> disp`, and update `header`'s entry predecessor & phis to `disp`.
-    cfg.retarget(f, plan.pre, plan.header, disp);
-    const h_info = f.blocks.items[plan.header];
-    const h_preds = f.block_preds.items[h_info.preds_start..][0..h_info.preds_len];
-    for (h_preds) |*p| {
-        if (p.* == plan.pre) p.* = disp;
-    }
-    var h_phi = h_info.inst_start + 1;
-    while (h_phi < h_info.inst_end and f.insts.items(.op)[h_phi] == .phi) : (h_phi += 1) {
-        const px = f.insts.get(h_phi);
-        for (f.phi_incomings.items[px.lhs..][0..px.rhs]) |*inc| {
-            if (inc.block == plan.pre) inc.block = disp;
-        }
-    }
+    cfg.retarget(f, pre, plan.header, disp);
+    cfg.renamePred(f, plan.header, pre, disp);
 
     // 2. Build block & instruction maps for cloning `plan.blocks`.
     const to = try s.alloc(Block, f.blocks.items.len);
