@@ -253,6 +253,13 @@ test "rust.flow a run of an array's elements moves and is borrowed apart from th
         // Also a run of no elements reads the array around it, and moves out of it. It takes nothing.
         .{ "fn f<T>(a:[T;2])->[T;0]{let _b=a; let [y@..,_,_]=a; y}", 382 },
         .{ "fn f<T>(){let a:[T;2]; let [_y@..,_,_]=a;}", 381 },
+        // What was never set did not move, though an earlier iteration moved it.
+        .{ "fn f<T>(){let a:T; loop {let _v=a;}}", 381 },
+        .{ "fn f<T>(){let a:(T,T); loop {let _v=a.1;}}", 381 },
+        .{ "fn f<T>(c:bool){let a:[T;2]; while c {let [_v,_]=a;}}", 381 },
+        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b;} while c {let _v=a.1;} let _w=a.1;}", 381 },
+        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b; let _v=a.1;} loop {let _w=a.1;}}", 382 },
+        .{ "fn f<T>(c:bool,b:((T,T),T)){let a:((T,T),T); if c {a=b; let _v=a.0.0;} loop {let _w=a.0;}}", 381 },
         .{ "fn f<T>(a:[T;2])->(T,T,[T;0]){let [x,z]=a; let [_,y@..,_]=a; (x,z,y)}", 0 },
         .{ "fn f<T>(a:[T;2])->[T;2]{let [_y@..,_,_]=a; let [_,_,_z@..]=a; a}", 0 },
         .{ "fn f<T>(mut a:[T;2],t:T){let r=&mut a; let [_y@..,_,_]=a; r[0]=t;}", 505 },
@@ -299,6 +306,7 @@ test "rust.flow a value moved in part reports the move that rustc names" {
         // An assignment gives a part its place in that order too, and its drop moves nothing.
         "fn f<T>(mut a:(T,T),t:T){a.0=t; let (_,z)=a; let (x,_)=a; let y=a;}",
         "fn f<T>(mut a:((T,T),T),t:T){let (z,_)=a; a.0.0=t;}",
+        "fn f<T>(mut a:((T,T),T),t:T,c:bool){if c {let ((_,x),_)=a;} else {let (z,_)=a;} a.0.1=t;}",
         // A move of what is around the part counts, and one of an earlier iteration only if none comes before the loop.
         "fn f<T>(a:((T,T),T),c:bool){let ((z,_),_)=a; while c {let (x,_)=a;} let ((y,_),_)=a;}",
         "fn f<T>(a:((T,T),T),c:bool){if c {let (z,_)=a;} loop {let ((x,_),_)=a;}}",
