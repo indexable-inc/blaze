@@ -120,8 +120,9 @@ pub const Settings = struct {
     }
 };
 
-/// No key of a stored body or instance has it, so none of those may follow from it. A verdict on the whole crate has
-/// `cfg` in its key. The test below names who may read it.
+/// The keys of the stored bodies and instances of the program's own crates lack it, so none of those may follow from
+/// it. `verdicts.keys` has `cfg`, and so has all that is named by it: the verdict on a whole crate, and what is stored
+/// for the crates below the program. The test below names who may read it.
 pub const Unkeyed = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
 
@@ -230,7 +231,7 @@ test "rust.names the key of the settings has their content and no address" {
     }
 }
 
-test "rust.names only these files read what no key has" {
+test "rust.names only these files read what the key of a body lacks" {
     const t = std.testing;
     const readers = [_]struct { file: Str, why: Str }{
         .{ .file = "all_tests.zig", .why = "runs this test" },
@@ -253,7 +254,10 @@ test "rust.names only these files read what no key has" {
         if (mem.startsWith(u8, path, "rust/names/")) continue;
         const text = try dir.readFileAlloc(t.io, entry.path, arena.allocator(), .limited(4 << 20));
         if (mem.find(u8, text, "unkeyed") == null and mem.find(u8, text, "settings.zig") == null) continue;
-        errdefer std.debug.print("{s} reads what a build script printed, and no key says so\n", .{path});
+        errdefer std.debug.print(
+            "{s} reads what a build script printed, and the key of a body does not say so\n",
+            .{path},
+        );
         for (readers) |r| {
             if (mem.eql(u8, r.file, path)) break;
         } else return error.ReadWithoutKey;

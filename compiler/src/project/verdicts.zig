@@ -312,8 +312,8 @@ fn verdictKey(domain: []const u8, key: Key) Key {
     return out;
 }
 
-/// By unit: its expanded crate and all below it, without absolute worktree paths. No compiler is named, so each store
-/// adds the digest of its own writer. `at.base` names the library.
+/// By unit: its expanded crate, the configuration that this was expanded with and all below it, without absolute
+/// worktree paths. No compiler is named, so each store adds the digest of its own writer. `at.base` names the library.
 pub fn keys(a: A, plan: *const session.Plan, at: At, team: Team) ![]const Key {
     return keysWith(a, plan, try plan.asked(a), at, team);
 }
@@ -337,8 +337,8 @@ fn keysWith(a: A, plan: *const session.Plan, asked_keys: []const session.Key, at
         if (built) |c| {
             h.update(&asked_keys[i]);
             c.options.hash(&h);
-            // An item that a `cfg` left out has the same tokens as one that counts, and a lint level that `cfg_attr`
-            // gave is in none. `plan.asked` leaves out what a script printed, for the bodies that do not read it.
+            // `cfg` and `cfg_attr` leave the same tokens whatever they decide. `plan.asked` leaves out what a script
+            // printed, for the bodies that do not read it.
             std.hash.autoHashStrat(&h, c.unkeyed.cfg, .DeepRecursive);
             h.update(&.{ @intFromBool(c.quotes), @intFromBool(c.procedural) });
             const faults = c.faults();
@@ -359,7 +359,7 @@ fn keysWith(a: A, plan: *const session.Plan, asked_keys: []const session.Key, at
 /// The crate after all macros, without its comments and spaces.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
-    h.put(&c.included);
+    h.put(&c.unseen_digest);
     const has_inputs = c.builtins.inputs.count() != 0;
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;

@@ -412,7 +412,7 @@ pub fn into(
         c.files = undefined;
         c.splice = null;
     }
-    const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
+    const before = .{ .faults = c.issues.items.len, .unseen = c.unseen_digest, .open = c.total - c.resolved };
     const fresh = c.rows.len;
     const read_before: gates.From = try .now(a, c);
     var functions: ArrayList(Def) = .empty;
@@ -478,7 +478,7 @@ pub fn into(
     if (c.raw.items.len != 0 or
         c.lost or
         c.remembered or
-        !mem.eql(u8, &c.included, &before.included) or
+        !mem.eql(u8, &c.unseen_digest, &before.unseen) or
         (faults.len == 0 and c.total - c.resolved != before.open))
         return error.NotSpliced;
     return .{

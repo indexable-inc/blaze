@@ -171,7 +171,7 @@ pub const Crate = struct {
     work: A,
     files: *files_mod.Files,
     options: @import("settings.zig").Settings,
-    /// Only for the stage that expands. No key has it, and `settings.zig` says who else may read it.
+    /// Only for the stage that expands. `settings.zig` says which keys lack it and who else may read it.
     unkeyed: @import("settings.zig").Unkeyed,
     symbols: *Symbols,
     table: imports.Table,
@@ -187,7 +187,7 @@ pub const Crate = struct {
     /// One of its files has no tree, so what else it seems to lack says nothing.
     lost: bool = false,
     /// Names what macros gave where no buffer shows it: see `unseen`.
-    included: [32]u8 = @splat(0),
+    unseen_digest: [32]u8 = @splat(0),
     /// Files whose very text an `include` macro gave.
     raw: List(Str) = .empty,
     total: usize = 0,
@@ -541,9 +541,9 @@ pub const Crate = struct {
     /// Notes `given`, which a macro gave inside another macro's arguments or as the value of an attribute.
     pub fn unseen(c: *Crate, given: Str) void {
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update(&c.included);
+        h.update(&c.unseen_digest);
         h.update(given);
-        h.final(&c.included);
+        h.final(&c.unseen_digest);
     }
 
     pub fn langItems(c: *const Crate) []const Item {
