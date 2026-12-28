@@ -4,6 +4,7 @@ const nesting = @import("../../nesting.zig");
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
+const paths = @import("../paths.zig");
 const adjust = @import("adjust.zig");
 const Fakes = @import("fake.zig").Fakes;
 const Variant = @import("facts.zig").Variant;
@@ -775,7 +776,7 @@ fn within(s: anytype, o: hir.Origin, p: g.Place, info: Variant, index: u32, miss
 const Fields = struct {
     parent: Subject,
     elems: []const ty.Arg = &.{},
-    seq: ?struct { elem: ty.Ty, min: u32 } = null,
+    seq: ?Sequence = null,
     pats: []const hir.Pat = &.{},
     named: ?struct { def: @import("../../ids.zig").Def, fields: []const hir.FieldPat } = null,
     pos: usize = 0,
@@ -783,6 +784,8 @@ const Fields = struct {
     rest: bool = false,
 
     const Field = struct { pat: hir.Pat, subject: Subject, index: usize };
+    /// Array indices count from the start. Only a slice's suffix after `..` counts from the end.
+    const Sequence = struct { elem: ty.Ty, min: u32, len: ?u32 };
 
     fn init(s: anytype, parent: Subject, r: hir.Range(hir.Pat)) !Fields {
         const kind = s.ts.get(parent.t);
@@ -838,7 +841,38 @@ const Fields = struct {
             };
             try measure(s, o, place, if (rest) .ge else .eq, min, miss.?);
         }
-        return .{ .parent = parent, .pats = pats, .seq = .{ .elem = elem, .min = min } };
+        const len = paths.count(s.ts, parent.t);
+        return .{ .parent = parent, .pats = pats, .seq = .{ .elem = elem, .min = min, .len = len } };
+    }
+
+    /// The element that the pattern before `pos` stands for, or the elements of `y @ ..`.
+    fn element(it: *Fields, s: anytype, seq: Sequence, p: hir.Pat) anyerror!Field {
+        const base = switch (it.parent.value) {
+            .copy, .move => |v| v,
+            .constant => return error.GapSlicePatternConstant,
+        };
+        const node = s.h.pats[@backingInt(p)];
+        const before: u32 = @intCast(it.pos - 1);
+        const after: u32 = @intCast(it.pats.len - it.pos);
+        if (node == .bind and node.bind.sub != .none and s.h.nested(p) == null) {
+            it.rest = true;
+            const step: g.Projection = .{ .subslice = .{
+                .from = before,
+                .to = if (seq.len) |n| n - after else after,
+                .from_end = seq.len == null,
+            } };
+            const t = try g.stepType(s.ts, it.parent.t, step);
+            const run = try s.project(base, step);
+            return .{ .pat = p, .index = before, .subject = .{ .t = t, .value = .{ .move = run } } };
+        }
+        const from_end = it.rest and seq.len == null;
+        const offset = if (!it.rest) before else if (seq.len) |n| n - after - 1 else after + 1;
+        const place = try s.project(base, .{ .constant_index = .{
+            .offset = offset,
+            .min_len = seq.len orelse seq.min,
+            .from_end = from_end,
+        } });
+        return .{ .pat = p, .index = offset, .subject = .{ .t = seq.elem, .value = try s.read(seq.elem, place) } };
     }
 
     fn next(it: *Fields, s: anytype) anyerror!?Field {
@@ -863,37 +897,7 @@ const Fields = struct {
                     continue;
                 }
                 if (node == .wild) continue;
-                const base = switch (it.parent.value) {
-                    .copy, .move => |v| v,
-                    .constant => return error.GapSlicePatternConstant,
-                };
-                if (node == .bind and node.bind.sub != .none and s.h.nested(p) == null) {
-                    it.rest = true;
-                    const step: g.Projection = .{ .subslice = .{
-                        .from = @intCast(it.pos - 1),
-                        .to = @intCast(it.pats.len - it.pos),
-                        .from_end = true,
-                    } };
-                    return .{
-                        .pat = p,
-                        .index = it.pos - 1,
-                        .subject = .{
-                            .t = try g.stepType(s.ts, it.parent.t, step),
-                            .value = .{ .move = try s.project(base, step) },
-                        },
-                    };
-                }
-                const offset = if (it.rest) it.pats.len - it.pos + 1 else it.pos - 1;
-                const field = try s.project(base, .{ .constant_index = .{
-                    .offset = @intCast(offset),
-                    .min_len = seq.min,
-                    .from_end = it.rest,
-                } });
-                return .{
-                    .pat = p,
-                    .index = offset,
-                    .subject = .{ .t = seq.elem, .value = try s.read(seq.elem, field) },
-                };
+                return try it.element(s, seq, p);
             }
             if (node == .rest) {
                 const tail = it.pats.len - it.pos;

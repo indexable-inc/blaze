@@ -5,6 +5,7 @@ const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const Key = @import("../paths.zig").Key;
+const Run = @import("../paths.zig").Run;
 const Origin = @import("../../body/hir.zig").Origin;
 const Fault = @import("../fault.zig").Fault;
 const Order = @import("../order.zig").Order;
@@ -34,28 +35,42 @@ const Paths = struct {
     ids: IdMap(Key, g.Local) = .empty,
     /// Locals, then the paths of `ids`. None when there are only locals.
     nodes: []Path = &.{},
+    /// Nonlocal paths in bit order. The index names the part within its parent.
+    order: []const Child = &.{},
+
+    const Child = struct { id: g.Local, index: u32 };
 
     fn intern(self: *Paths, a: Allocator, ts: ty.Types, b: *const g.Body, p: g.Place) !void {
         var id = p.local;
         var t = b.locals[@backingInt(id)].ty;
         for (b.projection(p)) |step| {
+            if (Run.of(ts, t, step)) |run| {
+                if (run.to - run.from > Run.max) return error.GapArrayDropLadder;
+                for (run.from..run.to) |i| _ = try self.child(a, b, Run.key(@backingInt(id), i));
+                return;
+            }
             // The move itself is refused where it is read.
             const key = Key.of(ts, t, @backingInt(id), step) orelse {
                 if (step == .constant_index or step == .subslice) return error.PartialMove;
                 return;
             };
             t = try g.stepType(ts, t, step);
-            const slot = try self.ids.getOrPut(a, key);
-            if (!slot.found_existing) {
-                const index = std.math.cast(u32, b.locals.len + self.ids.count() - 1) orelse return error.OutOfMemory;
-                slot.value_ptr.* = @fromBackingInt(index);
-            }
-            id = slot.value_ptr.*;
+            id = try self.child(a, b, key);
         }
+    }
+
+    fn child(self: *Paths, a: Allocator, b: *const g.Body, key: Key) !g.Local {
+        const slot = try self.ids.getOrPut(a, key);
+        if (!slot.found_existing) {
+            const index = std.math.cast(u32, b.locals.len + self.ids.count() - 1) orelse return error.OutOfMemory;
+            slot.value_ptr.* = @fromBackingInt(index);
+        }
+        return slot.value_ptr.*;
     }
 
     fn collect(self: *Paths, a: Allocator, ts: ty.Types, b: *const g.Body, value: anytype) anyerror!void {
         const T = @TypeOf(value);
+        if (T == g.Statement and value == .ascribe) return;
         if (T == g.Operand) {
             if (value == .move) try self.intern(a, ts, b, value.move);
             return;
@@ -101,13 +116,21 @@ const Paths = struct {
             node.* = .{ .bit = bit, .first = bit + 1, .end = bit + 1 + mine.* };
             mine.* = 0;
         }
+        const order = try a.alloc(Child, self.ids.count());
+        it = self.ids.iterator();
+        while (it.next()) |entry| {
+            const path = entry.value_ptr.*;
+            order[self.nodes[@backingInt(path)].bit - locals] = .{ .id = path, .index = entry.key_ptr.index };
+        }
+        self.order = order;
     }
 };
 
 const Plan = @import("../linear.zig").Plan;
 const teardown = @import("../teardown.zig");
 const Analysis = struct {
-    const Taken = struct { origin: Origin, ty: ty.Ty };
+    const Taken = struct { origin: Origin, ty: ?ty.Ty };
+    const Trace = struct { path: g.Local, predecessor: bool = false, taken: ?Taken = null };
     plan: Plan,
     ts: ty.Types,
     body: *const g.Body,
@@ -122,13 +145,9 @@ const Analysis = struct {
     work: Work,
     origin: Origin,
     fault: ?Fault = null,
-    failed_place: ?g.Place = null,
-    tracing: ?g.Local = null,
-    taken: ?Origin = null,
+    failed_path: ?g.Local = null,
+    trace: ?*Trace = null,
     reporting: bool = false,
-    // Only the diagnostic pass needs a candidate move. A trial must still
-    // check it, since a join can have more than one reaching move.
-    move_sites: ?[]?Taken = null,
     unwinding: bool = false,
     ends: ?*teardown.Ends = null,
     /// Whether cleanup blocks are looked at. They end values, which needs none of them, and an assignment whose drop
@@ -212,29 +231,59 @@ const Analysis = struct {
         return self.states.get(i / 64).moved >> @truncate(i) & 1 != 0;
     }
 
-    /// Something below it moved on its own.
-    fn partial(self: *Analysis, id: g.Local) bool {
-        if (self.paths.nodes.len == 0) return false;
+    /// The exact descendant to trace, before the rejected access changes the row.
+    fn partial(self: *Analysis, id: g.Local) ?g.Local {
+        if (self.paths.nodes.len == 0) return null;
         const node = self.paths.nodes[@backingInt(id)];
         var it: Masks = .{ .at = node.first, .end = node.end };
-        while (it.next()) |m| if (self.states.get(m.word).moved & m.bits != 0) return true;
-        return false;
+        while (it.next()) |m| {
+            const bits = self.states.get(m.word).moved & m.bits;
+            if (bits != 0) return self.paths.order[m.word * 64 + @ctz(bits) - self.body.locals.len].id;
+        }
+        return null;
+    }
+
+    fn gone(self: *Analysis, id: g.Local) ?g.Local {
+        return if (self.moved(id)) id else self.partial(id);
+    }
+
+    /// A borrow can span far more elements than have paths. Skip each child's whole subtree.
+    fn missing(self: *Analysis, id: g.Local, reach: Run) ?g.Local {
+        if (self.paths.nodes.len == 0) return null;
+        const node = self.paths.nodes[@backingInt(id)];
+        if (reach.to - reach.from <= node.end - node.first) {
+            for (reach.from..reach.to) |i| {
+                const child = self.paths.ids.get(Run.key(@backingInt(id), i)) orelse continue;
+                if (self.gone(child)) |path| return path;
+            }
+        } else {
+            var at = node.first;
+            while (at < node.end) {
+                const child = self.paths.order[at - self.body.locals.len];
+                if (reach.has(child.index)) {
+                    if (self.gone(child.id)) |path| return path;
+                }
+                at = self.paths.nodes[@backingInt(child.id)].end;
+            }
+        }
+        return null;
     }
 
     fn divided(self: *Analysis, place: g.Place) bool {
-        return self.partial(self.part(place) orelse return false);
+        return self.partial((self.part(place) orelse return false).id) != null;
     }
 
-    /// The path of a place that a move or a drop can take.
-    fn part(self: *Analysis, place: g.Place) ?g.Local {
+    /// The path of a place that a move or a drop can take, or the elements of it that the place is a run of.
+    fn part(self: *Analysis, place: g.Place) ?struct { id: g.Local, run: ?Run = null } {
         var id = place.local;
         var t = self.body.locals[@backingInt(id)].ty;
         for (self.body.projection(place)) |step| {
+            if (Run.of(self.ts, t, step)) |reach| return .{ .id = id, .run = reach };
             const key = Key.of(self.ts, t, @backingInt(id), step) orelse return null;
             id = self.paths.ids.get(key) orelse return null;
             t = g.stepType(self.ts, t, step) catch return null;
         }
-        return id;
+        return .{ .id = id };
     }
 
     fn clear(self: *Analysis, id: g.Local) void {
@@ -256,7 +305,6 @@ const Analysis = struct {
 
     fn moveFault(self: *Analysis, place: g.Place, code: @FieldType(Fault, "code"), t: ?ty.Ty) void {
         if (self.fault != null) return;
-        self.failed_place = place;
         const local = self.body.locals[@backingInt(place.local)];
         self.fault = .{
             .origin = self.origin,
@@ -268,39 +316,44 @@ const Analysis = struct {
             else
                 null,
         };
-        if (code == .moved) {
-            if (self.move_sites) |moves| {
-                if (moves[@backingInt(place.local)]) |move| {
-                    self.fault.?.taken = move.origin;
-                    self.fault.?.taken_type = move.ty;
-                }
-            }
-        }
+    }
+
+    fn movedFrom(self: *Analysis, place: g.Place, t: ty.Ty, id: g.Local) void {
+        if (self.fault != null) return;
+        self.failed_path = id;
+        self.moveFault(place, .moved, t);
     }
 
     fn access(self: *Analysis, place: g.Place, writing: bool) ?g.Local {
+        const base = self.body.locals[@backingInt(place.local)].ty;
         const w = self.states.get(@backingInt(place.local) >> 6);
-        if (w.unavailable & bit(place.local) != 0) {
-            self.moveFault(
-                place,
-                if (self.moved(place.local)) .moved else .uninitialized,
-                self.body.locals[@backingInt(place.local)].ty,
-            );
-        }
+        const unavailable = w.unavailable & bit(place.local) != 0;
+        var t = base;
         var path: ?g.Local = place.local;
-        var t = self.body.locals[@backingInt(place.local)].ty;
         for (self.body.projection(place)) |step| {
             if (step == .index) self.readLocal(step.index);
             if (path) |id| {
                 const key = Key.of(self.ts, t, @backingInt(id), step);
-                // A computed index can reach any element, also one that moved.
-                if (self.moved(id) or key == null and self.partial(id)) self.moveFault(place, .moved, t);
+                if (self.moved(id)) {
+                    self.movedFrom(place, t, id);
+                } else if (key == null and !unavailable) {
+                    // A computed index can reach any element. A pattern reaches only its run.
+                    const lost = if (Run.of(self.ts, t, step)) |reach| self.missing(id, reach) else self.partial(id);
+                    if (lost) |part_id| self.movedFrom(place, t, part_id);
+                }
                 path = if (key) |k| self.paths.ids.get(k) else null;
                 t = g.stepType(self.ts, t, step) catch return null;
             }
         }
-        if (path) |id| {
-            if (!writing and (self.moved(id) or self.partial(id))) self.moveFault(place, .moved, t);
+        // At a join, a move of this path or an ancestor explains the access even when another arm never set the local.
+        const read_path = if (writing) null else path;
+        if (read_path) |id| {
+            if (self.moved(id)) self.movedFrom(place, t, id);
+        }
+        if (unavailable) {
+            self.moveFault(place, .uninitialized, base);
+        } else if (read_path) |id| {
+            if (self.partial(id)) |lost| self.movedFrom(place, t, lost);
         }
         return path;
     }
@@ -318,32 +371,44 @@ const Analysis = struct {
         w.moved &= ~mask;
     }
 
-    fn consume(self: *Analysis, place: g.Place) !void {
-        const id = self.part(place) orelse return error.PartialMove;
-        if (self.tracing == id and self.fault == null) self.taken = self.origin;
-        if (place.path.len == 0) self.word(id).unavailable |= bit(id);
+    fn consume(self: *Analysis, place: g.Place, t: ?ty.Ty) !void {
+        const found = self.part(place) orelse return error.PartialMove;
+        if (place.path.len == 0) self.word(found.id).unavailable |= bit(found.id);
         self.plan.move(self.states, place);
+        const reach = found.run orelse return self.take(found.id, t);
+        for (reach.from..reach.to) |i| self.take(self.paths.ids.get(Run.key(@backingInt(found.id), i)).?, t);
+    }
+
+    fn take(self: *Analysis, id: g.Local, t: ?ty.Ty) void {
+        if (self.trace) |trace| {
+            if (trace.path == id and (trace.predecessor or self.fault == null)) {
+                trace.taken = .{ .origin = self.origin, .ty = t };
+            }
+        }
         const at = self.bitOf(id);
         self.states.at(at / 64).moved |= @as(u64, 1) << @truncate(at);
     }
 
     /// Trace just the rejected path back through the settled rows. Keeping a source
     /// location per bit in the dataflow state would charge every successful body.
-    fn movedAt(self: *Analysis, from: u32, place: g.Place) !?Origin {
-        const local = if (self.moved(place.local)) place.local else self.part(place) orelse return null;
-        self.tracing = local;
+    fn movedAt(self: *Analysis, from: u32, local: g.Local) !?Taken {
+        var trace: Trace = .{ .path = local };
+        self.trace = &trace;
+        defer self.trace = null;
         self.work.put(from);
         while (self.work.pop()) |at| {
             if (!self.seen[at]) continue;
-            self.seen[at] = false;
+            // A backedge can reach the same block again, this time including the moves after the rejected access.
+            if (trace.predecessor) self.seen[at] = false;
             const block = self.order.blocks[at];
             self.states.load(@backingInt(block));
             const before = self.moved(local);
             self.fault = null;
-            self.taken = null;
+            trace.taken = null;
             try self.transfer(block);
-            if (at != from and !self.moved(local)) continue;
-            if (self.taken) |origin| return origin;
+            if (trace.predecessor and !self.moved(local)) continue;
+            if (trace.taken) |taken| return taken;
+            trace.predecessor = true;
             if (before) for (self.order.before(at)) |prev| self.work.put(prev);
         }
         return null;
@@ -366,7 +431,7 @@ const Analysis = struct {
                 if (step == .deref and self.ts.tag(t) != .adt) return;
                 t = g.stepType(self.ts, t, step) catch return;
             }
-            if (id) |field| if (self.moved(field) or self.partial(field)) self.clear(field);
+            if (id) |field| if (self.gone(field) != null) self.clear(field);
             return;
         }
         const w = self.word(local);
@@ -415,10 +480,7 @@ const Analysis = struct {
                     self.moveFault(p, code, parent);
                     return;
                 }
-                try self.consume(p);
-                if (self.move_sites) |moves| {
-                    moves[@backingInt(p.local)] = .{ .origin = self.origin, .ty = parent };
-                }
+                try self.consume(p, parent);
             },
         }
     }
@@ -554,7 +616,7 @@ const Analysis = struct {
                     },
                 } else {} else self.owe(owed);
                 // What a place behind a reference or an index loses, the assignment after it puts back.
-                if (self.part(v.place) != null) try self.consume(v.place);
+                if (self.part(v.place) != null) try self.consume(v.place, null);
                 // Ordinary glue can unwind even where no contextual call runs.
                 if (v.with == null or owed != null or self.plan.glue[@backingInt(id)]) try self.unwind(v.unwind);
                 try self.follow(v.target);
@@ -604,6 +666,7 @@ pub fn examine(a: Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
     defer a.free(paths.nodes);
+    defer a.free(paths.order);
     if (b.projections.len != 0) {
         for (b.statements) |stmt| try paths.collect(a, ts, b, stmt);
         for (b.blocks) |*block| try paths.collect(a, ts, b, block.terminator);
@@ -686,10 +749,6 @@ fn pass(
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
     if (analysis.fault == null or !rows) return analysis.fault;
-    const moves = try a.alloc(?Analysis.Taken, b.locals.len);
-    defer a.free(moves);
-    @memset(moves, null);
-    analysis.move_sites = moves;
     analysis.reporting = true;
     analysis.fault = null;
     for (order.at, 0..) |at, i| {
@@ -699,8 +758,12 @@ fn pass(
         if (analysis.fault) |fault| {
             var out = fault;
             if (fault.code == .moved) {
-                if (analysis.failed_place) |p| {
-                    out.related = try analysis.movedAt(at, p);
+                const path = analysis.failed_path orelse return out;
+                const taken = try analysis.movedAt(at, path) orelse return out;
+                out.related = taken.origin;
+                if (taken.ty) |t| {
+                    out.taken = taken.origin;
+                    out.taken_type = t;
                 }
             }
             return out;

@@ -228,11 +228,13 @@ test "rust.flow a block follows the edition of the macro that wrote it" {
     try rows.end();
 }
 
+const trace_drops =
+    "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} ";
+
 // Each number is the order of the drops as rustc runs them, one digit each.
 test "rust.flow a value moved or replaced in part drops the rest once" {
     var rows: @import("../programs.zig").Rows = .{};
-    const traits =
-        "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum E{Two(D,D),One(D),No} enum W{In(E,D),Out} ";
+    const traits = trace_drops ++ "enum E{Two(D,D),One(D),No} enum W{In(E,D),Out} ";
     const run = " fn f()->i32{let mut n=0; go(&mut n,true); n}";
     const skip = " fn f()->i32{let mut n=0; go(&mut n,false); n}";
     inline for (.{
@@ -286,6 +288,47 @@ test "rust.flow a value moved or replaced in part drops the rest once" {
             6123,
             52613,
         },
+        // A run of the elements of an array moves, and the others end where they stand.
+        .{
+            "fn go(l:*mut i32,c:bool){let p=[D(l,1),D(l,2),D(l,3)]; if c {let [_a,_b@..]=p; unsafe{*l=*l*10+5;}} else {let [_b@..,_a]=p; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}",
+            53126,
+            52316,
+        },
+        .{
+            "fn go(l:*mut i32,c:bool){let p=[D(l,1),D(l,2)]; let [_,b@..,_]=p; if c {drop(b);} unsafe{*l=*l*10+6;}}",
+            612,
+            612,
+        },
+        .{
+            "fn look(d:&[D;2],c:bool)->bool{c&&d[1].1==3} fn go(l:*mut i32,c:bool){match [D(l,1),D(l,2),D(l,3)] {[_,b@..] if look(&b,c)=>{unsafe{*l=*l*10+5;}},[b@..,_]=>{unsafe{*l=*l*10+6;}}}}",
+            6123,
+            5231,
+        },
+        .{
+            "fn go(l:*mut i32,c:bool){let mut p=[D(l,1),D(l,2),D(l,3)]; if c {let [_a,..]=p; unsafe{*l=*l*10+5;}} else {let [_a,_,_]=p; let [_,ref mut b@..]=p; b[0].1=7;} unsafe{*l=*l*10+6;}}",
+            1673,
+            51623,
+        },
+        .{
+            "fn go(l:*mut i32,c:bool){let mut p=[E::One(D(l,1)),E::One(D(l,2)),E::No]; if c {if let [_,E::One(_a),_]=p {unsafe{*l=*l*10+5;}} let [ref mut b@..,_,_]=p; b[0]=E::One(D(l,4));} unsafe{*l=*l*10+6;}}",
+            612,
+            52164,
+        },
+        .{
+            "fn go(l:*mut i32,c:bool){let mut p=[D(l,1),D(l,2),D(l,3),D(l,4)]; if c {let [_,_a@..,_]=p; unsafe{*l=*l*10+5;}} else {let [ref mut b@..,_]=p; b[2].1=7;} unsafe{*l=*l*10+6;}}",
+            61274,
+            523614,
+        },
+        .{
+            "fn go(l:*mut i32,c:bool){let p=[[D(l,1),D(l,2)],[D(l,3),D(l,4)]]; let [[_a,_],_]=p; if c {let [_,_b@..]=p; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}",
+            61234,
+            534612,
+        },
+        .{
+            "fn go(l:*mut i32,c:bool){let mut p=[D(l,1),D(l,2),D(l,3)]; let [_a,_b@..]=p; if c {p=[D(l,4),D(l,5),D(l,7)]; let [_b@..,_]=p; unsafe{*l=*l*10+8;}} unsafe{*l=*l*10+6;}}",
+            6231,
+            84562317,
+        },
         .{
             "fn look(d:&D,c:bool)->bool{unsafe{*d.0=*d.0*10+8;} c} fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); match o {E::Two(a,_) if look(&a,c)=>{unsafe{*l=*l*10+5;}}, E::Two(_,b)=>drop(b), _=>{}} unsafe{*l=*l*10+6;}}",
             8261,
@@ -320,6 +363,22 @@ test "rust.flow a value moved or replaced in part drops the rest once" {
         }
     }
     try rows.end();
+}
+
+test "rust.flow a run of an array borrowed mutably can replace the variant just tested" {
+    const programs = @import("../programs.zig");
+    const source = trace_drops ++
+        \\enum Slot{Full(D),Empty}
+        \\fn go(l:*mut i32,c:bool){
+        \\    let mut p=[if c{Slot::Full(D(l,1))}else{Slot::Empty},Slot::Empty];
+        \\    if let [Slot::Full(_a),_]=p {unsafe{*l=*l*10+5;}}
+        \\    else {let [ref mut r@..,_]=p; r[0]=Slot::Full(D(l,4));}
+        \\    unsafe{*l=*l*10+6;}
+        \\}
+    ;
+    try programs.expectSource(source ++ "fn f()->i32{let mut n=0; go(&mut n,true); n}", 516);
+    // The failed match proved that slot empty only until the borrow. Its replacement must end once.
+    try programs.expectSource(source ++ "fn f()->i32{let mut n=0; go(&mut n,false); n}", 64);
 }
 
 // The digit 9 is the box's own destructor: it follows what the box still owns.

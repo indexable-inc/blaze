@@ -1,5 +1,5 @@
 //! Structural checks independent of type queries. Check pooled operands
-//! and projections once, even when many places share the same path.
+//! and projection payloads once, even when many places share the same path.
 const std = @import("std");
 const g = @import("graph.zig");
 const ty = @import("../types/ty.zig");
@@ -48,6 +48,15 @@ fn local(b: *const g.Body, l: g.Local) !void {
 fn place(b: *const g.Body, p: g.Place) !void {
     try local(b, p.local);
     try range(p.path, b.projections.len);
+    if (p.path.len < 2) return;
+    const path = b.projection(p);
+    for (path[0 .. path.len - 1]) |step| if (step == .subslice) return error.InvalidSubslice;
+}
+
+/// A rest pattern reads or borrows a run. Writes and drops target the binding or individual elements.
+fn storage(b: *const g.Body, p: g.Place) !void {
+    try place(b, p);
+    if (p.path.len != 0 and b.projection(p)[p.path.len - 1] == .subslice) return error.InvalidSubslice;
 }
 
 fn operand(b: *const g.Body, op: g.Operand) !void {
@@ -79,10 +88,10 @@ fn onlyBuilt(b: *const g.Body) !void {
 fn statement(b: *const g.Body, s: g.Statement) !void {
     switch (s) {
         .assign => |a| {
-            try place(b, a.place);
+            try storage(b, a.place);
             try rvalue(b, a.value);
         },
-        .set_discriminant => |d| try place(b, d.place),
+        .set_discriminant => |d| try storage(b, d.place),
         .storage_live, .storage_dead => |l| {
             try local(b, l);
             if (l == .ret) return error.ReturnStorage;
@@ -210,7 +219,7 @@ fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
         .unwind_resume, .unwind_terminate => if (!cleanup) return error.OutsideCleanup,
         .unreachable_ => {},
         .drop => |d| {
-            try place(b, d.place);
+            try storage(b, d.place);
             if (d.with) |w| if (w == .call) try place(b, w.call.context);
             try edge(b, d.target, cleanup);
             try unwind(b, d.unwind, cleanup);
@@ -218,7 +227,7 @@ fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
         .call => |c| {
             try operand(b, c.callee);
             try range(c.args, b.operands.len);
-            try place(b, c.dest);
+            try storage(b, c.dest);
             if (c.target) |to| try edge(b, to, cleanup);
             try unwind(b, c.unwind, cleanup);
         },
@@ -248,7 +257,7 @@ fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
             if (b.phase == .lowered) return error.UnloweredYield;
             if (cleanup) return error.CleanupYield;
             try operand(b, y.value);
-            try place(b, y.resume_arg);
+            try storage(b, y.resume_arg);
             try edge(b, y.resume_at, false);
             if (y.on_drop) |to| try edge(b, to, false);
         },
@@ -322,4 +331,64 @@ test "rust.flow graph ranges, phases and cleanup boundaries" {
         .value = .{ .ref = .{ .region = .erased, .kind = .two_phase, .place = p } },
     } };
     try t.expectError(error.BorrowCheckArtifact, validate(&body));
+}
+
+test "rust.flow a run of an array can only end an input place" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ts: ty.Types = .{ .global = try arena.allocator().create(ty.Global) };
+    try ts.global.init(arena.allocator());
+    const array = try ts.make(.{ .array = .{ .elem = .bool, .len = try g.integerTerm(ts, .usize, 4) } });
+    const o: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    const arg: g.Local = @fromBackingInt(1);
+    const elem: g.Place = .{ .local = arg, .path = .{ .len = 1 } };
+    const run: g.Place = .{ .local = arg, .path = .{ .start = 1, .len = 1 } };
+    const indexed: g.Place = .{ .local = arg, .path = .{ .start = 1, .len = 2 } };
+    const empty: g.Place = .{ .local = arg, .path = .{ .start = 3, .len = 1 } };
+    const projections = [_]g.Projection{
+        .{ .constant_index = .{ .offset = 0, .min_len = 4, .from_end = false } },
+        .{ .subslice = .{ .from = 1, .to = 3, .from_end = false } },
+        .{ .constant_index = .{ .offset = 0, .min_len = 2, .from_end = false } },
+        .{ .subslice = .{ .from = 1, .to = 1, .from_end = false } },
+    };
+    var statements = [_]g.Statement{.{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .move = run } } } }};
+    var blocks = [_]g.BlockInfo{
+        .{
+            .statements = .{ .len = 1 },
+            .terminator = .{ .drop = .{ .place = elem, .target = @fromBackingInt(1), .unwind = .terminate } },
+            .origin = o,
+        },
+        .{ .statements = .{}, .terminator = .return_, .origin = o },
+    };
+    const body: g.Body = .{
+        .phase = .built,
+        .owner = .none,
+        .args = 1,
+        .locals = &.{
+            .{ .ty = try g.stepType(ts, array, projections[1]), .mutable = true, .origin = o },
+            .{ .ty = array, .mutable = true, .origin = o },
+        },
+        .blocks = &blocks,
+        .statements = &statements,
+        .statement_origins = &.{o},
+        .projections = &projections,
+        .operands = &.{},
+        .targets = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+    };
+    try validate(&body);
+    statements[0].assign.value.use = .{ .copy = run };
+    try validate(&body);
+    for ([_]g.Place{ run, empty }) |part| {
+        blocks[0].terminator.drop.place = part;
+        try t.expectError(error.InvalidSubslice, validate(&body));
+    }
+    blocks[0].terminator.drop.place = elem;
+    statements[0].assign.place = run;
+    try t.expectError(error.InvalidSubslice, validate(&body));
+    statements[0].assign = .{ .place = elem, .value = .{ .use = .{ .move = indexed } } };
+    try t.expectError(error.InvalidSubslice, validate(&body));
 }

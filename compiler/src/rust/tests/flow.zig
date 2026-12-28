@@ -422,6 +422,45 @@ test "rust.flow a scrutinee is a place that only a binding moves from" {
     });
 }
 
+test "rust.flow a run of an array checks Clone on the part that moved" {
+    const fields =
+        \\fn f(move a: [(R,U);3]) {
+        \\    let [_,_,(z,_)]=move a;
+        \\    let [(_,x),_,_]=move a;
+        \\    let [_,ref y@..]=move a;
+        \\}
+    ;
+    const run = "fn f(move a:[R;3]){let [_,z@..]=move a; let [_,_,y]=move a;}";
+    const items =
+        \\type R(u32) type U(u8)
+        \\#[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{}
+        \\#[lang="clone"] trait Clone{}
+    ;
+    for ([_]struct { []const u8, ?u64 }{
+        .{ fields ++ items ++ " impl Clone for R{}", 4 },
+        .{ fields ++ items ++ " impl Clone for U{}", null },
+        .{ run ++ items ++ " impl Clone for [R;2]{}", 8 },
+    }) |row| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(@import("../mod.zig").names.Symbols);
+        try symbols.init(a);
+        const out = try (try loweredIn(.blaze2027, .whole, a, try types(a), symbols, row[0])).out;
+        try t.expect(out == .fault and out.fault.code == .moved);
+        const related = out.fault.related orelse return error.MissingLocation;
+        const tokens = try @import("../syntax/lexer.zig").lex(a, row[0]);
+        try t.expectEqualStrings("z", tokens.slice(row[0], @backingInt(related.token)));
+        const size = row[1] orelse {
+            try t.expect(out.fault.copy == null);
+            continue;
+        };
+        const copy = out.fault.copy orelse return error.MissingCopy;
+        try t.expectEqual(related, copy.origin);
+        try t.expectEqual(size, copy.size);
+    }
+}
+
 test "rust.flow a value inside another moves out, and an assignment ends the old one" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<T>(x:W<T>)->T {x.a} struct W<T>{a:T,b:i32}", 0 },
