@@ -1374,8 +1374,12 @@ test "a constant that leaves a short loop does not come between a call and its l
         b.switchToBlock(entry);
         try b.writeVar(0, entry, try b.constU64(0));
         if (behind) {
+            const outer = try b.createBlock();
             _ = try b.call(0, .void, &.{});
-            try b.unwind(head, pad);
+            try b.unwind(head, outer);
+            b.switchToBlock(outer);
+            _ = try b.caught(.cleanup);
+            try b.trap();
         } else try b.jump(head);
         b.switchToBlock(head);
         const i = try b.readVar(0, head);
