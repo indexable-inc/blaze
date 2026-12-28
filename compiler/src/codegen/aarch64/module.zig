@@ -515,17 +515,55 @@ fn emit(
         };
         if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
         for (failures) |failure| if (failure) |err| return @errorCast(err);
-        if (module.personality != null and !mode.isSfi()) {
+        var has_asm_cfi = false;
+        for (module.functions.items) |f| {
+            if (f.machine) |machine| {
+                if (machine.cfi.len != 0) {
+                    has_asm_cfi = true;
+                    break;
+                }
+            }
+        }
+        if ((module.personality != null or has_asm_cfi) and !mode.isSfi()) {
             var list: std.ArrayList(unwind_tables.Function) = try .initCapacity(scratch, count);
             for (layout_order) |id| {
                 const r = &results[id];
                 const start = out.fn_byte_offsets.items[id];
-                if (r.words.items.len != 0) list.appendAssumeCapacity(.{
+                const len: u32 = @intCast(r.words.items.len * 4);
+                if (len == 0) continue;
+                const slot_end = slot_ends[id] * 4;
+                if (module.functions.items[id].machine) |machine| {
+                    if (machine.cfi.len != 0) {
+                        unwind_tables.appendRaw(scratch, &list, start, len, machine.cfi) catch |err|
+                            return switch (err) {
+                                error.InvalidLanding => error.WrongAllocation,
+                                else => |e| e,
+                            };
+                        if (start + len < slot_end) {
+                            try list.append(scratch, .{ .start = start + len, .end = slot_end, .frame = null });
+                        }
+                        continue;
+                    }
+                }
+                try list.append(scratch, .{
                     .start = start,
-                    .end = start + @as(u32, @intCast(r.words.items.len * 4)),
+                    .end = start + len,
                     .frame = if (r.unwind.frame) |*frame| frame else null,
                     .landings = try scratch.dupe(types.Landing, r.unwind.landings.items),
                 });
+                if (r.unwind.frame != null and start + len < slot_end) {
+                    try list.append(scratch, .{ .start = start + len, .end = slot_end, .frame = null });
+                }
+            }
+            if (padded > total and list.items.len != 0) {
+                const last = list.items[list.items.len - 1];
+                if (last.frame != null or last.raw != null) {
+                    try list.append(scratch, .{
+                        .start = @intCast(total * 4),
+                        .end = @intCast(padded * 4),
+                        .frame = null,
+                    });
+                }
             }
             functions = list.items;
         }
@@ -564,28 +602,30 @@ fn emit(
         }
     }
 
-    if (module.personality) |id| {
-        if (functions.len != 0) {
+    if (functions.len != 0) {
+        const personality_off: ?u32 = if (module.personality) |id| blk: {
             if (id >= out.fn_byte_offsets.items.len) return error.InvalidFunctionReference;
-            var bytes: ArrayListUnmanaged(u8) = .empty;
-            var unwind = unwind_tables.write(
-                scratch,
-                &bytes,
-                @intCast(out.words.items.len * 4),
-                .arm,
-                out.fn_byte_offsets.items[id],
-                functions,
-            ) catch |err| return switch (err) {
-                error.InvalidLanding => error.WrongAllocation,
-                else => |e| e,
-            };
-            // Error cleanup may only free entries owned by the output allocator.
-            unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, unwind.entries);
-            out.unwind = unwind;
-            const at = out.words.items.len;
-            try out.words.resize(allocator, at + bytes.items.len / 4);
-            @memcpy(mem.sliceAsBytes(out.words.items[at..]), bytes.items);
-        }
+            break :blk out.fn_byte_offsets.items[id];
+        } else null;
+        var bytes: ArrayListUnmanaged(u8) = .empty;
+        var unwind = unwind_tables.write(
+            scratch,
+            &bytes,
+            @intCast(out.words.items.len * 4),
+            .arm,
+            personality_off,
+            functions,
+        ) catch |err| return switch (err) {
+            error.InvalidLanding => error.WrongAllocation,
+            else => |e| e,
+        };
+        // Error cleanup may only free entries owned by the output allocator.
+        unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, unwind.entries);
+        out.unwind = unwind;
+        const at = out.words.items.len;
+        std.debug.assert(bytes.items.len % 4 == 0);
+        try out.words.resize(allocator, at + bytes.items.len / 4);
+        @memcpy(mem.sliceAsBytes(out.words.items[at..]), bytes.items);
     }
     return out;
 }

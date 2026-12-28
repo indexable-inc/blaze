@@ -57,6 +57,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
+const virtual = @import("../code/virtual.zig");
 /// How many constants, or types with constants in them, may wait for each other: rustc has no limit of its own here.
 /// One takes the stack of eight steps of another stage at most.
 const constants_deep = @import("../nesting.zig").limit / 8;
@@ -194,6 +195,8 @@ pub const Product = struct {
     cfg_flags: []const S = &.{},
     /// What build scripts made for the program to link.
     archives: []const Archive = &.{},
+    /// Dynamic libraries resolved by the linker step for this build.
+    linked_dylibs: []const S = &.{},
     /// Set for code that a running program loads, in place of `entry`.
     loads: ?loaded.Module = null,
     entry: ssa.FnId = 0,
@@ -466,11 +469,11 @@ pub const Queue = struct {
         },
         // `known` decodes what is in `called`.
         .nothing = &.{
-            "a",       "ahead",   "arena",      "asks",    "bounds", "c",      "compare",
-            "digests", "edges",   "evaluating", "forms",   "known",  "nested", "open",
-            "opened",  "origins", "out",        "outside", "pages",  "panic",  "preparing",
-            "program", "q",       "root",       "scratch", "shared", "ts",     "tupled",
-            "works",
+            "a",                    "ahead",         "arena",     "asks",    "bounds",     "c",     "called_upcasts",
+            "compare",              "const_upcasts", "digests",   "edges",   "evaluating", "forms", "known",
+            "native_loader_import", "nested",        "open",      "opened",  "origins",    "out",   "outside",
+            "pages",                "panic",         "preparing", "program", "q",          "root",  "scratch",
+            "shared",               "ts",            "tupled",    "works",
         },
     };
     comptime {
@@ -549,6 +552,12 @@ pub const Queue = struct {
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
     arena: ?*heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
+    /// Upcasts performed while evaluating each constant/promoted item, replayed to callers' `asks`.
+    const_upcasts: IdMap(Item, []const virtual.Key) = .empty,
+    /// Upcasts recorded while lowering each cached evaluator `const fn` body (keyed by body pointer).
+    called_upcasts: std.AutoHashMapUnmanaged(usize, []const virtual.Key) = .empty,
+    /// True when a linked native archive references a dynamic loader symbol (`dlopen`/`LoadLibrary*`).
+    native_loader_import: bool = false,
     origins: Origins = .{},
 
     /// The instances that other programs have too.
@@ -845,10 +854,19 @@ pub const Queue = struct {
         }
 
         /// A body is made once and runs for many constants, so what it calls is a part of it.
-        fn enters(context: *anyopaque, from: *const Body, to: *const Body) void {
+        fn enters(context: *anyopaque, from: *const Body, to: *const Body) anyerror!void {
             const p: *Program = @ptrCast(@alignCast(context));
-            const r = p.queue.q.reads orelse return;
-            const called = &p.queue.origins.called;
+            const self = p.queue;
+            if (self.called_upcasts.get(@intFromPtr(to))) |ups| {
+                for (ups) |edge| {
+                    if (self.asks) |a| {
+                        try a.add(.{ .recast = .{ .source = edge.source, .interface = edge.interface } });
+                    }
+                    if (self.dispatch.const_upcast_depth != 0) try self.dispatch.const_upcast_log.append(self.a, edge);
+                }
+            }
+            const r = self.q.reads orelse return;
+            const called = &self.origins.called;
             const ref = called.of(@intFromPtr(to));
             r.touch(ref);
             // The outermost body runs once and has no origin.
@@ -861,6 +879,12 @@ pub const Queue = struct {
             const r = self.q.reads;
             if (r) |x| x.open();
             defer if (r) |x| x.touch(x.close());
+            const up_start = self.dispatch.const_upcast_log.items.len;
+            self.dispatch.const_upcast_depth += 1;
+            defer {
+                self.dispatch.const_upcast_depth -= 1;
+                if (self.dispatch.const_upcast_depth == 0) self.dispatch.const_upcast_log.clearRetainingCapacity();
+            }
             const target = try self.dispatch.resolve(self, key);
             const f = self.ts.get(target).fn_def;
             if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
@@ -891,6 +915,7 @@ pub const Queue = struct {
             if (self.called.get(key)) |known| return known;
             const body = try runnable(self.a, &made);
             try self.called.put(self.a, key, body);
+            try self.saveCalledUpcasts(@intFromPtr(body), up_start);
             self.origins.called.made(r, @intFromPtr(body));
             return body;
         }
@@ -986,13 +1011,58 @@ pub const Queue = struct {
         );
     }
 
+    fn replayConstUpcasts(self: *Queue, asks: ?*record.Asks, key: Item) !void {
+        const ups = self.const_upcasts.get(key) orelse return;
+        for (ups) |edge| {
+            if (asks) |a| try a.add(.{ .recast = .{ .source = edge.source, .interface = edge.interface } });
+            if (self.dispatch.const_upcast_depth != 0) try self.dispatch.const_upcast_log.append(self.a, edge);
+        }
+    }
+
+    fn saveCalledUpcasts(self: *Queue, body_ptr: usize, start: usize) !void {
+        const raw = self.dispatch.const_upcast_log.items[start..];
+        if (raw.len == 0) return;
+        var deduped: ArrayList(virtual.Key) = .empty;
+        for (raw) |edge| {
+            for (deduped.items) |seen| {
+                if (seen.source == edge.source and seen.interface == edge.interface) break;
+            } else try deduped.append(self.a, edge);
+        }
+        try self.called_upcasts.put(self.a, body_ptr, try deduped.toOwnedSlice(self.a));
+    }
+
+    fn saveConstUpcasts(self: *Queue, asks: ?*record.Asks, key: Item, start: usize) !void {
+        const raw = self.dispatch.const_upcast_log.items[start..];
+        if (raw.len == 0) return;
+        var deduped: ArrayList(virtual.Key) = .empty;
+        for (raw) |edge| {
+            for (deduped.items) |seen| {
+                if (seen.source == edge.source and seen.interface == edge.interface) break;
+            } else try deduped.append(self.a, edge);
+        }
+        const owned = try deduped.toOwnedSlice(self.a);
+        try self.const_upcasts.put(self.a, key, owned);
+        if (asks) |a| {
+            for (owned) |edge| try a.add(.{ .recast = .{ .source = edge.source, .interface = edge.interface } });
+        }
+    }
+
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
         const r = self.q.reads;
-        if (self.pool.items.contains(key)) return self.origins.images.met(r, key);
+        if (self.pool.items.contains(key)) {
+            try self.replayConstUpcasts(self.asks, key);
+            return self.origins.images.met(r, key);
+        }
         if (r) |x| x.open();
         defer self.origins.images.close(r, key);
         const asks = self.mute();
         defer self.asks = asks;
+        const up_start = self.dispatch.const_upcast_log.items.len;
+        self.dispatch.const_upcast_depth += 1;
+        defer {
+            self.dispatch.const_upcast_depth -= 1;
+            if (self.dispatch.const_upcast_depth == 0) self.dispatch.const_upcast_log.clearRetainingCapacity();
+        }
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
@@ -1026,13 +1096,16 @@ pub const Queue = struct {
             if (item.def != key.def) {
                 try self.evaluate(item);
                 const value = self.pool.items.get(item).?;
-                return self.pool.item(key, value.t, value.image);
+                try self.pool.item(key, value.t, value.image);
+                try self.saveConstUpcasts(asks, key, up_start);
+                return;
             }
         }
         const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
         const image = try self.run(generic, key.args, self.evaluating.count());
         const t = try self.represent(generic.head.locals[0].ty, key.args);
         try self.pool.item(key, t, try self.valid(image, t, .constant));
+        try self.saveConstUpcasts(asks, key, up_start);
     }
 
     /// `image`, when it is a value of `t`.
@@ -1061,16 +1134,26 @@ pub const Queue = struct {
     /// A temporary that outlives its body is a constant of that body.
     pub fn promote(self: *Queue, body: *const Stored, key: Item, depth: u32) anyerror!void {
         const r = self.q.reads;
-        if (self.pool.items.contains(key)) return self.origins.images.met(r, key);
+        if (self.pool.items.contains(key)) {
+            try self.replayConstUpcasts(self.asks, key);
+            return self.origins.images.met(r, key);
+        }
         if (r) |x| x.open();
         defer self.origins.images.close(r, key);
         const index = key.promoted.?;
         if (index >= body.promoted.len or key.def != body.head.owner) return error.InvalidPromotion;
         const asks = self.mute();
         defer self.asks = asks;
+        const up_start = self.dispatch.const_upcast_log.items.len;
+        self.dispatch.const_upcast_depth += 1;
+        defer {
+            self.dispatch.const_upcast_depth -= 1;
+            if (self.dispatch.const_upcast_depth == 0) self.dispatch.const_upcast_log.clearRetainingCapacity();
+        }
         const inner = body.promoted[index];
         const image = try self.run(inner, key.args, depth);
         try self.pool.item(key, try self.represent(inner.head.locals[0].ty, key.args), image);
+        try self.saveConstUpcasts(asks, key, up_start);
     }
 
     /// Each level takes room on the stack.
@@ -1449,7 +1532,10 @@ pub const Queue = struct {
         self.origins.demanded.made(r, key);
         const target = try self.dispatch.resolve(self, key);
         // `resolve` registers an interface's methods when it first meets one of them.
-        if (self.dispatch.vtables.methods.contains(key)) return;
+        if (self.dispatch.vtables.methods.contains(key)) {
+            _ = try self.dispatch.vtables.registerSite(self.a, key);
+            return;
+        }
         if (target != key) {
             try self.demand(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
@@ -2191,6 +2277,11 @@ pub const Queue = struct {
                     return error.GapVtable;
                 return .{ .number = found.offset - found.before };
             },
+            .recast => |t| try self.dispatch.recast(self, t.source, t.interface),
+            .virtual_site => |key| {
+                _ = try self.dispatch.resolve(self, key);
+                return .{ .number = try self.dispatch.vtables.registerSite(self.a, key) };
+            },
             .routine => |r| {
                 try self.softFloat(r.name, depth);
                 const instance = self.routines.get(r.name).?;
@@ -2643,6 +2734,7 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         timer.lap("mono emit");
+        try @import("devirt.zig").build(self);
         if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);

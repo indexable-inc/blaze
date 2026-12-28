@@ -651,6 +651,8 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
     for (map, 0..) |*id, i| id.* = @intCast(i);
     const to = try s.alloc(Block, old_blk_len);
     const head = f.blocks.items[loop.header];
+    // The constants stand before what ends the header: its terminator, and the call of an `unwind`.
+    const first_end = head.inst_end - 1 - @intFromBool(f.terminator(loop.header).op == .unwind);
     var before = loop.pre;
     for (loop.turns, 0..) |now, turn| {
         const says = now.says;
@@ -671,18 +673,41 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
         var id: Id = @intCast(f.insts.len);
         for (loop.blocks, says) |b, said| {
             const info = f.blocks.items[b];
-            for (info.inst_start..info.inst_end - 1) |i| {
+            for (info.inst_start..info.inst_end) |i| {
+                if (turn == 0 and i == first_end) {
+                    for (escaped_consts.items) |c| {
+                        hoisted_const[c] = id;
+                        id += 1;
+                    }
+                }
+                if (i == info.inst_end - 1) break;
                 map[i] = id;
                 id += 1;
             }
-            if (turn == 0 and b == loop.header) id += @intCast(escaped_consts.items.len);
             id += 1 + @as(Id, @intFromBool(said != null));
+        }
+        // Redirect all outside uses before `thread.arrive` copies exit phi inputs.
+        if (turn == 0 and escaped_consts.items.len != 0) {
+            for (0..old_blk_len) |b| {
+                if (mem.findScalar(Block, loop.blocks, @intCast(b)) != null) continue;
+                const info = f.blocks.items[b];
+                for (info.inst_start + 1..info.inst_end) |i| {
+                    var inputs = f.operands(i);
+                    while (inputs.next()) |input| {
+                        if (input.value < old_inst_len and hoisted_const[input.value] != NONE) {
+                            input.set(f, @intCast(i), hoisted_const[input.value]);
+                        }
+                    }
+                }
+            }
         }
         for (loop.blocks, says) |b, said| {
             const info = f.blocks.items[b];
             const new = to[b];
             const start: u32 = @intCast(f.insts.len);
-            for (info.inst_start..info.inst_end - 1) |i| {
+            for (info.inst_start..info.inst_end) |i| {
+                if (turn == 0 and i == first_end) for (escaped_consts.items) |c| try f.insts.append(a, f.insts.get(c));
+                if (i == info.inst_end - 1) break;
                 var x = f.insts.get(i);
                 if (b == loop.header and x.op == .phi) {
                     x.lhs = @intCast(f.phi_incomings.items.len);
@@ -706,26 +731,6 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
                 try f.insts.append(a, x);
                 if (x.op != .block and f.insts.items(.op)[i] != .const_u64) {
                     try copies.append(s, .{ .value = @intCast(i), .block = new, .copy = map[i] });
-                }
-            }
-            if (turn == 0 and b == loop.header and escaped_consts.items.len != 0) {
-                for (escaped_consts.items) |orig_c| {
-                    const new_c: Id = @intCast(f.insts.len);
-                    try f.insts.append(a, f.insts.get(orig_c));
-                    hoisted_const[orig_c] = new_c;
-                }
-                // Redirect all outside uses before `thread.arrive` copies exit phi inputs.
-                for (0..old_blk_len) |bi| {
-                    if (mem.findScalar(Block, loop.blocks, @intCast(bi)) != null) continue;
-                    const oinfo = f.blocks.items[bi];
-                    for (oinfo.inst_start + 1..oinfo.inst_end) |u| {
-                        var inputs = f.operands(u);
-                        while (inputs.next()) |input| {
-                            if (input.value < old_inst_len and hoisted_const[input.value] != NONE) {
-                                input.set(f, @intCast(u), hoisted_const[input.value]);
-                            }
-                        }
-                    }
                 }
             }
             var end = f.terminator(b);
@@ -1351,5 +1356,48 @@ test "a bounded loop behind a call that can unwind is written out, and an escapi
         try ssa.validateFunc(a, &f, null);
         try t.expect(try run(a, &f, null, a));
         try ssa.validateFunc(a, &f, null);
+    }
+}
+
+test "a constant that leaves a short loop does not come between a call and its landing pad" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |behind| {
+        var b = try ssa.SsaBuilder.init(a, "f", &.{}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pad = try b.createBlock();
+        const head = try b.createBlock();
+        const after = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.writeVar(0, entry, try b.constU64(0));
+        if (behind) {
+            _ = try b.call(0, .void, &.{});
+            try b.unwind(head, pad);
+        } else try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const word = try b.constU64(77);
+        _ = try b.call(0, .void, &.{});
+        try b.unwind(after, pad);
+        b.switchToBlock(after);
+        try b.branch(try b.cmp(.cmp_ult, i, try b.constU64(2)), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(word);
+        b.switchToBlock(pad);
+        _ = try b.caught(.cleanup);
+        try b.trap();
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expect(try run(a, &f, null, a));
+        try ssa.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        for (ops, 0..) |op, at| if (op == .call) try t.expectEqual(.unwind, ops[at + 1]);
     }
 }

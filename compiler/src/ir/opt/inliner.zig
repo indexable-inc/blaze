@@ -975,7 +975,7 @@ pub fn inlineActive(
             {
                 stable = false;
             }
-            const charge = @max(1, decision.cost);
+            const charge = @max(1, decision.cost + decision.trap_cost);
             assert(charge <= cap);
             if (raw <= normal_room and charge <= normal_cap) {
                 available -= charge;
@@ -1469,6 +1469,7 @@ pub const Call = struct {
 pub const Decision = struct {
     refused: ?call_graph.Refusal = null,
     cost: usize,
+    trap_cost: usize = 0,
     growth: usize = 0,
     raw: usize,
     room: usize,
@@ -1495,11 +1496,17 @@ fn estimate(c: Call, d: *Decision) void {
     var pending: u64 = 1;
     var seen: u64 = 0;
     d.cost = 0;
+    d.trap_cost = 0;
     while (pending != 0) {
         const index = @ctz(pending);
         seen |= @as(u64, 1) << @intCast(index);
         pending &= pending - 1;
         const block = f.blocks.items[index];
+        // A non-entry block ending in `trap` never returns normally: exclude it from hot-path
+        // execution cost, but still count its instructions in `trap_cost` for code-growth budgets.
+        const is_trap_blk = index != 0 and
+            block.inst_end > block.inst_start and
+            f.insts.items(.op)[block.inst_end - 1] == .trap;
         for (block.inst_start + 1..block.inst_end) |i| {
             var v = f.insts.get(i);
             if (v.op == .param) {
@@ -1547,7 +1554,9 @@ fn estimate(c: Call, d: *Decision) void {
                 }
             }
             if (i == result or v.op.isStore() and v.lhs == result) continue;
-            if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
+            if (v.op != .ret and v.op != .jump and v.op != .copy) {
+                if (is_trap_blk) d.trap_cost += 1 else d.cost += 1;
+            }
         }
     }
 }
@@ -1595,7 +1604,8 @@ fn decide(c: Call, asked: Inlining) Decision {
         return d;
     }
     estimate(c, &d);
-    d.growth = c.growth(d.cost);
+    const total_cost = d.cost + d.trap_cost;
+    d.growth = c.growth(total_cost);
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
     const specializes = d.direct != 0 or d.checks != 0 or d.folded != 0;
@@ -1621,7 +1631,7 @@ fn decide(c: Call, asked: Inlining) Decision {
     // call sites in non-cold callers are cold; hot sites were often already inlined.
     const callee_cold = source_cold or
         (f.attrs.cold and (c.caller.attrs.cold or (asked != .hint and !c.tiny)));
-    if (@max(1, d.cost) > c.available or d.growth > c.program) {
+    if (@max(1, total_cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
@@ -3598,4 +3608,87 @@ test "profile_cold preserves inlining of small and #[inline] helpers in hot call
     try t.expectEqual(@as(usize, 1), kept_cold_auto);
     try t.expectEqual(@as(usize, 1), kept_src_cold);
     try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[cold_id].insts.items(.op), .call));
+}
+
+test "inliner estimate ignores non-entry trap blocks when pricing hot fast paths" {
+    const t = testing;
+    const a = t.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    var callee_b = try ssa.SsaBuilder.init(a, "checked_unwrap", &.{.u64}, .u64);
+    defer callee_b.deinit();
+    const entry = try callee_b.createBlock();
+    const ok_blk = try callee_b.createBlock();
+    const panic_blk = try callee_b.createBlock();
+    callee_b.switchToBlock(entry);
+    const x = try callee_b.param(0);
+    try callee_b.branch(try callee_b.cmp(.cmp_ne, x, try callee_b.constU64(0)), ok_blk, panic_blk);
+    callee_b.switchToBlock(ok_blk);
+    try callee_b.ret(x);
+    callee_b.switchToBlock(panic_blk);
+    // Heavy cold formatting/error prep inside a trap-terminated block.
+    var acc = x;
+    for (0..24) |k| acc = try callee_b.add(acc, try callee_b.constU64(k + 1));
+    try callee_b.trap();
+    const callee_id = try m.addFunction(a, try callee_b.finish());
+
+    var caller_b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer caller_b.deinit();
+    caller_b.switchToBlock(try caller_b.createBlock());
+    const res = try caller_b.call(callee_id, .u64, &.{try caller_b.param(0)});
+    try caller_b.ret(res);
+    const caller_id = try m.addFunction(a, try caller_b.finish());
+    const site = mem.findScalar(ssa.Op, m.functions.items[caller_id].insts.items(.op), .call).?;
+
+    const d = why_inlined(.{
+        .caller = &m.functions.items[caller_id],
+        .site = site,
+        .callee = &m.functions.items[callee_id],
+        .uses = 2,
+        .limit = 8,
+        .available = 64,
+        .program = 64,
+        .room = 64,
+        .raw = m.functions.items[callee_id].insts.len,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, null), d.refused);
+    try t.expect(d.cost <= 4);
+    try t.expect(d.trap_cost >= 24);
+
+    // Zero program-growth budget must still refuse duplicating the large trap arm.
+    const d_zero = why_inlined(.{
+        .caller = &m.functions.items[caller_id],
+        .site = site,
+        .callee = &m.functions.items[callee_id],
+        .uses = 2,
+        .limit = 8,
+        .available = 64,
+        .program = 0,
+        .room = 64,
+        .raw = m.functions.items[callee_id].insts.len,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, .budget), d_zero.refused);
+
+    // Two calls in one caller must both deduct `cost + trap_cost` against a single cumulative caller budget.
+    var multi_b = try ssa.SsaBuilder.init(a, "multi_caller", &.{.u64}, .u64);
+    defer multi_b.deinit();
+    multi_b.switchToBlock(try multi_b.createBlock());
+    const p0 = try multi_b.param(0);
+    const c1 = try multi_b.call(callee_id, .u64, &.{p0});
+    const c2 = try multi_b.call(callee_id, .u64, &.{c1});
+    try multi_b.ret(c2);
+    const multi_id = try m.addFunction(a, try multi_b.finish());
+    var work_arena = heap.ArenaAllocator.init(a);
+    defer work_arena.deinit();
+    var work = try call_graph.Work.init(work_arena.allocator(), m.functions.items.len);
+    work.remaining[multi_id] = 80;
+    work.program_remaining = 200;
+    _ = try inlineActive(a, &m, choices.limits.leaf, null, false, null, &work);
+    // Each call charges `cost + trap_cost` (~51), so a caller budget of 80 admits exactly one inline.
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[multi_id].insts.items(.op), .call),
+    );
+    try t.expect(work.remaining[multi_id] < 40);
 }

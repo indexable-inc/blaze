@@ -1523,8 +1523,12 @@ pub fn For(comptime Config: type) type {
                     const spec = hintSpec(func, i, self.often[self.alive.home[i]]) orelse continue;
                     const dst_web = self.webs.find(v);
                     const dst_spans = self.webs.web[dst_web].spans;
+                    const neg_sub = ops[i] == .sub and lhss[i] < ops.len and ops[lhss[i]] == .const_u64 and
+                        func.constValueAt(lhss[i]) == 0;
                     const candidates = if (spec.commutative and rhss[i] != lhss[i])
                         [2]u32{ lhss[i], rhss[i] }
+                    else if (neg_sub)
+                        [2]u32{ rhss[i], NONE }
                     else
                         [2]u32{ lhss[i], NONE };
                     for (candidates) |opnd| {

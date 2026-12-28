@@ -4,6 +4,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
 const cost = @import("cost.zig");
+const Address = @import("address.zig");
 const facts = @import("facts.zig");
 const induction = @import("induction.zig");
 const Plan = @import("rewrite.zig");
@@ -89,6 +90,7 @@ const Walk = struct {
         const preds = f.predsOf(b);
         if (b != 0 and preds.len == 1) try w.passed(preds[0], b);
         try induction.prove(s, b);
+        try w.lockstepPhis(b);
         const info = f.blocks.items[b];
         for (info.inst_start + 1..info.inst_end - 1) |i| {
             const id: Id = @intCast(i);
@@ -203,6 +205,113 @@ const Walk = struct {
         while (inputs.next()) |input| try w.simplify(id, input);
     }
 
+    fn constWord(w: *Walk, c: u64) !Id {
+        const slot = try w.constants.getOrPut(w.plan.a, c);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = try w.plan.emit(ssa.Inst.makeConst(.u64, c));
+            try w.plan.stage(w.f.bodyOf(0), .insert);
+        }
+        return slot.value_ptr.*;
+    }
+
+    fn constOffset(f: *const F, a: Id, b: Id) ?u64 {
+        const pa = Address.known(f, a);
+        const pb = Address.known(f, b);
+        if (pa.from != pb.from) return null;
+        return pa.at -% pb.at;
+    }
+
+    const LoopPhi = struct { id: Id, entry_val: Id, latch_val: Id };
+
+    fn collectLoopPhis(f: *const F, b: Block, entry: Block, latch: Block, out: *[16]LoopPhi) struct {
+        count: usize,
+        first_non_phi: Id,
+    } {
+        const info = f.blocks.items[b];
+        const ops = f.insts.items(.op);
+        const tys = f.insts.items(.ty);
+        var count: usize = 0;
+        var first_non_phi = info.inst_start + 1;
+        while (first_non_phi < info.inst_end and ops[first_non_phi] == .phi) : (first_non_phi += 1) {
+            const id: Id = @intCast(first_non_phi);
+            if ((tys[id] != .u64 and tys[id] != .ptr) or f.insts.items(.rhs)[id] != 2) continue;
+            var ev: Id = NONE;
+            var lv: Id = NONE;
+            for (f.phiArgsOf(id)) |arg| {
+                if (arg.block == entry) ev = arg.value else if (arg.block == latch) lv = arg.value;
+            }
+            if (ev == NONE or lv == NONE or count == out.len) continue;
+            out[count] = .{ .id = id, .entry_val = ev, .latch_val = lv };
+            count += 1;
+        }
+        return .{ .count = count, .first_non_phi = first_non_phi };
+    }
+
+    fn lockstepDelta(f: *const F, p: LoopPhi, q: LoopPhi) ?u64 {
+        const d = constOffset(f, p.entry_val, q.entry_val) orelse return null;
+        if (std.math.cast(i32, @as(i64, @bitCast(d))) == null) return null;
+        const direct_lag = if (constOffset(f, p.latch_val, q.latch_val)) |dl| dl == d else false;
+        const parallel = blk: {
+            const sp = constOffset(f, p.latch_val, p.id) orelse break :blk false;
+            const sq = constOffset(f, q.latch_val, q.id) orelse break :blk false;
+            break :blk sp == sq;
+        };
+        if (!direct_lag and !parallel) return null;
+        if (direct_lag) {
+            const p_self = Address.known(f, p.latch_val).from == p.id;
+            const q_self = Address.known(f, q.latch_val).from == q.id;
+            if (p_self and !q_self) return null;
+            if (p_self == q_self and q.id > p.id) return null;
+        } else if (q.id > p.id) {
+            return null;
+        }
+        return d;
+    }
+
+    /// Eliminates a loop-header phi `p` that stays at a constant i32-encodable wrapping offset `d`
+    /// from another header phi `q` on both loop entry and the single backedge (`p == q +% d`),
+    /// freeing an induction register and exposing same-base disjoint offsets to load forwarding.
+    fn lockstepPhis(w: *Walk, b: Block) !void {
+        const f = w.f;
+        const preds = f.predsOf(b);
+        if (preds.len != 2) return;
+        const back0 = w.s.tree.dominates(b, preds[0]);
+        const back1 = w.s.tree.dominates(b, preds[1]);
+        if (back0 == back1) return;
+        const entry = preds[@intFromBool(back0)];
+        const latch = preds[@intFromBool(!back0)];
+        if (w.s.tree.rpo_num[entry] == NONE) return;
+
+        var phis: [16]LoopPhi = undefined;
+        const collected = collectLoopPhis(f, b, entry, latch, &phis);
+        if (collected.count < 2) return;
+
+        const tys = f.insts.items(.ty);
+        var replaced: [16]bool = @splat(false);
+        var anchored: [16]bool = @splat(false);
+        for (0..collected.count) |ip| {
+            if (replaced[ip] or anchored[ip]) continue;
+            const p = phis[ip];
+            for (0..collected.count) |iq| {
+                if (ip == iq or replaced[iq] or tys[p.id] != tys[phis[iq].id]) continue;
+                const q = phis[iq];
+                const d = lockstepDelta(f, p, q) orelse continue;
+                replaced[ip] = true;
+                anchored[iq] = true;
+                if (d == 0) {
+                    try w.plan.replace(p.id, q.id);
+                } else {
+                    const c = try w.constWord(d);
+                    const sum = try w.plan.emit(.{ .op = .add, .ty = tys[p.id], .lhs = q.id, .rhs = c });
+                    try w.plan.stage(collected.first_non_phi, .insert);
+                    try w.plan.replace(p.id, sum);
+                }
+                w.changed = true;
+                break;
+            }
+        }
+    }
+
     /// The simplest value that is the same here.
     fn simplify(w: *Walk, user: Id, input: ssa.Operand) !void {
         const f = w.f;
@@ -216,12 +325,8 @@ const Walk = struct {
         if (ty != .u64 and ty != .i1) return;
         const c = w.s.known(v) orelse return;
         if (!cost.immediate(c)) return;
-        const slot = try w.constants.getOrPut(w.plan.a, c);
-        if (!slot.found_existing) {
-            slot.value_ptr.* = try w.plan.emit(ssa.Inst.makeConst(.u64, c));
-            try w.plan.stage(f.blocks.items[0].inst_start + 1, .insert);
-        }
-        try w.decided.append(w.plan.a, .{ .user = user, .input = input, .constant = slot.value_ptr.* });
+        const const_id = try w.constWord(c);
+        try w.decided.append(w.plan.a, .{ .user = user, .input = input, .constant = const_id });
     }
 
     fn publish(w: *Walk, a: A) !void {

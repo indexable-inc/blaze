@@ -57,6 +57,7 @@ pub const Pass = enum {
     reach,
     settled,
     evaluation,
+    devirt,
     inlining,
     internal_abi,
     transfers,
