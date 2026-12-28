@@ -63,7 +63,7 @@ fn tails(f: *const ssa.Function) bool {
 /// remapper can fuse these blocks only in execution order.
 fn nativeResult(f: *const ssa.Function) ?Inst {
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or
-        f.attrs.cold or
+        (f.attrs.cold and !f.profile_cold) or
         f.attrs.noreturn_ or
         f.ret_type.isPair())
     {
@@ -98,7 +98,12 @@ fn pairLeaf(f: *const ssa.Function) bool {
     const end = f.insts.len;
     // Same budget as nativeResult plus the slot and two output stores.
     // A zero literal can use the zero register when selecting either word.
-    if (f.ret_type != .pair64 or f.attrs.cold or f.attrs.noreturn_ or end < 5 or end > @as(usize, f.param_count) + 14) {
+    if (f.ret_type != .pair64 or
+        (f.attrs.cold and !f.profile_cold) or
+        f.attrs.noreturn_ or
+        end < 5 or
+        end > @as(usize, f.param_count) + 14)
+    {
         return false;
     }
     var cost = end;
@@ -159,10 +164,17 @@ fn singleOperation(f: *const ssa.Function) Replacement {
 
 /// Follow only a direct projection. A second forwarder (including a
 /// recursive call) cannot qualify, independent of traversal order.
-fn forwarded(f: *const ssa.Function, i: u32, funcs: []const ssa.Function, eligible: []const Replacement) ?ValueId {
+fn forwarded(
+    f: *const ssa.Function,
+    i: u32,
+    funcs: []const ssa.Function,
+    eligible: []const Replacement,
+    caller_cold: bool,
+) ?ValueId {
     const target = f.insts.items(.aux)[i];
     if (target >= funcs.len or eligible[target] != .param) return null;
     const callee = &funcs[target];
+    if (callee.profile_cold and caller_cold and callee.attrs.inlining != .always) return null;
     const args = f.callArgsOf(i);
     if (args.len != callee.param_count or f.ret_type != callee.ret_type) return null;
     for (args, callee.param_types[0..args.len]) |arg, ty| {
@@ -188,6 +200,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
             const id = caller.insts.items(.aux)[site];
             if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
             const f = &funcs[id];
+            if (f.profile_cold and caller.attrs.cold and f.attrs.inlining != .always) continue;
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
             var map: [ssa.MAX_PARAMS + native_size]ValueId = undefined;
@@ -207,7 +220,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 .forward => |i| .{
                     .op = .copy,
                     .ty = f.ret_type,
-                    .lhs = forwarded(f, i, funcs, eligible) orelse continue,
+                    .lhs = forwarded(f, i, funcs, eligible, caller.attrs.cold) orelse continue,
                 },
             };
             operands(&result, &map);
@@ -305,7 +318,7 @@ fn classifyVectorLeaf(f: *const ssa.Function) ?struct { has_stack: bool, has_enc
 
 fn nativeCandidate(f: *const ssa.Function, id: usize, funcs: []const ssa.Function) NativeKind {
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or
-        f.attrs.cold or
+        (f.attrs.cold and !f.profile_cold) or
         f.attrs.noreturn_ or
         f.ret_type.isPair())
     {
@@ -1603,11 +1616,16 @@ fn decide(c: Call, asked: Inlining) Decision {
     if (c.sites > 1 and f.blocks.items.len > 1 and !specializes and d.callee_samples == 0)
         d.limit = @max(repeated_floor, d.limit / c.sites);
     if (asked == .always) d.limit = math.maxInt(usize);
+    const source_cold = f.attrs.cold and !f.profile_cold;
+    // Zero out-of-line samples on a small or #[inline] helper do not prove its
+    // call sites in non-cold callers are cold; hot sites were often already inlined.
+    const callee_cold = source_cold or
+        (f.attrs.cold and (c.caller.attrs.cold or (asked != .hint and !c.tiny)));
     if (@max(1, d.cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
-    } else if (asked != .always and (f.attrs.cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
+    } else if (asked != .always and (callee_cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
         d.refused = .cold;
     } else if (asked == .auto and
         d.callee_samples != 0 and
@@ -1808,7 +1826,7 @@ fn hasCycleSmall(f: *const ssa.Function) bool {
 
 /// Shape check for tiny loop-free helpers, ignoring `f.attrs.inlining` so `countOrder` can query `.never` bodies.
 fn isTinyBody(f: *const ssa.Function, is_leaf: bool, graph: Graph, funcs: []const ssa.Function) bool {
-    if (f.attrs.cold or f.attrs.noreturn_) return false;
+    if ((f.attrs.cold and !f.profile_cold) or f.attrs.noreturn_) return false;
     if (f.insts.len > tiny_helper_insts) return false;
     if (is_leaf) return true;
     if (graph.refused != null) return false;
@@ -3409,4 +3427,175 @@ test "inliner inlineSingle inlines tiny scalar leaves and forwarders into large 
     const mixed = &view.functions.items[mix_id];
     try t.expectEqual(@as(usize, 45), mem.countScalar(ssa.Op, mixed.insts.items(.op), .store128));
     try t.expectEqual(@as(usize, 5), mem.countScalar(ssa.Op, mixed.insts.items(.op), .call));
+}
+
+test "profile_cold preserves inlining of small and #[inline] helpers in hot callers while keeping cold callees out" {
+    const t = testing;
+    const a = t.allocator;
+    const makeHelper = struct {
+        fn build(alloc: Allocator, name: []const u8, steps: usize) !ssa.Function {
+            var b = try ssa.SsaBuilder.init(alloc, name, &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            var x = try b.param(0);
+            const one = try b.constU64(1);
+            for (0..steps) |_| x = try b.add(x, one);
+            try b.ret(x);
+            return b.finish();
+        }
+    }.build;
+
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    // 0: #[inline] helper (> tiny_helper_insts) marked profile_cold (out-of-line copy had 0 samples)
+    var hint_helper = try makeHelper(a, "hint_helper", 30);
+    hint_helper.attrs.inlining = .hint;
+    hint_helper.attrs.cold = true;
+    hint_helper.profile_cold = true;
+    const hint_id = try m.addFunction(a, hint_helper);
+
+    // 1: tiny .auto helper (<= tiny_helper_insts) marked profile_cold
+    var tiny_helper = try makeHelper(a, "tiny_helper", 4);
+    tiny_helper.attrs.cold = true;
+    tiny_helper.profile_cold = true;
+    const tiny_id = try m.addFunction(a, tiny_helper);
+
+    // 2: non-tiny .auto callee (> tiny_helper_insts) marked profile_cold — must stay cold
+    var cold_auto = try makeHelper(a, "cold_auto", 30);
+    cold_auto.attrs.cold = true;
+    cold_auto.profile_cold = true;
+    const cold_auto_id = try m.addFunction(a, cold_auto);
+
+    // 3: source #[cold] #[inline] tiny helper (profile_cold == false) — must stay cold
+    var src_cold = try makeHelper(a, "src_cold", 4);
+    src_cold.attrs.inlining = .hint;
+    src_cold.attrs.cold = true;
+    src_cold.profile_cold = false;
+    const src_cold_id = try m.addFunction(a, src_cold);
+
+    // 4: hot caller calling all four callees
+    var hot_b = try ssa.SsaBuilder.init(a, "hot_caller", &.{.u64}, .u64);
+    defer hot_b.deinit();
+    hot_b.switchToBlock(try hot_b.createBlock());
+    var acc = try hot_b.param(0);
+    acc = try hot_b.call(hint_id, .u64, &.{acc});
+    acc = try hot_b.call(tiny_id, .u64, &.{acc});
+    acc = try hot_b.call(cold_auto_id, .u64, &.{acc});
+    acc = try hot_b.call(src_cold_id, .u64, &.{acc});
+    try hot_b.ret(acc);
+    var hot_caller = try hot_b.finish();
+    hot_caller.profile_count = 1000;
+    const hot_id = try m.addFunction(a, hot_caller);
+
+    // 5: cold caller calling hint_helper and tiny_helper — must NOT inline profile_cold callees
+    var cold_b = try ssa.SsaBuilder.init(a, "cold_caller", &.{.u64}, .u64);
+    defer cold_b.deinit();
+    cold_b.switchToBlock(try cold_b.createBlock());
+    var cacc = try cold_b.param(0);
+    cacc = try cold_b.call(hint_id, .u64, &.{cacc});
+    cacc = try cold_b.call(tiny_id, .u64, &.{cacc});
+    try cold_b.ret(cacc);
+    var cold_caller = try cold_b.finish();
+    cold_caller.attrs.cold = true;
+    cold_caller.profile_cold = true;
+    const cold_id = try m.addFunction(a, cold_caller);
+
+    // First verify inlineSingle inlines profile_cold #[inline] tiny leaves into non-cold callers only.
+    var single_m: Module = .{};
+    defer single_m.deinit(a);
+    var one_op = try makeHelper(a, "one_op", 1);
+    one_op.attrs.inlining = .hint;
+    one_op.attrs.cold = true;
+    one_op.profile_cold = true;
+    const one_op_id = try single_m.addFunction(a, one_op);
+    var sc_hot_b = try ssa.SsaBuilder.init(a, "sc_hot", &.{.u64}, .u64);
+    defer sc_hot_b.deinit();
+    sc_hot_b.switchToBlock(try sc_hot_b.createBlock());
+    try sc_hot_b.ret(try sc_hot_b.call(one_op_id, .u64, &.{try sc_hot_b.param(0)}));
+    var sc_hot = try sc_hot_b.finish();
+    sc_hot.profile_count = 500;
+    const sc_hot_id = try single_m.addFunction(a, sc_hot);
+    var sc_cold_b = try ssa.SsaBuilder.init(a, "sc_cold", &.{.u64}, .u64);
+    defer sc_cold_b.deinit();
+    sc_cold_b.switchToBlock(try sc_cold_b.createBlock());
+    try sc_cold_b.ret(try sc_cold_b.call(one_op_id, .u64, &.{try sc_cold_b.param(0)}));
+    var sc_cold = try sc_cold_b.finish();
+    sc_cold.attrs.cold = true;
+    sc_cold.profile_cold = true;
+    const sc_cold_id = try single_m.addFunction(a, sc_cold);
+    var single_arena = heap.ArenaAllocator.init(a);
+    defer single_arena.deinit();
+    const single_view = try inlineSingle(single_arena.allocator(), &single_m);
+    try t.expectEqual(
+        @as(usize, 0),
+        mem.countScalar(ssa.Op, single_view.functions.items[sc_hot_id].insts.items(.op), .call),
+    );
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, single_view.functions.items[sc_cold_id].insts.items(.op), .call),
+    );
+
+    // Also verify a cold caller calling a non-cold forwarder to a profile_cold identity helper keeps the call.
+    var fwd_m: Module = .{};
+    defer fwd_m.deinit(a);
+    var id_b = try ssa.SsaBuilder.init(a, "id_helper", &.{.u64}, .u64);
+    defer id_b.deinit();
+    id_b.switchToBlock(try id_b.createBlock());
+    try id_b.ret(try id_b.param(0));
+    var id_fn = try id_b.finish();
+    id_fn.attrs.inlining = .hint;
+    id_fn.attrs.cold = true;
+    id_fn.profile_cold = true;
+    const id_fn_id = try fwd_m.addFunction(a, id_fn);
+    var wrap_b = try ssa.SsaBuilder.init(a, "non_cold_forwarder", &.{.u64}, .u64);
+    defer wrap_b.deinit();
+    wrap_b.switchToBlock(try wrap_b.createBlock());
+    try wrap_b.ret(try wrap_b.call(id_fn_id, .u64, &.{try wrap_b.param(0)}));
+    var wrap_fn = try wrap_b.finish();
+    wrap_fn.attrs.inlining = .hint;
+    const wrap_fn_id = try fwd_m.addFunction(a, wrap_fn);
+    var fc_hot_b = try ssa.SsaBuilder.init(a, "fc_hot", &.{.u64}, .u64);
+    defer fc_hot_b.deinit();
+    fc_hot_b.switchToBlock(try fc_hot_b.createBlock());
+    try fc_hot_b.ret(try fc_hot_b.call(wrap_fn_id, .u64, &.{try fc_hot_b.param(0)}));
+    var fc_hot = try fc_hot_b.finish();
+    fc_hot.profile_count = 500;
+    const fc_hot_id = try fwd_m.addFunction(a, fc_hot);
+    var fc_cold_b = try ssa.SsaBuilder.init(a, "fc_cold", &.{.u64}, .u64);
+    defer fc_cold_b.deinit();
+    fc_cold_b.switchToBlock(try fc_cold_b.createBlock());
+    try fc_cold_b.ret(try fc_cold_b.call(wrap_fn_id, .u64, &.{try fc_cold_b.param(0)}));
+    var fc_cold = try fc_cold_b.finish();
+    fc_cold.attrs.cold = true;
+    fc_cold.profile_cold = true;
+    const fc_cold_id = try fwd_m.addFunction(a, fc_cold);
+    const fwd_view = try inlineSingle(single_arena.allocator(), &fwd_m);
+    try t.expectEqual(
+        @as(usize, 0),
+        mem.countScalar(ssa.Op, fwd_view.functions.items[fc_hot_id].insts.items(.op), .call),
+    );
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, fwd_view.functions.items[fc_cold_id].insts.items(.op), .call),
+    );
+
+    // Now verify inlineSmallFunctions inlines only hint_helper and tiny_helper into hot_caller.
+    try t.expectEqual(@as(u32, 2), try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
+    const hot_ops = m.functions.items[hot_id].insts.items(.op);
+    const hot_aux = m.functions.items[hot_id].insts.items(.aux);
+    var kept_cold_auto: usize = 0;
+    var kept_src_cold: usize = 0;
+    var hot_calls: usize = 0;
+    for (hot_ops, hot_aux) |op, target| {
+        if (op != .call) continue;
+        hot_calls += 1;
+        if (target == cold_auto_id) kept_cold_auto += 1;
+        if (target == src_cold_id) kept_src_cold += 1;
+    }
+    try t.expectEqual(@as(usize, 2), hot_calls);
+    try t.expectEqual(@as(usize, 1), kept_cold_auto);
+    try t.expectEqual(@as(usize, 1), kept_src_cold);
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[cold_id].insts.items(.op), .call));
 }
