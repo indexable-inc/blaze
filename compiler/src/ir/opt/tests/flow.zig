@@ -2,6 +2,7 @@
 const std = @import("std");
 const ssa = @import("../../ssa/mod.zig");
 const flow = @import("../flow.zig");
+const pass = @import("../pass.zig");
 const Random = std.Random;
 const heap = std.heap;
 const math = std.math;
@@ -309,7 +310,7 @@ test "random slot programs keep their answers, and most lose the last check" {
         var arena = heap.ArenaAllocator.init(a);
         defer arena.deinit();
         // Two reads of a length are one value first.
-        _ = try @import("../pass.zig").optimizePass(.release, a, f, arena.allocator(), &.{}, false, null);
+        _ = try pass.optimizePass(.release, a, f, arena.allocator(), &.{}, false, null);
         _ = try flow.run(a, f, arena.allocator(), false);
         try ssa.validateFunc(a, f, null);
         for (0..f.blocks.items.len) |at| {
@@ -1609,5 +1610,123 @@ test "flow proves umulh zero from transitive order upper bounds" {
         const ret_val = f.terminator(body).lhs;
         try t.expectEqual(safe, f.insts.items(.op)[ret_val] == .const_u64);
         if (safe) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+}
+
+test "flow eliminates lockstep loop phis at constant wrapping offset and keeps diverging phis" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { direct_lag, parallel_stride, mismatched_backedge };
+    for (std.enums.values(Mode)) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "lockstep", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const start = try b.param(0);
+        const n = try b.param(1);
+        const init_p = switch (mode) {
+            .direct_lag, .mismatched_backedge => try b.sub(start, try b.constU64(8)),
+            .parallel_stride => try b.add(start, try b.constU64(16)),
+        };
+        try b.writeVar(0, entry, start);
+        try b.writeVar(1, entry, init_p);
+        try b.writeVar(2, entry, try b.constU64(0));
+        try b.writeVar(3, entry, n);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const q = try b.readVar(0, head);
+        const p = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        const rem = try b.readVar(3, head);
+        try b.branch(try b.cmp(.cmp_ne, rem, try b.constU64(0)), body, exit);
+
+        b.switchToBlock(body);
+        const next_q = try b.add(q, try b.constU64(8));
+        const next_p = switch (mode) {
+            .direct_lag => q,
+            .parallel_stride => try b.add(p, try b.constU64(8)),
+            .mismatched_backedge => try b.add(p, try b.constU64(16)),
+        };
+        try b.writeVar(0, body, next_q);
+        try b.writeVar(1, body, next_p);
+        try b.writeVar(2, body, try b.add(acc, try b.add(p, q)));
+        try b.writeVar(3, body, try b.sub(rem, try b.constU64(1)));
+        try b.jump(head);
+
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        var scratch = heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const phis_before = mem.countScalar(ssa.Op, f.insts.items(.op), .phi);
+        _ = try flow.run(a, f, scratch.allocator(), true);
+        try ssa.validateFunc(a, f, null);
+        _ = try pass.optimizePass(.dev, a, f, scratch.allocator(), &.{}, false, null);
+        try ssa.validateFunc(a, f, null);
+        const phis_after = mem.countScalar(ssa.Op, f.insts.items(.op), .phi);
+        try t.expectEqual(
+            if (mode == .mismatched_backedge) phis_before else phis_before - 1,
+            phis_after,
+        );
+
+        for ([_][2]u64{ .{ 0, 0 }, .{ 100, 5 }, .{ math.maxInt(u64) - 4, 4 } }) |args| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const want = try (try vm.call(orig_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } })).bits();
+            const got = try (try vm.call(opt_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } })).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+
+    // Negative control: a narrowed `.u16` reinterpret on the initial value must NOT be treated as transparent.
+    {
+        var b = try ssa.SsaBuilder.init(a, "lockstep_u16_narrow", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const start = try b.param(0);
+        const n = try b.param(1);
+        const narrow = try b.reinterpret(start, .u16);
+        try b.writeVar(0, entry, start);
+        try b.writeVar(1, entry, try b.add(narrow, try b.constU64(1)));
+        try b.writeVar(2, entry, try b.constU64(0));
+        try b.writeVar(3, entry, n);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const q = try b.readVar(0, head);
+        const p = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        const rem = try b.readVar(3, head);
+        try b.branch(try b.cmp(.cmp_ne, rem, try b.constU64(0)), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(0, body, try b.add(q, try b.constU64(8)));
+        try b.writeVar(1, body, try b.add(p, try b.constU64(8)));
+        try b.writeVar(2, body, try b.add(acc, try b.add(p, q)));
+        try b.writeVar(3, body, try b.sub(rem, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        var scratch = heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const phis_before = mem.countScalar(ssa.Op, f.insts.items(.op), .phi);
+        _ = try flow.run(a, &f, scratch.allocator(), true);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(phis_before, mem.countScalar(ssa.Op, f.insts.items(.op), .phi));
     }
 }

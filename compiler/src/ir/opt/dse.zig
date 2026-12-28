@@ -66,7 +66,7 @@ fn mayAlias(a: Access, b: Access, f: *const Function, private: *const Private) b
 }
 
 const Window = struct {
-    pending: [8]Write = undefined,
+    pending: [16]Write = undefined,
     len: usize = 0,
     changed: bool = false,
 
@@ -148,9 +148,16 @@ const Window = struct {
             self.pending[k] = self.pending[self.len];
         }
         if (store) {
-            if (self.len == self.pending.len) self.len = 0;
-            self.pending[self.len] = .{ .addr = addr, .id = id, .value = inst.rhs };
-            self.len += 1;
+            if (self.len == self.pending.len) {
+                var oldest: usize = 0;
+                for (1..self.len) |idx| {
+                    if (self.pending[idx].id < self.pending[oldest].id) oldest = idx;
+                }
+                self.pending[oldest] = .{ .addr = addr, .id = id, .value = inst.rhs };
+            } else {
+                self.pending[self.len] = .{ .addr = addr, .id = id, .value = inst.rhs };
+                self.len += 1;
+            }
         }
     }
 };
@@ -970,5 +977,57 @@ test "DSE rejects narrow non-load forwarding, f32 reinterpretations, and enforce
             try testing.expectEqual(want, mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
             try testing.expectEqual(want, mem.countScalar(ssa.Op, f_pipe.insts.items(.op), .store64));
         }
+    }
+}
+
+test "DSE 16-entry window retains recent stores and evicts only the oldest entry" {
+    const a = testing.allocator;
+    // 9 and 16 disjoint stores fit in the window (first store killed on overwrite); 17 evicts the oldest.
+    for ([_]usize{ 9, 16, 17 }) |count| {
+        var b = try ssa.SsaBuilder.init(a, "dse_window", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const slot = try b.stackAlloc(@intCast(count * 8), 8);
+        for (0..count) |k| {
+            try b.store64(slot, try b.add(x, try b.constU64(k)), @intCast(k * 8));
+        }
+        // Overwrite slot[1] (second-oldest) before slot[0] (oldest) so a miss on an evicted slot[0]
+        // does not itself evict slot[1].
+        try b.store64(slot, x, 8);
+        try b.store64(slot, x, 0);
+        try b.ret(try b.load64(slot, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expect(run(&f, empty, &.{}));
+        try ssa.validateFunc(a, &f, null);
+        const killed = mem.countScalar(ssa.Op, f.insts.items(.op), .nop);
+        // For count <= 16, both slot[0] and slot[1] are killed; for 17, slot[0] was evicted so only slot[1] dies.
+        try testing.expectEqual(@as(usize, if (count <= 16) 2 else 1), killed);
+    }
+
+    // Swap-removal after a partial overlap followed by overflow still evicts the true oldest entry.
+    {
+        var b = try ssa.SsaBuilder.init(a, "dse_evict_after_swap", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const slot = try b.stackAlloc(18 * 8, 8);
+        try b.store64(slot, x, 0); // oldest (slot[0])
+        try b.store64(slot, x, 8); // slot[1]
+        for (2..16) |k| try b.store64(slot, x, @intCast(k * 8));
+        // Partial overlap on slot[1] removes slot[1] via swap-remove, leaving 15 entries + partial = 16.
+        try b.store8(slot, x, 9);
+        // 17th live entry evicts slot[0] (true oldest), keeping slot[2].
+        try b.store64(slot, x, 16 * 8);
+        try b.store64(slot, x, 2 * 8);
+        try b.store64(slot, x, 0);
+        try b.ret(try b.load64(slot, 16));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expect(run(&f, empty, &.{}));
+        try ssa.validateFunc(a, &f, null);
+        // slot[0] was evicted, slot[2] stayed in the window and was killed by its overwrite.
+        try testing.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, f.insts.items(.op), .nop));
     }
 }

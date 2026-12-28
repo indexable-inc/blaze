@@ -272,7 +272,8 @@ fn tryFoldMemFp(
     // Only need home-disjointness when `other_id` adds no non-constant dependency beyond `L`'s address.
     const distinct_other = c.f.insts.items(.op)[other_id] != .const_u64 and
         other_id != ssa_inst.lhs and
-        (selected.op != .ldr_index or (other_id != selected.lhs.id() and other_id != selected.rhs.id()));
+        (selected.op != .ldr_index or
+            (other_id != selected.lhs.id() and (selected.rhs == .zero or other_id != selected.rhs.id())));
     if (!distinct_other) {
         var end_fp = f_idx;
         while (machine.m.get(@intCast(end_fp)).fp.forward) {
@@ -292,19 +293,14 @@ fn tryFoldMemFp(
     };
     if (selected.op == .ldr_index) {
         const base = try c.regOr(selected.lhs.id(), .r10);
-        const index = try c.regOr(selected.rhs.id(), .r11);
-        const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
-        try floats.fpOpIndexed(
-            c,
-            single,
-            opcode,
-            target,
-            left,
-            base,
-            index,
-            scale,
-            machine.memDisp(inst_index, ssa_inst.rhs),
-        );
+        const disp = machine.memDisp(inst_index, ssa_inst.rhs);
+        if (selected.rhs == .zero) {
+            try floats.fpOpMem(c, single, opcode, target, left, base, disp);
+        } else {
+            const index = try c.regOr(selected.rhs.id(), .r11);
+            const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
+            try floats.fpOpIndexed(c, single, opcode, target, left, base, index, scale, disp);
+        }
     } else {
         const addr = try resolveLoadAddr(c, ssa_inst);
         try floats.fpOpMem(c, single, opcode, target, left, addr.base, addr.disp);
@@ -353,7 +349,8 @@ fn tryFoldMemAlu(
     // Skip when the other operand is a constant (which folds directly as an immediate).
     if (c.loc[other_id].tag == .remat or c.f.insts.items(.op)[other_id] == .const_u64) return false;
     const same_dep = other_id == ssa_inst.lhs or
-        (selected.op == .ldr_index and (other_id == selected.lhs.id() or other_id == selected.rhs.id()));
+        (selected.op == .ldr_index and
+            (other_id == selected.lhs.id() or (selected.rhs != .zero and other_id == selected.rhs.id())));
     if (same_dep and locEq(c.loc[inst_index], c.loc[u_idx])) return false;
 
     const base_gp: ?Reg = if (selected.op == .ldr_index)
@@ -362,7 +359,9 @@ fn tryFoldMemAlu(
         reg(c.loc[ssa_inst.lhs])
     else
         null;
-    const index_gp: ?Reg = if (selected.op == .ldr_index and isGpReg(c.loc[selected.rhs.id()]))
+    const index_gp: ?Reg = if (selected.op == .ldr_index and
+        selected.rhs != .zero and
+        isGpReg(c.loc[selected.rhs.id()]))
         reg(c.loc[selected.rhs.id()])
     else
         null;
@@ -377,19 +376,33 @@ fn tryFoldMemAlu(
     try c.read(other_id, target);
     if (selected.op == .ldr_index) {
         const base = try c.regOr(selected.lhs.id(), .r10);
-        const index = try c.regOr(selected.rhs.id(), .r11);
-        const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
-        switch (u_row.op) {
-            inline .add, .sub, .and_, .orr, .eor => |op| try @field(enc, aluPrefix(op) ++ "Indexed64")(
-                c.b,
-                c.a,
-                target,
-                base,
-                index,
-                scale,
-                machine.memDisp(inst_index, ssa_inst.rhs),
-            ),
-            else => unreachable,
+        const disp = machine.memDisp(inst_index, ssa_inst.rhs);
+        if (selected.rhs == .zero) {
+            switch (u_row.op) {
+                inline .add, .sub, .and_, .orr, .eor => |op| try @field(enc, aluPrefix(op) ++ "Base64")(
+                    c.b,
+                    c.a,
+                    target,
+                    base,
+                    disp,
+                ),
+                else => unreachable,
+            }
+        } else {
+            const index = try c.regOr(selected.rhs.id(), .r11);
+            const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
+            switch (u_row.op) {
+                inline .add, .sub, .and_, .orr, .eor => |op| try @field(enc, aluPrefix(op) ++ "Indexed64")(
+                    c.b,
+                    c.a,
+                    target,
+                    base,
+                    index,
+                    scale,
+                    disp,
+                ),
+                else => unreachable,
+            }
         }
     } else {
         const addr = try resolveLoadAddr(c, ssa_inst);
@@ -463,13 +476,14 @@ fn matchMemCmp(
         c.f.insts.items(.op)[u_idx + 1] == .branch and
         c.f.insts.items(.lhs)[u_idx + 1] == u_idx)
         .branch
-    else if (u_op == .expand)
+    else if (u_op == .expand and machine.flagSelectUses(u_idx) == 0)
         .value
     else
         return null;
 
     const same_dep = other_id == ssa_inst.lhs or
-        (selected.op == .ldr_index and (other_id == selected.lhs.id() or other_id == selected.rhs.id()));
+        (selected.op == .ldr_index and
+            (other_id == selected.lhs.id() or (selected.rhs != .zero and other_id == selected.rhs.id())));
     if (mode == .value and same_dep and locEq(c.loc[inst_index], c.loc[u_idx])) return null;
     if (mode == .select or mode == .carry) {
         const user_idx = u_idx + 1;
@@ -485,7 +499,8 @@ fn matchMemCmp(
                 if (c.f.insts.items(.op)[v] != .const_u64 and
                     v != other_id and
                     v != ssa_inst.lhs and
-                    (selected.op != .ldr_index or (v != selected.lhs.id() and v != selected.rhs.id())))
+                    (selected.op != .ldr_index or
+                        (v != selected.lhs.id() and (selected.rhs == .zero or v != selected.rhs.id()))))
                 {
                     break :blk true;
                 }
@@ -510,9 +525,17 @@ fn emitMemCmpOperand(
     const other_reg = try c.regOr(other_id, .rax);
     if (selected.op == .ldr_index) {
         const base = try c.regOr(selected.lhs.id(), .r10);
+        const disp = machine.memDisp(inst_index, ssa_inst.rhs);
+        if (selected.rhs == .zero) {
+            if (is_rhs) {
+                try enc.cmpBase64(c.b, c.a, other_reg, base, disp);
+            } else {
+                try enc.cmpMemBase64(c.b, c.a, base, disp, other_reg);
+            }
+            return;
+        }
         const index = try c.regOr(selected.rhs.id(), .r11);
         const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
-        const disp = machine.memDisp(inst_index, ssa_inst.rhs);
         if (is_rhs) {
             try enc.cmpIndexed64(c.b, c.a, other_reg, base, index, scale, disp);
         } else {
@@ -527,6 +550,11 @@ fn emitMemCmpOperand(
         try enc.cmpMemBase64(c.b, c.a, addr.base, addr.disp, other_reg);
     }
 }
+
+const FlagCond = struct {
+    cc: Cond,
+    uses: u8 = 1,
+};
 
 /// Folds a single-use `load64` directly into an adjacent integer comparison (`cmp reg, [mem]` or `cmp [mem], reg`),
 /// including fused `cmp + branch`, fused `cmp + select`, and standalone boolean `cmp`.
@@ -686,8 +714,22 @@ const Selected = struct {
     three_way: []ThreeWay = &.{},
     /// Flag-producing comparison (`.cmp_flags`) or flag-consuming carry increment/decrement (`adc`/`sbb`).
     flag_carry: []FlagCarry = &.{},
+    /// Number of `.flag_select` consumers fed by the comparison at index `i`.
+    flag_select_uses: []u8 = &.{},
     /// Selected hardware-flag overflow group keyed at the group's first SSA row.
     overflow: []OverflowPlan = &.{},
+
+    fn flagSelectUses(self: *const Selected, i: usize) u8 {
+        return if (i < self.flag_select_uses.len) self.flag_select_uses[i] else 0;
+    }
+
+    fn setFlagSelectUses(self: *Selected, a: Allocator, i: usize, count: u8) !void {
+        if (self.flag_select_uses.len == 0) {
+            self.flag_select_uses = try a.alloc(u8, self.m.rows.len);
+            @memset(self.flag_select_uses, 0);
+        }
+        self.flag_select_uses[i] = count;
+    }
 
     fn dispAt(self: *const Selected, i: usize) ?i32 {
         return if (i < self.disp.len) self.disp[i] else null;
@@ -803,8 +845,36 @@ fn emitIndexedMem(c: *Lower, i: usize, x: ssa.Inst, row: mir.Inst, disp: i32) Co
     const b = c.b;
     const a = c.a;
     const store = row.op == .str_index;
-    const scale: enc.Scale = @fromBackingInt(@intCast(row.shift.amount));
     const base = try c.regOr(row.lhs.id(), .r10);
+    if (row.rhs == .zero) {
+        if (store and try tryStoreImmBase(c, x.op, x.rhs, base, disp)) return .rax;
+        if (store and (x.op == .store32 or (x.op == .store64 and c.f.insts.items(.ty)[x.rhs] != .f32))) {
+            if (floats.xmmHome(c.loc[x.rhs])) |src| {
+                try floats.storeXmmMem(c, src, base, disp, x.op == .store32);
+                return .rax;
+            }
+        }
+        const direct_load = isGpReg(c.loc[i]) and (x.ty != .u16 or x.op == .load8 or x.op == .load16);
+        const target: Reg = if (store)
+            try c.regOr(x.rhs, .rax)
+        else if (direct_load)
+            reg(c.loc[i])
+        else
+            .rax;
+        switch (x.op) {
+            .load8 => try enc.loadBase8Z(b, a, target, base, disp),
+            .load16 => try enc.loadBase16(b, a, target, base, disp),
+            .load32 => try enc.loadBase32(b, a, target, base, disp),
+            .load64 => try enc.loadBase64(b, a, target, base, disp),
+            .store8 => try enc.storeBase8(b, a, target, base, disp),
+            .store16 => try enc.storeBase16(b, a, target, base, disp),
+            .store32 => try enc.storeBase32(b, a, target, base, disp),
+            .store64 => try enc.storeBase64(b, a, target, base, disp),
+            else => return error.UnsupportedOp,
+        }
+        return target;
+    }
+    const scale: enc.Scale = @fromBackingInt(@intCast(row.shift.amount));
     const index = try c.regOr(row.rhs.id(), .r11);
     if (store and try tryStoreImmIndexed(c, x.op, x.rhs, base, index, scale, disp)) return .rax;
     if (store and (x.op == .store32 or (x.op == .store64 and c.f.insts.items(.ty)[x.rhs] != .f32))) {
@@ -979,21 +1049,181 @@ fn tryFoldAddr(c: *const Lower, sel: *Selected, i: u32, u: u32) !bool {
             }
         }
     }
-    // 3. Indexed memory access (`load`/`store` from `add`/`gep`/3-op LEA).
+    // 3. Indexed or signed-displacement memory access (`load`/`store` from `add`/`gep`/3-op LEA/`add base imm32`).
     if (isNativeMem(inst_ops[u]) and lhs[u] == i and (!inst_ops[u].isStore() or rhs[u] != i)) {
         const off = if (inst_ops[u].isStore()) aux[u] else rhs[u];
         if (off > math.maxInt(i32)) return false;
-        const addr = extractAddr(c, sel, i) orelse return false;
-        const total = math.cast(i32, @as(i64, addr.disp) + @as(i64, off)) orelse return false;
-        if (survive(c, m, .{ addr.base, addr.idx }, i, u)) {
-            const mem_op: mir.Op = if (inst_ops[u].isStore()) .str_index else .ldr_index;
-            m.set(i, .{ .op = .folded });
-            m.set(u, .{ .op = mem_op, .lhs = .of(addr.base), .rhs = .of(addr.idx), .shift = addr.shift });
-            if (addr.has_disp) try sel.setDisp(c.tmp, u, total);
-            return true;
+        if (extractAddr(c, sel, i)) |addr| {
+            const total = math.cast(i32, @as(i64, addr.disp) + @as(i64, off)) orelse return false;
+            if (survive(c, m, .{ addr.base, addr.idx }, i, u)) {
+                const mem_op: mir.Op = if (inst_ops[u].isStore()) .str_index else .ldr_index;
+                m.set(i, .{ .op = .folded });
+                m.set(u, .{ .op = mem_op, .lhs = .of(addr.base), .rhs = .of(addr.idx), .shift = addr.shift });
+                if (addr.has_disp) try sel.setDisp(c.tmp, u, total);
+                return true;
+            }
+            return false;
+        }
+        if (m.op(i) == .add and m.get(i).shift.amount == 0 and sel.dispAt(i) == null and sel.narrow32At(i) == null) {
+            if (addImmParts(f, i)) |parts| {
+                if (c.loc[parts.base].tag != .remat and c.loc[parts.base].tag != .stack_obj) {
+                    const total = math.cast(i32, @as(i64, parts.disp) + @as(i64, off)) orelse return false;
+                    if (survive(c, m, .{ parts.base, parts.base }, i, u)) {
+                        const mem_op: mir.Op = if (inst_ops[u].isStore()) .str_index else .ldr_index;
+                        m.set(i, .{ .op = .folded });
+                        m.set(u, .{ .op = mem_op, .lhs = .of(parts.base), .rhs = .zero });
+                        try sel.setDisp(c.tmp, u, total);
+                        return true;
+                    }
+                }
+            }
         }
     }
     return false;
+}
+
+/// Folds a 2-use address computation (`base + idx*scale [+ disp]` or `base + imm32`) directly into both
+/// same-block native load/store users (e.g. swap/partition `load(left); ...; store(left)`), eliminating `lea`.
+fn foldDualMemAddr(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
+    const start = block.inst_start + 1;
+    if (block.inst_end <= start) return;
+    const len = block.inst_end - start;
+    const DualUsers = struct { u0: u32 = ssa.NONE, u1: u32 = ssa.NONE, count: u8 = 0 };
+    const table = try c.tmp.alloc(DualUsers, len);
+    @memset(table, .{});
+
+    const f = c.f;
+    const inst_ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    // Single O(N) scan collecting native load/store users for every 2-use address in `block`.
+    var u = start;
+    while (u < block.inst_end) : (u += 1) {
+        const uop = inst_ops[u];
+        if (!isNativeMem(uop)) continue;
+        const addr_id = lhs[u];
+        if (addr_id < start or addr_id >= u or c.use_count[addr_id] != 2) continue;
+        const slot = &table[addr_id - start];
+        if ((uop.isStore() and rhs[u] == addr_id) or sel.m.op(u) != .expand or
+            (c.counts.len != 0 and c.counts[u] != .ordinary))
+        {
+            slot.count = 3;
+            continue;
+        }
+        if (slot.count == 0) {
+            slot.u0 = u;
+            slot.count = 1;
+        } else if (slot.count == 1) {
+            slot.u1 = u;
+            slot.count = 2;
+        } else {
+            slot.count = 3;
+        }
+    }
+
+    var i = start;
+    while (i < block.inst_end) : (i += 1) {
+        const slot = table[i - start];
+        if (slot.count != 2) continue;
+        try tryFoldDualAddrCandidate(c, sel, i, .{ slot.u0, slot.u1 });
+    }
+}
+
+fn tryFoldDualAddrCandidate(c: *const Lower, sel: *Selected, i: u32, users: [2]u32) !void {
+    const f = c.f;
+    const m = &sel.m;
+    const inst_ops = f.insts.items(.op);
+    const rhs = f.insts.items(.rhs);
+    const aux = f.insts.items(.aux);
+    if (c.counts.len != 0 and c.counts[i] != .ordinary) return;
+    if (m.op(i) == .folded) return;
+    const idx_addr = extractAddr(c, sel, i);
+    const imm_addr = if (idx_addr == null and
+        m.op(i) == .add and
+        m.get(i).shift.amount == 0 and
+        sel.dispAt(i) == null and
+        sel.narrow32At(i) == null)
+        addImmParts(f, i)
+    else
+        null;
+    if (idx_addr == null and imm_addr == null) return;
+    if (imm_addr) |parts| {
+        if (c.loc[parts.base].tag == .remat or c.loc[parts.base].tag == .stack_obj) return;
+    }
+    var disps: [2]i32 = undefined;
+    const base_disp: i64 = if (idx_addr) |a| a.disp else imm_addr.?.disp;
+    for (users, 0..) |uid, k| {
+        if (m.op(uid) != .expand) return;
+        const off = if (inst_ops[uid].isStore()) aux[uid] else rhs[uid];
+        if (off > math.maxInt(i32)) return;
+        disps[k] = math.cast(i32, base_disp + @as(i64, off)) orelse return;
+    }
+    const vals: [2]u32 = if (idx_addr) |a| .{ a.base, a.idx } else .{ imm_addr.?.base, imm_addr.?.base };
+    if (!survive(c, m, vals, i, users[1])) return;
+    m.set(i, .{ .op = .folded });
+    for (users, disps) |uid, total| {
+        const mem_op: mir.Op = if (inst_ops[uid].isStore()) .str_index else .ldr_index;
+        if (idx_addr) |a| {
+            m.set(uid, .{ .op = mem_op, .lhs = .of(a.base), .rhs = .of(a.idx), .shift = a.shift });
+            if (a.has_disp) try sel.setDisp(c.tmp, uid, total);
+        } else {
+            m.set(uid, .{ .op = mem_op, .lhs = .of(imm_addr.?.base), .rhs = .zero });
+            try sel.setDisp(c.tmp, uid, total);
+        }
+    }
+}
+
+/// Fuses a multi-use integer comparison with same-block `select` consumers across flag-preserving ops.
+/// When all uses of `cmp` are those selects, emits `.cmp_flags` (no `mov $0; setcc`); otherwise leaves
+/// the boolean `cmp` intact (since `mov $0; setcc` preserves RFLAGS) and feeds `.flag_select` directly.
+fn selectMultiCmpSelect(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
+    const f = c.f;
+    const m = &sel.m;
+    const inst_ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    const aux = f.insts.items(.aux);
+    const tys = f.insts.items(.ty);
+    var i = block.inst_start + 1;
+    while (i < block.inst_end) : (i += 1) {
+        if (m.op(i) != .expand or sel.testAndAt(i) != null) continue;
+        if (condition(inst_ops[i]) == null or tys[lhs[i]] == .u16) continue;
+        if (c.use_count[i] < 2) continue;
+        if (c.counts.len != 0 and c.counts[i] != .ordinary) continue;
+        if (regalloc.Save.atInst(c.call_saves, i).len != 0) continue;
+        var users: [4]u32 = undefined;
+        var found: usize = 0;
+        var u = i + 1;
+        while (u < block.inst_end) : (u += 1) {
+            if (regalloc.Save.atInst(c.call_saves, u).len != 0) break;
+            if (inst_ops[u] == .select and
+                lhs[u] == i and
+                rhs[u] != i and
+                aux[u] != i and
+                m.op(u) == .expand and
+                tys[u] != .u16 and
+                !tys[u].isFloat() and
+                (c.counts.len == 0 or c.counts[u] == .ordinary))
+            {
+                if (found < users.len) {
+                    users[found] = u;
+                    found += 1;
+                } else break;
+                if (found == c.use_count[i]) break;
+                continue;
+            }
+            if (!preservesFlags(c, sel, u)) break;
+        }
+        if (found == 0) continue;
+        if (found == c.use_count[i]) {
+            m.set(i, .{ .op = .cmp_flags });
+            try sel.setFlagCarry(c.tmp, i, .{ .cmp_kind = .cmp_ab });
+        }
+        try sel.setFlagSelectUses(c.tmp, i, @intCast(found));
+        for (users[0..found]) |uid| {
+            m.set(uid, .{ .op = .flag_select, .lhs = .of(i) });
+        }
+    }
 }
 
 /// Ops safe to cross when sinking a `load8/16/32` into its single-use `shl`+`asr` consumer.
@@ -1063,7 +1293,7 @@ fn tryFoldLoadSext(c: *const Lower, sel: *Selected, i: u32, u: u32, block_end: u
     if (tys[i] == .u16 and op == .load32) return false;
     if (rhs[i] > math.maxInt(i32)) return false;
     const l_row = m.get(i);
-    if (l_row.op != .expand and l_row.op != .ldr_index) return false;
+    if (l_row.op != .expand and (l_row.op != .ldr_index or l_row.rhs == .zero)) return false;
     if (inst_ops[u] != .shl or m.op(u) != .expand or tys[u].byteWidth() != 8) return false;
     if (lhs[u] != i or rhs[u] == i or inst_ops[rhs[u]] != .const_u64) return false;
     if (c.use_count[u] != 1) return false;
@@ -1575,7 +1805,8 @@ fn preservesFlags(c: *const Lower, sel: *const Selected, g: u32) bool {
             if (x.ty == .u16 or x.ty.isFloat() or floats.xmmHome(loc[g]) != null) break :blk false;
             const row = m.get(g);
             if (row.op == .ldr_index) {
-                break :blk loc[row.lhs.id()].tag != .remat and loc[row.rhs.id()].tag != .remat;
+                break :blk loc[row.lhs.id()].tag != .remat and
+                    (row.rhs == .zero or loc[row.rhs.id()].tag != .remat);
             }
             break :blk row.op == .expand and x.rhs <= math.maxInt(i32) and loc[x.lhs].tag != .remat;
         },
@@ -1584,7 +1815,8 @@ fn preservesFlags(c: *const Lower, sel: *const Selected, g: u32) bool {
             if (loc[x.rhs].tag == .remat) break :blk false;
             const row = m.get(g);
             if (row.op == .str_index) {
-                break :blk loc[row.lhs.id()].tag != .remat and loc[row.rhs.id()].tag != .remat;
+                break :blk loc[row.lhs.id()].tag != .remat and
+                    (row.rhs == .zero or loc[row.rhs.id()].tag != .remat);
             }
             break :blk row.op == .expand and x.aux <= math.maxInt(i32) and loc[x.lhs].tag != .remat;
         },
@@ -2059,8 +2291,10 @@ fn selectScalar(c: *const Lower) !Selected {
             if (try tryFoldAddr(c, &sel, i, u)) continue;
             _ = try tryFoldNarrow32(c, &sel, i, u);
         }
+        try foldDualMemAddr(c, &sel, block);
         try selectThreeWay(c, &sel, block);
         try selectFlagCarry(c, &sel, block);
+        try selectMultiCmpSelect(c, &sel, block);
         // Chain adjacent same-bank FP ops through xmm0 when the producer has no other uses.
         // Keep register-coalesced chains directly in their shared register (avoids an xmm0 detour),
         // while allowing spilled intermediates sharing a reused spill slot to forward through xmm0.
@@ -2241,12 +2475,13 @@ fn emitAlu(
     }
     var lhs = row.lhs.id();
     var rhs = row.rhs.id();
-    if (narrow32 and row.op == .sub and c.f.insts.items(.op)[lhs] == .const_u64 and
-        (c.f.constValueAt(lhs) & 0xffff_ffff) == 0 and c.loc[rhs].tag != .stack_obj)
+    if (row.op == .sub and c.f.insts.items(.op)[lhs] == .const_u64 and
+        c.loc[rhs].tag != .stack_obj and
+        (if (narrow32) (c.f.constValueAt(lhs) & 0xffff_ffff) == 0 else direct and c.f.constValueAt(lhs) == 0))
     {
         const target: Reg = if (isGpReg(dst)) reg(dst) else .rax;
         try c.read(rhs, target);
-        try enc.neg32(c.b, c.a, target);
+        if (narrow32) try enc.neg32(c.b, c.a, target) else try enc.neg64(c.b, c.a, target);
         return target;
     }
     const commutative = row.op != .sub;
@@ -2452,7 +2687,8 @@ fn emitFlagCompare(c: *Lower, x: ssa.Inst, kind: @FieldType(Selected.FlagCarry, 
     const a = c.a;
     switch (kind) {
         .cmp_ab => {
-            const narrow32 = inLow32(c.f, x.lhs) and inLow32(c.f, x.rhs);
+            const narrow32 = (x.op == .cmp_eq or x.op == .cmp_ne or x.op == .cmp_ult or x.op == .cmp_ule) and
+                inLow32(c.f, x.lhs) and inLow32(c.f, x.rhs);
             const rhs_imm: ?i32 = if (narrow32) immU32(c.f, x.rhs) else imm32(c.f, x.rhs);
             if (rhs_imm) |v| {
                 const l = try c.regOr(x.lhs, .rax);
@@ -3228,7 +3464,7 @@ fn emitConstDiv(c: *Lower, dst: Loc, x: ssa.Inst) CodegenError!?Reg {
 
 /// Lowers remaining scalar integer ops; writes directly into `c.loc[i]` in native mode when safe,
 /// otherwise stages through scratch registers (`rax`/`r10`/`r11`) and returns the result register.
-fn instruction(c: *Lower, machine: *const Selected, i: usize, x: ssa.Inst) CodegenError!Reg {
+fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
     const a = c.a;
     const b = c.b;
     switch (x.op) {
@@ -3289,14 +3525,6 @@ fn instruction(c: *Lower, machine: *const Selected, i: usize, x: ssa.Inst) Codeg
             try enc.addReg64(b, a, .rax, idx);
             try enc.leaIndexed64(b, a, target, base, .rax, .x1, 0);
         }
-        return target;
-    }
-    if (condition(x.op) != null and !c.strict) {
-        const cc = try emitCompare(c, machine, i, x);
-        const target: Reg = if (dst.tag == .reg and x.ty != .u16) reg(dst) else .rax;
-        // Zero `target` without touching RFLAGS so `setcc` produces a branchless 64-bit 0/1.
-        try enc.movImm32(b, a, target, 0);
-        try enc.setccReg(b, a, cc, target);
         return target;
     }
     try c.read(x.lhs, .rax);
@@ -5260,7 +5488,7 @@ const Lower = struct {
             lowering.loc = if (pre_prologue) lowering.shrink_wrap.?.fast_locs else lowering.real_loc;
             lowering.ymm_dirty = if (lowering.block_ymm_dirty.len != 0) lowering.block_ymm_dirty[block_id] else false;
             var fused: ?Cond = null;
-            var flag_cond: ?Cond = null;
+            var flag_cond: ?FlagCond = null;
             var held: mir.VReg = .zero;
             var skip: u8 = 0;
             for (blk.inst_start..blk.inst_end) |inst_index| {
@@ -5445,7 +5673,7 @@ const Lower = struct {
         inst_index: usize,
         ssa_inst: ssa.Inst,
         fused: *?Cond,
-        flag_cond: *?Cond,
+        flag_cond: *?FlagCond,
         held: *mir.VReg,
         skip: *u8,
     ) CodegenError!void {
@@ -5512,7 +5740,11 @@ const Lower = struct {
         {
             const next_inst = lowering.f.insts.get(inst_index + 1);
             const want_ty: ssa.IrType = if (ssa_inst.op == .load32) .f32 else .f64;
-            if (next_inst.op == .reinterpret and next_inst.lhs == inst_index and next_inst.ty == want_ty) {
+            if (ssa_inst.ty != .u16 and
+                next_inst.op == .reinterpret and
+                next_inst.lhs == inst_index and
+                next_inst.ty == want_ty)
+            {
                 if (try tryFoldMemFp(lowering, machine, inst_end, inst_index, ssa_inst, selected, want_ty, held)) {
                     skip.* = 2;
                     return;
@@ -5520,17 +5752,14 @@ const Lower = struct {
                 if (floats.xmmHome(lowering.loc[inst_index + 1])) |dst_xmm| {
                     if (selected.op == .ldr_index) {
                         const base = try lowering.regOr(selected.lhs.id(), .r10);
-                        const index = try lowering.regOr(selected.rhs.id(), .r11);
-                        const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
-                        try floats.loadXmmIndexed(
-                            lowering,
-                            dst_xmm,
-                            base,
-                            index,
-                            scale,
-                            machine.memDisp(inst_index, ssa_inst.rhs),
-                            want_ty == .f32,
-                        );
+                        const disp = machine.memDisp(inst_index, ssa_inst.rhs);
+                        if (selected.rhs == .zero) {
+                            try floats.loadXmmMem(lowering, dst_xmm, base, disp, want_ty == .f32);
+                        } else {
+                            const index = try lowering.regOr(selected.rhs.id(), .r11);
+                            const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
+                            try floats.loadXmmIndexed(lowering, dst_xmm, base, index, scale, disp, want_ty == .f32);
+                        }
                     } else {
                         try loadFloatMem(lowering, ssa_inst, dst_xmm, want_ty == .f32);
                     }
@@ -5612,6 +5841,10 @@ const Lower = struct {
             return;
         } else if (selected.op == .cmp_flags) {
             try emitFlagCompare(lowering, ssa_inst, machine.flagCarryAt(inst_index).cmp_kind);
+            if (condition(ssa_inst.op)) |cc| {
+                const uses = machine.flagSelectUses(inst_index);
+                if (uses != 0) flag_cond.* = .{ .cc = cc, .uses = uses };
+            }
             return;
         } else if (machine.threeWayAt(inst_index).kind != .none) {
             result = try emitThreeWay(lowering, selected, machine.threeWayAt(inst_index), lowering.loc[inst_index]);
@@ -5621,18 +5854,23 @@ const Lower = struct {
         } else if (selected.op == .adds_flags or selected.op == .subs_flags or selected.op == .signed_value) {
             const ovf = machine.overflowAt(inst_index).?;
             try emitOverflow(lowering, ovf);
-            if (!ovf.materialize) flag_cond.* = ovf.cc;
+            if (!ovf.materialize) flag_cond.* = .{ .cc = ovf.cc, .uses = 1 };
             skip.* = @intCast(ovf.last - inst_index);
             return;
         } else if (selected.op == .flag_branch) {
             assert(flag_cond.* != null);
-            fused.* = flag_cond.*.?;
+            const fc = &flag_cond.*.?;
+            assert(fc.uses == 1);
+            fused.* = fc.cc;
             flag_cond.* = null;
             return lowering.emitControl(block_id, inst_index, ssa_inst, fused);
         } else if (selected.op == .flag_select) {
             assert(flag_cond.* != null);
-            const cc = flag_cond.*.?;
-            flag_cond.* = null;
+            const fc = &flag_cond.*.?;
+            assert(fc.uses > 0);
+            const cc = fc.cc;
+            fc.uses -= 1;
+            if (fc.uses == 0) flag_cond.* = null;
             result = try emitCmov(
                 lowering,
                 cc,
@@ -5778,7 +6016,20 @@ const Lower = struct {
             .call, .call_indirect, .syscall, .vector => {
                 if (!try lowering.emitCall(inst_index, ssa_inst, null, 0)) return;
             },
-            else => result = try instruction(lowering, machine, inst_index, ssa_inst),
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (!lowering.strict) {
+                const cc = try emitCompare(lowering, machine, inst_index, ssa_inst);
+                const dst = lowering.loc[inst_index];
+                const cmp_dst_reg: Reg = if (dst.tag == .reg and ssa_inst.ty != .u16) reg(dst) else .rax;
+                // Zero `cmp_dst_reg` without touching RFLAGS so `setcc` produces 0/1 and preserves flags.
+                try enc.movImm32(machine_code, a, cmp_dst_reg, 0);
+                try enc.setccReg(machine_code, a, cc, cmp_dst_reg);
+                const uses = machine.flagSelectUses(inst_index);
+                if (uses != 0) flag_cond.* = .{ .cc = cc, .uses = uses };
+                result = cmp_dst_reg;
+            } else {
+                result = try instruction(lowering, inst_index, ssa_inst);
+            },
+            else => result = try instruction(lowering, inst_index, ssa_inst),
         }
         if (ssa_inst.op.producesValue()) {
             if (ssa_inst.ty == .u16 and result == .rax) try scalar.narrow(lowering);
