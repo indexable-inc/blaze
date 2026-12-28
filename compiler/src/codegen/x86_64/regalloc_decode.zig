@@ -691,7 +691,7 @@ fn instruction(r: *Reader) ?Step {
         0xe9 => return if (prefix == .none and r.rex == null) .{ .kind = .jump, .target = r.branch(i32) } else null,
         0xe8 => return if (prefix == .none and r.rex == null) .{ .kind = .call, .target = r.branch(i32) } else null,
         0x70...0x7f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i8) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i8) }
         else
             null,
         0x62 => return if (prefix != .none or r.rex != null) null else decodeEvex(r),
@@ -727,6 +727,8 @@ fn instruction(r: *Reader) ?Step {
         0x83,
         0xc1,
         0xc6,
+        0x28,
+        0x80,
         0xc7,
         0xd3,
         0xf7,
@@ -869,6 +871,11 @@ fn instruction(r: *Reader) ?Step {
             .flags_in = true,
             .flags_out = true,
         },
+        0x28 => {
+            if (prefix != .none or r.wide or reg == SP) return null;
+            if (r.rex == null and (m.rm >= 4 or m.reg >= 4)) return null;
+            return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .order = .arith, .flags_out = true };
+        },
         0x29 => return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .order = .arith, .flags_out = true },
         0x31 => {
             if (rm == reg and width >= 4) return .{ .kind = .imm, .rd = rm, .imm = 0, .flags_out = true };
@@ -884,6 +891,12 @@ fn instruction(r: *Reader) ?Step {
             if (prefix != .none or reg == SP) return null;
             _ = if (op == 0x6b) @as(i64, r.int(i8)) else r.int(i32);
             return .{ .kind = .op, .rd = reg, .b = rm, .order = .arith, .flags_clobber = true };
+        },
+        0x80 => {
+            if (prefix != .none or r.wide or (m.reg & 7) != 3) return null;
+            if (r.rex == null and m.rm >= 4) return null;
+            _ = r.byte();
+            return .{ .kind = .op, .rd = rm, .a = rm, .flags_in = true, .flags_out = true };
         },
         0x81, 0x83 => {
             if (prefix != .none) return null;
@@ -929,7 +942,15 @@ fn instruction(r: *Reader) ?Step {
             if (m.reg == 3) return .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true };
             if (!r.wide) return null;
             return switch (m.reg & 7) {
-                4, 5 => .{ .kind = .op, .rd = RAX, .rd2 = RDX, .a = RAX, .b = rm, .flags_clobber = true },
+                4, 5 => .{
+                    .kind = .op,
+                    .rd = RAX,
+                    .rd2 = RDX,
+                    .a = RAX,
+                    .b = rm,
+                    .flags_out = true,
+                    .flags_ovf_only = true,
+                },
                 6, 7 => .{
                     .kind = .op,
                     .rd = RAX,
@@ -1008,7 +1029,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             else => null,
         } else null,
         0x80...0x8f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i32) }
         else
             null,
         // BSWAP r32 / r64 for all GPRs except RSP.
@@ -1050,17 +1071,32 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x40...0x4f => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .b = gpr(m.reg), .order = .choose, .flags_in = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.rm),
+                .b = gpr(m.reg),
+                .order = .choose,
+                .flags_in = true,
+                .flags_need_all = (op & 0x0f) > 3,
+            },
         0x90...0x9f => {
             if (m.rm == NO) return null;
             const to = low8(r, m.rm);
             if (to == 4) return null;
-            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true };
+            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true, .flags_need_all = (op & 0x0f) > 3 };
         },
         0xaf => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_clobber = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.reg),
+                .b = gpr(m.rm),
+                .flags_out = true,
+                .flags_ovf_only = true,
+            },
         0xb6, 0xb7 => {
             const byte = op == 0xb6;
             if (m.rm == NO) return m.load(gpr(m.reg), if (byte) 1 else 2);
@@ -2872,8 +2908,28 @@ test "x86 decode handles BMI1 blsr/blsmsk/blsi, BMI2 bzhi, and adc/sbb while rej
     );
     const s_sbb0 = (Decoder{ .code = "\x49\x83\xdc\x00" }).decode(0).?;
     try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 12, .a = 12, .flags_in = true, .flags_out = true }, s_sbb0);
+    // `sbb al, 0`, `sbb dil, 0`, `sbb r11b, 0`, `sub al, cl`, `sub dil, r11b`
+    const s_sbb8_al = (Decoder{ .code = "\x80\xd8\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 3, .rd = 0, .a = 0, .flags_in = true, .flags_out = true }, s_sbb8_al);
+    const s_sbb8_dil = (Decoder{ .code = "\x40\x80\xdf\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 7, .a = 7, .flags_in = true, .flags_out = true }, s_sbb8_dil);
+    const s_sbb8_r11 = (Decoder{ .code = "\x41\x80\xdb\x00" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 4, .rd = 11, .a = 11, .flags_in = true, .flags_out = true },
+        s_sbb8_r11,
+    );
+    const s_sub8_ac = (Decoder{ .code = "\x28\xc8" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 2, .rd = 0, .a = 0, .b = 1, .order = .arith, .flags_out = true },
+        s_sub8_ac,
+    );
+    const s_sub8_dr11 = (Decoder{ .code = "\x44\x28\xdf" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 3, .rd = 7, .a = 7, .b = 11, .order = .arith, .flags_out = true },
+        s_sub8_dr11,
+    );
     // Reject invalid BMI encodings: R'=0 (r_bit=1) on F3, bad ext /0 or /4 on F3, L=1, dst=rsp, and 66-prefixed
-    // adc/sbb.
+    // adc/sbb or invalid 8-bit sub/sbb encodings.
     for ([_][]const u8{
         "\xc4\x62\xf8\xf3\xcf", // blsr with R=1
         "\xc4\xe2\xf8\xf3\xc7", // F3 /0
@@ -2884,5 +2940,12 @@ test "x86 decode handles BMI1 blsr/blsmsk/blsi, BMI2 bzhi, and adc/sbb while rej
         "\xc4\xe2\xf0\xf5\xe3", // bzhi rsp, rbx, rcx
         "\x66\x11\xc8", // 16-bit adc
         "\x66\x19\xc8", // 16-bit sbb
+        "\x80\xdc\x00", // sbb ah, 0 (no REX)
+        "\x40\x80\xdc\x00", // sbb spl, 0
+        "\x48\x80\xd8\x00", // REX.W sbb al, 0
+        "\x80\xc0\x00", // add al, 0 (not /3)
+        "\x28\xe0", // sub al, ah (no REX)
+        "\x40\x28\xe0", // sub al, spl
+        "\x48\x28\xc8", // REX.W sub al, cl
     }) |bad| try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
 }

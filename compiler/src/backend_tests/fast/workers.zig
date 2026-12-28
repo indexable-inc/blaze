@@ -151,6 +151,28 @@ test "chase_lev: scratch reset reuses slab and retains overflow capacity" {
     try t.expectEqual(calls, backing.allocations);
 }
 
+test "chase_lev: scratch reset trims oversized overflow spikes and grows lists in place" {
+    const arena_mod = @import("../../fast/arena.zig");
+    var scratch: wp.CoreScratch = undefined;
+    scratch.init(a);
+    defer scratch.deinit();
+    const alloc = scratch.allocator();
+
+    // Growing a list inside the fixed slab reuses the tail without spilling to the backing arena.
+    var list: std.ArrayList(u64) = .empty;
+    for (0..4096) |i| try list.append(alloc, i);
+    try t.expectEqual(@as(usize, 0), scratch.arena.queryCapacity());
+    scratch.reset();
+
+    // A single oversized spike trims back down to scratch_kept on reset rather than pinning peak RAM.
+    const huge = try alloc.alloc(u8, arena_mod.scratch_kept + (4 << 20));
+    huge[0] = 7;
+    huge[huge.len - 1] = 9;
+    try t.expect(scratch.arena.queryCapacity() > arena_mod.scratch_kept);
+    scratch.reset();
+    try t.expect(scratch.arena.queryCapacity() <= arena_mod.scratch_kept);
+}
+
 test "chase_lev: 18 workers execute each dynamic DAG node once across five rounds" {
     const Counter = std.atomic.Value(u32);
     const Tree = struct {

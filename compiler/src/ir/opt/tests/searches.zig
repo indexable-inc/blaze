@@ -9,6 +9,7 @@ const Interp = ssa.Interp;
 const Id = ssa.ValueId;
 const debug = std.debug;
 const testing = std.testing;
+const heap = std.heap;
 
 /// One comparison of the byte.
 const Term = union(enum) {
@@ -221,7 +222,7 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
     var branches = false;
     const before = try m.addFunction(a, try shape.function(a, &branches));
     const after = try m.addFunction(a, try shape.function(a, &branches));
-    var arena: std.heap.ArenaAllocator = .init(a);
+    var arena: heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     if (!try lanes.run(a, &m.functions.items[after], arena.allocator())) return false;
     try ssa.validateModule(a, &m);
@@ -424,5 +425,126 @@ test "word searches respect masked mismatches, page boundaries and counter overf
                 }
             }
         }
+    }
+}
+
+test "loop_search refuses loops with proven trip-count upper bound below 16 and caps searched loops per function" {
+    const a = testing.allocator;
+
+    // 1. Dominated branch `n < 16` bounds trip count to `<= 15`: must stay scalar.
+    //    `n < 17` allows 16 turns: must vectorize.
+    for ([_]u64{ 16, 17 }) |guard_limit| {
+        var b = try ssa.SsaBuilder.init(a, "guarded_search", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const step = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const needle = try b.param(2);
+        try b.branch(try b.cmp(.cmp_ult, n, try b.constU64(guard_limit)), pre, done);
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+        b.switchToBlock(body);
+        const byte = try b.load8(try b.add(p, i), 0);
+        try b.branch(try b.cmp(.cmp_eq, byte, needle), done, step);
+        b.switchToBlock(step);
+        try b.writeVar(0, step, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(done);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        var arena = heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const changed = try lanes.run(a, &f, arena.allocator());
+        try testing.expectEqual(guard_limit >= 17, changed);
+    }
+
+    // 2. Alignment-slack prefix `((p + 7) & ~7) - p` has proven range `0..7`: must stay scalar.
+    {
+        var b = try ssa.SsaBuilder.init(a, "align_prefix_search", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const step = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const needle = try b.param(1);
+        const aligned = try b.bitAnd(try b.add(p, try b.constU64(7)), try b.constU64(~@as(u64, 7)));
+        const slack = try b.sub(aligned, p);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, slack), body, done);
+        b.switchToBlock(body);
+        const byte = try b.load8(try b.add(p, i), 0);
+        try b.branch(try b.cmp(.cmp_eq, byte, needle), done, step);
+        b.switchToBlock(step);
+        try b.writeVar(0, step, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(done);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        var arena = heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try testing.expect(!try lanes.run(a, &f, arena.allocator()));
+    }
+
+    // 3. Function with 10 sequential dynamic-length byte-search loops caps vectorization at `cost.searched_loops`.
+    {
+        const cap = @import("../cost.zig").searched_loops;
+        var b = try ssa.SsaBuilder.init(a, "many_searches", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const needle = try b.param(2);
+        var cur = entry;
+        for (0..cap + 2) |k| {
+            const head = try b.createBlock();
+            const body = try b.createBlock();
+            const step = try b.createBlock();
+            const next = try b.createBlock();
+            b.switchToBlock(cur);
+            try b.writeVar(@intCast(k), cur, try b.constU64(0));
+            try b.jump(head);
+            b.switchToBlock(head);
+            const i = try b.readVar(@intCast(k), head);
+            try b.branch(try b.cmp(.cmp_ult, i, n), body, next);
+            b.switchToBlock(body);
+            const byte = try b.load8(try b.add(p, i), 0);
+            try b.branch(try b.cmp(.cmp_eq, byte, needle), next, step);
+            b.switchToBlock(step);
+            try b.writeVar(@intCast(k), step, try b.add(i, try b.constU64(1)));
+            try b.jump(head);
+            cur = next;
+        }
+        b.switchToBlock(cur);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        var arena = heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try testing.expect(try lanes.run(a, &f, arena.allocator()));
+        var shrn_count: usize = 0;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+            if (op == .v128 and aux == ssa.VectorOp.shrn.encode()) shrn_count += 1;
+        }
+        // Each vectorized search loop emits 2 `shrn` ops (`edge` and `first`).
+        try testing.expectEqual(cap * 2, shrn_count);
     }
 }

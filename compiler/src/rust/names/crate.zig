@@ -1338,7 +1338,7 @@ pub const Crate = struct {
         var next: usize = 0;
         while (next < c.rows.len) : (next += 1) {
             try @import("late.zig").resolve(lexical.allocator(), c, try Def.init(c.options.id, @intCast(next)));
-            _ = lexical.reset(.retain_capacity);
+            _ = lexical.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         }
         try c.endImports();
         var named = c.table.named.keyIterator();

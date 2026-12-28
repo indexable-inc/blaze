@@ -97,10 +97,8 @@ pub const Ready = struct {
             for (plan.needed, 0..) |yes, i| if (yes) try needed.append(a, i);
             break :blk needed.items;
         } else requested;
-        if (o.goal == .targets) {
-            // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
-            plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
-        }
+        // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
+        plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
         // A crate without its script's output is built, and `missingOutput` says so.
         plan.scoring = true;
         const planned = @max(1, now() - start);
