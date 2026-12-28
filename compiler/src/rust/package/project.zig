@@ -591,34 +591,18 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     const result = try resolve(&provider, l, chosen, opts, write, &external);
     // What the package there pins, its own project checks.
     if (generated(provider.project) != null) return result;
-    const sync = @import("project_lock.zig").sync;
-    const custom_features = !opts.default_features or opts.all_features or opts.features.len != 0;
-    if (!write) {
-        // Most projects have identical pins with and without the test harness.
-        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root) or custom_features, &c.clash) catch |err| {
-            if (err != error.StaleProjectLock or !eq(l.dir, l.root) or custom_features) return err;
-            // Only extra lines can belong to the other configuration.
-            try sync(a, c.io, l.root, external.items, false, true, &c.clash);
-            c.clash = "";
-            var other = opts;
-            other.testing = !opts.testing;
-            _ = try resolve(&provider, l, chosen, other, false, &external);
-            var all = opts;
-            all.all_features = true;
-            all.testing = true;
-            _ = try resolve(&provider, l, chosen, all, false, &external);
-            try sync(a, c.io, l.root, external.items, false, false, &c.clash);
-        };
-    } else {
-        var tests = opts;
-        tests.testing = true;
-        _ = try resolve(&provider, l, chosen, tests, true, &external);
-        var all = opts;
-        all.all_features = true;
-        all.testing = true;
-        _ = try resolve(&provider, l, chosen, all, true, &external);
-        try sync(a, c.io, l.root, external.items, true, false, &c.clash);
+    if (write) {
+        for (cfg.platforms) |platform| {
+            // One lock serves every platform, with and without the tests, and each choice of features.
+            var use = opts;
+            use.target = platform.triple;
+            for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |set| {
+                use.testing, use.all_features = set;
+                _ = try resolve(&provider, l, chosen, use, write, &external);
+            }
+        }
     }
+    try @import("project_lock.zig").sync(a, c.io, l.root, external.items, write, &c.clash);
     return result;
 }
 
@@ -941,6 +925,46 @@ test "rust.package project locks a vendored Cargo crate only on request" {
     const cargo = try graph.plan(a, &cache, try path.join(a, &.{ root, "vendor/rusty" }), .own);
     try t.expectEqualStrings("rusty", cargo[0].crate_name);
     try t.expect(cache.project_root == null);
+}
+
+test "rust.package one project lock covers target-specific dependencies" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
+    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
+        \\uses: (win: "1.0.0", other: "1.0.0")
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data =
+        \\#[cfg(windows)] use win::run;
+        \\#[cfg(not(windows))] use other::run;
+        \\fn main() { run(); }
+    });
+    inline for (.{ "win", "other" }) |name| {
+        const dir = "vendor/" ++ name;
+        try tmp.dir.createDirPath(io, dir ++ "/src");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = dir ++ "/Cargo.toml",
+            .data = "[package]\nname='" ++ name ++ "'\nversion='1.0.0'\nedition='2021'\n",
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "pub fn run() {}" });
+    }
+    try updateLock(a, &cache, root);
+    const saved = try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(1024));
+    for ([_]S{ "x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu" }, [_]S{ "win", "other" }) |target, name| {
+        const result = try graph.plan(a, &cache, root, .to(target));
+        try t.expectEqual(2, result.len);
+        try t.expectEqualStrings(name, result[0].package.name);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/win/src/lib.rs", .data = "pub fn run() { }" });
+    try t.expectError(error.StaleProjectLock, graph.plan(a, &cache, root, .to("x86_64-pc-windows-msvc")));
+    _ = try graph.plan(a, &cache, root, .to("aarch64-unknown-linux-gnu"));
+    try t.expectEqualStrings(saved, try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(1024)));
 }
 
 test "rust.package only a project's own packages may name its files, and none that was fetched" {
