@@ -280,6 +280,7 @@ test "webs of two values take no room to grow" {
     const often = try ssa.frequency.run(a, &f, u32, &.{}, ssa.frequency.marked);
     const alone = try a.alloc(bool, f.insts.len);
     @memset(alone, false);
+    // This takes 121 KiB. With room to grow in each pair it would be 265 KiB.
     var small = heap.FixedBufferAllocator.init(try a.alloc(u8, 192 << 10));
     var wishes: ArrayListUnmanaged(Wish) = .empty;
     const webs = try build(small.allocator(), &f, &alive, often, alone, &.{}, &wishes);
