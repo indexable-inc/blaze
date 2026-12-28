@@ -2,6 +2,7 @@
 comptime {
     _ = @import("ir/opt/address.zig");
     _ = @import("ir/opt/aligned_slots.zig");
+    _ = @import("ir/opt/bit_count.zig");
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/cfg.zig");
     _ = @import("ir/opt/choices.zig");

@@ -6614,6 +6614,74 @@ test "x86 counts zeros with one scan and gives the width for zero" {
     }
 }
 
+test "x86 lowers elided-narrow u16/u32 trailing and leading zero SWAR patterns to 32-bit scans" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const buildSwar32 = struct {
+        fn build(b: *ssa.SsaBuilder, x: u32) !u32 {
+            const sub = try b.sub(x, try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555)));
+            const pairs = try b.add(
+                try b.bitAnd(sub, try b.constU64(0x3333_3333)),
+                try b.bitAnd(try b.lsr(sub, try b.constU64(2)), try b.constU64(0x3333_3333)),
+            );
+            const sum = try b.bitAnd(
+                try b.add(pairs, try b.lsr(pairs, try b.constU64(4))),
+                try b.constU64(0x0f0f_0f0f),
+            );
+            const prod = try b.bitAnd(try b.mul(sum, try b.constU64(0x0101_0101)), try b.constU64(0xffff_ffff));
+            return b.lsr(prod, try b.constU64(24));
+        }
+    }.build;
+    // Fn 0: u32 trailing zeros without intermediate u32 masks (including upper-32 garbage in param).
+    {
+        var b = try ssa.SsaBuilder.init(a, "ctz32_elided", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const low_ones = try b.bitAnd(
+            try b.bitXor(p, try b.constU64(math.maxInt(u64))),
+            try b.sub(p, try b.constU64(1)),
+        );
+        try b.ret(try buildSwar32(&b, low_ones));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    // Fn 1: u16 leading zeros with `p & 0xffff` (elided `& 0xffffffff`).
+    {
+        var b = try ssa.SsaBuilder.init(a, "clz16_elided", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = try b.bitAnd(try b.param(0), try b.constU64(0xffff));
+        var v = src;
+        for ([_]u64{ 1, 2, 4, 8, 16 }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+        try b.ret(try buildSwar32(&b, try b.bitXor(v, try b.constU64(math.maxInt(u64)))));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var code = try compileModule(a, &m, .native);
+    defer code.deinit(a);
+    for ([_]u8{ 0xbc, 0xbd }, 0..) |scan_op, i| {
+        const bytes = code.functionBytes(@intCast(i));
+        try t.expectEqual(@as(usize, 0), mem.count(u8, bytes, "\x0f\xaf"));
+        try t.expect(mem.find(u8, bytes, &.{ 0x0f, scan_op }) != null);
+    }
+    if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) {
+        var arena = try @import("jit.zig").JitArena.load(a, &code);
+        defer arena.deinit();
+        const ctz32 = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+        const clz16 = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, 1);
+        for ([_]u64{
+            0,                     1,                2,       0x8000,
+            0x10000,               1 << 31,          1 << 32, 0xdead_beef_0000_0000,
+            0xdead_beef_0000_8000, math.maxInt(u64),
+        }) |v| {
+            const low32: u32 = @truncate(v);
+            try t.expectEqual(@as(u64, @ctz(low32)), ctz32(v));
+            try t.expectEqual(@as(u64, @clz(@as(u32, @intCast(v & 0xffff)))), clz16(v));
+        }
+    }
+}
+
 test "Win64 promoted vectors save and restore xmm6..xmm15 with over-aligned locals and saved GPRs" {
     const t = testing;
     const a = t.allocator;
