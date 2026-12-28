@@ -636,20 +636,13 @@ pub fn main(init: process.Init) !u8 {
     const args = try init.minimal.args.toSlice(a);
     const command = if (args.len > 1) args[1] else "";
     const rest = args[@min(2, args.len)..];
-    if ((mem.eql(u8, command, "merge-library") and rest.len == 0) or
-        (mem.eql(u8, command, "write-library") and rest.len == 1))
-    {
-        try library_edit.run(
-            a,
-            io,
-            init.environ_map,
-            ".",
-            init.environ_map.get("HOME") orelse return error.NoHome,
-            if (rest.len == 1) rest[0] else null,
-        );
-        return 0;
-    }
-    if (mem.eql(u8, command, library_name) and rest.len == 2) {
+    if (mem.eql(u8, command, "write-library") and rest.len == 1) {
+        const home = init.environ_map.get("HOME") orelse return error.NoHome;
+        try library_edit.write(a, io, init.environ_map, ".", home, rest[0]);
+    } else if (mem.eql(u8, command, "merge-library") and rest.len == 0) {
+        const home = init.environ_map.get("HOME") orelse return error.NoHome;
+        try library_edit.merge(a, io, init.environ_map, ".", home);
+    } else if (mem.eql(u8, command, library_name) and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
     } else if (mem.eql(u8, command, "sum") and rest.len == 1) {
         var files = try shared.libraryFiles(a, io, rest[0], pins.library_digest);

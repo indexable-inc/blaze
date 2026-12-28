@@ -9,6 +9,7 @@ const cwd = Io.Dir.cwd;
 const print = std.debug.print;
 const fmt = std.fmt;
 const fs = std.fs;
+const assert = std.debug.assert;
 const heap = std.heap;
 const mem = std.mem;
 const process = std.process;
@@ -59,22 +60,24 @@ const LibraryEdit = struct {
         return mem.cutSuffix(u8, r.stdout, "\n") orelse r.stdout;
     }
 
-    /// Stages every file of a folder, which stays as it is and may be read-only.
+    /// Stages every file of a folder, which stays as it is and may be read-only. Git believes the folder's executable
+    /// bits, whatever `git init` found out about the disk that has the repository.
     fn add(self: LibraryEdit, folder: S) !void {
         const path = try cwd().realPathFileAlloc(self.io, folder, self.a);
-        _ = try self.git(&.{ try mem.concat(self.a, u8, &.{ "--work-tree=", path }), "add", "-Af", "." });
+        const tree = try mem.concat(self.a, u8, &.{ "--work-tree=", path });
+        _ = try self.git(&.{ "-c", "core.fileMode=true", tree, "add", "-Af", "." });
     }
 
-    fn snapshot(self: LibraryEdit, up: S, parent: S, p: S) !S {
+    fn snapshot(self: LibraryEdit, parent: S, p: S) !S {
         try put(self.a, self.io, self.root, change_file, p);
-        _ = try self.git(&.{ "read-tree", up });
+        _ = try self.git(&.{ "read-tree", "up" });
         _ = try self.git(&.{ "apply", "--cached", change_file });
         _ = try self.git(&.{ "update-index", "--force-remove", digest_mark });
         return self.git(&.{ "commit-tree", try self.git(&.{"write-tree"}), "-p", parent, "-m", "source" });
     }
 
-    /// Makes the repository: the tag `up` has what Rust published, and the index what the new patch must give.
-    fn start(self: LibraryEdit, source: S, change: S, changes: [3]S, edit: ?S) !void {
+    /// Makes the repository. The tag `up` has what Rust published: the installed library without its patch.
+    fn start(self: LibraryEdit, installed: S, text: S) !void {
         const a = self.a;
         const io = self.io;
         try cwd().createDirPath(io, self.root);
@@ -83,22 +86,36 @@ const LibraryEdit = struct {
         try cwd().createDirPath(io, try fs.path.join(a, &.{ self.root, ".git/info" }));
         try put(a, io, self.root, ".git/info/attributes", "* !text !eol !crlf !ident !filter !working-tree-encoding" ++
             " !diff !merge !export-ignore !export-subst\n");
-        try self.add(source);
-        try put(a, io, self.root, change_file, change);
+        try self.add(installed);
+        try put(a, io, self.root, change_file, text);
         _ = try self.git(&.{ "apply", "--cached", "-R", change_file });
-        const up = try self.git(&.{"write-tree"});
-        _ = try self.git(&.{ "update-ref", "refs/tags/up", up });
-        if (edit) |folder| {
-            _ = try self.git(&.{ "read-tree", "--empty" });
-            return self.add(folder);
-        }
-        const ancestor = try self.snapshot(up, try self.git(&.{ "commit-tree", up, "-m", "upstream" }), changes[0]);
-        const left = try self.snapshot(up, ancestor, changes[1]);
-        const right = try self.snapshot(up, ancestor, changes[2]);
-        _ = try self.git(&.{ "reset", "--hard", left });
-        _ = self.git(&.{ "merge", "--no-commit", "--no-ff", right }) catch |err| {
+        _ = try self.git(&.{ "update-ref", "refs/tags/up", try self.git(&.{"write-tree"}) });
+    }
+
+    /// Merges the sources of `revs` of the checkout `here`: the base, ours and theirs.
+    fn startMerge(self: LibraryEdit, here: LibraryEdit, home: S, revs: [3]S) !void {
+        const a = self.a;
+        var versions: [3]Revision = undefined;
+        for (&versions, revs) |*version, rev| version.* = .{
+            .text = try mem.concat(a, u8, &.{ try here.show(rev, "library.patch"), "\n" }),
+            .pins = try here.show(rev, "src/store/pins.zig"),
+        };
+        // The base is the oldest, so the one that may come from an installer that lost the executable bits.
+        for ([_]Revision{ versions[2], versions[1], versions[0] }) |version| {
+            const installed = try version.installed(a, self.io, home) orelse continue;
+            break try self.start(installed, version.text);
+        } else return error.NeedInstalledLibrary;
+        const ancestor = try self.snapshot(try self.git(&.{ "commit-tree", "up", "-m", "upstream" }), versions[0].text);
+        const ours = try self.snapshot(ancestor, versions[1].text);
+        const theirs = try self.snapshot(ancestor, versions[2].text);
+        _ = try self.git(&.{ "reset", "--hard", ours });
+        _ = self.git(&.{ "merge", "--no-commit", "--no-ff", theirs }) catch |err| {
             if ((try self.git(&.{ "ls-files", "-u" })).len == 0) return err;
         };
+    }
+
+    fn show(self: LibraryEdit, rev: S, path: S) !S {
+        return self.git(&.{ "show", try mem.concat(self.a, u8, &.{ rev, ":compiler/", path }) });
     }
 
     fn diff(self: LibraryEdit, path: S) !S {
@@ -127,8 +144,8 @@ const LibraryEdit = struct {
         return shared.unpack(self.a, &tar, "");
     }
 
-    /// The checksum of the archive that `library` will make. It has only upstream and the patch, so an edit that its
-    /// reader loses, such as a new executable bit, must stop here, before a pin names an archive that nobody can make.
+    /// The checksum of the archive that `library` will make. It has only upstream and the patch, so what its reader
+    /// makes of them must be the edited files, before a pin names an archive that nobody can make.
     fn archiveSum(self: LibraryEdit, text: S) ![64]u8 {
         const want = try self.filesOf(try self.git(&.{"write-tree"}));
         var made = try self.filesOf("up");
@@ -139,7 +156,7 @@ const LibraryEdit = struct {
             }
             return shared.unsupported(path, "its text, name or executable bit");
         }
-        for (made.keys()) |path| if (!want.contains(path)) return shared.unsupported(path, "it is removed");
+        assert(made.count() == want.count());
         return shared.librarySum(self.a, &made);
     }
 
@@ -159,6 +176,17 @@ const LibraryEdit = struct {
             else => return err,
         };
         try checkLibrary(a, io, dest, digest, sum, "Remove it and repeat.");
+    }
+
+    /// Installs and pins what the index has now, in the checkout `at`.
+    fn finish(self: LibraryEdit, at: S, home: S) !void {
+        const a = self.a;
+        const text = try self.finished();
+        const digest = try libraryDigest(text);
+        const sum = try self.archiveSum(text);
+        try self.install(home, &digest, &sum);
+        try publish(a, self.io, at, text, &digest, &sum);
+        if (!builtin.is_test) print("library {s}\n", .{digest});
     }
 };
 
@@ -194,6 +222,10 @@ fn checkLibrary(a: A, io: Io, path: S, digest: S, sum: S, remedy: S) !void {
     return error.WrongLibrary;
 }
 
+fn temporary(a: A, io: Io, at: S) !S {
+    return fmt.allocPrint(a, "{s}/.zig-cache/library-{s}", .{ at, try randomName(a, io) });
+}
+
 /// A file that waits beside `path` with its bytes already written, so that only a rename is left to fail.
 fn staged(io: Io, path: S, bytes: S) !Io.File.Atomic {
     var next = try cwd().createFileAtomic(io, path, .{ .replace = true });
@@ -221,65 +253,65 @@ fn publish(a: A, io: Io, at: S, text: S, digest: S, sum: S) !void {
     };
 }
 
-/// Without `edit` this resolves the merge that the checkout `at` is in.
-pub fn run(a: A, io: Io, user: *const process.Environ.Map, at: S, home: S, edit: ?S) !void {
-    if (!shared.keeps_executable_bit) return error.NoExecutableBit;
-    const here: LibraryEdit = .{ .a = a, .io = io, .root = at, .git_env = user };
-    const ours = try here.git(&.{ "rev-parse", "HEAD" });
-    const theirs = if (edit == null) try here.git(&.{ "rev-parse", "MERGE_HEAD" }) else "";
-    const base = if (edit == null) try here.git(&.{ "merge-base", ours, theirs }) else ours;
-    var changes: [3]S = undefined;
-    var cached: ?struct { path: S, change: S, rev: S } = null;
-    for ([_]S{ base, ours, theirs }, 0..) |rev, i| {
-        if (edit != null and i != 0) break;
-        changes[i] = if (edit != null)
-            try cwd().readFileAlloc(io, try fs.path.join(a, &.{ at, "library.patch" }), a, .unlimited)
-        else
-            try mem.concat(
-                a,
-                u8,
-                &.{ try here.git(&.{ "show", try mem.concat(a, u8, &.{ rev, ":compiler/library.patch" }) }), "\n" },
-            );
-        const dir = try fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(changes[i]), library_name });
-        cwd().access(io, dir, .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
-        cached = .{ .path = dir, .change = changes[i], .rev = rev };
-    }
-    // Only a merge that waits for its user has a name that a later run finds, so nothing half made is ever continued.
-    const kept = try fmt.allocPrint(a, "{s}/.zig-cache/merge-{s}-{s}", .{ at, ours, theirs });
-    const temporary = try fmt.allocPrint(a, "{s}/.zig-cache/library-{s}", .{ at, try randomName(a, io) });
-    defer discard(io, temporary);
-    const continuing = if (cwd().access(io, kept, .{})) true else |err| switch (err) {
-        error.FileNotFound => false,
-        else => return err,
-    };
-    const env = try isolatedGitEnv(a, user);
-    const work: LibraryEdit = .{
-        .a = a,
-        .io = io,
-        .root = if (continuing) kept else temporary,
-        .git_env = &env,
-    };
-    if (!continuing) {
-        const source = cached orelse return error.NeedInstalledLibrary;
-        const pins_text = if (edit != null)
-            try cwd().readFileAlloc(io, try fs.path.join(a, &.{ at, "src/store/pins.zig" }), a, .unlimited)
-        else
-            try here.git(&.{ "show", try mem.concat(a, u8, &.{ source.rev, ":compiler/src/store/pins.zig" }) });
-        const pinned: LibraryPins = try .of(try a.dupe(u8, pins_text));
-        if (!mem.eql(u8, pinned.digest, &try libraryDigest(source.change))) {
+fn exists(io: Io, path: S) !bool {
+    cwd().access(io, path, .{}) catch |err| return if (err == error.FileNotFound) false else err;
+    return true;
+}
+
+/// The patch and its pins, as one revision has them.
+const Revision = struct {
+    text: S,
+    pins: S,
+
+    /// The installed library of this patch, if there is one. Its checksum is the pinned one.
+    fn installed(self: Revision, a: A, io: Io, home: S) !?S {
+        const digest = try libraryDigest(self.text);
+        const path = try fs.path.join(a, &.{ home, ".blaze/library", &digest, library_name });
+        if (!try exists(io, path)) return null;
+        const pinned: LibraryPins = try .of(try a.dupe(u8, self.pins));
+        if (!mem.eql(u8, pinned.digest, &digest)) {
             if (!builtin.is_test) print("library.patch and pins.zig disagree. Restore both and repeat.\n", .{});
             return error.WrongLibrary;
         }
-        const remedy = "Move it away, let blaze install it again and repeat.";
-        try checkLibrary(a, io, source.path, pinned.digest, pinned.sum, remedy);
-        try work.start(source.path, source.change, changes, edit);
+        try checkLibrary(a, io, path, &digest, pinned.sum, "Move it away, let blaze install it again and repeat.");
+        return path;
     }
+};
+
+/// Pins the library in the folder `edit`, an edited copy of the installed one.
+pub fn write(a: A, io: Io, user: *const process.Environ.Map, at: S, home: S, edit: S) !void {
+    if (!shared.keeps_executable_bit) return error.NoExecutableBit;
+    const now: Revision = .{
+        .text = try cwd().readFileAlloc(io, try fs.path.join(a, &.{ at, "library.patch" }), a, .unlimited),
+        .pins = try cwd().readFileAlloc(io, try fs.path.join(a, &.{ at, "src/store/pins.zig" }), a, .unlimited),
+    };
+    const installed = try now.installed(a, io, home) orelse return error.NeedInstalledLibrary;
+    const env = try isolatedGitEnv(a, user);
+    const work: LibraryEdit = .{ .a = a, .io = io, .root = try temporary(a, io, at), .git_env = &env };
+    defer discard(io, work.root);
+    try work.start(installed, now.text);
+    _ = try work.git(&.{ "read-tree", "--empty" });
+    try work.add(edit);
+    try work.finish(at, home);
+}
+
+/// Pins the merged library where the checkout `at` is in a merge of two patches.
+pub fn merge(a: A, io: Io, user: *const process.Environ.Map, at: S, home: S) !void {
+    if (!shared.keeps_executable_bit) return error.NoExecutableBit;
+    const here: LibraryEdit = .{ .a = a, .io = io, .root = at, .git_env = user };
+    const ours = try here.git(&.{ "rev-parse", "HEAD" });
+    const theirs = try here.git(&.{ "rev-parse", "MERGE_HEAD" });
+    // Only a merge that waits for its user has a name that a later run finds, so nothing half made is ever continued.
+    const kept = try fmt.allocPrint(a, "{s}/.zig-cache/merge-{s}-{s}", .{ at, ours, theirs });
+    const unkept = try temporary(a, io, at);
+    defer discard(io, unkept);
+    const continuing = try exists(io, kept);
+    const env = try isolatedGitEnv(a, user);
+    const work: LibraryEdit = .{ .a = a, .io = io, .root = if (continuing) kept else unkept, .git_env = &env };
+    if (!continuing) try work.startMerge(here, home, .{ try here.git(&.{ "merge-base", ours, theirs }), ours, theirs });
     const conflicts = try work.git(&.{ "diff", "--name-only", "--diff-filter=U" });
     if (conflicts.len != 0) {
-        if (!continuing) try cwd().rename(temporary, cwd(), kept, io);
+        if (!continuing) try cwd().rename(unkept, cwd(), kept, io);
         if (!builtin.is_test) print("Resolve in {s}, git add and repeat:\n{s}\n", .{ kept, conflicts });
         return error.SourceConflict;
     }
@@ -290,13 +322,8 @@ pub fn run(a: A, io: Io, user: *const process.Environ.Map, at: S, home: S, edit:
             return error.UnstagedResolution;
         }
     }
-    const text = try work.finished();
-    const digest = try libraryDigest(text);
-    const sum = try work.archiveSum(text);
-    try work.install(home, &digest, &sum);
-    try publish(a, io, at, text, &digest, &sum);
-    if (!builtin.is_test) print("library {s}\n", .{digest});
-    if (continuing) try cwd().rename(kept, cwd(), temporary, io);
+    try work.finish(at, home);
+    if (continuing) try cwd().rename(kept, cwd(), unkept, io);
 }
 
 fn repin(a: A, text: S, digest: S, sum: S) !S {
@@ -392,6 +419,7 @@ const LibrarySample = struct {
     arena: heap.ArenaAllocator,
     a: A,
     io: Io,
+    ops: Io.VTable,
     tmp: testing.TmpDir,
     home: S,
     at: S,
@@ -430,26 +458,28 @@ const LibrarySample = struct {
         try put(self.a, self.io, self.at, "src/store/pins.zig", before.pins);
     }
 
-    /// Runs with a system that refuses to rename anything to `name`.
-    fn writeDenied(self: *const LibrarySample, comptime name: S, edit: ?S) !void {
-        var ops = self.io.vtable.*;
-        ops.dirRename = struct {
+    /// From now on the system refuses to rename anything to `name`.
+    fn deny(self: *LibrarySample, comptime name: S) void {
+        self.ops = testing.io.vtable.*;
+        self.ops.dirRename = struct {
             fn rename(ctx: ?*anyopaque, from: Io.Dir, old: S, to: Io.Dir, new: S) Io.Dir.RenameError!void {
                 if (mem.startsWith(u8, fs.path.basename(new), name)) return error.AccessDenied;
                 return testing.io.vtable.dirRename(ctx, from, old, to, new);
             }
         }.rename;
-        var denied = self.io;
-        denied.vtable = &ops;
-        return run(self.a, denied, &self.env, self.at, self.home, edit);
+        self.io.vtable = &self.ops;
     }
 
     fn repo(self: *const LibrarySample) LibraryEdit {
         return .{ .a = self.a, .io = self.io, .root = self.at, .git_env = &self.env };
     }
 
-    fn write(self: *const LibrarySample, edit: ?S) !void {
-        return run(self.a, self.io, &self.env, self.at, self.home, edit);
+    fn writeLibrary(self: *const LibrarySample, edit: S) !void {
+        return write(self.a, self.io, &self.env, self.at, self.home, edit);
+    }
+
+    fn mergeLibrary(self: *const LibrarySample) !void {
+        return merge(self.a, self.io, &self.env, self.at, self.home);
     }
 
     /// Commits a patch that adds `src` with one line. The home gets its library if there are `files` of Rust in it.
@@ -473,7 +503,7 @@ const LibrarySample = struct {
             try put(a, self.io, lib, "src", try mem.concat(a, u8, &.{ line, "\n" }));
             try put(a, self.io, lib, digest_mark, digest ++ "\n");
             const marker = try fs.path.join(a, &.{ lib, digest_mark });
-            try cwd().setFilePermissions(self.io, marker, .fromMode(0o444), .{});
+            try self.readOnly(marker);
             var made = try shared.libraryFiles(a, self.io, lib, &digest);
             break :blk try shared.librarySum(a, &made);
         } else digest;
@@ -494,6 +524,12 @@ const LibrarySample = struct {
             try cwd().writeFile(self.io, .{ .sub_path = path, .data = file.bytes });
             if (file.executable) try cwd().setFilePermissions(self.io, path, .executable_file, .{});
         }
+    }
+
+    fn readOnly(self: *const LibrarySample, path: S) !void {
+        // Windows has no such mode, and this must compile there.
+        if (!shared.keeps_executable_bit) return error.SkipZigTest;
+        try cwd().setFilePermissions(self.io, path, .fromMode(0o444), .{});
     }
 
     /// A new folder with these files, to give to `write-library`.
@@ -556,29 +592,32 @@ test "release: merge source conflicts once and resume from the resolved index" {
     const sample: *LibrarySample = try .init();
     defer sample.deinit();
     const repo = sample.repo();
-    const base = try sample.commit("base", null);
+    const base = try sample.commit("base", .empty);
+    try put(sample.a, sample.io, try sample.installed(), "src", "stale\n");
     const left = try sample.commit("left", .empty);
     _ = try repo.git(&.{ "checkout", "-q", "--detach", base });
     const right = try sample.commit("right", null);
     try t.expectError(error.GitFailed, repo.git(&.{ "merge", "--no-commit", left }));
-    try t.expectError(error.AccessDenied, sample.writeDenied("merge-", null));
+    sample.deny("merge-");
+    try t.expectError(error.AccessDenied, sample.mergeLibrary());
+    sample.io = t.io;
     try t.expectEqual(0, try sample.count("compiler/.zig-cache"));
-    try t.expectError(error.SourceConflict, sample.write(null));
+    try t.expectError(error.SourceConflict, sample.mergeLibrary());
     var work = repo;
     work.root = try fmt.allocPrint(sample.a, "{s}/.zig-cache/merge-{s}-{s}", .{ sample.at, right, left });
     try put(sample.a, sample.io, work.root, "src", "both\n");
-    try t.expectError(error.SourceConflict, sample.write(null));
+    try t.expectError(error.SourceConflict, sample.mergeLibrary());
     _ = try work.git(&.{ "add", "src" });
     try put(sample.a, sample.io, work.root, "src", "later\n");
-    try t.expectError(error.UnstagedResolution, sample.write(null));
+    try t.expectError(error.UnstagedResolution, sample.mergeLibrary());
     _ = try work.git(&.{ "checkout", "src" });
-    try sample.write(null);
+    try sample.mergeLibrary();
     const lib = try sample.installed();
     const src = try cwd().readFileAlloc(sample.io, try fs.path.join(sample.a, &.{ lib, "src" }), sample.a, .unlimited);
     try t.expectEqualStrings("both\n", src);
     const merged = try sample.state();
     try t.expectEqual(0, merged.work);
-    try sample.write(lib);
+    try sample.writeLibrary(lib);
     try sample.expectUnchanged(merged);
 }
 
@@ -610,7 +649,7 @@ test "release: write-library makes the same patch whatever the user set for git"
             .{ "Acafé.rs", "ok\n" },
             .{ "src", "more\n" },
         }));
-        try run(a, sample.io, &user, sample.at, sample.home, edit);
+        try write(a, sample.io, &user, sample.at, sample.home, edit);
         text.* = (try sample.state()).text;
         try t.expect(mem.find(u8, text.*, "\n \n-old\n+new\n") != null);
     }
@@ -622,6 +661,28 @@ test "release: the tool's own repository works for another owner" {
     defer sample.deinit();
     try sample.env.put("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
     _ = try sample.repo().git(&.{ "status", "--short" });
+}
+
+test "release: an executable bit counts also where git init finds a disk without them" {
+    const t = testing;
+    const sample: *LibrarySample = try .init();
+    defer sample.deinit();
+    const a = sample.a;
+    var library: Files = .empty;
+    try library.put(a, "tool", .{ .bytes = "run\n", .executable = true });
+    try library.put(a, "src", .{ .bytes = "text\n" });
+    const sum = sha256(try shared.pack(a, &library, library_name));
+    const folder = try sample.edited(library);
+    for ([_]S{ "true", "false" }) |bits| {
+        var work = sample.repo();
+        work.root = try fs.path.join(a, &.{ sample.home, bits });
+        try cwd().createDir(sample.io, work.root, .default_dir);
+        _ = try work.git(&.{ "init", "-q" });
+        _ = try work.git(&.{ "config", "core.fileMode", bits });
+        try work.add(folder);
+        var made = try work.filesOf(try work.git(&.{"write-tree"}));
+        try t.expectEqualStrings(&sum, &sha256(try shared.pack(a, &made, library_name)));
+    }
 }
 
 test "release: write-library carries every change of text" {
@@ -651,7 +712,7 @@ test "release: write-library carries every change of text" {
     try rust.put(a, "tool", .{ .bytes = "run\n", .executable = true });
     try want.put(a, "tool", .{ .bytes = "run it\n", .executable = true });
     _ = try sample.commit("left", rust);
-    try sample.write(try sample.edited(want));
+    try sample.writeLibrary(try sample.edited(want));
     const made = try sample.state();
     // What `library` does with the finished patch gives the pinned checksum, and the files are the edited ones.
     try patch(a, &rust, made.text);
@@ -659,7 +720,7 @@ test "release: write-library carries every change of text" {
     const sum = try shared.librarySum(a, &want);
     try t.expectEqualStrings(&sum, &try shared.librarySum(a, &rust));
     try t.expect(mem.find(u8, made.pins, &sum) != null);
-    try sample.write(try sample.installed());
+    try sample.writeLibrary(try sample.installed());
     try sample.expectUnchanged(made);
 }
 
@@ -684,7 +745,7 @@ test "release: write-library leaves the pins, patch and cache alone if the reade
         var files = try filesFrom(a, &.{ .{ "gone", "text\n" }, .{ "empty", "" }, .{ "src", "left\n" } });
         _ = files.orderedRemove(case.without);
         try files.put(a, case.name, case.file);
-        try t.expectError(error.UnsupportedLibraryPatch, sample.write(try sample.edited(files)));
+        try t.expectError(error.UnsupportedLibraryPatch, sample.writeLibrary(try sample.edited(files)));
         try sample.expectUnchanged(before);
     }
 }
@@ -702,17 +763,17 @@ test "release: write-library starts only from the library of the pins" {
     try rust.put(a, "src", .{ .bytes = "after\n" });
     const edit = try sample.edited(rust);
     const tool = try fs.path.join(a, &.{ lib, "tool" });
-    try cwd().setFilePermissions(sample.io, tool, .fromMode(0o444), .{});
-    try t.expectError(error.WrongLibrary, sample.write(edit));
+    try sample.readOnly(tool);
+    try t.expectError(error.WrongLibrary, sample.writeLibrary(edit));
     try cwd().setFilePermissions(sample.io, tool, .executable_file, .{});
     try put(a, sample.io, lib, "notes", "stale\n");
-    try t.expectError(error.WrongLibrary, sample.write(edit));
+    try t.expectError(error.WrongLibrary, sample.writeLibrary(edit));
     try put(a, sample.io, lib, "notes", "old\n");
     try cwd().symLink(sample.io, "notes", try fs.path.join(a, &.{ lib, "link" }), .{});
-    try t.expectError(error.WrongLibrary, sample.write(edit));
+    try t.expectError(error.WrongLibrary, sample.writeLibrary(edit));
     try sample.expectUnchanged(before);
     try cwd().deleteFile(sample.io, try fs.path.join(a, &.{ lib, "link" }));
-    try sample.write(edit);
+    try sample.writeLibrary(edit);
 }
 
 test "release: write-library checks the destination before it changes either pin" {
@@ -723,21 +784,21 @@ test "release: write-library checks the destination before it changes either pin
     _ = try sample.commit("before", .empty);
     const before = try sample.state();
     const edit = try sample.edited(try filesFrom(a, &.{.{ "src", "after\n" }}));
-    try sample.write(edit);
+    try sample.writeLibrary(edit);
     const after = try sample.state();
     const dest = try sample.installed();
     try put(a, sample.io, dest, "src", "stale\n");
     try sample.restore(before);
-    try t.expectError(error.WrongLibrary, sample.write(edit));
+    try t.expectError(error.WrongLibrary, sample.writeLibrary(edit));
     try cwd().deleteTree(sample.io, dest);
     try put(a, sample.io, fs.path.dirname(dest).?, library_name, "a file\n");
-    try t.expectError(error.WrongLibrary, sample.write(edit));
+    try t.expectError(error.WrongLibrary, sample.writeLibrary(edit));
     const now = try sample.state();
     try t.expectEqualStrings(before.text, now.text);
     try t.expectEqualStrings(before.pins, now.pins);
     try cwd().deleteFile(sample.io, dest);
     try cwd().createDir(sample.io, dest, .default_dir);
-    try sample.write(edit);
+    try sample.writeLibrary(edit);
     try sample.expectUnchanged(after);
 }
 
@@ -749,13 +810,15 @@ test "release: a failed pins replacement leaves write-library retryable" {
     _ = try sample.commit("before", .empty);
     var before = try sample.state();
     const edit = try sample.edited(try filesFrom(a, &.{.{ "src", "after\n" }}));
-    try t.expectError(error.AccessDenied, sample.writeDenied("pins.zig", edit));
+    sample.deny("pins.zig");
+    try t.expectError(error.AccessDenied, sample.writeLibrary(edit));
+    sample.io = t.io;
     before.libraries += 1;
     try sample.expectUnchanged(before);
-    try sample.write(edit);
+    try sample.writeLibrary(edit);
     try t.expect(mem.endsWith(u8, try sample.read("library.patch"), "\n+after\n"));
     try put(a, sample.io, sample.at, "library.patch", before.text);
-    try t.expectError(error.WrongLibrary, sample.write(edit));
+    try t.expectError(error.WrongLibrary, sample.writeLibrary(edit));
 }
 
 test "release: repinning preserves comments, spacing and unrelated checksums" {
