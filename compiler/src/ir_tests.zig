@@ -27,6 +27,7 @@ comptime {
     _ = @import("ir/opt/loop_lanes.zig");
     _ = @import("ir/opt/loop_unroll.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/memory_ssa.zig");
     _ = @import("ir/opt/one_test.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
