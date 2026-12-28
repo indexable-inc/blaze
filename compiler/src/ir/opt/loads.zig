@@ -412,6 +412,7 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
                 continue;
             }
             if (!x.op.isLoad()) continue;
+            if (x.op == .load32 and x.aux != NONE) continue;
             if (x.lhs < f.insts.len and m.own.get(x.lhs)) continue;
             const access: Access = .init(f, x.lhs, x.rhs, x.op.accessWidth());
             const slot = try held.getOrPut(a, .of(f, x.op, x.ty, access, m.last(access, version)));

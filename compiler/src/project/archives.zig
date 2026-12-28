@@ -151,7 +151,12 @@ const Walk = struct {
                             },
                             else => return err,
                         };
-                        try w.found.append(w.a, .{ .name = wanted.name, .bytes = bytes, .whole = wanted.whole });
+                        try w.found.append(w.a, .{
+                            .name = wanted.name,
+                            .bytes = bytes,
+                            .whole = wanted.whole,
+                            .crate = @backingInt(c.options.id),
+                        });
                         continue :each;
                     }
                 }

@@ -49,6 +49,7 @@ pub const Ask = union(enum) {
     /// By the item that the queue made up for it.
     machine: T,
     table: Table,
+    recast: Table,
     routine: soft.Routine,
     static: ids.Def,
     personality,
@@ -78,6 +79,8 @@ pub const Need = union(enum) {
     bounds,
     machine: struct { code: ssa.Machine, signature: ty.FnShape },
     table: Table,
+    recast: Table,
+    virtual_site: T,
     routine: struct { name: soft.Routine, symbol: bool },
     static: struct { def: ids.Def, form: Form },
     personality,
@@ -698,6 +701,7 @@ const Writer = struct {
     addresses: IdMap(T, void) = .empty,
     pure_constants: ArrayList(T) = .empty,
     tables: IdMap(u32, u32) = .empty,
+    virtual_sites: IdMap(u32, u32) = .empty,
     /// Images that have a name of their own.
     named: IdMap(constants.ImageId, u32) = .empty,
     data: ArrayList(Datum) = .empty,
@@ -729,6 +733,7 @@ const Writer = struct {
                 );
             },
             .table => |t| try w.table(t),
+            .recast => |t| _ = try w.need(.{ .recast = t }),
             .routine => |name| {
                 const instance = queue.routines.get(name) orelse continue;
                 const at = try w.need(.{ .routine = .{ .name = name, .symbol = instance.symbol() != null } });
@@ -773,7 +778,13 @@ const Writer = struct {
         const queue = w.queue;
         if ((try w.keys.getOrPut(w.a, key)).found_existing) return;
         // An object finds these in its vtable.
-        if (queue.dispatch.vtables.methods.contains(key)) return;
+        if (queue.dispatch.vtables.methods.contains(key)) {
+            if (queue.dispatch.vtables.siteOf(key)) |site_id| {
+                const slot = try w.virtual_sites.getOrPut(w.a, site_id);
+                if (!slot.found_existing) slot.value_ptr.* = try w.need(.{ .virtual_site = key });
+            }
+            return;
+        }
         // `prepare` failed at this one.
         const instance = queue.ids.get(key) orelse return;
         const chosen = try declared(queue, key);
@@ -888,6 +899,7 @@ const Writer = struct {
         for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux), 0..) |op, *lhs, *aux, i| {
             const operand = switch (op) {
                 .call, .fn_ptr => aux,
+                .load32 => if (aux.* != ssa.NONE) aux else continue,
                 .str_ptr, .global_addr, .extern_addr, .thread_addr => lhs,
                 else => continue,
             };
@@ -895,6 +907,7 @@ const Writer = struct {
             operand.* = 0;
             try sites.append(w.a, .{ .at = @intCast(i), .to = switch (op) {
                 .call, .fn_ptr => .{ .need = w.functions.get(n) orelse return error.InvalidRecord },
+                .load32 => .{ .need = w.virtual_sites.get(n) orelse return error.InvalidRecord },
                 .extern_addr => .{ .symbol = symbols[n] },
                 .thread_addr => .{ .need = for (w.needs.items, 0..) |x, at| {
                     if (x == .static and
@@ -981,7 +994,7 @@ pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
     try mono.retain(a, &f);
     const ops = f.insts.items(.op);
     for (c.sites, numbers) |site, n| switch (ops[site.at]) {
-        .call, .fn_ptr => f.insts.items(.aux)[site.at] = n,
+        .call, .fn_ptr, .load32 => f.insts.items(.aux)[site.at] = n,
         else => f.insts.items(.lhs)[site.at] = n,
     };
     return f;

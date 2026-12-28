@@ -21,6 +21,8 @@ pub const Archive = struct {
     bytes: S,
     /// Every member is in the program, whether something names it or not.
     whole: bool = false,
+    /// The crate whose build script requested this archive, or `ssa.NONE` when unspecified.
+    crate: u32 = ssa.NONE,
 };
 
 const Member = struct { archive: u32, name: S, bytes: S, taken: bool = false };
@@ -285,12 +287,16 @@ pub const Natives = struct {
                 plain != null and mem.eql(u8, import.name, plain.?)
             else
                 mem.eql(u8, import.name, name);
-            if (matches) return n.outside.put(n.a, name, .{ .import = @intCast(i) });
+            if (matches) {
+                if (@import("devirt.zig").isLoaderSymbol(c)) queue.native_loader_import = true;
+                return n.outside.put(n.a, name, .{ .import = @intCast(i) });
+            }
         }
         const encoded = @import("dispatch.zig").encodeImport(n.a, null, c) catch |err| switch (err) {
             error.GapForeignName => return n.refuse(queue, error.GapObjectSymbol, n.members.items[x.member].name, name),
             else => return err,
         };
+        if (@import("devirt.zig").isLoaderSymbol(c)) queue.native_loader_import = true;
         const sym = try module.internExternSym(
             queue.a,
             if (weak) try mem.concat(n.a, u8, &.{ encoded, "?" }) else encoded,

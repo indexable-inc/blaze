@@ -37,6 +37,9 @@ pub const Session = struct {
     outside: usize = 0,
     made: usize = 0,
     pending_payload_bytes: usize = 0,
+    seen_world_digest: ?u64 = null,
+    seen_site_digests: []const u64 = &.{},
+    seen_principals: []const u64 = &.{},
     round: ?Round = null,
 
     pub fn kept(s: *Session) Kept {
@@ -117,6 +120,26 @@ pub const Session = struct {
         if (s.global_pieces.len == 0 or s.global_pieces_source_len != m.pieces.items.len) {
             s.global_pieces = try collectGlobalPieces(sa, m);
             s.global_pieces_source_len = m.pieces.items.len;
+        }
+        if (m.devirt.world_digest != 0 and m.devirt.sites.len != 0) {
+            if (s.seen_world_digest) |prev| {
+                if (prev == m.devirt.world_digest) {
+                    if (m.devirt.sites.len != s.seen_site_digests.len) return error.ConflictingDevirtWorld;
+                    for (m.devirt.sites, s.seen_site_digests, s.seen_principals) |site, d, p| {
+                        if (site.digest != d or site.principal_digest != p) return error.ConflictingDevirtWorld;
+                    }
+                }
+            } else {
+                const digests = try sa.alloc(u64, m.devirt.sites.len);
+                const principals = try sa.alloc(u64, m.devirt.sites.len);
+                for (m.devirt.sites, digests, principals) |site, *d, *p| {
+                    d.* = site.digest;
+                    p.* = site.principal_digest;
+                }
+                s.seen_world_digest = m.devirt.world_digest;
+                s.seen_site_digests = digests;
+                s.seen_principals = principals;
+            }
         }
         const smp = heap.smp_allocator;
         const n = m.functions.items.len;
@@ -239,6 +262,7 @@ const Refs = struct {
     globals: IdTable = .{},
     externs: IdTable = .{},
     threads: IdTable = .{},
+    devirt_sites: IdTable = .{},
 
     fn deinit(r: *Refs, a: A) void {
         r.fns.deinit(a);
@@ -246,6 +270,7 @@ const Refs = struct {
         r.globals.deinit(a);
         r.externs.deinit(a);
         r.threads.deinit(a);
+        r.devirt_sites.deinit(a);
     }
 
     fn save(r: *const Refs, a: A) A.Error!SavedRefs {
@@ -256,6 +281,7 @@ const Refs = struct {
         out.globals = try r.globals.save(a);
         out.externs = try r.externs.save(a);
         out.threads = try r.threads.save(a);
+        out.devirt_sites = try r.devirt_sites.save(a);
         return out;
     }
 };
@@ -266,6 +292,7 @@ const SavedRefs = struct {
     globals: []u32 = &.{},
     externs: []u32 = &.{},
     threads: []u32 = &.{},
+    devirt_sites: []u32 = &.{},
 
     fn deinit(r: *SavedRefs, a: A) void {
         if (r.fns.len != 0) a.free(r.fns);
@@ -273,12 +300,13 @@ const SavedRefs = struct {
         if (r.globals.len != 0) a.free(r.globals);
         if (r.externs.len != 0) a.free(r.externs);
         if (r.threads.len != 0) a.free(r.threads);
+        if (r.devirt_sites.len != 0) a.free(r.devirt_sites);
         r.* = .{};
     }
 
     fn empty(r: *const SavedRefs) bool {
         return r.fns.len == 0 and r.rodata.len == 0 and r.globals.len == 0 and
-            r.externs.len == 0 and r.threads.len == 0;
+            r.externs.len == 0 and r.threads.len == 0 and r.devirt_sites.len == 0;
     }
 };
 
@@ -398,7 +426,7 @@ const Round = struct {
         digest.add(&h, c.is_final);
         digest.add(&h, c.layout);
         digest.add(&h, if (c.settled) |s| s[i] else false);
-        if (!try c.hashModuleFacts(&h, scratch, f, &refs)) return false;
+        if (!try c.hashModuleFacts(&h, scratch, i, f, &refs)) return false;
 
         var key: pack.Key = undefined;
         h.final(&key);
@@ -417,7 +445,7 @@ const Round = struct {
         return false;
     }
 
-    fn hashModuleFacts(c: *const Round, h: *Hash, scratch: A, f: *const F, refs: *Refs) A.Error!bool {
+    fn hashModuleFacts(c: *const Round, h: *Hash, scratch: A, fn_idx: usize, f: *const F, refs: *Refs) A.Error!bool {
         const m = c.module;
         for (refs.externs.slice()) |sym_id| {
             if (sym_id >= m.extern_syms.items.len) return false;
@@ -447,6 +475,48 @@ const Round = struct {
                 const count: u64 = if (id < c.callee_counts.len) c.callee_counts[id] else 0;
                 digest.add(h, count);
             }
+            const takes_world = m.devirt.visibility.fn_takes_world.len == 0 or
+                (fn_idx < m.devirt.visibility.fn_takes_world.len and m.devirt.visibility.fn_takes_world[fn_idx]);
+            const site_ids = refs.devirt_sites.slice();
+            if (takes_world and site_ids.len != 0) {
+                const caller_crate: u32 = if (fn_idx < m.devirt.visibility.fn_crate.len)
+                    m.devirt.visibility.fn_crate[fn_idx]
+                else
+                    ssa.NONE;
+                const site_digests = try scratch.alloc(u64, site_ids.len);
+                defer scratch.free(site_digests);
+                for (site_ids, site_digests) |site_id, *out_d| {
+                    if (site_id >= m.devirt.sites.len) return false;
+                    const site = m.devirt.sites[site_id];
+                    const targets = m.devirt.targets[site.targets_start..][0..site.targets_len];
+                    var all_seen = true;
+                    if (m.devirt.visibility.crate_count != 0 and caller_crate != ssa.NONE) {
+                        for (targets) |target| {
+                            if (!m.devirt.targetVisible(caller_crate, target)) {
+                                all_seen = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (all_seen) {
+                        out_d.* = site.digest;
+                    } else {
+                        var sh = Hash.init(.{});
+                        digest.add(&sh, site.digest);
+                        for (targets) |target| {
+                            digest.add(&sh, .{
+                                target.type_digest,
+                                m.devirt.targetVisible(caller_crate, target),
+                            });
+                        }
+                        var sbytes: [Hash.digest_length]u8 = undefined;
+                        sh.final(&sbytes);
+                        out_d.* = mem.readInt(u64, sbytes[0..8], .little);
+                    }
+                }
+                sort.pdq(u64, site_digests, {}, sort.asc(u64));
+                for (site_digests) |d| digest.add(h, d);
+            }
         }
         return true;
     }
@@ -460,6 +530,9 @@ fn hashCanonicalBody(h: *Hash, smp: A, f: *const F, refs: *Refs) A.Error!void {
     for (ops, lhss, auxs) |op, lhs, aux| {
         switch (op) {
             .call, .fn_ptr => _ = try refs.fns.intern(smp, aux),
+            .load32 => if (aux != ssa.NONE) {
+                _ = try refs.devirt_sites.intern(smp, aux);
+            },
             .str_ptr => _ = try refs.rodata.intern(smp, lhs),
             .global_addr => _ = try refs.globals.intern(smp, lhs),
             .extern_addr => _ = try refs.externs.intern(smp, lhs),
@@ -503,11 +576,16 @@ fn hashCanonicalInsts(h: *Hash, f: *const F, refs: *const Refs) void {
             const aux = columns.items(.aux);
             var start: usize = 0;
             for (ops, aux, 0..) |op, val, idx| {
-                if (op != .call and op != .fn_ptr) continue;
-                h.update(mem.sliceAsBytes(aux[start..idx]));
-                const local = refs.fns.find(val).?;
-                digest.add(h, local);
-                start = idx + 1;
+                const local: ?u32 = switch (op) {
+                    .call, .fn_ptr => refs.fns.find(val).?,
+                    .load32 => if (val != ssa.NONE) refs.devirt_sites.find(val).? else null,
+                    else => null,
+                };
+                if (local) |id| {
+                    h.update(mem.sliceAsBytes(aux[start..idx]));
+                    digest.add(h, id);
+                    start = idx + 1;
+                }
             }
             h.update(mem.sliceAsBytes(aux[start..]));
         } else {
@@ -662,9 +740,10 @@ fn encode(w: *squeeze.Writer, r: *const Round, idx: usize, f: *const F) A.Error!
     try w.one(u32, &n);
     if (saved.empty()) {
         // Ensure no pass synthesized a module reference for a function that had none.
-        for (f.insts.items(.op)) |op| {
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
             switch (op) {
                 .call, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => return false,
+                .load32 => if (aux != ssa.NONE) return false,
                 else => {},
             }
         }
@@ -676,6 +755,7 @@ fn encode(w: *squeeze.Writer, r: *const Round, idx: usize, f: *const F) A.Error!
         const globals = try Lookup.init(w.a, saved.globals);
         const externs = try Lookup.init(w.a, saved.externs);
         const threads = try Lookup.init(w.a, saved.threads);
+        const devirt_sites = try Lookup.init(w.a, saved.devirt_sites);
         inline for (fields) |field| {
             if (comptime field == .lhs) {
                 const raw = f.insts.items(.lhs);
@@ -694,8 +774,11 @@ fn encode(w: *squeeze.Writer, r: *const Round, idx: usize, f: *const F) A.Error!
                 const raw = f.insts.items(.aux);
                 const canon = try w.a.dupe(u32, raw);
                 for (ops, canon) |op, *val| {
-                    if (op != .call and op != .fn_ptr) continue;
-                    val.* = fns.find(val.*) orelse return false;
+                    if (op == .call or op == .fn_ptr) {
+                        val.* = fns.find(val.*) orelse return false;
+                    } else if (op == .load32 and val.* != ssa.NONE) {
+                        val.* = devirt_sites.find(val.*) orelse return false;
+                    }
                 }
                 try w.all(canon);
             } else {
@@ -729,6 +812,7 @@ fn restore(r: *squeeze.Reader, a: A, f: *F, refs: *const Refs) !void {
     const globals = refs.globals.slice();
     const externs = refs.externs.slice();
     const threads = refs.threads.slice();
+    const devirt_sites = refs.devirt_sites.slice();
     const ops = body.insts.items(.op);
     const lhss = body.insts.items(.lhs);
     const auxs = body.insts.items(.aux);
@@ -737,6 +821,10 @@ fn restore(r: *squeeze.Reader, a: A, f: *F, refs: *const Refs) !void {
             .call, .fn_ptr => {
                 if (aux.* >= fns.len) return error.OutOfStep;
                 aux.* = fns[aux.*];
+            },
+            .load32 => if (aux.* != ssa.NONE) {
+                if (aux.* >= devirt_sites.len) return error.OutOfStep;
+                aux.* = devirt_sites[aux.*];
             },
             .str_ptr => {
                 if (lhs.* >= rodata.len) return error.OutOfStep;
