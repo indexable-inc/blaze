@@ -3697,6 +3697,7 @@ fn compileFunction(
     cpu: CpuFeatures,
     callee_clobbers: ?[]const u32,
     callee_fp_clobbers: ?[]const u16,
+    split_cold: bool,
     result: *image.FunctionCode,
     trace: ?*@import("../ir/explain.zig").Trace,
 ) CodegenError!u32 {
@@ -3764,8 +3765,10 @@ fn compileFunction(
         .strict = mode.isSfi(),
         .callee_clobbers = callee_clobbers,
         .callee_fp_clobbers = callee_fp_clobbers,
+        .split_cold = split_cold and !mode.isSfi(),
         .refs = &result.refs,
         .landings = &result.landings,
+        .split_branches = &result.split_branches,
     };
     var lowered: ?ssa.Function = null;
     if (!c.strict) {
@@ -3794,7 +3797,10 @@ fn compileFunction(
     if (lowered) |*l| c.f = l;
     if (trace) |t| if (t.enabled and c.f != f) try t.lower(c.f);
     try c.run(trace);
-    if (!c.strict) result.unwinding = c.unwinding();
+    if (!c.strict) {
+        result.unwinding = c.unwinding();
+        result.cold_split_offset = c.cold_split_offset;
+    }
     return @intCast(c.frame);
 }
 
@@ -4104,6 +4110,9 @@ const Lower = struct {
     block_ymm_dirty: []const bool = &.{},
     refs: *ArrayListUnmanaged(Relocation),
     landings: *ArrayListUnmanaged(common.Landing),
+    split_cold: bool = false,
+    cold_split_offset: u32 = 0,
+    split_branches: ?*ArrayListUnmanaged(image.SplitBranch) = null,
     loc: []const Loc = &.{},
     edges: ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
@@ -5647,6 +5656,16 @@ const Lower = struct {
                 } else null
             else
                 null;
+            var cold_split: peephole.ColdSplit = if (lowering.split_branches) |branches|
+                .{ .branches = branches }
+            else
+                undefined;
+            const split_arg: ?*peephole.ColdSplit = if (lowering.split_cold and
+                lowering.shrink_wrap == null and
+                lowering.split_branches != null)
+                &cold_split
+            else
+                null;
             try peephole.optimize(
                 lowering.tmp,
                 lowering.a,
@@ -5660,8 +5679,10 @@ const Lower = struct {
                     .jump_tables = peep_tables,
                     .fast_return_swap = fast_swap,
                     .code_end = @intCast(exit),
+                    .split_cold = split_arg,
                 },
             );
+            lowering.cold_split_offset = if (split_arg != null) cold_split.offset else 0;
         }
     }
 

@@ -81,7 +81,7 @@ fn namespace(
     stage: Stage,
 ) Key {
     var h = Hash.init(.{});
-    h.update("blaze.pack.v4");
+    h.update("blaze.pack.v5");
     h.update(&@import("sources").native);
     add(&h, @as(S, builtin.zig_version_string));
     add(&h, .{
