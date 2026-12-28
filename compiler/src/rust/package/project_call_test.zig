@@ -60,7 +60,8 @@ test "rust.package a project that the compiler wrote about a package chooses as 
         var lacking = try less.cache();
         const place = try fs.path.resolveAlloc(a, &.{ try f.root(), dir });
         try t.expectError(error.MissingIndex, graph.plan(a, &lacking, place, .{ .host = linux, .target = linux }));
-        try t.expectStringEndsWith(lacking.clash, try fmt.allocPrint(a, "\nrun blaze lock {s}/ws", .{try f.root()}));
+        const ws = try join(a, &.{ try f.root(), "ws" });
+        try t.expectStringEndsWith(lacking.clash, try fmt.allocPrint(a, "\nrun blaze lock {s}", .{ws}));
     }
     // It takes what the package's project has in vendor/, here a crate that no index has.
     try f.write("ws/project.bl", "uses: (lib: \"1.0.0\")");
@@ -73,15 +74,24 @@ test "rust.package a project that the compiler wrote about a package chooses as 
     const units = try graph.plan(a, &called, try join(a, &.{ try f.root(), "call" }), .own);
     try t.expect(uses(units, "own"));
     try t.expectEqualStrings("1.6.0", chosen(units, "foo").?);
-    // It also uses a project whose crate is not fetched yet. The lock of the first does not hide what helps.
-    try f.write("other/project.bl", "uses: (bar: \"1.0.0\")");
-    try f.write("other/kit/lib.bl", "pub fn go() { bar::run(); }");
-    try about(&f, &.{ .{ "target", "ws/app" }, .{ "kit", "other/kit" } });
-    try f.write("call/main.bl", "fn main() { target::go(); kit::go(); }");
-    var both = try known.cache();
-    const call = try join(a, &.{ try f.root(), "call" });
-    try t.expectError(error.MissingIndex, graph.plan(a, &both, call, .own));
-    try t.expect(mem.endsWith(u8, both.clash, try fmt.allocPrint(a, "\nrun blaze lock {s}", .{call})));
+}
+
+test "rust.package a project that the compiler wrote leaves the vendor/ of a project without a lock alone" {
+    var f: Fixture = try .init(&.{
+        .{ "ws/project.bl", "uses: (foo: \"1.6.0\")" },
+        .{ "ws/app/lib.bl", "pub fn go() { foo::run(); }" },
+        .{ "call/main.bl", "fn main() { target::go(); }" },
+    });
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const known: Registry = .{ .f = &f, .place = "registry" };
+    try known.publish("foo", "1.6.0", "");
+    // `blaze lock` for the call would not look here, so it could not fetch this.
+    try f.library("ws/vendor/foo", "foo", "1.6.0", "[dependencies]\nown='1'\n");
+    try about(&f, &.{.{ "target", "ws/app" }});
+    var fresh = try known.cache();
+    const units = try graph.plan(a, &fresh, try join(a, &.{ try f.root(), "call" }), .own);
+    try t.expect(uses(units, "foo") and !uses(units, "own"));
 }
 
 test "rust.package a project that the compiler wrote about two packages is not bound to the vendor/ of the first" {
@@ -106,6 +116,27 @@ test "rust.package a project that the compiler wrote about two packages is not b
         const units = try graph.plan(a, &fresh, try join(a, &.{ try f.root(), "call" }), .own);
         try t.expectEqual(5, units.len);
     }
+}
+
+test "rust.package a project that the compiler wrote about two packages says that it lacks a crate of the second" {
+    var f: Fixture = try .init(&.{
+        .{ "ws/project.bl", "uses: (foo: \"1.6.0\")" },
+        .{ "ws/app/lib.bl", "pub fn go() { foo::run(); }" },
+        .{ "other/project.bl", "uses: (bar: \"1.0.0\")" },
+        .{ "other/kit/lib.bl", "pub fn go() { bar::run(); }" },
+        .{ "call/main.bl", "fn main() { target::go(); kit::go(); }" },
+    });
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const known: Registry = .{ .f = &f, .place = "registry" };
+    try known.publish("foo", "1.6.0", "");
+    var c = try known.cache();
+    try updateLock(a, &c, try join(a, &.{ try f.root(), "ws" }));
+    try about(&f, &.{ .{ "target", "ws/app" }, .{ "kit", "other/kit" } });
+    const call = try join(a, &.{ try f.root(), "call" });
+    var fresh = try known.cache();
+    try t.expectError(error.MissingIndex, graph.plan(a, &fresh, call, .own));
+    try t.expectStringEndsWith(fresh.clash, try fmt.allocPrint(a, "\nrun blaze lock {s}", .{call}));
 }
 
 test "rust.package a project that the compiler wrote about a Cargo package leaves the vendor/ of its workspace alone" {

@@ -559,30 +559,36 @@ pub const Provider = struct {
         return graph.resolve(p.a, p, .{ .roots = roots, .opts = opts, .clash = &p.c.clash, .lock = lock });
     }
 
-    /// As `blaze.lock` in `root` says. A project that the compiler wrote is about a package: it takes the lock and the
-    /// vendor/ of that one's project, as long as they fit all that it names.
+    /// As `blaze.lock` in `root` says.
     fn answerFromDisk(p: *Provider, roots: []const m.Package, root: S) ![]m.Node {
+        if (generated(p.project)) |dir| return p.answerAbout(roots, root, dir);
         const c = p.c;
-        const about = generated(p.project);
-        const home = if (about) |dir| try graph.workspaceDir(p.a, c, dir) else root;
-        var lock = try project_lock.preferences(p.a, c.io, home);
-        // A Cargo workspace can also have a vendor/, which is not for us.
-        const borrowed = if (about) |dir| try locate(p.a, c, dir) != null else false;
-        const own = p.vendor;
-        if (borrowed) p.vendor = try .init(p.a, c, home);
+        var lock = try project_lock.preferences(p.a, c.io, root);
         return p.answer(roots, lock) catch |err| {
             // As in the solver, a pin of another platform can be wrong for this one in any way.
-            if (!(lock.only or borrowed) or failure.mayPass(err)) return p.advise(err, if (lock.only) home else root);
+            if (!lock.only or failure.mayPass(err)) return p.advise(err, root);
             const why = c.clash;
             lock.only = false;
-            p.vendor = own;
-            const free = p.answer(roots, lock);
-            // Without the pins there is an answer, or a crate that they lack is not here yet.
-            const stale = if (free) |_| true else |other| failure.unfetched(other);
-            // It can also name packages of other projects, whose crates this lock does not have.
-            if (generated(p.project) != null or !stale) return free catch |other| p.advise(other, root);
+            // It is stale if there is an answer without the pins, or if a crate that they lack is not here yet.
+            if (p.answer(roots, lock)) |_| {} else |free| if (!failure.unfetched(free)) return p.advise(free, root);
             c.clash = try mem.join(p.a, "\n", &.{ why, try project_lock.stale(p.a, root) });
             return error.StaleProjectLock;
+        };
+    }
+
+    /// For a project in `root` that the compiler wrote about the package in `dir`: as the lock of that one's project
+    /// says, with the vendor/ beside it. If they do not fit all that it names, or are stale, without them.
+    fn answerAbout(p: *Provider, roots: []const m.Package, root: S, dir: S) ![]m.Node {
+        const home = try graph.workspaceDir(p.a, p.c, dir);
+        var lock = try project_lock.preferences(p.a, p.c.io, home);
+        if (!lock.only) return p.answer(roots, lock) catch |err| p.advise(err, root);
+        const own = p.vendor;
+        p.vendor = try .init(p.a, p.c, home);
+        return p.answer(roots, lock) catch |err| {
+            if (failure.mayPass(err)) return p.advise(err, home);
+            lock.only = false;
+            p.vendor = own;
+            return p.answer(roots, lock) catch |free| p.advise(free, root);
         };
     }
 
