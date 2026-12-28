@@ -111,6 +111,8 @@ pub const Persistent = struct {
     memory: heap.ArenaAllocator = .init(general),
     lib: ?*Library = null,
     key: S = "",
+    lib_profile: @FieldType(graph.Options, "profile") = .dev,
+    lib_single: bool = false,
     test_home: if (builtin.is_test) ?S else void = if (builtin.is_test) null else {},
 
     pub fn init(io: Io) !Persistent {
@@ -151,13 +153,16 @@ pub const Persistent = struct {
         self.lease.release();
     }
 
-    // The process fixes the compiler and pinned library. Recheck script inputs and target.
+    // The process fixes the compiler and pinned library. Recheck script inputs, target, profile and mode.
     fn library(self: *Persistent, a: A, io: Io, options: graph.Options) !*Library {
         const corpus = try files.corpus(a);
         const key = try @import("replay.zig").identity(a, io, corpus);
+        const lib_opts = options.library();
         if (self.lib) |l| {
             if (std.mem.eql(u8, self.key, key) and
-                std.mem.eql(u8, l.triple, options.target) and
+                std.mem.eql(u8, l.triple, lib_opts.target) and
+                self.lib_profile == lib_opts.profile and
+                self.lib_single == lib_opts.single_package and
                 try l.uses.current(a, io, corpus))
             {
                 return l;
@@ -168,6 +173,8 @@ pub const Persistent = struct {
         _ = self.memory.reset(.free_all);
         const memory = self.memory.allocator();
         self.key = try memory.dupe(u8, key);
+        self.lib_profile = lib_opts.profile;
+        self.lib_single = lib_opts.single_package;
         const l = try memory.create(Library);
         l.* = try Library.load(memory, general, io, options, self.lease.pool);
         self.lib = l;
@@ -1881,6 +1888,8 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     } else o.rows = requested orelse &local;
     const isolated = try fetched(run_a, io, &o, w);
     const others = isolated or given.restricted;
+    const saved_left_out = passes.left_out;
+    defer passes.left_out = saved_left_out;
     passes.left_out = o.without;
     o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
