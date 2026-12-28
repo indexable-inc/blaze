@@ -495,7 +495,6 @@ const Rig = struct {
             db,
             try p.crates(mem),
             &p.plan,
-            p.keys,
             at,
             if (keeping) &program.own else null,
             .{ .pool = rig.pool },

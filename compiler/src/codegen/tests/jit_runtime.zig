@@ -509,7 +509,8 @@ test "saved images and lazy JITs build the thread locals of their own process" {
         var mod: Module = .{};
         const id = try Probe.add(&mod, alignment);
         defer mod.deinit(testing.allocator);
-        const compiled = try fixture.compileNative(a, &mod);
+        var compiled = try fixture.compileNative(testing.allocator, &mod);
+        defer compiled.deinit(testing.allocator);
         const image: images.Image = .{ .compiled = compiled, .main = id, .kind = .scalar, .size = 8 };
         const bytes = try images.encode(a, image);
         for (0..2) |_| {

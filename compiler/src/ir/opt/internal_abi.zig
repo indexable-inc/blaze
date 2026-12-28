@@ -305,7 +305,7 @@ pub fn runWith(
     var total: Stats = .{};
 
     for (0..max_opt_rounds) |_| {
-        _ = local_arena.reset(.retain_capacity);
+        _ = local_arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         const s = local_arena.allocator();
         const round_stats = try runOnce(a, s, module, dirty, effects_cache, effects_dirty, team);
         if (round_stats.functions_changed == 0) break;

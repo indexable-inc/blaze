@@ -133,17 +133,16 @@ fn Ring(comptime T: type, comptime cap_pow2: usize, comptime legacy: bool) type 
 
 const pool = @import("work_pool.zig");
 
-/// Initialize in place. All allocations expire together at the job boundary.
+/// Initialize in place. The last allocation can grow or be freed in place, and all
+/// overflow beyond `scratch_kept` returns to the backing allocator at the job boundary.
 pub const CoreScratch = struct {
     buf: [128 * 1024]u8 align(128),
-    fixed: std.heap.FixedBufferAllocator,
+    first: std.heap.BufferFirstAllocator,
     arena: std.heap.ArenaAllocator,
-    spilled: bool,
 
     pub fn init(self: *CoreScratch, backing: A) void {
-        self.fixed = .init(&self.buf);
         self.arena = .init(backing);
-        self.spilled = false;
+        self.first = .init(&self.buf, self.arena.allocator());
     }
 
     pub fn deinit(self: *CoreScratch) void {
@@ -151,29 +150,16 @@ pub const CoreScratch = struct {
     }
 
     pub inline fn reset(self: *CoreScratch) void {
-        self.fixed.end_index = 0;
-        if (self.spilled) {
+        self.first.fixed_buffer_allocator.reset();
+        if (self.arena.queryCapacity() != 0) {
             @branchHint(.unlikely);
             // Failed consolidation still resets the arena.
-            _ = self.arena.reset(.retain_capacity);
-            self.spilled = false;
+            _ = self.arena.reset(.{ .retain_with_limit = @import("arena.zig").scratch_kept });
         }
     }
 
     pub fn allocator(self: *CoreScratch) A {
-        return .{ .ptr = self, .vtable = &.{
-            .alloc = allocate,
-            .resize = A.noResize,
-            .remap = A.noRemap,
-            .free = A.noFree,
-        } };
-    }
-
-    fn allocate(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *CoreScratch = @ptrCast(@alignCast(ptr));
-        if (self.fixed.allocator().rawAlloc(len, alignment, ra)) |p| return p;
-        self.spilled = true;
-        return self.arena.allocator().rawAlloc(len, alignment, ra);
+        return self.first.allocator();
     }
 };
 

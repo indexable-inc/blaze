@@ -13,6 +13,7 @@ const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 const math = std.math;
+const ArrayList = std.ArrayList;
 const full = math.maxInt(u64);
 const lowest = math.minInt(i64);
 const highest = math.maxInt(i64);
@@ -163,7 +164,7 @@ ranges: []Range,
 /// The range at the definition, which later branches do not narrow.
 settled: []Range,
 why: []Because,
-orders: std.ArrayList(Order) = .empty,
+orders: ArrayList(Order) = .empty,
 /// The newest order that starts at each value, and the newest that ends there.
 first: []u32,
 last: []u32,
@@ -171,18 +172,20 @@ last: []u32,
 taken: []Id,
 sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
 /// Words that a value was compared with and is not, where its range has room for them, as for the tag of an enum.
-bars: std.ArrayList(struct { id: Id, not: u64 }) = .empty,
+bars: ArrayList(struct { id: Id, not: u64 }) = .empty,
+/// Signed intervals proved for sign-extended narrow integers (`asr(shl(id, shift), shift)`).
+narrow: ArrayList(struct { id: Id, shift: u6, smin: i64, smax: i64 }) = .empty,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
 /// The arms of a `select` when its condition is false and when it is true, as its definition found them.
 arms: std.AutoHashMapUnmanaged(Id, struct { of: ssa.Inst, ranges: [2]Range }) = .empty,
-undo: std.ArrayList(Undo) = .empty,
+undo: ArrayList(Undo) = .empty,
 block: Block = 0,
 /// Set while a pass asks what an edge would mean, and so what is learned holds nowhere else.
 supposing: bool = false,
 
 const Undo = struct { id: Id, range: Range, because: Because };
-pub const Mark = struct { undo: usize, bars: usize, block: Block };
+pub const Mark = struct { undo: usize, bars: usize, narrow: usize, block: Block };
 
 pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const n = f.insts.len;
@@ -223,6 +226,7 @@ pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
     s.arms.deinit(s.a);
     s.bars.deinit(s.a);
+    s.narrow.deinit(s.a);
     s.undo.deinit(s.a);
     s.a.free(s.home);
     s.a.free(s.ranges);
@@ -236,7 +240,7 @@ pub fn deinit(s: *Store) void {
 }
 
 pub fn mark(s: *const Store) Mark {
-    return .{ .undo = s.undo.items.len, .bars = s.bars.items.len, .block = s.block };
+    return .{ .undo = s.undo.items.len, .bars = s.bars.items.len, .narrow = s.narrow.items.len, .block = s.block };
 }
 
 pub fn leave(s: *Store, m: Mark) void {
@@ -246,6 +250,7 @@ pub fn leave(s: *Store, m: Mark) void {
         s.why[u.id] = u.because;
     }
     s.bars.shrinkRetainingCapacity(m.bars);
+    s.narrow.shrinkRetainingCapacity(m.narrow);
     s.block = m.block;
 }
 
@@ -284,7 +289,9 @@ pub fn known(s: *const Store, id: Id) ?u64 {
     if (id >= s.f.insts.len) return null;
     const x = s.f.insts.get(id);
     if (!x.op.isCompare()) return null;
-    return @intFromBool(s.decide(x.op, x.lhs, x.rhs) orelse return null);
+    if (s.decide(x.op, x.lhs, x.rhs)) |v| return @intFromBool(v);
+    if (s.overflowTest(x)) |test_| if (s.overflows(test_)) |v| return @intFromBool(v == test_.truth);
+    return null;
 }
 
 /// The range of a value whose definition the walk may not have reached, or did before it learned more, from what it is
@@ -334,10 +341,39 @@ pub fn learn(s: *Store, id: Id, r: Range, because: Because) !void {
             try s.undo.append(s.a, .{ .id = at, .range = old, .because = s.why[at] });
             s.ranges[at] = new;
             s.why[at] = because;
+            try s.recordNarrowSigned(at, new);
         }
         const op = s.f.insts.items(.op)[at];
         if (op != .copy and op != .reinterpret) return;
         at = s.f.insts.items(.lhs)[at];
+    }
+}
+
+/// If `at` is `asr(shl(src, k), k)` (sign-extension of a narrow signed integer), remember its narrowed
+/// signed interval on `src` (and through any redundant low-bit mask) so signed overflow checks on `src`
+/// can prove safety when `src` is stored zero-extended in a 64-bit register.
+fn recordNarrowSigned(s: *Store, at: Id, r: Range) !void {
+    const x = s.f.insts.get(at);
+    if (x.op != .asr or s.wide(x)) return;
+    const by = s.settledOf(x.rhs).single() orelse return;
+    if (by == 0 or by >= 64 or x.lhs >= s.f.insts.len) return;
+    const up = s.f.insts.get(x.lhs);
+    if (up.op != .shl or s.wide(up) or s.settledOf(up.rhs).single() != by) return;
+    const sh: u6 = @intCast(by);
+    const bound = @as(i128, 1) << @intCast(63 - sh);
+    if (r.smin < -bound or r.smax >= bound) return;
+    if (r.smin <= -bound and r.smax >= bound - 1) return;
+    const src = s.plain(up.lhs);
+    try s.narrow.append(s.a, .{ .id = src, .shift = sh, .smin = r.smin, .smax = r.smax });
+    const mask: u64 = @as(u64, full) >> sh;
+    if (checks.made(s.f, src, .bit_and)) |masked| {
+        const inner = if (s.settledOf(masked.rhs).single() == mask)
+            masked.lhs
+        else if (s.settledOf(masked.lhs).single() == mask)
+            masked.rhs
+        else
+            return;
+        try s.narrow.append(s.a, .{ .id = s.plain(inner), .shift = sh, .smin = r.smin, .smax = r.smax });
     }
 }
 
@@ -614,6 +650,11 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
             };
             r.tighten();
             try s.learn(v.lhs, r, because);
+        } else if (v.op == .umulh and c == 0) {
+            const la = s.of(v.lhs);
+            const lb = s.of(v.rhs);
+            if (lb.umin > 0) try s.learn(v.lhs, .upTo(full / lb.umin), because);
+            if (la.umin > 0) try s.learn(v.rhs, .upTo(full / la.umin), because);
         }
     }
 }
@@ -628,6 +669,9 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         }
         if (r.umin == c) r.umin += 1;
         if (r.umax == c) r.umax -= 1;
+        const sc: i64 = @bitCast(c);
+        if (r.smin == sc and r.smin < r.smax) r.smin += 1;
+        if (r.smax == sc and r.smin < r.smax) r.smax -= 1;
         r.tighten();
         try s.learn(pair[0], r, because);
         // One bit that is not clear is set; `a >> k != 0` means `a >= 1 << k`.
@@ -793,10 +837,9 @@ pub fn overflow(s: *const Store, x: ssa.Inst) ?checks.Test {
 
 fn overflowTest(s: *const Store, x: ssa.Inst) ?checks.Test {
     if (x.op == .cmp_eq or x.op == .cmp_ne) {
-        return .{
-            .of = s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs) orelse return null,
-            .truth = x.op == .cmp_ne,
-        };
+        if (s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs)) |prod_ovf| {
+            return .{ .of = prod_ovf, .truth = x.op == .cmp_ne };
+        }
     }
     const left = s.of(x.lhs);
     const right = s.of(x.rhs);
@@ -811,13 +854,39 @@ fn product(s: *const Store, high: Id, sign: Id) ?Overflow {
     return if (pairs(low, h.lhs, h.rhs)) .{ .op = .mul, .a = h.lhs, .b = h.rhs, .result = spread.lhs } else null;
 }
 
+/// Tightest signed range `[smin, smax]` of `id` interpreted at width `sign` (`1 << (width - 1)`).
+fn signedAt(s: *const Store, id: Id, sign: u64) ?Range {
+    const r = s.of(id);
+    if (sign == checks.word_sign) return r;
+    const bound: i128 = sign;
+    const mask = sign | (sign - 1);
+    const sh: u6 = @intCast(@clz(sign));
+    var smin: i64 = @intCast(-bound);
+    var smax: i64 = @intCast(bound - 1);
+    if (r.smin >= -bound and r.smax < bound) {
+        smin = @max(smin, r.smin);
+        smax = @min(smax, r.smax);
+    } else if (r.umin >= sign and r.umax <= mask) {
+        smin = @max(smin, @as(i64, @intCast(@as(i128, r.umin) - 2 * bound)));
+        smax = @min(smax, @as(i64, @intCast(@as(i128, r.umax) - 2 * bound)));
+    }
+    const base = s.plain(id);
+    const narrow_items = s.narrow.items;
+    for (narrow_items[narrow_items.len -| barred_most..]) |one| {
+        if (one.id == base and one.shift == sh) {
+            smin = @max(smin, one.smin);
+            smax = @min(smax, one.smax);
+        }
+    }
+    if (smin > smax) return null;
+    return .within(smin, smax);
+}
+
 /// Whether `a op b` overflows, if it is the same whenever control is here.
 fn overflows(s: *const Store, t: checks.Test) ?bool {
-    const a = s.of(t.of.a);
-    const b = s.of(t.of.b);
+    const a = s.signedAt(t.of.a, t.sign) orelse return null;
+    const b = s.signedAt(t.of.b, t.sign) orelse return null;
     const bound: i128 = t.sign;
-    // Only when both original inputs fit does the test concern their mathematical values.
-    if (@min(a.smin, b.smin) < -bound or @max(a.smax, b.smax) >= bound) return null;
     const low, const high = ends(t.of.op, a, b);
     if (low >= -bound and high < bound) return false;
     return if (high < -bound or low >= bound) true else null;
@@ -1261,8 +1330,42 @@ pub fn transfer(s: *const Store, id: Id) Range {
     }
     if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
     if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+    // For any power-of-two mask M = 2^k - 1, `((p +% M) & ~M) -% p == (-%p) & M <= M` for all 64-bit `p`.
+    if (x.op == .sub and (x.ty == .u64 or x.ty == .ptr)) {
+        if (alignSlackMask(s, x.lhs, x.rhs)) |mask| r.umax = @min(r.umax, mask);
+    }
+    if (x.op == .umulh or x.op == .mul) {
+        const l_max = @min(s.of(x.lhs).umax, s.most(x.lhs, null));
+        const r_max = @min(s.of(x.rhs).umax, s.most(x.rhs, null));
+        const prod = @as(u128, l_max) * r_max;
+        if (x.op == .umulh) {
+            r.umax = @min(r.umax, @as(u64, @intCast(prod >> 64)));
+        } else if (prod <= full) {
+            r.umax = @min(r.umax, @as(u64, @intCast(prod)));
+        }
+    }
     r.tighten();
     return r;
+}
+
+/// If `lhs` is `((rhs +% M) & ~M)` for a power-of-two alignment mask `M = 2^k - 1`, returns `M`.
+fn alignSlackMask(s: *const Store, lhs: Id, rhs: Id) ?u64 {
+    if (lhs >= s.f.insts.len) return null;
+    const masked = s.f.insts.get(lhs);
+    if (masked.op != .bit_and or s.wide(masked)) return null;
+    const base_rhs = s.plain(rhs);
+    for ([_][2]Id{ .{ masked.lhs, masked.rhs }, .{ masked.rhs, masked.lhs } }) |and_pair| {
+        const hi_mask = s.of(and_pair[1]).single() orelse continue;
+        const m = ~hi_mask;
+        if (m == 0 or m == full or (m & (m +% 1)) != 0) continue;
+        if (and_pair[0] >= s.f.insts.len) continue;
+        const added = s.f.insts.get(and_pair[0]);
+        if (added.op != .add or s.wide(added)) continue;
+        for ([_][2]Id{ .{ added.lhs, added.rhs }, .{ added.rhs, added.lhs } }) |add_pair| {
+            if (s.of(add_pair[1]).single() == m and s.plain(add_pair[0]) == base_rhs) return m;
+        }
+    }
+    return null;
 }
 
 /// Whether `base + at * size` is the address of an element of a slice that the caller lent. Such an address is not

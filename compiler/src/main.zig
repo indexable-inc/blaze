@@ -163,7 +163,8 @@ fn mergeDriver(a: Allocator, io: Io, args: []const Bytes) !u8 {
 /// One line a command, so that two branches can each add one.
 const protocol = @import("cli/session.zig");
 const cells = @import("cli/session_cmd.zig");
-const help = cells.help ++ protocol.help ++
+const daemon = @import("cli/daemon.zig");
+const help = cells.help ++ protocol.help ++ daemon.help ++
     check_usage ++ "\n" ++
     "blaze lock [DIR]\n" ++
     from_cargo_usage ++ "\n" ++
@@ -212,10 +213,8 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
             return 129;
         };
     }
-    const json = for (args) |arg| {
-        if (eq(arg, "--json")) break true;
-    } else false;
     const ci = os_fast.lookupEnv(init.minimal.environ, "CI") != null;
+    if (eq(cmd, "daemon")) return daemon.command(a, io, init.minimal.environ, args, stdout, stderr, question);
     if (eq(cmd, "session")) {
         if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
         if (args.len == 1 and eq(args[0], "--help")) {
@@ -223,6 +222,25 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
             return 0;
         }
         return cells.run(a, io, args);
+    }
+    if (try daemon.route(a, init.minimal.environ, argv)) |routed| {
+        if (eq(routed.cmd, "build") and wasm_cmd.requested(routed.args)) {
+            return wasm_cmd.run(a, io, routed.args, stdout);
+        }
+        if (try daemon.tryForward(
+            a,
+            io,
+            init.minimal.environ,
+            routed.cmd,
+            routed.args,
+            ci,
+            routed.explicit,
+            stdout,
+            stderr,
+        )) |rc| {
+            return rc;
+        }
+        return question(a, io, ci, routed.cmd, routed.args, stdout, stderr, null);
     }
     if (eq(cmd, "check") or eq(cmd, "test") or eq(cmd, "world")) {
         return question(a, io, ci, cmd, args, stdout, stderr, null);
@@ -253,12 +271,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
     if (eq(cmd, "build")) {
         // One file that names its exports on the command line. A package names them in its source.
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
-        const capture = args.len != 0 and eq(args[0], "--script-inputs");
-        var o = try commands.BuildOptions.parse(a, args[@intFromBool(capture)..]) orelse
-            return diagnose(usage_mark ++ build_usage, .{});
-        var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
-        if (capture) o.script_inputs = &report;
-        return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
+        return question(a, io, ci, cmd, args, stdout, stderr, null);
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "__live_server")) return @import("cli/live_server.zig").serve(a, io, args);
@@ -545,6 +558,15 @@ fn question(
         var o = try commands.checkOptions(a, args) orelse return usageError(stderr, usage_mark ++ check_usage, .{});
         o.stays = state != null;
         return projectCommand(a, io, .{ .check = o }, stderr, json, ci);
+    }
+    if (eq(cmd, "build")) {
+        const capture = args.len != 0 and eq(args[0], "--script-inputs");
+        var o = try commands.BuildOptions.parse(a, args[@intFromBool(capture)..]) orelse
+            return usageError(stderr, usage_mark ++ build_usage, .{});
+        o.stays = state != null;
+        var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
+        if (capture) o.script_inputs = &report;
+        return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
     }
     if (eq(cmd, "world")) {
         const o = try commands.WorldOptions.parse(a, args) orelse

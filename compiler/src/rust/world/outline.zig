@@ -80,7 +80,7 @@ pub const Outline = struct {
             const d = try Def.init(c.options.id, @intCast(i));
             const kind = id.kindOf(c, d) orelse continue;
             const x = try extent.of(scratch.allocator(), c.ast(place.buffer), c.view(place.buffer), place.node);
-            _ = scratch.reset(.retain_capacity);
+            _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             try found.append(a, .{
                 .id = try o.names.get(d),
                 .kind = kind,

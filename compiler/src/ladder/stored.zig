@@ -158,7 +158,7 @@ fn nameOf(library: []const *const rust.names.Crate) verdicts.Key {
 
 /// By the number of a crate above the library, its key.
 fn keysOf(a: A, p: *Package, at: verdicts.At, first: usize, team: Team) ![]const ?verdicts.Key {
-    const all = try verdicts.keys(a, &p.plan, p.keys, at, team);
+    const all = try verdicts.keys(a, &p.plan, at, team);
     const own = try a.alloc(?verdicts.Key, p.front.crates.items.len - first);
     @memset(own, null);
     for (p.plan.built, all) |built, key| {
@@ -284,7 +284,6 @@ pub fn compare(
                 &db,
                 try p.crates(a),
                 &p.plan,
-                p.keys,
                 null,
                 null,
                 team,
