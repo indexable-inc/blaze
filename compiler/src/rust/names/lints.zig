@@ -1,10 +1,10 @@
 //! Whether one of rustc's lints speaks of a piece of code. In our language what they name is wrong. In Rust it is wrong
 //! too, but the code can allow it, and no lint speaks of a package that somebody else maintains. What rustc refuses and
 //! this accepts: the lint in a crate that only warns of it and denies `warnings`, an attribute that allows a lint
-//! inside of a `forbid` where nothing is wrong, a number whose only leave is the attribute of a parameter or field of a
-//! pattern and that stands in an item inside of it, and a float that its type cannot hold. For the number that a const
-//! parameter defaults to, the attribute of the parameter counts before that of its item. rustc hears the parameter's
-//! only where the item has no attribute, so there this can also refuse what rustc accepts.
+//! inside of a `forbid` where nothing is wrong, a number whose only leave is the attribute of a parameter, also a type
+//! parameter, and that stands in an item inside of it, and a float that its type cannot hold. For the number that a
+//! const parameter defaults to, the attribute of the parameter counts before that of its item. rustc hears the
+//! parameter's only where the item has no attribute, so there this can also refuse what rustc accepts.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const model = @import("../package/model.zig");
