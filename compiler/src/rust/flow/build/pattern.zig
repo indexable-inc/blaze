@@ -846,7 +846,7 @@ const Fields = struct {
     }
 
     /// The element that the pattern before `pos` stands for, or the elements of `y @ ..`.
-    fn element(it: *Fields, s: anytype, seq: Sequence, p: hir.Pat) anyerror!Field {
+    fn element(it: *Fields, s: anytype, seq: Sequence, p: hir.Pat) !Field {
         const base = switch (it.parent.value) {
             .copy, .move => |v| v,
             .constant => return error.GapSlicePatternConstant,
