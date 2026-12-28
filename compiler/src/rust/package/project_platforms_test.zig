@@ -817,7 +817,7 @@ test "rust.package a pin that this machine does not have is no stale lock, and b
         try updateLockFrom(a, &alone, &unreached, try f.root());
         try t.expectStringStartsWith(alone.note, try fmt.allocPrint(
             a,
-            "note: this machine does not know foo {s}, which blaze.lock had\nnote: could not look for newer versions: ",
+            "note: this machine does not know foo {s}, which was pinned\nnote: could not look for newer versions: ",
             .{case.pinned},
         ));
     }

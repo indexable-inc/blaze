@@ -206,7 +206,7 @@ const Run = struct {
             const records = c.headers.get(pin.name) orelse continue;
             if (Lock.unknown(pin.version, records) == null) continue;
             r.old = true;
-            const row = "note: this machine does not know {s} {s}, which blaze.lock had";
+            const row = "note: this machine does not know {s} {s}, which was pinned";
             try r.unknown.append(a, try fmt.allocPrint(a, row, .{ pin.name, pin.version }));
         }
         // Ends because each round has only pins of the round before, and goes on only with fewer.
