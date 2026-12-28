@@ -108,17 +108,62 @@ pub fn retarget(f: *Function, from: ssa.BlockId, old: ssa.BlockId, new: ssa.Bloc
 
 /// A block at the end of the function for what happens only on this edge.
 pub fn split(a: A, f: *Function, edge: Edge) !ssa.BlockId {
+    return insert(a, f, edge, &.{});
+}
+
+fn insert(a: A, f: *Function, edge: Edge, code: []const ssa.Inst) !ssa.BlockId {
     std.debug.assert(splits(f, edge));
     const new: ssa.BlockId = @intCast(f.blocks.items.len);
     const start: u32 = @intCast(f.insts.len);
     try f.insts.append(a, .{ .op = .block, .ty = .void, .aux = new });
+    for (code) |x| try f.insts.append(a, x);
     try f.insts.append(a, .{ .op = .jump, .ty = .void, .aux = edge.to });
     const preds: u32 = @intCast(f.block_preds.items.len);
     try f.block_preds.append(a, edge.from);
-    try f.blocks.append(a, .{ .inst_start = start, .inst_end = start + 2, .preds_start = preds, .preds_len = 1 });
+    try f.blocks.append(a, .{
+        .inst_start = start,
+        .inst_end = @intCast(f.insts.len),
+        .preds_start = preds,
+        .preds_len = 1,
+    });
     retarget(f, edge.from, edge.to, new);
     renamePred(f, edge.to, edge.from, new);
     return new;
+}
+
+/// Some operands, such as the mask of `vshuf_u32x4`, must be constants and not phis. So each constant of `blocks`, a
+/// loop that only `edge` enters, that is used behind the loop gets a copy on the way into it, and the uses there read
+/// that one. The copies have a block of their own, as nothing may stand between a call and its `unwind`. Returns where
+/// the loop is entered from now.
+pub fn constantsBefore(a: A, f: *Function, scratch: A, edge: Edge, blocks: []const ssa.BlockId) !ssa.BlockId {
+    const start: u32 = @intCast(f.insts.len);
+    // A constant of the loop has itself here until a use behind the loop needs a copy.
+    const copies = try scratch.alloc(ssa.ValueId, start);
+    @memset(copies, NONE);
+    for (blocks) |b| {
+        const info = f.blocks.items[b];
+        for (info.inst_start..info.inst_end) |i| {
+            if (f.insts.items(.op)[i] == .const_u64) copies[i] = @intCast(i);
+        }
+    }
+    var code: std.ArrayList(ssa.Inst) = .empty;
+    for (f.blocks.items, 0..) |info, b| {
+        if (mem.findScalar(ssa.BlockId, blocks, @intCast(b)) != null) continue;
+        for (info.inst_start + 1..info.inst_end) |i| {
+            var inputs = f.operands(i);
+            while (inputs.next()) |input| {
+                const v = input.value;
+                if (v >= start or copies[v] == NONE) continue;
+                if (copies[v] == v) {
+                    try code.append(scratch, f.insts.get(v));
+                    // Behind the `block` that `insert` writes first.
+                    copies[v] = start + @as(u32, @intCast(code.items.len));
+                }
+                input.set(f, @intCast(i), copies[v]);
+            }
+        }
+    }
+    return if (code.items.len == 0) edge.from else insert(a, f, edge, code.items);
 }
 
 /// The edge that came to `b` from `old` comes from `new`, with the same values.

@@ -622,45 +622,9 @@ fn value(f: *const F, known: *const AutoHashMapUnmanaged(Id, ?Known), id: Id) ?K
 }
 
 fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes: *u32) !void {
-    const old_inst_len = f.insts.len;
-    // What an operand needs as a constant must not become a phi. So a constant that is used behind the loop gets a
-    // copy in a block of its own on the way into the loop, and the uses there read that one.
-    const constants = try s.alloc(Id, old_inst_len);
-    @memset(constants, NONE);
-    try f.insts.append(a, .{ .op = .block, .ty = .void, .aux = @intCast(f.blocks.items.len) });
-    for (f.blocks.items, 0..) |info, b| {
-        if (mem.findScalar(Block, loop.blocks, @intCast(b)) != null) continue;
-        for (info.inst_start + 1..info.inst_end) |i| {
-            var inputs = f.operands(i);
-            while (inputs.next()) |input| {
-                const v = input.value;
-                if (v >= old_inst_len or f.insts.items(.op)[v] != .const_u64 or !inBlocks(f, loop.blocks, v)) continue;
-                if (constants[v] == NONE) {
-                    constants[v] = @intCast(f.insts.len);
-                    try f.insts.append(a, f.insts.get(v));
-                }
-                input.set(f, @intCast(i), constants[v]);
-            }
-        }
-    }
-    var before = loop.pre;
-    if (f.insts.len == old_inst_len + 1) {
-        f.insts.len = old_inst_len;
-    } else {
-        before = @intCast(f.blocks.items.len);
-        try f.insts.append(a, .{ .op = .jump, .ty = .void, .aux = loop.header });
-        const preds: u32 = @intCast(f.block_preds.items.len);
-        try f.block_preds.append(a, loop.pre);
-        try f.blocks.append(a, .{
-            .inst_start = @intCast(old_inst_len),
-            .inst_end = @intCast(f.insts.len),
-            .preds_start = preds,
-            .preds_len = 1,
-        });
-        cfg.retarget(f, loop.pre, loop.header, before);
-    }
-
-    const map = try s.alloc(Id, old_inst_len);
+    const pre = try cfg.constantsBefore(a, f, s, .{ .from = loop.pre, .to = loop.header }, loop.blocks);
+    var before = pre;
+    const map = try s.alloc(Id, f.insts.len);
     for (map, 0..) |*id, i| id.* = @intCast(i);
     const to = try s.alloc(Block, f.blocks.items.len);
     const head = f.blocks.items[loop.header];
@@ -749,7 +713,7 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
     }
     // Into the loop as from the last turn.
     const preds = f.block_preds.items[head.preds_start..][0..head.preds_len];
-    preds[mem.findScalar(Block, preds, loop.pre).?] = before;
+    preds[mem.findScalar(Block, preds, pre).?] = before;
     var phi = head.inst_start + 1;
     while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
         const args = f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..2];
