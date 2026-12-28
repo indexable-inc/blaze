@@ -113,8 +113,8 @@ const Solver = struct {
         var found: ?S = null;
         var ids = s.in.lock.registry.keyIterator();
         pins: while (ids.next()) |id| {
-            if (!eq(id.name, name) or !Lock.unknown(id.version, records)) continue;
-            const version = sv.Version.parse(id.version) catch unreachable;
+            if (!eq(id.name, name)) continue;
+            const version = Lock.unknown(id.version, records) orelse continue;
             if (!req.matches(version) or (top != null and version.order(top.?) != .gt)) continue;
             for (selected) |prev| if (prev.v.compatible(version)) continue :pins;
             top = version;
@@ -356,6 +356,8 @@ const Solver = struct {
                 try mem.join(s.a, " ", chosen),
             });
         };
+        // A pin that is not here can also come after this one.
+        decision.more = decision.more or s.lost(d.package, req, records, null) != null;
         s.next += 1;
         const p = try provider.registry(d.package, r);
         if (!eq(p.name, d.package) or !eq(p.version, r.text)) return error.RegistryMismatch;

@@ -454,21 +454,25 @@ test "rust.package an error of the project itself is not a stale lock" {
     const b = try join(a, &.{ try f.root(), "b" });
     try t.expectError(error.UnknownFeature, graph.plan(a, &alone, b, .own));
     try t.expectEqualStrings(
-        try fmt.allocPrint(a, "foo 1.2.0 has no feature y\nrun blaze lock {s}", .{try f.root()}),
+        try fmt.allocPrint(a, "foo 1.2.0 has no feature y\nblaze lock {s} looks for newer versions", .{try f.root()}),
         alone.clash,
     );
     for ([_]struct { uses: S, err: anyerror, why: S }{
         .{
             .uses = "uses: (p: (version: \"1.0.0\", features: [\"nope\"]), q: \"1.0.0\")",
             .err = error.UnknownFeature,
-            .why = try fmt.allocPrint(a, "p 1.0.0 has no feature nope\nrun blaze lock {s}", .{try f.root()}),
+            .why = try fmt.allocPrint(
+                a,
+                "p 1.0.0 has no feature nope\nblaze lock {s} looks for newer versions",
+                .{try f.root()},
+            ),
         },
         .{
             .uses = "uses: (p: \"1.0.0\", q: \"1.0.1\")",
             .err = error.VersionConflict,
             .why = try fmt.allocPrint(
                 a,
-                "a 0.0.0 needs q =1.0.1, and no version fits\nrun blaze lock {s}",
+                "a 0.0.0 needs q =1.0.1, and no version fits\nblaze lock {s} looks for newer versions",
                 .{try f.root()},
             ),
         },
@@ -784,14 +788,30 @@ test "rust.package a project that the compiler wrote about a package chooses as 
         try t.expect(uses(units, "foo"));
         try t.expect(!uses(units, "nix"));
     }
-    // The crate that the package's project has in vendor/ is not in the index, and not needed.
+    // This machine's index lacks a pinned version: the call says it as the package does.
+    const less: Registry = .{ .f = &f, .place = "less" };
+    try less.publish("lib", "1.0.0", "[dependencies]\nfoo='1'\n");
+    try less.publish("pinner", "1.0.0", "[dependencies]\nfoo='=1.2.0'\n");
+    try less.publish("foo", "1.1.0", "");
+    for ([_]S{ "call", "ws/app" }) |dir| {
+        var lacking = try less.cache();
+        const place = try fs.path.resolveAlloc(a, &.{ try f.root(), dir });
+        try t.expectError(error.MissingIndex, graph.plan(a, &lacking, place, .{ .host = linux, .target = linux }));
+        try t.expectStringEndsWith(lacking.clash, try fmt.allocPrint(a, "\nrun blaze lock {s}/ws", .{try f.root()}));
+    }
+    // It takes what the package's project has in vendor/, here a crate that no index has.
     try f.write("ws/project.bl", "uses: (lib: \"1.0.0\")");
     try f.write("ws/tool/main.bl", "fn main() {}");
-    try f.library("ws/vendor/foo-1.6.0", "foo", "1.6.0", "");
+    try f.library("ws/vendor/foo-1.6.0", "foo", "1.6.0", "[dependencies]\nown='1'\n");
+    try f.library("ws/vendor/own", "own", "1.0.0", "");
     var vendored = try known.cache();
     try updateLock(a, &vendored, try join(a, &.{ try f.root(), "ws" }));
     var called = try known.cache();
-    try t.expect(uses(try graph.plan(a, &called, try join(a, &.{ try f.root(), "call" }), .own), "foo"));
+    const units = try graph.plan(a, &called, try join(a, &.{ try f.root(), "call" }), .own);
+    try t.expect(uses(units, "own"));
+    for (units) |unit| {
+        if (eq(unit.package.name, "foo")) try t.expectEqualStrings("1.6.0", unit.package.version);
+    }
     // It also uses a project whose crate is not fetched yet. The lock of the first does not hide what helps.
     try f.write("other/project.bl", "uses: (bar: \"1.0.0\")");
     try f.write("other/kit/lib.bl", "pub fn go() { bar::run(); }");
@@ -888,4 +908,38 @@ test "rust.package a build does not take the pin of another platform for a newer
     var here = try old.cache();
     try t.expectError(error.MissingIndex, graph.plan(a, &here, try f.root(), linux));
     try t.expect(mem.find(u8, here.clash, "does not have the 1.5.0 that blaze.lock pins") != null);
+}
+
+test "rust.package a build does not go back to an older crate where a pin that this machine does not have is the answer" {
+    var f: Fixture = try .init(&.{
+        .{ "project.bl", "uses: (top: \"1.0.0\", win: \"1.0.0\")" },
+        .{ "main.bl", "#[cfg(windows)] use win::run as x; fn main() { top::run(); }" },
+    });
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const old: Registry = .{ .f = &f, .place = "p/vendor/old" };
+    const new: Registry = .{ .f = &f, .place = "p/vendor/new" };
+    for ([_]Registry{ old, new }) |r| {
+        try r.publish("top", "1.0.0", "[dependencies]\nmid='1'\n");
+        try r.publish("mid", "1.1.0", "[dependencies]\nfoo='1'\n");
+        try r.publish("mid", "1.0.0", "");
+        try r.publish("win", "1.0.0", "[dependencies]\nfoo='=1.4.0'\nmid='=1.0.0'\n");
+        // On Unix nothing has the sys that this wants.
+        try r.publish("foo", "1.4.0", "[target.'cfg(unix)'.dependencies]\nsys='2'\n");
+        try r.publish("sys", "1.0.0", "");
+    }
+    // Published later than 1.4.0.
+    try new.publish("foo", "1.3.1", "");
+    var other = try new.cache();
+    try updateLock(a, &other, try f.root());
+    const linux: graph.Options = .{ .host = "x86_64-unknown-linux-gnu", .target = "x86_64-unknown-linux-gnu" };
+    var current = try new.cache();
+    const units = try graph.plan(a, &current, try f.root(), linux);
+    for (units) |unit| {
+        if (eq(unit.package.name, "foo")) try t.expectEqualStrings("1.3.1", unit.package.version);
+    }
+    try t.expect(uses(units, "foo"));
+    var here = try old.cache();
+    try t.expectError(error.MissingIndex, graph.plan(a, &here, try f.root(), linux));
+    try t.expect(mem.find(u8, here.clash, "does not have the 1.3.1 that blaze.lock pins") != null);
 }

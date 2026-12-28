@@ -122,11 +122,11 @@ pub const Lock = struct {
 
     /// Whether a pinned `version` is of the registry, but its index here has only `records`. A pin from Git has its
     /// source there, and a crate that lies in the project has no row in any index.
-    pub fn unknown(version: S, records: []const Record) bool {
-        _ = semver.Version.parse(version) catch return false;
+    pub fn unknown(version: S, records: []const Record) ?semver.Version {
+        const parsed = semver.Version.parse(version) catch return null;
         return for (records) |r| {
-            if (r.line.len == 0 or mem.eql(u8, r.text, version)) break false;
-        } else true;
+            if (r.line.len == 0 or mem.eql(u8, r.text, version)) break null;
+        } else parsed;
     }
 
     pub fn contains(self: *const Lock, name: S, version: S) bool {

@@ -59,7 +59,12 @@ pub fn updateLockFrom(a: A, here: *graph.Cache, online: *graph.Cache, dir: S) !v
         try run.write(here);
         const why = if (online.clash.len == 0) "" else try mem.concat(a, u8, &.{ ": ", online.clash });
         const row = "note: could not look for newer versions: {t}{s}";
-        try note(a, here, run.unknown.items);
+        mem.sort(S, run.unknown.items, {}, struct {
+            fn less(_: void, x: S, y: S) bool {
+                return mem.lessThan(u8, x, y);
+            }
+        }.less);
+        for (run.unknown.items) |line| try note(a, here, line);
         try note(a, here, try fmt.allocPrint(a, row, .{ err, why }));
         return;
     };
@@ -186,7 +191,7 @@ const Run = struct {
     /// here lacks a version that is pinned.
     old: bool = false,
     /// Notes about those versions.
-    unknown: ArrayList(u8) = .empty,
+    unknown: ArrayList(S) = .empty,
     /// Written by the compiler, about a package whose own project has the lock.
     generated: bool = false,
 
@@ -203,11 +208,10 @@ const Run = struct {
         var pins = saved.registry.keyIterator();
         while (pins.next()) |pin| {
             const records = c.headers.get(pin.name) orelse continue;
-            if (!Lock.unknown(pin.version, records)) continue;
+            if (Lock.unknown(pin.version, records) == null) continue;
             r.old = true;
-            const row = "{s}note: this machine does not know {s} {s}, which blaze.lock had";
-            const end = if (r.unknown.items.len == 0) "" else "\n";
-            try r.unknown.print(a, row, .{ end, pin.name, pin.version });
+            const row = "note: this machine does not know {s} {s}, which blaze.lock had";
+            try r.unknown.append(a, try fmt.allocPrint(a, row, .{ pin.name, pin.version }));
         }
         // Ends because each round has only pins of the round before, and goes on only with fewer.
         while (true) {
