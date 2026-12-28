@@ -5,6 +5,7 @@ const std = @import("std");
 const dense = @import("../../../store/dense.zig");
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
+const paths = @import("../paths.zig");
 const Key = paths.Key;
 const Run = paths.Run;
 const count = paths.count;
@@ -12,7 +13,6 @@ const IdMap = @import("../../map.zig").Map;
 const A = std.mem.Allocator;
 const assert = std.debug.assert;
 const mem = std.mem;
-const paths = @import("../paths.zig");
 const none = std.math.maxInt(u32);
 
 const Node = struct {

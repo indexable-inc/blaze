@@ -1,5 +1,5 @@
-//! Forward may-analysis. Unavailable, moved and assigned-since-storage-live
-//! are independent: a moved immutable binding still cannot be assigned twice.
+//! Forward may-analysis. Gone and assigned-since-storage-live are independent: a moved immutable binding still cannot
+//! be assigned twice.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
@@ -16,16 +16,15 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const Word = struct {
-    unavailable: u64 = 0,
-    moved: u64 = 0,
+    /// Never set, or moved. Which of the two is asked only about the path of a fault: see `cause`.
+    gone: u64 = 0,
     assigned: u64 = 0,
 
     pub fn join(self: *Word, src: Word) bool {
         const old = self.*;
-        self.unavailable |= src.unavailable;
-        self.moved |= src.moved;
+        self.gone |= src.gone;
         self.assigned |= src.assigned;
-        return old.unavailable != self.unavailable or old.moved != self.moved or old.assigned != self.assigned;
+        return old.gone != self.gone or old.assigned != self.assigned;
     }
 };
 
@@ -77,7 +76,8 @@ const Paths = struct {
             if (value == .move) try self.intern(a, ts, b, value.move);
             return;
         }
-        // Only the order needs it: rustc gives a place its path where it is first assigned or moved.
+        // Only the order needs it: rustc gives a place its path where it is first assigned or moved. It does so for a
+        // place that an index expression or a closure reads too, and in the blocks of the later arms of a match first.
         if (T == g.Statement and value == .assign) try self.intern(a, ts, b, value.assign.place);
         if (T == g.Terminator and value == .drop) try self.intern(a, ts, b, value.drop.place);
         switch (@typeInfo(T)) {
@@ -144,7 +144,7 @@ const Analysis = struct {
     const Trace = struct {
         path: g.Local,
         predecessor: bool = false,
-        taken: ?Taken = null,
+        last: ?Cause = null,
     };
     const Cause = union(enum) { unset, moved: Taken };
     plan: Plan,
@@ -161,8 +161,8 @@ const Analysis = struct {
     work: Work,
     origin: Origin,
     fault: ?Fault = null,
-    /// The path whose move an access needs explained, and the local that it is in.
-    failed: ?struct { path: g.Local, local: g.Local } = null,
+    /// The path that an access found gone.
+    failed: ?g.Local = null,
     trace: ?*Trace = null,
     reporting: bool = false,
     unwinding: bool = false,
@@ -243,29 +243,24 @@ const Analysis = struct {
         return if (i < self.body.locals.len) i else self.paths.nodes[i].bit;
     }
 
-    fn moved(self: *Analysis, id: g.Local) bool {
-        const i = self.bitOf(id);
-        return self.states.get(i / 64).moved >> @truncate(i) & 1 != 0;
-    }
-
     /// The moved path below it that rustc names.
     fn partial(self: *Analysis, id: g.Local) ?g.Local {
         if (self.paths.nodes.len == 0) return null;
         const node = self.paths.nodes[@backingInt(id)];
         var it: Masks = .{ .at = node.first, .end = node.end };
         while (it.next()) |m| {
-            const bits = self.states.get(m.word).moved & m.bits;
+            const bits = self.states.get(m.word).gone & m.bits;
             if (bits != 0) return self.paths.order[m.word * 64 + @ctz(bits) - self.body.locals.len].id;
         }
         return null;
     }
 
-    /// It moved, alone or with what is around it.
+    /// It is gone, alone or with what is around it.
     fn away(self: *Analysis, id: g.Local) bool {
-        var at = id;
-        while (!self.moved(at)) {
-            if (@backingInt(at) < self.body.locals.len) return false;
-            at = self.paths.order[self.bitOf(at) - self.body.locals.len].up;
+        var at = self.bitOf(id);
+        while (self.states.get(at / 64).gone >> @truncate(at) & 1 == 0) {
+            if (at < self.body.locals.len) return false;
+            at = self.bitOf(self.paths.order[at - self.body.locals.len].up);
         }
         return true;
     }
@@ -279,7 +274,7 @@ const Analysis = struct {
     }
 
     fn gone(self: *Analysis, id: g.Local) ?g.Local {
-        return if (self.moved(id)) id else self.partial(id);
+        return if (self.away(id)) id else self.partial(id);
     }
 
     /// The moved path that rustc names for a run: in the latest element of it that is not whole.
@@ -319,8 +314,8 @@ const Analysis = struct {
         for ([_]Masks{ .{ .at = node.bit, .end = node.bit + 1 }, .{ .at = node.first, .end = node.end } }) |range| {
             var it = range;
             while (it.next()) |m| {
-                if (self.states.get(m.word).moved & m.bits != 0) {
-                    self.states.at(m.word).moved &= ~m.bits;
+                if (self.states.get(m.word).gone & m.bits != 0) {
+                    self.states.at(m.word).gone &= ~m.bits;
                 }
             }
         }
@@ -347,47 +342,34 @@ const Analysis = struct {
 
     fn movedFrom(self: *Analysis, place: g.Place, t: ty.Ty, id: g.Local) void {
         if (self.fault != null) return;
-        self.failed = .{ .path = id, .local = place.local };
+        self.failed = id;
         self.moveFault(place, .moved, t);
     }
 
     fn access(self: *Analysis, place: g.Place, writing: bool) ?g.Local {
-        const base = self.body.locals[@backingInt(place.local)].ty;
-        const w = self.states.get(@backingInt(place.local) >> 6);
-        const unavailable = w.unavailable & bit(place.local) != 0;
-        var t = base;
+        var t = self.body.locals[@backingInt(place.local)].ty;
         var path: ?g.Local = place.local;
-        // Set if what is around the place moved. A read asks about the deepest path to the place, a write about the
-        // outermost one that moved.
-        var around: ?struct { path: g.Local, ty: ty.Ty } = null;
         for (self.body.projection(place)) |step| {
             if (step == .index) self.readLocal(step.index);
-            if (path) |id| {
-                const key = Key.of(self.ts, t, @backingInt(id), step);
-                if (around) |*x| {
-                    if (!writing) x.path = id;
-                } else if (self.moved(id)) {
-                    around = .{ .path = id, .ty = t };
-                } else if (key == null and !unavailable) {
-                    // A computed index can reach any element. A pattern reaches only its run.
-                    const lost = if (Run.of(self.ts, t, step)) |reach| self.missing(id, reach) else self.partial(id);
-                    if (lost) |part_id| self.movedFrom(place, t, part_id);
-                }
-                path = if (key) |k| self.paths.ids.get(k) else null;
-                t = g.stepType(self.ts, t, step) catch return null;
+            const id = path orelse continue;
+            const key = Key.of(self.ts, t, @backingInt(id), step);
+            path = if (key) |k| self.paths.ids.get(k) else null;
+            // A read asks about the deepest path to the place, a write about the outermost one that is gone.
+            if (writing or path == null) {
+                const lost = if (self.away(id))
+                    id
+                else if (Run.of(self.ts, t, step)) |reach|
+                    self.missing(id, reach)
+                else if (key == null)
+                    // A computed index can reach any element.
+                    self.partial(id)
+                else
+                    null;
+                if (lost) |x| self.movedFrom(place, t, x);
             }
+            t = g.stepType(self.ts, t, step) catch return null;
         }
-        // At a join, a move of this path or an ancestor explains the access even when another arm never set the local.
-        const read_path = if (writing) null else path;
-        if (around) |x| self.movedFrom(place, x.ty, read_path orelse x.path);
-        if (read_path) |id| {
-            if (self.moved(id)) self.movedFrom(place, t, id);
-        }
-        if (unavailable) {
-            self.moveFault(place, .uninitialized, base);
-        } else if (read_path) |id| {
-            if (self.partial(id)) |lost| self.movedFrom(place, t, lost);
-        }
+        if (!writing) if (path) |id| if (self.gone(id)) |lost| self.movedFrom(place, t, lost);
         return path;
     }
 
@@ -399,31 +381,30 @@ const Analysis = struct {
         self.clear(local);
         const w = self.word(local);
         const mask = bit(local);
-        w.unavailable |= mask;
+        w.gone |= mask;
         w.assigned &= ~mask;
-        w.moved &= ~mask;
+        self.note(local, .unset);
     }
 
     /// `t` is the type that a move takes. A drop has none: the assignment after it, not the drop, is what a fault is
     /// about.
     fn consume(self: *Analysis, place: g.Place, t: ?ty.Ty) !void {
         const found = self.part(place) orelse return error.PartialMove;
-        if (place.path.len == 0) self.word(found.id).unavailable |= bit(found.id);
         self.plan.move(self.states, place);
         const reach = found.run orelse return self.take(found.id, t);
         for (reach.from..reach.to) |i| self.take(self.paths.ids.get(Run.key(@backingInt(found.id), i)).?, t);
     }
 
     fn take(self: *Analysis, id: g.Local, t: ?ty.Ty) void {
-        if (self.trace) |trace| {
-            if (t) |moving| {
-                if (self.covers(id, trace.path) and (trace.predecessor or self.fault == null)) {
-                    trace.taken = .{ .origin = self.origin, .ty = moving };
-                }
-            }
-        }
+        if (t) |moving| self.note(id, .{ .moved = .{ .origin = self.origin, .ty = moving } });
         const at = self.bitOf(id);
-        self.states.at(at / 64).moved |= @as(u64, 1) << @truncate(at);
+        self.states.at(at / 64).gone |= @as(u64, 1) << @truncate(at);
+    }
+
+    /// Records why `id` goes away here, if that takes the traced path and comes before the rejected access.
+    fn note(self: *Analysis, id: g.Local, why: Cause) void {
+        const trace = self.trace orelse return;
+        if (self.covers(id, trace.path) and (trace.predecessor or self.fault == null)) trace.last = why;
     }
 
     /// Why the rejected path is gone, by the rule of rustc. Going back without a backedge, the first move that it meets
@@ -431,7 +412,7 @@ const Analysis = struct {
     /// iteration of a loop moved. Otherwise the cause is such an earlier move.
     /// It runs the settled rows again, because a source location per bit in the dataflow state would charge every
     /// successful body.
-    fn cause(self: *Analysis, a: Allocator, from: u32, path: g.Local, local: g.Local) !?Cause {
+    fn cause(self: *Analysis, a: Allocator, from: u32, path: g.Local) !?Cause {
         var work: Work = try .init(a, self.order.blocks.len, .backward);
         defer work.deinit(a);
         for ([_]bool{ false, true }) |backedges| {
@@ -448,15 +429,17 @@ const Analysis = struct {
                 self.states.load(@backingInt(block));
                 const before = self.away(path);
                 self.fault = null;
-                trace.taken = null;
+                trace.last = null;
                 try self.transfer(block);
-                if (trace.predecessor and !self.away(path)) {
-                    unset = unset or self.word(local).unavailable & bit(local) != 0;
-                    continue;
-                }
-                if (trace.taken) |taken| return .{ .moved = taken };
+                if (trace.predecessor and !self.away(path)) continue;
                 trace.predecessor = true;
-                if (before) for (self.order.before(at)) |prev| if (backedges or prev < at) work.put(prev);
+                if (trace.last) |last| switch (last) {
+                    .moved => return last,
+                    .unset => unset = true,
+                } else if (before) {
+                    if (at == 0) unset = true;
+                    for (self.order.before(at)) |prev| if (backedges or prev < at) work.put(prev);
+                }
             }
             if (unset) return .unset;
         }
@@ -489,8 +472,7 @@ const Analysis = struct {
             self.fault = .{ .origin = self.origin, .code = .immutable };
         }
         self.clear(local);
-        w.unavailable &= ~mask;
-        w.moved &= ~mask;
+        w.gone &= ~mask;
         w.assigned |= mask;
     }
 
@@ -757,7 +739,8 @@ fn pass(
     defer work.deinit(a);
     const saved = try a.alloc(Word, plan.width());
     defer a.free(saved);
-    for (0..width) |i| states.at(i).* = .{ .unavailable = ~@as(u64, 0) };
+    var unset: Masks = .{ .at = 0, .end = @intCast(b.locals.len) };
+    while (unset.next()) |m| states.at(m.word).gone = m.bits;
     var analysis: Analysis = .{
         .plan = plan,
         .ts = ts,
@@ -808,10 +791,9 @@ fn pass(
             var out = fault;
             if (fault.code == .moved) {
                 const failed = analysis.failed orelse return out;
-                switch (try analysis.cause(a, at, failed.path, failed.local) orelse return out) {
+                switch (try analysis.cause(a, at, failed) orelse return out) {
                     .unset => {
                         out.code = .uninitialized;
-                        out.of = b.locals[@backingInt(failed.local)].ty;
                         out.binding = null;
                     },
                     .moved => |taken| {

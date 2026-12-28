@@ -260,6 +260,10 @@ test "rust.flow a run of an array's elements moves and is borrowed apart from th
         .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b;} while c {let _v=a.1;} let _w=a.1;}", 381 },
         .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b; let _v=a.1;} loop {let _w=a.1;}}", 382 },
         .{ "fn f<T>(c:bool,b:((T,T),T)){let a:((T,T),T); if c {a=b; let _v=a.0.0;} loop {let _w=a.0;}}", 381 },
+        // A write into a part asks about all that is around it.
+        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T); if c {a=b; let _v=a.0;} a.0.0=t;}", 381 },
+        .{ "fn f<T>(c:bool,b:([T;2],T),t:T){let mut a:([T;2],T); if c {a=b; let _v=a.0;} a.0[1]=t;}", 381 },
+        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T)=b; if c {let _v=a.0;} a.0.0=t;}", 382 },
         .{ "fn f<T>(a:[T;2])->(T,T,[T;0]){let [x,z]=a; let [_,y@..,_]=a; (x,z,y)}", 0 },
         .{ "fn f<T>(a:[T;2])->[T;2]{let [_y@..,_,_]=a; let [_,_,_z@..]=a; a}", 0 },
         .{ "fn f<T>(mut a:[T;2],t:T){let r=&mut a; let [_y@..,_,_]=a; r[0]=t;}", 505 },
