@@ -70,9 +70,12 @@ const LibraryEdit = struct {
 
     /// Commits what Rust published with the change `text`. The reader sees it first, because git also applies a hunk
     /// that is not where its head says, and looks for another place.
-    fn snapshot(self: LibraryEdit, parent: S, text: S) !S {
+    fn snapshot(self: LibraryEdit, parent: S, rev: S, text: S) !S {
         var files = try self.filesOf("up");
-        try patch(self.a, &files, text);
+        patch(self.a, &files, text) catch |err| {
+            shared.say("That is library.patch of {s}.\n", .{rev});
+            return err;
+        };
         try put(self.a, self.io, self.root, change_file, text);
         _ = try self.git(&.{ "read-tree", "up" });
         _ = try self.git(&.{ "apply", "--cached", change_file });
@@ -116,9 +119,13 @@ const LibraryEdit = struct {
             const installed = try installedLibrary(a, self.io, home, text) orelse continue;
             break try self.start(installed, text);
         } else return error.NeedInstalledLibrary;
-        const ancestor = try self.snapshot(try self.git(&.{ "commit-tree", "up", "-m", "upstream" }), texts[0]);
-        const ours = try self.snapshot(ancestor, texts[1]);
-        const theirs = try self.snapshot(ancestor, texts[2]);
+        const ancestor = try self.snapshot(
+            try self.git(&.{ "commit-tree", "up", "-m", "upstream" }),
+            revs[0],
+            texts[0],
+        );
+        const ours = try self.snapshot(ancestor, revs[1], texts[1]);
+        const theirs = try self.snapshot(ancestor, revs[2], texts[2]);
         _ = try self.git(&.{ "reset", "--hard", ours });
         _ = self.git(&.{ "merge", "--no-commit", "--no-ff", theirs }) catch |err| {
             if ((try self.git(&.{ "ls-files", "-u" })).len == 0) return err;
@@ -600,7 +607,7 @@ test "release: write-library carries every change of text" {
     try sample.expectUnchanged(made);
 }
 
-test "release: write-library leaves the pins, patch and cache alone if the reader loses an edit" {
+test "release: write-library leaves the pins, patch and cache alone if the reader refuses an edit" {
     const t = testing;
     const sample: *LibrarySample = try .init();
     defer sample.deinit();
@@ -629,6 +636,19 @@ test "release: write-library leaves the pins, patch and cache alone if the reade
         try t.expectEqualStrings(&try libraryDigest(before.text), (try entries.next(sample.io)).?.name);
         try t.expect(try entries.next(sample.io) == null);
     }
+}
+
+test "release: a patch that lacks an edit gives no checksum to pin" {
+    const sample: *LibrarySample = try .init();
+    defer sample.deinit();
+    const a = sample.a;
+    _ = try sample.commit("left", try filesFrom(a, &.{.{ "notes", "old\n" }}));
+    const text = try sample.read(patch_file);
+    var work = sample.repo();
+    work.root = try fs.path.join(a, &.{ sample.at, "work" });
+    try work.start(try sample.installed(), text);
+    try work.add(try sample.edited(try filesFrom(a, &.{ .{ "notes", "new\n" }, .{ "src", "left\n" } })));
+    try testing.expectError(error.UnsupportedLibraryPatch, work.archiveSum(text));
 }
 
 test "release: write-library does not start from an installed library, which lacks its executable bits" {
