@@ -69,10 +69,12 @@ pub fn static(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
     return if (r == .item and s.facts.statics.contains(r.item.def)) r.item.def else null;
 }
 
-/// A static whose address is one constant. Each thread has its own copy of the others.
-pub fn shared(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
-    const def = static(s, e) orelse return null;
-    return if (s.facts.statics.get(def).?.thread) null else def;
+/// The static whose address this borrow is, as one constant. Each thread has its own copy of some. The access check has
+/// to see a mutable borrow of one that cannot change.
+pub fn shared(s: anytype, b: @FieldType(h.Node, "borrow")) ?@import("../../ids.zig").Def {
+    const def = static(s, b.value) orelse return null;
+    const info = s.facts.statics.get(def).?;
+    return if (info.thread or b.mutability == .mut and info.mutability != .mut) null else def;
 }
 
 pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
@@ -413,7 +415,7 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
             return;
         },
         .borrow => |b| {
-            if (shared(s, b.value) != null or @import("promote.zig").Promotions.eligible(s, b) != null) return;
+            if (shared(s, b) != null or @import("promote.zig").Promotions.eligible(s, b) != null) return;
             try extend(s, b.value, depth + 1);
             return hold(s, b.value, 0);
         },

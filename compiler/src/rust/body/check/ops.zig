@@ -414,6 +414,31 @@ fn isPlace(c: anytype, e: E) bool {
     };
 }
 
+/// Whether `e` still has an address after its expression: the place of a name, or one that a pointer leads to. A field
+/// or an element is a part of what holds it, also where a method such as `Vec`'s `index` finds it.
+fn hasAddress(c: anytype, start: E) bool {
+    var e = start;
+    while (true) {
+        const i = @backingInt(e);
+        switch (c.b.exprs[i]) {
+            .local => return true,
+            .path => return switch (c.resolution[i]) {
+                .local => true,
+                .item => |item| c.q.kind(item.def) == .static,
+                else => false,
+            },
+            .unary => |x| return x.op == .deref,
+            .field, .member, .index => {},
+            else => return false,
+        }
+        const base = operator.beneath(c, e).?;
+        for (c.changes.items[c.spans[@backingInt(base)].to..c.spans[i].to]) |change| {
+            if (change.expr == base and change.adjustment.kind == .deref) return true;
+        }
+        e = base;
+    }
+}
+
 pub fn place(c: anytype, e: E) !void {
     if (!isPlace(c, e)) return c.fault(e, .invalid_place, .err, .err);
 }
@@ -613,7 +638,6 @@ pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
             return .unit;
         },
         .borrow => |x| {
-            if (x.raw) try place(checker, x.value);
             // Borrowing is no coercion site, but what is expected behind the reference is a hint: `&(k, v)` for a `&(&str,
             // u8)` coerces `k`. No value has an unsized type; an array takes the elements of one, a closure its call.
             const known = if (expected) |v| checker.ts.get(try calls.known(checker, v)) else null;
@@ -623,7 +647,10 @@ pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
                 else => null,
             } else null;
             const v = try borrowedValue(checker, x.value, target);
-            if (x.raw) return pointer(checker.ts, v, x.mutability);
+            if (x.raw) {
+                if (!hasAddress(checker, x.value)) return checker.fault(x.value, .invalid_raw_place, .err, .err);
+                return pointer(checker.ts, v, x.mutability);
+            }
             return reference(checker.ts, v, x.mutability);
         },
         .tuple => |r| {
