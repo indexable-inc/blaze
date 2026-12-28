@@ -15,10 +15,14 @@ pub fn lit(p: Pattern, v: u32, k: u64) bool {
 }
 
 pub fn with(p: Pattern, v: u32, tag: ssa.Op, k: u64) ?u32 {
-    if (p.ops[v] != tag) return null;
+    if (p.ops[v] != tag or p.f.insts.items(.ty)[v] != .u64) return null;
     if (p.lit(p.r[v], k)) return p.l[v];
     if (tag.isCommutative() and p.lit(p.l[v], k)) return p.r[v];
     return null;
+}
+
+fn isWordOp(p: Pattern, v: u32, tag: ssa.Op) bool {
+    return p.ops[v] == tag and p.f.insts.items(.ty)[v] == .u64;
 }
 
 pub fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {
@@ -37,23 +41,37 @@ pub fn sourceShifted(p: Pattern, i: u32, comptime Word: type, extra_shift: u6) ?
     // truncation, shifting the full product would leave extra high bits.
     const product = p.narrow(Word, p.with(i, .lsr, shift) orelse return null) orelse return null;
     const bytes = p.with(product, .mul, 0x0101010101010101 & ones) orelse return null;
-    const sum = p.narrow(Word, p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null) orelse
-        return null;
-    if (p.ops[sum] != .add) return null;
+    // `& 0x0f0f0f0f`, `pairs <= 0x66666666`, and `sub` (whose upper bits are masked out by `0x55555555`
+    // and `0x33333333` bits 30..31 = 0) depend strictly on bits 0..31 even after `wanted_bits` elides `& 0xffffffff`.
+    const sum_raw = p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null;
+    const sum = p.narrow(Word, sum_raw) orelse sum_raw;
+    if (!p.isWordOp(sum, .add)) return null;
     const groups = @min(p.l[sum], p.r[sum]);
     if (p.with(@max(p.l[sum], p.r[sum]), .lsr, 4) != groups) return null;
-    const pairs = p.narrow(Word, groups) orelse return null;
-    if (p.ops[pairs] != .add) return null;
+    const pairs = p.narrow(Word, groups) orelse groups;
+    if (!p.isWordOp(pairs, .add)) return null;
     const a = p.with(p.l[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
     const b = p.with(p.r[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
     const dif = @min(a, b);
     if (p.with(@max(a, b), .lsr, 2) != dif) return null;
-    const sub = p.narrow(Word, dif) orelse return null;
-    if (p.ops[sub] != .sub) return null;
+    const sub = p.narrow(Word, dif) orelse dif;
+    if (!p.isWordOp(sub, .sub)) return null;
     const x = p.l[sub];
     const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555 & ones) orelse return null;
     if (p.with(half_bits, .lsr, 1) != x) return null;
     return x;
+}
+
+fn knownZeroUpper32(p: Pattern, v: u32) bool {
+    const ty = p.f.insts.items(.ty)[v];
+    return switch (p.ops[v]) {
+        .load8, .load16, .load32 => true,
+        .const_u64 => p.f.constValueAt(v) <= math.maxInt(u32),
+        .bit_and => ty == .u64 and ((p.ops[p.l[v]] == .const_u64 and p.f.constValueAt(p.l[v]) <= math.maxInt(u32)) or
+            (p.ops[p.r[v]] == .const_u64 and p.f.constValueAt(p.r[v]) <= math.maxInt(u32))),
+        .lsr => ty == .u64 and p.ops[p.r[v]] == .const_u64 and (p.f.constValueAt(p.r[v]) & 63) >= 32,
+        else => p.ops[v].isCompare(),
+    };
 }
 
 // After the highest one is smeared through the word, the complement
@@ -65,7 +83,7 @@ fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
         return null;
     var shift: u64 = @bitSizeOf(Word) / 2;
     while (shift != 0) : (shift >>= 1) {
-        if (p.ops[v] != .bit_or) return null;
+        if (!p.isWordOp(v, .bit_or)) return null;
         const a = p.l[v];
         const b = p.r[v];
         const x: u32, const base: u32 = if (p.with(b, .lsr, shift)) |s|
@@ -76,14 +94,17 @@ fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
             return null;
         if (base != x) {
             // `(base | c) >> shift == base >> shift` when `c >> shift == 0`.
-            if (p.ops[x] != .bit_or) return null;
+            if (!p.isWordOp(x, .bit_or)) return null;
             const other = if (p.l[x] == base) p.r[x] else if (p.r[x] == base) p.l[x] else return null;
             if (p.ops[other] != .const_u64 or (p.f.constValueAt(other) >> @intCast(shift)) != 0) return null;
         }
         v = x;
     }
-    // Without the input mask, upper bits can enter the low word during smearing.
-    return if (Word == u32) p.with(v, .bit_and, ones) else v;
+    // Without the input mask or a zero-upper-32 proof, upper bits can enter the low word during smearing.
+    if (Word == u32) {
+        return p.with(v, .bit_and, ones) orelse if (p.knownZeroUpper32(v)) v else null;
+    }
+    return v;
 }
 
 /// The number of bits of `src` that are one, or before the first or after the last one. Without `wide`, of its low
@@ -104,12 +125,12 @@ fn countOfShifted(p: Pattern, i: u32, comptime Word: type, extra_shift: u6) ?Cou
     const ones = math.maxInt(Word);
     const x = p.sourceShifted(i, Word, extra_shift) orelse return null;
     if (leading(p, Word, x)) |src| return .{ .kind = .leading, .wide = Word == u64, .src = src };
-    if (p.ops[x] == .bit_and) {
+    if (p.isWordOp(x, .bit_and)) {
         for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
             const v = p.with(inv, .bit_xor, ones) orelse
                 (if (Word == u32) p.with(inv, .bit_xor, math.maxInt(u64)) else null) orelse
                 continue;
-            const dec = p.narrow(Word, diff) orelse continue;
+            const dec = p.narrow(Word, diff) orelse diff;
             if (p.with(dec, .sub, 1) == v or
                 p.with(dec, .add, ones) == v or
                 (Word == u32 and p.with(dec, .add, math.maxInt(u64)) == v))
@@ -257,5 +278,175 @@ pub fn markDead(f: *const Function, kinds: anytype, counts: []u32) void {
             .const_u64 => kinds[i] = .dead,
             else => {},
         }
+    }
+}
+
+test "bit_count recognizes u32 popcnt, ctz, and clz when intermediate 32-bit masks are elided" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Builder = ssa.SsaBuilder;
+    const buildSwar = struct {
+        fn ones32(b: *Builder, x: u32, mask_product: bool) !u32 {
+            const sub = try b.sub(x, try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555)));
+            const pairs = try b.add(
+                try b.bitAnd(sub, try b.constU64(0x3333_3333)),
+                try b.bitAnd(try b.lsr(sub, try b.constU64(2)), try b.constU64(0x3333_3333)),
+            );
+            const sum = try b.bitAnd(
+                try b.add(pairs, try b.lsr(pairs, try b.constU64(4))),
+                try b.constU64(0x0f0f_0f0f),
+            );
+            var prod = try b.mul(sum, try b.constU64(0x0101_0101));
+            if (mask_product) prod = try b.bitAnd(prod, try b.constU64(0xffff_ffff));
+            return b.lsr(prod, try b.constU64(24));
+        }
+    }.ones32;
+
+    // 1. u16::trailing_zeros form (`(p & 0xffff) | 0x10000`, 64-bit `~s & (s - 1)`, no intermediate u32 masks).
+    {
+        var b = try Builder.init(a, "ctz16", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const stopped = try b.bitOr(try b.bitAnd(p, try b.constU64(0xffff)), try b.constU64(0x10000));
+        const low_ones = try b.bitAnd(
+            try b.bitXor(stopped, try b.constU64(math.maxInt(u64))),
+            try b.sub(stopped, try b.constU64(1)),
+        );
+        const res = try buildSwar(&b, low_ones, true);
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const c = init(&f).count(res_id) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(.trailing, c.kind);
+        try t.expect(!c.wide);
+        try t.expectEqual(.bit_or, f.insts.items(.op)[c.src]);
+    }
+
+    // 2. Elided-narrow u32::count_ones matches; missing product mask is refused.
+    for ([_]bool{ true, false }) |mask_product| {
+        var b = try Builder.init(a, "ones32", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const res = try buildSwar(&b, p, mask_product);
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const got = init(&f).count(res_id);
+        if (mask_product) {
+            const c = got orelse return error.TestUnexpectedResult;
+            try t.expectEqual(.ones, c.kind);
+            try t.expect(!c.wide);
+            try t.expectEqual(.param, f.insts.items(.op)[c.src]);
+        } else {
+            try t.expectEqual(@as(?Count, null), got);
+        }
+    }
+
+    // 3. u32::leading_zeros with known-zero-upper-32 input matches; unmasked 64-bit param is refused.
+    for ([_]bool{ true, false }) |masked_in| {
+        var b = try Builder.init(a, "clz32", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const src = if (masked_in) try b.bitAnd(p, try b.constU64(0xffff)) else p;
+        var v = src;
+        for ([_]u64{ 1, 2, 4, 8, 16 }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+        const inv = try b.bitXor(v, try b.constU64(math.maxInt(u64)));
+        const res = try buildSwar(&b, inv, true);
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const c = init(&f).count(res_id) orelse return error.TestUnexpectedResult;
+        if (masked_in) {
+            try t.expectEqual(.leading, c.kind);
+            try t.expect(!c.wide);
+            try t.expectEqual(.bit_and, f.insts.items(.op)[c.src]);
+        } else {
+            // Without a zero-upper-32 proof, smearing can pull bit 32+ into the low word, so do not match `.leading`.
+            try t.expectEqual(.ones, c.kind);
+        }
+    }
+
+    // 4. Negative controls: shift-by-64 wraps to shift-by-0 (not zero-upper-32); `.u16` intermediate is refused.
+    {
+        var b = try Builder.init(a, "clz_wrap64", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = try b.lsr(try b.param(0), try b.constU64(64));
+        var v = src;
+        for ([_]u64{ 1, 2, 4, 8, 16 }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+        const inv = try b.bitXor(v, try b.constU64(math.maxInt(u64)));
+        const res = try buildSwar(&b, inv, true);
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const c = init(&f).count(res_id) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(.ones, c.kind);
+    }
+    {
+        var b = try Builder.init(a, "ones_u16_mid", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const half_bits = try b.bitAnd(try b.lsr(p, try b.constU64(1)), try b.constU64(0x5555_5555));
+        const sub_u16 = try b.binop(.sub, .u16, p, half_bits);
+        const pairs = try b.add(
+            try b.bitAnd(sub_u16, try b.constU64(0x3333_3333)),
+            try b.bitAnd(try b.lsr(sub_u16, try b.constU64(2)), try b.constU64(0x3333_3333)),
+        );
+        const sum = try b.bitAnd(
+            try b.add(pairs, try b.lsr(pairs, try b.constU64(4))),
+            try b.constU64(0x0f0f_0f0f),
+        );
+        const prod = try b.bitAnd(try b.mul(sum, try b.constU64(0x0101_0101)), try b.constU64(0xffff_ffff));
+        const res = try b.lsr(prod, try b.constU64(24));
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        try t.expectEqual(@as(?Count, null), init(&f).count(res_id));
+    }
+    // 5. Negative controls for leading(): narrow `.u16` base!=x bit_or and `.u16`-typed load64 must fall back to `.ones`.
+    {
+        var b = try Builder.init(a, "clz_narrow_or", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const base = try b.bitAnd(try b.param(0), try b.constU64(0xffff_ffff));
+        const x_u16 = try b.binop(.bit_or, .u16, base, try b.constU64(1));
+        var v = try b.bitOr(x_u16, try b.lsr(base, try b.constU64(1)));
+        for ([_]u64{ 2, 4, 8, 16 }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+        const inv = try b.bitXor(v, try b.constU64(math.maxInt(u64)));
+        const res = try buildSwar(&b, inv, true);
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const c = init(&f).count(res_id) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(.ones, c.kind);
+    }
+    {
+        var b = try Builder.init(a, "clz_u16_load64", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = try b.load64(try b.param(0), 0);
+        var v = src;
+        for ([_]u64{ 1, 2, 4, 8, 16 }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+        const inv = try b.bitXor(v, try b.constU64(math.maxInt(u64)));
+        const res = try buildSwar(&b, inv, true);
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        for (f.insts.items(.op), f.insts.items(.ty)) |op, *ty| {
+            if (op == .load64) ty.* = .u16;
+        }
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const c = init(&f).count(res_id) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(.ones, c.kind);
     }
 }
