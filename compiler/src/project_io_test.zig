@@ -82,13 +82,13 @@ fn writeLock(io: Io, failure: ?Failure) !void {
         .{ .dir = dir, .name = "other", .version = "2.0.0" },
     };
     var why: []const u8 = "";
-    const result = lock.sync(a, io, root, &deps, true, false, &why);
+    const result = lock.sync(a, io, root, &deps, true, &why);
     if (failure) |f| {
         try t.expectError(f.err, result);
         try t.expectEqualStrings(old, try tmp.dir.readFileAlloc(t.io, "blaze.lock", a, .limited(1024)));
     } else {
         try result;
-        try lock.sync(a, t.io, root, &deps, false, false, &why);
+        try lock.sync(a, t.io, root, &deps, false, &why);
     }
 }
 

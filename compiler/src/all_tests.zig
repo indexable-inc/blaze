@@ -312,6 +312,7 @@ comptime {
     _ = @import("rust/package/project.zig");
     _ = @import("rust/package/project_file.zig");
     _ = @import("rust/package/project_lock.zig");
+    _ = @import("rust/package/project_platforms.zig");
     _ = @import("rust/package/reach.zig");
     _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");

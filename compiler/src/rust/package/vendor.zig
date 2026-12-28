@@ -87,12 +87,13 @@ pub const Vendor = struct {
         if (v.crates.get(name)) |entry| return entry.records.items;
         const entry = try v.candidates(name);
         if (entry.records.items.len == 0) {
-            if (v.cache.download) |download| {
-                if (!v.cache.headers.contains(name)) {
-                    try @import("fetch.zig").batch(download.allocator, v.cache.io, v.cache.index_dir, &.{name});
+            const c = v.cache.common();
+            if (c.download) |download| {
+                if (!c.headers.contains(name)) {
+                    try @import("fetch.zig").batch(download.allocator, c.io, c.index_dir, &.{name});
                 }
             }
-            return v.cache.records(name);
+            return c.records(name);
         }
         try v.crates.put(v.a, name, entry);
         return entry.records.items;
@@ -102,7 +103,7 @@ pub const Vendor = struct {
         if (v.crates.get(name)) |entry| {
             return v.cache.local(entry.dirs.get(r.text) orelse return error.RegistryMismatch);
         }
-        const c = v.cache;
+        const c = v.cache.common();
         return c.registry(name, r) catch |err| {
             if (err != error.MissingRegistrySource) return err;
             const download = c.download orelse return err;
@@ -164,9 +165,10 @@ pub const Vendor = struct {
         // Suggestions never refresh the index, even in the download pass.
         const local = try v.candidates(name);
         for (local.records.items) |r| if (req.matches(r.version)) return r.text;
-        const previous = v.cache.last_missing;
-        defer v.cache.last_missing = previous;
-        const available: []const Record = v.cache.records(name) catch |err| blk: {
+        const c = v.cache.common();
+        const previous = c.last_missing;
+        defer c.last_missing = previous;
+        const available: []const Record = c.records(name) catch |err| blk: {
             if (err != error.MissingIndex) return err;
             break :blk &.{};
         };
@@ -178,7 +180,7 @@ pub const Vendor = struct {
             }
         }
         const root = fs.path.dirname(v.root) orelse return error.InvalidPath;
-        const pins = try @import("project_lock.zig").preferences(v.a, v.cache.io, root);
+        const pins = try @import("project_lock.zig").preferences(v.a, c.io, root);
         var ids = pins.registry.keyIterator();
         while (ids.next()) |id| {
             if (!mem.eql(u8, id.name, name)) continue;

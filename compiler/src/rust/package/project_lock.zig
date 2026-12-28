@@ -1,5 +1,9 @@
 //! Bind each reached crate to the files on disk, including vendored
 //! changes that an archive checksum in Cargo.lock would miss.
+//!
+//! `blaze lock` pins the outside crates of every build that a supported machine can ask for, for any target
+//! (project_platforms.zig). A build demands a pin for each crate that it uses itself. It accepts other well-formed
+//! pins, as they can be of another platform, whose crates need not be here. Only `blaze lock` takes an unused one out.
 const std = @import("std");
 const m = @import("model.zig");
 const hash = @import("../../store/file_hash.zig");
@@ -114,10 +118,11 @@ fn rows(a: A, io: Io, external: []const m.Package) ![]const S {
 
 /// A project lock is a sorted set of pins. No resolution or disk access.
 pub fn valid(saved: S) bool {
-    return matches(saved, &.{}, true);
+    return holds(saved, &.{});
 }
 
-fn matches(saved: S, wanted: []const S, subset: bool) bool {
+/// Whether each line of `wanted` is among the pins of `saved`. Both are sorted.
+fn holds(saved: S, wanted: []const S) bool {
     var pos: usize = 0;
     var prev: S = "";
     var rest = saved;
@@ -130,7 +135,6 @@ fn matches(saved: S, wanted: []const S, subset: bool) bool {
         if (pos < wanted.len and std.mem.eql(u8, wanted[pos], line)) {
             pos += 1;
         } else {
-            if (!subset) return false;
             var fields = std.mem.splitScalar(u8, line[0..end], ' ');
             if (fields.first().len == 0 or (fields.next() orelse return false).len == 0) return false;
             const digest = fields.next() orelse return false;
@@ -141,7 +145,7 @@ fn matches(saved: S, wanted: []const S, subset: bool) bool {
     return pos == wanted.len;
 }
 
-pub fn sync(a: A, io: Io, root: S, external: []const m.Package, write: bool, subset: bool, why: *S) !void {
+pub fn sync(a: A, io: Io, root: S, external: []const m.Package, write: bool, why: *S) !void {
     const want = try rows(a, io, external);
     const path = try fs.path.join(a, &.{ root, "blaze.lock" });
     const cwd = Io.Dir.cwd();
@@ -152,7 +156,7 @@ pub fn sync(a: A, io: Io, root: S, external: []const m.Package, write: bool, sub
         why.* = try fmt.allocPrint(a, "missing blaze.lock, run blaze lock {s}", .{root});
         return error.MissingProjectLock;
     };
-    if (!matches(saved, want, subset)) {
+    if (!holds(saved, want)) {
         why.* = try fmt.allocPrint(a, "stale blaze.lock, run blaze lock {s}", .{root});
         return error.StaleProjectLock;
     }
@@ -174,19 +178,21 @@ test "blaze.lock binds sorted reached sources and builds never repair it" {
     const z: m.Package = .{ .dir = dir, .name = "z", .version = "1.0.0" };
     const b: m.Package = .{ .dir = dir, .name = "b", .version = "1.1.0" };
     var why: S = "";
-    try sync(a, io, root, &.{}, false, false, &why);
-    try t.expectError(error.MissingProjectLock, sync(a, io, root, &.{z}, false, false, &why));
+    try sync(a, io, root, &.{}, false, &why);
+    try t.expectError(error.MissingProjectLock, sync(a, io, root, &.{z}, false, &why));
     try t.expect(std.mem.find(u8, why, "blaze lock") != null);
-    try sync(a, io, root, &.{ z, b, z }, true, false, &why);
+    try sync(a, io, root, &.{ z, b, z }, true, &why);
     const saved = try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(limit));
     const pins = try preferences(a, io, root);
     try t.expect(pins.contains("b", "1.1.0"));
     try t.expect(!pins.contains("b", "1.2.0"));
     try t.expect(std.mem.startsWith(u8, saved, "b 1.1.0 "));
-    try sync(a, io, root, &.{ b, z }, false, false, &why);
-    try sync(a, io, root, &.{z}, false, true, &why);
-    try t.expectError(error.StaleProjectLock, sync(a, io, root, &.{z}, false, false, &why));
+    try sync(a, io, root, &.{ b, z }, false, &why);
+    // The other pin can be of another platform.
+    try sync(a, io, root, &.{z}, false, &why);
+    const newer: m.Package = .{ .dir = dir, .name = "z", .version = "1.0.1" };
+    try t.expectError(error.StaleProjectLock, sync(a, io, root, &.{newer}, false, &why));
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "pub fn changed() {}" });
-    try t.expectError(error.StaleProjectLock, sync(a, io, root, &.{ b, z }, false, true, &why));
+    try t.expectError(error.StaleProjectLock, sync(a, io, root, &.{ b, z }, false, &why));
     try t.expectEqualStrings(saved, try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(limit)));
 }

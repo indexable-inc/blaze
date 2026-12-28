@@ -53,7 +53,7 @@ pub const Project = struct {
     }
 };
 
-const Location = struct {
+pub const Location = struct {
     root: S,
     dir: S,
 
@@ -390,14 +390,10 @@ pub const Provider = struct {
                 S,
                 &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} },
             );
-            result.* = try references.of(
-                a,
-                p.c.io,
-                .{ .dirs = &.{try cwd().realPathFileAlloc(p.c.io, member.dir, a)}, .workspace = p.workspace },
-                member.dir,
-                files,
-                flags,
-            );
+            result.* = if (p.c.shared) |shared|
+                try shared.scans.of(p.c.io, p.workspace, member.dir, files, flags)
+            else
+                try references.of(a, p.c.io, p.workspace, member.dir, files, flags);
         }
         for (results, triples, 0..) |result, triple, i| {
             for (result.names.keys(), result.names.values()) |name, place| {
@@ -543,7 +539,8 @@ pub const Provider = struct {
     }
 };
 
-pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![]const units.Unit {
+/// The project of `l` for one build with `opts`, after the checks that need no source.
+fn open(a: A, c: *graph.Cache, l: Location, opts: m.Options) !Provider {
     c.project_root = l.root;
     c.options = opts;
     if (try exists(c.io, try path.join(a, &.{ l.root, "Cargo.toml" }))) {
@@ -586,46 +583,29 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
             );
         }
     }
-    const chosen = try l.selected(a, provider.project.members);
+    return provider;
+}
+
+pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options) ![]const units.Unit {
+    var provider = try open(a, c, l, opts);
     var external: ArrayList(m.Package) = .empty;
-    const result = try resolve(&provider, l, chosen, opts, write, &external);
+    const result = try resolve(&provider, l, opts, false, &external);
     // What the package there pins, its own project checks.
     if (generated(provider.project) != null) return result;
-    const sync = @import("project_lock.zig").sync;
-    const custom_features = !opts.default_features or opts.all_features or opts.features.len != 0;
-    if (!write) {
-        // Most projects have identical pins with and without the test harness.
-        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root) or custom_features, &c.clash) catch |err| {
-            if (err != error.StaleProjectLock or !eq(l.dir, l.root) or custom_features) return err;
-            // Only extra lines can belong to another configuration or platform.
-            try sync(a, c.io, l.root, external.items, false, true, &c.clash);
-            c.clash = "";
-            var other = opts;
-            other.testing = !opts.testing;
-            _ = try resolve(&provider, l, chosen, other, false, &external);
-            var all = opts;
-            all.all_features = true;
-            all.testing = true;
-            _ = try resolve(&provider, l, chosen, all, false, &external);
-            // What is left is for another platform, whose crates may not be on this machine.
-            try sync(a, c.io, l.root, external.items, false, true, &c.clash);
-        };
-    } else {
-        for (cfg.platforms) |platform| {
-            var use = opts;
-            use.target = platform.triple;
-            for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |set| {
-                use.testing, use.all_features = set;
-                _ = try resolve(&provider, l, chosen, use, true, &external);
-            }
-        }
-        try sync(a, c.io, l.root, external.items, true, false, &c.clash);
-    }
+    try @import("project_lock.zig").sync(a, c.io, l.root, external.items, false, &c.clash);
     return result;
 }
 
+/// The crates from outside that a build of `l` with `opts` uses. In `a`, except for what the caches keep.
+pub fn outside(a: A, c: *graph.Cache, l: Location, opts: m.Options) ![]const m.Package {
+    var provider = try open(a, c, l, opts);
+    var external: ArrayList(m.Package) = .empty;
+    _ = try resolve(&provider, l, opts, true, &external);
+    return external.items;
+}
+
 /// The first package that a project which the compiler wrote names where it lies.
-fn generated(p: Project) ?S {
+pub fn generated(p: Project) ?S {
     for (p.file.uses) |use| if (mem.cutPrefix(u8, use.version, "path:")) |dir| return dir;
     return null;
 }
@@ -664,13 +644,13 @@ pub fn settleFeatures(a: A, c: *const graph.Cache, primary: ?*const Provider, no
 fn resolve(
     provider: *Provider,
     l: Location,
-    chosen: []const Member,
     opts: m.Options,
     write: bool,
     external: *ArrayList(m.Package),
 ) ![]const units.Unit {
     const a = provider.a;
     const c = provider.c;
+    const chosen = try l.selected(a, provider.project.members);
     try provider.start(chosen, opts);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true);
@@ -725,11 +705,6 @@ fn resolve(
         try external.append(a, pkg);
     }
     return result;
-}
-
-pub fn updateLock(a: A, c: *graph.Cache, dir: S) !void {
-    const l = try locate(a, c, dir) orelse return error.ExpectedProject;
-    _ = try plan(a, c, l, .own, true);
 }
 
 test "rust.package project reaches two of three members and prints a cycle" {
@@ -923,7 +898,7 @@ test "rust.package project locks a vendored Cargo crate only on request" {
         \\uses: (rusty: (version: "1.2.3", features: ["fast"], default_features: false))
     });
     try t.expectError(error.MissingProjectLock, graph.plan(a, &cache, root, .own));
-    try updateLock(a, &cache, root);
+    try graph.updateLock(a, &cache, root);
     const result = try graph.plan(a, &cache, root, .own);
     try t.expectEqual(2, result.len);
     try t.expectEqual(m.Edition.rust2021, result[0].edition);
@@ -933,56 +908,18 @@ test "rust.package project locks a vendored Cargo crate only on request" {
         .sub_path = "main.bl",
         .data = "#[cfg(test)] mod tests { use rusty::run; } fn main() {}",
     });
-    try updateLock(a, &cache, root);
+    try graph.updateLock(a, &cache, root);
     try t.expectEqual(1, (try graph.plan(a, &cache, root, .own)).len);
     var tests: m.Options = .own;
     tests.testing = true;
     try t.expectEqual(2, (try graph.plan(a, &cache, root, tests)).len);
     try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "pub fn run() { }" });
-    try t.expectError(error.StaleProjectLock, graph.plan(a, &cache, root, .own));
+    // A build checks what it uses itself.
+    try t.expectEqual(1, (try graph.plan(a, &cache, root, .own)).len);
+    try t.expectError(error.StaleProjectLock, graph.plan(a, &cache, root, tests));
     const cargo = try graph.plan(a, &cache, try path.join(a, &.{ root, "vendor/rusty" }), .own);
     try t.expectEqualStrings("rusty", cargo[0].crate_name);
     try t.expect(cache.project_root == null);
-}
-
-test "rust.package one project lock covers target-specific dependencies" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = t.io;
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
-    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
-        \\uses: (win: "1.0.0", other: "1.0.0")
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data =
-        \\#[cfg(windows)] use win::run;
-        \\#[cfg(not(windows))] use other::run;
-        \\fn main() { run(); }
-    });
-    inline for (.{ "win", "other" }) |name| {
-        const dir = "vendor/" ++ name;
-        try tmp.dir.createDirPath(io, dir ++ "/src");
-        try tmp.dir.writeFile(io, .{
-            .sub_path = dir ++ "/Cargo.toml",
-            .data = "[package]\nname='" ++ name ++ "'\nversion='1.0.0'\nedition='2021'\n",
-        });
-        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "pub fn run() {}" });
-    }
-    try updateLock(a, &cache, root);
-    const saved = try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(1024));
-    for ([_]S{ "x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu" }, [_]S{ "win", "other" }) |target, name| {
-        const result = try graph.plan(a, &cache, root, .to(target));
-        try t.expectEqual(2, result.len);
-        try t.expectEqualStrings(name, result[0].package.name);
-    }
-    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/win/src/lib.rs", .data = "pub fn run() { }" });
-    try t.expectError(error.StaleProjectLock, graph.plan(a, &cache, root, .to("x86_64-pc-windows-msvc")));
-    _ = try graph.plan(a, &cache, root, .to("aarch64-unknown-linux-gnu"));
-    try t.expectEqualStrings(saved, try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(1024)));
 }
 
 test "rust.package only a project's own packages may name its files, and none that was fetched" {
@@ -1014,7 +951,7 @@ test "rust.package only a project's own packages may name its files, and none th
             .{ "project.bl", try mem.concat(a, u8, &.{ "uses: (rusty: \"", from[1], "\")" }) },
         }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
         errdefer std.debug.print("{s}: {s}\n", .{ from[1], cache.clash });
-        try updateLock(a, &cache, root);
+        try graph.updateLock(a, &cache, root);
         const planned = try graph.plan(a, &cache, root, .own);
         try t.expectEqual(2, planned.len);
         try t.expectEqualStrings("rusty", planned[0].package.name);
@@ -1048,7 +985,7 @@ test "rust.package project honors default_features, named features and all_featu
         try tmp.dir.createDirPath(io, path.dirname(f[0]) orelse ".");
         try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
     }
-    try updateLock(a, &cache, root);
+    try graph.updateLock(a, &cache, root);
     const app = try path.join(a, &.{ root, "packages", "app" });
     const findUnit = struct {
         fn findUnit(list: []const units.Unit, name: S) !units.Unit {

@@ -6,7 +6,7 @@ The code is the list of what a package depends on. A file says only what code ca
 |---|---|---|
 | `project.bl` at the root | name, licence, authors, repository, versions of outside crates, features this project turns on | always |
 | `packages/NAME/package.bl` | facts about one package: `limit`, `features`, `default`, `test`, `summary`, `call_grant` and `call_context`; or the pin of a tool outside | it has such a fact |
-| `blaze.lock` at the root | one sorted line for each outside crate: name, version, digest | an outside crate is used |
+| `blaze.lock` at the root | one sorted line for each outside crate of any supported platform: name, version, digest | an outside crate is used |
 
 Both `.bl` files hold the fields of one [record](/compiler/design/records.md), as in a call. They are read as data
 and never run:
@@ -24,6 +24,14 @@ it is in `( )`, because `{ }` holds code. An omitted field has its default, so t
 A `package.bl` that says nothing is an error: delete it.
 
 A package of the project never has a row in the lock. An outside crate keeps its own Cargo.toml.
+
+One lock serves every machine. `blaze lock` pins what each supported machine needs to build for each supported
+target, with and without tests, and with all features. It fetches the crates of all of them. If this machine cannot
+resolve the project for itself, that is an error and the lock stays as it was. A platform where crates or packages
+do not fit together is left out, and a note names it with the reason.
+
+A build demands a pin for each crate that it uses, and checks no other configuration. It accepts other well-formed
+pins, as they can be of another platform. `blaze lock` takes out those that nothing uses.
 
 ## Where each Cargo setting went
 

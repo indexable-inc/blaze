@@ -15,7 +15,7 @@ const index = @import("index.zig");
 const solver = @import("solve.zig");
 const project = @import("project.zig");
 const no_script = @import("no_script.zig");
-pub const updateLock = project.updateLock;
+pub const updateLock = @import("project_platforms.zig").updateLock;
 pub const Project = project.Project;
 pub const locateProject = project.locate;
 pub const Written = project.Written;
@@ -33,6 +33,7 @@ const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
 const process = std.process;
+const assert = std.debug.assert;
 
 test {
     _ = fetch;
@@ -50,6 +51,13 @@ test {
 // One cache per worker and immutable source snapshot. Returned units borrow both arenas.
 /// The day the scored crates were downloaded, and with them every version that they needed then.
 pub const corpus_date = "2026-12-22T00:00:00Z";
+
+/// What the resolves of one `blaze.lock` share. None of it depends on a platform.
+pub const Shared = struct {
+    /// Has the downloads, the index and the published packages.
+    cache: *Cache,
+    scans: @import("references.zig").Scans,
+};
 
 pub const Cache = struct {
     a: A,
@@ -84,6 +92,28 @@ pub const Cache = struct {
     checkout_specs: StringHashMapUnmanaged(S) = .empty,
     git_sources: StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
+    /// Set while a lock is written. This cache is then for one platform, and its own maps hold only what depends on it.
+    shared: ?*Shared = null,
+
+    pub fn forPlatform(a: A, shared: *Shared) Cache {
+        const c = shared.cache;
+        assert(c.shared == null);
+        return .{
+            .a = a,
+            .io = c.io,
+            .index_dir = c.index_dir,
+            .src_dir = c.src_dir,
+            .until = c.until,
+            .home = c.home,
+            .download = c.download,
+            .shared = shared,
+        };
+    }
+
+    /// The cache of what is the same on every platform.
+    pub fn common(c: *Cache) *Cache {
+        return if (c.shared) |shared| shared.cache else c;
+    }
 
     pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
         const allocator = c.online orelse return;
@@ -99,6 +129,7 @@ pub const Cache = struct {
     }
 
     pub fn records(c: *Cache, name: S) ![]const index.Record {
+        assert(c.shared == null);
         if (c.headers.get(name)) |rs| return rs;
         if (name.len == 0) return error.InvalidRegistryName;
         for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.InvalidRegistryName;
@@ -177,6 +208,7 @@ pub const Cache = struct {
     }
 
     pub fn registry(c: *Cache, name: S, r: index.Record) !m.Package {
+        assert(c.shared == null);
         var buf: [4096]u8 = undefined;
         const dir = try fmt.bufPrint(&buf, "{s}/{s}-{s}", .{ c.src_dir, name, r.text });
         if (c.missing.getKey(dir)) |key| {
@@ -201,18 +233,28 @@ pub const Cache = struct {
         return p;
     }
 
+    /// The packages in the checkout at `root`, by name.
+    fn checkout(c: *Cache, root: S) !StringHashMapUnmanaged([]const ws.GitPackage) {
+        if (c.checkouts.get(root)) |packages| return packages;
+        const packages = if (c.shared) |shared|
+            try shared.cache.checkout(root)
+        else
+            try ws.gitPackages(c.a, c.io, root);
+        try c.checkouts.put(c.a, try c.a.dupe(u8, root), packages);
+        return packages;
+    }
+
     pub fn resolveGit(c: *Cache, url: S, commit: S, name: S, version: S, req_str: S) !S {
         const remote = @import("gh_fetch.zig");
         const sv = @import("semver.zig");
-        std.debug.assert(name.len != 0);
+        assert(name.len != 0);
         const home = c.home orelse return error.MissingGitHome;
-        const checkout = try remote.cachedUrl(c.a, c.io, home, url, commit) orelse blk: {
+        const found = try remote.cachedUrl(c.a, c.io, home, url, commit) orelse blk: {
             const d = c.download orelse return error.MissingRegistrySource;
             break :blk try remote.checkoutUrl(c.a, c.io, d.env, home, url, commit, d.log);
         };
-        const root = try fs.path.resolveAlloc(c.a, &.{checkout});
-        if (!c.checkouts.contains(root)) try c.checkouts.put(c.a, root, try ws.gitPackages(c.a, c.io, root));
-        const packages = c.checkouts.get(root).?;
+        const root = try fs.path.resolveAlloc(c.a, &.{found});
+        const packages = try c.checkout(root);
         const candidates = packages.get(name) orelse return error.MissingGitPackage;
         const req = try sv.Req.parse(req_str);
         var has_primary = false;
@@ -385,7 +427,7 @@ pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
     c.note = "";
     c.project_root = null;
     c.clash = "";
-    if (try project.locate(a, c, dir)) |location| return project.plan(a, c, location, opts, false);
+    if (try project.locate(a, c, dir)) |location| return project.plan(a, c, location, opts);
     const nodes = try selected(a, c, dir, opts);
     if (opts.testing) {
         const own = try a.dupe(m.Node, nodes);
