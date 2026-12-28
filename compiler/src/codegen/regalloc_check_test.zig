@@ -1075,3 +1075,104 @@ test "out-of-bounds stack_alloc access accepts exact native offset and rejects S
     var arm_code = try arm.compileModule(a, &m, .native, .native());
     defer arm_code.deinit(a);
 }
+
+test "pruned dead zero-shift passes regalloc_check on x86-64 and aarch64 while unemitted live zero-shift fails" {
+    const x_decode = @import("x86_64/regalloc_decode.zig");
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 1. Dead `lsr(p1, 0)` next to a u32 SWAR popcnt triggers `BitCount.prune` to mark the zero-shift `.dead`.
+    {
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "dead_zero_shift", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        _ = try b.lsr(p1, try b.constU64(0));
+        const x = try b.bitAnd(p0, try b.constU64(0xffff_ffff));
+        const sub = try b.sub(x, try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555)));
+        const pairs = try b.add(
+            try b.bitAnd(sub, try b.constU64(0x3333_3333)),
+            try b.bitAnd(try b.lsr(sub, try b.constU64(2)), try b.constU64(0x3333_3333)),
+        );
+        const sum = try b.bitAnd(
+            try b.add(pairs, try b.lsr(pairs, try b.constU64(4))),
+            try b.constU64(0x0f0f_0f0f),
+        );
+        const res = try b.lsr(try b.mul(sum, try b.constU64(0x0101_0101)), try b.constU64(24));
+        try b.ret(res);
+        _ = try m.addFunction(a, try b.finish());
+        var x_code = try x86.compileModule(a, &m, .native);
+        defer x_code.deinit(a);
+        var arm_code = try arm.compileModule(a, &m, .native, .native());
+        defer arm_code.deinit(a);
+    }
+    // 2. Negative control: a live `lsr(p1, 0)` assigned a different home register whose move is dropped must fail.
+    {
+        const DropShift = struct {
+            witness: x_decode.Witness = .{ .see = see },
+            a: Allocator,
+            seen: bool = false,
+
+            fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                self.verify(in, isa) catch |err| debug.panic("checking live zero-shift: {t}", .{err});
+            }
+
+            fn verify(self: *@This(), in: check.Input, isa: x_decode.Decoder) !void {
+                const lsr_id = mem.findScalar(ssa.Op, in.f.insts.items(.op), .lsr).?;
+                // Drop the move emitted for `lsr(p1, 0)` while keeping its distinct home register so the
+                // successor block expects `lsr`'s home to hold `lsr` (and must fail with `WrongAllocation`).
+                var dropped_pos: u32 = 0;
+                var dropped_end: u32 = 0;
+                for (in.marks, 0..) |mk, idx| {
+                    if (mk.inst == lsr_id and idx + 1 < in.marks.len and in.marks[idx + 1].pos > mk.pos) {
+                        dropped_pos = mk.pos;
+                        dropped_end = in.marks[idx + 1].pos;
+                        break;
+                    }
+                }
+                if (dropped_end <= dropped_pos) return;
+                const marks = try self.a.dupe(check.Mark, in.marks);
+                for (marks) |*mk| {
+                    if (mk.inst == lsr_id) mk.pos = dropped_end;
+                }
+                var bad = in;
+                bad.marks = marks;
+                const faulty = Faulty(x_decode.Decoder){ .isa = isa, .dropped = &.{dropped_pos} };
+                var fault: check.Fault = .{};
+                try testing.expectError(
+                    error.WrongAllocation,
+                    check.For(Faulty(x_decode.Decoder)).run(self.a, bad, faulty, &fault),
+                );
+                const add_exit = in.f.blocks.items[1].inst_start + 1;
+                try testing.expectEqual(.wrong_value, fault.kind);
+                try testing.expectEqual(add_exit, fault.inst);
+                self.seen = true;
+            }
+        };
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "live_zero_shift", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const sum0 = try b.add(p0, p1);
+        const s = try b.lsr(p1, try b.constU64(0));
+        // Keep `p1` live alongside `s` across the jump so `s` gets its own register and emits a real move.
+        try b.jump(exit);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.add(sum0, s));
+        _ = try m.addFunction(a, try b.finish());
+        var probe: DropShift = .{ .a = a };
+        x_decode.witness = &probe.witness;
+        defer x_decode.witness = null;
+        var x_code = try x86.compileModule(a, &m, .native);
+        defer x_code.deinit(a);
+        try testing.expect(probe.seen);
+    }
+}
