@@ -691,7 +691,7 @@ fn instruction(r: *Reader) ?Step {
         0xe9 => return if (prefix == .none and r.rex == null) .{ .kind = .jump, .target = r.branch(i32) } else null,
         0xe8 => return if (prefix == .none and r.rex == null) .{ .kind = .call, .target = r.branch(i32) } else null,
         0x70...0x7f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i8) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i8) }
         else
             null,
         0x62 => return if (prefix != .none or r.rex != null) null else decodeEvex(r),
@@ -942,7 +942,15 @@ fn instruction(r: *Reader) ?Step {
             if (m.reg == 3) return .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true };
             if (!r.wide) return null;
             return switch (m.reg & 7) {
-                4, 5 => .{ .kind = .op, .rd = RAX, .rd2 = RDX, .a = RAX, .b = rm, .flags_clobber = true },
+                4, 5 => .{
+                    .kind = .op,
+                    .rd = RAX,
+                    .rd2 = RDX,
+                    .a = RAX,
+                    .b = rm,
+                    .flags_out = true,
+                    .flags_ovf_only = true,
+                },
                 6, 7 => .{
                     .kind = .op,
                     .rd = RAX,
@@ -1021,7 +1029,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             else => null,
         } else null,
         0x80...0x8f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i32) }
         else
             null,
         // BSWAP r32 / r64 for all GPRs except RSP.
@@ -1063,17 +1071,32 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x40...0x4f => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .b = gpr(m.reg), .order = .choose, .flags_in = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.rm),
+                .b = gpr(m.reg),
+                .order = .choose,
+                .flags_in = true,
+                .flags_need_all = (op & 0x0f) > 3,
+            },
         0x90...0x9f => {
             if (m.rm == NO) return null;
             const to = low8(r, m.rm);
             if (to == 4) return null;
-            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true };
+            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true, .flags_need_all = (op & 0x0f) > 3 };
         },
         0xaf => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_clobber = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.reg),
+                .b = gpr(m.rm),
+                .flags_out = true,
+                .flags_ovf_only = true,
+            },
         0xb6, 0xb7 => {
             const byte = op == 0xb6;
             if (m.rm == NO) return m.load(gpr(m.reg), if (byte) 1 else 2);
