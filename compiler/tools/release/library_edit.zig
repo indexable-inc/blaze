@@ -89,7 +89,6 @@ const LibraryEdit = struct {
     /// Makes the repository from the first of `versions` that has its library in `home`. The tag `up` has what Rust
     /// published: that library without its patch.
     fn start(self: LibraryEdit, home: S, versions: []const Revision) !void {
-        if (!shared.keeps_executable_bit) return error.NoExecutableBit;
         const a = self.a;
         const io = self.io;
         // Why a library that is there is not that of its pins.
@@ -847,6 +846,8 @@ test "release: write-library leaves the pins, patch and cache alone if the reade
 }
 
 test "release: a patch that lacks an edit gives no checksum to pin" {
+    // Windows has no executable bit, and this must compile there.
+    if (!shared.keeps_executable_bit) return error.SkipZigTest;
     const sample: *LibrarySample = try .init();
     defer sample.deinit();
     const a = sample.a;
