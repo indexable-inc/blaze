@@ -694,7 +694,7 @@ const Reveal = struct {
 fn recordCopy(a: Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, f: *Fault) !void {
     if (comptime @TypeOf(q) == @TypeOf(null)) return;
     if (f.code != .moved and f.code != .borrowed_move and f.code != .borrowed_content) return;
-    const origin = if (f.code == .moved) f.taken orelse return else f.origin;
+    const origin = if (f.code == .moved) f.related orelse return else f.origin;
     const value = f.taken_type orelse f.of orelse return;
     f.copy = try cloneInfo(a, ts, q, cache, owner, value, origin);
     if (f.copy) |*copy| copy.name = f.moved_name;

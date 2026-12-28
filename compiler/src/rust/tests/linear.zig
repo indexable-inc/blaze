@@ -836,7 +836,8 @@ test "rust.ext_effects a run of no elements leaves the value around the array to
         \\
     ;
     inline for (.{
-        // The array, what holds it, its place there, and the digits of the elements that drop after the value ended.
+        // The type of the field, a statement before it, its value, the place of the array, and the digits of the
+        // elements that drop after the value ended.
         .{ "[Plain; 2]", "", "[Plain(1), Plain(2)]", "v.a", 0 },
         .{ "In<[Plain; 2]>", "", "In([Plain(1), Plain(2)])", "v.a.0", 0 },
         .{

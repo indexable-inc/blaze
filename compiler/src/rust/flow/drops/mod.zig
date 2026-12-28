@@ -559,15 +559,14 @@ fn Pass(comptime Q: type) type {
                 }
                 return;
             }
-            const path = s.b.projection(p);
-            // An empty run takes nothing, also out of a value that ends as a whole.
-            if (path.len != 0 and path[path.len - 1] == .subslice and
-                paths.count(s.ts, try g.placeType(s.ts, s.b.locals, s.b.projections, p)) == 0) return;
             const found = try s.find(p, false);
             if (found.node == none) return;
             if (found.below) {
                 // Initialization proved that a contextual value moved in part is owed nowhere.
-                const last = path[path.len - 1];
+                const last = s.b.projection(p)[p.path.len - 1];
+                // An empty run takes nothing.
+                if (last == .subslice and
+                    paths.count(s.ts, try g.placeType(s.ts, s.b.locals, s.b.projections, p)) == 0) return;
                 const held = last != .field or s.facts.linear.holds(last.field.ty);
                 if ((kind == .write) == held) return error.GapTeardownPart;
                 if (kind == .move and s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;

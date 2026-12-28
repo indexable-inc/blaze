@@ -227,6 +227,28 @@ test "rust.flow a head borrowing a guard names the guard, a vector of integers c
     }
 }
 
+// Also where an earlier iteration moved it.
+test "rust.flow a value that may never have been set is unset, not moved" {
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(){let a:T; loop {let _v=a;}}", 381 },
+        .{ "fn f<T>(){let a:(T,T); loop {let _v=a.1;}}", 381 },
+        .{ "fn f<T>(c:bool){let a:[T;2]; while c {let [_v,_]=a;}}", 381 },
+        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b;} while c {let _v=a.1;} let _w=a.1;}", 381 },
+        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b; let _v=a.1;} loop {let _w=a.1;}}", 382 },
+        .{ "fn f<T>(c:bool,b:((T,T),T)){let a:((T,T),T); if c {a=b; let _v=a.0.0;} loop {let _w=a.0;}}", 381 },
+        // A write into a part of what was never set puts that part back.
+        .{
+            "fn f<T>(c:bool,t:fn()->T,g:fn(T)){let mut a:(T,T); loop {g(a.0); a.0=t(); if c {break;}} g(a.0);}",
+            381,
+        },
+        .{ "fn f<T>(c:bool,t:fn()->T,g:fn(T)){let mut a:(T,T); if c {g(a.0); a.0=t();} g(a.0);}", 381 },
+        // It asks about all that is around it.
+        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T); if c {a=b; let _v=a.0;} a.0.0=t;}", 381 },
+        .{ "fn f<T>(c:bool,b:([T;2],T),t:T){let mut a:([T;2],T); if c {a=b; let _v=a.0;} a.0[1]=t;}", 381 },
+        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T)=b; if c {let _v=a.0;} a.0.0=t;}", 382 },
+    });
+}
+
 // The length is known, so an element has one number, from whichever end a pattern counts it.
 test "rust.flow a run of an array's elements moves and is borrowed apart from the others" {
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
@@ -253,17 +275,6 @@ test "rust.flow a run of an array's elements moves and is borrowed apart from th
         // Also a run of no elements reads the array around it, and moves out of it. It takes nothing.
         .{ "fn f<T>(a:[T;2])->[T;0]{let _b=a; let [y@..,_,_]=a; y}", 382 },
         .{ "fn f<T>(){let a:[T;2]; let [_y@..,_,_]=a;}", 381 },
-        // What was never set did not move, though an earlier iteration moved it.
-        .{ "fn f<T>(){let a:T; loop {let _v=a;}}", 381 },
-        .{ "fn f<T>(){let a:(T,T); loop {let _v=a.1;}}", 381 },
-        .{ "fn f<T>(c:bool){let a:[T;2]; while c {let [_v,_]=a;}}", 381 },
-        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b;} while c {let _v=a.1;} let _w=a.1;}", 381 },
-        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b; let _v=a.1;} loop {let _w=a.1;}}", 382 },
-        .{ "fn f<T>(c:bool,b:((T,T),T)){let a:((T,T),T); if c {a=b; let _v=a.0.0;} loop {let _w=a.0;}}", 381 },
-        // A write into a part asks about all that is around it.
-        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T); if c {a=b; let _v=a.0;} a.0.0=t;}", 381 },
-        .{ "fn f<T>(c:bool,b:([T;2],T),t:T){let mut a:([T;2],T); if c {a=b; let _v=a.0;} a.0[1]=t;}", 381 },
-        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T)=b; if c {let _v=a.0;} a.0.0=t;}", 382 },
         .{ "fn f<T>(a:[T;2])->(T,T,[T;0]){let [x,z]=a; let [_,y@..,_]=a; (x,z,y)}", 0 },
         .{ "fn f<T>(a:[T;2])->[T;2]{let [_y@..,_,_]=a; let [_,_,_z@..]=a; a}", 0 },
         .{ "fn f<T>(mut a:[T;2],t:T){let r=&mut a; let [_y@..,_,_]=a; r[0]=t;}", 505 },
@@ -338,7 +349,6 @@ test "rust.flow a value moved in part reports the move that rustc names" {
         const related = out.fault.related orelse return error.MissingLocation;
         const tokens = try @import("../../syntax/lexer.zig").lex(a, text);
         try std.testing.expectEqualStrings("z", tokens.slice(text, @backingInt(related.token)));
-        try std.testing.expectEqual(related, out.fault.taken orelse return error.MissingMove);
     }
 }
 
