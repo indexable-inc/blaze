@@ -274,6 +274,12 @@ pub fn put(a: A, io: Io, to: S, name: S, text: S) !void {
     try cwd().writeFile(io, .{ .sub_path = try fs.path.join(a, &.{ to, name }), .data = text });
 }
 
+pub fn randomName(io: Io) [16]u8 {
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    return fmt.bytesToHex(random, .lower);
+}
+
 pub fn passes(ran: process.RunResult) bool {
     return ran.term == .exited and ran.term.exited == 0;
 }

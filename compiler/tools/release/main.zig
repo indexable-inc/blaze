@@ -392,9 +392,7 @@ fn copy(a: A, io: Io, source: S, dest: S) !void {
 }
 
 fn fixtureDir(a: A, io: Io, dir: S, name: S) !S {
-    var nonce: [8]u8 = undefined;
-    io.random(&nonce);
-    const at = try fmt.allocPrint(a, "{s}/{s}-{s}", .{ dir, name, &fmt.bytesToHex(nonce, .lower) });
+    const at = try fmt.allocPrint(a, "{s}/{s}-{s}", .{ dir, name, shared.randomName(io) });
     try cwd().createDir(io, at, .fromMode(0o700));
     return at;
 }
