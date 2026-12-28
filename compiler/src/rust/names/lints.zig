@@ -4,7 +4,7 @@
 //! What rustc refuses and this accepts:
 //! - the lint in a crate that only warns of it and denies `warnings`
 //! - an attribute that allows a lint inside of a `forbid` where nothing is wrong
-//! - a number or a type with two layouts whose only leave is the attribute of a parameter or field of a pattern, and
+//! - a number or a type with two layouts whose only leave is the attribute of a parameter, also a type parameter, and
 //!   that stands in an item inside of it
 //! - a type with two layouts whose only leave is the attribute of a type parameter
 //! - a float that its type cannot hold
