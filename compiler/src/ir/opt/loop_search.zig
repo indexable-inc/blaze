@@ -72,6 +72,8 @@ pub fn write(a: A, r: *loop_form.Reader, form: *const loop_form.Form) Error!*Dra
     if (@abs(stride) != first.width) return keep(.stride);
     const d = try Draft.init(a, r, form);
     if (d.latch() == null) return keep(.shape);
+    const entry_facts = try r.enter(form);
+    defer r.store.forget(entry_facts);
     d.down = stride < 0;
     var s: Search = .{ .d = d, .down = d.down, .masked = masked };
     if (first.width > 1) {
@@ -255,7 +257,7 @@ const Search = struct {
         try d.begin();
         const comparison = try s.equality(access.inst);
         var turns = try d.limit();
-        if (d.constant(turns)) |n| if (n < group) return keep(.few_turns);
+        if (d.maxTurns(turns) < group) return keep(.few_turns);
         // If the expected value has bits outside the mask or the loaded width, no word could match.
         // Otherwise (word & mask) ^ expected == (word ^ expected) & mask. Apply the mask once per group.
         if (bits < 64 or comparison.mask != NONE) {
@@ -516,7 +518,7 @@ const Search = struct {
         const span = if (s.masked) |m| try m.range(s) else null;
         var turns = if (span) |v| v.turns else try d.limit();
         // A loop of a few turns has nothing to win.
-        if (d.constant(turns)) |n| if (n < narrow) return keep(.few_turns);
+        if (d.maxTurns(turns) < narrow) return keep(.few_turns);
         if (s.asked) {
             const start = d.block();
             const stays = if (s.distance(turns)) |x| x.stays else try d.immediate(.cmp_ne, turns, 0);

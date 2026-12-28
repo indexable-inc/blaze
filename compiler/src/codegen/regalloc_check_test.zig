@@ -998,3 +998,80 @@ test "a shift that stands where the whole word should be is refused, though both
     _ = try arm.compileModule(a, &m, .native, .native());
     try testing.expect(forgotten.seen);
 }
+
+test "out-of-bounds stack_alloc access accepts exact native offset and rejects SFI, wrong offset, or wrong width" {
+    const x_decode = @import("x86_64/regalloc_decode.zig");
+    const Probe = struct {
+        witness: x_decode.Witness = .{ .see = see },
+        a: Allocator,
+        seen: bool = false,
+
+        fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            self.verify(in, isa) catch |err| debug.panic("checking oob stack_alloc: {t}", .{err});
+        }
+
+        fn verify(self: *@This(), in: check.Input, isa: x_decode.Decoder) !void {
+            var fault: check.Fault = .{};
+            // 1. Exact native out-of-bounds store passes regalloc_check.
+            try check.For(x_decode.Decoder).run(self.a, in, isa, &fault);
+            // 2. SFI mode must still reject out-of-bounds stack_alloc stores.
+            var sfi_in = in;
+            sfi_in.sfi = true;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, sfi_in, isa, &fault),
+            );
+            // 3. Mismatched SSA offset must still fail with frame_overlap.
+            var bad_off = try in.f.clone(self.a);
+            const st = mem.findScalar(ssa.Op, bad_off.insts.items(.op), .store64).?;
+            bad_off.insts.items(.aux)[st] = 24;
+            var off_in = in;
+            off_in.f = &bad_off;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, off_in, isa, &fault),
+            );
+            try testing.expectEqual(.frame_overlap, fault.kind);
+            // 4. Mismatched SSA width (store32 vs 8-byte emitted store) must still fail.
+            var bad_w = try in.f.clone(self.a);
+            bad_w.insts.items(.op)[st] = .store32;
+            var w_in = in;
+            w_in.f = &bad_w;
+            try testing.expectError(error.WrongAllocation, check.For(x_decode.Decoder).run(self.a, w_in, isa, &fault));
+            try testing.expectEqual(.frame_overlap, fault.kind);
+            self.seen = true;
+        }
+    };
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "oob_check", &.{ .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const dead_blk = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const flag = try b.param(0);
+    const val = try b.param(1);
+    const slot = try b.stackAlloc(24, 8);
+    try b.branch(try b.cmp(.cmp_ne, flag, try b.constU64(0)), dead_blk, done);
+    b.switchToBlock(dead_blk);
+    try b.sealBlock(dead_blk);
+    try b.store64(slot, val, 20);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    try b.ret(val);
+    _ = try m.addFunction(a, try b.finish());
+
+    var probe: Probe = .{ .a = a };
+    x_decode.witness = &probe.witness;
+    defer x_decode.witness = null;
+    var x_code = try x86.compileModule(a, &m, .native);
+    defer x_code.deinit(a);
+    try testing.expect(probe.seen);
+    var arm_code = try arm.compileModule(a, &m, .native, .native());
+    defer arm_code.deinit(a);
+}

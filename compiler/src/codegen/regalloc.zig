@@ -291,7 +291,7 @@ pub threadlocal var withheld: u32 = 0;
 /// Around instruction `at`: what `register` holds goes to `place` before it, and comes back behind it.
 pub const Save = struct {
     at: u32,
-    register: u5,
+    register: u8,
     place: Loc,
     store: bool = true,
     load: bool,
@@ -492,6 +492,17 @@ pub fn For(comptime Config: type) type {
                 callee_clobbers: ?[]const u32,
                 given: []const webs_.Given,
             ) CodegenError!Plan {
+                return initWithFp(scratch, func, mode, callee_clobbers, null, given);
+            }
+
+            pub fn initWithFp(
+                scratch: Allocator,
+                func: *const Function,
+                mode: CodegenMode,
+                callee_clobbers: ?[]const u32,
+                fp_clobbers: ?[]const u16,
+                given: []const webs_.Given,
+            ) CodegenError!Plan {
                 const profile = try frequency.profile(
                     scratch,
                     func,
@@ -534,6 +545,7 @@ pub fn For(comptime Config: type) type {
                         webs,
                         wishes.items,
                         callee_clobbers,
+                        fp_clobbers,
                     ),
                     .saves = &.{},
                 };
@@ -1327,6 +1339,7 @@ pub fn For(comptime Config: type) type {
                 webs: webs_.Webs,
                 moves: []const webs_.Wish,
                 masks: ?[]const u32,
+                fp_masks: ?[]const u16,
             ) !Placing {
                 const n = func.insts.len;
                 const chunks = alive_.chunksOf(func);
@@ -1364,13 +1377,13 @@ pub fn For(comptime Config: type) type {
                 if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
                 @memset(self.where, .{});
                 @memset(self.slot_of, NONE);
-                try self.readCalls(masks);
+                try self.readCalls(masks, fp_masks);
                 try self.readWishes(moves);
                 if (two_address and mode == .native) try self.readHints();
                 return self;
             }
 
-            fn readCalls(self: *Placing, masks: ?[]const u32) !void {
+            fn readCalls(self: *Placing, masks: ?[]const u32, fp_masks: ?[]const u16) !void {
                 const ops = self.func.insts.items(.op);
                 var calls: ArrayListUnmanaged(Call) = .empty;
                 const first = try self.a.alloc(u32, self.chunks + 1);
@@ -1378,7 +1391,10 @@ pub fn For(comptime Config: type) type {
                     if (i % 32 == 0) first[i / 32] = @intCast(calls.items.len);
                     if (op != .call and op != .call_indirect and op != .thread_addr and !losesRegisters(op)) continue;
                     const lost = callMask(self.func, i, if (op == .call) self.func.callArgsOf(i).len else 0, masks);
-                    const fp_lost: u16 = if (has_fp_bank and self.native) Config.fpClobbers(self.func, i) else 0;
+                    const fp_lost: u16 = if (has_fp_bank and self.native)
+                        Config.fpClobbers(self.func, i, fp_masks)
+                    else
+                        0;
                     if (lost == 0 and fp_lost == 0) continue;
                     try calls.append(self.a, .{
                         .at = @intCast(i),
@@ -1706,9 +1722,10 @@ pub fn For(comptime Config: type) type {
                 var calls = self.crossed(web);
                 while (calls.next()) |c| {
                     if (c.fp_lost == 0) continue;
+                    const price: i64 = if (self.saveable(c)) self.savePrice(web, w.spans, c) else never;
                     for ([_][]const u5{ self.fp_pool, self.fp_kept }) |pool| {
                         for (pool) |r| {
-                            if (c.fp_lost >> @intCast(r) & 1 != 0) cost[r] = never;
+                            if (c.fp_lost >> @intCast(r) & 1 != 0) cost[r] = @min(never, cost[r] + price);
                         }
                     }
                 }
@@ -1897,19 +1914,24 @@ pub fn For(comptime Config: type) type {
                 self.save_buf.items.len = 0;
                 for (order) |web| {
                     const loc = self.where[web];
-                    if (loc.tag != .reg or
-                        loc.val >= fp_base or
-                        mem.findScalar(u5, self.kept, @intCast(loc.val)) != null)
+                    if (loc.tag != .reg) continue;
+                    const is_fp = has_fp_bank and loc.val >= fp_base;
+                    if (!is_fp and (loc.val >= fp_base or mem.findScalar(u5, self.kept, @intCast(loc.val)) != null)) {
                         continue;
-                    const r: u5 = @intCast(loc.val);
+                    }
+                    const reg_id: u8 = @intCast(loc.val);
                     var calls = self.crossed(web);
                     while (calls.next()) |c| {
-                        if (c.lost >> @intCast(r) & 1 == 0) continue;
+                        const clobbered = if (is_fp)
+                            c.fp_lost >> @intCast(loc.val - fp_base) & 1 != 0
+                        else
+                            c.lost >> @intCast(loc.val) & 1 != 0;
+                        if (!clobbered) continue;
                         const spans = self.webs.web[web].spans;
                         const away = try self.memory(web);
                         try self.save_buf.append(self.a, .{
                             .at = c.at,
-                            .register = r,
+                            .register = reg_id,
                             .place = away,
                             .load = c.pad == NONE or self.returns(web, c.at),
                         });
@@ -1918,7 +1940,7 @@ pub fn For(comptime Config: type) type {
                         if (!alive_.holds(spans, alive_.reads(start))) continue;
                         try self.save_buf.append(self.a, .{
                             .at = start + 1,
-                            .register = r,
+                            .register = reg_id,
                             .place = away,
                             .store = false,
                             .load = true,
@@ -2481,7 +2503,7 @@ test "regalloc two-address hints coalesce dying lhs into dst without overriding 
             return CALLEE_REGS_NATIVE;
         }
 
-        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
             return 0;
         }
     });
@@ -2651,7 +2673,7 @@ test "regalloc spill promotion keeps a heavily-read loop invariant in a register
             return CALLEE_REGS_NATIVE;
         }
 
-        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
             return 0;
         }
     });
@@ -2870,7 +2892,7 @@ test "regalloc straight-line eviction keeps heavily-reused state in registers ov
             return CALLEE_REGS_NATIVE;
         }
 
-        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
             return 0;
         }
     });
@@ -2998,7 +3020,7 @@ const TightColdArch = For(struct {
         return CALLEE_REGS_NATIVE;
     }
 
-    pub fn fpClobbers(_: *const Function, _: usize) u16 {
+    pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
         return 0;
     }
 });

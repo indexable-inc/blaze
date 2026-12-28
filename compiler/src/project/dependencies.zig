@@ -112,7 +112,6 @@ pub const Dependencies = struct {
             backing,
             l,
             plan,
-            keys,
             part,
             out.contents,
             out.db,
@@ -287,7 +286,6 @@ pub const Dependencies = struct {
         backing: A,
         l: *const Library,
         plan: *const session.Plan,
-        keys: []const session.Key,
         part: []const bool,
         contents: []const ?verdicts.Key,
         db: *session.Database,
@@ -297,7 +295,6 @@ pub const Dependencies = struct {
         const all = try verdicts.keys(
             a,
             plan,
-            keys,
             .{ .home = place.home, .base = place.key, .contents = contents },
             team,
         );
@@ -570,10 +567,10 @@ test "rust.mono an image of the dependencies answers as they do" {
             var db = try p.front.queries(2);
             const team: Team = .{ .pool = pool };
             const at: verdicts.At = .{ .home = root, .base = place.key };
-            const hashed = try verdicts.keys(mem, &p.plan, p.keys, at, team);
+            const hashed = try verdicts.keys(mem, &p.plan, at, team);
             var from = at;
             if (l.dependencies) |d| from.contents = d.contents;
-            try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, p.keys, from, team));
+            try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, from, team));
             const report = try checker.program(
                 mem,
                 t.allocator,

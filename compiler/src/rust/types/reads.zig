@@ -279,6 +279,29 @@ pub const Reads = struct {
         const n = r.nodes.items[id];
         return r.edges.items[n.start..][0..n.len];
     }
+
+    /// A finished copy in `a`, so the caller's per-program arena can be released.
+    pub fn clone(r: *const Reads, a: A) A.Error!*Reads {
+        std.debug.assert(r.open_frames.items.len == 0);
+        std.debug.assert(r.lost_frames == 0);
+        const out = try a.create(Reads);
+        var buckets: std.array_hash_map.Auto(Bucket, void) = .empty;
+        try buckets.ensureTotalCapacity(a, r.buckets.count());
+        for (r.buckets.keys()) |key| buckets.putAssumeCapacity(key, {});
+        out.* = .{
+            .a = a,
+            .offsets = r.offsets,
+            .below = r.below,
+            .width = r.width,
+            .nodes = .fromOwnedSlice(try a.dupe(Range, r.nodes.items)),
+            .edges = .fromOwnedSlice(try a.dupe(Ref, r.edges.items)),
+            .steps = .fromOwnedSlice(try a.dupe(Step, r.steps.items)),
+            .units = .fromOwnedSlice(try a.dupe(Unit, r.units.items)),
+            .buckets = buckets,
+            .broken = r.broken,
+        };
+        return out;
+    }
 };
 
 /// By key, what each answer of a table was made from. Without a recorder it does nothing.

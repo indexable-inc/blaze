@@ -713,6 +713,33 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 stats.folded += 1;
                 return;
             }
+            if (foldThreeWay(&known, cur_op, a, b)) |found| switch (found) {
+                .constant => |v| return self.constant(i, ty, v),
+                .cmp => |to| {
+                    cur_op = to.op;
+                    a = canonical[to.lhs];
+                    b = canonical[to.rhs];
+                    if (cur_op.isCommutative()) {
+                        const a_is_c = is_const.get(a);
+                        const b_is_c = is_const.get(b);
+                        if ((a_is_c and !b_is_c) or (a_is_c == b_is_c and a > b)) {
+                            const tmp = a;
+                            a = b;
+                            b = tmp;
+                        }
+                    }
+                    ops[i] = cur_op;
+                    tys[i] = .i1;
+                    lhss[i] = a;
+                    rhss[i] = b;
+                    stats.strength_reduced += 1;
+                    if (is_const.get(a) and is_const.get(b)) {
+                        if (ssa.meaning.binary(cur_op, const_val[a], const_val[b])) |v| {
+                            return self.constant(i, ty, v);
+                        }
+                    }
+                },
+            };
             // The target has one instruction for a count of bits, whose last step is a shift. It stays apart from the
             // next one.
             while (if (cur_op == .lsr and self.total(a))
@@ -1263,6 +1290,200 @@ fn otherAddend(f: *const rules.Facts, sum: ValueId, old: ValueId) ?ValueId {
     return other;
 }
 
+const ThreeWay = struct {
+    signed: bool,
+    a: ValueId,
+    b: ValueId,
+    lt_val: u64,
+    eq_val: u64,
+    gt_val: u64,
+};
+
+const ThreeWayFold = union(enum) {
+    constant: u64,
+    cmp: struct { op: Op, lhs: ValueId, rhs: ValueId },
+};
+
+const Rel = enum { lt, eq, gt };
+
+fn isIntCompare(op: Op) bool {
+    return switch (op) {
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => true,
+        else => false,
+    };
+}
+
+fn cmpSignedness(op: Op) ?bool {
+    return switch (op) {
+        .cmp_lt, .cmp_le => true,
+        .cmp_ult, .cmp_ule => false,
+        else => null,
+    };
+}
+
+fn evalCmpRel(op: Op, swapped: bool, rel: Rel) bool {
+    const r: Rel = if (!swapped) rel else switch (rel) {
+        .lt => .gt,
+        .eq => .eq,
+        .gt => .lt,
+    };
+    return switch (op) {
+        .cmp_eq => r == .eq,
+        .cmp_ne => r != .eq,
+        .cmp_lt, .cmp_ult => r == .lt,
+        .cmp_le, .cmp_ule => r != .gt,
+        else => unreachable,
+    };
+}
+
+fn validThreeWayOperands(f: *const rules.Facts, a: ValueId, b: ValueId) bool {
+    if (a >= f.ops.len or b >= f.ops.len) return false;
+    return f.tys[a] != .u16 and f.tys[b] != .u16 and !f.tys[a].isFloat() and !f.tys[b].isFloat();
+}
+
+fn matchThreeWaySelect(f: *const rules.Facts, v: ValueId) ?ThreeWay {
+    const cond1 = f.lhs[v];
+    const t1 = f.rhs[v];
+    const f1 = f.aux[v];
+    if (cond1 >= f.ops.len) return null;
+    const op1 = f.ops[cond1];
+    if (!isIntCompare(op1)) return null;
+    const inner_on_false = f.is_const.get(t1) and !f.is_const.get(f1);
+    const inner_on_true = f.is_const.get(f1) and !f.is_const.get(t1);
+    if (!inner_on_false and !inner_on_true) return null;
+    const inner = if (inner_on_false) f1 else t1;
+    const outer_c = f.values[if (inner_on_false) t1 else f1];
+    if (inner >= f.ops.len) return null;
+    var cond2: ValueId = NONE;
+    var ct2: u64 = 1;
+    var cf2: u64 = 0;
+    if (f.ops[inner] == .select) {
+        if (f.tys[inner] != .u64) return null;
+        const t2 = f.rhs[inner];
+        const f2 = f.aux[inner];
+        if (!f.is_const.get(t2) or !f.is_const.get(f2)) return null;
+        cond2 = f.lhs[inner];
+        ct2 = f.values[t2];
+        cf2 = f.values[f2];
+    } else if (isIntCompare(f.ops[inner])) {
+        cond2 = inner;
+    } else return null;
+    if (cond2 >= f.ops.len) return null;
+    const op2 = f.ops[cond2];
+    if (!isIntCompare(op2)) return null;
+    const a = f.lhs[cond1];
+    const b = f.rhs[cond1];
+    if (!validThreeWayOperands(f, a, b)) return null;
+    const l2 = f.lhs[cond2];
+    const r2 = f.rhs[cond2];
+    const swapped2 = if (l2 == a and r2 == b) false else if (l2 == b and r2 == a) true else return null;
+    const s1 = cmpSignedness(op1);
+    const s2 = cmpSignedness(op2);
+    if (s1 == null and s2 == null) return null;
+    if (s1 != null and s2 != null and s1.? != s2.?) return null;
+    const signed = s1 orelse s2.?;
+    var out: [3]u64 = undefined;
+    inline for ([_]Rel{ .lt, .eq, .gt }, 0..) |rel, idx| {
+        const c1 = evalCmpRel(op1, false, rel);
+        const c2 = evalCmpRel(op2, swapped2, rel);
+        const inner_val = if (c2) ct2 else cf2;
+        out[idx] = if (inner_on_false) (if (c1) outer_c else inner_val) else (if (c1) inner_val else outer_c);
+    }
+    return .{ .signed = signed, .a = a, .b = b, .lt_val = out[0], .eq_val = out[1], .gt_val = out[2] };
+}
+
+/// Recognizes a three-way integer comparison returning distinct values for `a < b`, `a == b`, and `a > b`:
+/// `(a < b) - (b < a)` (or `<=`), select chains, and optional low-byte mask / sign-extension / negation wrappers.
+fn matchThreeWay(f: *const rules.Facts, start: ValueId) ?ThreeWay {
+    const Wrap = union(enum) { mask: u64, sext: u6, neg };
+    var wraps: [4]Wrap = undefined;
+    var n_wraps: usize = 0;
+    var v = start;
+    while (n_wraps < wraps.len and v < f.ops.len and f.tys[v] == .u64) {
+        switch (f.ops[v]) {
+            .bit_and => {
+                if (!f.is_const.get(f.rhs[v])) break;
+                wraps[n_wraps] = .{ .mask = f.values[f.rhs[v]] };
+                n_wraps += 1;
+                v = f.lhs[v];
+            },
+            .asr => {
+                if (!f.is_const.get(f.rhs[v])) break;
+                const up = f.lhs[v];
+                if (up >= f.ops.len or f.ops[up] != .shl or f.tys[up] != .u64 or !f.is_const.get(f.rhs[up])) break;
+                const k = f.values[f.rhs[v]] & 63;
+                if (k == 0 or k != (f.values[f.rhs[up]] & 63)) break;
+                wraps[n_wraps] = .{ .sext = @intCast(k) };
+                n_wraps += 1;
+                v = f.lhs[up];
+            },
+            .sub => {
+                if (f.is_const.get(f.lhs[v]) and f.values[f.lhs[v]] == 0) {
+                    wraps[n_wraps] = .neg;
+                    n_wraps += 1;
+                    v = f.rhs[v];
+                } else break;
+            },
+            else => break,
+        }
+    }
+    if (v >= f.ops.len or f.tys[v] != .u64) return null;
+    var tw: ThreeWay = switch (f.ops[v]) {
+        .sub => blk: {
+            const c0 = f.lhs[v];
+            const c1 = f.rhs[v];
+            if (c0 >= f.ops.len or c1 >= f.ops.len) return null;
+            const op0 = f.ops[c0];
+            if (op0 != f.ops[c1]) return null;
+            const signed = cmpSignedness(op0) orelse return null;
+            const a = f.lhs[c0];
+            const b = f.rhs[c0];
+            if (f.lhs[c1] != b or f.rhs[c1] != a or !validThreeWayOperands(f, a, b)) return null;
+            break :blk .{ .signed = signed, .a = a, .b = b, .lt_val = 1, .eq_val = 0, .gt_val = math.maxInt(u64) };
+        },
+        .select => matchThreeWaySelect(f, v) orelse return null,
+        else => return null,
+    };
+    while (n_wraps > 0) {
+        n_wraps -= 1;
+        const w = wraps[n_wraps];
+        inline for (.{ &tw.lt_val, &tw.eq_val, &tw.gt_val }) |slot| {
+            slot.* = switch (w) {
+                .mask => |m| slot.* & m,
+                .sext => |k| @bitCast(@as(i64, @bitCast(slot.* << k)) >> k),
+                .neg => 0 -% slot.*,
+            };
+        }
+    }
+    return tw;
+}
+
+/// Folds an integer comparison of a three-way comparison against a constant into a single scalar comparison or
+/// constant.
+fn foldThreeWay(f: *const rules.Facts, op: Op, lhs: ValueId, rhs: ValueId) ?ThreeWayFold {
+    if (!isIntCompare(op)) return null;
+    const rhs_const = f.is_const.get(rhs) and !f.is_const.get(lhs);
+    const lhs_const = f.is_const.get(lhs) and !f.is_const.get(rhs);
+    if (!rhs_const and !lhs_const) return null;
+    const tw = matchThreeWay(f, if (rhs_const) lhs else rhs) orelse return null;
+    const c_val = f.values[if (rhs_const) rhs else lhs];
+    var bits: u3 = 0;
+    inline for ([_]u64{ tw.lt_val, tw.eq_val, tw.gt_val }, 0..) |val, bit| {
+        const res = if (rhs_const) ssa.meaning.binary(op, val, c_val).? else ssa.meaning.binary(op, c_val, val).?;
+        if (res != 0) bits |= @as(u3, 1) << bit;
+    }
+    return switch (bits) {
+        0b000 => .{ .constant = 0 },
+        0b111 => .{ .constant = 1 },
+        0b010 => .{ .cmp = .{ .op = .cmp_eq, .lhs = tw.a, .rhs = tw.b } },
+        0b101 => .{ .cmp = .{ .op = .cmp_ne, .lhs = tw.a, .rhs = tw.b } },
+        0b001 => .{ .cmp = .{ .op = if (tw.signed) .cmp_lt else .cmp_ult, .lhs = tw.a, .rhs = tw.b } },
+        0b011 => .{ .cmp = .{ .op = if (tw.signed) .cmp_le else .cmp_ule, .lhs = tw.a, .rhs = tw.b } },
+        0b100 => .{ .cmp = .{ .op = if (tw.signed) .cmp_lt else .cmp_ult, .lhs = tw.b, .rhs = tw.a } },
+        0b110 => .{ .cmp = .{ .op = if (tw.signed) .cmp_le else .cmp_ule, .lhs = tw.b, .rhs = tw.a } },
+    };
+}
+
 test "a masked threshold drops only bits below a power of two" {
     const a = testing.allocator;
     for ([_]Op{ .cmp_ult, .cmp_ule }) |op| {
@@ -1389,5 +1610,86 @@ test "a right shift of a rotation shares the left shift without duplicating it" 
         try testing.expectEqual(@as(u32, 1), roli_count);
         try testing.expectEqual(@as(u32, 0), shli_count);
         try testing.expectEqual(@as(u32, 1), shri_count);
+    }
+}
+
+test "comparisons against a three-way comparison fold to a single scalar comparison" {
+    const a = testing.allocator;
+    const Form = enum { sub_ult, sub_lt, sub_ule, sub_le, mask8_ult, mask8_lt, sext8_lt, neg_ult, select_lt };
+    const cmp_ops = [_]Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
+    const consts = [_]u64{ 0, 1, 255, math.maxInt(u64), 2 };
+    const corners = [_]u64{ 0, 1, 2, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, math.maxInt(u64) };
+    for (std.enums.values(Form)) |form| {
+        for (cmp_ops) |cmp_op| {
+            for (consts) |cval| {
+                for ([_]bool{ false, true }) |const_lhs| {
+                    var b = try ssa.SsaBuilder.init(a, "three_way", &.{ .u64, .u64 }, .i1);
+                    defer b.deinit();
+                    b.switchToBlock(try b.createBlock());
+                    const x = try b.param(0);
+                    const y = try b.param(1);
+                    const ord = switch (form) {
+                        .sub_ult => try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y)),
+                        .sub_lt => try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y)),
+                        .sub_ule => try b.sub(try b.cmp(.cmp_ule, y, x), try b.cmp(.cmp_ule, x, y)),
+                        .sub_le => try b.sub(try b.cmp(.cmp_le, y, x), try b.cmp(.cmp_le, x, y)),
+                        .mask8_ult => try b.bitAnd(
+                            try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y)),
+                            try b.constU64(0xff),
+                        ),
+                        .mask8_lt => try b.bitAnd(
+                            try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y)),
+                            try b.constU64(0xff),
+                        ),
+                        .sext8_lt => blk: {
+                            const raw = try b.bitAnd(
+                                try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y)),
+                                try b.constU64(0xff),
+                            );
+                            const sh = try b.constU64(56);
+                            break :blk try b.asr(try b.shl(raw, sh), sh);
+                        },
+                        .neg_ult => try b.sub(
+                            try b.constU64(0),
+                            try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y)),
+                        ),
+                        .select_lt => try b.select(
+                            .u64,
+                            try b.cmp(.cmp_lt, x, y),
+                            try b.constU64(math.maxInt(u64)),
+                            try b.select(.u64, try b.cmp(.cmp_eq, x, y), try b.constU64(0), try b.constU64(1)),
+                        ),
+                    };
+                    const k = try b.constU64(cval);
+                    const res = if (const_lhs) try b.cmp(cmp_op, k, ord) else try b.cmp(cmp_op, ord, k);
+                    try b.ret(res);
+                    var m: ssa.Module = .{};
+                    defer m.deinit(a);
+                    const orig_id = try m.addFunction(a, try b.finish());
+                    const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+                    const f = &m.functions.items[opt_id];
+                    errdefer std.debug.print(
+                        "failed form={s} cmp={s} cval={d} const_lhs={} ops={any}\n",
+                        .{ @tagName(form), @tagName(cmp_op), cval, const_lhs, f.insts.items(.op) },
+                    );
+                    _ = try @import("pipeline.zig").optimizeFunc(a, f);
+                    try ssa.validateFunc(a, f, null);
+                    var cmps: u32 = 0;
+                    for (f.insts.items(.op)) |op| {
+                        if (op.isCompare()) cmps += 1;
+                        try testing.expect(op != .sub and op != .select and op != .bit_and);
+                    }
+                    try testing.expect(cmps <= 1);
+                    for (corners) |vx| {
+                        for (corners) |vy| {
+                            var vm = ssa.Interp.init(a, &m, .{});
+                            const want = try (try vm.call(orig_id, &.{ .{ .word = vx }, .{ .word = vy } })).bits();
+                            const got = try (try vm.call(opt_id, &.{ .{ .word = vx }, .{ .word = vy } })).bits();
+                            try testing.expectEqual(want, got);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

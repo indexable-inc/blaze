@@ -17,6 +17,7 @@ comptime {
     _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/honest.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/ivsr.zig");
     _ = @import("ir/opt/joined_branches.zig");
     _ = @import("ir/opt/joins.zig");
     _ = @import("ir/opt/landing.zig");
@@ -26,7 +27,9 @@ comptime {
     _ = @import("ir/opt/loop_fields.zig");
     _ = @import("ir/opt/loop_lanes.zig");
     _ = @import("ir/opt/loop_unroll.zig");
+    _ = @import("ir/opt/loop_unswitch.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/memory_ssa.zig");
     _ = @import("ir/opt/one_test.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");

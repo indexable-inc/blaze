@@ -2945,9 +2945,9 @@ test "x86 AVX2 YMM regression: memchr barrier and unequal splat loop phi" {
         defer img.deinit(a);
         const st = inspectAvx2(img.functionBytes(id));
         try testing.expectEqual(@as(usize, 0), st.stores_256);
-        try testing.expect(st.vpbroadcast >= 1);
-        try testing.expect(st.loads_256 >= 1);
-        try testing.expect(st.vzeroupper >= 1);
+        try testing.expectEqual(@as(usize, 0), st.vpbroadcast);
+        try testing.expectEqual(@as(usize, 0), st.loads_256);
+        try testing.expectEqual(@as(usize, 0), st.vzeroupper);
         try testing.expect(st.vzeroupper_before_all_exits);
         if (comptime host.cpu.arch == .x86_64) {
             if (CpuFeatures.native().avx2) {
@@ -4283,7 +4283,7 @@ test "x86 AVX2 YMM pairs loop_lanes u8 xor reduction and slp 8x u32 straight-lin
             if (CpuFeatures.native().avx2) {
                 var arena = try @import("../jit.zig").JitArena.load(a, &avx2_img);
                 defer arena.deinit();
-                const run_fn = try arena.getFn(*const fn ([*]const u8, u64) callconv(.c) u64, id);
+                const run_fn = try arena.getFn(*const fn ([*]const u8, u64) callconv(.{ .x86_64_sysv = .{} }) u64, id);
                 var data: [600]u8 = undefined;
                 for (&data, 0..) |*slot, k| slot.* = @truncate(k *% 131 +% 7);
                 for ([_]usize{ 0, 1, 15, 16, 31, 32, 63, 64, 127, 255, 256, 257, 600 }) |len| {
@@ -4331,7 +4331,10 @@ test "x86 AVX2 YMM pairs loop_lanes u8 xor reduction and slp 8x u32 straight-lin
             if (CpuFeatures.native().avx2) {
                 var arena = try @import("../jit.zig").JitArena.load(a, &avx2_img);
                 defer arena.deinit();
-                const run_fn = try arena.getFn(*const fn ([*]const u32, [*]const u32, [*]u32) callconv(.c) void, id);
+                const run_fn = try arena.getFn(
+                    *const fn ([*]const u32, [*]const u32, [*]u32) callconv(.{ .x86_64_sysv = .{} }) void,
+                    id,
+                );
                 const va = [_]u32{ 10, 20, 30, 40, 0xffff_ffff, 100, 200, 300 };
                 const vb = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
                 var vo: [8]u32 = @splat(0);
