@@ -1668,6 +1668,8 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "mod a { pub fn f() {} pub mod f {} } use a::f; use a::f as g; use a::*;", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
+        .{ "fn f() { macro_rules! t { () => { u8 } } { type T = t!(); { struct S(t!()); } } }", 0 },
+        .{ "fn f() { { type T = t!(); } macro_rules! t { () => { u8 } } }", 1 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
         // `macro_rules!` keeps labels apart, and not lifetimes: rustc accepts this.
         .{
