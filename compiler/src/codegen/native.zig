@@ -385,38 +385,85 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 
 const Session = @import("optimized.zig").Session;
 
+/// Copies any surviving module buffers that may reside in a temporary optimization arena into `a`.
+fn copySurvivingModule(a: A, view: *ssa.Module, input: *const ssa.Module) !void {
+    const funcs = try view.functions.clone(a);
+    for (funcs.items) |*f| {
+        if (!f.absent()) f.* = try f.clone(a);
+        if (f.name.len != 0) f.name = try a.dupe(u8, f.name);
+    }
+    view.functions = funcs;
+    view.extern_sym_map = .empty;
+    // When `opt.reach(a, view, .all)` did not close data areas (skipped or fixed), re-home any
+    // module-level slices that optimization replaced in the temporary arena before mutating them.
+    if (!opt.passes.runs(.reach) or view.fixed.items.len != 0) {
+        if (view.rodata.items.len != 0 and view.rodata.items.ptr != input.rodata.items.ptr) {
+            view.rodata = try view.rodata.clone(a);
+        }
+        if (view.globals.items.len != 0 and view.globals.items.ptr != input.globals.items.ptr) {
+            view.globals = try view.globals.clone(a);
+        }
+        if (view.pieces.items.len != 0 and view.pieces.items.ptr != input.pieces.items.ptr) {
+            view.pieces = try view.pieces.clone(a);
+        }
+        if (view.data_pointers.items.len != 0 and view.data_pointers.items.ptr != input.data_pointers.items.ptr) {
+            view.data_pointers = try view.data_pointers.clone(a);
+        }
+        if (view.fixed.items.len != 0 and view.fixed.items.ptr != input.fixed.items.ptr) {
+            view.fixed = try view.fixed.clone(a);
+        }
+        if (view.vtable_entries.items.len != 0 and view.vtable_entries.items.ptr != input.vtable_entries.items.ptr) {
+            view.vtable_entries = try view.vtable_entries.clone(a);
+        }
+        if (view.definitions.items.len != 0 and view.definitions.items.ptr != input.definitions.items.ptr) {
+            view.definitions = try view.definitions.clone(a);
+        }
+        if (view.extern_syms.items.len != 0 and view.extern_syms.items.ptr != input.extern_syms.items.ptr) {
+            view.extern_syms = try view.extern_syms.clone(a);
+        }
+    }
+    if (view.extern_syms.items.ptr != input.extern_syms.items.ptr) {
+        for (view.extern_syms.items) |*sym| sym.* = try a.dupe(u8, sym.*);
+    }
+}
+
 /// `a` is an arena.
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
+    const isolated = goal == .speed and input.entries != null;
+    var opt_arena: ?heap.ArenaAllocator = if (isolated) heap.ArenaAllocator.init(heap.smp_allocator) else null;
+    defer if (opt_arena) |*oa| oa.deinit();
+    const work_a = if (opt_arena) |*oa| oa.allocator() else a;
     var view = switch (goal) {
-        .build, .speed => try prepareFor(a, temp, input, vectors),
+        .build, .speed => try prepareFor(work_a, temp, input, vectors),
         // Substituting tiny marked leaves often removes a whole call sequence.
-        .size => try opt.inlineSingle(a, input),
+        .size => try opt.inlineSingle(work_a, input),
     };
     if (goal == .build) {
         try opt.reach(a, &view, .all);
         return view;
     }
-    try opt.reach(a, &view, .functions);
+    try opt.reach(work_a, &view, .functions);
     _ = try opt.settle(&view);
     try explain.Trace.capture(&view, "inline");
     const constants = view.rodata.items.len;
     const kept = if (reuse) |s| s.kept() else null;
     if (goal == .speed) {
-        _ = try opt.optimizeModuleWithOptions(a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
+        _ = try opt.optimizeModuleWithOptions(work_a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
     } else {
-        try opt.compactModule(a, &view, kept);
+        try opt.compactModule(work_a, &view, kept);
     }
     if (reuse) |s| try s.finish();
     // The tables that the optimizer made.
     const tables = mem.alignForward(usize, constants, 8);
     if (view.entries != null and view.rodata.items.len > tables)
-        try view.pieces.append(a, .{
+        try view.pieces.append(work_a, .{
             .at = @intCast(tables),
             .len = @intCast(view.rodata.items.len - tables),
             .alignment = 8,
             .global = false,
         });
     try opt.reach(a, &view, .all);
+    if (isolated) try copySurvivingModule(a, &view, input);
     try @import("forward.zig").run(a, &view);
     return view;
 }
