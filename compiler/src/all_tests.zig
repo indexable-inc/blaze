@@ -317,6 +317,7 @@ comptime {
     _ = @import("rust/package/reach.zig");
     _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");
+    _ = @import("rust/package/solve.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/test_writes.zig");
     _ = @import("rust/package/toml.zig");

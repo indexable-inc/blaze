@@ -3,8 +3,9 @@
 //!
 //! `blaze lock` pins the outside crates that the project uses on any supported machine for any target
 //! (project_platforms.zig). A build chooses among the pins alone, and demands one for each crate that it uses itself.
-//! It accepts other well-formed pins, as they can be of another platform, whose crates need not be here. Only
-//! `blaze lock` takes an unused one out.
+//! It accepts other well-formed pins, as they can be of another platform. It needs the sources of the pins that it
+//! tries, and it can try one of another platform before its own. The other sources need not be here. Only `blaze lock`
+//! takes an unused pin out.
 const std = @import("std");
 const m = @import("model.zig");
 const Lock = @import("lock.zig").Lock;

@@ -6,9 +6,11 @@
 //! that only Windows uses can have a build script, whose crates differ by host: a build for Windows on Linux then
 //! needs a crate that no build of a machine for itself does.
 //!
-//! Then each of these builds has an answer among the pins, and so has that of one package, which needs less. A build
-//! finds it, as it chooses among the pins alone (`project_lock.preferences`): a version that is pinned for another
-//! platform, and needs what no build here does, is a dead end for it like any other.
+//! Then each of these builds of the whole project has an answer among the pins. It finds it, as it chooses among the
+//! pins alone (`project_lock.preferences`): a version that is pinned for another platform, and needs what no build here
+//! does, is a dead end for it like any other. A package by itself needs less, so nearly always it finds its answer
+//! there too. It can miss it where one version fits two requests, as the resolver then does not try a second version
+//! beside the first: what comes first in the package alone can be another version than in the project.
 const std = @import("std");
 const m = @import("model.zig");
 const graph = @import("mod.zig");
@@ -44,30 +46,24 @@ pub fn updateLock(a: A, c: *graph.Cache, dir: S) !void {
 /// Like `updateLock` with what is here, and once more with `online` if newer versions or missing sources can help.
 /// `here` has the note and the clash of both.
 pub fn updateLockFrom(a: A, here: *graph.Cache, online: *graph.Cache, dir: S) !void {
-    var first: Run = Run.of(a, here, dir) catch |err| {
-        if (!failure.conflict(err) and err != error.MissingIndex and err != error.MissingRegistrySource) return err;
-        const before = here.clash;
-        updateLock(a, online, dir) catch |again| {
-            here.note = online.note;
-            here.clash = if (online.clash.len == 0 or eq(online.clash, before))
-                before
-            else
-                try mem.join(a, "\n", &.{ before, online.clash });
-            return again;
-        };
-        here.note = online.note;
-        here.clash = "";
-        return;
-    };
-    if (!first.old) return first.write(here);
+    const first: anyerror!Run = Run.of(a, here, dir);
+    const better = if (first) |run| run.old else |err| failure.conflict(err) or failure.unfetched(err);
+    if (!better) return (try first).write(here);
     updateLock(a, online, dir) catch |err| {
         if (err == error.OutOfMemory or err == error.Canceled) return err;
+        const run = first catch {
+            if (online.clash.len != 0 and !eq(online.clash, here.clash)) {
+                here.clash = try mem.join(a, "\n", &.{ here.clash, online.clash });
+            }
+            return err;
+        };
         // This machine has its answer, so it gets its lock.
-        try first.write(here);
+        try run.write(here);
         here.note = try fmt.allocPrint(a, "{s}\nnote: could not look for newer versions: {t}", .{ here.note, err });
         return;
     };
     here.note = online.note;
+    here.clash = "";
 }
 
 const Kind = struct { name: S, testing: bool, all_features: bool };
@@ -206,7 +202,7 @@ const Run = struct {
         }
     }
 
-    fn write(r: *Run, c: *graph.Cache) !void {
+    fn write(r: *const Run, c: *graph.Cache) !void {
         if (r.generated) return;
         try project_lock.write(r.a, c.io, r.l.root, r.pins.values());
         if (r.gaps.of.count() == 0) return;
@@ -249,7 +245,7 @@ const Run = struct {
                 return err;
             }
             c.clash = "";
-            r.old = r.old or (failure.conflict(err) and c.download == null and c.headers.count() != 0);
+            r.old = r.old or (failure.conflict(err) and c.headers.count() != 0);
             return r.gaps.add(r.a, why, build);
         };
         r.generated = project.generated(built.project) != null;
@@ -338,44 +334,27 @@ const Fixture = struct {
     }
 
     /// Plans every build that the lock is for, of the whole project and of each package in `dirs`, from the lock alone.
-    /// Each uses only what is pinned, and together they use all of it.
+    /// Each uses only what is pinned, and those of the whole project together use all of it.
     fn proved(f: *Fixture, dirs: []const S) !void {
         const a = f.arena.allocator();
         const pinned = try f.pins();
         var used: StringArrayHashMapUnmanaged(void) = .empty;
         const all = try mem.concat(a, S, &.{ &.{"."}, dirs });
         for (all) |dir| {
-            for (cfg.platforms) |platform| {
-                for (m.machines) |host| {
-                    for (kinds) |kind| {
-                        var scratch: heap.ArenaAllocator = .init(t.allocator);
-                        defer scratch.deinit();
-                        var c = try f.cache();
-                        c.a = scratch.allocator();
-                        const place = try fs.path.resolveAlloc(scratch.allocator(), &.{ try f.root(), dir });
-                        const units = graph.plan(scratch.allocator(), &c, place, .{
-                            .host = host,
-                            .target = platform.triple,
-                            .testing = kind.testing,
-                            .all_features = kind.all_features,
-                        }) catch |err| {
-                            debug.print("{s} for {s} on {s}, {s}: {s}\n", .{
-                                dir,
-                                platform.triple,
-                                host,
-                                kind.name,
-                                c.clash,
-                            });
-                            return err;
-                        };
-                        for (units) |unit| {
-                            const p = unit.package;
-                            if (mem.find(u8, p.dir, "vendor") == null) continue;
-                            const name = try fmt.allocPrint(a, "{s} {s}", .{ p.name, p.version });
-                            try t.expect(pinned.contains(name));
-                            if (eq(dir, ".")) try used.put(a, name, {});
-                        }
-                    }
+            for (0..Build.count) |i| {
+                const opts = Build.at(i).options();
+                var scratch: heap.ArenaAllocator = .init(t.allocator);
+                defer scratch.deinit();
+                var c = try f.cache();
+                c.a = scratch.allocator();
+                errdefer debug.print("{s} as {any}: {s}\n", .{ dir, Build.at(i), c.clash });
+                const place = try fs.path.resolveAlloc(c.a, &.{ try f.root(), dir });
+                for (try graph.plan(c.a, &c, place, opts)) |unit| {
+                    const p = unit.package;
+                    if (mem.find(u8, p.dir, "vendor") == null) continue;
+                    const name = try fmt.allocPrint(a, "{s} {s}", .{ p.name, p.version });
+                    try t.expect(pinned.contains(name));
+                    if (eq(dir, ".")) try used.put(a, name, {});
                 }
             }
         }
@@ -497,75 +476,60 @@ const uses_lib = [_][2]S{
     .{ "main.bl", "fn main() { lib::run(); }" },
 };
 
+/// A Cargo.lock that has only these names and versions.
+fn cargoLock(comptime crates: []const [2]S) S {
+    comptime var text: S = "version = 3\n";
+    inline for (crates) |x| text = text ++ "\n[[package]]\nname = \"" ++ x[0] ++ "\"\nversion = \"" ++ x[1] ++
+        "\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    return text;
+}
+
 test "rust.package each build finds its answer among the pins of all platforms" {
-    const cargo_lock =
-        \\version = 3
-        \\
-        \\[[package]]
-        \\name = "foo"
-        \\version = "1.2.0"
-        \\source = "registry+https://github.com/rust-lang/crates.io-index"
-        \\
-    ;
     const held_back = [_][2]S{
         .{ "project.bl", "uses: (lib: \"1.0.0\", pinner: \"1.0.0\")" },
         .{ "app/main.bl", "fn main() { lib::run(); }" },
         .{ "tool/main.bl", "#[cfg(unix)] use pinner::run; fn main() {}" },
     };
+    const windows_ahead = [_][2]S{
+        .{ "project.bl", "uses: (lib: \"1.0.0\", winl: \"1.0.0\")" },
+        .{ "app/main.bl", "#[cfg(windows)] use winl::run as w; fn main() { lib::run(); }" },
+        .{ "tool/lib.bl", "" },
+        .{ "Cargo.lock", cargoLock(&.{.{ "foo", "1.2.0" }}) },
+    };
     const windows = "[target.'cfg(windows)'.dependencies]\n";
     const unix = "[target.'cfg(unix)'.dependencies]\n";
+    // Where the newest zz does not go with what the last of these needs on unix.
+    const any_foo = "[dependencies]\nfoo='1'\n";
+    const chain = "[dependencies]\nfirst='1'\nsecond='1'\nthird='1'\n";
+    const links = [_][2]S{
+        .{ "first", "[dependencies]\nzz='1'\n" },
+        .{ "second", any_foo },
+        .{ "third", unix ++ "foo='>=1.5'\n" },
+    };
+    const zz = [_][2]S{ .{ "1.0.0", "" }, .{ "1.1.0", "[dependencies]\nfoo='>=1.2, <1.5'\n" } };
     for ([_]struct {
-        files: []const [2]S,
-        lib: S = "[dependencies]\nfoo='1'\n",
-        crates: []const [2]S,
+        files: []const [2]S = &held_back,
+        lib: S = any_foo,
+        crates: []const [2]S = &.{.{ "pinner", "[dependencies]\nfoo='=1.2.0'\n" }},
         foo: []const [2]S,
-        pinned: []const S,
-        not_pinned: []const S,
+        zz: []const [2]S = &.{},
+        pinned: []const S = &.{ "foo 1.2.0", "foo 1.5.0" },
+        not_pinned: []const S = &.{"nix 1.0.0"},
     }{
         // One package of the project alone does not have what holds foo back.
-        .{
-            .files = &held_back,
-            .crates = &.{.{ "pinner", "[dependencies]\nfoo='=1.2.0'\n" }},
-            .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", unix ++ "nix='1'\n" } },
-            .pinned = &.{ "foo 1.2.0", "foo 1.5.0" },
-            .not_pinned = &.{"nix 1.0.0"},
-        },
+        .{ .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", unix ++ "nix='1'\n" } } },
         // So it is with what the closed version names by its place, and with what it cannot get at all.
-        .{
-            .files = &held_back,
-            .crates = &.{.{ "pinner", "[dependencies]\nfoo='=1.2.0'\n" }},
-            .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", unix ++ "nix={path='../nix'}\n" } },
-            .pinned = &.{ "foo 1.2.0", "foo 1.5.0" },
-            .not_pinned = &.{"nix 1.0.0"},
-        },
-        .{
-            .files = &held_back,
-            .crates = &.{.{ "pinner", "[dependencies]\nfoo='=1.2.0'\n" }},
-            .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", unix ++ "gone={git='https://test.invalid/gone'}\n" } },
-            .pinned = &.{ "foo 1.2.0", "foo 1.5.0" },
-            .not_pinned = &.{},
-        },
+        .{ .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", unix ++ "nix={path='../nix'}\n" } } },
+        .{ .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", unix ++ "gone={git='https://test.invalid/gone'}\n" } } },
         // Cargo.lock wants another version than what Windows needs.
         .{
-            .files = &.{
-                .{ "project.bl", "uses: (lib: \"1.0.0\", winl: \"1.0.0\")" },
-                .{ "app/main.bl", "#[cfg(windows)] use winl::run as w; fn main() { lib::run(); }" },
-                .{ "tool/lib.bl", "" },
-                .{ "Cargo.lock", cargo_lock },
-            },
+            .files = &windows_ahead,
             .crates = &.{.{ "winl", "[dependencies]\nfoo='1.4'\n" }},
             .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", unix ++ "nix='1'\n" } },
-            .pinned = &.{ "foo 1.2.0", "foo 1.5.0" },
-            .not_pinned = &.{"nix 1.0.0"},
         },
         // The same, and the newer version serves all. Then nothing uses the older one.
         .{
-            .files = &.{
-                .{ "project.bl", "uses: (lib: \"1.0.0\", winl: \"1.0.0\")" },
-                .{ "app/main.bl", "#[cfg(windows)] use winl::run as w; fn main() { lib::run(); }" },
-                .{ "tool/lib.bl", "" },
-                .{ "Cargo.lock", cargo_lock },
-            },
+            .files = &windows_ahead,
             .crates = &.{.{ "winl", "[dependencies]\nfoo='1.4'\n" }},
             .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", "" } },
             .pinned = &.{"foo 1.5.0"},
@@ -593,6 +557,27 @@ test "rust.package each build finds its answer among the pins of all platforms" 
             .pinned = &.{ "foo 1.2.0", "foo 1.4.0", "foo 1.6.0" },
             .not_pinned = &.{ "nix 1.0.0", "win 1.0.0" },
         },
+        // The conflict over the older foo is not about zz. That over the newer one was, and it is why foo is older.
+        .{
+            .lib = chain,
+            .crates = &(links ++ .{[2]S{ "pinner", "[dependencies]\nzz='=1.0.0'\n" }}),
+            .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", "" } },
+            .zz = &zz,
+            .pinned = &.{ "foo 1.2.0", "foo 1.5.0", "zz 1.0.0", "zz 1.1.0" },
+        },
+        .{
+            .files = &.{
+                .{ "project.bl", "uses: (lib: \"1.0.0\", winl: \"1.0.0\")" },
+                .{ "app/main.bl", "#[cfg(windows)] use winl::run as w; fn main() { lib::run(); }" },
+                .{ "tool/lib.bl", "" },
+                .{ "Cargo.lock", cargoLock(&.{ .{ "zz", "1.0.0" }, .{ "foo", "1.5.0" } }) },
+            },
+            .lib = chain,
+            .crates = &(links ++ .{[2]S{ "winl", "[dependencies]\nzz='1.1'\n" }}),
+            .foo = &.{ .{ "1.2.0", "" }, .{ "1.5.0", "" } },
+            .zz = &zz,
+            .pinned = &.{ "foo 1.2.0", "foo 1.5.0", "zz 1.0.0", "zz 1.1.0" },
+        },
     }) |case| {
         var f: Fixture = try .init(case.files);
         defer f.deinit();
@@ -600,8 +585,14 @@ test "rust.package each build finds its answer among the pins of all platforms" 
         for (case.crates) |x| try f.crate(x[0], x[1]);
         for ([_]S{ "nix", "win" }) |name| try f.crate(name, "");
         for (case.foo) |x| try f.crateAt("foo", x[0], x[1]);
+        for (case.zz) |x| try f.crateAt("zz", x[0], x[1]);
         var c = try f.cache();
-        errdefer debug.print("foo {s} with {s}: {s}\n", .{ case.foo[1][0], case.foo[1][1], c.clash });
+        errdefer debug.print("foo {s} with {s}, lib with {s}: {s}\n", .{
+            case.foo[1][0],
+            case.foo[1][1],
+            case.lib,
+            c.clash,
+        });
         try updateLock(f.arena.allocator(), &c, try f.root());
         try t.expectEqualStrings("", c.note);
         const pinned = try f.pins();
@@ -627,6 +618,51 @@ test "rust.package a build says what the lock lacks" {
         "lib 1.0.0 needs extra 1, and blaze.lock pins no version that fits\nstale blaze.lock, run blaze lock {s}",
         .{try f.root()},
     ), changed.clash);
+}
+
+test "rust.package an error of the project itself is not a stale lock" {
+    var f: Fixture = try .init(&.{
+        .{ "project.bl", "uses: (p: \"1.0.0\", q: \"1.0.0\")" },
+        .{ "a/main.bl", "fn main() { q::run(); }" },
+        .{ "b/main.bl", "fn main() { p::run(); q::run(); }" },
+    });
+    defer f.deinit();
+    const a = f.arena.allocator();
+    try f.crate("p", "[dependencies]\nfoo='1'\n");
+    try f.crate("q", "[dependencies]\nfoo={version='>=1', features=['y']}\n");
+    try f.crateAt("foo", "1.2.0", "");
+    try f.crateAt("foo", "2.0.0", "[features]\ny=[]\n");
+    var c = try f.cache();
+    try updateLock(a, &c, try f.root());
+    try t.expectEqualStrings("", c.note);
+    // By itself, b takes the foo of p for q as well, with or without a lock.
+    var alone = try f.cache();
+    const b = try join(a, &.{ try f.root(), "b" });
+    try t.expectError(error.UnknownFeature, graph.plan(a, &alone, b, .own));
+    try t.expectEqualStrings("foo 1.2.0 has no feature y", alone.clash);
+    for ([_]struct { uses: S, err: anyerror, why: S }{
+        .{
+            .uses = "uses: (p: (version: \"1.0.0\", features: [\"nope\"]), q: \"1.0.0\")",
+            .err = error.UnknownFeature,
+            .why = "p 1.0.0 has no feature nope",
+        },
+        // Here the registry can have it.
+        .{
+            .uses = "uses: (p: \"1.0.0\", q: \"1.0.1\")",
+            .err = error.VersionConflict,
+            .why = try fmt.allocPrint(
+                a,
+                "a 0.0.0 needs q =1.0.1, and no version fits\nrun blaze lock {s}",
+                .{try f.root()},
+            ),
+        },
+    }) |case| {
+        try f.write("project.bl", case.uses);
+        var changed = try f.cache();
+        errdefer debug.print("{s}\n", .{changed.clash});
+        try t.expectError(case.err, graph.plan(a, &changed, try f.root(), .own));
+        try t.expectEqualStrings(case.why, changed.clash);
+    }
 }
 
 test "rust.package a build without an answer is left out of a project lock, unless this machine makes it for itself" {
@@ -694,6 +730,12 @@ test "rust.package a build without an answer is left out of a project lock, unle
             }, .{ "y", "[lib]\nname='same'\n" } },
             .err = error.AmbiguousExtern,
             .why = "old 1.0.0 has two crates of the name same",
+        },
+        .{
+            .lib = on ++ "old='1'\n",
+            .crates = &.{.{ "old", "[target.'cfg(bogus(x))'.dependencies]\nx='1'\n" }},
+            .err = error.UnsupportedTargetPredicate,
+            .why = "old 1.0.0 has the condition cfg(bogus(x))",
         },
     }) |case| {
         for ([_]bool{ false, true }) |own| {
@@ -857,6 +899,40 @@ test "rust.package a project lock asks for newer versions before it leaves a bui
         var online = try new.cache();
         try updateLockFrom(a, &again, &online, try f.root());
         try t.expectEqualStrings("", again.note);
+        try t.expect((try f.pins()).contains("old 1.1.0"));
+    }
+}
+
+test "rust.package a project lock asks the registry for what this machine lacks, and says both reasons if that fails" {
+    for ([_]struct { known: S, why: S }{
+        .{ .known = "1.0.0", .why = "lib 1.0.0 needs old 1.1, and no version fits" },
+        .{ .known = "", .why = "lib 1.0.0 needs old 1.1" },
+    }) |case| {
+        var f: Fixture = try .init(&uses_lib);
+        defer f.deinit();
+        const a = f.arena.allocator();
+        const old: Registry = .{ .f = &f, .place = "p/vendor/old" };
+        const new: Registry = .{ .f = &f, .place = "p/vendor/new" };
+        for ([_]Registry{ old, new }) |r| try r.publish("lib", "1.0.0", "[dependencies]\nold='1.1'\n");
+        if (case.known.len != 0) try old.publish("old", case.known, "");
+        try new.publish("old", "1.1.0", "");
+
+        // This one lacks another crate.
+        const other: Registry = .{ .f = &f, .place = "p/vendor/other" };
+        try other.publish("lib", "1.0.0", "[dependencies]\nnext='1'\n");
+        var here = try old.cache();
+        var worse = try other.cache();
+        try t.expectError(error.MissingIndex, updateLockFrom(a, &here, &worse, try f.root()));
+        try t.expectEqualStrings(
+            try mem.concat(a, u8, &.{ case.why, "\nlib 1.0.0 needs next 1" }),
+            here.clash,
+        );
+        try t.expectError(error.FileNotFound, f.lock());
+
+        var again = try old.cache();
+        var online = try new.cache();
+        try updateLockFrom(a, &again, &online, try f.root());
+        try t.expectEqualStrings("", again.clash);
         try t.expect((try f.pins()).contains("old 1.1.0"));
     }
 }

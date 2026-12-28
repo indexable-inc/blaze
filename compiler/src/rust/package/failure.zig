@@ -11,6 +11,11 @@ pub fn conflict(err: anyerror) bool {
     };
 }
 
+/// Whether what is not fetched yet is all that stands in the way.
+pub fn unfetched(err: anyerror) bool {
+    return err == error.MissingIndex or err == error.MissingRegistrySource;
+}
+
 /// Whether another try can end without `err`: something is not fetched yet, or the registry or this machine failed.
 /// Every other error is about what the project and its crates say, and stays until they change.
 pub fn mayPass(err: anyerror) bool {

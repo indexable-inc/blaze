@@ -81,7 +81,8 @@ pub const Lock = struct {
     registry: Index = .empty,
     local: Index = .empty,
     edges: std.AutoHashMapUnmanaged(Edge, void) = .empty,
-    /// Nothing else from the registry may be chosen. A Cargo.lock only says what is preferred, blaze.lock says all.
+    /// Nothing else from outside the project may be chosen. A Cargo.lock only says what is preferred, blaze.lock says
+    /// all, and `registry` then has its rows from Git too.
     only: bool = false,
 
     pub fn gitPin(self: *const Lock, name: S, source: S) !GitPin {

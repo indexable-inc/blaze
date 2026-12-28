@@ -30,16 +30,25 @@ build the whole project for each supported target: with the default features, wi
 features. It fetches the crates of all of them.
 
 - If this machine cannot resolve the project for itself, that is an error and the lock stays as it was. So it is
-  while a source is missing or the registry does not answer.
+  while a source is missing and cannot be fetched.
 - Any other build that has no answer is left out, and a note says which and why: the reason with the crate, then the
   targets, the machines and the kinds of build.
 - Before it leaves out a build that newer versions could help, it asks the registry for them. If the registry is out of
   reach, it writes the lock without that build and says so.
 
 A build chooses among the pins alone and demands one for each crate that it uses. A version that is pinned for another
-platform and needs a crate that is not pinned for this one is passed over. So each build that `blaze lock` resolved, and
-that of each package in it, finds its crates in the lock. A build checks no other configuration, and accepts other
-well-formed pins, as they can be of another platform. `blaze lock` takes out those that nothing uses.
+platform and needs a crate that is not pinned for this one is passed over. So each build of the whole project that
+`blaze lock` resolved finds its crates in the lock. A package by itself does too, except in a rare case: the resolver
+uses one version for two requests if it fits both, and what comes first in the package alone can be another version than
+in the project.
+
+A build checks no other configuration, and accepts other well-formed pins, as they can be of another platform.
+`blaze lock` takes out those that nothing uses. The lock does not say which platform a pin is for, and that has two
+effects where it has several versions of a crate:
+
+- After an edit that needs a new lock, a build can go on to an older pinned version that still fits, and say nothing.
+  Run `blaze lock` after each change of what the project or a vendored crate needs.
+- A build needs the source of each pinned version that it tries, also if it then uses another.
 
 ## Where each Cargo setting went
 

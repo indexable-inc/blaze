@@ -560,20 +560,24 @@ pub const Provider = struct {
         const place = if (about) |dir| try graph.workspaceDir(p.a, c, dir) else root;
         var lock = try project_lock.preferences(p.a, c.io, place);
         return p.answer(roots, lock) catch |err| {
-            if (lock.only and failure.conflict(err)) {
-                if (about != null) {
-                    // It can also name packages of other projects, whose crates this lock does not have.
-                    lock.only = false;
-                    return p.answer(roots, lock);
-                }
-                c.clash = try mem.join(p.a, "\n", &.{ c.clash, try project_lock.stale(p.a, root) });
-                return error.StaleProjectLock;
-            }
-            if (failure.conflict(err) or err == error.MissingIndex or err == error.MissingRegistrySource) {
-                c.clash = try fmt.allocPrint(p.a, "{s}\nrun blaze lock {s}", .{ c.clash, root });
-            }
-            return err;
+            if (!lock.only or !failure.conflict(err)) return p.advise(err, root);
+            const why = c.clash;
+            lock.only = false;
+            const free = p.answer(roots, lock);
+            // It can also name packages of other projects, whose crates this lock does not have.
+            if (about != null) return free;
+            // What fails without the pins too is the fault of the project, and not of its lock.
+            if (free) |_| {} else |own| if (!failure.mayPass(own)) return p.advise(own, root);
+            c.clash = try mem.join(p.a, "\n", &.{ why, try project_lock.stale(p.a, root) });
+            return error.StaleProjectLock;
         };
+    }
+
+    /// Adds to what `err` is about that `blaze lock` can help, if it can.
+    fn advise(p: *Provider, err: anyerror, root: S) anyerror {
+        if (err != error.VersionConflict and !failure.unfetched(err)) return err;
+        p.c.clash = fmt.allocPrint(p.a, "{s}\nrun blaze lock {s}", .{ p.c.clash, root }) catch |full| return full;
+        return err;
     }
 
     fn pinOf(p: *const Provider, pkg: m.Package) project_lock.Pin {

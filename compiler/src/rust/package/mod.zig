@@ -104,8 +104,7 @@ pub const Cache = struct {
     checkout_specs: StringHashMapUnmanaged(S) = .empty,
     git_sources: StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
-    /// Set while a lock is written. This cache is then for one platform, and its own maps hold only what depends on it,
-    /// and the shared list of packages of each Git checkout, as `checkoutRoot` looks for the checkouts here.
+    /// Set while a lock is written. This cache is then for one platform, and its own maps hold only what depends on it.
     shared: ?*Shared = null,
 
     pub fn forPlatform(a: A, shared: *Shared) Cache {
@@ -124,7 +123,7 @@ pub const Cache = struct {
     }
 
     /// The cache of what is the same on every platform.
-    pub fn common(c: *Cache) *Cache {
+    pub fn common(c: anytype) @TypeOf(c) {
         return if (c.shared) |shared| shared.cache else c;
     }
 
@@ -168,7 +167,7 @@ pub const Cache = struct {
 
     pub fn checkoutRoot(c: *const Cache, dir: S) ?S {
         var best: ?S = null;
-        var roots = c.checkouts.keyIterator();
+        var roots = c.common().checkouts.keyIterator();
         while (roots.next()) |root| {
             if (!ws.within(root.*, dir)) continue;
             if (best == null or root.*.len > best.?.len) best = root.*;
@@ -248,12 +247,10 @@ pub const Cache = struct {
 
     /// The packages in the checkout at `root`, by name.
     fn checkout(c: *Cache, root: S) !StringHashMapUnmanaged([]const ws.GitPackage) {
-        if (c.checkouts.get(root)) |packages| return packages;
-        const packages = if (c.shared) |shared|
-            try shared.cache.checkout(root)
-        else
-            try ws.gitPackages(c.a, c.io, root);
-        try c.checkouts.put(c.a, try c.a.dupe(u8, root), packages);
+        const all = c.common();
+        if (all.checkouts.get(root)) |packages| return packages;
+        const packages = try ws.gitPackages(all.a, all.io, root);
+        try all.checkouts.put(all.a, try all.a.dupe(u8, root), packages);
         return packages;
     }
 

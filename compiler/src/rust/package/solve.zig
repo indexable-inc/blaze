@@ -29,11 +29,20 @@ const State = struct {
     requested: std.StringArrayHashMapUnmanaged(void) = .empty,
     enabled: []const S = &.{},
     edges: ArrayList(m.Edge) = .empty,
+    /// Every node that had an edge to this one, also if that now leads to another version. What it asked for stays.
+    parents: ArrayList(usize) = .empty,
     choice: ?usize = null,
     git_source: ?S = null,
 };
 const Selection = struct { v: sv.Version, id: usize };
-const Decision = struct { skip: usize = 0, more: bool = false };
+const Decision = struct {
+    /// How many versions failed before this one.
+    skip: usize = 0,
+    more: bool = false,
+    package: S = "",
+    /// For each choice before this one, whether a version that failed here did so because of it.
+    blamed: []bool = &.{},
+};
 
 fn eq(x: S, y: S) bool {
     return mem.eql(u8, x, y);
@@ -247,6 +256,7 @@ const Solver = struct {
         const msrv = if (root.resolver == 3) root.rust_version else null;
         const start: usize = if (s.in.lock.registry.count() == 0) 2 else 0;
         decision.more = false;
+        decision.package = d.package;
         passes: for (start..4) |pass| {
             if (pass == 3 and msrv == null) break;
             if (pass > 0 and reuse != null) break;
@@ -370,13 +380,15 @@ const Solver = struct {
                 const d = n.p.deps[r.dep];
                 const host = n.host or d.kind == .build;
                 if (d.target) |expr| {
-                    if (!try @import("cfg.zig").matches(
+                    const holds = @import("cfg.zig").matches(
                         expr,
                         if (host) opts.host else opts.target,
                         if (host) .host else .target,
-                    )) {
-                        continue;
-                    }
+                    ) catch |err| {
+                        try s.conflict.append(s.a, id);
+                        return s.about(err, "{s} {s} has the condition {s}", .{ n.p.name, n.p.version, expr });
+                    };
+                    if (!holds) continue;
                 }
                 active.appendAssumeCapacity(r);
             }
@@ -396,6 +408,7 @@ const Solver = struct {
                     });
                 };
                 edges.appendAssumeCapacity(.{ .dep = r.dep, .node = child });
+                try s.nodes.items[child].parents.append(s.a, id);
                 s.nodes.items[id].edges = edges;
                 try s.request(child, r.features, d.default_features);
                 if (s.in.roots[0].resolver == 1) {
@@ -410,32 +423,46 @@ const Solver = struct {
         return out;
     }
 
-    // Only decisions feeding the conflicting packages can change their requirements.
-    // Learn the exhausted prefix and jump past unrelated branches.
+    /// Moves the last choice that the conflict depends on to its next version, and forgets those after it. If it has
+    /// none, no version of it fits what was chosen before. That is then the fault of the choices that its versions
+    /// failed for, of those that led to it, and of the versions of the same crate before it, as only one of those that
+    /// are compatible can be chosen, and a request takes one that is there.
+    ///
+    /// A round takes one version from a choice and leaves those before it as they are. So no two tries choose the same,
+    /// and they end, as versions are finite. `resolve` ends them sooner if they are too many.
     fn retry(s: *Solver) !bool {
-        const parents = try s.a.alloc(ArrayList(usize), s.nodes.items.len);
-        @memset(parents, .empty);
-        for (s.nodes.items, 0..) |n, i| {
-            for (n.edges.items) |e| try parents[e.node].append(s.a, i);
-            if (n.peer) |j| try parents[j].append(s.a, i);
-        }
-        const seen = try s.a.alloc(bool, parents.len);
+        const seen = try s.a.alloc(bool, s.nodes.items.len);
         @memset(seen, false);
-        var end: usize = 0;
-        while (s.conflict.pop()) |id| {
-            if (seen[id]) continue;
-            seen[id] = true;
-            if (s.nodes.items[id].choice) |k| {
-                if (s.decisions.items[k].more) {
-                    end = @max(end, k + 1);
+        const blamed = try s.a.alloc(bool, s.decisions.items.len);
+        @memset(blamed, false);
+        var last = blamed.len;
+        // Ends because each round comes to an earlier choice.
+        while (true) {
+            while (s.conflict.pop()) |id| {
+                if (seen[id]) continue;
+                seen[id] = true;
+                const n = s.nodes.items[id];
+                if (n.choice) |k| {
+                    // What was chosen later is not why an earlier one is there.
+                    if (k >= last) continue;
+                    blamed[k] = true;
                 }
+                if (n.peer) |other| try s.conflict.append(s.a, other);
+                try s.conflict.appendSlice(s.a, n.parents.items);
             }
-            try s.conflict.appendSlice(s.a, parents[id].items);
+            last = mem.findScalarLast(bool, blamed[0..last], true) orelse return false;
+            const decision = &s.decisions.items[last];
+            for (decision.blamed, blamed[0..decision.blamed.len]) |before, *now| now.* = now.* or before;
+            if (decision.more) {
+                decision.skip += 1;
+                decision.blamed = blamed[0..last];
+                s.decisions.shrinkRetainingCapacity(last + 1);
+                return true;
+            }
+            for (s.registry.get(decision.package).?.items) |other| {
+                if (s.nodes.items[other.id].choice.? < last) try s.conflict.append(s.a, other.id);
+            }
         }
-        if (end == 0) return false;
-        s.decisions.shrinkRetainingCapacity(end);
-        s.decisions.items[end - 1].skip += 1;
-        return true;
     }
 };
 
@@ -454,4 +481,88 @@ pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
         };
     }
     return error.ResolutionBudget;
+}
+
+test "rust.package a conflict goes back to every choice that it depends on" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Crates = struct {
+        a: A,
+        /// The newest version of each first.
+        all: []const m.Package,
+
+        pub fn prepare(_: @This(), _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
+
+        pub fn records(c: @This(), name: S) ![]const Record {
+            var out: ArrayList(Record) = .empty;
+            for (c.all) |p| if (eq(p.name, name)) try out.append(c.a, .{
+                .version = try .parse(p.version),
+                .text = p.version,
+                .rust_version = null,
+                .line = "",
+                .yanked = false,
+            });
+            return out.items;
+        }
+
+        pub fn registry(c: @This(), name: S, r: Record) !m.Package {
+            return for (c.all) |p| {
+                if (eq(p.name, name) and eq(p.version, r.text)) break p;
+            } else error.FileNotFound;
+        }
+
+        pub fn local(_: @This(), _: S) !m.Package {
+            return error.FileNotFound;
+        }
+    };
+    const f: []const S = &.{"f"};
+    const has_f: []const m.Feature = &.{.{ .name = "f", .values = &.{} }};
+    for ([_]struct { deps: []const m.Dep, all: []const m.Package, want: S }{
+        // What y 1.0.0 needs is y 2.0.0, but it takes the version that came last. So y 2.0.0 must not come first, and
+        // no other request that fails leads to it.
+        .{
+            .deps = &.{
+                .{ .name = "x", .package = "x", .req = "2" },
+                .{ .name = "y", .package = "y" },
+                .{ .name = "z", .package = "y", .req = "<1.2" },
+            },
+            .all = &.{
+                .{ .name = "x", .version = "2.0.0", .deps = &.{.{ .name = "y", .package = "y", .req = ">=1.1" }} },
+                .{ .name = "y", .version = "2.0.0", .features = has_f },
+                .{ .name = "y", .version = "1.0.0", .deps = &.{
+                    .{ .name = "y", .package = "y", .req = ">=1", .features = f },
+                } },
+            },
+            .want = "x 2.0.0, y 1.0.0, y 2.0.0",
+        },
+        // With its own feature x goes from y 2.0.0 to y 1.0.0. What it asked of y 2.0.0 stays, and only x is at fault.
+        .{
+            .deps = &.{
+                .{ .name = "y", .package = "y", .req = "2" },
+                .{ .name = "x", .package = "x" },
+            },
+            .all = &.{
+                .{ .name = "x", .version = "1.2.0", .features = &.{.{ .name = "f", .values = &.{"dep:z"} }}, .deps = &.{
+                    .{ .name = "x", .package = "x", .req = "=1.2.0", .features = f },
+                    .{ .name = "z", .package = "y", .req = "=1.0.0", .optional = true },
+                    .{ .name = "y", .package = "y", .features = f },
+                } },
+                .{ .name = "x", .version = "1.0.0" },
+                .{ .name = "y", .version = "2.0.0" },
+                .{ .name = "y", .version = "1.0.0", .features = has_f },
+            },
+            .want = "y 2.0.0, x 1.0.0",
+        },
+    }) |case| {
+        const root: m.Package = .{ .name = "app", .version = "0.0.0", .resolver = 2, .deps = case.deps };
+        var clash: S = "";
+        errdefer std.debug.print("for {s}: {s}\n", .{ case.want, clash });
+        const crates: Crates = .{ .a = a, .all = case.all };
+        const nodes = try resolve(a, crates, .{ .roots = &.{root}, .clash = &clash });
+        const got = try a.alloc(S, nodes.len - 1);
+        for (nodes[1..], got) |n, *text| text.* = try fmt.allocPrint(a, "{s} {s}", .{ n.pkg.name, n.pkg.version });
+        try t.expectEqualStrings(case.want, try mem.join(a, ", ", got));
+    }
 }
