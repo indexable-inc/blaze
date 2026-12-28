@@ -16,8 +16,8 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const Word = struct {
-    /// The paths that were never set, or moved, each with all that is below it. Which of the two is asked only about
-    /// the path of a fault: see `cause`.
+    /// The paths that were never set, moved or ended, each with all that is below it. Which of these it was is asked
+    /// only about the path of a fault: see `cause`.
     gone: u64 = 0,
     /// Of those, the ones that went on their own, not with what is around them. After a join only this tells that some
     /// way left a value in part: see `divided`.
@@ -251,11 +251,17 @@ const Analysis = struct {
         return if (i < self.body.locals.len) i else self.paths.nodes[i].bit;
     }
 
+    /// The bits of the paths below it.
+    fn below(self: *Analysis, id: g.Local) Masks {
+        const none: u32 = @intCast(self.body.locals.len);
+        if (self.paths.nodes.len == 0) return .{ .at = none, .end = none };
+        const node = self.paths.nodes[@backingInt(id)];
+        return .{ .at = node.first, .end = node.end };
+    }
+
     /// The moved path below it that rustc names.
     fn partial(self: *Analysis, id: g.Local) ?g.Local {
-        if (self.paths.nodes.len == 0) return null;
-        const node = self.paths.nodes[@backingInt(id)];
-        var it: Masks = .{ .at = node.first, .end = node.end };
+        var it = self.below(id);
         while (it.next()) |m| {
             const bits = self.states.get(m.word).gone & m.bits;
             if (bits != 0) return self.paths.order[m.word * 64 + @ctz(bits) - self.body.locals.len].id;
@@ -270,10 +276,9 @@ const Analysis = struct {
 
     /// Whether a move of `id` takes `path`.
     fn covers(self: *Analysis, id: g.Local, path: g.Local) bool {
-        if (id == path or self.paths.nodes.len == 0) return id == path;
-        const node = self.paths.nodes[@backingInt(id)];
+        const range = self.below(id);
         const at = self.bitOf(path);
-        return at >= node.first and at < node.end;
+        return id == path or range.at <= at and at < range.end;
     }
 
     /// The path that rustc names where `id` is not whole: itself, or a part of it that is gone.
@@ -283,9 +288,9 @@ const Analysis = struct {
 
     /// The moved path that rustc names for a run: in the latest element of it that is not whole.
     fn missing(self: *Analysis, id: g.Local, reach: Run) ?g.Local {
-        if (self.paths.nodes.len == 0) return null;
-        const node = self.paths.nodes[@backingInt(id)];
-        for (self.paths.order[node.first - self.body.locals.len .. node.end - self.body.locals.len]) |child| {
+        const range = self.below(id);
+        const locals = self.body.locals.len;
+        for (self.paths.order[range.at - locals .. range.end - locals]) |child| {
             if (child.up != id) break;
             if (reach.has(child.index)) if (self.lost(child.id)) |path| return path;
         }
@@ -297,9 +302,7 @@ const Analysis = struct {
         const found = self.part(place) orelse return false;
         // Only a value that ends as a whole is asked about, and no run does.
         assert(found.run == null);
-        if (self.paths.nodes.len == 0) return false;
-        const node = self.paths.nodes[@backingInt(found.id)];
-        var it: Masks = .{ .at = node.first, .end = node.end };
+        var it = self.below(found.id);
         while (it.next()) |m| if (self.states.get(m.word).apart & m.bits != 0) return true;
         return false;
     }
@@ -321,9 +324,7 @@ const Analysis = struct {
     fn mark(self: *Analysis, id: g.Local, gone: bool) void {
         const at = self.bitOf(id);
         self.markRange(.{ .at = at, .end = at + 1 }, gone);
-        if (self.paths.nodes.len == 0) return;
-        const node = self.paths.nodes[@backingInt(id)];
-        self.markRange(.{ .at = node.first, .end = node.end }, gone);
+        self.markRange(self.below(id), gone);
     }
 
     fn markRange(self: *Analysis, range: Masks, gone: bool) void {
@@ -423,10 +424,10 @@ const Analysis = struct {
         trace.last = why;
     }
 
-    /// Why the rejected path is gone, by the rule of rustc. Going back without a backedge, the first move that it meets
-    /// is the cause. If it meets none and some way back never sets the local, the local is unset, whatever an earlier
-    /// iteration of a loop moved. Otherwise the cause is such an earlier move.
-    /// It runs the settled rows again, because a source location per bit in the dataflow state would charge every
+    /// Why the rejected path is gone, by the rule of rustc. Going back without a backedge, the first move or drop that
+    /// it meets is the cause, and a drop leaves no move to name. If it meets none and some way back never sets the
+    /// local, the local is unset, whatever an earlier iteration of a loop moved. Otherwise the cause is such an earlier
+    /// move. It runs the settled rows again, because a source location per bit in the dataflow state would charge every
     /// successful body.
     fn cause(self: *Analysis, a: Allocator, from: u32, path: g.Local) !Cause {
         var work: Work = try .init(a, self.order.blocks.len, .backward);

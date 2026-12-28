@@ -6,7 +6,7 @@ pub const Provider = struct { name: Symbol, origin: Origin };
 pub const Fault = struct {
     providers: []const Provider = &.{},
     moved_name: Symbol = .empty,
-    taken: ?Origin = null,
+    second_provider: ?Origin = null,
     copy: ?Copy = null,
     code: Code,
     origin: Origin,

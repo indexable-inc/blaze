@@ -522,7 +522,7 @@ const ProviderFlow = struct {
         }
         if (sources.second != Identity.none) {
             const l = s.b.locals[@backingInt(sources.second.root)];
-            f.taken = l.origin;
+            f.second_provider = l.origin;
             f.moved_name = l.name;
         }
         return f;

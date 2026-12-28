@@ -339,6 +339,7 @@ const both =
 const nested =
     "#[blaze::linear] struct Mid(i32); impl With<&mut Heap> for Mid { fn end(self, h: &mut Heap) { let Mid(n) = self; h.0 = n; } } " ++
     "#[blaze::linear] struct In(i32); impl With<&mut Mid> for In { fn end(self, m: &mut Mid) { let In(n) = self; m.0 = n; } } ";
+/// It cannot panic: an unwind path would show the divided value before the ways join.
 const calm = "#[blaze::nopanic] #[blaze::consumes] fn calm(b: Buf) { let Buf(_) = b; } ";
 const pool =
     "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } ";
@@ -389,6 +390,12 @@ const teardowns = [_]Case{
         "let mut h = Heap(0); let mut m = Mid(1); let _i = In(2); m = mid(); 0",
     },
     .{ "moved", nested, "let mut h = Heap(0); let mut m = Mid(1); let _i = In(2); m = Mid(3); 0" },
+    // That end takes nothing that was not there.
+    .{
+        "uninitialized",
+        nested,
+        "let mut h = Heap(0); let mut m; let _i = In(2); if end(open()) == 1 { m = Mid(1); } m = Mid(3); 0",
+    },
     // A call that panics ends what is owed there, whatever a later call finds.
     .{
         null,
