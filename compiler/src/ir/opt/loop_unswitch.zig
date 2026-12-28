@@ -232,7 +232,9 @@ fn matchLoop(
     }
     // Single-exit loops place at most 1 repair phi per escaping value; multi-exit loops budget 2 * exit_count.
     const repair_mult: u32 = if (exit_count <= 1) 1 else exit_count * 2;
-    const total_growth = raw_insts + 4 + escaping_consts + escaping_vals * repair_mult;
+    // The constants that escape have a block of their own, with its start and its jump.
+    const const_insts = if (escaping_consts == 0) 0 else escaping_consts + 2;
+    const total_growth = raw_insts + 4 + const_insts + escaping_vals * repair_mult;
     var exit_cond: Id = NONE;
     for (blocks.items) |b| {
         const term = f.terminator(b);
@@ -470,4 +472,47 @@ test "loop_unswitch hoists escaping loop-defined const_u64 to preserve mandatory
     try ssa.validateFunc(a, &f, null);
     try testing.expect(try run(a, &f, a));
     try ssa.validateFunc(a, &f, null);
+}
+
+test "loop_unswitch counts the block of an escaping constant in its limit" {
+    const a = testing.allocator;
+    var most: usize = 0;
+    for (200..240) |unused| {
+        var b = try ssa.SsaBuilder.init(a, "escape", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const t_arm = try b.createBlock();
+        const f_arm = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const flag = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const word = try b.constU64(77);
+        for (0..unused) |k| _ = try b.constU64(1000 + k);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        try b.branch(flag, t_arm, f_arm);
+        b.switchToBlock(t_arm);
+        try b.jump(latch);
+        b.switchToBlock(f_arm);
+        try b.jump(latch);
+        b.switchToBlock(latch);
+        try b.writeVar(0, latch, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(word);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const before = f.insts.len;
+        if (try run(a, &f, a)) most = @max(most, f.insts.len - before);
+    }
+    try testing.expectEqual(max_growth_insts, most);
 }
