@@ -24,6 +24,8 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const mem = std.mem;
 const crypto = std.crypto;
+const assert = std.debug.assert;
+const ArrayList = std.ArrayList;
 
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 const Wanted = union(enum) {
@@ -90,7 +92,7 @@ pub const Kept = struct {
     /// By name, the old answers that hold.
     rows: IdMap(u128, u32) = .empty,
     /// Those that this build used.
-    used: std.ArrayList(Used) = .empty,
+    used: ArrayList(Used) = .empty,
     summaries: record.Summaries = .empty,
     /// Instances that could not be kept when the file was written.
     lost: u32,
@@ -135,11 +137,10 @@ pub const Kept = struct {
         }
 
         fn nodesOf(s: *Side, facts: *const Facts, item: Def) A.Error![]const defs.Place {
-            const slot = try s.nodes.getOrPut(s.arena.allocator(), item);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = try facts.nodes(s.arena.allocator(), s.arena.allocator(), item);
-            }
-            return slot.value_ptr.*;
+            if (s.nodes.get(item)) |known| return known;
+            const found = try facts.nodes(s.arena.allocator(), s.arena.allocator(), item);
+            try s.nodes.put(s.arena.allocator(), item, found);
+            return found;
         }
     };
     const Names = struct {
@@ -168,7 +169,7 @@ pub const Kept = struct {
         k.main = fresh(a, db);
         // A check that found every verdict in its file asked nothing, not even for the index.
         if (!db.indexed) {
-            var q = db.worker(a, 0);
+            var q = db.worker(db.a, 0);
             q.reads = &k.main;
             try q.buildIndex();
         }
@@ -177,7 +178,7 @@ pub const Kept = struct {
         for (sides, workers, 0..) |*s, *w, i| {
             s.* = .{
                 .reads = fresh(a, db),
-                .worker = db.worker(a, @intCast(i)),
+                .worker = db.worker(db.a, @intCast(i)),
                 .walk = undefined,
                 .arena = .init(backing),
             };
@@ -571,13 +572,8 @@ pub const Kept = struct {
         k.program = r.close();
     }
 
-    /// Every lane has ended. Those whose answers the next program of this database finds.
-    pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
-        if (k.shared) |s| {
-            for (k.used.items) |x| {
-                if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
-            }
-        }
+    /// Finishes this program's read lanes without writing scratch-owned pointers into `k.shared`.
+    pub fn finishLocal(k: *Kept, a: A) ![]const *const reads.Reads {
         const lanes = try a.alloc(*const reads.Reads, k.checked.len + k.sides.len + 1);
         @memcpy(lanes[0..k.checked.len], k.checked);
         for (lanes[k.checked.len..][0..k.sides.len], k.sides) |*to, *s| {
@@ -589,6 +585,70 @@ pub const Kept = struct {
         lanes[lanes.len - 1] = &k.main;
         k.lanes = lanes;
         return lanes;
+    }
+
+    /// Every lane has ended. Those whose answers the next program of this database finds.
+    pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
+        if (k.shared) |s| {
+            for (k.used.items) |x| {
+                if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
+            }
+        }
+        return k.finishLocal(a);
+    }
+
+    /// Promotes shareable records and only the read lanes they depend on into `a`,
+    /// so the caller can release the per-program arena `k.a` before the next target.
+    pub fn publish(
+        k: *const Kept,
+        shared: *Shared,
+        past: *reuse.Past,
+        lanes: *ArrayList(*const reads.Reads),
+        a: A,
+        private_crate: ?u32,
+    ) A.Error!void {
+        assert(k.lanes != null);
+        assert(k.checked.len == past.lanes.len);
+        assert(lanes.items.len == past.lanes.len);
+        const Staged = struct { key: T, found: record.Keeper.Found };
+        const local_count = k.sides.len;
+        const remapped = try k.a.alloc(?usize, local_count);
+        @memset(remapped, null);
+        var extra_lanes: ArrayList(*const reads.Reads) = .empty;
+        var staged: ArrayList(Staged) = .empty;
+        for (k.used.items) |x| {
+            if (x.key.isLocal()) continue;
+            if (private_crate) |crate| {
+                if (k.db.types.get(x.key).fn_def.def.crate == crate) continue;
+            }
+            const existing = shared.entries.get(x.key);
+            if (existing) |old| {
+                if (old.from == .made or x.from == .held) continue;
+            }
+            const copied = if (existing) |old| old.record else try x.record.clone(a);
+            const from: From = switch (x.from) {
+                .held => |old| .{ .held = old },
+                .made => |m| blk: {
+                    if (m.lane < k.checked.len) break :blk .{ .made = m };
+                    const side_index = m.lane - k.checked.len;
+                    assert(side_index < local_count);
+                    const lane_index = remapped[side_index] orelse new_lane: {
+                        const cloned = try k.sides[side_index].reads.clone(a);
+                        const index = past.lanes.len + extra_lanes.items.len;
+                        try extra_lanes.append(k.a, cloned);
+                        remapped[side_index] = index;
+                        break :new_lane index;
+                    };
+                    break :blk .{ .made = .{ .lane = lane_index, .ref = m.ref } };
+                },
+            };
+            try staged.append(k.a, .{ .key = x.key, .found = .{ .record = copied, .from = from } });
+        }
+        try shared.entries.ensureUnusedCapacity(a, @intCast(staged.items.len));
+        try lanes.ensureUnusedCapacity(a, extra_lanes.items.len);
+        lanes.appendSliceAssumeCapacity(extra_lanes.items);
+        past.lanes = lanes.items;
+        for (staged.items) |entry| shared.entries.putAssumeCapacity(entry.key, entry.found);
     }
 
     /// The parts of the next file, or null where the old one is as good: what it lacks costs less than to write it.
@@ -654,7 +714,7 @@ pub const Kept = struct {
                 n += 1;
             }
         }
-        std.debug.assert(row == w.rows.items.len);
+        assert(row == w.rows.items.len);
         w.rows.shrinkRetainingCapacity(n);
         try w.row(0, .names, &.{ "", mem.sliceAsBytes(w.own_names.items) });
         var lost: u32 = 0;
