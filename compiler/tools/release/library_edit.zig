@@ -25,6 +25,8 @@ const sha256 = shared.sha256;
 const change_file = ".git/change";
 const patch_file = "library.patch";
 const pins_file = "src/store/pins.zig";
+/// Below the home, where blaze installs a library under the digest of its patch.
+const library_folder = ".blaze/library";
 
 /// What git gets for a repository that this tool makes. Without a home it finds none of the user's settings, which
 /// change the bytes of a diff, or with `core.fsmonitor` lose what is staged from another folder. The repository is
@@ -89,12 +91,14 @@ const LibraryEdit = struct {
     fn start(self: LibraryEdit, home: S, versions: []const Revision) !void {
         const a = self.a;
         const io = self.io;
-        // The first library that is there, but is not that of its pins.
+        // Why a library that is there is not that of its pins.
         var refused: ?anyerror = null;
         const installed, const text = for (versions) |version| {
             const path = version.installed(a, io, home) catch |err| {
                 switch (err) {
-                    error.WrongLibrary, error.PinsDisagree, error.BadPins => refused = refused orelse err,
+                    // Whoever merges can move this one away, but not change what is committed.
+                    error.WrongLibrary => refused = err,
+                    error.PinsDisagree, error.BadPins => refused = refused orelse err,
                     else => return err,
                 }
                 continue;
@@ -193,7 +197,7 @@ const LibraryEdit = struct {
     fn install(self: LibraryEdit, home: S, digest: S, sum: S) !void {
         const a = self.a;
         const io = self.io;
-        const folder = try fs.path.join(a, &.{ home, ".blaze/library", digest });
+        const folder = try fs.path.join(a, &.{ home, library_folder, digest });
         const dest = try fs.path.join(a, &.{ folder, library_name });
         const out = try fmt.allocPrint(a, "{s}.tmp-{s}", .{ dest, shared.randomName(io) });
         errdefer cwd().deleteDir(io, folder) catch |err| switch (err) {
@@ -290,9 +294,12 @@ const Revision = struct {
     /// The installed library of this patch, if there is one. Its checksum is the pinned one.
     fn installed(self: Revision, a: A, io: Io, home: S) !?S {
         const digest = try libraryDigest(self.text);
-        const path = try fs.path.join(a, &.{ home, ".blaze/library", &digest, library_name });
+        const path = try fs.path.join(a, &.{ home, library_folder, &digest, library_name });
         if (!try exists(io, path)) return null;
-        const pinned: LibraryPins = try .of(try a.dupe(u8, self.pins));
+        const pinned = LibraryPins.of(try a.dupe(u8, self.pins)) catch |err| {
+            shared.say("pins.zig of {s} has no library pins.\n", .{self.name});
+            return err;
+        };
         if (!mem.eql(u8, pinned.digest, &digest)) {
             shared.say("library.patch and pins.zig of {s} disagree.\n", .{self.name});
             return error.PinsDisagree;
@@ -587,7 +594,7 @@ const LibrarySample = struct {
 
     fn installed(self: *const LibrarySample) !S {
         const digest = try libraryDigest(try self.read(patch_file));
-        return fs.path.join(self.a, &.{ self.home, ".blaze/library", &digest, library_name });
+        return fs.path.join(self.a, &.{ self.home, library_folder, &digest, library_name });
     }
 
     fn read(self: *const LibrarySample, name: S) !S {
@@ -601,7 +608,7 @@ const LibrarySample = struct {
         return .{
             .text = try self.read(patch_file),
             .pins = try self.read(pins_file),
-            .libraries = try self.count(".blaze/library"),
+            .libraries = try self.count(library_folder),
             .work = try self.count("compiler/.zig-cache"),
         };
     }
@@ -677,6 +684,7 @@ test "release: merge-library goes on from another revision if the pins of one ar
         defer sample.deinit();
         const repo = sample.repo();
         const base = try sample.commit("base", .empty);
+        const base_library = try sample.installed();
         const stale = other orelse (try sample.state()).pins;
         _ = try sample.commit("left", .empty);
         try put(sample.a, sample.io, sample.at, pins_file, stale);
@@ -684,7 +692,12 @@ test "release: merge-library goes on from another revision if the pins of one ar
         const left = try repo.git(&.{ "rev-parse", "HEAD" });
         _ = try repo.git(&.{ "checkout", "-q", "--detach", base });
         _ = try sample.commit("right", .empty);
+        const right_library = try sample.installed();
         try testing.expectError(error.GitFailed, repo.git(&.{ "merge", "--no-commit", left }));
+        // Of what stops all three, the error is the one that has a way out.
+        for ([_]S{ base_library, right_library }) |library| try put(sample.a, sample.io, library, "src", "stale\n");
+        try testing.expectError(error.WrongLibrary, sample.mergeLibrary());
+        try put(sample.a, sample.io, base_library, "src", "base\n");
         try testing.expectError(error.SourceConflict, sample.mergeLibrary());
     }
 }
