@@ -135,7 +135,7 @@ fn Audit(comptime Pass: type) type {
                 .constant_index => {
                     const len = count(s.ts, n.t).?;
                     for (0..len) |i| {
-                        if (!s.ids.contains(.{ .parent = id, .index = @intCast(i), .kind = .element })) return true;
+                        if (!s.ids.contains(.element(id, i))) return true;
                     }
                     return false;
                 },
@@ -260,7 +260,7 @@ fn Audit(comptime Pass: type) type {
         fn take(s: *S, p: g.Place) !void {
             const found = try s.find(p, false) orelse return;
             const reach = found.run orelse return s.takePart(found.id);
-            for (reach.from..reach.to) |i| try s.takePart(s.ids.get(Run.key(found.id, i)).?);
+            for (reach.from..reach.to) |i| try s.takePart(s.ids.get(.element(found.id, i)).?);
         }
 
         fn takePart(s: *S, part: u32) !void {

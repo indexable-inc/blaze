@@ -52,7 +52,7 @@ const Paths = struct {
         for (b.projection(p)) |step| {
             if (Run.of(ts, t, step)) |run| {
                 if (run.to - run.from > Run.max) return error.GapArrayDropLadder;
-                for (run.from..run.to) |i| _ = try self.child(a, b, Run.key(@backingInt(id), i));
+                for (run.from..run.to) |i| _ = try self.child(a, b, .element(@backingInt(id), i));
                 return;
             }
             // The move itself is refused where it is read.
@@ -405,7 +405,7 @@ const Analysis = struct {
         const found = self.part(place) orelse return error.PartialMove;
         self.plan.move(self.states, place);
         const reach = found.run orelse return self.take(found.id, t);
-        for (reach.from..reach.to) |i| self.take(self.paths.ids.get(Run.key(@backingInt(found.id), i)).?, t);
+        for (reach.from..reach.to) |i| self.take(self.paths.ids.get(.element(@backingInt(found.id), i)).?, t);
     }
 
     fn take(self: *Analysis, id: g.Local, t: ?ty.Ty) void {

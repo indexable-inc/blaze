@@ -308,7 +308,7 @@ fn Pass(comptime Q: type) type {
                 if (Run.of(s.ts, node.t, step)) |reach| {
                     if (create) {
                         for (reach.from..reach.to) |i| {
-                            const key = Run.key(id, i);
+                            const key: Key = .element(id, i);
                             if (!s.ids.contains(key)) _ = try s.add(key, p, s.ts.get(node.t).array.elem);
                         }
                     }
@@ -1195,7 +1195,7 @@ fn Pass(comptime Q: type) type {
                     base,
                     paths.element(s.ts, t, i),
                     s.ts.get(t).array.elem,
-                    Run.key(id, i),
+                    .element(id, i),
                     out,
                     earlier or i != 0,
                 );

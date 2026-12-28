@@ -17,12 +17,16 @@ pub const Key = extern struct {
             .downcast => |v| .{ .parent = parent, .index = v, .kind = .variant },
             .deref => if (ts.tag(t) == .adt) .{ .parent = parent, .index = 0, .kind = .box } else null,
             .constant_index => |c| if (count(ts, t)) |n|
-                .{ .parent = parent, .index = if (c.from_end) n - c.offset else c.offset, .kind = .element }
+                .element(parent, if (c.from_end) n - c.offset else c.offset)
             else
                 null,
             // A run of elements is several parts: see `Run`.
             .index, .subslice => null,
         };
+    }
+
+    pub fn element(parent: u32, index: usize) Key {
+        return .{ .parent = parent, .index = @intCast(index), .kind = .element };
     }
 };
 
@@ -50,10 +54,6 @@ pub const Run = struct {
 
     pub fn has(run: Run, index: u32) bool {
         return run.from <= index and index < run.to;
-    }
-
-    pub fn key(parent: u32, index: usize) Key {
-        return .{ .parent = parent, .index = @intCast(index), .kind = .element };
     }
 };
 
