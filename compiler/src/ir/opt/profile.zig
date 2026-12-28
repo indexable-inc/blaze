@@ -5,6 +5,7 @@ const ssa = @import("../ssa/mod.zig");
 const digest = ssa.digest;
 const A = std.mem.Allocator;
 const S = []const u8;
+const assert = std.debug.assert;
 const fmt = std.fmt;
 const Io = std.Io;
 const math = std.math;
@@ -40,7 +41,7 @@ pub fn machMapSpans(
     offsets: []const u32,
     lens: []const u32,
 ) !S {
-    std.debug.assert(offsets.len == lens.len);
+    assert(offsets.len == lens.len);
     var text: Io.Writer.Allocating = .init(a);
     try text.writer.print(mach_prefix_v2 ++ "{s} {x}", .{
         fmt.bytesToHex(uuid, .lower),
@@ -53,6 +54,23 @@ pub fn machMapSpans(
     if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
     try text.writer.writeAll(template);
     return text.written();
+}
+
+const Span = struct {
+    start: u64,
+    end: u64,
+
+    fn before(_: void, x: Span, y: Span) bool {
+        return if (x.start != y.start) x.start < y.start else x.end < y.end;
+    }
+};
+
+fn validateNonOverlappingSpans(spans: []Span) !void {
+    if (spans.len == 0) return error.InvalidMap;
+    std.mem.sort(Span, spans, {}, Span.before);
+    for (1..spans.len) |i| {
+        if (spans[i].start < spans[i - 1].end) return error.InvalidMap;
+    }
 }
 
 /// Explicit `.text`-relative `offset:len` spans for Linux ELF executables.
@@ -68,18 +86,10 @@ pub fn elfMapSpans(
     offsets: []const u32,
     lens: []const u32,
 ) !S {
-    std.debug.assert(offsets.len == lens.len);
+    assert(offsets.len == lens.len);
     if (text_size == 0) return error.InvalidMap;
     _ = math.add(u64, text_addr, text_size) catch return error.InvalidMap;
     _ = math.add(u64, text_offset, text_size) catch return error.InvalidMap;
-    const Span = struct {
-        start: u64,
-        end: u64,
-
-        fn before(_: void, x: @This(), y: @This()) bool {
-            return if (x.start != y.start) x.start < y.start else x.end < y.end;
-        }
-    };
     const spans = try a.alloc(Span, offsets.len);
     defer a.free(spans);
     var nonempty: usize = 0;
@@ -91,11 +101,7 @@ pub fn elfMapSpans(
             nonempty += 1;
         }
     }
-    if (nonempty == 0) return error.InvalidMap;
-    std.mem.sort(Span, spans[0..nonempty], {}, Span.before);
-    for (1..nonempty) |i| {
-        if (spans[i].start < spans[i - 1].end) return error.InvalidMap;
-    }
+    try validateNonOverlappingSpans(spans[0..nonempty]);
     var text: Io.Writer.Allocating = .init(a);
     try text.writer.print(elf_prefix ++ "{s} {x} {x} {x}", .{
         fmt.bytesToHex(img_digest, .lower),
@@ -110,6 +116,76 @@ pub fn elfMapSpans(
     if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
     try text.writer.writeAll(template);
     return text.written();
+}
+
+fn validHexId(text: S) bool {
+    if (text.len != 32) return false;
+    for (text) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+/// Parse span presence (`len != 0`) from an optional map header line (`blaze-elf-v1`,
+/// `blaze-macho-v2`, or `blaze-macho-v1`). Returns `null` when `header` has no map prefix.
+fn parseMapHasCode(a: A, header: S, n: usize) !?[]const bool {
+    const is_elf = std.mem.startsWith(u8, header, elf_prefix);
+    const is_macho_v2 = std.mem.startsWith(u8, header, mach_prefix_v2);
+    const is_macho_v1 = std.mem.startsWith(u8, header, mach_prefix);
+    if (!is_elf and !is_macho_v2 and !is_macho_v1) return null;
+
+    var info = std.mem.tokenizeScalar(u8, header, ' ');
+    _ = info.next();
+    const id = info.next() orelse return error.InvalidMap;
+    if (!validHexId(id)) return error.InvalidMap;
+    const limit = if (is_elf) blk: {
+        const text_addr = fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16) catch
+            return error.InvalidMap;
+        const text_offset = fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16) catch
+            return error.InvalidMap;
+        const text_size = fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16) catch
+            return error.InvalidMap;
+        if (text_size == 0) return error.InvalidMap;
+        _ = math.add(u64, text_addr, text_size) catch return error.InvalidMap;
+        _ = math.add(u64, text_offset, text_size) catch return error.InvalidMap;
+        break :blk text_size;
+    } else fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16) catch return error.InvalidMap;
+
+    const has_code = try a.alloc(bool, n);
+    errdefer a.free(has_code);
+    if (is_elf or is_macho_v2) {
+        const spans = try a.alloc(Span, n);
+        defer a.free(spans);
+        var nonempty: usize = 0;
+        for (has_code) |*present| {
+            const token = info.next() orelse return error.InvalidMap;
+            const colon = std.mem.findScalar(u8, token, ':') orelse return error.InvalidMap;
+            const start = fmt.parseInt(u64, token[0..colon], 16) catch return error.InvalidMap;
+            const len = fmt.parseInt(u64, token[colon + 1 ..], 16) catch return error.InvalidMap;
+            const span_end = math.add(u64, start, len) catch return error.InvalidMap;
+            if (span_end > limit) return error.InvalidMap;
+            present.* = len != 0;
+            if (len != 0) {
+                spans[nonempty] = .{ .start = start, .end = span_end };
+                nonempty += 1;
+            }
+        }
+        if (info.next() != null) return error.InvalidMap;
+        try validateNonOverlappingSpans(spans[0..nonempty]);
+        return has_code;
+    }
+
+    if (n == 0) return error.InvalidMap;
+    const starts = try a.alloc(u64, n);
+    defer a.free(starts);
+    for (starts, 0..) |*start, i| {
+        start.* = fmt.parseInt(u64, info.next() orelse return error.InvalidMap, 16) catch return error.InvalidMap;
+        if (start.* > limit or (i != 0 and start.* < starts[i - 1])) return error.InvalidMap;
+    }
+    if (starts[0] == limit or info.next() != null) return error.InvalidMap;
+    for (has_code, 0..) |*present, i| {
+        const next_start = if (i + 1 < n) starts[i + 1] else limit;
+        present.* = starts[i] != next_start;
+    }
+    return has_code;
 }
 
 pub const Program = struct {
@@ -187,6 +263,7 @@ pub const Program = struct {
             if (f.insts.len == 0) continue;
             f.profile_count = counts.get(p.body(id)) orelse continue;
             f.attrs.cold = false;
+            f.profile_cold = false;
         }
         return view;
     }
@@ -205,15 +282,19 @@ pub const Program = struct {
     // Only the headers can change. Never dirty the stored lowering on a
     // malformed profile, a successful build or a subsequent unprofiled build.
     pub fn apply(p: Program, a: A, text: S) !ssa.Module {
+        assert(p.symbols.len == p.module.functions.items.len);
         var lines = std.mem.splitScalar(u8, text, '\n');
         const first = lines.first();
-        const key = if (std.mem.startsWith(u8, first, mach_prefix) or
+        const has_map_header = std.mem.startsWith(u8, first, mach_prefix) or
             std.mem.startsWith(u8, first, mach_prefix_v2) or
-            std.mem.startsWith(u8, first, elf_prefix))
+            std.mem.startsWith(u8, first, elf_prefix);
+        const key = if (has_map_header)
             lines.next() orelse return error.IncompleteProfile
         else
             first;
         if (!std.mem.eql(u8, key, try p.header(a))) return error.StaleProfile;
+        const has_code = if (has_map_header) try parseMapHasCode(a, first, p.symbols.len) else null;
+        defer if (has_code) |present| a.free(present);
         var view = p.module.*;
         view.functions = try p.module.functions.clone(a);
         var measured = false;
@@ -232,9 +313,19 @@ pub const Program = struct {
             if (std.mem.eql(u8, field, "-")) continue;
             for (field) |c| if (!std.ascii.isDigit(c)) return error.InvalidSampleCount;
             const count = fmt.parseInt(u64, field, 10) catch return error.InvalidSampleCount;
-            measured = measured or count != 0;
-            f.profile_count = count;
-            f.attrs.cold = count == 0;
+            if (count == 0) {
+                // A zero-length span emitted no instructions in the profiled binary
+                // (inlined or elided), so zero samples cannot prove it is cold.
+                if (has_code) |present| if (!present[id]) continue;
+                f.profile_count = 0;
+                f.profile_cold = !f.attrs.cold;
+                f.attrs.cold = true;
+            } else {
+                measured = true;
+                f.profile_count = count;
+                f.attrs.cold = false;
+                f.profile_cold = false;
+            }
         }
         if (lines.next()) |tail| if (tail.len != 0 or lines.next() != null) return error.InvalidProfileRow;
         if (!measured) return error.EmptyProfile;
@@ -355,4 +446,87 @@ test "elfMapSpans emits blaze-elf-v1 metadata accepted by apply and rejects inva
         error.InvalidMap,
         elfMapSpans(a, counts, @splat(0xcd), 0x401000, math.maxInt(u64) - 8, 0x20, &.{ 0x0, 0x10 }, &.{ 0x10, 0x10 }),
     );
+}
+
+test "apply ignores zero counts on zero-length map spans and marks only emitted zero spans profile_cold" {
+    const t = std.testing;
+    var mem = std.heap.ArenaAllocator.init(t.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var m: ssa.Module = .{};
+    const names = [_]S{ "hot", "inlined", "src_cold_inlined", "cold_emitted", "src_cold_emitted" };
+    for (names, 0..) |name, i| {
+        var b = try ssa.SsaBuilder.init(a, name, &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.constU64(i + 1));
+        var f = try b.finish();
+        if (i == 2 or i == 4) f.attrs.cold = true;
+        _ = try m.addFunction(a, f);
+    }
+    const p: Program = .{ .module = &m, .target = "x86_64-unknown-linux-gnu", .symbols = &names };
+    const counts = try std.mem.concat(
+        a,
+        u8,
+        &.{
+            try p.header(a),
+            "\n50\thot\n0\tinlined\n0\tsrc_cold_inlined\n0\tcold_emitted\n0\tsrc_cold_emitted\n",
+        },
+    );
+    const elf_mapped = try elfMapSpans(
+        a,
+        counts,
+        @splat(0xcd),
+        0x401000,
+        0x1000,
+        0x60,
+        &.{ 0x0, 0x20, 0x20, 0x20, 0x40 },
+        &.{ 0x20, 0x0, 0x0, 0x20, 0x20 },
+    );
+    const macho_v2_mapped = try machMapSpans(
+        a,
+        counts,
+        @splat(0xab),
+        0x4000,
+        0x60,
+        &.{ 0x0, 0x20, 0x20, 0x20, 0x40 },
+        &.{ 0x20, 0x0, 0x0, 0x20, 0x20 },
+    );
+    const macho_v1_mapped = try machMap(
+        a,
+        counts,
+        @splat(0xab),
+        0x4000,
+        0x60,
+        &.{ 0x0, 0x20, 0x20, 0x20, 0x40 },
+    );
+    for ([_]S{ elf_mapped, macho_v2_mapped, macho_v1_mapped }) |mapped| {
+        const view = try p.apply(a, mapped);
+        try t.expectEqual(@as(u64, 50), view.functions.items[0].profile_count);
+        try t.expect(!view.functions.items[0].attrs.cold and !view.functions.items[0].profile_cold);
+        // Zero-length span with 0 count is treated as unknown (`-`): never marked cold.
+        try t.expect(!view.functions.items[1].attrs.cold and !view.functions.items[1].profile_cold);
+        // Source #[cold] on a zero-length span stays source-cold (not profile_cold).
+        try t.expect(view.functions.items[2].attrs.cold and !view.functions.items[2].profile_cold);
+        // Non-zero span with 0 count is marked profile_cold (attrs.cold = true, profile_cold = true).
+        try t.expect(view.functions.items[3].attrs.cold and view.functions.items[3].profile_cold);
+        // Source #[cold] on an emitted zero-sample span stays source-cold (profile_cold = false).
+        try t.expect(view.functions.items[4].attrs.cold and !view.functions.items[4].profile_cold);
+    }
+    const bad_map = try std.mem.concat(
+        a,
+        u8,
+        &.{ "blaze-elf-v1 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd 401000 1000 40 0:20\n", counts },
+    );
+    try t.expectError(error.InvalidMap, p.apply(a, bad_map));
+    const overlap_map = try std.mem.concat(
+        a,
+        u8,
+        &.{ "blaze-elf-v1 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd 401000 1000 60 0:20 10:20 30:0 30:10 40:10\n", counts },
+    );
+    try t.expectError(error.InvalidMap, p.apply(a, overlap_map));
+    const stale_map =
+        "blaze-elf-v1 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd 401000 1000 40 0:20\n" ++
+        "blaze-samples-v1 x86_64-unknown-linux-gnu 0000000000000000\n50\thot\n";
+    try t.expectError(error.StaleProfile, p.apply(a, stale_map));
 }
