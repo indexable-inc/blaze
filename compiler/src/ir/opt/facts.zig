@@ -1261,8 +1261,32 @@ pub fn transfer(s: *const Store, id: Id) Range {
     }
     if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
     if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+    // For any power-of-two mask M = 2^k - 1, `((p +% M) & ~M) -% p == (-%p) & M <= M` for all 64-bit `p`.
+    if (x.op == .sub and (x.ty == .u64 or x.ty == .ptr)) {
+        if (alignSlackMask(s, x.lhs, x.rhs)) |mask| r.umax = @min(r.umax, mask);
+    }
     r.tighten();
     return r;
+}
+
+/// If `lhs` is `((rhs +% M) & ~M)` for a power-of-two alignment mask `M = 2^k - 1`, returns `M`.
+fn alignSlackMask(s: *const Store, lhs: Id, rhs: Id) ?u64 {
+    if (lhs >= s.f.insts.len) return null;
+    const masked = s.f.insts.get(lhs);
+    if (masked.op != .bit_and or s.wide(masked)) return null;
+    const base_rhs = s.plain(rhs);
+    for ([_][2]Id{ .{ masked.lhs, masked.rhs }, .{ masked.rhs, masked.lhs } }) |and_pair| {
+        const hi_mask = s.of(and_pair[1]).single() orelse continue;
+        const m = ~hi_mask;
+        if (m == 0 or m == full or (m & (m +% 1)) != 0) continue;
+        if (and_pair[0] >= s.f.insts.len) continue;
+        const added = s.f.insts.get(and_pair[0]);
+        if (added.op != .add or s.wide(added)) continue;
+        for ([_][2]Id{ .{ added.lhs, added.rhs }, .{ added.rhs, added.lhs } }) |add_pair| {
+            if (s.of(add_pair[1]).single() == m and s.plain(add_pair[0]) == base_rhs) return m;
+        }
+    }
+    return null;
 }
 
 /// Whether `base + at * size` is the address of an element of a slice that the caller lent. Such an address is not
