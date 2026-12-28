@@ -19,13 +19,17 @@ const Word = struct {
     /// The paths that were never set, or moved, each with all that is below it. Which of the two is asked only about
     /// the path of a fault: see `cause`.
     gone: u64 = 0,
+    /// Of those, the ones that went on their own, not with what is around them. After a join only this tells that some
+    /// way left a value in part: see `divided`.
+    apart: u64 = 0,
     assigned: u64 = 0,
 
     pub fn join(self: *Word, src: Word) bool {
         const old = self.*;
         self.gone |= src.gone;
+        self.apart |= src.apart;
         self.assigned |= src.assigned;
-        return old.gone != self.gone or old.assigned != self.assigned;
+        return !std.meta.eql(old, self.*);
     }
 };
 
@@ -149,7 +153,8 @@ const Analysis = struct {
         predecessor: bool = false,
         last: ?Cause = null,
     };
-    const Cause = union(enum) { unset, moved: Taken };
+    /// Ended: a drop took the path, and what follows on this way does not set it again.
+    const Cause = union(enum) { unset, ended, moved: Taken };
     plan: Plan,
     ts: ty.Types,
     body: *const g.Body,
@@ -287,11 +292,16 @@ const Analysis = struct {
         return null;
     }
 
+    /// Whether some way here took a part out of a value that it left.
     fn divided(self: *Analysis, place: g.Place) bool {
         const found = self.part(place) orelse return false;
         // Only a value that ends as a whole is asked about, and no run does.
         assert(found.run == null);
-        return !self.away(found.id) and self.partial(found.id) != null;
+        if (self.paths.nodes.len == 0) return false;
+        const node = self.paths.nodes[@backingInt(found.id)];
+        var it: Masks = .{ .at = node.first, .end = node.end };
+        while (it.next()) |m| if (self.states.get(m.word).apart & m.bits != 0) return true;
+        return false;
     }
 
     /// The path of a place that a move or a drop can take, or the elements of it that the place is a run of.
@@ -319,9 +329,11 @@ const Analysis = struct {
     fn markRange(self: *Analysis, range: Masks, gone: bool) void {
         var it = range;
         while (it.next()) |m| {
-            const old = self.states.get(m.word).gone;
-            const new = if (gone) old | m.bits else old & ~m.bits;
-            if (new != old) self.states.at(m.word).gone = new;
+            const old = self.states.get(m.word);
+            var new = old;
+            new.gone = if (gone) old.gone | m.bits else old.gone & ~m.bits;
+            new.apart &= ~m.bits;
+            if (!std.meta.eql(new, old)) self.states.at(m.word).* = new;
         }
     }
 
@@ -387,8 +399,7 @@ const Analysis = struct {
         self.note(local, .unset);
     }
 
-    /// `t` is the type that a move takes. A drop has none: the assignment after it, not the drop, is what a fault is
-    /// about.
+    /// `t` is the type that a move takes. A drop has none.
     fn consume(self: *Analysis, place: g.Place, t: ?ty.Ty) !void {
         const found = self.part(place) orelse return error.PartialMove;
         self.plan.move(self.states, place);
@@ -397,14 +408,19 @@ const Analysis = struct {
     }
 
     fn take(self: *Analysis, id: g.Local, t: ?ty.Ty) void {
-        if (t) |moving| self.note(id, .{ .moved = .{ .origin = self.origin, .ty = moving } });
+        self.note(id, if (t) |moving| .{ .moved = .{ .origin = self.origin, .ty = moving } } else .ended);
         self.mark(id, true);
+        const at = self.bitOf(id);
+        self.states.at(at / 64).apart |= @as(u64, 1) << @truncate(at);
     }
 
     /// Records why `id` goes away here, if that takes the traced path and comes before the rejected access.
     fn note(self: *Analysis, id: g.Local, why: Cause) void {
         const trace = self.trace orelse return;
-        if (self.covers(id, trace.path) and (trace.predecessor or self.fault == null)) trace.last = why;
+        if (!self.covers(id, trace.path) or !trace.predecessor and self.fault != null) return;
+        // A drop leaves out what is gone already.
+        if (why == .ended and self.away(trace.path)) return;
+        trace.last = why;
     }
 
     /// Why the rejected path is gone, by the rule of rustc. Going back without a backedge, the first move that it meets
@@ -434,7 +450,7 @@ const Analysis = struct {
                 if (trace.predecessor and !self.away(path)) continue;
                 trace.predecessor = true;
                 if (trace.last) |last| switch (last) {
-                    .moved => return last,
+                    .moved, .ended => return last,
                     .unset => unset = true,
                 } else if (before) {
                     if (at == 0) unset = true;
@@ -795,9 +811,11 @@ fn pass(
                         out.code = .uninitialized;
                         out.binding = null;
                     },
+                    // No move is there to name.
+                    .ended => {},
                     .moved => |taken| {
                         out.related = taken.origin;
-                        out.taken_type = taken.ty;
+                        out.moved_type = taken.ty;
                     },
                 }
             }

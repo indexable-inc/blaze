@@ -335,6 +335,11 @@ const contexts =
 ;
 const both =
     "#[blaze::linear] struct Both { a: Buf, b: i32 } impl With<&mut Heap> for Both { fn end(self, h: &mut Heap) { let Both { a, b: _ } = self; a.end(h); } } ";
+/// `In` ends with a value that has to end itself.
+const nested =
+    "#[blaze::linear] struct Mid(i32); impl With<&mut Heap> for Mid { fn end(self, h: &mut Heap) { let Mid(n) = self; h.0 = n; } } " ++
+    "#[blaze::linear] struct In(i32); impl With<&mut Mid> for In { fn end(self, m: &mut Mid) { let In(n) = self; m.0 = n; } } ";
+const calm = "#[blaze::nopanic] #[blaze::consumes] fn calm(b: Buf) { let Buf(_) = b; } ";
 const pool =
     "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } ";
 const brands = "struct Dev<'a>(*mut &'a i32); #[blaze::linear] struct Mem<'a>(*mut &'a i32); ";
@@ -377,6 +382,13 @@ const teardowns = [_]Case{
     // The context is used where the value ends, and only if it is still owed.
     .{ "moved", "fn eat(_h: Heap) {}", "let mut h = Heap(0); let _b = Buf(1); eat(h); 0" },
     .{ null, "fn eat(_h: Heap) {}", "let mut h = Heap(0); let b = Buf(1); free(b, &mut h); eat(h); 0" },
+    // An assignment ends the old value first. If that panics, what is ended next finds its context gone.
+    .{
+        "moved",
+        nested ++ "fn mid() -> Mid { Mid(1) }",
+        "let mut h = Heap(0); let mut m = Mid(1); let _i = In(2); m = mid(); 0",
+    },
+    .{ "moved", nested, "let mut h = Heap(0); let mut m = Mid(1); let _i = In(2); m = Mid(3); 0" },
     // A call that panics ends what is owed there, whatever a later call finds.
     .{
         null,
@@ -400,6 +412,17 @@ const teardowns = [_]Case{
     .{ null, both ++ "fn f(p: Both, h: &mut Heap) { let Both { a, b: _ } = p; free(a, h); }", "0" },
     .{ "linear_divided", both ++ "fn f(p: Both, h: &mut Heap) { let Both { a, .. } = p; free(a, h); }", "0" },
     .{ "linear_divided", both ++ "fn f(p: Both, h: &mut Heap) { free(p.a, h); }", "0" },
+    // Also where another way ends the whole value, or never sets it.
+    .{
+        "linear_divided",
+        both ++ calm ++ "fn f(c: bool, p: Both, h: &mut Heap) { if c { calm(p.a); } else { p.end(h); } }",
+        "0",
+    },
+    .{
+        "linear_divided",
+        both ++ calm ++ "fn f(c: bool, h: &mut Heap) { let p; if c { p = Both { a: Buf(1), b: 2 }; calm(p.a); } }",
+        "0",
+    },
     // A struct or tuple without a teardown ends field by field.
     .{ null, "struct Two { a: Buf, b: i32 }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
     .{ null, "struct Two { a: Buf, b: Slot }", "let mut h = Heap(0); let _t = (Two { a: Buf(1), b: Slot(2) }, 3); 0" },
