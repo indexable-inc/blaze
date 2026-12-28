@@ -75,6 +75,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
         h.update(dense.one(&machine.frame));
         h.update(dense.one(&machine.alignment));
         ssa.digest.add(&h, machine.fields);
+        ssa.digest.add(&h, machine.cfi);
         for (machine.refs) |ref| {
             h.update(dense.one(&ref.at));
             h.update(&.{ @backingInt(meta.activeTag(ref.kind)), ref.register, @backingInt(ref.part) });
@@ -416,7 +417,10 @@ test "store.store_tests. fn_summary effects are conservative for atomics, calls 
     const native = summarize(&.{}, &f, &.{});
     try t.expectEqual(unknown, native.flags);
     machine.code = "b";
-    try t.expect(!meta.eql(native.fn_valid, summarize(&.{}, &f, &.{}).fn_valid));
+    const native_b = summarize(&.{}, &f, &.{});
+    try t.expect(!meta.eql(native.fn_valid, native_b.fn_valid));
+    machine.cfi = &.{.{ .start = 0, .end = 1, .cfa = &.{ 0x0c, 7, 8 } }};
+    try t.expect(!meta.eql(native_b.fn_valid, summarize(&.{}, &f, &.{}).fn_valid));
     f.machine = null;
     try f.insts.append(a, .{ .op = .load32, .ty = .u32 });
     const load = summarize(&.{}, &f, &.{}).flags;

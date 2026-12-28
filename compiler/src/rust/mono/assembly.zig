@@ -18,6 +18,7 @@ const T = ty.Ty;
 const fmt = std.fmt;
 const math = std.math;
 const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 
 /// The blocks without symbols, by their code and signature.
@@ -136,7 +137,7 @@ pub fn underscored(target: ssa.convention.Target) bool {
 pub const Block = struct {
     a: Allocator,
     o: asmr.Output,
-    symbols: std.ArrayList(Symbol) = .empty,
+    symbols: ArrayList(Symbol) = .empty,
     template: []maker.Piece,
     operands: []maker.Operand,
 
@@ -242,9 +243,25 @@ pub fn naked(queue: anytype, body: *const g.Head, args: ty.List, depth: u32) !*s
         .code = b.o.bytes.items,
         .alignment = b.o.alignment(0, b.o.here()) catch |err| return refuse(queue, &b.o, err),
         .refs = try b.refs(queue, b.o.refs.items, depth),
+        .cfi = try sliceCfi(queue.a, b.o.cfi.items, 0, b.o.here()),
         .frame = 0,
     };
     return m;
+}
+
+fn sliceCfi(a: Allocator, list: []const asmr.Cfi, start: u32, end: u32) ![]const ssa.Machine.Cfi {
+    var out: ArrayList(ssa.Machine.Cfi) = .empty;
+    for (list) |proc| {
+        if (proc.start >= start and proc.end <= end and proc.end > proc.start) {
+            try out.append(a, .{
+                .start = proc.start - start,
+                .end = proc.end - start,
+                .simple = proc.simple,
+                .cfa = proc.cfa,
+            });
+        }
+    }
+    return out.items;
 }
 
 fn plain(queue: anytype, a: Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
@@ -282,7 +299,7 @@ pub fn piece(queue: anytype, b: *const Block, x: *const asmr.Output.Data, depth:
 /// The functions that `global_asm!` defines in every crate of the program. One that nothing names is left out.
 pub const Globals = struct {
     const Home = struct { block: u32, part: u32 };
-    blocks: std.ArrayList(struct { def: ids.Def, block: Block }) = .empty,
+    blocks: ArrayList(struct { def: ids.Def, block: Block }) = .empty,
     names: std.StringHashMapUnmanaged(Home) = .empty,
     made: std.AutoHashMapUnmanaged(Home, ssa.FnId) = .empty,
 
@@ -323,12 +340,18 @@ pub const Globals = struct {
         const part = b.o.parts.items[home.part];
         const sig: ty.FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
         const m = try queue.a.create(ssa.Machine);
-        m.* = .{ .code = b.o.bytes.items[part.start..part.end], .alignment = part.alignment, .refs = &.{}, .frame = 0 };
+        m.* = .{
+            .code = b.o.bytes.items[part.start..part.end],
+            .alignment = part.alignment,
+            .refs = &.{},
+            .cfi = try sliceCfi(queue.a, b.o.cfi.items, part.start, part.end),
+            .frame = 0,
+        };
         const key = try register(queue, m, sig, depth);
         const id = queue.ids.get(key).?.id;
         // Its functions can name each other.
         try self.made.put(queue.a, home, id);
-        var list: std.ArrayList(asmr.Ref) = .empty;
+        var list: ArrayList(asmr.Ref) = .empty;
         for (b.o.refs.items) |ref| {
             if (ref.at >= part.start and ref.at < part.end) {
                 try list.append(queue.a, .{ .at = ref.at - part.start, .symbol = ref.symbol, .kind = ref.kind });
@@ -399,7 +422,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 /// The item that names the function with this code.
 pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
-    if (machine.refs.len == 0) {
+    if (machine.refs.len == 0 and machine.cfi.len == 0) {
         name = try std.mem.concat(
             queue.a,
             u8,
@@ -418,6 +441,18 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u3
     const m = try queue.a.create(ssa.Machine);
     m.* = machine;
     m.code = try queue.a.dupe(u8, machine.code);
+    if (machine.cfi.len != 0) {
+        const cfi = try queue.a.alloc(ssa.Machine.Cfi, machine.cfi.len);
+        for (machine.cfi, cfi) |proc, *to| {
+            to.* = .{
+                .start = proc.start,
+                .end = proc.end,
+                .simple = proc.simple,
+                .cfa = try queue.a.dupe(u8, proc.cfa),
+            };
+        }
+        m.cfi = cfi;
+    }
     const key = try register(queue, m, sig, depth);
     if (name) |s| try queue.assembled.put(queue.a, s, key);
     if (queue.asks) |asks| try asks.add(.{ .machine = key });

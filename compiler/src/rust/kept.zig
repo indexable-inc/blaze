@@ -35,6 +35,8 @@ const Wanted = union(enum) {
     bounds,
     machine: struct { code: S, alignment: u32, frame: u32, text: [2]u32, signature: ty.FnShape },
     table: @FieldType(Need, "table"),
+    recast: @FieldType(Need, "recast"),
+    virtual_site: @FieldType(Need, "virtual_site"),
     routine: @FieldType(Need, "routine"),
     static: @FieldType(Need, "static"),
     personality,
@@ -334,7 +336,16 @@ pub const Kept = struct {
                     .called = s.called,
                 } };
             },
-            inline .function, .demanded, .address, .table, .routine, .static, .end => |v, tag| @unionInit(
+            inline .function,
+            .demanded,
+            .address,
+            .table,
+            .recast,
+            .virtual_site,
+            .routine,
+            .static,
+            .end,
+            => |v, tag| @unionInit(
                 Need,
                 @tagName(tag),
                 v,
@@ -437,7 +448,16 @@ pub const Kept = struct {
                 } else return false;
                 break :blk .{ .own_site = .{ .item = item_of, .node = @intCast(node), .called = s.called } };
             },
-            inline .function, .demanded, .address, .table, .routine, .static, .end => |v, tag| @unionInit(
+            inline .function,
+            .demanded,
+            .address,
+            .table,
+            .recast,
+            .virtual_site,
+            .routine,
+            .static,
+            .end,
+            => |v, tag| @unionInit(
                 Wanted,
                 @tagName(tag),
                 v,

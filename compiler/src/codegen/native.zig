@@ -415,6 +415,7 @@ fn copySurvivingModule(a: A, view: *ssa.Module, input: *const ssa.Module) !void 
         if (view.vtable_entries.items.len != 0 and view.vtable_entries.items.ptr != input.vtable_entries.items.ptr) {
             view.vtable_entries = try view.vtable_entries.clone(a);
         }
+        view.devirt = .{};
         if (view.definitions.items.len != 0 and view.definitions.items.ptr != input.definitions.items.ptr) {
             view.definitions = try view.definitions.clone(a);
         }
@@ -439,6 +440,8 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: 
         .size => try opt.inlineSingle(work_a, input),
     };
     if (goal == .build) {
+        try ssa.Devirt.clearTagsCow(work_a, &view, input);
+        view.devirt = .{};
         try opt.reach(a, &view, .all);
         return view;
     }
@@ -450,6 +453,8 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: 
     if (goal == .speed) {
         _ = try opt.optimizeModuleWithOptions(work_a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
     } else {
+        try ssa.Devirt.clearTagsCow(work_a, &view, input);
+        view.devirt = .{};
         try opt.compactModule(work_a, &view, kept);
     }
     if (reuse) |s| try s.finish();
