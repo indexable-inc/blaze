@@ -400,6 +400,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             c.owes = false;
             const written = try q.predicates(tr.def);
             var goals: Goals = .empty;
+            // `predicates` leaves out the implicit size bound, and `superPredicates` has it.
             for ([_][]const ty.Pred{ written, try q.superPredicates(tr.def) }) |preds| {
                 for (preds) |p| try c.addGoal(&goals, try fold.substEraseFree(c.ts, p, args));
             }
@@ -761,6 +762,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             try goals.put(c.a, goal, {});
         }
 
+        /// Each supertrait has a proof of its own. An impl for whatever implements this very trait would prove the
+        /// trait alone, and each would rest on the other for them.
         fn proveWithSupertraits(c: *Self, all: *Goals) !void {
             var i: usize = 0;
             while (i < all.count()) : (i += 1) {
