@@ -198,7 +198,7 @@ fn wholeProgramOpen(queue: *Queue, lib_crates: []const bool) !OpenReason {
     if (queue.out.loads != null or queue.out.cell != null) return .loaded_module;
     if (queue.open or queue.out.inspect_roots != null) return .open_crate;
     if (try hasDynamicLoader(queue, lib_crates)) return .dynamic_loader;
-    if (try hasLinkedDylib(queue, lib_crates)) return .linked_dylib;
+    if (hasLinkedDylib(queue)) return .linked_dylib;
     return .none;
 }
 
@@ -237,56 +237,9 @@ fn isSystemLibraryName(name: []const u8) bool {
     return linked.isSystem(name);
 }
 
-fn matchesStaticArchive(queue: *const Queue, crate_id: u32, lib_name: []const u8) bool {
-    for (queue.out.archives) |archive| {
-        if ((archive.crate == crate_id or archive.crate == ssa.NONE) and mem.eql(u8, archive.name, lib_name)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-fn hasLinkedDylib(queue: *const Queue, lib_crates: []const bool) !bool {
-    if (queue.out.linked_dylibs_resolved) {
-        for (queue.out.linked_dylibs) |lib| {
-            if (lib.len != 0 and !isSystemLibraryName(lib)) return true;
-        }
-        for (queue.q.db.crates.unkept) |crate| {
-            if (!queue.holds(crate)) continue;
-            if (isLibCrate(lib_crates, @backingInt(crate.options.id))) continue;
-            for (crate.unkeyed.links) |spec| {
-                const eq = mem.findScalar(u8, spec, '=') orelse continue;
-                if (!mem.startsWith(u8, spec[0..eq], "raw-dylib")) continue;
-                var lib_name = spec[eq + 1 ..];
-                if (mem.findScalar(u8, lib_name, ':')) |colon| lib_name = lib_name[colon + 1 ..];
-                if (lib_name.len != 0 and !isSystemLibraryName(lib_name)) return true;
-            }
-        }
-    } else {
-        for (queue.q.db.crates.unkept) |crate| {
-            if (!queue.holds(crate)) continue;
-            const cid: u32 = @backingInt(crate.options.id);
-            if (isLibCrate(lib_crates, cid)) continue;
-            for (crate.unkeyed.links) |spec| {
-                var lib_name = spec;
-                const has_kind = mem.findScalar(u8, spec, '=');
-                if (has_kind) |eq| {
-                    const kind_part = spec[0..eq];
-                    lib_name = spec[eq + 1 ..];
-                    if (mem.startsWith(u8, kind_part, "static")) continue;
-                    const is_dynamic = mem.startsWith(u8, kind_part, "dylib") or
-                        mem.startsWith(u8, kind_part, "framework") or
-                        mem.startsWith(u8, kind_part, "raw-dylib");
-                    if (!is_dynamic) continue;
-                }
-                if (mem.findScalar(u8, lib_name, ':')) |colon| lib_name = lib_name[colon + 1 ..];
-                if (lib_name.len == 0 or isSystemLibraryName(lib_name)) continue;
-                // Bare `rustc-link-lib=NAME` (no `=`) may resolve to a static archive for this crate or a shared
-                // library.
-                if (has_kind == null and matchesStaticArchive(queue, cid, lib_name)) continue;
-                return true;
-            }
-        }
+fn hasLinkedDylib(queue: *const Queue) bool {
+    for (queue.out.linked_dylibs) |lib| {
+        if (lib.len != 0 and !isSystemLibraryName(lib)) return true;
     }
     const defs = queue.out.module.definitions.items;
     for (queue.out.module.extern_syms.items, 0..) |raw, sym_idx| {
