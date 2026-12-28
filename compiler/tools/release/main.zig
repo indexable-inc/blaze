@@ -255,6 +255,25 @@ fn librarySum(a: A, io: Io, from: S, expected: S) ![64]u8 {
     return sha256(try pack(a, &files, library_name));
 }
 
+fn checkLibrary(a: A, io: Io, path: S, digest: S, sum: S) !void {
+    if (librarySum(a, io, path, digest)) |actual| {
+        if (mem.eql(u8, &actual, sum)) return;
+    } else |err| switch (err) {
+        error.WrongLibrary, error.FileNotFound, error.NotDir => {},
+        else => return err,
+    }
+    if (!builtin.is_test) print("{s} is not the library of its pins. Remove it and repeat.\n", .{path});
+    return error.WrongLibrary;
+}
+
+/// A file that waits beside `path` with its bytes already written, so that only a rename is left to fail.
+fn staged(io: Io, path: S, bytes: S) !Io.File.Atomic {
+    var next = try cwd().createFileAtomic(io, path, .{ .replace = true });
+    errdefer next.deinit(io);
+    try next.file.writeStreamingAll(io, bytes);
+    return next;
+}
+
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     var files: Files = .empty;
     for ([_]S{ "LICENSE-APACHE", "LICENSE-MIT", "README.md" }) |name| {
@@ -1089,7 +1108,7 @@ const LibraryEdit = struct {
         const theirs = if (edit == null) try here.git(&.{ "rev-parse", "MERGE_HEAD" }) else "";
         const base = if (edit == null) try here.git(&.{ "merge-base", ours, theirs }) else ours;
         var changes: [3]S = undefined;
-        var cached: ?struct { path: S, change: S } = null;
+        var cached: ?struct { path: S, change: S, rev: S } = null;
         for ([_]S{ base, ours, theirs }, 0..) |rev, i| {
             if (edit != null and i != 0) break;
             changes[i] = if (edit != null)
@@ -1105,7 +1124,7 @@ const LibraryEdit = struct {
                 error.FileNotFound => continue,
                 else => return err,
             };
-            cached = .{ .path = dir, .change = changes[i] };
+            cached = .{ .path = dir, .change = changes[i], .rev = rev };
         }
         var random: [8]u8 = undefined;
         io.random(&random);
@@ -1125,6 +1144,17 @@ const LibraryEdit = struct {
             };
         if (!continuing) {
             const source = cached orelse return error.NeedInstalledLibrary;
+            const original = try libraryDigest(source.change);
+            const expected = if (edit != null)
+                try cwd().readFileAlloc(io, try fs.path.join(a, &.{ at, "src/store/pins.zig" }), a, .unlimited)
+            else
+                try here.git(&.{ "show", try mem.concat(a, u8, &.{ source.rev, ":compiler/src/store/pins.zig" }) });
+            const pinned = try LibraryPins.parse(a, expected);
+            if (!mem.eql(u8, pinned.digest.bytes, &original)) {
+                if (!builtin.is_test) print("library.patch and pins.zig disagree. Restore both and repeat.\n", .{});
+                return error.WrongLibrary;
+            }
+            try checkLibrary(a, io, source.path, &original, pinned.sum.bytes);
             try cwd().createDir(io, root, .default_dir);
             try copy(a, io, source.path, root);
             _ = try work.git(&.{ "init", "-q" });
@@ -1167,29 +1197,58 @@ const LibraryEdit = struct {
         _ = try work.git(&.{ "update-index", "--force-remove", digest_mark });
         const edits = try work.body();
         const digest = sha256(edits);
-        try put(a, io, root, digest_mark, try mem.concat(a, u8, &.{ &digest, "\n" }));
+        // The installed marker is read-only, and so is its copy.
+        var marker = try staged(io, try fs.path.join(a, &.{ root, digest_mark }), digest ++ "\n");
+        defer marker.deinit(io);
+        try marker.replace(io);
         _ = try work.git(&.{ "add", "-f", digest_mark });
         const text = try mem.concat(a, u8, &.{ try work.diff("--histogram", "-U3", digest_mark), edits });
         if (!mem.eql(u8, &try libraryDigest(text), &digest)) return error.WrongLibrary;
         const sum = try work.archiveSum(text);
-        const out = try fmt.allocPrint(a, ".zig-cache/out-{s}", .{fmt.bytesToHex(random, .lower)});
+        try work.install(home, &digest, &sum, random);
+        try publish(a, io, at, text, &digest, &sum);
+        if (!builtin.is_test) print("library {s}\n", .{digest});
+        try cwd().deleteTree(io, root);
+    }
+
+    fn install(self: LibraryEdit, home: S, digest: S, sum: S, random: [8]u8) !void {
+        const a = self.a;
+        const io = self.io;
+        const parent = try fs.path.join(a, &.{ home, ".blaze/library", digest });
+        const dest = try fs.path.join(a, &.{ parent, library_name });
+        const out = try fmt.allocPrint(a, "{s}.tmp-{s}", .{ dest, fmt.bytesToHex(random, .lower) });
+        try cwd().createDirPath(io, parent);
         try cwd().createDir(io, out, .default_dir);
         defer cwd().deleteTree(io, out) catch |err| print("cleanup {s}: {s}\n", .{ out, @errorName(err) });
-        _ = try work.git(&.{
+        _ = try self.git(&.{
             "checkout-index",
             "-a",
             try mem.concat(a, u8, &.{ "--prefix=", try cwd().realPathFileAlloc(io, out, a), "/" }),
         });
-        const path = try fs.path.join(a, &.{ at, "src/store/pins.zig" });
-        const updated = try repin(a, try cwd().readFileAlloc(io, path, a, .unlimited), &digest, &sum);
-        const dest = try fs.path.join(a, &.{ home, ".blaze/library", &digest });
-        if (cwd().createDir(io, dest, .default_dir)) {
-            try copy(a, io, out, try fs.path.join(a, &.{ dest, library_name }));
-        } else |err| if (err != error.PathAlreadyExists) return err;
-        try put(a, io, at, "library.patch", text);
-        try put(a, io, at, "src/store/pins.zig", updated);
-        if (!builtin.is_test) print("library {s}\n", .{digest});
-        try cwd().deleteTree(io, root);
+        cwd().renamePreserve(out, cwd(), dest, io) catch |err| switch (err) {
+            error.PathAlreadyExists, error.DirNotEmpty => {},
+            else => return err,
+        };
+        try checkLibrary(a, io, dest, digest, sum);
+    }
+
+    /// Changes the patch and its pins together. A run that finds only one of them changed has no library to start from.
+    fn publish(a: A, io: Io, at: S, text: S, digest: S, sum: S) !void {
+        const patch_path = try fs.path.join(a, &.{ at, "library.patch" });
+        const pins_path = try fs.path.join(a, &.{ at, "src/store/pins.zig" });
+        const old = try cwd().readFileAlloc(io, patch_path, a, .unlimited);
+        const updated = try repin(a, try cwd().readFileAlloc(io, pins_path, a, .unlimited), digest, sum);
+        var next_patch = try staged(io, patch_path, text);
+        defer next_patch.deinit(io);
+        var next_pins = try staged(io, pins_path, updated);
+        defer next_pins.deinit(io);
+        var undo = try staged(io, patch_path, old);
+        defer undo.deinit(io);
+        try next_patch.replace(io);
+        next_pins.replace(io) catch |err| {
+            try undo.replace(io);
+            return err;
+        };
     }
 
     fn copy(a: A, io: Io, source: S, dest: S) !void {
@@ -1212,14 +1271,57 @@ fn repin(a: A, text: S, digest: S, sum: S) !S {
     return left;
 }
 
+const LibraryPins = struct {
+    digest: Literal,
+    sum: Literal,
+
+    const Literal = struct {
+        start: usize,
+        bytes: S,
+
+        fn read(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) !Literal {
+            if (tree.nodeTag(node) != .string_literal) return error.BadPins;
+            const token = tree.nodeMainToken(node);
+            const quoted = tree.tokenSlice(token);
+            return .{ .start = tree.tokenStart(token) + 1, .bytes = quoted[1 .. quoted.len - 1] };
+        }
+    };
+
+    fn parse(a: A, text: S) !LibraryPins {
+        const source = try a.dupeSentinel(u8, text, 0);
+        var tree = try std.zig.Ast.parse(a, source, .{ .recover = false });
+        defer tree.deinit(a);
+        if (tree.errors.len != 0) return error.BadPins;
+        var digest: ?Literal = null;
+        var sum: ?Literal = null;
+        for (tree.rootDecls()) |node| {
+            const decl = tree.fullVarDecl(node) orelse continue;
+            const name = tree.tokenSlice(decl.ast.mut_token + 1);
+            const value = decl.ast.init_node.unwrap() orelse continue;
+            if (mem.eql(u8, name, "library_digest")) {
+                if (digest != null) return error.BadPins;
+                digest = try Literal.read(&tree, value);
+            } else if (mem.eql(u8, name, library_name)) {
+                if (sum != null) return error.BadPins;
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                const init = tree.fullStructInit(&buffer, value) orelse return error.BadPins;
+                for (init.ast.fields) |field| {
+                    if (!mem.eql(u8, tree.tokenSlice(tree.firstToken(field) - 2), "sha256")) continue;
+                    if (sum != null) return error.BadPins;
+                    sum = try Literal.read(&tree, field);
+                }
+                if (sum == null) return error.BadPins;
+            }
+        }
+        return .{ .digest = digest orelse return error.BadPins, .sum = sum orelse return error.BadPins };
+    }
+};
+
 const Part = enum { common, ours, base, theirs };
 
 fn pinSide(a: A, text: S, digest: S, sum: S, side: Part) !S {
     var out: ArrayList(u8) = .empty;
     var part: Part = .common;
-    var library_block = false;
-    var found = false;
-    var done = false;
     var lines = mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (mem.startsWith(u8, line, "<<<<<<< ")) {
@@ -1243,20 +1345,17 @@ fn pinSide(a: A, text: S, digest: S, sum: S, side: Part) !S {
             continue;
         }
         if (part != .common and part != side) continue;
-        if (mem.startsWith(u8, line, "pub const library: Input")) library_block = true;
-        if (mem.startsWith(u8, line, "pub const library_digest = ")) {
-            if (found) return error.BadPins;
-            try out.print(a, "pub const library_digest = \"{s}\";", .{digest});
-            found = true;
-        } else if (library_block and mem.startsWith(u8, line, "    .sha256 = ")) {
-            if (done) return error.BadPins;
-            try out.print(a, "    .sha256 = \"{s}\",", .{sum});
-            done = true;
-        } else try out.appendSlice(a, line);
-        if (mem.eql(u8, line, "};")) library_block = false;
+        try out.appendSlice(a, line);
         if (lines.peek() != null) try out.append(a, '\n');
     }
-    if (!found or !done or part != .common) return error.BadPins;
+    if (part != .common) return error.BadPins;
+    const old = try LibraryPins.parse(a, out.items);
+    const first, const last, const first_bytes, const last_bytes = if (old.digest.start < old.sum.start)
+        .{ old.digest, old.sum, digest, sum }
+    else
+        .{ old.sum, old.digest, sum, digest };
+    try out.replaceRange(a, last.start, last.bytes.len, last_bytes);
+    try out.replaceRange(a, first.start, first.bytes.len, first_bytes);
     return out.items;
 }
 
@@ -1305,7 +1404,7 @@ const LibrarySample = struct {
         return .{ .a = self.a, .io = self.io, .root = self.at, .git_env = &self.env };
     }
 
-    fn commit(self: *const LibrarySample, line: S) !S {
+    fn commit(self: *const LibrarySample, line: S, cache: ?Files) !S {
         const a = self.a;
         const body = try mem.concat(a, u8, &.{
             "diff --git a/src b/src\nnew file mode 100644\n--- /dev/null\n+++ b/src\n@@ -0,0 +1 @@\n+",
@@ -1319,10 +1418,21 @@ const LibrarySample = struct {
             "\n",
             body,
         }));
+        const sum = if (cache) |files| blk: {
+            const lib = try self.install(line);
+            for (files.keys(), files.values()) |name, file| {
+                try put(a, self.io, lib, name, file.bytes);
+                if (file.executable) {
+                    const path = try fs.path.join(a, &.{ lib, name });
+                    try cwd().setFilePermissions(self.io, path, .fromMode(0o555), .{});
+                }
+            }
+            break :blk try librarySum(a, self.io, lib, &digest);
+        } else digest;
         try put(a, self.io, self.at, "src/store/pins.zig", try fmt.allocPrint(
             a,
             "pub const library_digest = \"{s}\";\npub const library: Input = .{{\n    .name = \"library\",\n    .sha256 = \"{s}\",\n}};\n",
-            .{ digest, digest },
+            .{ digest, sum },
         ));
         _ = try self.repo().git(&.{ "add", "library.patch", "src/store/pins.zig" });
         _ = try self.repo().git(&.{ "commit", "-qm", line });
@@ -1339,6 +1449,8 @@ const LibrarySample = struct {
         try cwd().createDirPath(self.io, lib);
         const digest = try libraryDigest(try self.patch());
         try put(self.a, self.io, lib, digest_mark, try mem.concat(self.a, u8, &.{ &digest, "\n" }));
+        const marker = try fs.path.join(self.a, &.{ lib, digest_mark });
+        try cwd().setFilePermissions(self.io, marker, .fromMode(0o444), .{});
         try put(self.a, self.io, lib, "src", try mem.concat(self.a, u8, &.{ line, "\n" }));
         return lib;
     }
@@ -1360,11 +1472,10 @@ test "release: merge source conflicts once and resume from the resolved index" {
     defer tmp.cleanup();
     const sample: LibrarySample = try .init(a, io, tmp.dir);
     const repo = sample.repo();
-    const base = try sample.commit("base");
-    const left = try sample.commit("left");
-    _ = try sample.install("left");
+    const base = try sample.commit("base", null);
+    const left = try sample.commit("left", .empty);
     _ = try repo.git(&.{ "checkout", "-q", "--detach", base });
-    const right = try sample.commit("right");
+    const right = try sample.commit("right", null);
     try t.expectError(error.GitFailed, repo.git(&.{ "merge", "--no-commit", left }));
     try t.expectError(error.SourceConflict, LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, null));
     var work = repo;
@@ -1394,12 +1505,13 @@ test "release: write-library makes the same patch whatever the user set for git"
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         const sample: LibrarySample = try .init(a, io, tmp.dir);
-        _ = try sample.commit("left");
-        const edited = try fs.path.join(a, &.{ sample.home, "edited" });
-        const lib = try sample.install("left");
         const old = "title\n\nold\na\nb\nb\nstop\n";
         const new = "title\n\nnew\nb\na\nfinish\n";
-        try put(a, io, lib, "notes", old);
+        var files: Files = .empty;
+        try files.put(a, "notes", .{ .bytes = old });
+        _ = try sample.commit("left", files);
+        const edited = try fs.path.join(a, &.{ sample.home, "edited" });
+        const lib = try sample.installed();
         try LibraryEdit.copy(a, io, lib, edited);
         try put(a, io, edited, "notes", new);
         try put(a, io, edited, "Acafé.rs", "ok\n");
@@ -1421,8 +1533,6 @@ test "release: write-library makes the same patch whatever the user set for git"
         made.* = try sample.patch();
         try t.expect(mem.find(u8, made.*, "\n \n-old\n+new\n") != null);
         try t.expect(mem.endsWith(u8, made.*, "\n+more\n"));
-        var files: Files = .empty;
-        try files.put(a, "notes", .{ .bytes = old });
         try patch(a, &files, made.*);
         try t.expectEqualStrings(new, files.get("notes").?.bytes);
         try t.expectEqualStrings("ok\n", (files.get("Acafé.rs") orelse return error.MissingFile).bytes);
@@ -1476,14 +1586,11 @@ fn checkLibraryEdits(files: []const struct { name: S, old: S, new: S }) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const sample: LibrarySample = try .init(a, io, tmp.dir);
-    _ = try sample.commit("left");
-    const lib = try sample.install("left");
     const edited = try fs.path.join(a, &.{ sample.home, "edited" });
     var applied: Files = .empty;
-    for (files) |file| {
-        try put(a, io, lib, file.name, file.old);
-        try applied.put(a, file.name, .{ .bytes = file.old });
-    }
+    for (files) |file| try applied.put(a, file.name, .{ .bytes = file.old });
+    _ = try sample.commit("left", applied);
+    const lib = try sample.installed();
     try LibraryEdit.copy(a, io, lib, edited);
     for (files) |file| try put(a, io, edited, file.name, file.new);
     const user: process.Environ.Map = .init(a);
@@ -1512,12 +1619,12 @@ test "release: write-library leaves the pins, patch and cache alone if the reade
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         const sample: LibrarySample = try .init(a, io, tmp.dir);
-        _ = try sample.commit("left");
+        _ = try sample.commit("left", .empty);
         const before = try sample.patch();
         const pin_path = "compiler/src/store/pins.zig";
         const old_pins = try tmp.dir.readFileAlloc(io, pin_path, a, .unlimited);
         const digest = try libraryDigest(before);
-        const lib = try sample.install("left");
+        const lib = try sample.installed();
         const edited = try fs.path.join(a, &.{ sample.home, "edited" });
         try LibraryEdit.copy(a, io, lib, edited);
         try put(a, io, edited, case.name, case.file.bytes);
@@ -1537,4 +1644,108 @@ test "release: write-library leaves the pins, patch and cache alone if the reade
         try t.expectEqualStrings(&digest, (try entries.next(io)).?.name);
         try t.expect(try entries.next(io) == null);
     }
+}
+
+test "release: a cached library that lost an executable bit cannot change the pins" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const sample: LibrarySample = try .init(a, io, tmp.dir);
+    var files: Files = .empty;
+    try files.put(a, "tool", .{ .bytes = "echo ok\n", .executable = true });
+    _ = try sample.commit("left", files);
+    const before = try sample.patch();
+    const path = "compiler/src/store/pins.zig";
+    const pin = try tmp.dir.readFileAlloc(io, path, a, .unlimited);
+    const lib = try sample.installed();
+    try cwd().setFilePermissions(io, try fs.path.join(a, &.{ lib, "tool" }), .fromMode(0o444), .{});
+    try t.expectError(error.WrongLibrary, LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, lib));
+    try t.expectEqualStrings(before, try sample.patch());
+    try t.expectEqualStrings(pin, try tmp.dir.readFileAlloc(io, path, a, .unlimited));
+}
+
+test "release: write-library checks the destination before it changes either pin" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const sample: LibrarySample = try .init(a, io, tmp.dir);
+    _ = try sample.commit("before", .empty);
+    const before = try sample.patch();
+    const path = "compiler/src/store/pins.zig";
+    const pin = try tmp.dir.readFileAlloc(io, path, a, .unlimited);
+    const edited = try fs.path.join(a, &.{ sample.home, "edited" });
+    try cwd().createDir(io, edited, .default_dir);
+    try put(a, io, edited, "src", "after\n");
+    try LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, edited);
+    const dest = try sample.installed();
+    try put(a, io, dest, "src", "stale\n");
+    try put(a, io, sample.at, "library.patch", before);
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = pin });
+    try t.expectError(error.WrongLibrary, LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, edited));
+    try t.expectEqualStrings(before, try sample.patch());
+    try t.expectEqualStrings(pin, try tmp.dir.readFileAlloc(io, path, a, .unlimited));
+    try put(a, io, dest, "src", "after\n");
+    try LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, edited);
+    try t.expectEqualStrings(dest, try sample.installed());
+}
+
+test "release: a failed pins replacement leaves write-library retryable" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const sample: LibrarySample = try .init(a, io, tmp.dir);
+    _ = try sample.commit("before", .empty);
+    const before = try sample.patch();
+    const path = "compiler/src/store/pins.zig";
+    const pin = try tmp.dir.readFileAlloc(io, path, a, .unlimited);
+    const edited = try fs.path.join(a, &.{ sample.home, "edited" });
+    try cwd().createDir(io, edited, .default_dir);
+    try put(a, io, edited, "src", "after\n");
+    var ops = io.vtable.*;
+    ops.dirRename = struct {
+        fn rename(ctx: ?*anyopaque, from: Io.Dir, old: S, to: Io.Dir, new: S) Io.Dir.RenameError!void {
+            if (mem.eql(u8, fs.path.basename(new), "pins.zig")) return error.AccessDenied;
+            return testing.io.vtable.dirRename(ctx, from, old, to, new);
+        }
+    }.rename;
+    var denied = io;
+    denied.vtable = &ops;
+    try t.expectError(error.AccessDenied, LibraryEdit.run(a, denied, &sample.env, sample.at, sample.home, edited));
+    try t.expectEqualStrings(before, try sample.patch());
+    try t.expectEqualStrings(pin, try tmp.dir.readFileAlloc(io, path, a, .unlimited));
+    try LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, edited);
+    try t.expect(mem.endsWith(u8, try sample.patch(), "\n+after\n"));
+    try put(a, io, sample.at, "library.patch", before);
+    try t.expectError(error.WrongLibrary, LibraryEdit.run(a, io, &sample.env, sample.at, sample.home, edited));
+}
+
+test "release: repinning preserves comments, spacing and unrelated checksums" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\pub const library_digest = "{s}"; // Source
+        \\pub const library: Input = .{{
+        \\  .sha256  =  "{s}", // Archive
+        \\}};
+        \\pub const other: Input = .{{ .sha256 = "b" }};
+    ;
+    const old = try fmt.allocPrint(a, source, .{ "a", "b" });
+    const new = try fmt.allocPrint(a, source, .{ "x", "y" });
+    try testing.expectEqualStrings(new, try repin(a, old, "x", "y"));
 }
