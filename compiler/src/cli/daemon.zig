@@ -795,6 +795,7 @@ const posix_ipc = if (supported) struct {
                     const err_code: c.E = @fromBackingInt(@intCast(so_err));
                     return switch (err_code) {
                         .CONNREFUSED => error.StaleSocket,
+                        .NOTSOCK, .PROTOTYPE, .OPNOTSUPP => error.NotASocket,
                         .ACCES, .PERM => error.AccessDenied,
                         else => error.ConnectFailed,
                     };
@@ -805,6 +806,7 @@ const posix_ipc = if (supported) struct {
                 },
                 // errdefer closes `fd`; do not close a second time here.
                 .CONNREFUSED => return error.StaleSocket,
+                .NOTSOCK, .PROTOTYPE, .OPNOTSUPP => return error.NotASocket,
                 .ACCES, .PERM => return error.AccessDenied,
                 else => return error.ConnectFailed,
             }
@@ -1001,6 +1003,10 @@ const posix_ipc = if (supported) struct {
 
     fn stopCommand(a: A, io: Io, spec: SocketSpec, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
         const fd = connectOnce(spec.path) catch |err| {
+            if (err == error.NotASocket) {
+                try stderr.print("blaze daemon: refusing to remove '{s}' ({t})\n", .{ spec.path, err });
+                return 1;
+            }
             if (err == error.StaleSocket) {
                 const lock_file = try openOwnedLockFile(a, io, spec, ".lock", false);
                 defer lock_file.close(io);
