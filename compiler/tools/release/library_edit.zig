@@ -89,6 +89,7 @@ const LibraryEdit = struct {
     /// Makes the repository from the first of `versions` that has its library in `home`. The tag `up` has what Rust
     /// published: that library without its patch.
     fn start(self: LibraryEdit, home: S, versions: []const Revision) !void {
+        if (!shared.keeps_executable_bit) return error.NoExecutableBit;
         const a = self.a;
         const io = self.io;
         // Why a library that is there is not that of its pins.
