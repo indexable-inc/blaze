@@ -103,9 +103,7 @@ fn match(
     const latch = preds[@intFromBool(back[1])];
     const pre = preds[@intFromBool(back[0])];
     if (tree.rpo_num[pre] == NONE) return null;
-    const pre_term = f.terminator(pre);
-    if (pre_term.op != .jump and (pre_term.op != .branch or double(pre_term))) return null;
-    if (double(f.terminator(latch))) return null;
+    if (double(f.terminator(pre)) or double(f.terminator(latch))) return null;
 
     var blocks: ArrayList(Block) = .empty;
     try blocks.append(s, h);
@@ -1285,10 +1283,10 @@ test "short_loops refuses irreducible inner cycles instead of folding incomplete
     try t.expect(!try run(a, &f, null, a));
 }
 
-test "short_loops refuses unwind preheaders and preserves escaping const_u64 operands" {
+test "a bounded loop behind a call that can unwind is written out, and an escaping constant stays one" {
     const t = std.testing;
     const a = t.allocator;
-    // 1. Preheader ending in `call; unwind(head, pad)` must be skipped.
+    // 1. The block before the loop ends in `call; unwind(head, pad)`. The second turn knows that it is the last.
     {
         var b = try ssa.SsaBuilder.init(a, "unwind_pre_short", &.{.u64}, .u64);
         defer b.deinit();
@@ -1316,8 +1314,11 @@ test "short_loops refuses unwind preheaders and preserves escaping const_u64 ope
         try b.ret(i);
         var f = try b.finish();
         defer f.deinit(a);
-        try t.expect(!try run(a, &f, null, a));
+        try t.expect(try run(a, &f, null, a));
         try ssa.validateFunc(a, &f, null);
+        _ = try cfg.simplify(a, &f, a, null);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(1, mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
     }
     // 2. Escaping header-defined `const_u64` used by `vshuf_u32x4` after unrolled bounded loop stays a constant.
     {
