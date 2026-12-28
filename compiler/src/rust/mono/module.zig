@@ -352,7 +352,8 @@ pub fn closed(queue: *Queue, starts: []const usize, edges: []const u32, names: [
 
 /// Why no module may call the C function that stands for `d`.
 fn foreign(queue: *Queue, d: Def) !?S {
-    const name = try queue.dispatch.symbol(queue, d) orelse try adapters.linkName(queue.q, d);
+    const name = try queue.dispatch.symbol(queue, d) orelse
+        adapters.normalize(queue.out.target, try adapters.linkName(queue.q, d));
     if (isGiven(name)) return null;
     // It keeps a function to call when a thread ends.
     if (mem.eql(u8, name, "pthread_key_create")) return "keeps something for the module";

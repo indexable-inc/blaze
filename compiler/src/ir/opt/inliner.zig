@@ -18,6 +18,9 @@ const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
+const devirt = @import("devirt.zig");
+const passes = @import("../passes.zig");
+const transfers = @import("transfers.zig");
 
 /// `operation` and `forward` name the only instruction that does something. Copies may stand around it.
 const Replacement = union(enum) { none, operation: u32, param: u8, forward: u32 };
@@ -545,7 +548,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
                 &caller_growth[id],
             );
             if (pick.sites.len == 0) continue;
-            try rewrite(a, tmp, view, id, pick.added, leaves, graphs, pick.sites, .borrowed);
+            try rewrite(a, tmp, view, id, pick.added, leaves, graphs, pick.sites, null, .borrowed);
             failed_compact.clear(id);
             changed = true;
         }
@@ -659,28 +662,124 @@ pub fn inlineActive(
     @memset(last_use, 0);
     const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(Graph, n_fns);
     var silent: ?Bitset = null;
-    for (0..n_fns) |i| {
-        const f = &module.functions.items[i];
-        if (work) |w| if (!w.active[i]) continue;
-        graphs[i] = .{ .refused = .never };
-        if (eligible.get(i)) continue;
-        // Straight-line leaves have already proved they contain no calls.
-        // Promote before classifying the remaining graphs, since a guard
-        // changes both the block count and the caller instruction IDs.
-        // What it takes away, `transfers` reads: a call with a pad is none of a known length.
-        const quieter = try dropPads(allocator, scratch, module, i, &silent);
-        const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize) +
-            if (@import("../passes.zig").runs(.transfers))
-                try @import("transfers.zig").run(allocator, module, i)
-            else
-                0;
-        if (Trace.get(module, i)) |t| try t.record(f, "devirt");
-        if (modified) |mask| {
-            mask[i] = promoted != 0 or quieter;
-            total += promoted;
+    if (team != null and !specialize and module.traces == null) {
+        const pre_jobs = try scratch.alloc(usize, n_fns);
+        var pre_n: usize = 0;
+        var any_unwind = false;
+        for (0..n_fns) |i| {
+            if (work) |w| if (!w.active[i]) continue;
+            graphs[i] = .{ .refused = .never };
+            if (eligible.get(i)) continue;
+            pre_jobs[pre_n] = i;
+            pre_n += 1;
+            if (!any_unwind and mem.findScalar(ssa.Op, module.functions.items[i].insts.items(.op), .unwind) != null) {
+                any_unwind = true;
+            }
         }
-        total += @intFromBool(quieter);
-        if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+        if (any_unwind) {
+            const set = try Bitset.init(scratch, n_fns);
+            for (module.functions.items, 0..) |*g, k| {
+                if (silentBody(module, g)) set.set(k);
+            }
+            silent = set;
+        }
+        if (pre_n >= ssa.jobs.team_min) {
+            // Read-only header snapshot so devirt/classify never race against concurrent
+            // struct assignments to other functions in `module.functions.items`.
+            const orig_funcs = try scratch.dupe(ssa.Function, module.functions.items);
+            const PreBatch = struct {
+                output: ssa.jobs.Output,
+                module: *Module,
+                orig_funcs: []const ssa.Function,
+                silent: ?Bitset,
+                modified: ?[]bool,
+                graphs: []Graph,
+                totals: []u32,
+                errors: []?anyerror,
+
+                fn run(self: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
+                    self.one(id, lane, core.allocator()) catch |err| {
+                        self.errors[lane] = err;
+                    };
+                }
+
+                fn one(self: *@This(), id: usize, lane: usize, tmp: Allocator) !void {
+                    const out_a = self.output.lane(lane);
+                    const f = &self.module.functions.items[id];
+                    var s_copy = self.silent;
+                    const quieter = try dropPads(out_a, tmp, self.module, id, &s_copy);
+                    const promoted = try devirt.promoteWith(out_a, self.module, id, self.orig_funcs, false) +
+                        if (passes.runs(.transfers))
+                            try transfers.run(out_a, self.module, id)
+                        else
+                            0;
+                    if (self.modified) |mask| {
+                        mask[id] = promoted != 0 or quieter;
+                        self.totals[lane] += promoted;
+                    }
+                    self.totals[lane] += @intFromBool(quieter);
+                    if (f.attrs.inlining != .never) self.graphs[id] = classify(f, id, self.orig_funcs);
+                }
+            };
+            const lanes = team.?.threadCount();
+            const totals = try scratch.alloc(u32, lanes);
+            @memset(totals, 0);
+            const pre_errors = try scratch.alloc(?anyerror, lanes);
+            @memset(pre_errors, null);
+            var pre_batch: PreBatch = .{
+                .output = .{ .child = allocator },
+                .module = module,
+                .orig_funcs = orig_funcs,
+                .silent = silent,
+                .modified = modified,
+                .graphs = graphs,
+                .totals = totals,
+                .errors = pre_errors,
+            };
+            try ssa.jobs.each(team, module, pre_jobs[0..pre_n], &pre_batch, PreBatch.run);
+            for (pre_errors) |failure| if (failure) |err| return err;
+            for (totals) |cnt| total += cnt;
+        } else {
+            for (pre_jobs[0..pre_n]) |i| {
+                const f = &module.functions.items[i];
+                const quieter = try dropPads(allocator, scratch, module, i, &silent);
+                const promoted = try devirt.promote(allocator, module, i, false) +
+                    if (passes.runs(.transfers))
+                        try transfers.run(allocator, module, i)
+                    else
+                        0;
+                if (modified) |mask| {
+                    mask[i] = promoted != 0 or quieter;
+                    total += promoted;
+                }
+                total += @intFromBool(quieter);
+                if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+            }
+        }
+    } else {
+        for (0..n_fns) |i| {
+            const f = &module.functions.items[i];
+            if (work) |w| if (!w.active[i]) continue;
+            graphs[i] = .{ .refused = .never };
+            if (eligible.get(i)) continue;
+            // Straight-line leaves have already proved they contain no calls.
+            // Promote before classifying the remaining graphs, since a guard
+            // changes both the block count and the caller instruction IDs.
+            // What it takes away, `transfers` reads: a call with a pad is none of a known length.
+            const quieter = try dropPads(allocator, scratch, module, i, &silent);
+            const promoted = try devirt.promote(allocator, module, i, specialize) +
+                if (passes.runs(.transfers))
+                    try transfers.run(allocator, module, i)
+                else
+                    0;
+            if (Trace.get(module, i)) |t| try t.record(f, "devirt");
+            if (modified) |mask| {
+                mask[i] = promoted != 0 or quieter;
+                total += promoted;
+            }
+            total += @intFromBool(quieter);
+            if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+        }
     }
     const order = try CallOrder.init(scratch, module.functions.items, measured);
     var budget = @max(4 * 4096, order.size * choices.limits.program / 100);
@@ -699,6 +798,8 @@ pub fn inlineActive(
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
     const selections = try scratch.alloc([]const u32, jobs.len);
+    const callee_snaps = try scratch.alloc([]const ssa.Function, jobs.len);
+    const referenced = try Bitset.init(scratch, if (team != null) n_fns else 0);
     const Sites = struct { caller: u32 = ssa.NONE, count: u16 = 0 };
     const sites = try scratch.alloc(Sites, n_fns);
     @memset(sites, .{});
@@ -708,8 +809,15 @@ pub fn inlineActive(
         const id = order.at(rank);
         if (work) |w| if (!w.active[id]) continue;
         if (eligible.get(id)) continue;
+        if (module.functions.items[id].insts.len > tiny_caller_limit) continue;
+        // Clone before in-place specialization (`variants.redirect`) or rewriting if an earlier
+        // deferred job snapshotted this function's columns as a callee.
+        if (specialize and team != null and referenced.get(id)) {
+            const cloned = try module.functions.items[id].clone(allocator);
+            module.functions.items[id] = cloned;
+            referenced.clear(id);
+        }
         const insts = module.functions.items[id].insts;
-        if (insts.len > tiny_caller_limit) continue;
         var stable = true;
         var added: usize = 0;
         var available: usize = choices.limits.caller;
@@ -878,19 +986,28 @@ pub fn inlineActive(
             w.program_remaining = budget;
         }
         // Only defer callers that cannot themselves be read by a later
-        // inline or specialization. Graphs with calls may change before
-        // dispatch, so consume those immediately in the same order.
+        // inline or specialization. Snapshot selected callees' headers so a later
+        // serial rewrite of a referenced callee clones (.borrowed) instead of mutating
+        // columns read by parallel workers.
         if (team != null and
-            stable and
+            (stable or module.traces == null) and
             graphs[id].refused != null and
             (!specialize or last_use[id] <= rank or caller.blocks.items.len > 16))
         {
+            const snaps = try scratch.alloc(ssa.Function, selected.items.len);
+            for (selected.items, snaps) |site, *dst| {
+                const target = insts.items(.aux)[site];
+                dst.* = module.functions.items[target];
+                referenced.set(target);
+            }
             jobs[n] = id;
             growth[id] = added;
             selections[id] = selected.items;
+            callee_snaps[id] = snaps;
             n += 1;
         } else {
-            try rewrite(allocator, scratch, module, id, added, eligible, graphs, selected.items, .owned);
+            const own: Ownership = if (team != null and referenced.get(id)) .borrowed else .owned;
+            try rewrite(allocator, scratch, module, id, added, eligible, graphs, selected.items, null, own);
             // Another caller must not read what is known of the body before.
             graphs[id].refused = .budget;
         }
@@ -905,6 +1022,7 @@ pub fn inlineActive(
             .module = module,
             .growth = growth,
             .selections = selections,
+            .callee_snaps = callee_snaps,
             .eligible = eligible,
             .graphs = graphs,
             .errors = errors,
@@ -915,6 +1033,7 @@ pub fn inlineActive(
     return total;
 }
 
+const Ownership = enum { owned, borrowed };
 const pool = @import("../../fast/work_pool.zig");
 const driver = @import("driver.zig");
 const Batch = struct {
@@ -922,13 +1041,14 @@ const Batch = struct {
     module: *Module,
     growth: []const usize,
     selections: []const []const u32,
+    callee_snaps: []const []const ssa.Function,
     eligible: Bitset,
     graphs: []const Graph,
     errors: []?anyerror,
 
     fn run(self: *Batch, id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
         rewrite(
-            self.output.allocator(),
+            self.output.lane(lane),
             core.allocator(),
             self.module,
             id,
@@ -936,6 +1056,7 @@ const Batch = struct {
             self.eligible,
             self.graphs,
             self.selections[id],
+            self.callee_snaps[id],
             .owned,
         ) catch |err| {
             self.errors[lane] = err;
@@ -1142,7 +1263,7 @@ pub fn splice(
     const none = try Bitset.init(scratch, both.len);
     const graphs = try scratch.alloc(Graph, both.len);
     @memset(graphs, .{});
-    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, wide, .owned);
+    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, wide, null, .owned);
     f.* = both[0];
 }
 
@@ -1155,7 +1276,8 @@ fn rewrite(
     eligible: Bitset,
     graphs: []const Graph,
     selected: ?[]const u32,
-    ownership: enum { owned, borrowed },
+    callee_snaps: ?[]const ssa.Function,
+    ownership: Ownership,
 ) !void {
     const caller = &module.functions.items[id];
     var plan = Plan{ .a = scratch, .base = caller.insts.len };
@@ -1195,7 +1317,7 @@ fn rewrite(
             }
             cursor += 1;
             const target = caller.insts.items(.aux)[i];
-            const f = &module.functions.items[target];
+            const f = if (callee_snaps) |snaps| &snaps[cursor - 1] else &module.functions.items[target];
             const pad: ?BlockId = if (caller.unwinds(i)) caller.insts.items(.rhs)[i + 1] else null;
             const body: ssa.Function = if (pad) |p|
                 try landing.within(
@@ -2533,7 +2655,7 @@ test "a wrapper of a callback goes into its callers, and a known callback become
     try testing.expectEqual(1, why.direct);
     try testing.expect(why.refused == null);
     try testing.expectEqual(2, try inlineSmallFunctions(a, &m, 32));
-    try testing.expectEqual(1, try @import("devirt.zig").promote(a, &m, id, false));
+    try testing.expectEqual(1, try devirt.promote(a, &m, id, false));
     const caller = &m.functions.items[id];
     try testing.expectEqual(1, mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
     try testing.expectEqual(1, mem.countScalar(ssa.Op, caller.insts.items(.op), .call_indirect));

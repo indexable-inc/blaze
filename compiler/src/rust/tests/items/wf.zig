@@ -860,7 +860,6 @@ test "rust.items a convention has a name that Rust knows and a system that has i
     });
 }
 
-// Every row was run through rustc.
 test "rust.items an auto trait says nothing about the size of its type" {
     const more =
         "auto trait Au{} trait N{} struct M<T:MetaSized>(*const T); unsafe extern \"C\"{type E;} impl Au for E{} ";
@@ -868,18 +867,15 @@ test "rust.items an auto trait says nothing about the size of its type" {
         .{ more ++ "struct S<T:N+PointeeSized>(M<T>);", null },
         .{ more ++ "struct S<T:Au+PointeeSized>(M<T>);", "E0277" },
         .{ more ++ "struct S<T:Au+?Sized>(M<T>);", null },
-        // An alias is no auto trait, whatever it stands for.
         .{ more ++ "trait Al=Au; struct S<T:Al+PointeeSized>(M<T>);", null },
         .{ more ++ "trait Al=; struct S<T:Al+PointeeSized>(M<T>);", null },
         .{ more ++ "trait Al=Au+PointeeSized; struct S<T:Al+PointeeSized>(M<T>);", "E0277" },
-        // An auto trait can be asked of a type that has no size at all.
         .{ more ++ "trait K{type X:Au+PointeeSized;} impl K for u8{type X=E;}", null },
-        // An impl of any other trait is asked for the size.
         .{ more ++ "impl N for E{}", "E0277" },
         .{ more ++ "impl<T:PointeeSized> N for T{}", "E0277" },
+        .{ more ++ "trait P:PointeeSized{} impl<T:PointeeSized> P for T{}", null },
         .{ more ++ "impl<T:?Sized> N for T{}", null },
         .{ more ++ "trait S:Au{} impl S for E{}", "E0277" },
-        // Only a bound behind the colon takes the default away.
         .{ more ++ "trait S where Self:PointeeSized{} impl S for E{}", "E0277" },
         .{ more ++ "trait Al=Au where Self:PointeeSized; struct S<T:Al+PointeeSized>(M<T>);", null },
         .{ more ++ "trait S:Au+PointeeSized{} impl S for E{}", null },

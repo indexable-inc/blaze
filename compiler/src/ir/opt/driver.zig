@@ -12,6 +12,7 @@ const Before = @import("honest.zig").Before;
 const inlineActive = @import("inliner.zig").inlineActive;
 const heap = std.heap;
 const mem = std.mem;
+const effects = @import("effects.zig");
 /// Specialized functions and at most one shared byte comparison.
 pub const max_clones = @import("specialize.zig").max_clones + 1;
 const choices = @import("choices.zig");
@@ -20,12 +21,23 @@ const OptStats = pipeline.OptStats;
 /// Whoever keeps optimized functions from one build to the next. What it gives for a function has to be what the
 /// passes would make of it, so its key has all that they read: the body, the facts on its callees and `layout`.
 pub const Kept = struct {
+    pub const Stage = union(enum) { round: usize, final };
+
     context: *anyopaque,
     calls: *const struct {
         /// Before the workers of a round start.
-        open: *const fn (*anyopaque, round: usize, *const Module, ssa.CalleeFacts, layout: bool) anyerror!void,
+        open: *const fn (
+            *anyopaque,
+            stage: Stage,
+            *const Module,
+            ssa.CalleeFacts,
+            []const u64,
+            layout: bool,
+            settled: ?[]const bool,
+            team: ?*ssa.jobs.Team,
+        ) anyerror!void,
         /// From any worker, once for each function. True if `f` now is the result.
-        take: *const fn (*anyopaque, Allocator, function: usize, f: *Function) anyerror!bool,
+        take: *const fn (*anyopaque, Allocator, Allocator, function: usize, f: *Function) anyerror!bool,
         /// After the last worker, unless one failed.
         close: *const fn (*anyopaque, *const Module) anyerror!void,
     },
@@ -44,7 +56,7 @@ pub const OptimizeOptions = struct {
 
 const Round = struct {
     kept: ?Kept = null,
-    round: usize = 0,
+    stage: Kept.Stage = .{ .round = 0 },
     layout: bool = false,
     borrowed: bool = false,
     /// Nothing looks at a division after this round.
@@ -52,6 +64,8 @@ const Round = struct {
     vectors: bool = true,
     /// An earlier round left these functions as they are, and only their loops have to be looked at.
     settled: ?[]const bool = null,
+    effects_cache: ?*effects.Cache = null,
+    effects_dirty: ?[]bool = null,
 };
 
 const Goal = enum { dev, release, compact };
@@ -68,6 +82,7 @@ fn each(
     const Batch = struct {
         module: *Module,
         callees: ssa.CalleeFacts,
+        callee_counts: []const u64,
         output: ssa.jobs.Output,
         stats: []OptStats,
         failed: ssa.jobs.First(anyerror),
@@ -80,9 +95,11 @@ fn each(
 
         fn function(self: *@This(), i: usize, lane: usize, scratch: *ssa.jobs.Scratch) !void {
             const f = &self.module.functions.items[i];
-            const output = self.output.allocator();
+            const output = self.output.lane(lane);
             const trace = Trace.at(self.module.traces, i);
-            if (self.round.kept) |kept| if (try kept.calls.take(kept.context, output, i, f)) return;
+            if (self.round.kept) |kept| {
+                if (try kept.calls.take(kept.context, output, scratch.allocator(), i, f)) return;
+            }
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
             if (self.round.borrowed) f.* = try f.clone(output);
             const level = if (goal == .dev) .dev else .release;
@@ -98,6 +115,7 @@ fn each(
                     .vectors = self.round.vectors,
                     .settled = if (self.round.settled) |s| s[i] else false,
                     .module = self.module,
+                    .callee_counts = self.callee_counts,
                 },
                 trace,
             ));
@@ -108,6 +126,7 @@ fn each(
     var n: usize = 0;
     for (module.functions.items, 0..) |*f, i| {
         if (modified) |mask| if (!mask[i]) continue;
+        if (f.absent()) continue;
         // A constant or a call of nothing cannot get smaller.
         if (goal == .compact and f.insts.len < 5) continue;
         if (choices.sleeps(i)) continue;
@@ -124,12 +143,39 @@ fn each(
     // Before any worker replaces a function.
     const callees: ssa.CalleeFacts = if (goal == .compact)
         &.{}
-    else
-        try @import("effects.zig").infer(arena.allocator(), module);
-    if (round.kept) |kept| try kept.calls.open(kept.context, round.round, module, callees, round.layout);
+    else if (round.effects_cache) |ec| blk: {
+        const res = try ec.refresh(module, round.effects_dirty, team);
+        if (round.effects_dirty) |ed| @memset(ed[0..@min(ed.len, module.functions.items.len)], false);
+        break :blk res;
+    } else try effects.infer(arena.allocator(), module);
+    var any_profile = false;
+    if (goal != .compact) {
+        for (module.functions.items) |*f| {
+            if (f.profile_count != 0) {
+                any_profile = true;
+                break;
+            }
+        }
+    }
+    const callee_counts: []const u64 = if (any_profile) blk: {
+        const counts = try arena.allocator().alloc(u64, module.functions.items.len);
+        for (module.functions.items, counts) |*f, *slot| slot.* = f.profile_count;
+        break :blk counts;
+    } else &.{};
+    if (round.kept) |kept| try kept.calls.open(
+        kept.context,
+        round.stage,
+        module,
+        callees,
+        callee_counts,
+        round.layout,
+        round.settled,
+        team,
+    );
     var batch: Batch = .{
         .module = module,
         .callees = callees,
+        .callee_counts = callee_counts,
         .output = .{ .child = allocator },
         .stats = stats,
         .failed = try .init(arena.allocator(), workers),
@@ -137,6 +183,13 @@ fn each(
     };
     try ssa.jobs.each(workers, module, order[0..n], &batch, Batch.run);
     try batch.failed.check();
+    if (round.effects_dirty) |ed| {
+        for (order[0..n]) |i| {
+            if (i < ed.len) {
+                ed[i] = true;
+            }
+        }
+    }
     if (round.kept) |kept| try kept.calls.close(kept.context, module);
     var total: OptStats = .{};
     for (stats) |s| total.merge(s);
@@ -192,6 +245,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     const team = if (lease) |owned| owned.pool else null;
     const Work = @import("call_graph.zig").Work;
     var work: ?Work = null;
+    var effects_cache = effects.Cache.init();
+    defer effects_cache.deinit();
+    const effects_dirty = try scratch.alloc(bool, changes.len);
+    @memset(effects_dirty, true);
     var round: usize = 0;
     while (true) : (round += 1) {
         const funcs = module.functions.items;
@@ -207,20 +264,25 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         }
         total.merge(try each(.release, allocator, module, modified, team, .{
             .kept = opts.kept,
-            .round = round,
+            .stage = .{ .round = round },
             .layout = opts.hot_cold_layout,
             .borrowed = round == 0 and opts.borrowed,
             .last = false,
             .vectors = opts.vectors,
+            .effects_cache = &effects_cache,
+            .effects_dirty = effects_dirty,
         }));
         const peval_mod = try scratch.alloc(bool, funcs.len);
         @memcpy(peval_mod, modified);
         const peval_hits = if (runs(.evaluation))
-            try @import("peval.zig").runModule(allocator, module, peval_mod)
+            try @import("peval.zig").runModuleWithTeam(allocator, module, peval_mod, team)
         else
             0;
         if (peval_hits != 0) {
-            for (modified, peval_mod) |*m, p| m.* = m.* or p;
+            for (modified, peval_mod, 0..) |*m, p, i| {
+                m.* = m.* or p;
+                if (p) effects_dirty[i] = true;
+            }
         }
         if (work) |*w| {
             try w.refresh(scratch, funcs, modified, round == 1);
@@ -232,6 +294,11 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             try inlineActive(allocator, module, choices.limits.leaf, modified, round == 0, team, &work.?)
         else
             0;
+        for (modified, 0..) |m, i| {
+            if (m) {
+                effects_dirty[i] = true;
+            }
+        }
         if (peval_hits != 0) {
             for (modified[0..peval_mod.len], peval_mod) |*m, p| m.* = m.* or p;
         }
@@ -240,39 +307,155 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         // rewrites consume caller fuel, remove pads or resolve indirect edges.
         if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
+        @memset(effects_dirty[before..module.functions.items.len], true);
     }
-    if (runs(.tail_cycles)) try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
+    // Inlining leaves most callees unreachable; drop them before post-inlining passes and final cleanup.
+    try @import("reach.zig").run(allocator, module, .functions);
+    std.debug.assert(module.functions.items.len <= changes.len);
+    for (module.functions.items, 0..) |*f, i| {
+        if (f.absent()) {
+            changes[i] = false;
+            if (effects_cache.initialized and i < effects_cache.facts.items.len) {
+                const prev = effects_cache.facts.items[i];
+                if (effects_cache.callees.items[i].len != 0 or
+                    prev.pure or prev.readonly or prev.writes_only_arg0 or prev.nounwind or prev.removable or
+                    prev.lent != 0 or prev.unwritten != 0)
+                {
+                    effects_dirty[i] = true;
+                }
+            }
+        }
+    }
+    if (runs(.tail_cycles)) {
+        try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
+        for (changes[0..module.functions.items.len], 0..) |c, i| {
+            if (c) {
+                effects_dirty[i] = true;
+            }
+        }
+    }
     try Trace.capture(module, "tail-cycle");
-    if (opts.vectors and runs(.transfers)) try @import("transfers.zig").comparisons(allocator, module, changes);
+    if (opts.vectors and runs(.transfers)) {
+        const before_cmp = module.functions.items.len;
+        try @import("transfers.zig").comparisons(allocator, module, changes);
+        for (changes[0..module.functions.items.len], 0..) |c, i| {
+            if (c) {
+                effects_dirty[i] = true;
+            }
+        }
+        if (module.functions.items.len > before_cmp) {
+            @memset(effects_dirty[before_cmp..module.functions.items.len], true);
+        }
+    }
     try Trace.capture(module, "comparisons");
+    if (runs(.internal_abi)) {
+        _ = try @import("internal_abi.zig").runWith(
+            allocator,
+            scratch,
+            module,
+            changes[0..module.functions.items.len],
+            &effects_cache,
+            effects_dirty,
+            team,
+        );
+    }
+    try Trace.capture(module, "internal-abi");
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
     // now. What stands for a division comes last, when no pass wants to read the division any more.
-    const settled = try scratch.alloc(bool, module.functions.items.len);
+    const n_final = module.functions.items.len;
+    const settled = try scratch.alloc(bool, n_final);
     @memset(settled, false);
-    var copies: @import("short_copies.zig") = .{};
+    const short_copy_cand = try scratch.alloc(bool, n_final);
+    @memset(short_copy_cand, false);
+    const live_ids = try scratch.alloc(usize, n_final);
+    var live_n: usize = 0;
     for (module.functions.items, 0..) |*f, i| {
-        const forgot = pipeline.forget(f, .words);
+        if (!f.absent()) {
+            live_ids[live_n] = i;
+            live_n += 1;
+        }
+    }
+    const post_workers = if (live_n < ssa.jobs.team_min) null else team;
+    const PostBatch = struct {
+        module: *Module,
+        output: ssa.jobs.Output,
+        changes: []bool,
+        effects_dirty: []bool,
+        settled: []bool,
+        short_copy_cand: []bool,
+        vectors: bool,
+        failed: ssa.jobs.First(anyerror),
+
+        fn run(self: *@This(), i: usize, lane: usize, core: *ssa.jobs.Scratch) void {
+            if (self.failed.skips(i)) return;
+            self.one(i, lane, core.allocator()) catch |err| self.failed.put(lane, i, err);
+        }
+
+        fn one(self: *@This(), i: usize, lane: usize, tmp: Allocator) !void {
+            const out_a = self.output.lane(lane);
+            const f = &self.module.functions.items[i];
+            const forgot = pipeline.forget(f, .words);
+            const claimed: Before = .of(f);
+            const trusted = runs(.proofs) and try cfg.trust(out_a, f);
+            try claimed.check(f, "proofs", trusted);
+            // A caller that has the bytes as values wants to see them read one by one, so not before everything is
+            // inlined.
+            const apart: Before = .of(f);
+            const gathered = runs(.gather) and try @import("gather.zig").run(out_a, f, tmp);
+            try apart.check(f, "gather", gathered);
+            if (runs(.short_copies) and @import("short_copies.zig").hasCandidate(self.module, i)) {
+                self.short_copy_cand[i] = true;
+            }
+            if (forgot or trusted or gathered) self.effects_dirty[i] = true;
+            const divides = mem.findAny(
+                ssa.Op,
+                f.insts.items(.op),
+                &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
+            ) != null;
+            if (forgot or trusted or gathered or divides or pipeline.hasBorrows(f)) self.changes[i] = true;
+            if (self.vectors and
+                !self.changes[i] and
+                !self.short_copy_cand[i] and
+                (@import("loop_lanes.zig").candidate(f) or
+                    @import("loop_unroll.zig").candidate(f) or
+                    @import("slp.zig").candidate(f)))
+            {
+                self.changes[i] = true;
+                self.settled[i] = true;
+            }
+        }
+    };
+    var post_batch: PostBatch = .{
+        .module = module,
+        .output = .{ .child = allocator },
+        .changes = changes,
+        .effects_dirty = effects_dirty,
+        .settled = settled,
+        .short_copy_cand = short_copy_cand,
+        .vectors = opts.vectors,
+        .failed = try .init(scratch, post_workers),
+    };
+    try ssa.jobs.each(post_workers, module, live_ids[0..live_n], &post_batch, PostBatch.run);
+    try post_batch.failed.check();
+    // Apply short_copies serially in deterministic function order (it may append to module.rodata/extern_syms).
+    var copies: @import("short_copies.zig") = .{};
+    for (live_ids[0..live_n]) |i| {
+        if (!short_copy_cand[i]) continue;
+        const f = &module.functions.items[i];
         var local = heap.ArenaAllocator.init(heap.smp_allocator);
         defer local.deinit();
-        const claimed: Before = .of(f);
-        const trusted = runs(.proofs) and try cfg.trust(allocator, f);
-        try claimed.check(f, "proofs", trusted);
-        // A caller that has the bytes as values wants to see them read one by one, so not before everything is inlined.
-        const apart: Before = .of(f);
-        const gathered = runs(.gather) and try @import("gather.zig").run(allocator, f, local.allocator());
-        try apart.check(f, "gather", gathered);
         const called: Before = .of(f);
-        const written = runs(.short_copies) and try copies.run(allocator, module, i, local.allocator());
+        const written = try copies.run(allocator, module, i, local.allocator());
         try called.check(f, "short_copies", written);
-        const divides = mem.findAny(
-            ssa.Op,
-            f.insts.items(.op),
-            &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
-        ) != null;
-        if (forgot or trusted or gathered or written or divides or pipeline.hasBorrows(f)) changes[i] = true;
-        if (opts.vectors and
+        if (written) {
+            effects_dirty[i] = true;
+            changes[i] = true;
+            settled[i] = false;
+        } else if (opts.vectors and
             !changes[i] and
-            (@import("loop_lanes.zig").candidate(f) or @import("loop_unroll.zig").candidate(f)))
+            (@import("loop_lanes.zig").candidate(f) or
+                @import("loop_unroll.zig").candidate(f) or
+                @import("slp.zig").candidate(f)))
         {
             changes[i] = true;
             settled[i] = true;
@@ -281,9 +464,13 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     const again = mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
     if (pending == null and again) {
         total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{
+            .kept = opts.kept,
+            .stage = .final,
             .settled = settled,
             .layout = opts.hot_cold_layout,
             .vectors = opts.vectors,
+            .effects_cache = &effects_cache,
+            .effects_dirty = effects_dirty,
         }));
     }
     return total;

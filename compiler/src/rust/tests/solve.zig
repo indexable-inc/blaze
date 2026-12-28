@@ -2034,6 +2034,44 @@ test "rust.items `?Sized + PointeeSized` asks for no metadata, and an impl's tra
     try t.end();
 }
 
+const size_traits =
+    \\#[lang="pointee_sized"] trait PointeeSized {}
+    \\#[lang="meta_sized"] trait MetaSized: PointeeSized {}
+    \\#[lang="sized"] trait Sized: MetaSized {}
+;
+
+test "rust.body a trait alias supplies and requires its own size bound" {
+    var t: Table = .{ .after = size_traits ++
+        \\auto trait Au {}
+        \\trait Al = Au;
+        \\trait Empty = ;
+        \\trait Weak = Au + PointeeSized;
+        \\fn meta<T: MetaSized>() {}
+        \\fn alias<T: Al + PointeeSized>() {}
+        \\fn empty<T: Empty + PointeeSized>() {}
+        \\fn weak<T: Weak + PointeeSized>() {}
+    };
+    t.row("fn f<T:Al+PointeeSized>() { meta::<T>(); }", null);
+    t.row("fn f<T:Empty+PointeeSized>() { meta::<T>(); }", null);
+    t.row("fn f<T:Weak+PointeeSized>() { meta::<T>(); }", .unsatisfied_bound);
+    t.row("fn f<T:Au+PointeeSized>() { alias::<T>(); }", .unsatisfied_bound);
+    t.row("fn f<T:PointeeSized>() { empty::<T>(); }", .unsatisfied_bound);
+    t.row("fn f<T:Au+PointeeSized>() { weak::<T>(); }", null);
+    t.row("fn f<T:Au+MetaSized>() { alias::<T>(); empty::<T>(); }", null);
+    try t.end();
+}
+
+test "rust.items an impl reports each missing supertrait once" {
+    inline for (.{
+        "trait N {} trait S: N {}",
+        "trait N<'a> {} trait S: for<'a> N<'a> {}",
+    }) |traits| {
+        const code = try items(size_traits ++ "unsafe extern \"C\" { type E; }" ++ traits ++ "impl S for E {}");
+        try testing.expectEqualStrings("E0277", code orelse return error.ExpectedRejection);
+        try testing.expectEqual(2, mem.count(u8, said.items, "E0277"));
+    }
+}
+
 test "rust.body `[x; _]` takes its length from where it goes" {
     var t: Table = .{
         .after = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} struct U{p:[u8;4]} enum Op<T>{N,S(T)}",

@@ -351,9 +351,12 @@ pub fn refusal(a: A, r: *Reader, form: *const Form) !?Why {
     return null;
 }
 
-/// What a sum over the turns grows by in one.
+/// What a reduction over the turns updates in one.
 const Growth = struct {
     phi: Id,
+    kind: loop_form.Carried.Kind = .add,
+    /// Lane width in bits for non-add vector reductions (`8`, `16`, `32`, `64`).
+    width: u32 = 64,
     /// Known before the loop, and the same in each turn.
     fixed: Sum,
     /// What a turn computes, and how often it counts.
@@ -362,7 +365,7 @@ const Growth = struct {
     most: u128,
     /// A question about the sum looks at so many of its lowest bits. Zero without a question.
     asked: u32 = 0,
-    /// So many vectors of two words hold what the groups have added. Zero where each group adds to the sum itself.
+    /// So many vectors hold what the groups have accumulated. Zero where each group updates the scalar sum directly.
     vectors: u32 = 0,
 
     fn bound(g: Growth, turns: u32) u128 {
@@ -464,13 +467,19 @@ pub const Draft = struct {
         const inner = d.latch() orelse return keep(.shape);
         var growths: ArrayList(Growth) = .empty;
         for (form.carried) |c| {
-            if (c.kind != .add or c.running or c.sometimes or d.f.insts.items(.ty)[c.phi] != .u64) {
+            if (c.running or c.sometimes or d.f.insts.items(.ty)[c.phi] != .u64) {
                 return keep(.carried);
             }
             const next = for (f.phiArgsOf(c.phi)) |arg| {
                 if (arg.block == inner) break arg.value;
             } else return keep(.carried);
-            try growths.append(d.a, try d.growth(c.phi, next));
+            const g = switch (c.kind) {
+                .add => try d.growth(c.phi, next),
+                .bit_xor, .bit_or, .bit_and => try d.bitwiseGrowth(c.phi, c.kind, next),
+                .least, .most => try d.extremeGrowth(c.phi, c.kind, next),
+                else => return keep(.carried),
+            };
+            try growths.append(d.a, g);
         }
         d.growths = growths.items;
         for (form.exits) |e| {
@@ -504,6 +513,16 @@ pub const Draft = struct {
         const parts: u32 = if (wide == least) 4 else if (wide == 2 * least) 2 else 1;
         d.most = d.lanes() * parts;
         for (d.growths) |*g| {
+            if (g.kind != .add) {
+                if (g.asked != 0) return keep(.exit);
+                var w: u32 = d.least;
+                for (g.terms) |t| w = @max(w, d.bits(t.value));
+                if ((g.kind == .least or g.kind == .most) and w > 32) return keep(.no_such_lanes);
+                g.width = w;
+                const cap: u32 = if (g.kind == .least or g.kind == .most) 2 else most_at_once;
+                g.vectors = @min(cap, d.most * w / 128);
+                continue;
+            }
             const small = smallEnd(if (g.asked == 0) 64 else g.asked);
             if (g.asked != 0 and g.most *| d.most >= small) return keep(.exit);
             // A sum that nobody asks about is added up behind the groups.
@@ -516,15 +535,20 @@ pub const Draft = struct {
             }
             g.vectors = @min(most_at_once, d.most / 2);
         }
-        // When the loaded words go straight into a sum there are no other vectors
+        // When the loaded words go straight into a reduction there are no other vectors
         // to keep live. Reuse the accumulators for four loads each before the next
         // test of the counter. The tail still uses one register at a time.
         if (d.growths.len == 1 and form.accesses.len == 1) {
             const g = d.growths[0];
-            if (g.vectors != 0 and g.terms[0].value == form.accesses[0].inst) {
+            if (g.vectors != 0 and g.terms.len == 1 and g.terms[0].value == form.accesses[0].inst) {
                 assert(g.asked == 0);
-                assert(d.least == 64);
-                d.most = d.lanes() * g.vectors * 4;
+                if (g.kind == .add) {
+                    assert(d.least == 64);
+                    d.most = d.lanes() * g.vectors * 4;
+                } else if (g.kind == .bit_xor or g.kind == .bit_or or g.kind == .bit_and) {
+                    assert(g.width == d.least);
+                    d.most = d.lanes() * g.vectors * 4;
+                }
             }
         }
     }
@@ -564,6 +588,78 @@ pub const Draft = struct {
         if (!own) return keep(.carried);
         g.terms = terms.items;
         return g;
+    }
+
+    fn usesPhi(d: *const Draft, phi_id: Id, v: Id, left: u8) bool {
+        if (v == phi_id) return true;
+        if (v >= d.f.insts.len or !d.form.has(d.r.store.home[v])) return false;
+        if (left == 0) return true;
+        const x = d.f.insts.get(v);
+        if (x.op == .phi) return false;
+        var it = d.f.operands(v);
+        while (it.next()) |use| {
+            if (d.usesPhi(phi_id, use.value, left - 1)) return true;
+        }
+        return false;
+    }
+
+    fn peelWord(d: *const Draft, raw: Id) Id {
+        var v = raw;
+        for (0..8) |_| {
+            if (v >= d.f.insts.len) break;
+            const x = d.f.insts.get(v);
+            if (x.op == .copy or (x.op == .reinterpret and d.word_(x.lhs))) {
+                v = x.lhs;
+                continue;
+            }
+            break;
+        }
+        return v;
+    }
+
+    fn bitwiseGrowth(d: *Draft, phi_id: Id, kind: loop_form.Carried.Kind, next: Id) Error!Growth {
+        const want: ssa.Op = switch (kind) {
+            .bit_xor => .bit_xor,
+            .bit_or => .bit_or,
+            .bit_and => .bit_and,
+            else => unreachable,
+        };
+        var terms: ArrayList(loop_form.Part) = .empty;
+        var cur = d.peelWord(next);
+        var hops: u8 = 0;
+        while (cur != phi_id) : (hops += 1) {
+            if (hops >= 6 or !d.form.has(d.r.store.home[cur])) return keep(.carried);
+            const x = d.f.insts.get(cur);
+            if (x.op != want or x.ty != .u64) return keep(.carried);
+            const l_uses = d.usesPhi(phi_id, x.lhs, 16);
+            const r_uses = d.usesPhi(phi_id, x.rhs, 16);
+            if (l_uses == r_uses) return keep(.carried);
+            const term = if (l_uses) x.rhs else x.lhs;
+            if (!d.word_(term)) return keep(.carried);
+            try terms.append(d.a, .{ .value = term, .times = 1 });
+            cur = d.peelWord(if (l_uses) x.lhs else x.rhs);
+        }
+        if (terms.items.len == 0) return keep(.carried);
+        return .{ .phi = phi_id, .kind = kind, .fixed = .constant(0), .terms = terms.items, .most = 0 };
+    }
+
+    fn extremeGrowth(d: *Draft, phi_id: Id, kind: loop_form.Carried.Kind, next: Id) Error!Growth {
+        const cur = d.peelWord(next);
+        if (!d.form.has(d.r.store.home[cur])) return keep(.carried);
+        const sel = d.f.insts.get(cur);
+        if (sel.op != .select or sel.ty != .u64) return keep(.carried);
+        if (sel.rhs != phi_id and sel.aux != phi_id) return keep(.carried);
+        const other = if (sel.rhs == phi_id) sel.aux else sel.rhs;
+        if (other == phi_id or !d.word_(other) or d.usesPhi(phi_id, other, 16)) return keep(.carried);
+        const cmp = d.f.insts.get(sel.lhs);
+        if (cmp.op != .cmp_ult and cmp.op != .cmp_ule) return keep(.carried);
+        const matches = if (kind == .least)
+            cmp.lhs == sel.rhs and cmp.rhs == sel.aux
+        else
+            cmp.lhs == sel.aux and cmp.rhs == sel.rhs;
+        if (!matches) return keep(.carried);
+        const terms = try d.a.dupe(loop_form.Part, &.{.{ .value = other, .times = 1 }});
+        return .{ .phi = phi_id, .kind = kind, .fixed = .constant(0), .terms = terms, .most = 0 };
     }
 
     /// Whether the answer is that the loop goes on, as long as each sum is below its `smallEnd` when a group begins and
@@ -620,7 +716,7 @@ pub const Draft = struct {
         var all: Sum = .constant(s.at);
         next: for (s.list()) |p| {
             for (d.growths) |*g| {
-                if (g.phi == p.value) {
+                if (g.phi == p.value and g.kind == .add) {
                     // One question for all that ask.
                     if (g.asked != 0 and g.asked != width) return null;
                     g.asked = width;
@@ -959,7 +1055,13 @@ pub const Draft = struct {
     };
 
     fn sumType(g: Growth) ssa.IrType {
-        return if (g.vectors == 0) .u64 else .u64x2;
+        if (g.vectors == 0) return .u64;
+        return switch (g.width) {
+            8 => .u8x16,
+            16 => .u16x8,
+            32 => .u32x4,
+            else => .u64x2,
+        };
     }
 
     fn meeting(d: *Draft) Error!State {
@@ -982,7 +1084,16 @@ pub const Draft = struct {
         const sums = try d.a.alloc([]const Id, d.growths.len);
         for (d.growths, sums) |g, *s| {
             const all = try d.a.alloc(Id, @max(1, g.vectors));
-            @memset(all, if (g.vectors == 0) d.start(g.phi) else try d.every(0, 64));
+            const init_vec = if (g.vectors == 0)
+                d.start(g.phi)
+            else switch (g.kind) {
+                .bit_and => try d.every(full, 64),
+                // Unsigned min/max accumulators stay in sign-flipped (signed) domain inside the loop.
+                .least => try d.every((@as(u64, 1) << @intCast(g.width - 1)) - 1, g.width),
+                .most => try d.every(@as(u64, 1) << @intCast(g.width - 1), g.width),
+                else => try d.every(0, 64),
+            };
+            @memset(all, init_vec);
             s.* = all;
         }
         var state: State = .{ .turn = try d.word(0), .sums = sums };
@@ -1060,10 +1171,38 @@ pub const Draft = struct {
         for (d.starts.items, values) |*s, *value| {
             value.* = for (d.growths, done.sums) |g, sum| {
                 if (g.phi != s.phi) continue;
-                if (g.vectors == 0) break sum[0];
-                const added = try d.binary(.mul, try d.whole(sum, 64), try d.word(g.terms[0].times));
-                const fixed = try d.binary(.mul, done.turn, try d.sumAt(g.fixed));
-                break try d.binary(.add, s.value, try d.binary(.add, fixed, added));
+                switch (g.kind) {
+                    .add => {
+                        if (g.vectors == 0) break sum[0];
+                        const added = try d.binary(.mul, try d.whole(sum, 64), try d.word(g.terms[0].times));
+                        const fixed = try d.binary(.mul, done.turn, try d.sumAt(g.fixed));
+                        break try d.binary(.add, s.value, try d.binary(.add, fixed, added));
+                    },
+                    .bit_xor, .bit_or, .bit_and => {
+                        const reduced = try d.reduceBitwise(g.kind, g.width, sum);
+                        const op: ssa.Op = switch (g.kind) {
+                            .bit_xor => .bit_xor,
+                            .bit_or => .bit_or,
+                            .bit_and => .bit_and,
+                            else => unreachable,
+                        };
+                        const combined = try d.binary(op, s.value, reduced);
+                        if (g.kind == .bit_and and g.width < 64) {
+                            break try d.select(try d.binary(.cmp_ne, done.turn, try d.word(0)), combined, s.value);
+                        }
+                        break combined;
+                    },
+                    .least, .most => {
+                        const reduced = try d.reduceExtreme(g.kind, g.width, sum);
+                        const less = try d.binary(.cmp_ult, reduced, s.value);
+                        const combined = if (g.kind == .least)
+                            try d.select(less, reduced, s.value)
+                        else
+                            try d.select(less, s.value, reduced);
+                        break try d.select(try d.binary(.cmp_ne, done.turn, try d.word(0)), combined, s.value);
+                    },
+                    else => unreachable,
+                }
             } else for (d.form.counters) |c| {
                 if (c.phi != s.phi) continue;
                 if (c.step.by != null) return keep(.counter);
@@ -1143,6 +1282,70 @@ pub const Draft = struct {
         }, all_[0], all_[0]);
     }
 
+    fn window(d: *Draft, x: Id, bytes: u32) Error!Id {
+        const t: V.Turn = .{ .width = 16, .by = @intCast(bytes) };
+        return d.put(.{ .op = .v128, .ty = V.vwindow.valueType(), .lhs = x, .rhs = x, .aux = t.encode(.vwindow) });
+    }
+
+    /// Combines two sign-flipped (`x ^ sign_bit`) unsigned lane vectors into their element-wise min or max.
+    fn vecExtremeSigned(d: *Draft, kind: loop_form.Carried.Kind, width: u32, a_s: Id, b_s: Id) Error!Id {
+        assert(kind == .least or kind == .most);
+        assert(width == 8 or width == 16 or width == 32);
+        const gt_op = Group.lane(width, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vgt_i32x4 });
+        const gt = try d.v128(gt_op, a_s, b_s);
+        const base_v = if (kind == .most) b_s else a_s;
+        const diff = try d.v128(.vxor128, a_s, b_s);
+        return d.v128(.vxor128, base_v, try d.v128(.vand128, gt, diff));
+    }
+
+    fn reduceBitwise(d: *Draft, kind: loop_form.Carried.Kind, width: u32, regs: []const Id) Error!Id {
+        const vop: V = switch (kind) {
+            .bit_xor => .vxor128,
+            .bit_or => .vor128,
+            .bit_and => .vand128,
+            else => unreachable,
+        };
+        const sop: ssa.Op = switch (kind) {
+            .bit_xor => .bit_xor,
+            .bit_or => .bit_or,
+            .bit_and => .bit_and,
+            else => unreachable,
+        };
+        var all_ = try d.a.dupe(Id, regs);
+        while (all_.len > 1) {
+            const half = all_.len / 2;
+            for (0..half) |k| all_[k] = try d.v128(vop, all_[2 * k], all_[2 * k + 1]);
+            if (all_.len % 2 == 1) all_[half] = all_[all_.len - 1];
+            all_ = all_[0 .. half + all_.len % 2];
+        }
+        const lo = try d.v128(.vword0, all_[0], all_[0]);
+        const hi = try d.v128(.vword1, all_[0], all_[0]);
+        var acc = try d.binary(sop, lo, hi);
+        if (width <= 32) acc = try d.binary(sop, acc, try d.immediate(.lsr, acc, 32));
+        if (width <= 16) acc = try d.binary(sop, acc, try d.immediate(.lsr, acc, 16));
+        if (width == 8) acc = try d.binary(sop, acc, try d.immediate(.lsr, acc, 8));
+        if (width < 64) acc = try d.binary(.bit_and, acc, try d.word((@as(u64, 1) << @intCast(width)) - 1));
+        return acc;
+    }
+
+    fn reduceExtreme(d: *Draft, kind: loop_form.Carried.Kind, width: u32, regs: []const Id) Error!Id {
+        var all_ = try d.a.dupe(Id, regs);
+        while (all_.len > 1) {
+            const half = all_.len / 2;
+            for (0..half) |k| all_[k] = try d.vecExtremeSigned(kind, width, all_[2 * k], all_[2 * k + 1]);
+            if (all_.len % 2 == 1) all_[half] = all_[all_.len - 1];
+            all_ = all_[0 .. half + all_.len % 2];
+        }
+        var v = all_[0];
+        v = try d.vecExtremeSigned(kind, width, v, try d.window(v, 8));
+        if (width <= 32) v = try d.vecExtremeSigned(kind, width, v, try d.window(v, 4));
+        if (width <= 16) v = try d.vecExtremeSigned(kind, width, v, try d.window(v, 2));
+        if (width == 8) v = try d.vecExtremeSigned(kind, width, v, try d.window(v, 1));
+        const lo = try d.v128(.vword0, v, v);
+        const unflipped = try d.binary(.bit_xor, lo, try d.word(@as(u64, 1) << @intCast(width - 1)));
+        return d.binary(.bit_and, unflipped, try d.word((@as(u64, 1) << @intCast(width)) - 1));
+    }
+
     /// `n` turns, from the one with the number `at.turn` on.
     fn group(d: *Draft, n: u32, at: State) Error!State {
         var g: Group = .{ .d = d, .n = n, .turn = at.turn };
@@ -1182,6 +1385,8 @@ pub const Draft = struct {
         const x = d.f.insts.get(v);
         const n: u32 = if (x.op.isLoad())
             8 * @as(u32, x.op.accessWidth())
+        else if (x.ty == .f32)
+            32
         else if (!d.word_(v))
             64
         else
@@ -1232,7 +1437,13 @@ pub const Draft = struct {
                 );
                 break :blk d.v128(.vsplat64, one, one);
             },
-            32 => d.v128(.vsplat32, v, v),
+            32 => blk: {
+                const src = if (d.inst(v).ty == .f32)
+                    try d.put(.{ .op = .reinterpret, .ty = .u64, .lhs = v })
+                else
+                    v;
+                break :blk d.v128(.vsplat32, src, src);
+            },
             else => d.v128(.vsplat64, v, v),
         };
     }
@@ -1361,15 +1572,17 @@ const Group = struct {
         const d = g.d;
         const x = d.f.insts.get(v);
         const inside = d.form.has(d.r.store.home[v]);
+        const is_float_lane = (x.ty == .f32 and width == 32) or (x.ty == .f64 and width == 64);
         if (!inside) {
             const now = d.now;
             defer d.now = now;
             d.now = d.ready;
-            if (!d.word_(v)) return keep(.type);
+            if (!d.word_(v) and !is_float_lane) return keep(.type);
             return g.all(width, try d.splat(d.start(v), width));
         }
         if (d.word_(v) and d.form.regular(d.r, d.sumOf(v))) return g.regular(d.sumOf(v), width);
         if (x.op.isLoad()) return g.load(v, x, width);
+        if (is_float_lane) return g.computeFloat(v, x, width);
         if (!d.word_(v)) return keep(.type);
         // Where fewer bits hold it, the rest is zero.
         const own = d.bits(v);
@@ -1381,7 +1594,20 @@ const Group = struct {
                 g.narrower(try g.counts(c), c.width, width);
         }
         switch (x.op) {
-            .copy, .reinterpret => return g.low(x.lhs, width),
+            .copy => return g.low(x.lhs, width),
+            .reinterpret => {
+                const src_ty = d.f.insts.items(.ty)[x.lhs];
+                if (src_ty == .f32) {
+                    if (width == 32) return g.low(x.lhs, 32);
+                    if (width > 32) return g.wider(try g.low(x.lhs, 32), 32, width);
+                    return g.narrower(try g.low(x.lhs, 32), 32, width);
+                }
+                if (src_ty == .f64) {
+                    if (width == 64) return g.low(x.lhs, 64);
+                    return g.narrower(try g.low(x.lhs, 64), 64, width);
+                }
+                return g.low(x.lhs, width);
+            },
             .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {
                 const op: V = switch (x.op) {
                     .add => lane(width, .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }),
@@ -1426,6 +1652,60 @@ const Group = struct {
             },
             else => return keep(.operation),
         }
+    }
+
+    fn computeFloat(g: *Group, v: Id, x: ssa.Inst, width: u32) Error![]const Id {
+        const d = g.d;
+        const is_f32 = x.ty == .f32;
+        assert((is_f32 and width == 32) or (x.ty == .f64 and width == 64));
+        return switch (x.op) {
+            .copy => g.low(x.lhs, width),
+            .reinterpret => blk: {
+                const src_ty = d.f.insts.items(.ty)[x.lhs];
+                const ok = if (is_f32)
+                    src_ty == .f32 or src_ty == .u32 or src_ty == .u64 or src_ty == .ptr
+                else
+                    src_ty == .f64 or src_ty == .u64 or src_ty == .ptr;
+                if (!ok) return keep(.type);
+                break :blk g.low(x.lhs, width);
+            },
+            .fadd => g.pairwise(
+                if (is_f32) .vadd_f32x4 else .vadd_f64x2,
+                try g.low(x.lhs, width),
+                try g.low(x.rhs, width),
+            ),
+            .fsub => g.pairwise(
+                if (is_f32) .vsub_f32x4 else .vsub_f64x2,
+                try g.low(x.lhs, width),
+                try g.low(x.rhs, width),
+            ),
+            .fmul => g.pairwise(
+                if (is_f32) .vmul_f32x4 else .vmul_f64x2,
+                try g.low(x.lhs, width),
+                try g.low(x.rhs, width),
+            ),
+            .fdiv => g.pairwise(
+                if (is_f32) .vdiv_f32x4 else .vdiv_f64x2,
+                try g.low(x.lhs, width),
+                try g.low(x.rhs, width),
+            ),
+            .fneg => g.pairwise(
+                .vxor128,
+                try g.low(x.lhs, width),
+                try g.all(width, try d.every(if (is_f32) 0x8000_0000 else sign, width)),
+            ),
+            .select => blk: {
+                const m = try g.mask(x.lhs, width);
+                const yes = try g.low(x.rhs, width);
+                const no = try g.low(x.aux, width);
+                break :blk g.pairwise(.vxor128, no, try g.pairwise(.vand128, m, try g.pairwise(.vxor128, yes, no)));
+            },
+            .phi => blk: {
+                const args = d.f.phiArgsOf(v);
+                break :blk if (args.len == 1) g.low(args[0].value, width) else keep(.operation);
+            },
+            else => keep(.operation),
+        };
     }
 
     fn lane(width: u32, ops: [4]V) V {
@@ -1492,7 +1772,8 @@ const Group = struct {
         } else unreachable;
         if (access.how == .fixed) {
             // It is there, as each turn of the group reads it.
-            if (!d.word_(v)) return keep(.type);
+            const is_float_lane = (x.ty == .f32 and width == 32) or (x.ty == .f64 and width == 64);
+            if (!d.word_(v) and !is_float_lane) return keep(.type);
             const one = try d.put(.{ .op = x.op, .ty = x.ty, .lhs = try g.still(access), .rhs = 0 });
             return g.all(width, try d.splat(one, width));
         }
@@ -1620,12 +1901,13 @@ const Group = struct {
         );
     }
 
-    /// Whether `v` is a stepping 64-bit load that has not been materialized in this group yet.
-    fn streamLoad64(g: *const Group, v: Id) ?*const Access {
+    /// Whether `v` is a stepping load of `width` bits that has not been materialized in this group yet.
+    fn streamLoad(g: *const Group, v: Id, width: u32) ?*const Access {
         const d = g.d;
-        if (g.known.get(.{ v, 64 }) != null) return null;
+        if (g.known.get(.{ v, width }) != null) return null;
         if (!d.form.has(d.r.store.home[v])) return null;
-        if (d.f.insts.items(.op)[v] != .load64) return null;
+        const op = d.f.insts.items(.op)[v];
+        if (!op.isLoad() or 8 * @as(u32, op.accessWidth()) != width) return null;
         if (d.form.regular(d.r, d.sumOf(v))) return null;
         const access = for (d.form.accesses) |*a| {
             if (a.inst == v) break a;
@@ -1633,21 +1915,67 @@ const Group = struct {
         return if (access.how == .steps) access else null;
     }
 
-    fn accumulate(d: *Draft, next: []Id, i: usize, r: Id) Error!void {
+    fn accumulate(d: *Draft, op: V, next: []Id, i: usize, r: Id) Error!void {
         if (plant(.vectors) and i == 1) return;
         const into = &next[i % next.len];
-        into.* = try d.v128(.vadd_u64x2, into.*, r);
+        into.* = try d.v128(op, into.*, r);
     }
 
-    /// The sum behind the group, or its vectors.
+    /// The reduction behind the group, or its vectors.
     fn add(g: *Group, grown: Growth, before: []const Id) Error![]const Id {
         const d = g.d;
+        if (grown.kind != .add) {
+            assert(before.len == grown.vectors);
+            const next = try d.a.dupe(Id, before);
+            if (grown.kind == .least or grown.kind == .most) {
+                assert(grown.terms.len == 1);
+                const half = try d.every(@as(u64, 1) << @intCast(grown.width - 1), grown.width);
+                for (try g.low(grown.terms[0].value, grown.width), 0..) |r, i| {
+                    if (plant(.vectors) and i == 1) continue;
+                    const into = &next[i % next.len];
+                    const r_s = try d.v128(.vxor128, r, half);
+                    into.* = try d.vecExtremeSigned(grown.kind, grown.width, into.*, r_s);
+                }
+                return next;
+            }
+            const vop: V = switch (grown.kind) {
+                .bit_xor => .vxor128,
+                .bit_or => .vor128,
+                .bit_and => .vand128,
+                else => unreachable,
+            };
+            if (grown.terms.len == 1) {
+                const term = grown.terms[0].value;
+                if (g.streamLoad(term, grown.width)) |access| {
+                    assert(8 * @as(u32, access.width) == grown.width);
+                    assert(g.n * grown.width % 128 == 0);
+                    const from = try g.address(access);
+                    const ty: ssa.IrType = switch (grown.width) {
+                        8 => .u8x16,
+                        16 => .u16x8,
+                        32 => .u32x4,
+                        else => .u64x2,
+                    };
+                    const regs = try d.a.alloc(Id, g.count(grown.width));
+                    for (regs, 0..) |*r, i| {
+                        r.* = try d.put(.{ .op = .load128, .ty = ty, .lhs = from, .rhs = @intCast(16 * i) });
+                        try accumulate(d, vop, next, i, r.*);
+                    }
+                    try g.known.put(d.a, .{ term, grown.width }, regs);
+                    return next;
+                }
+            }
+            for (grown.terms) |t| {
+                for (try g.low(t.value, grown.width), 0..) |r, i| try accumulate(d, vop, next, i, r);
+            }
+            return next;
+        }
         if (grown.vectors != 0) {
             assert(before.len == grown.vectors);
             assert(grown.terms.len == 1);
             const next = try d.a.dupe(Id, before);
             const term = grown.terms[0].value;
-            if (g.streamLoad64(term)) |access| {
+            if (g.streamLoad(term, 64)) |access| {
                 // Interleave each load with its accumulation so only the accumulators and one
                 // loaded vector stay live at once instead of all loads in an unrolled group.
                 assert(access.width == 8);
@@ -1656,12 +1984,12 @@ const Group = struct {
                 const regs = try d.a.alloc(Id, g.count(64));
                 for (regs, 0..) |*r, i| {
                     r.* = try d.put(.{ .op = .load128, .ty = .u64x2, .lhs = from, .rhs = @intCast(16 * i) });
-                    try accumulate(d, next, i, r.*);
+                    try accumulate(d, .vadd_u64x2, next, i, r.*);
                 }
                 try g.known.put(d.a, .{ term, 64 }, regs);
                 return next;
             }
-            for (try g.low(term, 64), 0..) |r, i| try accumulate(d, next, i, r);
+            for (try g.low(term, 64), 0..) |r, i| try accumulate(d, .vadd_u64x2, next, i, r);
             return next;
         }
         const now = d.now;

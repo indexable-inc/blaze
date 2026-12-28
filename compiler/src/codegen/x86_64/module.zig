@@ -9,6 +9,7 @@ const tables = @import("../unwind_tables.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const decode = @import("regalloc_decode.zig");
 const x86 = @import("../x86_64.zig");
+const fn_layout = @import("../fn_layout.zig");
 const CodegenMode = x86.CodegenMode;
 const CodegenError = x86.CodegenError;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
@@ -119,7 +120,10 @@ pub const FunctionCode = struct {
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
             for (x.refs) |*ref| {
-                if (ref.* == .call and !ref.call.rebind(f)) return false;
+                const ok = switch (ref.*) {
+                    inline else => |*p| p.rebind(f),
+                };
+                if (!ok) return false;
             }
             return true;
         }
@@ -387,7 +391,19 @@ pub fn compile(
     lower: CompileFn,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
-    return compileImpl(true, a, m, mode, cpu, lower, store);
+    return compileImpl(true, a, m, mode, cpu, lower, store, false);
+}
+
+pub fn compileWithLayout(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    cpu: CpuFeatures,
+    lower: CompileFn,
+    store: ?*saved.Store,
+    order_functions: bool,
+) CodegenError!CompiledModule {
+    return compileImpl(true, a, m, mode, cpu, lower, store, order_functions);
 }
 
 pub fn compileFullAbi(
@@ -396,7 +412,7 @@ pub fn compileFullAbi(
     mode: CodegenMode,
     lower: CompileFn,
 ) CodegenError!CompiledModule {
-    return compileImpl(false, a, m, mode, .{}, lower, null);
+    return compileImpl(false, a, m, mode, .{}, lower, null, false);
 }
 
 fn compileImpl(
@@ -407,6 +423,7 @@ fn compileImpl(
     cpu: CpuFeatures,
     lower: CompileFn,
     store: ?*saved.Store,
+    order_functions: bool,
 ) CodegenError!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(a);
@@ -470,22 +487,39 @@ fn compileImpl(
     if (masks) |table| try batch.callers(a, team, order, table);
 
     // Worker completion order cannot change layout or error precedence.
-    var total: u32 = 0;
-    for (results, m.functions.items) |result, *f| {
+    for (results) |result| {
         out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+        const len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
+        out.fn_byte_lens.appendAssumeCapacity(len);
+    }
+    var layout_arena = heap.ArenaAllocator.init(a);
+    defer layout_arena.deinit();
+    const layout_order = if (order_functions and !mode.isSfi() and count > 2)
+        try fn_layout.order(layout_arena.allocator(), m, out.fn_byte_lens.items)
+    else blk: {
+        const seq = try layout_arena.allocator().alloc(u32, count);
+        for (seq, 0..) |*slot, i| slot.* = @intCast(i);
+        break :blk seq;
+    };
+    out.fn_byte_offsets.items.len = count;
+    var total: u32 = 0;
+    for (layout_order) |id| {
+        const result = results[id];
+        const f = &m.functions.items[id];
         if (f.machine) |x| {
             total = math.cast(u32, mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
         } else if (!mode.isSfi() and result.bytes.items.len != 0) {
             total = math.cast(u32, mem.alignForward(u64, total, 16)) orelse return error.BranchOutOfRange;
         }
-        out.fn_byte_offsets.appendAssumeCapacity(total);
-        const len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
-        total = math.add(u32, total, len) catch return error.BranchOutOfRange;
-        out.fn_byte_lens.appendAssumeCapacity(len);
+        out.fn_byte_offsets.items[id] = total;
+        total = math.add(u32, total, out.fn_byte_lens.items[id]) catch return error.BranchOutOfRange;
     }
     if (store) |s| try s.capture(results);
     try out.bytes.ensureTotalCapacity(a, total);
-    for (results, out.fn_byte_offsets.items, m.functions.items) |result, base, f| {
+    for (layout_order) |id| {
+        const result = results[id];
+        const base = out.fn_byte_offsets.items[id];
+        const f = m.functions.items[id];
         if (f.machine) |machine| {
             for (machine.fields) |field| {
                 var p = field;
@@ -573,12 +607,14 @@ fn compileImpl(
             if (id >= count) return error.UnsupportedOp;
             var list: std.ArrayList(tables.Function) = try .initCapacity(a, count);
             defer list.deinit(a);
-            for (results, out.fn_byte_offsets.items, out.fn_byte_lens.items) |*r, start, len| {
+            for (layout_order) |fn_id| {
+                const start = out.fn_byte_offsets.items[fn_id];
+                const len = out.fn_byte_lens.items[fn_id];
                 if (len != 0) list.appendAssumeCapacity(.{
                     .start = start,
                     .end = start + len,
-                    .frame = if (r.unwinding) |*frame| frame else null,
-                    .landings = r.landings.items,
+                    .frame = if (results[fn_id].unwinding) |*frame| frame else null,
+                    .landings = results[fn_id].landings.items,
                 });
             }
             const functions = list.items;

@@ -14,8 +14,9 @@ pub const Known = struct { yes: Set = .empty, perhaps: Set = .empty };
 /// Null: nobody knows.
 pub fn of(symbol: S) ?Known {
     // `fn$VARIANT`, as Apple's libraries have it, is `fn`.
-    var name = symbol[0 .. std.mem.findScalar(u8, symbol, '$') orelse symbol.len];
-    if (name.len != 0 and name[0] == 1) name = name[1..];
+    // A remaining leading `\x01` is a non-C literal symbol (e.g. un-underscored on Mach-O).
+    const name = symbol[0 .. std.mem.findScalar(u8, symbol, '$') orelse symbol.len];
+    if (name.len != 0 and name[0] == 1) return null;
     inline for (rows) |row| {
         const set = comptime Known{ .yes = .initMany(row[0]), .perhaps = .initMany(row[1]) };
         const known = comptime std.StaticStringMap(void).initComptime(pairs(row[2]));

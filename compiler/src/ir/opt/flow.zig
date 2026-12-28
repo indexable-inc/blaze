@@ -143,7 +143,7 @@ const Walk = struct {
         const left = try w.through(from, to);
         if (left > @import("choices.zig").limits.thread) return;
         const end_ = f.terminator(to);
-        const r = s.of(end_.lhs);
+        const r: facts.Range = if (s.known(end_.lhs)) |c| .exact(c) else s.of(end_.lhs);
         if (!r.has(0) or r.umax == 0) {
             try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
             return;
@@ -156,7 +156,8 @@ const Walk = struct {
             defer s.forget(case);
             try w.passed(to, next);
             if (left + try w.through(to, next) > @import("choices.zig").limits.thread) continue;
-            const answer = s.of(f.terminator(next).lhs);
+            const next_cond = f.terminator(next).lhs;
+            const answer: facts.Range = if (s.known(next_cond)) |c| .exact(c) else s.of(next_cond);
             if (answer.has(0) and answer.umax != 0) continue;
             try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = ssa.NONE });
             return;
@@ -184,7 +185,7 @@ const Walk = struct {
                 }
             }
             try s.learn(id, s.transfer(id), .operation);
-            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
+            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.known(x.lhs) != null));
         }
         return left;
     }

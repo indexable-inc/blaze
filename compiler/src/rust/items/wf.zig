@@ -399,16 +399,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             c.conditional = tr.constness != .not;
             c.owes = false;
             const written = try q.predicates(tr.def);
-            for (written) |p| try c.whole(try fold.substEraseFree(c.ts, p, args));
-            // What nobody wrote, such as the default size of `Self`.
-            for (try q.superPredicates(tr.def)) |p| {
-                if (std.mem.findScalar(Term, written, p) == null) {
-                    try c.whole(try fold.substEraseFree(c.ts, p, args));
-                }
+            var goals: Goals = .empty;
+            for ([_][]const ty.Pred{ written, try q.superPredicates(tr.def) }) |preds| {
+                for (preds) |p| try c.addGoal(&goals, try fold.substEraseFree(c.ts, p, args));
             }
+            try c.proveWithSupertraits(&goals);
             if (c.owes) try c.lasting(c.owner, written, tr.args, null);
             c.conditional = false;
-            // `trait T where Self: U` is a supertrait too, and `predicates` has it already.
             for ((try q.trait(tr.def)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 const own = imp.provides(q, decl) orelse continue;
@@ -538,11 +535,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = decl, .args = args } }),
                 .to = value,
             };
+            var goals: Goals = .empty;
             for (try c.q.itemBounds(decl)) |p| {
                 if (outlives.is(c.ts, p)) continue;
                 const need = try fold.substEraseFree(c.ts, p, args);
-                try c.whole(try swap.visit(need));
+                try c.addGoal(&goals, try swap.visit(need));
             }
+            try c.proveWithSupertraits(&goals);
         }
 
         const Value = struct {
@@ -743,21 +742,36 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             return fold.mapChildren(c.ts, t, c);
         }
 
-        /// Proves `need` with the supertraits of its trait. An impl for whatever implements this very trait would
-        /// prove the trait alone, and each would rest on the other for them.
-        fn whole(c: *Self, need: Term) !void {
-            var all: std.array_hash_map.Auto(Term, void) = .empty;
-            try all.put(c.a, need, {});
+        const Goals = std.array_hash_map.Auto(Term, void);
+
+        fn addGoal(c: *Self, goals: *Goals, goal: Term) !void {
+            var k = c.ts.get(goal);
+            // A supertrait can inherit a binder without using any of its lifetimes.
+            switch (k) {
+                inline .is_trait, .is_projection => |*p| {
+                    if (p.regions != 0 and c.ts.flags(p.args).outer == 0 and
+                        (!@hasField(@TypeOf(p.*), "term") or c.ts.flags(p.term.term()).outer == 0))
+                    {
+                        p.regions = 0;
+                        return goals.put(c.a, try c.ts.make(k), {});
+                    }
+                },
+                else => {},
+            }
+            try goals.put(c.a, goal, {});
+        }
+
+        fn proveWithSupertraits(c: *Self, all: *Goals) !void {
             var i: usize = 0;
             while (i < all.count()) : (i += 1) {
+                if (i == bounds.long and try bounds.endless(c.a, c.ts, c.q, all.keys())) return error.BoundOverflow;
                 const p = all.keys()[i];
                 if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) continue;
                 try c.prove(p);
-                if (i == bounds.long and try bounds.endless(c.a, c.ts, c.q, all.keys())) return error.BoundOverflow;
                 const k = c.ts.get(p);
                 if (k != .is_trait or k.is_trait.polarity != .positive or c.ts.flags(p).outer != 0) continue;
                 for (try c.q.superPredicates(k.is_trait.trait)) |super| if (!outlives.is(c.ts, super))
-                    try all.put(c.a, try fold.eraseFree(c.ts, try bounds.implied(c.ts, k.is_trait, super)), {});
+                    try c.addGoal(all, try fold.eraseFree(c.ts, try bounds.implied(c.ts, k.is_trait, super)));
             }
         }
 

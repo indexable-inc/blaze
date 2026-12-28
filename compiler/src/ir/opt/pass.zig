@@ -36,13 +36,26 @@ pub fn optimizePass(
     hot_cold_layout: bool,
     trace: ?*explain.Trace,
 ) !OptStats {
+    return optimizePassWithProfile(level, allocator, func, scratch, callees, &.{}, hot_cold_layout, trace);
+}
+
+pub fn optimizePassWithProfile(
+    comptime level: OptLevel,
+    allocator: Allocator,
+    func: *Function,
+    scratch: Allocator,
+    callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
+    hot_cold_layout: bool,
+    trace: ?*explain.Trace,
+) !OptStats {
     if (trace) |t| {
         try t.record(func, "untracked");
-        const stats = try run(level, allocator, func, scratch, callees, hot_cold_layout, t);
+        const stats = try run(level, allocator, func, scratch, callees, callee_counts, hot_cold_layout, t);
         try t.record(func, "untracked");
         return stats;
     }
-    return run(level, allocator, func, scratch, callees, hot_cold_layout, {});
+    return run(level, allocator, func, scratch, callees, callee_counts, hot_cold_layout, {});
 }
 
 fn run(
@@ -51,6 +64,7 @@ fn run(
     func: *Function,
     scratch: Allocator,
     callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
     hot_cold_layout: bool,
     trace: anytype,
 ) !OptStats {
@@ -408,6 +422,7 @@ fn run(
         canonical[0 .. orig_n + added.items.len],
         has_stack_alloc,
         callees,
+        callee_counts,
         if (release) dom else null,
         hot_cold_layout,
         &stats,

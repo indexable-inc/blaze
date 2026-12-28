@@ -181,3 +181,76 @@ test "backend x86_64-windows links a Win64 entry point" {
     defer gpa.free(pe);
     try testing.expect(std.mem.startsWith(u8, pe, "MZ"));
 }
+
+test "internal_abi rewritten signatures lower cleanly across regalloc_check, x86-64, AArch64, and WASM" {
+    const a = testing.allocator;
+    var mod: ssa.Module = .{};
+    defer mod.deinit(a);
+
+    // Non-inlined internal helper taking: (in_pair: ptr [frozen], dead: u64, k: u64 [const], out: ptr [exclusive])
+    // Promotes `in_pair` -> 2 scalar regs, drops `dead` & `k`, promotes `out` -> `.pair64` return!
+    var cb = try ssa.SsaBuilder.init(a, "helper", &.{ .ptr, .u64, .u64, .ptr }, .void);
+    defer cb.deinit();
+    cb.switchToBlock(try cb.createBlock());
+    const in_p = try cb.param(0);
+    cb.insts.items(.rhs)[in_p] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = 16 });
+    _ = try cb.param(1);
+    const k = try cb.param(2);
+    const out_p = try cb.param(3);
+    const x0 = try cb.load64(in_p, 0);
+    const x1 = try cb.load64(in_p, 8);
+    try cb.store64(out_p, try cb.add(x0, k), 0);
+    try cb.store64(out_p, try cb.mul(x1, k), 8);
+    try cb.ret(null);
+    var cf = try cb.finish();
+    cf.attrs.inlining = .never;
+    cf.param_noalias_mask = 1 << 3;
+    const callee_id = try mod.addFunction(a, cf);
+
+    var eb = try ssa.SsaBuilder.init(a, "entry", &.{ .u64, .u64 }, .u64);
+    defer eb.deinit();
+    eb.switchToBlock(try eb.createBlock());
+    const a0 = try eb.param(0);
+    const a1 = try eb.param(1);
+    const in_slot = try eb.stackAlloc(16, 8);
+    const out_slot = try eb.stackAlloc(16, 8);
+    try eb.store64(in_slot, a0, 0);
+    try eb.store64(in_slot, a1, 8);
+    _ = try eb.call(callee_id, .void, &.{ in_slot, a0, try eb.constU64(5), out_slot });
+    try eb.ret(try eb.add(try eb.load64(out_slot, 0), try eb.load64(out_slot, 8)));
+    const entry_id = try mod.addFunction(a, try eb.finish());
+
+    const entries = [_]ssa.FnId{entry_id};
+    const exports = [_]ssa.Module.Export{.{
+        .name = "entry",
+        .function = entry_id,
+        .params = &.{ .u64, .u64 },
+        .result = .u64,
+    }};
+    mod.entries = &entries;
+    mod.exports = &exports;
+
+    _ = try opt.optimizeModule(a, &mod);
+    try ssa.validateModule(a, &mod);
+    try @import("../regalloc_check.zig").signatures(&mod);
+
+    const callee = &mod.functions.items[callee_id];
+    try testing.expectEqual(@as(u8, 2), callee.param_count);
+    try testing.expectEqual(ssa.IrType.pair64, callee.ret_type);
+
+    var x86_sysv = try x86_64.compileModule(a, &mod, .native);
+    defer x86_sysv.deinit(a);
+    try testing.expect(x86_sysv.code_len > 0);
+
+    var x86_win = try x86_64.compileModule(a, &mod, .native_windows);
+    defer x86_win.deinit(a);
+    try testing.expect(x86_win.code_len > 0);
+
+    var arm = try aarch64.compileModule(a, &mod, .native, .{});
+    defer arm.deinit(a);
+    try testing.expect(arm.code_words > 0);
+
+    var wasm_mod = try @import("../wasm.zig").compileModule(a, &mod);
+    defer wasm_mod.deinit(a);
+    try testing.expect(wasm_mod.bytes.len > 0);
+}
