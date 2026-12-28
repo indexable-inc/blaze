@@ -471,6 +471,17 @@ pub fn For(comptime Config: type) type {
             return result;
         }
 
+        pub fn isRemat(func: *const Function, mode: CodegenMode, v: ValueId) bool {
+            if (!Config.REMAT_CONSTANTS or mode != .native) return false;
+            if (@hasDecl(Config, "canRemat")) return Config.canRemat(func, v);
+            return func.insts.items(.op)[v] == .const_u64;
+        }
+
+        fn rematCost(func: *const Function, v: ValueId) u32 {
+            if (@hasDecl(Config, "rematCost")) return Config.rematCost(func, v);
+            return Config.constMaterializeCost(func.constValueAt(v));
+        }
+
         /// Where each value goes, before the frame has its layout.
         pub const Plan = struct {
             func: *const Function,
@@ -516,8 +527,8 @@ pub fn For(comptime Config: type) type {
                 const loose = try scratch.alloc(bool, func.insts.len);
                 const worth = try worths(scratch, func, mode, alive, often, loose);
                 const alone = try scratch.alloc(bool, func.insts.len);
-                for (alone, func.insts.items(.op)) |*x, op| {
-                    x.* = Config.REMAT_CONSTANTS and mode == .native and op == .const_u64;
+                for (alone, 0..) |*x, i| {
+                    x.* = isRemat(func, mode, @intCast(i));
                 }
                 var wishes: ArrayListUnmanaged(webs_.Wish) = .empty;
                 const webs = try webs_.build(scratch, func, alive, often, alone, given, &wishes);
@@ -551,24 +562,25 @@ pub fn For(comptime Config: type) type {
                 };
                 const order = try self.placing.byWorth(loose);
                 try self.applyOrder(order, given);
-                if (given.len == 0 and mode == .native and self.placing.slots.items.len != 0 and
-                    func.insts.len <= max_retry_insts)
+                if (given.len == 0 and mode == .native and func.insts.len <= max_retry_insts and
+                    (self.placing.slots.items.len != 0 or self.saves.len != 0))
                 {
-                    var seed_order = order;
-                    const alt_order = try self.placing.byWorthWith(loose, true);
-                    const base_cost = self.cost();
-                    self.placing.reset();
-                    try self.applyOrder(alt_order, &.{});
-                    if (self.cost() < base_cost) {
-                        seed_order = alt_order;
-                    } else {
-                        self.placing.reset();
-                        try self.applyOrder(order, &.{});
-                    }
+                    var best_order = order;
                     if (self.placing.slots.items.len != 0) {
-                        const best_order = try self.promoteSpills(seed_order);
-                        if (self.placing.slots.items.len != 0) try self.evictForSpills(best_order);
+                        const alt_order = try self.placing.byWorthWith(loose, true);
+                        const base_cost = self.cost();
+                        self.placing.reset();
+                        try self.applyOrder(alt_order, &.{});
+                        if (self.cost() < base_cost) {
+                            best_order = alt_order;
+                        } else {
+                            self.placing.reset();
+                            try self.applyOrder(order, &.{});
+                        }
+                        if (self.placing.slots.items.len != 0) best_order = try self.promoteSpills(best_order);
                     }
+                    try self.amortizeKept(best_order);
+                    if (self.placing.slots.items.len != 0) try self.evictForSpills(best_order);
                 }
                 return self;
             }
@@ -708,7 +720,11 @@ pub fn For(comptime Config: type) type {
                                     feasible = false;
                                     break;
                                 }
-                                const vw2: i64 = @intCast(@min(2 *| p.webs.web[v].worth, Placing.never - 1));
+                                const v_worth = p.webs.web[v].worth;
+                                const vw2: i64 = @intCast(@min(
+                                    if (p.isRematWeb(v)) v_worth else 2 *| v_worth,
+                                    Placing.never - 1,
+                                ));
                                 const budget = @min(vw2, best_cost - total);
                                 if (self.findRelocation(v, r, budget)) |reloc| {
                                     total = total +| reloc.cost;
@@ -735,6 +751,108 @@ pub fn For(comptime Config: type) type {
                 return best_pick;
             }
 
+            /// Opens unused callee-saved registers when a non-overlapping group of spilled or
+            /// call-saving webs collectively beats the one-time prologue/epilogue save cost.
+            /// Single-web greedy placement cannot see this amortization when branch-decayed
+            /// frequencies leave each individual web below `kept_price`.
+            fn amortizeKept(self: *Plan, order: []const u32) CodegenError!void {
+                const p = &self.placing;
+                const a = p.a;
+                var has_unused = false;
+                for (p.kept) |r| {
+                    if (p.allowed(r) and (p.used >> r) & 1 == 0) {
+                        has_unused = true;
+                        break;
+                    }
+                }
+                if (!has_unused) return;
+
+                const Cand = struct {
+                    web: u32,
+                    gain: i64,
+
+                    fn before(_: void, x: @This(), y: @This()) bool {
+                        return if (x.gain != y.gain) x.gain > y.gain else x.web < y.web;
+                    }
+                };
+                var pool_mask: u32 = 0;
+                for (p.pool) |r| pool_mask |= @as(u32, 1) << r;
+                const tys = self.func.insts.items(.ty);
+                var best_cost = self.cost();
+                const saved_where = try a.dupe(Loc, p.where);
+                var cands: ArrayListUnmanaged(Cand) = .empty;
+                var chosen: ArrayListUnmanaged(u32) = .empty;
+
+                for (p.kept) |r| {
+                    if (!p.allowed(r) or (p.used >> r) & 1 != 0) continue;
+                    if (p.slots.items.len == 0 and self.saves.len == 0) break;
+                    cands.items.len = 0;
+                    for (order) |w| {
+                        if (has_fp_bank and tys[w].isFloat()) continue;
+                        if (p.isRematWeb(w)) continue;
+                        const loc = p.where[w];
+                        if (loc.tag == .spill) {
+                            const w2: i64 = @intCast(@min(2 *| p.webs.web[w].worth, Placing.never - 1));
+                            const gain = w2 -| self.fixedWishPenalty(w, r);
+                            if (gain > 0) try cands.append(a, .{ .web = w, .gain = gain });
+                        } else if (loc.tag == .reg and loc.val < Config.MAX_REGS and
+                            (pool_mask >> @intCast(loc.val)) & 1 != 0)
+                        {
+                            const cur_r: u5 = @intCast(loc.val);
+                            const spans = p.webs.web[w].spans;
+                            var save_cost: i64 = 0;
+                            var calls = p.crossed(w);
+                            while (calls.next()) |c| {
+                                if (c.lost >> @intCast(cur_r) & 1 != 0) {
+                                    save_cost = @min(Placing.never, save_cost + p.savePrice(w, spans, c));
+                                }
+                            }
+                            if (save_cost > 0) {
+                                const gain = (2 *| save_cost) +| self.fixedWishPenalty(w, cur_r) -|
+                                    self.fixedWishPenalty(w, r);
+                                if (gain > 0) try cands.append(a, .{ .web = w, .gain = gain });
+                            }
+                        }
+                    }
+                    if (cands.items.len == 0) continue;
+                    mem.sort(Cand, cands.items, {}, Cand.before);
+                    chosen.items.len = 0;
+                    var total_gain: i64 = 0;
+                    const r_row = p.taken[@as(usize, r) * p.chunks ..][0..p.chunks];
+                    for (cands.items) |cand| {
+                        const spans = p.webs.web[cand.web].spans;
+                        const overlaps = for (spans) |s| {
+                            if (r_row[s.chunk] & s.bits != 0) break true;
+                        } else false;
+                        if (overlaps) continue;
+                        for (spans) |s| r_row[s.chunk] |= s.bits;
+                        try chosen.append(a, cand.web);
+                        total_gain = total_gain +| cand.gain;
+                    }
+                    if (total_gain <= 2 * @as(i64, kept_price)) {
+                        @memset(r_row, 0);
+                        continue;
+                    }
+                    for (chosen.items) |w| {
+                        const old = p.where[w];
+                        if (old.tag == .reg and old.val < Config.MAX_REGS) {
+                            const old_row = p.taken[@as(usize, old.val) * p.chunks ..][0..p.chunks];
+                            for (p.webs.web[w].spans) |s| old_row[s.chunk] &= ~s.bits;
+                        }
+                        p.where[w] = .{ .tag = .reg, .val = r };
+                    }
+                    try self.rebuildSpills(order);
+                    const now_cost = self.cost();
+                    if (now_cost < best_cost) {
+                        best_cost = now_cost;
+                        @memcpy(saved_where, p.where);
+                    } else {
+                        try self.restoreWhere(order, saved_where);
+                        assert(self.cost() == best_cost);
+                    }
+                }
+            }
+
             /// Recoloring-aware greedy eviction for spilled webs in straight-line and loop code.
             /// Relocates conflicting webs to free alternative registers (zero spill cost) or evicts
             /// strictly lower-worth webs, keeping each pass only when exact `Plan.cost()` strictly decreases.
@@ -745,9 +863,9 @@ pub fn For(comptime Config: type) type {
                 const saved_where = try a.dupe(Loc, p.where);
                 var owners: [Config.MAX_REGS]ArrayListUnmanaged(Owner) = @splat(.empty);
                 var spilled: ArrayListUnmanaged(u32) = .empty;
-                // Allow normal-path webs (worth >= 1.25 * once, e.g. entry def + normal-branch use = 2047)
-                // to evict lower-worth cold-only-read webs (entry def + cold-arm use = 1025).
-                const min_evict_worth: u64 = @as(u64, frequency.once) + @as(u64, frequency.once) / 4;
+                // Exclude cold-only temporaries (`worth <= 2 * cold_weight`) while allowing branch-decayed
+                // normal-path webs to relocate victims or claim newly opened callee-saved registers.
+                const min_evict_worth: u64 = 2 * @as(u64, frequency.cold_weight) + 1;
                 const tys = self.func.insts.items(.ty);
                 const evicted_times = try a.alloc(u8, self.func.insts.len);
                 const step_limit = @min(max_eviction_steps, order.len);
@@ -981,11 +1099,10 @@ pub fn For(comptime Config: type) type {
                                 if (lives) sum[1] += self.move(v, f.insts.items(.lhs)[i]) * here;
                                 continue;
                             },
-                            .const_u64 => if (lives and self.at(v).tag == .remat) {
+                            else => if (lives and self.at(v).tag == .remat) {
                                 sum[2] += self.worth[i];
                                 continue;
                             },
-                            else => {},
                         }
                         if (lives and self.at(v).tag == .spill) sum[3] += here;
                         var inputs = f.operands(i);
@@ -1115,14 +1232,18 @@ pub fn For(comptime Config: type) type {
                 loose[i] = false;
                 if (alive.of(i).len == 0) continue;
                 const here = often[if (op == .param) 0 else alive.home[i]];
-                if (!constants or op != .const_u64) {
+                if (!isRemat(func, mode, @intCast(i))) {
                     worth[i] += here;
                     continue;
                 }
-                const value = func.constValueAt(@intCast(i));
-                worth[i] = if (value == 0) 0 else (worth[i] -| here) * Config.constMaterializeCost(value);
-                // An optional fold should not pay for a save or spill.
-                if (optional and value != 0 and worth[i] == 0) worth[i] = 1;
+                if (op == .const_u64) {
+                    const value = func.constValueAt(@intCast(i));
+                    worth[i] = if (value == 0) 0 else (worth[i] -| here) * Config.constMaterializeCost(value);
+                    // An optional fold should not pay for a save or spill.
+                    if (optional and value != 0 and worth[i] == 0) worth[i] = 1;
+                } else {
+                    worth[i] = (worth[i] -| here) * rematCost(func, @intCast(i));
+                }
                 loose[i] = worth[i] == 0;
             }
             return worth;
@@ -1688,13 +1809,15 @@ pub fn For(comptime Config: type) type {
 
             pub const never = math.maxInt(i64) / 2;
 
+            pub fn isRematWeb(self: *const Placing, web: u32) bool {
+                return self.native and isRemat(self.func, .native, web);
+            }
+
             /// Memory operations emitted by `saves()` when `web` crosses `c` in a caller-saved register:
-            /// the pre-call store (omitted for rematerializable constants), the normal-return reload
+            /// the pre-call store (omitted for rematerializable values), the normal-return reload
             /// (when live on normal return), and the landing-pad reload (when live at the pad entry).
             pub fn savePrice(self: *const Placing, web: u32, spans: []const alive_.Span, c: *const Call) i64 {
-                const remat = Config.REMAT_CONSTANTS and
-                    self.native and
-                    self.func.insts.items(.op)[web] == .const_u64;
+                const remat = self.isRematWeb(web);
                 var total: i64 = if (remat) 0 else c.often;
                 if (c.pad == NONE or self.returns(web, c.at)) total += c.often;
                 if (c.pad != NONE) {
@@ -1843,12 +1966,9 @@ pub fn For(comptime Config: type) type {
                 return true;
             }
 
-            /// Where a value is while no register has it. A constant is made again.
+            /// Where a value is while no register has it. A rematerializable value is made again.
             fn memory(self: *Placing, web: u32) !Loc {
-                const constant = Config.REMAT_CONSTANTS and
-                    self.native and
-                    self.func.insts.items(.op)[web] == .const_u64;
-                return if (constant)
+                return if (self.isRematWeb(web))
                     .{ .tag = .remat, .val = web }
                 else
                     .{ .tag = .spill, .val = 8 * try self.slot(web) };
@@ -3236,4 +3356,100 @@ test "regalloc recoloring eviction relocates conflicting web to free register fo
     // Every value fits with strictly bounded eviction cost and zero corruption.
     const alloc = try arm.allocate(a, &f, .native, null);
     try t.expect(alloc.locs.len == f.insts.len);
+}
+
+test "regalloc amortizes callee-saved register cost across disjoint branch-decayed webs" {
+    const t = testing;
+    const arm = @import("aarch64/regalloc.zig");
+    const prev = withheld;
+    defer withheld = prev;
+    // Leave 3 caller-saved regs (x9, x10, x11) for non-call-crossing values, plus 1 callee-saved reg (x19).
+    withheld = ~((@as(u32, 1) << 9) | (@as(u32, 1) << 10) | (@as(u32, 1) << 11) | (@as(u32, 1) << 19));
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 4 disjoint branch arms (frequencies 256..108, each containing 4 calls), each defining a local value live
+    // across all 4 calls. Every individual arm web has `worth < kept_price` (2047) and caller-save cost
+    // `8 * often > worth`, so single-web greedy allocation leaves x19 unused and spills all 4, while
+    // `amortizeKept` opens x19 once and houses all 4 disjoint arm webs with strictly lower `Plan.cost()`.
+    var b = try ssa.SsaBuilder.init(a, "amortize_kept", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const join = try b.createBlock();
+    var arms: [4]BlockId = undefined;
+    var checks: [3]BlockId = undefined;
+    for (&arms) |*blk| blk.* = try b.createBlock();
+    for (&checks) |*blk| blk.* = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const tag = try b.param(0);
+    const seed = try b.param(1);
+    try b.declareVar(0, .u64);
+    try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(0)), arms[0], checks[0]);
+
+    for (0..4) |k| {
+        if (k > 0 and k < 3) {
+            b.switchToBlock(checks[k - 1]);
+            try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(k)), arms[k], checks[k]);
+        } else if (k == 3) {
+            b.switchToBlock(checks[2]);
+            try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(3)), arms[3], join);
+        }
+        b.switchToBlock(arms[k]);
+        const v = try b.add(seed, try b.constU64(10 + k));
+        var c = try b.call(0, .u64, &.{v});
+        c = try b.call(0, .u64, &.{c});
+        c = try b.call(0, .u64, &.{c});
+        c = try b.call(0, .u64, &.{c});
+        // 4 reads after the 4 calls give `worth = 6 * often < kept_price (2047)` per arm while
+        // the 4 disjoint arms combined (~4200) strictly exceed `kept_price`.
+        var acc = try b.add(c, v);
+        acc = try b.bitXor(acc, v);
+        acc = try b.add(acc, v);
+        try b.writeVar(0, arms[k], try b.bitXor(acc, v));
+        try b.jump(join);
+    }
+    b.switchToBlock(join);
+    try b.writeVar(0, checks[2], seed);
+    try b.ret(try b.readVar(0, join));
+    const f = try b.finish();
+
+    var greedy = try arm.Splits.Plan.init(a, &f, .native, null, &.{});
+    const full_cost = greedy.cost();
+    const full_used_x19 = (greedy.placing.used >> 19) & 1 != 0;
+    const full_slots = greedy.placing.slots.items.len;
+    // Compare against raw single-pass greedy order (without amortizeKept).
+    const base_order = try greedy.placing.byWorth(greedy.loose);
+    greedy.placing.reset();
+    try greedy.applyOrder(base_order, &.{});
+    try t.expectEqual(@as(u32, 0), (greedy.placing.used >> 19) & 1);
+    try t.expect(greedy.placing.slots.items.len > 0);
+    try t.expect(full_used_x19);
+    try t.expect(full_slots < greedy.placing.slots.items.len);
+    try t.expect(full_cost < greedy.cost());
+
+    // Negative control: a single half-frequency arm (`worth < kept_price`) must NOT open x19.
+    var nb = try ssa.SsaBuilder.init(a, "no_amortize_single", &.{ .u64, .u64 }, .u64);
+    defer nb.deinit();
+    const n_entry = try nb.createBlock();
+    const n_arm = try nb.createBlock();
+    const n_join = try nb.createBlock();
+    nb.switchToBlock(n_entry);
+    const nc = try nb.param(0);
+    const ns = try nb.param(1);
+    try nb.declareVar(0, .u64);
+    try nb.writeVar(0, n_entry, ns);
+    try nb.branch(nc, n_arm, n_join);
+    nb.switchToBlock(n_arm);
+    const nv = try nb.add(ns, try nb.constU64(7));
+    const nr = try nb.call(0, .u64, &.{nv});
+    try nb.writeVar(0, n_arm, try nb.add(nr, nv));
+    try nb.jump(n_join);
+    nb.switchToBlock(n_join);
+    try nb.ret(try nb.readVar(0, n_join));
+    const nf = try nb.finish();
+    const nplan = try arm.Splits.Plan.init(a, &nf, .native, null, &.{});
+    try t.expectEqual(@as(u32, 0), (nplan.placing.used >> 19) & 1);
 }

@@ -26,8 +26,10 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const d = try b.constU64(3);
     _ = try b.argumentArea(.outgoing, 16, .system);
     const ptr = try b.stackAlloc(32, 16);
-    _ = try b.strPtr(try m.addRodata(a, "x"), 1);
-    _ = try b.globalAddr(24);
+    const str_p = try b.strPtr(try m.addRodata(a, "x"), 1);
+    _ = try b.load8(str_p, 0);
+    const glob_p = try b.globalAddr(24);
+    _ = try b.load64(glob_p, 0);
     _ = try b.threadAddr(2);
     const sym = try m.internExternSym(a, "symbol");
     _ = try b.externAddr(sym);

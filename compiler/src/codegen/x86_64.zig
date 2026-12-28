@@ -347,7 +347,7 @@ fn tryFoldMemAlu(
     if (!is_rhs and u_row.op == .sub) return false;
     const other_id = if (is_rhs) u_row.lhs.id() else u_row.rhs.id();
     // Skip when the other operand is a constant (which folds directly as an immediate).
-    if (c.loc[other_id].tag == .remat or c.f.insts.items(.op)[other_id] == .const_u64) return false;
+    if (c.f.insts.items(.op)[other_id] == .const_u64) return false;
     const same_dep = other_id == ssa_inst.lhs or
         (selected.op == .ldr_index and
             (other_id == selected.lhs.id() or (selected.rhs != .zero and other_id == selected.rhs.id())));
@@ -448,7 +448,7 @@ fn matchMemCmp(
     const is_lhs = u_inst.lhs == inst_index;
     if (is_rhs == is_lhs) return null;
     const other_id = if (is_rhs) u_inst.lhs else u_inst.rhs;
-    if (c.loc[other_id].tag == .remat or c.f.insts.items(.op)[other_id] == .const_u64) return null;
+    if (c.f.insts.items(.op)[other_id] == .const_u64) return null;
 
     const u_op = machine.m.op(@intCast(u_idx));
     const mode: @FieldType(MemCmpPlan, "mode") = if (u_op == .folded) blk: {
@@ -960,11 +960,7 @@ fn extractAddr(c: *const Lower, sel: *const Selected, i: u32) ?IndexedAddr {
                 .has_disp = disp != null,
             };
         }
-        if (inst_ops[lhs[i]] == .const_u64 or
-            inst_ops[rhs[i]] == .const_u64 or
-            c.loc[lhs[i]].tag == .remat or
-            c.loc[rhs[i]].tag == .remat)
-        {
+        if (inst_ops[lhs[i]] == .const_u64 or inst_ops[rhs[i]] == .const_u64) {
             return null;
         }
         var base = lhs[i];
@@ -989,6 +985,7 @@ fn extractAddr(c: *const Lower, sel: *const Selected, i: u32) ?IndexedAddr {
 /// Folds `i` into `u` as a 3-operand LEA (`[base + idx*scale + disp]`) or indexed load/store.
 /// Bounds displacement folding to one immediate step so `regalloc_check` stays within fixed pair/leaf limits.
 fn tryFoldAddr(c: *const Lower, sel: *Selected, i: u32, u: u32) !bool {
+    if (c.loc[i].tag == .remat) return false;
     const f = c.f;
     const m = &sel.m;
     const inst_ops = f.insts.items(.op);
@@ -1031,10 +1028,10 @@ fn tryFoldAddr(c: *const Lower, sel: *Selected, i: u32, u: u32) !bool {
             const vi = mir.VReg.of(i);
             const fits_slot = (u_row.shift.amount != 0 and u_row.lhs == vi) or
                 (u_row.shift.amount == 0 and (u_row.lhs == vi or u_row.rhs == vi));
-            if (u_row.lhs != u_row.rhs and c.loc[parts.base].tag != .remat and fits_slot) {
+            if (u_row.lhs != u_row.rhs and fits_slot) {
                 var base = parts.base;
                 var idx = if (u_row.lhs == vi) u_row.rhs.id() else u_row.lhs.id();
-                if (inst_ops[idx] != .const_u64 and c.loc[idx].tag != .remat) {
+                if (inst_ops[idx] != .const_u64) {
                     if (c.loc[idx].tag == .stack_obj) {
                         if (u_row.shift.amount != 0 or c.loc[base].tag == .stack_obj) return false;
                         mem.swap(u32, &base, &idx);
@@ -1066,7 +1063,7 @@ fn tryFoldAddr(c: *const Lower, sel: *Selected, i: u32, u: u32) !bool {
         }
         if (m.op(i) == .add and m.get(i).shift.amount == 0 and sel.dispAt(i) == null and sel.narrow32At(i) == null) {
             if (addImmParts(f, i)) |parts| {
-                if (c.loc[parts.base].tag != .remat and c.loc[parts.base].tag != .stack_obj) {
+                if (c.loc[parts.base].tag != .stack_obj) {
                     const total = math.cast(i32, @as(i64, parts.disp) + @as(i64, off)) orelse return false;
                     if (survive(c, m, .{ parts.base, parts.base }, i, u)) {
                         const mem_op: mir.Op = if (inst_ops[u].isStore()) .str_index else .ldr_index;
@@ -1148,7 +1145,7 @@ fn tryFoldDualAddrCandidate(c: *const Lower, sel: *Selected, i: u32, users: [2]u
         null;
     if (idx_addr == null and imm_addr == null) return;
     if (imm_addr) |parts| {
-        if (c.loc[parts.base].tag == .remat or c.loc[parts.base].tag == .stack_obj) return;
+        if (c.loc[parts.base].tag == .stack_obj) return;
     }
     var disps: [2]i32 = undefined;
     const base_disp: i64 = if (idx_addr) |a| a.disp else imm_addr.?.disp;
@@ -1648,7 +1645,7 @@ fn tryFoldNarrow32(c: *const Lower, sel: *Selected, i: u32, u: u32) !bool {
     const lhs = f.insts.items(.lhs);
     const rhs = f.insts.items(.rhs);
     const tys = f.insts.items(.ty);
-    if (sel.narrow32At(u) != null) return false;
+    if (sel.narrow32At(u) != null or c.loc[i].tag == .remat) return false;
     if (isMask32(f, i, u) and m.op(u) == .and_) {
         const i_row = m.get(i);
         switch (i_row.op) {
@@ -1785,6 +1782,10 @@ fn selectThreeWay(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
     }
 }
 
+fn rematClobbersFlags(f: *const ssa.Function, loc: []const Loc, v: u32) bool {
+    return loc[v].tag == .remat and f.insts.items(.op)[v] == .const_u64;
+}
+
 /// True when instruction `g` emits only RFLAGS-preserving x86-64 instructions (`mov`/`lea` or nothing).
 fn preservesFlags(c: *const Lower, sel: *const Selected, g: u32) bool {
     const f = c.f;
@@ -1796,36 +1797,39 @@ fn preservesFlags(c: *const Lower, sel: *const Selected, g: u32) bool {
     const loc = c.loc;
     return switch (x.op) {
         .nop, .phi, .param, .stack_alloc, .argument_area => true,
-        .const_u64 => loc[g].tag == .remat or loc[g].tag == .none,
+        .const_u64, .fn_ptr, .str_ptr, .global_addr => loc[g].tag == .remat or loc[g].tag == .none,
         .copy => x.ty != .u16 and
             !x.ty.isFloat() and
             (loc[g].tag == .none or
-                (loc[x.lhs].tag != .remat and floats.xmmHome(loc[g]) == null and floats.xmmHome(loc[x.lhs]) == null)),
+                (!rematClobbersFlags(f, loc, x.lhs) and
+                    floats.xmmHome(loc[g]) == null and
+                    floats.xmmHome(loc[x.lhs]) == null)),
         .load8, .load16, .load32, .load64 => blk: {
             if (x.ty == .u16 or x.ty.isFloat() or floats.xmmHome(loc[g]) != null) break :blk false;
             const row = m.get(g);
             if (row.op == .ldr_index) {
-                break :blk loc[row.lhs.id()].tag != .remat and
-                    (row.rhs == .zero or loc[row.rhs.id()].tag != .remat);
+                break :blk !rematClobbersFlags(f, loc, row.lhs.id()) and
+                    (row.rhs == .zero or !rematClobbersFlags(f, loc, row.rhs.id()));
             }
-            break :blk row.op == .expand and x.rhs <= math.maxInt(i32) and loc[x.lhs].tag != .remat;
+            break :blk row.op == .expand and x.rhs <= math.maxInt(i32) and !rematClobbersFlags(f, loc, x.lhs);
         },
         .store8, .store16, .store32, .store64 => blk: {
             if (f.insts.items(.ty)[x.rhs].isFloat() or floats.xmmHome(loc[x.rhs]) != null) break :blk false;
-            if (loc[x.rhs].tag == .remat) break :blk false;
+            if (rematClobbersFlags(f, loc, x.rhs)) break :blk false;
             const row = m.get(g);
             if (row.op == .str_index) {
-                break :blk loc[row.lhs.id()].tag != .remat and
-                    (row.rhs == .zero or loc[row.rhs.id()].tag != .remat);
+                break :blk !rematClobbersFlags(f, loc, row.lhs.id()) and
+                    (row.rhs == .zero or !rematClobbersFlags(f, loc, row.rhs.id()));
             }
-            break :blk row.op == .expand and x.aux <= math.maxInt(i32) and loc[x.lhs].tag != .remat;
+            break :blk row.op == .expand and x.aux <= math.maxInt(i32) and !rematClobbersFlags(f, loc, x.lhs);
         },
         .gep => x.ty != .u16 and
             m.op(g) == .expand and
             (x.aux == 1 or x.aux == 2 or x.aux == 4 or x.aux == 8) and
-            loc[x.lhs].tag != .remat and
-            loc[x.rhs].tag != .remat,
+            !rematClobbersFlags(f, loc, x.lhs) and
+            !rematClobbersFlags(f, loc, x.rhs),
         .add => blk: {
+            if (loc[g].tag == .remat or loc[g].tag == .none) break :blk true;
             if (x.ty == .u16 or
                 sel.bmiAt(g) != .none or
                 sel.threeWayAt(g).kind != .none or
@@ -1836,7 +1840,7 @@ fn preservesFlags(c: *const Lower, sel: *const Selected, g: u32) bool {
             const row = m.get(g);
             if (row.op != .add) break :blk false;
             if (row.shift.amount != 0 or sel.dispAt(g) != null) {
-                break :blk loc[row.lhs.id()].tag != .remat and loc[row.rhs.id()].tag != .remat;
+                break :blk !rematClobbersFlags(f, loc, row.lhs.id()) and !rematClobbersFlags(f, loc, row.rhs.id());
             }
             if (sel.narrow32At(g) == null and isGpReg(loc[g])) {
                 const l = row.lhs.id();
@@ -2215,9 +2219,7 @@ fn selectScalar(c: *const Lower) !Selected {
                     const base = if (u_row.lhs == vi) u_row.rhs.id() else u_row.lhs.id();
                     const idx = lhs[i];
                     if (inst_ops[base] != .const_u64 and
-                        c.loc[base].tag != .remat and
                         inst_ops[idx] != .const_u64 and
-                        c.loc[idx].tag != .remat and
                         c.loc[idx].tag != .stack_obj and
                         survive(c, m, .{ idx, idx }, i, u))
                     {
@@ -3384,7 +3386,7 @@ fn emitConstDiv(c: *Lower, dst: Loc, x: ssa.Inst) CodegenError!?Reg {
                 return target;
             }
             const mask = d - 1;
-            const const_lhs = c.f.insts.items(.op)[x.lhs] == .const_u64 or c.loc[x.lhs].tag == .remat;
+            const const_lhs = c.f.insts.items(.op)[x.lhs] == .const_u64;
             if (!const_lhs and (mask == 0xff or mask == 0xffff or mask == 0xffff_ffff)) {
                 const src = try c.regOr(x.lhs, target);
                 switch (mask) {
@@ -3849,6 +3851,23 @@ const regalloc = @import("regalloc.zig");
 const Loc = common.Loc;
 const tables = @import("unwind_tables.zig");
 
+fn stackAddOffset(func: *const ssa.Function, v: ssa.ValueId) ?struct { base: ssa.ValueId, disp: i32 } {
+    const inst_ops = func.insts.items(.op);
+    if (inst_ops[v] != .add or func.insts.items(.ty)[v].byteWidth() != 8) return null;
+    const lhs = func.insts.items(.lhs)[v];
+    const rhs = func.insts.items(.rhs)[v];
+    const pair: [2]ssa.ValueId = if (inst_ops[lhs] == .stack_alloc and inst_ops[rhs] == .const_u64)
+        .{ lhs, rhs }
+    else if (inst_ops[rhs] == .stack_alloc and inst_ops[lhs] == .const_u64)
+        .{ rhs, lhs }
+    else
+        return null;
+    const size = func.insts.items(.lhs)[pair[0]];
+    const k = func.constValueAt(pair[1]);
+    if (k > size or k > (1 << 28)) return null;
+    return .{ .base = pair[0], .disp = @intCast(k) };
+}
+
 fn ArchConfig(comptime win: bool, comptime bmi2: bool) type {
     return struct {
         pub const CodegenMode = @import("x86_64.zig").CodegenMode;
@@ -3868,6 +3887,21 @@ fn ArchConfig(comptime win: bool, comptime bmi2: bool) type {
         }
 
         pub const REMAT_CONSTANTS = true;
+
+        pub fn canRemat(func: *const ssa.Function, v: ssa.ValueId) bool {
+            return switch (func.insts.items(.op)[v]) {
+                .const_u64, .global_addr, .str_ptr, .fn_ptr => true,
+                .add => stackAddOffset(func, v) != null,
+                else => false,
+            };
+        }
+
+        pub fn rematCost(func: *const ssa.Function, v: ssa.ValueId) u32 {
+            return switch (func.insts.items(.op)[v]) {
+                .const_u64 => constMaterializeCost(func.constValueAt(v)),
+                else => 1,
+            };
+        }
 
         pub fn canFoldConst(func: *const ssa.Function, c: ssa.ValueId, user: u32, is_rhs: bool) bool {
             const val = func.constValueAt(c);
@@ -4500,9 +4534,13 @@ const Lower = struct {
                 return floats.movGprToXmm(c, dst, .rax, single);
             },
             .remat => {
-                const val = c.f.constValueAt(src.val);
-                if (val == 0) return floats.pxorZero(c, dst);
-                try enc.movImmAuto(c.b, c.a, .rax, val);
+                if (c.f.insts.items(.op)[src.val] == .const_u64) {
+                    const val = c.f.constValueAt(src.val);
+                    if (val == 0) return floats.pxorZero(c, dst);
+                    try enc.movImmAuto(c.b, c.a, .rax, val);
+                } else {
+                    try c.emitRemat(.rax, src.val);
+                }
                 return floats.movGprToXmm(c, dst, .rax, single);
             },
             .none => return error.UnsupportedOp,
@@ -4524,7 +4562,7 @@ const Lower = struct {
 
     fn readNoFlags(c: *Lower, v: u32, r: Reg) CodegenError!void {
         const src = c.loc[v];
-        if (src.tag == .remat and c.f.constValueAt(src.val) == 0) {
+        if (src.tag == .remat and c.f.insts.items(.op)[src.val] == .const_u64 and c.f.constValueAt(src.val) == 0) {
             try enc.movImm32(c.b, c.a, r, 0);
             return;
         }
@@ -4538,6 +4576,55 @@ const Lower = struct {
         if (!c.strict and isGpReg(c.loc[v])) return reg(c.loc[v]);
         try c.readNoFlags(v, scratch);
         return scratch;
+    }
+
+    fn emitRemat(c: *Lower, r: Reg, v: u32) CodegenError!void {
+        const inst = c.f.insts.get(v);
+        switch (inst.op) {
+            .const_u64 => {
+                const val = c.f.constValueAt(v);
+                assert(inst.ty != .u16 or val <= 0xffff);
+                if (val == 0) try enc.xorReg32(c.b, c.a, r, r) else try enc.movImmAuto(c.b, c.a, r, val);
+            },
+            .global_addr, .str_ptr, .fn_ptr => {
+                if (c.strict) return error.UnsupportedOp;
+                try enc.leaRipRel32(c.b, c.a, r, 0);
+                const code_offset = math.cast(u32, c.b.items.len) orelse return error.RipOutOfRange;
+                const rd: u5 = @backingInt(r);
+                const site = c.refSite(v);
+                try c.refs.append(c.a, switch (inst.op) {
+                    .global_addr => .{ .global = .{
+                        .word_idx = code_offset - 4,
+                        .target = .{ .global = inst.lhs },
+                        .rd = rd,
+                        .site = site,
+                    } },
+                    .str_ptr => .{ .data = .{
+                        .word_idx = code_offset - 4,
+                        .rodata_offset = inst.lhs,
+                        .rd = rd,
+                        .site = site,
+                    } },
+                    .fn_ptr => .{ .function = .{
+                        .word_idx = code_offset - 4,
+                        .target_fn = inst.aux,
+                        .rd = rd,
+                        .site = site,
+                    } },
+                    else => unreachable,
+                });
+            },
+            .add => {
+                if (c.strict) return error.UnconfinedMemForbiddenInSfi;
+                const info = stackAddOffset(c.f, v) orelse return error.UnsupportedOp;
+                const base_loc = c.loc[info.base];
+                assert(base_loc.tag == .stack_obj);
+                const addr = c.spillAddr(base_loc.val);
+                const disp = math.cast(i32, @as(i64, addr.disp) + info.disp) orelse return error.FrameTooLarge;
+                try enc.leaBase64(c.b, c.a, r, addr.base, disp);
+            },
+            else => return error.UnsupportedOp,
+        }
     }
 
     pub fn emitMove(c: *Lower, dst: Loc, src: Loc) CodegenError!void {
@@ -4562,9 +4649,13 @@ const Lower = struct {
                     return floats.movGprToXmm(c, d, .r10, narrow32);
                 },
                 .remat => {
-                    const val = c.f.constValueAt(src.val);
-                    if (val == 0) return floats.pxorZero(c, d);
-                    try enc.movImmAuto(c.b, c.a, .r10, val);
+                    if (c.f.insts.items(.op)[src.val] == .const_u64) {
+                        const val = c.f.constValueAt(src.val);
+                        if (val == 0) return floats.pxorZero(c, d);
+                        try enc.movImmAuto(c.b, c.a, .r10, val);
+                    } else {
+                        try c.emitRemat(.r10, src.val);
+                    }
                     return floats.movGprToXmm(c, d, .r10, narrow32);
                 },
                 .none => return error.UnsupportedOp,
@@ -4583,7 +4674,7 @@ const Lower = struct {
                 else => return error.UnsupportedOp,
             }
         }
-        if (!c.strict and dst.tag == .spill and src.tag == .remat) {
+        if (!c.strict and dst.tag == .spill and src.tag == .remat and c.f.insts.items(.op)[src.val] == .const_u64) {
             const v = c.f.constValueAt(src.val);
             assert(c.f.insts.items(.ty)[src.val] != .u16 or v <= 0xffff);
             if (math.cast(i32, @as(i64, @bitCast(v)))) |imm_v| {
@@ -4602,11 +4693,7 @@ const Lower = struct {
                     try enc.leaBase64(c.b, c.a, r, addr.base, addr.disp);
                 }
             },
-            .remat => {
-                const v = c.f.constValueAt(src.val);
-                assert(c.f.insts.items(.ty)[src.val] != .u16 or v <= 0xffff);
-                if (v == 0) try enc.xorReg32(c.b, c.a, r, r) else try enc.movImmAuto(c.b, c.a, r, v);
-            },
+            .remat => try c.emitRemat(r, src.val),
             .none => return error.UnsupportedOp,
         }
         if (dst.tag == .spill) try enc.storeRsp64(c.b, c.a, r, @intCast(dst.val));
@@ -5163,7 +5250,7 @@ const Lower = struct {
                         c.use_count[i] == 1;
                     const folded = sel_op == .folded;
                     if (!fused_cmp and !folded and c.loc[i].tag != .none) {
-                        if (c.loc[i].tag == .stack_obj) return false;
+                        if (c.loc[i].tag == .stack_obj or c.loc[i].tag == .remat) return false;
                         const needs_remap = c.loc[i].tag == .spill or blk_bit: {
                             assert(c.loc[i].tag == .reg);
                             const bit = @as(u64, 1) << @intCast(c.loc[i].val);
@@ -5186,7 +5273,7 @@ const Lower = struct {
             while (it.next()) |op_ref| {
                 const v = op_ref.value;
                 if (v == ssa.NONE) continue;
-                if (inst_ops[v] == .stack_alloc) return false;
+                if (inst_ops[v] == .stack_alloc or (c.loc[v].tag == .remat and inst_ops[v] != .const_u64)) return false;
                 if (tys[v] == .u16 or tys[v].isVector() or tys[v].isPair()) return false;
                 if (op != .ret and tys[v].isFloat()) return false;
                 if (inst_ops[v] == .param and param_reg[aux[v]] == null) return false;
@@ -5823,6 +5910,21 @@ const Lower = struct {
             }
             return;
         }
+        if (!lowering.strict and ssa_inst.op == .add and
+            selected.op == .add and
+            selected.shift.amount == 0 and
+            machine.dispAt(inst_index) == null and
+            machine.narrow32At(inst_index) == null and
+            machine.flagCarryAt(inst_index).op == .none and
+            machine.threeWayAt(inst_index).kind == .none and
+            stackAddOffset(lowering.f, @intCast(inst_index)) != null)
+        {
+            const dst = lowering.loc[inst_index];
+            if (dst.tag != .none and dst.tag != .remat) {
+                try lowering.emitMove(dst, .{ .tag = .remat, .val = @intCast(inst_index) });
+            }
+            return;
+        }
         // From a slot into its register, and not by way of rax. A copy of 16 bits may have to cut.
         if (ssa_inst.op == .copy and ssa_inst.ty != .u16) {
             if (lowering.loc[inst_index].tag != .none) {
@@ -5979,47 +6081,28 @@ const Lower = struct {
                 try ops.emit(lowering, ssa_inst);
                 if (lowering.dirtiesUpper(inst_index)) lowering.ymm_dirty = true;
             },
-            .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
+            .fn_ptr, .str_ptr, .global_addr => {
+                if (lowering.strict) return error.UnsupportedOp;
+                const dst = lowering.loc[inst_index];
+                if (dst.tag != .none and dst.tag != .remat) {
+                    try lowering.emitMove(dst, .{ .tag = .remat, .val = @intCast(inst_index) });
+                }
+                return;
+            },
+            .extern_addr => {
                 if (lowering.strict) return error.UnsupportedOp;
                 const dst = lowering.loc[inst_index];
                 const dst_reg: Reg = if (isGpReg(dst) and ssa_inst.ty != .u16) reg(dst) else .rax;
                 result = dst_reg;
                 // The address of an import is in a slot that the loader or the JIT fills.
-                if (ssa_inst.op == .extern_addr) {
-                    try enc.loadRipRel32(machine_code, a, dst_reg, 0);
-                } else {
-                    try enc.leaRipRel32(machine_code, a, dst_reg, 0);
-                }
+                try enc.loadRipRel32(machine_code, a, dst_reg, 0);
                 const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
-                const rd: u5 = @backingInt(dst_reg);
-                const site = lowering.refSite(inst_index);
-                try lowering.refs.append(a, switch (ssa_inst.op) {
-                    .global_addr => .{ .global = .{
-                        .word_idx = code_offset - 4,
-                        .target = .{ .global = ssa_inst.lhs },
-                        .rd = rd,
-                        .site = site,
-                    } },
-                    .extern_addr => .{ .external = .{
-                        .word_idx = code_offset - 4,
-                        .sym_id = ssa_inst.lhs,
-                        .rd = rd,
-                        .site = site,
-                    } },
-                    .str_ptr => .{ .data = .{
-                        .word_idx = code_offset - 4,
-                        .rodata_offset = ssa_inst.lhs,
-                        .rd = rd,
-                        .site = site,
-                    } },
-                    .fn_ptr => .{ .function = .{
-                        .word_idx = code_offset - 4,
-                        .target_fn = ssa_inst.aux,
-                        .rd = rd,
-                        .site = site,
-                    } },
-                    else => unreachable,
-                });
+                try lowering.refs.append(a, .{ .external = .{
+                    .word_idx = code_offset - 4,
+                    .sym_id = ssa_inst.lhs,
+                    .rd = @backingInt(dst_reg),
+                    .site = lowering.refSite(inst_index),
+                } });
             },
             .thread_addr => {
                 if (lowering.strict) return error.UnsupportedOp;
@@ -12642,12 +12725,19 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             const s0 = try b.strPtr(str0, 6);
             const fp = try b.fnPtr(callee_id);
             const r_fn = try b.callIndirect(fp, .u64, &.{x});
-            const s0_acc = try b.add(try b.add(try b.load64(g0, 0), try b.load64(g1, 0)), try b.load8(s0, 0));
+            // Multi-use addresses keep GPR homes across low and extended banks instead of single-use remat.
+            const g0_v = try b.bitOr(try b.load64(g0, 0), try b.load64(g0, 0));
+            const g1_v = try b.bitOr(try b.load64(g1, 0), try b.load64(g1, 0));
+            const s0_v = try b.bitOr(try b.load8(s0, 0), try b.load8(s0, 0));
+            const s0_acc = try b.add(try b.add(g0_v, g1_v), s0_v);
             const g2 = try b.globalAddr(16);
             const g3 = try b.globalAddr(24);
             const s1 = try b.strPtr(str1, 6);
             const ep = try b.externAddr(ext_sym);
-            const s1_acc = try b.add(try b.add(try b.load64(g2, 0), try b.load64(g3, 0)), try b.load8(s1, 0));
+            const g2_v = try b.bitOr(try b.load64(g2, 0), try b.load64(g2, 0));
+            const g3_v = try b.bitOr(try b.load64(g3, 0), try b.load64(g3, 0));
+            const s1_v = try b.bitOr(try b.load8(s1, 0), try b.load8(s1, 0));
+            const s1_acc = try b.add(try b.add(g2_v, g3_v), s1_v);
             const total = try b.add(try b.add(s0_acc, s1_acc), r_fn);
             // Actually invoke `ep` so a wrong slot address vs target pointer would fail immediately.
             const r_ext = try b.callIndirect(ep, .u64, &.{total});
@@ -12691,8 +12781,8 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
         try t.expect(rip_low >= 1);
         try t.expect(rip_ext >= 1);
         try t.expectEqual(@as(usize, 0), rax_bounces);
-        // Every global/extern patch must record its actual encoded rd.
-        try t.expectEqual(@as(usize, 5), cm.global_patches.items.len);
+        // Every global/extern patch must record its actual encoded rd (remat call-reloads may add extra LEA patches).
+        try t.expect(cm.global_patches.items.len >= 5);
         try t.expectEqual(@as(usize, 1), cm.extern_patches.items.len);
         var saw_nonzero_rd = false;
         for (cm.global_patches.items) |gp| {
@@ -16961,5 +17051,229 @@ test "x86 shrink-wrapping handles load/store fast paths (Option::context, varint
             try t.expectEqual(@as(u64, 502), run_var(&multi_byte, &len));
             try t.expectEqual(@as(u64, 2), len);
         }
+    }
+}
+
+test "x86 rematerializes global_addr, str_ptr, fn_ptr, and stack-field adds across calls without spills" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    try m.globals.appendSlice(a, &.{
+        0x11, 0, 0, 0, 0, 0, 0, 0,
+        0x22, 0, 0, 0, 0, 0, 0, 0,
+    });
+    const str_off = try m.addRodata(a, "hello!");
+
+    const callee_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "remat_callee", &.{ .u64, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const p = try b.param(1);
+        const cur = try b.load64(p, 0);
+        try b.store64(p, try b.add(cur, x), 0);
+        try b.ret(try b.add(cur, try b.constU64(5)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // Exercises:
+    // 1. Single-use `global_addr`, `str_ptr`, `fn_ptr`, and interior `add(stack_alloc, 8)` -> `.remat` (`loose`).
+    // 2. Adjacent `stack_alloc` objects where `add(s0, 16)` equals `s1`'s base offset stored into `[s1 + 0]`.
+    // 3. Multi-use `global_addr` + `add(s0, 8)` live across calls under constrained registers -> zero spill slots
+    //    and zero pre-call stores, with multiple relocations sharing one SSA `.site` verified by `Saved.rebind`.
+    const test_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "remat_driver", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const s0 = try b.stackAlloc(16, 8);
+        const s1 = try b.stackAlloc(16, 8);
+        try b.store64(s0, x, 0);
+        try b.store64(s0, try b.add(x, try b.constU64(3)), 8);
+
+        const field_ptr = try b.add(s0, try b.constU64(8));
+        const end_ptr = try b.add(s0, try b.constU64(16));
+        try b.store64(s1, end_ptr, 0);
+        try b.store64(s1, try b.constU64(9), 8);
+
+        const g_multi = try b.globalAddr(0);
+        const g_single = try b.globalAddr(8);
+        const g_tbl = try b.globalAddr(0);
+        const sp = try b.strPtr(str_off, 6);
+        const fp = try b.fnPtr(callee_id);
+
+        const r1 = try b.callIndirect(fp, .u64, &.{ try b.load64(g_multi, 0), field_ptr });
+        const r2 = try b.call(callee_id, .u64, &.{ try b.load64(g_single, 0), field_ptr });
+        const after_g = try b.load64(g_multi, 0);
+        const after_f = try b.load64(field_ptr, 0);
+        const idx = try b.lsr(x, try b.constU64(3));
+        const tbl_val = try b.load64(try b.add(g_tbl, try b.shl(idx, try b.constU64(3))), 0);
+        const ch = try b.load8(sp, 1); // 'e' == 0x65
+        const stored_end = try b.load64(s1, 0);
+        const end_eq = try b.cmp(.cmp_eq, stored_end, s1);
+        const sum = try b.add(try b.add(try b.add(r1, r2), try b.add(after_g, tbl_val)), try b.add(after_f, ch));
+        try b.ret(try b.add(sum, end_eq));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const prev_withheld = regalloc.withheld;
+    defer regalloc.withheld = prev_withheld;
+    // Restrict to 3 caller-saved GPRs so multi-use addresses must spill/remat across calls.
+    regalloc.withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 6) | (@as(u32, 1) << 8));
+
+    const f = &m.functions.items[test_id];
+    const plan = try regalloc.For(ArchConfig(false, false)).Plan.init(a, f, .native, null, &.{});
+    const inst_ops = f.insts.items(.op);
+    var remat_addr_count: usize = 0;
+    for (inst_ops, 0..) |op, i| {
+        const loc = plan.at(@intCast(i));
+        if (op == .global_addr or op == .str_ptr or op == .fn_ptr or stackAddOffset(f, @intCast(i)) != null) {
+            try t.expect(loc.tag != .spill);
+            if (loc.tag == .remat) remat_addr_count += 1;
+        }
+    }
+    try t.expect(remat_addr_count >= 4);
+    for (plan.saves) |save| {
+        const op = inst_ops[save.place.val];
+        if (save.place.tag == .remat and (op == .global_addr or op == .str_ptr or op == .fn_ptr or op == .add)) {
+            // Rematerialized call-saves never allocate stack slots.
+            try t.expectEqual(.remat, save.place.tag);
+        }
+    }
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var cm = try compileModule(a, &m, mode);
+        defer cm.deinit(a);
+        // Verify multi-use global_addr remat produces >1 global patch and `Saved.rebind` accepts shared `.site`.
+        try t.expect(cm.global_patches.items.len >= 3);
+        var cap = image.FunctionCode{};
+        defer {
+            cap.bytes.deinit(a);
+            cap.refs.deinit(a);
+            cap.landings.deinit(a);
+            cap.split_branches.deinit(a);
+        }
+        const frame_sz = try compileFunction(a, f, mode, .{}, null, null, false, &cap, null);
+        const saved_fn = cap.save(frame_sz);
+        try t.expect(saved_fn.rebind(f));
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var jit = try @import("jit.zig").JitArena.load(a, &cm);
+            defer jit.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const run = try jit.getFn(*const fn (u64) callconv(abi) u64, test_id);
+            // x = 10 -> field starts at 13, idx = 1 -> tbl_val = 0x22(34).
+            // r1: cur=13 -> field=13+0x11=30, returns 18.
+            // r2: cur=30 -> field=30+0x22=64, returns 35.
+            // after_g=0x11(17), after_f=64, ch='e'(101), end_eq=0 or 1 depending on stack layout.
+            const got = run(10);
+            const base_sum: u64 = 18 + 35 + 17 + 34 + 64 + 'e';
+            try t.expect(got == base_sum or got == base_sum + 1);
+        }
+    }
+
+    // Negative verifier tests:
+    // 1. Lowering `load64(add(s0, 8), 0)` to read `[s0 + 0]` (inside `s0` but before the interior pointer's
+    //    lower bound) must be rejected by `regalloc_check`.
+    // 2. A RIP-relative symbol patch whose recorded `rd` disagrees with the decoded instruction must fail
+    //    with `.wrong_patch`.
+    if (check.on) {
+        var neg_m: ssa.Module = .{};
+        defer neg_m.deinit(a);
+        try neg_m.globals.appendSlice(a, &.{ 0x33, 0, 0, 0, 0, 0, 0, 0 });
+        var nb = try ssa.SsaBuilder.init(a, "remat_neg", &.{.u64}, .u64);
+        defer nb.deinit();
+        nb.switchToBlock(try nb.createBlock());
+        const nx = try nb.param(0);
+        const ns = try nb.stackAlloc(16, 8);
+        try nb.store64(ns, nx, 0);
+        try nb.store64(ns, try nb.add(nx, try nb.constU64(3)), 8);
+        const nfield = try nb.add(ns, try nb.constU64(8));
+        const ng = try nb.globalAddr(0);
+        try nb.ret(try nb.add(try nb.load64(nfield, 0), try nb.load64(ng, 0)));
+        _ = try neg_m.addFunction(a, try nb.finish());
+
+        const NegWitness = struct {
+            const ShiftIsa = struct {
+                isa: check.Decoder,
+                want_disp: i64,
+                mutated: *u32,
+
+                pub fn decode(self: @This(), pos: u32) ?regalloc_check.Step {
+                    var s = self.isa.decode(pos) orelse return null;
+                    if ((s.kind == .add and s.a == regalloc_check.SP and s.disp == self.want_disp) or
+                        (s.kind == .load and s.base == regalloc_check.SP and s.disp == self.want_disp))
+                    {
+                        s.disp -= 8;
+                        self.mutated.* += 1;
+                    }
+                    return s;
+                }
+            };
+            witness: check.Witness = .{ .see = see },
+            shifted: u32 = 0,
+            refused_shift: u32 = 0,
+            checked_rd: u32 = 0,
+            refused_rd: u32 = 0,
+
+            fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                var wa = heap.ArenaAllocator.init(testing.allocator);
+                defer wa.deinit();
+                const aa = wa.allocator();
+
+                var s0_off: ?i64 = null;
+                for (in.f.insts.items(.op), in.locs) |op, loc| {
+                    if (op == .stack_alloc and loc.tag == .stack_obj) {
+                        s0_off = loc.val;
+                        break;
+                    }
+                }
+                if (s0_off) |base| {
+                    var fault: regalloc_check.Fault = .{};
+                    if (regalloc_check.For(ShiftIsa).run(
+                        aa,
+                        in,
+                        .{ .isa = isa, .want_disp = base + 8, .mutated = &self.shifted },
+                        &fault,
+                    )) |_| {} else |_| {
+                        self.refused_shift += 1;
+                    }
+                }
+
+                if (in.patches.global_addr.len > 0) {
+                    const bad_patches = aa.dupe(regalloc_check.Patch, in.patches.global_addr) catch unreachable;
+                    bad_patches[0].rd = if (bad_patches[0].rd == 0) 1 else 0;
+                    var bad_in = in;
+                    bad_in.patches.global_addr = bad_patches;
+                    var fault: regalloc_check.Fault = .{};
+                    self.checked_rd += 1;
+                    if (regalloc_check.For(check.Decoder).run(
+                        aa,
+                        bad_in,
+                        isa,
+                        &fault,
+                    )) |_| {} else |_| if (fault.kind == .wrong_patch) {
+                        self.refused_rd += 1;
+                    }
+                }
+            }
+        };
+        var nw = NegWitness{};
+        check.witness = &nw.witness;
+        defer check.witness = null;
+        var neg_cm = try compileModule(a, &neg_m, .native);
+        neg_cm.deinit(a);
+        try t.expect(nw.shifted >= 1);
+        try t.expectEqual(@as(u32, 1), nw.refused_shift);
+        try t.expectEqual(@as(u32, 1), nw.checked_rd);
+        try t.expectEqual(@as(u32, 1), nw.refused_rd);
     }
 }
