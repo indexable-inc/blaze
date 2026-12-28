@@ -2945,9 +2945,9 @@ test "x86 AVX2 YMM regression: memchr barrier and unequal splat loop phi" {
         defer img.deinit(a);
         const st = inspectAvx2(img.functionBytes(id));
         try testing.expectEqual(@as(usize, 0), st.stores_256);
-        try testing.expect(st.vpbroadcast >= 1);
-        try testing.expect(st.loads_256 >= 1);
-        try testing.expect(st.vzeroupper >= 1);
+        try testing.expectEqual(@as(usize, 0), st.vpbroadcast);
+        try testing.expectEqual(@as(usize, 0), st.loads_256);
+        try testing.expectEqual(@as(usize, 0), st.vzeroupper);
         try testing.expect(st.vzeroupper_before_all_exits);
         if (comptime host.cpu.arch == .x86_64) {
             if (CpuFeatures.native().avx2) {

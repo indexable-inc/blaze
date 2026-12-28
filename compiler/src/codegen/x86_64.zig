@@ -2741,10 +2741,12 @@ fn compileFunction(
         try ref_sites.extract(tmp, &loops.?);
     }
     const looped = if (loops) |*l| l else f;
+    var masked = if (!mode.isSfi()) try @import("x86_64/vec_masks.zig").lower(tmp, looped) else null;
+    const pre_homes = if (masked) |*m| m else looped;
     var homes = if (!mode.isSfi() and cpu.avx and cpu.avx2)
-        try avx2_pair.lower(tmp, looped, cpu) orelse try vector_homes.lower(tmp, looped)
+        try avx2_pair.lower(tmp, pre_homes, cpu) orelse try vector_homes.lower(tmp, pre_homes)
     else
-        try vector_homes.lower(tmp, looped);
+        try vector_homes.lower(tmp, pre_homes);
     if (homes) |*h| {
         const masks = callee_clobbers orelse &.{};
         if (!mode.isSfi() and opt.passes.runs(.late_constants)) {
@@ -2761,7 +2763,7 @@ fn compileFunction(
         .tmp = tmp,
         .b = &result.bytes,
         .orig = f,
-        .f = if (homes) |*h| h else looped,
+        .f = if (homes) |*h| h else pre_homes,
         .ref_sites = ref_sites,
         .mode = mode,
         .cpu = if (mode.isSfi()) .{} else cpu,
@@ -3168,7 +3170,7 @@ const Lower = struct {
             .global_addr, .extern_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             .memchr => {
                 if (c.strict) return error.UnconfinedMemForbiddenInSfi;
-                if ((c.cpu.avx and c.cpu.avx2) or (c.cpu.avx512f and c.cpu.avx512bw)) c.has_ymm = true;
+                if (ops.memchrUsesUpper(c.f, i, c.strict, c.cpu)) c.has_ymm = true;
             },
             .vector => {
                 if (c.strict) return error.UnconfinedMemForbiddenInSfi;
@@ -3621,7 +3623,7 @@ const Lower = struct {
 
     fn dirtiesUpper(c: *const Lower, i: usize) bool {
         return switch (c.f.insts.items(.op)[i]) {
-            .memchr => !c.strict and ((c.cpu.avx and c.cpu.avx2) or (c.cpu.avx512f and c.cpu.avx512bw)),
+            .memchr => ops.memchrUsesUpper(c.f, i, c.strict, c.cpu),
             .vector => blk: {
                 const aux = c.f.insts.items(.aux)[i];
                 if (ssa.VectorOp.isWideAny(aux)) break :blk true;
@@ -10245,6 +10247,83 @@ test "x86 AVX2 256-bit memchr vs SSE2 covers boundaries, vzeroupper CFG, live YM
                 try t.expectEqual(@as(u64, 70), runLiveYmm(&src_v, &dst_v, &buf, 128));
                 try t.expectEqualSlices(u64, &src_v, &dst_v);
                 buf[70] = 0x2a;
+            }
+        }
+    }
+}
+
+test "x86 tiny constant-length memchr emits compact scalar code without SIMD or vzeroupper" {
+    const t = testing;
+    const a = t.allocator;
+    const avx2_pair = @import("x86_64/avx2_pair.zig");
+    const lens = [_]u64{ 0, 1, 5, 15, 16, 32, 64 };
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var ids: [lens.len]u32 = undefined;
+    for (lens, 0..) |len, i| {
+        var b = try ssa.SsaBuilder.init(a, "const_memchr", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.memchr(try b.param(0), try b.param(1), try b.constU64(len)));
+        ids[i] = try m.addFunction(a, try b.finish());
+    }
+
+    const cpus = [_]CpuFeatures{
+        .{},
+        .{ .avx = true, .avx2 = true, .bmi1 = true },
+        .{ .avx = true, .avx2 = true, .bmi1 = true, .avx512f = true, .avx512bw = true },
+    };
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        for (cpus) |cpu| {
+            var img = try compileModuleFor(a, &m, mode, cpu);
+            defer img.deinit(a);
+
+            // `len = 0, 1, 5, 15` must emit zero 256/512-bit ops, zero vzeroupper, and stay compact.
+            for (0..4) |i| {
+                const bytes = img.functionBytes(ids[i]);
+                const st = avx2_pair.inspectAvx2(bytes);
+                try t.expectEqual(@as(usize, 0), st.vpbroadcast);
+                try t.expectEqual(@as(usize, 0), st.vpbroadcast_512);
+                try t.expectEqual(@as(usize, 0), st.vzeroupper);
+                try t.expect(bytes.len <= 64);
+            }
+            // `len = 16` must stay 128-bit (zero YMM/ZMM, zero vzeroupper).
+            {
+                const st = avx2_pair.inspectAvx2(img.functionBytes(ids[4]));
+                try t.expectEqual(@as(usize, 0), st.vpbroadcast);
+                try t.expectEqual(@as(usize, 0), st.vpbroadcast_512);
+                try t.expectEqual(@as(usize, 0), st.vzeroupper);
+            }
+            // `len = 32` must skip the 64-byte ZMM loop even on AVX-512.
+            if (cpu.avx512f and cpu.avx512bw) {
+                const st32 = avx2_pair.inspectAvx2(img.functionBytes(ids[5]));
+                try t.expectEqual(@as(usize, 0), st32.vpbroadcast_512);
+                const st64 = avx2_pair.inspectAvx2(img.functionBytes(ids[6]));
+                try t.expect(st64.vpbroadcast_512 >= 1);
+            }
+
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                const host_cpu = CpuFeatures.native();
+                const runnable = (!cpu.avx2 or (host_cpu.avx and host_cpu.avx2)) and
+                    (!cpu.bmi1 or host_cpu.bmi1) and
+                    (!cpu.avx512f or (host_cpu.avx512f and host_cpu.avx512bw));
+                if (!runnable) continue;
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var arena = try @import("jit.zig").JitArena.load(a, &img);
+                defer arena.deinit();
+                var buf: [64]u8 = @splat(0x33);
+                for (lens, 0..) |len, i| {
+                    const f = try arena.getFn(*const fn ([*]const u8, u64) callconv(abi) u64, ids[i]);
+                    try t.expectEqual(math.maxInt(u64), f(&buf, 0x55));
+                    for (0..@intCast(len)) |pos| {
+                        buf[pos] = 0x55;
+                        try t.expectEqual(@as(u64, pos), f(&buf, 0x55));
+                        buf[pos] = 0x33;
+                    }
+                }
             }
         }
     }

@@ -395,6 +395,38 @@ pub const Reader = struct {
         };
         return b.form;
     }
+
+    /// Refines `r.store` with dominating branch guards reaching `loop.head` (and its unique outside entry edge, if
+    /// any). Callers must balance with `r.store.forget(case)`.
+    pub fn enter(r: *Reader, loop: *const Form) !facts.Store.Case {
+        const case = r.store.suppose();
+        errdefer r.store.forget(case);
+        var chain: ArrayList(Block) = .empty;
+        var b = loop.head;
+        while (b != 0 and chain.items.len < r.f.blocks.items.len) {
+            try chain.append(r.a, b);
+            const dom = r.tree.idom[b];
+            if (dom == NONE or dom == b) break;
+            b = dom;
+        }
+        var i = chain.items.len;
+        while (i > 0) {
+            i -= 1;
+            const cur = chain.items[i];
+            const preds = r.f.predsOf(cur);
+            if (preds.len == 1) try passed(&r.store, preds[0], cur);
+        }
+        var outside: ?Block = null;
+        var outside_count: usize = 0;
+        for (r.f.predsOf(loop.head)) |p| {
+            if (!loop.has(p)) {
+                outside = p;
+                outside_count += 1;
+            }
+        }
+        if (outside_count == 1) try passed(&r.store, outside.?, loop.head);
+        return case;
+    }
 };
 
 /// What holds at each place, as `flow.zig` learns it, without a change.

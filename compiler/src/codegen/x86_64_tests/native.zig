@@ -71,7 +71,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.convertFloat(n, .f64, false);
     _ = try b.convertFloat(fp, .u64, true);
     _ = try b.convertFloat(fp, .u64, false);
-    _ = try b.memchr(ptr, n, d);
+    _ = try b.memchr(ptr, d, n);
     _ = try b.atomicLoad(.u64, ptr);
     try b.atomicStore(.u64, ptr, n);
     _ = try b.atomicRmwAdd(.u64, ptr, n);
