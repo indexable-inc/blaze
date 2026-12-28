@@ -156,6 +156,7 @@ pub const Input = struct {
     patches: Patches = .{},
     landings: []const Landing = &.{},
     masks: ?[]const u32 = null,
+    fp_masks: ?[]const u16 = null,
     abi: Abi,
     /// The convention of each `ssa.convention.Choice`, if a call here can name one.
     named: []const Abi = &.{},
@@ -211,18 +212,25 @@ pub const Input = struct {
             else
                 abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
             // The mask describes a return. Unwinding restores only what the convention preserves.
-            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (callee < masks.len) {
-                // The result is the call's, also where the callee never returns and so writes none.
-                const ty = in.f.insts.items(.ty)[i];
-                const result: u64 = if (ty == .void or ty.isFloat())
-                    0
-                else if (ty.isPair() and !abi.shared)
-                    (@as(u64, 1) << @intCast(abi.result[0])) | (@as(u64, 1) << @intCast(abi.result[1]))
-                else
-                    @as(u64, 1) << @intCast(abi.result[0]);
-                const vectors = abi.volatiles & (@as(u64, 0xffff_ffff) << FP);
-                return (masks[callee] & abi.volatiles) | result | vectors | abi.linker;
-            },
+            .call => if (!in.f.unwinds(i) and in.f.callConvention(i) == .system)
+                if (in.masks) |masks| if (callee < masks.len) {
+                    // The result is the call's, also where the callee never returns and so writes none.
+                    const ty = in.f.insts.items(.ty)[i];
+                    const result: u64 = if (ty == .void or ty.isFloat())
+                        0
+                    else if (ty.isPair() and !abi.shared)
+                        (@as(u64, 1) << @intCast(abi.result[0])) | (@as(u64, 1) << @intCast(abi.result[1]))
+                    else
+                        @as(u64, 1) << @intCast(abi.result[0]);
+                    const vectors: u64 = if (in.fp_masks) |fp_masks| blk: {
+                        debug.assert(fp_masks.len == masks.len);
+                        const fp_res: u64 = fpResultMask(ty, abi.shared);
+                        const hi_vecs = abi.volatiles & (@as(u64, 0xffff_0000) << FP);
+                        const lo_vecs = ((@as(u64, fp_masks[callee]) | fp_res) << FP) & abi.volatiles;
+                        break :blk lo_vecs | hi_vecs;
+                    } else abi.volatiles & (@as(u64, 0xffff_ffff) << FP);
+                    return (masks[callee] & abi.volatiles) | result | vectors | abi.linker;
+                },
             else => {},
         }
         return abi.volatiles;
@@ -249,6 +257,19 @@ pub const Cursor = struct {
         return .{ .stack = k.stack };
     }
 };
+
+/// Which XMM registers (bits 0..15) a call result writes on return.
+pub fn fpResultMask(ty: ssa.IrType, shared: bool) u16 {
+    return switch (ty) {
+        .f32, .f64, .pair_if, .pair_fi => 0x0001,
+        .pair64 => if (shared) 0x0001 else 0,
+        .pair_ff => 0x0003,
+        .pair_quad => 0x0101,
+        .floats3 => 0x0007,
+        .floats4 => 0x000f,
+        else => 0,
+    };
+}
 
 /// Which result register carries each word of a value that has more than one.
 pub fn halfRegister(ty: ssa.IrType, half: u2) u4 {
@@ -2425,10 +2446,10 @@ pub fn For(comptime Isa: type) type {
                 // Win64 returns nothing in RDX.
                 if (k == 1 and abi.shared) break;
                 if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
-                c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+                if (lost >> @intCast(FP + k) & 1 != 0) c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
             for (abi.result.len..@max(abi.result.len, tys[i].parts())) |k| {
-                c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+                if (lost >> @intCast(FP + k) & 1 != 0) c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
         }
 
@@ -2461,14 +2482,20 @@ pub fn For(comptime Isa: type) type {
                     .low, .entry => cell,
                     else => .junk,
                 });
-                if (r >= FP and r < FLAGS) {
-                    const bit: u32 = @as(u32, 1) << @intCast(r - FP);
-                    c.s.wide_fp &= ~bit;
-                    c.s.wide512_fp &= ~bit;
-                    c.s.upper_lost |= bit;
-                    c.s.upper256_lost |= bit;
-                }
             }
+            // Calls never preserve upper YMM/ZMM lanes (callees may execute vzeroupper).
+            for (0..16) |k| {
+                const r: u8 = FP + @as(u8, @intCast(k));
+                const bit: u32 = @as(u32, 1) << @intCast(k);
+                const cell = c.s.regs[r];
+                const wide_obj = cell.tag == .object and c.lhs[cell.val] > 16;
+                const wide_tmp = cell.tag == .temp and (c.s.wide_fp & bit) != 0;
+                if (wide_obj or wide_tmp) c.write(r, .junk);
+            }
+            c.s.wide_fp = 0;
+            c.s.wide512_fp = 0;
+            c.s.upper_lost = 0xffff_ffff;
+            c.s.upper256_lost = 0xffff_ffff;
             c.s.regs[FLAGS] = .junk;
             c.s.flags_ovf_only = false;
             c.s.kmask = @splat(.junk);

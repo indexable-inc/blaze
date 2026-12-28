@@ -156,7 +156,7 @@ const CompileBatch = struct {
             return;
         }
         if (batch.store) |store| {
-            const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, result) catch |err| {
+            const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, null, result) catch |err| {
                 result.frame = err;
                 return;
             };
