@@ -436,7 +436,6 @@ fn load(
         db,
         try p.crates(a),
         &p.plan,
-        p.keys,
         at,
         if (opened.program) |x| &x.own else judged,
         .{ .pool = workers },
@@ -808,7 +807,6 @@ fn here(
         db,
         try p.crates(scratch),
         &p.plan,
-        p.keys,
         if (how.from == .fresh) null else placed(lib),
         null,
         .{ .pool = o.pool },
@@ -3315,6 +3313,14 @@ fn checkedProgram(
         }
         build_explanation.spans = spans;
     }
+    // Name the pack slot by package, portable root path, and target rather than absolute output path so worktrees share
+    // opt-1 and native-1 without collapsing distinct targets or standalone files into one slot.
+    const pack_name = try packName(
+        a,
+        root.options.package_name,
+        root.options.printed_file,
+        if (dest) |d| d.name else root.options.name,
+    );
     if (optimization.freeze) |file| {
         try @import("../codegen/frozen.zig").write(
             io,
@@ -3326,7 +3332,7 @@ fn checkedProgram(
                 .entry = product.entry,
                 .symbols = symbols,
                 .libraries = linked.libraries.keys(),
-                .name = if (dest) |d| d.file else root.options.name,
+                .name = pack_name,
             },
         );
     }
@@ -3338,7 +3344,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name },
+            .{ .goal = goal, .name = pack_name },
             build_explanation,
         )
     else
@@ -3349,7 +3355,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name },
+            .{ .goal = goal, .name = pack_name },
             optimization.inventory,
         ) catch |err| {
             if (err != error.UnresolvedWasmExternal) return err;
@@ -3878,7 +3884,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const team: Team = .{ .pool = lease.pool };
         const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
-        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        const keys = try verdicts.keys(a, &p.plan, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
         try t.expectEqual(
@@ -3890,7 +3896,6 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
                 &db,
                 try p.crates(a),
                 &p.plan,
-                p.keys,
                 at,
                 null,
                 team,
@@ -3968,7 +3973,7 @@ test "rust.check rust-version changes library method availability even with a wa
         const team: Team = .{ .pool = lease.pool };
         const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
-        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        const keys = try verdicts.keys(a, &p.plan, at, team);
         try t.expectEqual(null, p.plan.built[0].?.options.rust_version);
         try t.expectEqual(i != 0, try stored.has(verdicts.checkedKey(keys[0])));
         try t.expectEqual(case[1], try stored.has(verdicts.checkedKey(keys[keys.len - 1])));
@@ -3979,7 +3984,6 @@ test "rust.check rust-version changes library method availability even with a wa
             &db,
             try p.crates(a),
             &p.plan,
-            p.keys,
             at,
             null,
             team,
@@ -7189,4 +7193,118 @@ test "project.commands test respects --no-default-features, --features and --all
         0,
         try runMade(a, t.io, alt_made, .{ .build = alt_build, .quiet = true }, &.{}, &out.writer),
     );
+}
+
+/// Portable pack-slot name shared across worktrees of the same target while separating workspace members and targets.
+fn packName(a: A, package_name: S, printed_file: S, target_name: S) !S {
+    return fmt.allocPrint(a, "{s}:{s}:{s}", .{ package_name, printed_file, target_name });
+}
+
+test "rust.check packName shares across worktrees and separates standalone files and targets" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const a_test = try packName(a, "demo", "crates/a/src/lib.rs", "demo-tests");
+    const b_test = try packName(a, "demo", "crates/b/src/lib.rs", "demo-tests");
+    const a_bin = try packName(a, "demo", "crates/a/src/main.rs", "demo");
+    const solo_a = try packName(a, "", "alpha.rs", "alpha");
+    const solo_b = try packName(a, "", "beta.rs", "beta");
+    try t.expect(!std.mem.eql(u8, a_test, b_test));
+    try t.expect(!std.mem.eql(u8, a_test, a_bin));
+    try t.expect(!std.mem.eql(u8, solo_a, solo_b));
+}
+
+test "rust.host two worktrees share native pack slots while keeping CARGO_MANIFEST_DIR and diagnostics exact" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+
+    const dir = trial.tmp.dir;
+    for ([_]S{ "store", "wt-a/src", "wt-b/src" }) |sub| try dir.createDirPath(t.io, sub);
+    const store_home = try dir.realPathFileAlloc(t.io, "store", a);
+    const wt_a = try dir.realPathFileAlloc(t.io, "wt-a", a);
+    const wt_b = try dir.realPathFileAlloc(t.io, "wt-b", a);
+    const manifest =
+        \\[package]
+        \\name = "wt_shared"
+        \\version = "1.0.0"
+        \\edition = "2024"
+    ;
+    const pure_src =
+        \\pub fn add(a: i32, b: i32) -> i32 { a + b }
+        \\#[test] fn math_and_file() {
+        \\    assert_eq!(add(20, 22), 42);
+        \\    assert_eq!(file!(), "src/lib.rs");
+        \\}
+    ;
+    for ([_]S{ "wt-a", "wt-b" }) |wt| {
+        try dir.writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ wt, "Cargo.toml" }), .data = manifest });
+        try dir.writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ wt, "src/lib.rs" }), .data = pure_src });
+    }
+
+    const countEntries = struct {
+        fn run(io: Io, base: S, sub: S) !usize {
+            var d = Io.Dir.openDirAbsolute(io, base, .{}) catch return 0;
+            defer d.close(io);
+            var sub_dir = d.openDir(io, sub, .{ .iterate = true }) catch return 0;
+            defer sub_dir.close(io);
+            var it = sub_dir.iterate();
+            var n: usize = 0;
+            while (try it.next(io)) |entry| {
+                if (entry.kind == .file) n += 1;
+            }
+            return n;
+        }
+    }.run;
+
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+
+    const opt_a: BuildOptions = .{ .dir = wt_a, .tests = true, .goal = .build, .target = trial.host };
+    const made_a = try make(a, t.io, store_home, &trial.lib, opt_a, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made_a.status);
+    try t.expectEqual(0, try runMade(a, t.io, made_a, .{ .build = opt_a, .quiet = true }, &.{}, &out.writer));
+    const native_files_a = try countEntries(t.io, store_home, ".blaze/store/native-1");
+    try t.expect(native_files_a >= 1);
+
+    // Identical crate in WT-B routes to the exact same native-1 pack slot (no new slot file created).
+    const opt_b: BuildOptions = .{ .dir = wt_b, .tests = true, .goal = .build, .target = trial.host };
+    const made_b = try make(a, t.io, store_home, &trial.lib, opt_b, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made_b.status);
+    try t.expectEqual(0, try runMade(a, t.io, made_b, .{ .build = opt_b, .quiet = true }, &.{}, &out.writer));
+    try t.expectEqual(native_files_a, try countEntries(t.io, store_home, ".blaze/store/native-1"));
+
+    // Soundness: env!("CARGO_MANIFEST_DIR") in WT-B must return WT-B's own directory, never WT-A's.
+    const env_src =
+        \\pub fn add(a: i32, b: i32) -> i32 { a + b }
+        \\#[test] fn manifest_dir_is_own_worktree() {
+        \\    assert_eq!(add(20, 22), 42);
+        \\    assert_eq!(file!(), "src/lib.rs");
+        \\    let runtime_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        \\    assert_eq!(env!("CARGO_MANIFEST_DIR"), runtime_dir.as_str());
+        \\}
+    ;
+    for ([_]S{ "wt-a/src/lib.rs", "wt-b/src/lib.rs" }) |sub| {
+        try dir.writeFile(t.io, .{ .sub_path = sub, .data = env_src });
+    }
+    const env_a = try make(a, t.io, store_home, &trial.lib, opt_a, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, env_a.status);
+    try t.expectEqual(0, try runMade(a, t.io, env_a, .{ .build = opt_a, .quiet = true }, &.{}, &out.writer));
+    const env_b = try make(a, t.io, store_home, &trial.lib, opt_b, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, env_b.status);
+    try t.expectEqual(0, try runMade(a, t.io, env_b, .{ .build = opt_b, .quiet = true }, &.{}, &out.writer));
+
+    // Soundness: diagnostics in WT-B report WT-B's path and never leak WT-A's path.
+    try dir.writeFile(t.io, .{ .sub_path = "wt-b/src/lib.rs", .data = "pub fn broken() -> bool { 1u8 }\n" });
+    out.clearRetainingCapacity();
+    const broken_b = try make(a, t.io, store_home, &trial.lib, opt_b, trial.lease.pool, &out.writer);
+    try t.expectEqual(1, broken_b.status);
+    try t.expect(std.mem.find(u8, out.written(), "src/lib.rs") != null);
+    try t.expect(std.mem.find(u8, out.written(), "wt-a") == null);
 }
