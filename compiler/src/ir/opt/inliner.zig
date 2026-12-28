@@ -650,7 +650,7 @@ pub fn inlineActive(
     const n_fns = module.functions.items.len;
     if (n_fns == 0) return 0;
 
-    var scratch_arena = heap.ArenaAllocator.init(allocator);
+    var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
