@@ -165,7 +165,7 @@ const LibraryEdit = struct {
         const a = self.a;
         const io = self.io;
         const dest = try fs.path.join(a, &.{ home, ".blaze/library", digest, library_name });
-        const out = try fmt.allocPrint(a, "{s}.tmp-{s}", .{ dest, try randomName(a, io) });
+        const out = try fmt.allocPrint(a, "{s}.tmp-{s}", .{ dest, randomName(io) });
         try cwd().createDirPath(io, out);
         defer discard(io, out);
         const prefix = try mem.concat(a, u8, &.{ "--prefix=", try cwd().realPathFileAlloc(io, out, a), "/" });
@@ -184,16 +184,19 @@ const LibraryEdit = struct {
         const text = try self.finished();
         const digest = try libraryDigest(text);
         const sum = try self.archiveSum(text);
+        // Other pins can still be in conflict, and that must stop here, before the home has the new library.
+        const pins_path = try fs.path.join(a, &.{ at, "src/store/pins.zig" });
+        const pins = try repin(a, try cwd().readFileAlloc(self.io, pins_path, a, .unlimited), &digest, &sum);
         try self.install(home, &digest, &sum);
-        try publish(a, self.io, at, text, &digest, &sum);
+        try publish(a, self.io, at, text, pins);
         if (!builtin.is_test) print("library {s}\n", .{digest});
     }
 };
 
-fn randomName(a: A, io: Io) !S {
+fn randomName(io: Io) [16]u8 {
     var random: [8]u8 = undefined;
     io.random(&random);
-    return a.dupe(u8, &fmt.bytesToHex(random, .lower));
+    return fmt.bytesToHex(random, .lower);
 }
 
 fn discard(io: Io, folder: S) void {
@@ -201,13 +204,9 @@ fn discard(io: Io, folder: S) void {
 }
 
 fn checkLibrary(a: A, io: Io, path: S, digest: S, sum: S, remedy: S) !void {
-    var executable = true;
     if (shared.libraryFiles(a, io, path, digest)) |found| {
         var files = found;
         if (mem.eql(u8, &try shared.librarySum(a, &files), sum)) return;
-        executable = for (files.values()) |file| {
-            if (file.executable) break true;
-        } else false;
     } else |err| switch (err) {
         error.WrongLibrary, error.FileNotFound, error.NotDir, error.LinkInLibrary, error.StreamTooLong => {},
         else => {
@@ -216,14 +215,14 @@ fn checkLibrary(a: A, io: Io, path: S, digest: S, sum: S, remedy: S) !void {
         },
     }
     if (!builtin.is_test) {
-        print("{s} is not the library of its pins. {s}\n", .{ path, remedy });
-        if (!executable) print("None of its files is executable: the blaze that installed it lost that.\n", .{});
+        const why = "It was edited, or an older blaze lost its executable bits when it installed it.";
+        print("{s} is not the library of its pins. {s} {s}\n", .{ path, why, remedy });
     }
     return error.WrongLibrary;
 }
 
 fn temporary(a: A, io: Io, at: S) !S {
-    return fmt.allocPrint(a, "{s}/.zig-cache/library-{s}", .{ at, try randomName(a, io) });
+    return fmt.allocPrint(a, "{s}/.zig-cache/library-{s}", .{ at, randomName(io) });
 }
 
 /// A file that waits beside `path` with its bytes already written, so that only a rename is left to fail.
@@ -235,14 +234,13 @@ fn staged(io: Io, path: S, bytes: S) !Io.File.Atomic {
 }
 
 /// Changes the patch and its pins together. A run that finds only one of them changed has no library to start from.
-fn publish(a: A, io: Io, at: S, text: S, digest: S, sum: S) !void {
+fn publish(a: A, io: Io, at: S, text: S, pins: S) !void {
     const patch_path = try fs.path.join(a, &.{ at, "library.patch" });
     const pins_path = try fs.path.join(a, &.{ at, "src/store/pins.zig" });
     const old = try cwd().readFileAlloc(io, patch_path, a, .unlimited);
-    const updated = try repin(a, try cwd().readFileAlloc(io, pins_path, a, .unlimited), digest, sum);
     var next_patch = try staged(io, patch_path, text);
     defer next_patch.deinit(io);
-    var next_pins = try staged(io, pins_path, updated);
+    var next_pins = try staged(io, pins_path, pins);
     defer next_pins.deinit(io);
     var undo = try staged(io, patch_path, old);
     defer undo.deinit(io);
@@ -800,6 +798,20 @@ test "release: write-library checks the destination before it changes either pin
     try cwd().createDir(sample.io, dest, .default_dir);
     try sample.writeLibrary(edit);
     try sample.expectUnchanged(after);
+}
+
+test "release: a conflict in another pin stops write-library before the home gets a library" {
+    const sample: *LibrarySample = try .init();
+    defer sample.deinit();
+    const a = sample.a;
+    _ = try sample.commit("before", .empty);
+    const pins = (try sample.state()).pins;
+    const conflict = "<<<<<<< ours\nconst other = 1;\n=======\nconst other = 2;\n>>>>>>> theirs\n";
+    try put(a, sample.io, sample.at, "src/store/pins.zig", try mem.concat(a, u8, &.{ pins, conflict }));
+    const before = try sample.state();
+    const edit = try sample.edited(try filesFrom(a, &.{.{ "src", "after\n" }}));
+    try testing.expectError(error.ResolveOtherPins, sample.writeLibrary(edit));
+    try sample.expectUnchanged(before);
 }
 
 test "release: a failed pins replacement leaves write-library retryable" {
