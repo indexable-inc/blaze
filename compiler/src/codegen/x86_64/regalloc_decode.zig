@@ -169,13 +169,14 @@ pub fn verify(
     kind: Convention,
     locs: []const common.Loc,
     masks: ?[]const u32,
+    fp_masks: ?[]const u16,
     refs: anytype,
     e: Emitted,
     trace: ?*@import("../../ir/explain.zig").Trace,
 ) check.Error!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const in = try input(arena.allocator(), f, kind, locs, masks, refs, e);
+    const in = try input(arena.allocator(), f, kind, locs, masks, fp_masks, refs, e);
     const isa = Decoder{ .code = e.code };
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
@@ -205,6 +206,7 @@ pub fn input(
     kind: Convention,
     locs: []const common.Loc,
     masks: ?[]const u32,
+    fp_masks: ?[]const u16,
     refs: anytype,
     e: Emitted,
 ) error{OutOfMemory}!check.Input {
@@ -390,6 +392,7 @@ pub fn input(
         .jumps = jumps.items,
         .landings = e.landings,
         .masks = masks,
+        .fp_masks = fp_masks,
         .patches = .{
             .call = calls.items,
             .fn_ptr = functions.items,
@@ -493,38 +496,61 @@ pub const Decoder = struct {
     }
 };
 
-/// Decodes every GPR written by `code`, matching each direct `call rel32` against `refs` (in code order).
-/// Indirect calls/jumps, syscalls, unmatched calls, or undecodable bytes saturate to `full_mask`.
-pub fn clobberMask(code: []const u8, refs: anytype, full_mask: u32) u32 {
-    if (code.len == 0) return full_mask;
+pub const ClobberMasks = struct {
+    gp: u32,
+    fp: u16,
+};
+
+/// Decodes every GPR (0..15) and XMM (0..15) register written by `code`, matching each direct `call rel32` against
+/// `refs` (in code order). Indirect calls/jumps, syscalls, unmatched calls, or undecodable bytes saturate to
+/// `{ full_gp, full_fp }`. `vzeroupper` preserves bits 0..127 of XMM0..15 (upper YMM/ZMM lanes are invalidated at
+/// calls separately).
+pub fn clobberMasks(code: []const u8, refs: anytype, full_gp: u32, full_fp: u16) ClobberMasks {
+    const full: ClobberMasks = .{ .gp = full_gp, .fp = full_fp };
+    if (code.len == 0) return full;
     const decoder = Decoder{ .code = code };
-    var mask: u32 = 0;
+    var gp: u32 = 0;
+    var fp: u16 = 0;
     var returns = false;
     var ref_idx: usize = 0;
     var pos: u32 = 0;
     while (pos < code.len) {
-        const s = decoder.decode(pos) orelse return full_mask;
+        const s = decoder.decode(pos) orelse return full;
         std.debug.assert(s.next > pos);
         switch (s.kind) {
-            .call_reg, .jump_reg, .syscall => return full_mask,
+            .call_reg, .jump_reg, .syscall => return full,
             .call => {
                 const disp = pos + 1;
                 while (ref_idx < refs.len and (refs[ref_idx] != .call or refs[ref_idx].call.word_idx < disp)) {
                     ref_idx += 1;
                 }
-                if (ref_idx >= refs.len or refs[ref_idx].call.word_idx != disp) return full_mask;
+                if (ref_idx >= refs.len or refs[ref_idx].call.word_idx != disp) return full;
                 ref_idx += 1;
             },
             .ret => returns = true,
             else => {},
         }
-        if (s.rd < 16) mask |= @as(u32, 1) << @intCast(s.rd);
-        if (s.rd2 < 16) mask |= @as(u32, 1) << @intCast(s.rd2);
+        inline for (.{ s.rd, s.rd2 }) |dst| {
+            if (dst < 16) {
+                gp |= @as(u32, 1) << @intCast(dst);
+            } else if (dst >= FP and dst < FP + 16) {
+                fp |= @as(u16, 1) << @intCast(dst - FP);
+            }
+        }
         pos = s.next;
     }
-    // A caller takes its result from rax (and rdx on SysV), even from a function that never returns.
-    if (!returns) mask |= (1 << RAX) | (1 << RDX);
-    return mask & full_mask;
+    // A caller takes its result from rax/rdx or xmm0/xmm1, even from a function that never returns.
+    if (!returns) {
+        gp |= (1 << RAX) | (1 << RDX);
+        fp |= 0x0003;
+    }
+    return .{ .gp = gp & full_gp, .fp = fp & full_fp };
+}
+
+/// Decodes every GPR written by `code`, matching each direct `call rel32` against `refs` (in code order).
+/// Indirect calls/jumps, syscalls, unmatched calls, or undecodable bytes saturate to `full_mask`.
+pub fn clobberMask(code: []const u8, refs: anytype, full_mask: u32) u32 {
+    return clobberMasks(code, refs, full_mask, 0xffff).gp;
 }
 
 const Reader = struct {
@@ -691,7 +717,7 @@ fn instruction(r: *Reader) ?Step {
         0xe9 => return if (prefix == .none and r.rex == null) .{ .kind = .jump, .target = r.branch(i32) } else null,
         0xe8 => return if (prefix == .none and r.rex == null) .{ .kind = .call, .target = r.branch(i32) } else null,
         0x70...0x7f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i8) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i8) }
         else
             null,
         0x62 => return if (prefix != .none or r.rex != null) null else decodeEvex(r),
@@ -727,6 +753,8 @@ fn instruction(r: *Reader) ?Step {
         0x83,
         0xc1,
         0xc6,
+        0x28,
+        0x80,
         0xc7,
         0xd3,
         0xf7,
@@ -869,6 +897,11 @@ fn instruction(r: *Reader) ?Step {
             .flags_in = true,
             .flags_out = true,
         },
+        0x28 => {
+            if (prefix != .none or r.wide or reg == SP) return null;
+            if (r.rex == null and (m.rm >= 4 or m.reg >= 4)) return null;
+            return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .order = .arith, .flags_out = true };
+        },
         0x29 => return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .order = .arith, .flags_out = true },
         0x31 => {
             if (rm == reg and width >= 4) return .{ .kind = .imm, .rd = rm, .imm = 0, .flags_out = true };
@@ -884,6 +917,12 @@ fn instruction(r: *Reader) ?Step {
             if (prefix != .none or reg == SP) return null;
             _ = if (op == 0x6b) @as(i64, r.int(i8)) else r.int(i32);
             return .{ .kind = .op, .rd = reg, .b = rm, .order = .arith, .flags_clobber = true };
+        },
+        0x80 => {
+            if (prefix != .none or r.wide or (m.reg & 7) != 3) return null;
+            if (r.rex == null and m.rm >= 4) return null;
+            _ = r.byte();
+            return .{ .kind = .op, .rd = rm, .a = rm, .flags_in = true, .flags_out = true };
         },
         0x81, 0x83 => {
             if (prefix != .none) return null;
@@ -929,7 +968,15 @@ fn instruction(r: *Reader) ?Step {
             if (m.reg == 3) return .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true };
             if (!r.wide) return null;
             return switch (m.reg & 7) {
-                4, 5 => .{ .kind = .op, .rd = RAX, .rd2 = RDX, .a = RAX, .b = rm, .flags_clobber = true },
+                4, 5 => .{
+                    .kind = .op,
+                    .rd = RAX,
+                    .rd2 = RDX,
+                    .a = RAX,
+                    .b = rm,
+                    .flags_out = true,
+                    .flags_ovf_only = true,
+                },
                 6, 7 => .{
                     .kind = .op,
                     .rd = RAX,
@@ -1008,7 +1055,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             else => null,
         } else null,
         0x80...0x8f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i32) }
         else
             null,
         // BSWAP r32 / r64 for all GPRs except RSP.
@@ -1050,17 +1097,32 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x40...0x4f => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .b = gpr(m.reg), .order = .choose, .flags_in = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.rm),
+                .b = gpr(m.reg),
+                .order = .choose,
+                .flags_in = true,
+                .flags_need_all = (op & 0x0f) > 3,
+            },
         0x90...0x9f => {
             if (m.rm == NO) return null;
             const to = low8(r, m.rm);
             if (to == 4) return null;
-            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true };
+            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true, .flags_need_all = (op & 0x0f) > 3 };
         },
         0xaf => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_clobber = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.reg),
+                .b = gpr(m.rm),
+                .flags_out = true,
+                .flags_ovf_only = true,
+            },
         0xb6, 0xb7 => {
             const byte = op == 0xb6;
             if (m.rm == NO) return m.load(gpr(m.reg), if (byte) 1 else 2);
@@ -2872,8 +2934,28 @@ test "x86 decode handles BMI1 blsr/blsmsk/blsi, BMI2 bzhi, and adc/sbb while rej
     );
     const s_sbb0 = (Decoder{ .code = "\x49\x83\xdc\x00" }).decode(0).?;
     try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 12, .a = 12, .flags_in = true, .flags_out = true }, s_sbb0);
+    // `sbb al, 0`, `sbb dil, 0`, `sbb r11b, 0`, `sub al, cl`, `sub dil, r11b`
+    const s_sbb8_al = (Decoder{ .code = "\x80\xd8\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 3, .rd = 0, .a = 0, .flags_in = true, .flags_out = true }, s_sbb8_al);
+    const s_sbb8_dil = (Decoder{ .code = "\x40\x80\xdf\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 7, .a = 7, .flags_in = true, .flags_out = true }, s_sbb8_dil);
+    const s_sbb8_r11 = (Decoder{ .code = "\x41\x80\xdb\x00" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 4, .rd = 11, .a = 11, .flags_in = true, .flags_out = true },
+        s_sbb8_r11,
+    );
+    const s_sub8_ac = (Decoder{ .code = "\x28\xc8" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 2, .rd = 0, .a = 0, .b = 1, .order = .arith, .flags_out = true },
+        s_sub8_ac,
+    );
+    const s_sub8_dr11 = (Decoder{ .code = "\x44\x28\xdf" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 3, .rd = 7, .a = 7, .b = 11, .order = .arith, .flags_out = true },
+        s_sub8_dr11,
+    );
     // Reject invalid BMI encodings: R'=0 (r_bit=1) on F3, bad ext /0 or /4 on F3, L=1, dst=rsp, and 66-prefixed
-    // adc/sbb.
+    // adc/sbb or invalid 8-bit sub/sbb encodings.
     for ([_][]const u8{
         "\xc4\x62\xf8\xf3\xcf", // blsr with R=1
         "\xc4\xe2\xf8\xf3\xc7", // F3 /0
@@ -2884,5 +2966,74 @@ test "x86 decode handles BMI1 blsr/blsmsk/blsi, BMI2 bzhi, and adc/sbb while rej
         "\xc4\xe2\xf0\xf5\xe3", // bzhi rsp, rbx, rcx
         "\x66\x11\xc8", // 16-bit adc
         "\x66\x19\xc8", // 16-bit sbb
+        "\x80\xdc\x00", // sbb ah, 0 (no REX)
+        "\x40\x80\xdc\x00", // sbb spl, 0
+        "\x48\x80\xd8\x00", // REX.W sbb al, 0
+        "\x80\xc0\x00", // add al, 0 (not /3)
+        "\x28\xe0", // sub al, ah (no REX)
+        "\x40\x28\xe0", // sub al, spl
+        "\x48\x28\xc8", // REX.W sub al, cl
     }) |bad| try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
+}
+
+test "x86_64 clobberMasks tracks legacy SSE, VEX, and EVEX XMM writes and fails closed on unknown ops" {
+    const t = std.testing;
+    const full_gp: u32 = 0x0fc7;
+    const full_fp: u16 = 0xffff;
+    const no_refs = [_]struct { call: struct { word_idx: u32 } }{};
+
+    // Pure integer function (`lea rax, [rdi + rsi]; ret`): gp = {RAX}, fp = 0.
+    try t.expectEqual(
+        ClobberMasks{ .gp = 1 << RAX, .fp = 0 },
+        clobberMasks("\x48\x8d\x04\x37\xc3", &no_refs, full_gp, full_fp),
+    );
+    // Legacy SSE writes xmm3 (`addsd xmm3, xmm2`), store (`movsd [rdi], xmm5` -> no write),
+    // `ucomisd xmm6, xmm7` (flags only -> no write), `movq rax, xmm5` (GPR only), `movq xmm11, rsi` (xmm11), `ret`.
+    const sse_seq = "\xf2\x0f\x58\xda" ++ // addsd xmm3, xmm2
+        "\xf2\x0f\x11\x2f" ++ // movsd [rdi], xmm5
+        "\x66\x0f\x2e\xf7" ++ // ucomisd xmm6, xmm7
+        "\x66\x48\x0f\x7e\xe8" ++ // movq rax, xmm5
+        "\x66\x4c\x0f\x6e\xde" ++ // movq xmm11, rsi
+        "\xc3";
+    try t.expectEqual(
+        ClobberMasks{ .gp = 1 << RAX, .fp = (1 << 3) | (1 << 11) },
+        clobberMasks(sse_seq, &no_refs, full_gp, full_fp),
+    );
+    // VEX 2-byte (`vmulsd xmm9, xmm10, xmm3`) + 3-byte (`vpaddd ymm6, ymm4, ymm5`) + `vzeroupper` + `ret`:
+    // `vzeroupper` preserves bits 0..127 of XMM0..15, so only xmm6 and xmm9 are marked clobbered.
+    const vex_seq = "\xc5\x2b\x59\xcb" ++ // vmulsd xmm9, xmm10, xmm3
+        "\xc4\xe1\x5d\xfe\xf5" ++ // vpaddd ymm6, ymm4, ymm5
+        "\xc5\xf8\x77" ++ // vzeroupper
+        "\xc3";
+    try t.expectEqual(
+        ClobberMasks{ .gp = 0, .fp = (1 << 6) | (1 << 9) },
+        clobberMasks(vex_seq, &no_refs, full_gp, full_fp),
+    );
+    // EVEX: `vprold xmm16, xmm17, 7` (xmm16 >= 16 -> not in u16 mask), `vpcmpeqb k1, zmm1, zmm0` (k-mask -> not XMM),
+    // `vpmullq ymm12, ymm21, ymm22` (xmm12 -> bit 12), `ret`.
+    const evex_seq = "\x62\xb1\x7d\x00\x72\xc9\x07" ++ // vprold xmm16, xmm17, 7
+        "\x62\xf1\x75\x48\x74\xc8" ++ // vpcmpeqb k1, zmm1, zmm0
+        "\x62\x32\xd5\x20\x40\xe6" ++ // vpmullq ymm12, ymm21, ymm22 (R=0, R'=1 -> reg5=12)
+        "\xc3";
+    try t.expectEqual(
+        ClobberMasks{ .gp = 0, .fp = 1 << 12 },
+        clobberMasks(evex_seq, &no_refs, full_gp, full_fp),
+    );
+    // Win64 full_fp mask (`0x003f`) strips callee-saved xmm6..xmm15 while keeping xmm0..xmm5.
+    try t.expectEqual(
+        ClobberMasks{ .gp = 1 << RAX, .fp = 1 << 3 },
+        clobberMasks(sse_seq, &no_refs, full_gp, 0x003f),
+    );
+    // Fail-closed: undecodable byte, indirect call (`call r11`), syscall (`0f 05`), and empty code saturate both masks.
+    for ([_][]const u8{ "", "\x0f\x05\xc3", "\x41\xff\xd3\xc3", "\x06\xc3" }) |opaque_seq| {
+        try t.expectEqual(
+            ClobberMasks{ .gp = full_gp, .fp = full_fp },
+            clobberMasks(opaque_seq, &no_refs, full_gp, full_fp),
+        );
+    }
+    // Non-returning function (`ud2`) conservatively marks rax/rdx and xmm0/xmm1.
+    try t.expectEqual(
+        ClobberMasks{ .gp = (1 << RAX) | (1 << RDX), .fp = 0x0003 },
+        clobberMasks("\x0f\x0b", &no_refs, full_gp, full_fp),
+    );
 }

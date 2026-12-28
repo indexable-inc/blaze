@@ -133,8 +133,8 @@ fn Ring(comptime T: type, comptime cap_pow2: usize, comptime legacy: bool) type 
 
 const pool = @import("work_pool.zig");
 
-/// Initialize in place. What was given last can be given back or grow: a pass that asks for a table each time that it
-/// changes a large function would hold gigabytes of them otherwise. All the rest expires together at the job boundary.
+/// Initialize in place. The last allocation can grow or be freed in place, and all
+/// overflow beyond `scratch_kept` returns to the backing allocator at the job boundary.
 pub const CoreScratch = struct {
     buf: [128 * 1024]u8 align(128),
     first: std.heap.BufferFirstAllocator,
@@ -151,8 +151,11 @@ pub const CoreScratch = struct {
 
     pub inline fn reset(self: *CoreScratch) void {
         self.first.fixed_buffer_allocator.reset();
-        // Failed consolidation still resets the arena.
-        _ = self.arena.reset(.retain_capacity);
+        if (self.arena.queryCapacity() != 0) {
+            @branchHint(.unlikely);
+            // Failed consolidation still resets the arena.
+            _ = self.arena.reset(.{ .retain_with_limit = @import("arena.zig").scratch_kept });
+        }
     }
 
     pub fn allocator(self: *CoreScratch) A {

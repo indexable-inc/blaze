@@ -598,7 +598,7 @@ pub fn runModuleWithTeam(
         defer local.deinit();
         var count: u32 = 0;
         for (active[0..active_n]) |i| {
-            _ = local.reset(.retain_capacity);
+            _ = local.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             if (try partialEvalFunc(a, local.allocator(), module, i)) {
                 if (modified) |mask| mask[i] = true;
                 count += 1;
@@ -641,7 +641,7 @@ pub fn runModuleWithTeam(
     defer local.deinit();
     var count: u32 = 0;
     for (active[first_pos..active_n]) |i| {
-        _ = local.reset(.retain_capacity);
+        _ = local.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         if (try partialEvalFunc(a, local.allocator(), module, i)) {
             if (modified) |mask| mask[i] = true;
             count += 1;

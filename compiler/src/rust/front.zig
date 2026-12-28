@@ -3,6 +3,7 @@
 const std = @import("std");
 const dense = @import("../store/dense.zig");
 const names = @import("names/crate.zig");
+const paths = @import("paths.zig");
 const files = @import("names/files.zig");
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const now = @import("../accel/platform.zig").now;
@@ -110,7 +111,7 @@ pub const ScriptFacts = struct {
     pub fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, read: Read) !void {
         if (!matches(try read(a, script.root), facts.digest)) return;
         for (facts.includes) |file| {
-            const path = try @import("paths.zig").slashed(
+            const path = try paths.slashed(
                 a,
                 try fs.path.resolve(a, &.{ fs.path.dirname(script.root) orelse ".", file.path }),
             );
@@ -487,16 +488,40 @@ pub const Plan = struct {
     /// depends on. Equal keys build equal crates, so who keeps an expanded crate, or an answer about all of one, needs
     /// these.
     pub fn keys(p: *const Plan, a: A) ![]const Key {
-        return p.digests(a, true);
+        return p.digests(a, .exact);
     }
 
-    /// The same without what the scripts printed, so an edit that lets one print something else keeps them. Who keeps
-    /// answers piece by piece finds them by these, and compares the expanded crates: see `names/settings.zig`.
+    /// The same without absolute worktree paths, environment variables or what the scripts printed, so another
+    /// worktree or an edit that lets a script print something else shares stored answers, and compares the expanded
+    /// crates: see `names/settings.zig`.
     pub fn asked(p: *const Plan, a: A) ![]const Key {
-        return p.digests(a, false);
+        return p.digests(a, .portable);
     }
 
-    fn digests(p: *const Plan, a: A, comptime printed: bool) ![]const Key {
+    /// A unit's root path stripped of its worktree or package directory prefix so two checkouts of the same project
+    /// hash to the same key.
+    pub fn portableRoot(p: *const Plan, u: Unit) Str {
+        if (p.printed) |shown| if (paths.below(shown.dir, u.root)) |rel| return rel;
+        if (u.package.workspace) |ws| if (paths.below(ws, u.root)) |rel| return rel;
+        if (paths.below(u.package.dir, u.root)) |rel| return rel;
+        return u.root;
+    }
+
+    fn portableDir(p: *const Plan, u: Unit) Str {
+        if (u.package.workspace) |ws| {
+            if (mem.eql(u8, ws, u.package.dir)) return "";
+            if (paths.below(ws, u.package.dir)) |rel| return rel;
+        }
+        if (p.printed) |shown| {
+            if (mem.eql(u8, shown.dir, u.package.dir)) return "";
+            if (paths.below(shown.dir, u.package.dir)) |rel| return rel;
+        }
+        return "";
+    }
+
+    const DigestMode = enum { exact, portable };
+
+    fn digests(p: *const Plan, a: A, comptime mode: DigestMode) ![]const Key {
         const out = try a.alloc(Key, p.units.len);
         for (p.units, p.needed, out, 0..) |u, need, *key, i| {
             if (!need) {
@@ -516,14 +541,34 @@ pub const Plan = struct {
                     to.update(dense.one(&mem.nativeToLittle(u64, n)));
                 }
             };
-            for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| {
-                put.text(&h, s);
+            if (mode == .exact) {
+                for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| {
+                    put.text(&h, s);
+                }
+            } else {
+                for ([_]Str{
+                    u.package.name,
+                    u.package.version,
+                    p.portableDir(u),
+                    p.portableRoot(u),
+                    u.crate_name,
+                    u.edition.name(),
+                    @tagName(u.target.kind),
+                }) |s| {
+                    put.text(&h, s);
+                }
+                h.update(&.{@intFromBool(u.package.checksum != null)});
+                if (u.package.checksum) |sum| h.update(&sum);
             }
             put.number(&h, u.package.limit.bits);
             // A manifest edit alone can make a previously accepted literal an error.
             put.number(&h, @backingInt(u.package.overflowLevel()));
-            // What a crate may name decides whether it has a fault.
-            put.text(&h, u.package.workspace orelse "");
+            if (mode == .exact) {
+                // What a crate may name decides whether it has a fault.
+                put.text(&h, u.package.workspace orelse "");
+            } else {
+                h.update(&.{@intFromBool(u.package.workspace != null)});
+            }
             if (u.primary) {
                 if (p.rust_version) |v| {
                     put.text(&h, "--rust-version");
@@ -534,13 +579,15 @@ pub const Plan = struct {
                 put.number(&h, list.len);
                 for (list) |s| put.text(&h, s);
             }
-            put.number(&h, u.env.len);
-            for (u.env) |v| {
-                put.text(&h, v.name);
-                put.text(&h, v.value);
+            if (mode == .exact) {
+                put.number(&h, u.env.len);
+                for (u.env) |v| {
+                    put.text(&h, v.name);
+                    put.text(&h, v.value);
+                }
             }
             put.number(&h, if (u.build_script == null) 0 else if (p.missingOutput(i)) 1 else 2);
-            if (printed) {
+            if (mode == .exact) {
                 if (u.build_script) |script| {
                     if (!p.missingOutput(i)) {
                         h.update(&p.scripts[script].?.digest);

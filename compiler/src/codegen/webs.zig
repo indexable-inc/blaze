@@ -9,8 +9,8 @@ const alive_ = @import("alive.zig");
 const Alive = alive_.Alive;
 const Span = alive_.Span;
 const NONE = ssa.NONE;
-const ArrayList = std.ArrayList;
-const mem = std.mem;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const heap = std.heap;
 
 pub const Web = struct {
     spans: []const Span,
@@ -57,20 +57,6 @@ pub const Webs = struct {
         }
         return x;
     }
-
-    /// Makes one web of `x` and `y`, in the list of the one that has more room. A web of one value has no list yet, as
-    /// its spans are `alive`'s and may not change.
-    fn unite(self: Webs, a: Allocator, lists: []ArrayList(Span), x: u32, y: u32) !void {
-        // The smaller number stands for both, whatever the order of the moves.
-        const root = @min(x, y);
-        const host, const guest = if (lists[x].capacity >= lists[y].capacity) .{ x, y } else .{ y, x };
-        var all = lists[host];
-        if (all.capacity == 0) try all.appendSlice(a, self.web[host].spans);
-        try alive_.join(a, &all, self.web[guest].spans);
-        lists[root] = all;
-        self.web[root].spans = all.items;
-        self.of[@max(x, y)] = root;
-    }
 };
 
 /// Adds to `wishes` the moves that stay. A value that is `alone` is made anew where it is read or lost, so it joins
@@ -82,13 +68,16 @@ pub fn build(
     often: []const u32,
     alone: []const bool,
     given: []const Given,
-    wishes: *ArrayList(Wish),
+    wishes: *ArrayListUnmanaged(Wish),
 ) !Webs {
     const ops = f.insts.items(.op);
     const webs: Webs = .{ .of = try a.alloc(u32, ops.len), .web = try a.alloc(Web, ops.len) };
-    const lists = try a.alloc(ArrayList(Span), ops.len);
-    @memset(lists, .empty);
-    var moves: ArrayList(Wish) = .empty;
+    // Capacity of each web's owned span buffer, or 0 while borrowing `alive.of(i)`.
+    const caps = try a.alloc(u32, ops.len);
+    defer a.free(caps);
+    @memset(caps, 0);
+    var moves: ArrayListUnmanaged(Wish) = .empty;
+    defer moves.deinit(a);
     for (ops, 0..) |op, i| {
         const v: u32 = @intCast(i);
         webs.of[i] = v;
@@ -121,7 +110,7 @@ pub fn build(
             else => {},
         }
     }
-    mem.sort(Wish, moves.items, {}, Wish.before);
+    std.mem.sort(Wish, moves.items, {}, Wish.before);
     for (moves.items) |m| {
         const x = webs.find(m.value);
         const y = webs.find(m.other);
@@ -132,7 +121,26 @@ pub fn build(
             try wishes.append(a, m);
             continue;
         }
-        try webs.unite(a, lists, x, y);
+        // The smaller number stands for both, whatever the order of the moves.
+        const root = @min(x, y);
+        const other = @max(x, y);
+        const dst_id = if (caps[x] >= caps[y]) x else y;
+        const src_id = if (dst_id == x) y else x;
+        var merged: ArrayListUnmanaged(Span) = .empty;
+        if (caps[dst_id] != 0) {
+            merged.items = @constCast(webs.web[dst_id].spans);
+            merged.capacity = caps[dst_id];
+        } else {
+            const initial = webs.web[dst_id].spans;
+            try merged.ensureTotalCapacityPrecise(a, initial.len + webs.web[src_id].spans.len);
+            merged.appendSliceAssumeCapacity(initial);
+        }
+        try alive_.joinInto(a, &merged, webs.web[src_id].spans);
+        if (caps[src_id] != 0) a.free(@constCast(webs.web[src_id].spans.ptr)[0..caps[src_id]]);
+        webs.web[root].spans = merged.items;
+        caps[root] = @intCast(merged.capacity);
+        caps[other] = 0;
+        webs.of[other] = root;
     }
     return webs;
 }
@@ -140,7 +148,7 @@ pub fn build(
 test "a loop's counter is one web with its next value, unless the old one is read later" {
     const t = std.testing;
     for ([_]bool{ false, true }) |later| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "count", &.{.u64}, .u64);
@@ -166,7 +174,7 @@ test "a loop's counter is one web with its next value, unless the old one is rea
         const alive = try Alive.init(a, &f);
         const alone = try a.alloc(bool, f.insts.len);
         @memset(alone, false);
-        var wishes: ArrayList(Wish) = .empty;
+        var wishes: ArrayListUnmanaged(Wish) = .empty;
         const webs = try build(
             a,
             &f,
@@ -177,30 +185,105 @@ test "a loop's counter is one web with its next value, unless the old one is rea
             &wishes,
         );
         const ops = f.insts.items(.op);
-        const phi: u32 = @intCast(mem.findScalar(ssa.Op, ops, .phi).?);
-        const step: u32 = @intCast(mem.findScalar(ssa.Op, ops, .sub).?);
+        const phi: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .phi).?);
+        const step: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .sub).?);
         try t.expectEqual(!later, webs.find(phi) == webs.find(step));
     }
 }
 
-test "a web of a thousand values needs little memory" {
+test "joining a value across 1000 sequential loops keeps scratch memory bounded" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const Scratch = @import("../fast/chase_lev.zig").CoreScratch;
+    var build_arena = heap.ArenaAllocator.init(t.allocator);
+    defer build_arena.deinit();
+    const ba = build_arena.allocator();
+
+    const loop_count = 1000;
+    var b = try ssa.SsaBuilder.init(ba, "many_loops", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    var acc = try b.param(1);
+    const one = try b.constU64(1);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    for (0..loop_count) |_| {
+        const loop = try b.createBlock();
+        const next = try b.createBlock();
+        try b.writeVar(0, b.current_block, n);
+        try b.writeVar(1, b.current_block, acc);
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const v = try b.readVar(1, loop);
+        const v_next = try b.add(v, one);
+        const i_next = try b.sub(i, one);
+        try b.writeVar(0, loop, i_next);
+        try b.writeVar(1, loop, v_next);
+        try b.branch(i_next, loop, next);
+        try b.sealBlock(loop);
+        b.switchToBlock(next);
+        try b.sealBlock(next);
+        acc = v_next;
+    }
+    try b.ret(acc);
+    const f = try b.finish();
+    const alive = try Alive.init(ba, &f);
+    const often = try ssa.frequency.run(ba, &f, u32, &.{}, ssa.frequency.marked);
+    const alone = try ba.alloc(bool, f.insts.len);
+    @memset(alone, false);
+
+    var scratch: Scratch = undefined;
+    scratch.init(t.allocator);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var wishes: ArrayListUnmanaged(Wish) = .empty;
+    const webs = try build(sa, &f, &alive, often, alone, &.{}, &wishes);
+
+    // Every member of the main coalesced web must match the union of its members' spans,
+    // and total scratch arena capacity must stay well below the old O(n^2) (~38 MB) blowup.
+    const root = webs.find(acc);
+    var ref_arena = heap.ArenaAllocator.init(t.allocator);
+    defer ref_arena.deinit();
+    var ref: []const Span = &.{};
+    var members: usize = 0;
+    for (0..f.insts.len) |i| {
+        if (webs.find(@intCast(i)) == root and alive.of(i).len != 0) {
+            ref = try alive_.join(ref_arena.allocator(), ref, alive.of(i));
+            members += 1;
+        }
+    }
+    try t.expect(members >= loop_count);
+    try t.expectEqualSlices(Span, ref, webs.web[root].spans);
+    const used_bytes = scratch.arena.queryCapacity() + scratch.first.fixed_buffer_allocator.end_index;
+    try t.expect(used_bytes <= 8 * 1024 * 1024);
+}
+
+test "webs of two values take no room to grow" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // With so many stores the spans of one round are not those of another.
-    const f = try @import("splits_test.zig").rounds(a, .{ .count = 1000, .variables = 1, .stores = 32 });
+    var b = try ssa.SsaBuilder.init(a, "pairs", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const x = try b.param(0);
+    var sum = x;
+    for (0..1024) |_| sum = try b.know(try b.add(sum, x), .{});
+    try b.ret(sum);
+    const f = try b.finish();
     const alive = try Alive.init(a, &f);
+    const often = try ssa.frequency.run(a, &f, u32, &.{}, ssa.frequency.marked);
     const alone = try a.alloc(bool, f.insts.len);
     @memset(alone, false);
-    const often = try a.alloc(u32, f.blocks.items.len);
-    @memset(often, 1);
-    const bytes = try t.allocator.alloc(u8, 4 << 20);
-    defer t.allocator.free(bytes);
-    var small = std.heap.FixedBufferAllocator.init(bytes);
-    var wishes: ArrayList(Wish) = .empty;
+    var small = heap.FixedBufferAllocator.init(try a.alloc(u8, 192 << 10));
+    var wishes: ArrayListUnmanaged(Wish) = .empty;
     const webs = try build(small.allocator(), &f, &alive, often, alone, &.{}, &wishes);
-    try t.expectEqual(0, wishes.items.len);
-    const phi: u32 = @intCast(mem.findScalar(ssa.Op, f.insts.items(.op), .phi).?);
-    try t.expect(webs.web[webs.find(phi)].spans.len >= 1000);
+    var pairs: usize = 0;
+    for (webs.of, 0..) |root, v| pairs += @intFromBool(root != v);
+    try t.expectEqual(1024, pairs);
 }

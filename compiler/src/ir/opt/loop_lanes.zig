@@ -132,6 +132,7 @@ fn arrange(a: A, f: *F, scratch: A, move: bool) !Result {
     var fields: ArrayList(Fields) = .empty;
     const Move = @import("temporary.zig").Move;
     var moves: ArrayList(Move) = .empty;
+    var searched: usize = 0;
     for (heads) |head| {
         if (!r.plain(head)) {
             if (runs(.loop_lanes)) {
@@ -148,7 +149,7 @@ fn arrange(a: A, f: *F, scratch: A, move: bool) !Result {
         if (move and moves.items.len < cost.stack_moves) {
             if (Move.whole(f, form)) |item| try moves.append(s, item);
         }
-        const d = draft(s, r, form) catch |err| switch (err) {
+        const d = draftWith(s, r, form, &searched) catch |err| switch (err) {
             error.No => {
                 if (runs(.loop_lanes)) {
                     if (try Fields.choose(s, f, form)) |pairs| {
@@ -336,9 +337,20 @@ const Word = struct {
 
 /// Lanes for all that the turns do, or a search for the turn that leaves.
 fn draft(a: A, r: *Reader, form: *const Form) Error!*Draft {
+    var searched: usize = 0;
+    return draftWith(a, r, form, &searched);
+}
+
+fn draftWith(a: A, r: *Reader, form: *const Form, searched: *usize) Error!*Draft {
     if (runs(.loop_lanes)) if (Draft.write(a, r, form)) |d| return d else |err| if (err != error.No) return err;
-    if (!runs(.loop_search)) return error.No;
-    for (form.exits) |e| if (e.asks.data) return @import("loop_search.zig").write(a, r, form);
+    if (!runs(.loop_search) or searched.* >= cost.searched_loops) return error.No;
+    for (form.exits) |e| {
+        if (e.asks.data) {
+            const d = try @import("loop_search.zig").write(a, r, form);
+            searched.* += 1;
+            return d;
+        }
+    }
     return error.No;
 }
 
@@ -798,6 +810,64 @@ pub const Draft = struct {
         return if (v < d.base) d.r.store.settled[v].single() else null;
     }
 
+    /// Sound upper bound on a value computed in the loop preheader, using active path-refined facts in `d.r.store`.
+    pub fn maxTurns(d: *const Draft, v: Id) u64 {
+        return d.rangeOf(v, 8).umax;
+    }
+
+    fn rangeOf(d: *const Draft, v: Id, depth: u8) @import("facts.zig").Range {
+        if (v < d.base) return d.r.store.of(v).meet(d.r.store.settled[v]);
+        if (depth == 0) return .top;
+        const x = d.inst(v);
+        return switch (x.op) {
+            .const_u64 => .exact(x.constVal()),
+            .copy, .reinterpret => d.rangeOf(x.lhs, depth - 1),
+            .bit_and => blk: {
+                const l = d.rangeOf(x.lhs, depth - 1);
+                const r = d.rangeOf(x.rhs, depth - 1);
+                break :blk .upTo(@min(l.umax, r.umax));
+            },
+            .lsr => blk: {
+                const l = d.rangeOf(x.lhs, depth - 1);
+                const by = d.rangeOf(x.rhs, depth - 1).single() orelse break :blk .top;
+                if (by >= 64) break :blk .exact(0);
+                break :blk .{ .umin = l.umin >> @intCast(by), .umax = l.umax >> @intCast(by) };
+            },
+            .add => blk: {
+                const l = d.rangeOf(x.lhs, depth - 1);
+                const r = d.rangeOf(x.rhs, depth - 1);
+                if (@as(u128, l.umax) + r.umax > full) break :blk .top;
+                break :blk .{ .umin = l.umin + r.umin, .umax = l.umax + r.umax };
+            },
+            .sub => blk: {
+                const l = d.rangeOf(x.lhs, depth - 1);
+                const r = d.rangeOf(x.rhs, depth - 1);
+                if (l.umin < r.umax) break :blk .top;
+                break :blk .{ .umin = l.umin - r.umax, .umax = l.umax - r.umin };
+            },
+            .select => blk: {
+                const cond = d.inst(x.lhs);
+                if (cond.op == .cmp_ult or cond.op == .cmp_ule) {
+                    if (cond.lhs == x.rhs and cond.rhs == x.aux) {
+                        const a = d.rangeOf(x.rhs, depth - 1);
+                        const b = d.rangeOf(x.aux, depth - 1);
+                        break :blk .{ .umin = @min(a.umin, b.umin), .umax = @min(a.umax, b.umax) };
+                    }
+                    if (d.constant(x.aux) == 0) {
+                        const yes = d.inst(x.rhs);
+                        if (yes.op == .sub and yes.lhs == cond.rhs and yes.rhs == cond.lhs) {
+                            const lo = d.rangeOf(cond.lhs, depth - 1);
+                            const hi = d.rangeOf(cond.rhs, depth - 1);
+                            break :blk .upTo(hi.umax -| lo.umin);
+                        }
+                    }
+                }
+                break :blk d.rangeOf(x.rhs, depth - 1).join(d.rangeOf(x.aux, depth - 1));
+            },
+            else => .top,
+        };
+    }
+
     pub fn word(d: *Draft, c: u64) Error!Id {
         return d.put(ssa.Inst.makeConst(.u64, c));
     }
@@ -939,6 +1009,10 @@ pub const Draft = struct {
         var l = d.sumOf(x.lhs);
         var r = d.sumOf(x.rhs);
         if (!d.form.regular(d.r, l) or !d.form.regular(d.r, r)) return keep(.exit);
+        // Keep an already-computed loop-invariant bound as a single SSA value when the counter has no symbolic
+        // parts to cancel with it: avoids re-emitting outer arithmetic and preserves its `facts.Store` range.
+        if (l.len == 0 and r.turn.none() and r.len > 1 and !d.form.has(d.r.store.home[x.rhs])) r = .of(x.rhs);
+        if (r.len == 0 and l.turn.none() and l.len > 1 and !d.form.has(d.r.store.home[x.lhs])) l = .of(x.lhs);
         // As `l < r`, or `l <= r`, or a difference.
         const strict = switch (x.op) {
             .cmp_ult, .cmp_lt => e.stays,

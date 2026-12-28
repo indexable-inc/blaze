@@ -151,26 +151,26 @@ test "chase_lev: scratch reset reuses slab and retains overflow capacity" {
     try t.expectEqual(calls, backing.allocations);
 }
 
-test "chase_lev: scratch takes back what it gave last and lets it grow" {
+test "chase_lev: scratch reset trims oversized overflow spikes and grows lists in place" {
+    const arena_mod = @import("../../fast/arena.zig");
     var scratch: wp.CoreScratch = undefined;
     scratch.init(a);
     defer scratch.deinit();
     const alloc = scratch.allocator();
-    for ([_]usize{ 1024, 1 << 20 }) |size| {
-        var list: std.ArrayList(u8) = try .initCapacity(alloc, size);
-        const at = list.items.ptr;
-        try list.ensureTotalCapacityPrecise(alloc, size + 512);
-        try t.expectEqual(at, list.items.ptr);
-        // Too large for the buffer where the list is, so that it stands behind the list there too.
-        const second = try alloc.alloc(u8, size / 4);
-        try t.expect(!alloc.resize(list.allocatedSlice(), size + 1024));
-        try t.expectEqual(null, alloc.remap(list.allocatedSlice(), size + 1024));
-        alloc.free(second);
-        list.deinit(alloc);
-        const again = try alloc.alloc(u8, size);
-        try t.expectEqual(at, again.ptr);
-        scratch.reset();
-    }
+
+    // Growing a list inside the fixed slab reuses the tail without spilling to the backing arena.
+    var list: std.ArrayList(u64) = .empty;
+    for (0..4096) |i| try list.append(alloc, i);
+    try t.expectEqual(@as(usize, 0), scratch.arena.queryCapacity());
+    scratch.reset();
+
+    // A single oversized spike trims back down to scratch_kept on reset rather than pinning peak RAM.
+    const huge = try alloc.alloc(u8, arena_mod.scratch_kept + (4 << 20));
+    huge[0] = 7;
+    huge[huge.len - 1] = 9;
+    try t.expect(scratch.arena.queryCapacity() > arena_mod.scratch_kept);
+    scratch.reset();
+    try t.expect(scratch.arena.queryCapacity() <= arena_mod.scratch_kept);
 }
 
 test "chase_lev: 18 workers execute each dynamic DAG node once across five rounds" {

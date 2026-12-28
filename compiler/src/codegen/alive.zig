@@ -11,9 +11,8 @@ const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const Function = ssa.Function;
 const NONE = ssa.NONE;
-const ArrayList = std.ArrayList;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const mem = std.mem;
-const assert = std.debug.assert;
 
 pub const Span = struct {
     /// The moments `64 * chunk` to `64 * chunk + 63`.
@@ -96,7 +95,7 @@ pub const Alive = struct {
         @memset(user, NONE);
         const last = try a.alloc(u32, n);
         for (last, 0..) |*x, i| x.* = @intCast(i);
-        var uses: ArrayList(Use) = .empty;
+        var uses: ArrayListUnmanaged(Use) = .empty;
         const home = try a.alloc(u32, n);
         for (f.blocks.items, 0..) |block, b| {
             for (block.inst_start..block.inst_end) |i| {
@@ -129,7 +128,7 @@ pub const Alive = struct {
         };
         @memset(walk.into, NONE);
         @memset(walk.seen, NONE);
-        var spans: ArrayList(Span) = .empty;
+        var spans: ArrayListUnmanaged(Span) = .empty;
         const loops_to_entry = f.predsOf(0).len != 0;
         for (ops, 0..) |op, i| {
             const v: u32 = @intCast(i);
@@ -181,7 +180,7 @@ const Walk = struct {
     fn value(
         w: *Walk,
         a: Allocator,
-        spans: *ArrayList(Span),
+        spans: *ArrayListUnmanaged(Span),
         first: u32,
         v: u32,
         made: u32,
@@ -217,8 +216,8 @@ const Walk = struct {
         return blocks[x].inst_start < blocks[y].inst_start;
     }
 
-    fn add(a: Allocator, spans: *ArrayList(Span), first: u32, start: u32, end: u32) !void {
-        assert(start < end);
+    fn add(a: Allocator, spans: *ArrayListUnmanaged(Span), first: u32, start: u32, end: u32) !void {
+        std.debug.assert(start < end);
         var at = start;
         while (at < end) {
             const chunk = at / 64;
@@ -246,57 +245,75 @@ pub fn meet(x: []const Span, y: []const Span) bool {
     return false;
 }
 
-/// Moments in any order as spans in the order of the chunks, one for each.
-pub fn sorted(spans: []Span) []const Span {
-    mem.sort(Span, spans, {}, struct {
-        fn before(_: void, x: Span, y: Span) bool {
-            return x.chunk < y.chunk;
-        }
-    }.before);
+pub fn join(a: Allocator, x: []const Span, y: []const Span) ![]const Span {
+    const all = try a.alloc(Span, x.len + y.len);
     var n: usize = 0;
-    for (spans) |s| {
-        if (n != 0 and spans[n - 1].chunk == s.chunk) spans[n - 1].bits |= s.bits else {
-            spans[n] = s;
-            n += 1;
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < x.len or k < y.len) : (n += 1) {
+        if (k == y.len or (i < x.len and x[i].chunk < y[k].chunk)) {
+            all[n] = x[i];
+            i += 1;
+        } else if (i == x.len or y[k].chunk < x[i].chunk) {
+            all[n] = y[k];
+            k += 1;
+        } else {
+            all[n] = .{ .chunk = x[i].chunk, .bits = x[i].bits | y[k].bits };
+            i += 1;
+            k += 1;
         }
     }
-    return spans[0..n];
+    return all[0..n];
 }
 
-/// Adds `more` to `list`. Both are in the order of the chunks with one span for each, and so is what comes out. A web
-/// takes thousands of these, so what is there stays there and makes room from the back.
-pub fn join(a: Allocator, list: *ArrayList(Span), more: []const Span) !void {
-    var from = list.items.len;
-    var fresh: usize = 0;
+/// Merges sorted `src` spans into `dst` in place, growing `dst` geometrically only when needed.
+pub fn joinInto(a: Allocator, dst: *ArrayListUnmanaged(Span), src: []const Span) Allocator.Error!void {
+    if (src.len == 0) return;
+    if (dst.items.len == 0 or dst.items[dst.items.len - 1].chunk < src[0].chunk) {
+        return dst.appendSlice(a, src);
+    }
+    if (dst.items[dst.items.len - 1].chunk == src[0].chunk) {
+        dst.items[dst.items.len - 1].bits |= src[0].bits;
+        return dst.appendSlice(a, src[1..]);
+    }
+    const old_len = dst.items.len;
+    var out_len: usize = 0;
     var i: usize = 0;
-    for (more, 0..) |s, n| {
-        assert(n == 0 or more[n - 1].chunk < s.chunk);
-        while (i < from and list.items[i].chunk < s.chunk) : (i += 1) {
-            assert(i == 0 or list.items[i - 1].chunk < list.items[i].chunk);
+    var k: usize = 0;
+    while (i < old_len and k < src.len) : (out_len += 1) {
+        if (dst.items[i].chunk < src[k].chunk) {
+            i += 1;
+        } else if (src[k].chunk < dst.items[i].chunk) {
+            k += 1;
+        } else {
+            i += 1;
+            k += 1;
         }
-        fresh += @intFromBool(i == from or list.items[i].chunk != s.chunk);
     }
-    try list.ensureUnusedCapacity(a, fresh);
-    list.items.len += fresh;
-    const all = list.items;
-    var to = all.len;
-    var k = more.len;
-    while (k != 0) {
-        to -= 1;
-        if (from != 0 and all[from - 1].chunk > more[k - 1].chunk) {
-            from -= 1;
-            all[to] = all[from];
-            continue;
+    out_len += (old_len - i) + (src.len - k);
+    try dst.ensureTotalCapacity(a, out_len);
+    dst.items.len = out_len;
+    const out = dst.items;
+    var wi = out_len;
+    var di = old_len;
+    var si = src.len;
+    // Right-to-left merge is overlap-safe because the remaining union is never shorter than `di`.
+    while (si > 0) {
+        wi -= 1;
+        std.debug.assert(wi >= di -| 1);
+        if (di == 0 or src[si - 1].chunk > out[di - 1].chunk) {
+            si -= 1;
+            out[wi] = src[si];
+        } else if (out[di - 1].chunk > src[si - 1].chunk) {
+            di -= 1;
+            out[wi] = out[di];
+        } else {
+            di -= 1;
+            si -= 1;
+            out[wi] = .{ .chunk = out[di].chunk, .bits = out[di].bits | src[si].bits };
         }
-        k -= 1;
-        var span = more[k];
-        if (from != 0 and all[from - 1].chunk == span.chunk) {
-            from -= 1;
-            span.bits |= all[from].bits;
-        }
-        all[to] = span;
     }
-    assert(to == from);
+    std.debug.assert(wi == di);
 }
 
 pub fn holds(spans: []const Span, moment: u32) bool {
@@ -375,33 +392,39 @@ test "a parameter is alive from the start, also where its instruction stands in 
     try t.expect(meet(alive.of(late), alive.of(made)));
 }
 
-test "joined spans are those of both, and stay where they were if there is room" {
+test "joinInto matches join and a dense reference table on random spans" {
     const t = std.testing;
-    var prng = std.Random.DefaultPrng.init(1);
-    const random = prng.random();
-    var list: ArrayList(Span) = try .initCapacity(t.allocator, 32);
-    defer list.deinit(t.allocator);
-    for (0..500) |_| {
-        var want: [32]u64 = @splat(0);
-        list.clearRetainingCapacity();
-        const at = list.items.ptr;
-        for (0..4) |_| {
-            var more: [40]Span = undefined;
-            const n = random.uintLessThan(usize, more.len + 1);
-            for (more[0..n]) |*x| {
-                x.* = .{ .chunk = random.uintLessThan(u32, want.len), .bits = @as(u64, 1) << random.int(u6) };
-                want[x.chunk] |= x.bits;
+    var prng = std.Random.DefaultPrng.init(0x5a17_c0de_1234_5678);
+    const rand = prng.random();
+    const max_chunks = 48;
+    for (0..64) |_| {
+        var acc: ArrayListUnmanaged(Span) = .empty;
+        defer acc.deinit(t.allocator);
+        var dense: [max_chunks]u64 = @splat(0);
+        var ref_arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer ref_arena.deinit();
+        var ref_spans: []const Span = &.{};
+        for (0..24) |_| {
+            var tmp: ArrayListUnmanaged(Span) = .empty;
+            defer tmp.deinit(t.allocator);
+            for (0..max_chunks) |c| {
+                if (rand.uintLessThan(u8, 6) != 0) continue;
+                const bits = rand.int(u64);
+                if (bits == 0) continue;
+                try tmp.append(t.allocator, .{ .chunk = @intCast(c), .bits = bits });
+                dense[c] |= bits;
             }
-            try join(t.allocator, &list, sorted(more[0..n]));
+            try joinInto(t.allocator, &acc, tmp.items);
+            ref_spans = try join(ref_arena.allocator(), ref_spans, tmp.items);
+            try t.expectEqualSlices(Span, ref_spans, acc.items);
         }
-        try t.expectEqual(at, list.items.ptr);
-        var next: usize = 0;
-        for (want, 0..) |bits, chunk| {
-            if (bits != 0) {
-                try t.expectEqual(Span{ .chunk = @intCast(chunk), .bits = bits }, list.items[next]);
-                next += 1;
-            }
+        var expected_len: usize = 0;
+        for (dense, 0..) |bits, c| {
+            if (bits == 0) continue;
+            try t.expectEqual(@as(u32, @intCast(c)), acc.items[expected_len].chunk);
+            try t.expectEqual(bits, acc.items[expected_len].bits);
+            expected_len += 1;
         }
-        try t.expectEqual(next, list.items.len);
+        try t.expectEqual(expected_len, acc.items.len);
     }
 }

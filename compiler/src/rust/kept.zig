@@ -11,6 +11,7 @@ const reads = @import("types/reads.zig");
 const reuse = @import("reuse.zig");
 const record = @import("mono/record.zig");
 const defs = @import("names/defs.zig");
+const paths = @import("paths.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
 const Team = @import("../fast/team.zig").Team;
@@ -22,6 +23,9 @@ const T = ty.Term;
 const A = std.mem.Allocator;
 const S = []const u8;
 const mem = std.mem;
+const crypto = std.crypto;
+const assert = std.debug.assert;
+const ArrayList = std.ArrayList;
 
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 const Wanted = union(enum) {
@@ -88,7 +92,7 @@ pub const Kept = struct {
     /// By name, the old answers that hold.
     rows: IdMap(u128, u32) = .empty,
     /// Those that this build used.
-    used: std.ArrayList(Used) = .empty,
+    used: ArrayList(Used) = .empty,
     summaries: record.Summaries = .empty,
     /// Instances that could not be kept when the file was written.
     lost: u32,
@@ -133,11 +137,10 @@ pub const Kept = struct {
         }
 
         fn nodesOf(s: *Side, facts: *const Facts, item: Def) A.Error![]const defs.Place {
-            const slot = try s.nodes.getOrPut(s.arena.allocator(), item);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = try facts.nodes(s.arena.allocator(), s.arena.allocator(), item);
-            }
-            return slot.value_ptr.*;
+            if (s.nodes.get(item)) |known| return known;
+            const found = try facts.nodes(s.arena.allocator(), s.arena.allocator(), item);
+            try s.nodes.put(s.arena.allocator(), item, found);
+            return found;
         }
     };
     const Names = struct {
@@ -166,7 +169,7 @@ pub const Kept = struct {
         k.main = fresh(a, db);
         // A check that found every verdict in its file asked nothing, not even for the index.
         if (!db.indexed) {
-            var q = db.worker(a, 0);
+            var q = db.worker(db.a, 0);
             q.reads = &k.main;
             try q.buildIndex();
         }
@@ -175,7 +178,7 @@ pub const Kept = struct {
         for (sides, workers, 0..) |*s, *w, i| {
             s.* = .{
                 .reads = fresh(a, db),
-                .worker = db.worker(a, @intCast(i)),
+                .worker = db.worker(db.a, @intCast(i)),
                 .walk = undefined,
                 .arena = .init(backing),
             };
@@ -484,22 +487,48 @@ pub const Kept = struct {
 
     fn graphKey(graph: S) reuse.Key {
         var key: reuse.Key = undefined;
-        std.crypto.hash.sha2.Sha256.hash(graph, &key, .{});
+        crypto.hash.sha2.Sha256.hash(graph, &key, .{});
         return key;
+    }
+
+    /// Hashes the filename as `locations.zig` prints it, without the worktree prefix.
+    fn hashPrinted(h: *crypto.hash.sha2.Sha256, printed: ?@import("names/crate.zig").Printed, file: S) void {
+        const add = ssa.digest.add;
+        if (printed) |p| {
+            if (paths.below(p.dir, file)) |rel| {
+                const sep_len: usize = @intFromBool(p.as.len != 0);
+                add(h, p.as.len + sep_len + rel.len);
+                if (p.as.len != 0) {
+                    h.update(p.as);
+                    h.update("/");
+                }
+                if (std.fs.path.sep == '/') {
+                    h.update(rel);
+                } else {
+                    for (rel) |c| {
+                        const ch: [1]u8 = .{if (c == std.fs.path.sep) '/' else c};
+                        h.update(&ch);
+                    }
+                }
+                return;
+            }
+        }
+        add(h, file);
     }
 
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
     fn layoutKey(k: *const Kept, positions: bool) u128 {
         const add = ssa.digest.add;
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        var h = crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
         add(&h, .{ f.names, positions });
         for (k.db.crates.unkept[f.crates..]) |c| {
-            add(&h, .{ c.options.printed, c.sources().len });
+            add(&h, c.sources().len);
             for (c.sources(), 0..) |src, i| {
                 const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
-                add(&h, .{ i, text.file });
+                add(&h, i);
+                hashPrinted(&h, c.options.printed, text.file);
                 if (!positions) continue;
                 add(&h, .{ text.lines, text.rest, text.len });
                 if (src.tokens.starts) |starts| {
@@ -543,13 +572,8 @@ pub const Kept = struct {
         k.program = r.close();
     }
 
-    /// Every lane has ended. Those whose answers the next program of this database finds.
-    pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
-        if (k.shared) |s| {
-            for (k.used.items) |x| {
-                if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
-            }
-        }
+    /// Finishes this program's read lanes without writing scratch-owned pointers into `k.shared`.
+    pub fn finishLocal(k: *Kept, a: A) ![]const *const reads.Reads {
         const lanes = try a.alloc(*const reads.Reads, k.checked.len + k.sides.len + 1);
         @memcpy(lanes[0..k.checked.len], k.checked);
         for (lanes[k.checked.len..][0..k.sides.len], k.sides) |*to, *s| {
@@ -561,6 +585,70 @@ pub const Kept = struct {
         lanes[lanes.len - 1] = &k.main;
         k.lanes = lanes;
         return lanes;
+    }
+
+    /// Every lane has ended. Those whose answers the next program of this database finds.
+    pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
+        if (k.shared) |s| {
+            for (k.used.items) |x| {
+                if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
+            }
+        }
+        return k.finishLocal(a);
+    }
+
+    /// Promotes shareable records and only the read lanes they depend on into `a`,
+    /// so the caller can release the per-program arena `k.a` before the next target.
+    pub fn publish(
+        k: *const Kept,
+        shared: *Shared,
+        past: *reuse.Past,
+        lanes: *ArrayList(*const reads.Reads),
+        a: A,
+        private_crate: ?u32,
+    ) A.Error!void {
+        assert(k.lanes != null);
+        assert(k.checked.len == past.lanes.len);
+        assert(lanes.items.len == past.lanes.len);
+        const Staged = struct { key: T, found: record.Keeper.Found };
+        const local_count = k.sides.len;
+        const remapped = try k.a.alloc(?usize, local_count);
+        @memset(remapped, null);
+        var extra_lanes: ArrayList(*const reads.Reads) = .empty;
+        var staged: ArrayList(Staged) = .empty;
+        for (k.used.items) |x| {
+            if (x.key.isLocal()) continue;
+            if (private_crate) |crate| {
+                if (k.db.types.get(x.key).fn_def.def.crate == crate) continue;
+            }
+            const existing = shared.entries.get(x.key);
+            if (existing) |old| {
+                if (old.from == .made or x.from == .held) continue;
+            }
+            const copied = if (existing) |old| old.record else try x.record.clone(a);
+            const from: From = switch (x.from) {
+                .held => |old| .{ .held = old },
+                .made => |m| blk: {
+                    if (m.lane < k.checked.len) break :blk .{ .made = m };
+                    const side_index = m.lane - k.checked.len;
+                    assert(side_index < local_count);
+                    const lane_index = remapped[side_index] orelse new_lane: {
+                        const cloned = try k.sides[side_index].reads.clone(a);
+                        const index = past.lanes.len + extra_lanes.items.len;
+                        try extra_lanes.append(k.a, cloned);
+                        remapped[side_index] = index;
+                        break :new_lane index;
+                    };
+                    break :blk .{ .made = .{ .lane = lane_index, .ref = m.ref } };
+                },
+            };
+            try staged.append(k.a, .{ .key = x.key, .found = .{ .record = copied, .from = from } });
+        }
+        try shared.entries.ensureUnusedCapacity(a, @intCast(staged.items.len));
+        try lanes.ensureUnusedCapacity(a, extra_lanes.items.len);
+        lanes.appendSliceAssumeCapacity(extra_lanes.items);
+        past.lanes = lanes.items;
+        for (staged.items) |entry| shared.entries.putAssumeCapacity(entry.key, entry.found);
     }
 
     /// The parts of the next file, or null where the old one is as good: what it lacks costs less than to write it.
@@ -626,7 +714,7 @@ pub const Kept = struct {
                 n += 1;
             }
         }
-        std.debug.assert(row == w.rows.items.len);
+        assert(row == w.rows.items.len);
         w.rows.shrinkRetainingCapacity(n);
         try w.row(0, .names, &.{ "", mem.sliceAsBytes(w.own_names.items) });
         var lost: u32 = 0;
@@ -652,3 +740,22 @@ pub const Kept = struct {
         }
     }
 };
+
+test "rust.reuse kept layout path hashing strips worktree prefix and preserves relative identity" {
+    const t = std.testing;
+    const Printed = @import("names/crate.zig").Printed;
+    const hash = struct {
+        fn run(printed: ?Printed, file: S) [32]u8 {
+            var h = crypto.hash.sha2.Sha256.init(.{});
+            Kept.hashPrinted(&h, printed, file);
+            return h.finalResult();
+        }
+    }.run;
+    const wt_a = hash(.{ .dir = "/tmp/wt-a", .as = "" }, "/tmp/wt-a/src/lib.rs");
+    const wt_b = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/lib.rs");
+    const other_file = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/main.rs");
+    const prefixed = hash(.{ .dir = "/lib", .as = "/rustc/abc/library" }, "/lib/src/lib.rs");
+    try t.expectEqual(wt_a, wt_b);
+    try t.expect(!mem.eql(u8, &wt_a, &other_file));
+    try t.expect(!mem.eql(u8, &wt_a, &prefixed));
+}
