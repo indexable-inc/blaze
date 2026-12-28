@@ -31,9 +31,11 @@ There are three keys:
 
 - A crate that is read from an image needs equal *input*. `Plan.keys` has all of it, what the script printed too.
 - The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked`, the crate after its macros, and the
-  configuration, because `cfg` and `cfg_attr` leave the same tokens whatever they decide.
-- The answers about single bodies are found by `Plan.asked`, which leaves that out. `rust/facts.zig` then compares the
-  definitions as they are after expansion. An answer stands while all that it read is equal.
+  configuration, because `cfg` and `cfg_attr` leave the same tokens whatever they decide. It also names what is stored
+  about the bodies of a crate below the program.
+- The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves that out.
+  `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it read is
+  equal.
 
 The last is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the
 later stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest. A test names the few files that
