@@ -335,7 +335,9 @@ fn tryFoldMemAlu(
     if (u_row.shift.amount != 0 or
         machine.dispAt(u_idx) != null or
         machine.narrow32At(u_idx) != null or
-        machine.bmiAt(u_idx) != .none)
+        machine.bmiAt(u_idx) != .none or
+        machine.threeWayAt(u_idx).kind != .none or
+        machine.flagCarryAt(u_idx).op != .none)
     {
         return false;
     }
@@ -410,7 +412,7 @@ const MemCmpPlan = struct {
     cc: Cond,
     is_rhs: bool,
     other_id: u32,
-    mode: enum { branch, select, value },
+    mode: enum { branch, select, value, carry },
 };
 
 fn matchMemCmp(
@@ -446,7 +448,16 @@ fn matchMemCmp(
             return null;
         }
         break :blk .select;
-    } else if (u_op == .expand and
+    } else if (u_op == .cmp_flags and
+        machine.flagCarryAt(u_idx).cmp_kind == .cmp_ab and
+        c.use_count[u_idx] == 1 and
+        u_idx + 1 < inst_end and
+        c.single_user[u_idx] == u_idx + 1 and
+        (c.counts.len == 0 or c.counts[u_idx + 1] == .ordinary) and
+        machine.flagCarryAt(u_idx + 1).op != .none and
+        regalloc.Save.atInst(c.call_saves, @intCast(u_idx + 1)).len == 0)
+        .carry
+    else if (u_op == .expand and
         c.use_count[u_idx] == 1 and
         u_idx + 1 < inst_end and
         c.f.insts.items(.op)[u_idx + 1] == .branch and
@@ -460,11 +471,17 @@ fn matchMemCmp(
     const same_dep = other_id == ssa_inst.lhs or
         (selected.op == .ldr_index and (other_id == selected.lhs.id() or other_id == selected.rhs.id()));
     if (mode == .value and same_dep and locEq(c.loc[inst_index], c.loc[u_idx])) return null;
-    if (mode == .select) {
-        const sel_idx = u_idx + 1;
-        const sel_inst = c.f.insts.get(sel_idx);
-        const sel_adds_dep = blk: {
-            for ([_]u32{ sel_inst.rhs, sel_inst.aux }) |v| {
+    if (mode == .select or mode == .carry) {
+        const user_idx = u_idx + 1;
+        const user_inst = c.f.insts.get(user_idx);
+        const extra_deps: [2]u32 = if (mode == .select)
+            .{ user_inst.rhs, user_inst.aux }
+        else blk: {
+            const acc = machine.m.get(@intCast(user_idx)).lhs.id();
+            break :blk .{ acc, acc };
+        };
+        const user_adds_dep = blk: {
+            for (extra_deps) |v| {
                 if (c.f.insts.items(.op)[v] != .const_u64 and
                     v != other_id and
                     v != ssa_inst.lhs and
@@ -475,8 +492,8 @@ fn matchMemCmp(
             }
             break :blk false;
         };
-        if (same_dep and !sel_adds_dep and locEq(c.loc[inst_index], c.loc[sel_idx])) return null;
-        if (!sel_adds_dep and locEq(c.loc[u_idx], c.loc[sel_idx])) return null;
+        if (same_dep and !user_adds_dep and locEq(c.loc[inst_index], c.loc[user_idx])) return null;
+        if (!user_adds_dep and locEq(c.loc[u_idx], c.loc[user_idx])) return null;
     }
     return .{ .cc = cc, .is_rhs = is_rhs, .other_id = other_id, .mode = mode };
 }
@@ -550,6 +567,12 @@ fn tryFoldMemCmp(
             try c.emitMoveKind(dst, register(target), u_inst.ty == .f32);
             skip.* = 1;
         },
+        .carry => {
+            const add_idx = u_idx + 1;
+            const acc = machine.m.get(@intCast(add_idx)).lhs.id();
+            try emitFlagCarry(c, add_idx, acc, machine.flagCarryAt(add_idx).op);
+            skip.* = 2;
+        },
     }
     return true;
 }
@@ -620,6 +643,16 @@ fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32)
 
 const Selected = struct {
     const BmiKind = enum(u8) { none, blsr, blsi, blsmsk, bzhi };
+    const ThreeWay = packed struct(u8) {
+        kind: enum(u2) { none, unsigned, signed } = .none,
+        mask8: bool = false,
+        _: u5 = 0,
+    };
+    const FlagCarry = packed struct(u8) {
+        op: enum(u3) { none, adc0, sbb0, sbb_m1, adc_m1 } = .none,
+        cmp_kind: enum(u2) { cmp_ab, cmp_ba_imm, cmp_zero } = .cmp_ab,
+        _: u3 = 0,
+    };
 
     m: mir.MFunc = .{},
     /// Signed displacement for folded 3-operand LEA (`add`) and indexed memory (`ldr_index`/`str_index`).
@@ -632,6 +665,10 @@ const Selected = struct {
     narrow32: []u32 = &.{},
     /// Selected BMI1/BMI2 scalar bit-manipulation op for an `.and_`/`.eor` row.
     bmi: []BmiKind = &.{},
+    /// Selected three-way integer comparison (`(p < q) - (q < p)`, optionally `& 0xff`).
+    three_way: []ThreeWay = &.{},
+    /// Flag-producing comparison (`.cmp_flags`) or flag-consuming carry increment/decrement (`adc`/`sbb`).
+    flag_carry: []FlagCarry = &.{},
 
     fn dispAt(self: *const Selected, i: usize) ?i32 {
         return if (i < self.disp.len) self.disp[i] else null;
@@ -697,6 +734,30 @@ const Selected = struct {
             @memset(self.bmi, .none);
         }
         self.bmi[i] = kind;
+    }
+
+    fn threeWayAt(self: *const Selected, i: usize) ThreeWay {
+        return if (i < self.three_way.len) self.three_way[i] else .{};
+    }
+
+    fn setThreeWay(self: *Selected, a: Allocator, i: usize, tw: ThreeWay) !void {
+        if (self.three_way.len == 0) {
+            self.three_way = try a.alloc(ThreeWay, self.m.rows.len);
+            @memset(self.three_way, .{});
+        }
+        self.three_way[i] = tw;
+    }
+
+    fn flagCarryAt(self: *const Selected, i: usize) FlagCarry {
+        return if (i < self.flag_carry.len) self.flag_carry[i] else .{};
+    }
+
+    fn setFlagCarry(self: *Selected, a: Allocator, i: usize, fc: FlagCarry) !void {
+        if (self.flag_carry.len == 0) {
+            self.flag_carry = try a.alloc(FlagCarry, self.m.rows.len);
+            @memset(self.flag_carry, .{});
+        }
+        self.flag_carry[i] = fc;
     }
 
     fn memDisp(self: *const Selected, i: usize, off: u32) i32 {
@@ -1367,6 +1428,243 @@ fn tryFoldNarrow32(c: *const Lower, sel: *Selected, i: u32, u: u32) !bool {
     return false;
 }
 
+/// Matches materialized three-way integer comparisons `sub(cmp(p, q), cmp(q, p))` (and optional `& 0xff`)
+/// within one block so x86-64 emits a single `cmp` (`seta; sbb $0` unsigned, `setl; setg; sub` signed).
+fn selectThreeWay(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
+    const f = c.f;
+    const m = &sel.m;
+    const inst_ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    const tys = f.insts.items(.ty);
+    var i = block.inst_start + 1;
+    while (i < block.inst_end) : (i += 1) {
+        if (inst_ops[i] != .sub or tys[i].byteWidth() != 8 or m.op(i) != .sub) continue;
+        if (c.counts.len != 0 and c.counts[i] != .ordinary) continue;
+        if (m.get(i).shift.amount != 0 or sel.dispAt(i) != null or sel.narrow32At(i) != null or sel.bmiAt(i) != .none) {
+            continue;
+        }
+        const c0 = lhs[i];
+        const c1 = rhs[i];
+        if (c0 == c1 or c0 <= block.inst_start or c0 >= i or c1 <= block.inst_start or c1 >= i) continue;
+        if (m.op(c0) != .expand or m.op(c1) != .expand) continue;
+        if (sel.testAndAt(c0) != null or sel.testAndAt(c1) != null) continue;
+        if (c.counts.len != 0 and (c.counts[c0] != .ordinary or c.counts[c1] != .ordinary)) continue;
+        if (c.use_count[c0] != 1 or c.use_count[c1] != 1 or c.single_user[c0] != i or c.single_user[c1] != i) continue;
+        if (regalloc.Save.atInst(c.call_saves, c0).len != 0 or regalloc.Save.atInst(c.call_saves, c1).len != 0) {
+            continue;
+        }
+        const op0 = inst_ops[c0];
+        if (op0 != inst_ops[c1]) continue;
+        const signed = switch (op0) {
+            .cmp_ult, .cmp_ule => false,
+            .cmp_lt, .cmp_le => true,
+            else => continue,
+        };
+        const p = lhs[c0];
+        const q = rhs[c0];
+        if (lhs[c1] != q or rhs[c1] != p) continue;
+        if (tys[p] == .u16 or tys[q] == .u16) continue;
+        if (inst_ops[p] == .const_u64 and inst_ops[q] == .const_u64) continue;
+        const first_c = @min(c0, c1);
+        m.set(c0, .{ .op = .folded });
+        m.set(c1, .{ .op = .folded });
+        if (!survive(c, m, .{ p, q }, first_c, i)) {
+            m.set(c0, .{ .op = .expand });
+            m.set(c1, .{ .op = .expand });
+            continue;
+        }
+        var final_id: u32 = i;
+        var mask8 = false;
+        if (c.use_count[i] == 1 and regalloc.Save.atInst(c.call_saves, i).len == 0) {
+            const and_id = c.single_user[i];
+            if (and_id > i and
+                and_id < block.inst_end and
+                inst_ops[and_id] == .bit_and and
+                tys[and_id].byteWidth() == 8 and
+                m.op(and_id) == .and_ and
+                sel.narrow32At(and_id) == null and
+                sel.bmiAt(and_id) == .none and
+                (c.counts.len == 0 or c.counts[and_id] == .ordinary))
+            {
+                const other = if (lhs[and_id] == i) rhs[and_id] else if (rhs[and_id] == i) lhs[and_id] else ssa.NONE;
+                if (other != ssa.NONE and inst_ops[other] == .const_u64 and f.constValueAt(other) == 0xff) {
+                    const old_i = m.get(i);
+                    m.set(i, .{ .op = .folded });
+                    if (survive(c, m, .{ p, q }, first_c, and_id)) {
+                        final_id = and_id;
+                        mask8 = true;
+                    } else {
+                        m.set(i, old_i);
+                    }
+                }
+            }
+        }
+        m.set(final_id, .{ .op = .sub, .lhs = .of(p), .rhs = .of(q) });
+        try sel.setThreeWay(c.tmp, final_id, .{
+            .kind = if (signed) .signed else .unsigned,
+            .mask8 = mask8,
+        });
+    }
+}
+
+/// True when instruction `g` emits only RFLAGS-preserving x86-64 instructions (`mov`/`lea` or nothing).
+fn preservesFlags(c: *const Lower, sel: *const Selected, g: u32) bool {
+    const f = c.f;
+    const m = &sel.m;
+    if (m.op(g) == .folded) return true;
+    if (c.counts.len != 0 and c.counts[g] == .dead) return true;
+    if (c.counts.len != 0 and c.counts[g] != .ordinary) return false;
+    const x = f.insts.get(g);
+    const loc = c.loc;
+    return switch (x.op) {
+        .nop, .phi, .param, .stack_alloc, .argument_area => true,
+        .const_u64 => loc[g].tag == .remat or loc[g].tag == .none,
+        .copy => x.ty != .u16 and
+            !x.ty.isFloat() and
+            (loc[g].tag == .none or
+                (loc[x.lhs].tag != .remat and floats.xmmHome(loc[g]) == null and floats.xmmHome(loc[x.lhs]) == null)),
+        .load8, .load16, .load32, .load64 => blk: {
+            if (x.ty == .u16 or x.ty.isFloat() or floats.xmmHome(loc[g]) != null) break :blk false;
+            const row = m.get(g);
+            if (row.op == .ldr_index) {
+                break :blk loc[row.lhs.id()].tag != .remat and loc[row.rhs.id()].tag != .remat;
+            }
+            break :blk row.op == .expand and x.rhs <= math.maxInt(i32) and loc[x.lhs].tag != .remat;
+        },
+        .store8, .store16, .store32, .store64 => blk: {
+            if (f.insts.items(.ty)[x.rhs].isFloat() or floats.xmmHome(loc[x.rhs]) != null) break :blk false;
+            if (loc[x.rhs].tag == .remat) break :blk false;
+            const row = m.get(g);
+            if (row.op == .str_index) {
+                break :blk loc[row.lhs.id()].tag != .remat and loc[row.rhs.id()].tag != .remat;
+            }
+            break :blk row.op == .expand and x.aux <= math.maxInt(i32) and loc[x.lhs].tag != .remat;
+        },
+        .gep => x.ty != .u16 and
+            m.op(g) == .expand and
+            (x.aux == 1 or x.aux == 2 or x.aux == 4 or x.aux == 8) and
+            loc[x.lhs].tag != .remat and
+            loc[x.rhs].tag != .remat,
+        .add => blk: {
+            if (x.ty == .u16 or
+                sel.bmiAt(g) != .none or
+                sel.threeWayAt(g).kind != .none or
+                sel.flagCarryAt(g).op != .none)
+            {
+                break :blk false;
+            }
+            const row = m.get(g);
+            if (row.op != .add) break :blk false;
+            if (row.shift.amount != 0 or sel.dispAt(g) != null) {
+                break :blk loc[row.lhs.id()].tag != .remat and loc[row.rhs.id()].tag != .remat;
+            }
+            if (sel.narrow32At(g) == null and isGpReg(loc[g])) {
+                const l = row.lhs.id();
+                const r = row.rhs.id();
+                if (imm32(f, r) != null and isGpReg(loc[l]) and loc[l].val != loc[g].val) break :blk true;
+                if (imm32(f, r) == null and imm32(f, l) != null and isGpReg(loc[r]) and loc[r].val != loc[g].val) {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Matches a single-use unsigned comparison (`cmp_ult`, `cmp_ule(C, x)`, `cmp_eq/ne(x, 0)`) whose CF flag
+/// feeds a same-block `add`/`sub` across zero or more flag-preserving instructions (`cmp; ...; adc/sbb`).
+fn selectFlagCarry(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
+    const f = c.f;
+    const m = &sel.m;
+    const inst_ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    const tys = f.insts.items(.ty);
+    var i = block.inst_start + 1;
+    while (i < block.inst_end) : (i += 1) {
+        if (m.op(i) != .expand or sel.testAndAt(i) != null) continue;
+        if (c.counts.len != 0 and c.counts[i] != .ordinary) continue;
+        if (c.use_count[i] != 1) continue;
+        const u = c.single_user[i];
+        if (u <= i or u >= block.inst_end) continue;
+        if (c.counts.len != 0 and c.counts[u] != .ordinary) continue;
+        const u_op = inst_ops[u];
+        if (u_op != .add and u_op != .sub) continue;
+        if (tys[u].byteWidth() != 8) continue;
+        const u_mir = m.op(u);
+        if (u_mir != .add and u_mir != .sub) continue;
+        if (m.get(u).shift.amount != 0 or
+            sel.dispAt(u) != null or
+            sel.narrow32At(u) != null or
+            sel.bmiAt(u) != .none or
+            sel.threeWayAt(u).kind != .none or
+            sel.flagCarryAt(u).op != .none)
+        {
+            continue;
+        }
+        const is_sub = u_op == .sub;
+        const acc = if (rhs[u] == i and lhs[u] != i)
+            lhs[u]
+        else if (!is_sub and lhs[u] == i and rhs[u] != i)
+            rhs[u]
+        else
+            continue;
+        if (c.loc[acc].tag == .stack_obj) continue;
+
+        const i_op = inst_ops[i];
+        switch (i_op) {
+            .cmp_ult, .cmp_ule, .cmp_eq, .cmp_ne => {},
+            else => continue,
+        }
+        const a = lhs[i];
+        const b = rhs[i];
+        if (tys[a] == .u16 or tys[b] == .u16) continue;
+        if (inst_ops[a] == .const_u64 and inst_ops[b] == .const_u64) continue;
+        const plan: struct { cmp_kind: @FieldType(Selected.FlagCarry, "cmp_kind"), invert: bool } = switch (i_op) {
+            .cmp_ult => .{ .cmp_kind = .cmp_ab, .invert = false },
+            .cmp_ule => blk: {
+                if (inst_ops[a] != .const_u64) continue;
+                const narrow32 = inLow32(f, a) and inLow32(f, b);
+                const imm = if (narrow32) immU32(f, a) else imm32(f, a);
+                if (imm == null) continue;
+                break :blk .{ .cmp_kind = .cmp_ba_imm, .invert = true };
+            },
+            .cmp_eq, .cmp_ne => blk: {
+                const rhs_zero = inst_ops[b] == .const_u64 and f.constValueAt(b) == 0;
+                const lhs_zero = inst_ops[a] == .const_u64 and f.constValueAt(a) == 0;
+                if (!rhs_zero and !lhs_zero) continue;
+                break :blk .{ .cmp_kind = .cmp_zero, .invert = i_op == .cmp_ne };
+            },
+            else => unreachable,
+        };
+
+        var saves_ok = true;
+        for (regalloc.Save.atInst(c.call_saves, i)) |save| {
+            if (save.load) saves_ok = false;
+        }
+        for (regalloc.Save.atInst(c.call_saves, u)) |save| {
+            if (save.store) saves_ok = false;
+        }
+        if (!saves_ok) continue;
+        const clean_gap = for (i + 1..u) |g| {
+            if (regalloc.Save.atInst(c.call_saves, @intCast(g)).len != 0) break false;
+            if (!preservesFlags(c, sel, @intCast(g))) break false;
+        } else true;
+        if (!clean_gap) continue;
+
+        const carry_op: @FieldType(Selected.FlagCarry, "op") = if (!plan.invert)
+            (if (is_sub) .sbb0 else .adc0)
+        else
+            (if (is_sub) .adc_m1 else .sbb_m1);
+        m.set(i, .{ .op = .cmp_flags });
+        try sel.setFlagCarry(c.tmp, i, .{ .cmp_kind = plan.cmp_kind });
+        m.set(u, .{ .op = u_mir, .lhs = .of(acc), .rhs = .of(i) });
+        try sel.setFlagCarry(c.tmp, u, .{ .op = carry_op });
+    }
+}
+
 fn selectScalar(c: *const Lower) !Selected {
     const f = c.f;
     var sel: Selected = .{ .m = try mir.MFunc.init(c.tmp, f.blocks.items) };
@@ -1539,6 +1837,8 @@ fn selectScalar(c: *const Lower) !Selected {
             if (try tryFoldAddr(c, &sel, i, u)) continue;
             _ = try tryFoldNarrow32(c, &sel, i, u);
         }
+        try selectThreeWay(c, &sel, block);
+        try selectFlagCarry(c, &sel, block);
         // Chain adjacent same-bank FP ops through xmm0 when the producer has no other uses.
         // Keep register-coalesced chains directly in their shared register (avoids an xmm0 detour),
         // while allowing spilled intermediates sharing a reused spill slot to forward through xmm0.
@@ -1866,6 +2166,130 @@ fn emitAlu(
         }
     }
     return target;
+}
+
+/// Emits a single-`cmp` three-way integer comparison `(p < q) - (q < p)` (and optional `& 0xff`).
+/// Unsigned uses `cmp q, p; seta dst8; sbb $0, dst` (3 instructions when `dst` is zeroed);
+/// signed uses `cmp p, q; setl dst8; setg r11b; sub r11, dst`.
+fn emitThreeWay(c: *Lower, row: mir.Inst, tw: Selected.ThreeWay, dst: Loc) CodegenError!Reg {
+    assert(!c.strict);
+    assert(tw.kind != .none);
+    const b = c.b;
+    const a = c.a;
+    const p = row.lhs.id();
+    const q = row.rhs.id();
+    const target: Reg = if (isGpReg(dst)) reg(dst) else .rax;
+    if (tw.kind == .unsigned) {
+        const narrow32 = inLow32(c.f, p) and inLow32(c.f, q);
+        const p_imm: ?i32 = if (p != q and c.f.insts.items(.op)[q] != .const_u64)
+            (if (narrow32) immU32(c.f, p) else imm32(c.f, p))
+        else
+            null;
+        const q_reg = try c.regOr(q, .rax);
+        const p_reg: ?Reg = if (p_imm != null) null else if (p == q) q_reg else try c.regOr(p, .r10);
+        const aliases = target == q_reg or (p_reg != null and target == p_reg.?);
+        if (!aliases) try enc.xorReg32(b, a, target, target);
+        if (p_imm) |v| {
+            if (narrow32) try enc.cmpImm32(b, a, q_reg, v) else try enc.cmpImm64(b, a, q_reg, v);
+        } else if (narrow32) {
+            try enc.cmpReg32(b, a, q_reg, p_reg.?);
+        } else {
+            try enc.cmpReg64(b, a, q_reg, p_reg.?);
+        }
+        if (aliases) try enc.movImm32(b, a, target, 0);
+        try enc.setccReg(b, a, .a, target);
+        if (tw.mask8) try enc.sbbImm8(b, a, target, 0) else try enc.sbbImm64(b, a, target, 0);
+        return target;
+    }
+    const q_imm: ?i32 = if (p != q and c.f.insts.items(.op)[p] != .const_u64) imm32(c.f, q) else null;
+    const p_reg = try c.regOr(p, .rax);
+    const q_reg: ?Reg = if (q_imm != null) null else if (p == q) p_reg else try c.regOr(q, .r10);
+    const tmp: Reg = .r11;
+    assert(target != tmp);
+    assert(p_reg != tmp);
+    assert(q_reg == null or q_reg.? != tmp);
+    const aliases = target == p_reg or (q_reg != null and target == q_reg.?);
+    try enc.xorReg32(b, a, tmp, tmp);
+    if (!aliases) try enc.xorReg32(b, a, target, target);
+    if (q_imm) |v| {
+        try enc.cmpImm64(b, a, p_reg, v);
+    } else {
+        try enc.cmpReg64(b, a, p_reg, q_reg.?);
+    }
+    if (aliases) try enc.movImm32(b, a, target, 0);
+    try enc.setccReg(b, a, .l, target);
+    try enc.setccReg(b, a, .g, tmp);
+    if (tw.mask8) try enc.subReg8(b, a, target, tmp) else try enc.subReg64(b, a, target, tmp);
+    return target;
+}
+
+/// Emits a flag-only `cmp` whose CF feeds a later `adc`/`sbb` carry increment or decrement.
+fn emitFlagCompare(c: *Lower, x: ssa.Inst, kind: @FieldType(Selected.FlagCarry, "cmp_kind")) CodegenError!void {
+    assert(!c.strict);
+    const b = c.b;
+    const a = c.a;
+    switch (kind) {
+        .cmp_ab => {
+            const narrow32 = inLow32(c.f, x.lhs) and inLow32(c.f, x.rhs);
+            const rhs_imm: ?i32 = if (narrow32) immU32(c.f, x.rhs) else imm32(c.f, x.rhs);
+            if (rhs_imm) |v| {
+                const l = try c.regOr(x.lhs, .rax);
+                if (narrow32) try enc.cmpImm32(b, a, l, v) else try enc.cmpImm64(b, a, l, v);
+                return;
+            }
+            if (!narrow32 and x.lhs != x.rhs and canFoldGpSpill(c, x.rhs)) {
+                const l = try c.regOr(x.lhs, .rax);
+                const addr = c.spillAddr(c.loc[x.rhs].val);
+                try enc.cmpBase64(b, a, l, addr.base, addr.disp);
+                return;
+            }
+            if (!narrow32 and x.lhs != x.rhs and canFoldGpSpill(c, x.lhs)) {
+                const r = try c.regOr(x.rhs, .rax);
+                const addr = c.spillAddr(c.loc[x.lhs].val);
+                try enc.cmpMemBase64(b, a, addr.base, addr.disp, r);
+                return;
+            }
+            const l = try c.regOr(x.lhs, .rax);
+            const r = if (x.lhs == x.rhs) l else try c.regOr(x.rhs, .r10);
+            if (narrow32) try enc.cmpReg32(b, a, l, r) else try enc.cmpReg64(b, a, l, r);
+        },
+        .cmp_ba_imm => {
+            const narrow32 = inLow32(c.f, x.lhs) and inLow32(c.f, x.rhs);
+            const v = (if (narrow32) immU32(c.f, x.lhs) else imm32(c.f, x.lhs)).?;
+            const r = try c.regOr(x.rhs, .rax);
+            if (narrow32) try enc.cmpImm32(b, a, r, v) else try enc.cmpImm64(b, a, r, v);
+        },
+        .cmp_zero => {
+            const x_id = if (c.f.insts.items(.op)[x.rhs] == .const_u64 and c.f.constValueAt(x.rhs) == 0)
+                x.lhs
+            else
+                x.rhs;
+            const r = try c.regOr(x_id, .rax);
+            if (inLow32(c.f, x_id)) try enc.cmpImm32(b, a, r, 1) else try enc.cmpImm64(b, a, r, 1);
+        },
+    }
+}
+
+/// Consumes CF from an earlier `cmp` directly into `acc` via `adc $0` / `sbb $0` / `sbb $-1` / `adc $-1`.
+fn emitFlagCarry(
+    c: *Lower,
+    inst_index: usize,
+    acc: u32,
+    op: @FieldType(Selected.FlagCarry, "op"),
+) CodegenError!void {
+    assert(!c.strict);
+    assert(op != .none);
+    const dst = c.loc[inst_index];
+    const target: Reg = if (isGpReg(dst)) reg(dst) else .rax;
+    try c.readNoFlags(acc, target);
+    switch (op) {
+        .adc0 => try enc.adcImm64(c.b, c.a, target, 0),
+        .sbb0 => try enc.sbbImm64(c.b, c.a, target, 0),
+        .sbb_m1 => try enc.sbbImm64(c.b, c.a, target, -1),
+        .adc_m1 => try enc.adcImm64(c.b, c.a, target, -1),
+        .none => unreachable,
+    }
+    try c.emitMove(dst, register(target));
 }
 
 /// Emits a 64-bit `add`/`sub` low limb (setting CF) followed by flag-preserving operand moves
@@ -3107,11 +3531,13 @@ const Lower = struct {
     }
 
     /// Fallback BSF/BSR counts read their zero-input constant; native `cmp` zeroes its result register before `setcc`.
-    fn ownConstant(c: *const Lower, i: usize) ?u64 {
+    fn ownConstant(c: *const Lower, machine: *const Selected, i: usize) ?u64 {
         if (c.counts.len != 0 and c.counts[i] == .count and !directCount(c.cpu, c.counts[i].count)) {
             return countOfZero(c.counts[i].count);
         }
-        if (!c.strict and condition(c.f.insts.items(.op)[i]) != null) return 0;
+        if (!c.strict and (condition(c.f.insts.items(.op)[i]) != null or machine.threeWayAt(i).kind != .none)) {
+            return 0;
+        }
         return null;
     }
 
@@ -4355,7 +4781,7 @@ const Lower = struct {
                     try marks.append(lowering.tmp, .{
                         .inst = @intCast(inst_index),
                         .pos = @intCast(machine_code.items.len),
-                        .own = lowering.ownConstant(inst_index),
+                        .own = lowering.ownConstant(&machine, inst_index),
                     });
                 }
                 const call_saves = regalloc.Save.atInst(lowering.call_saves, @intCast(inst_index));
@@ -4668,6 +5094,14 @@ const Lower = struct {
         } else if (selected.op == .adds_adc or selected.op == .subs_sbc) {
             try emitCarryChain(lowering, inst_index, selected);
             skip.* = @intCast(selected.result.id() - inst_index);
+            return;
+        } else if (selected.op == .cmp_flags) {
+            try emitFlagCompare(lowering, ssa_inst, machine.flagCarryAt(inst_index).cmp_kind);
+            return;
+        } else if (machine.threeWayAt(inst_index).kind != .none) {
+            result = try emitThreeWay(lowering, selected, machine.threeWayAt(inst_index), lowering.loc[inst_index]);
+        } else if (machine.flagCarryAt(inst_index).op != .none) {
+            try emitFlagCarry(lowering, inst_index, selected.lhs.id(), machine.flagCarryAt(inst_index).op);
             return;
         } else if (selected.op == .neon) {
             const mem_disp = imm32(lowering.f, selected.rhs.id()).?;
@@ -7679,6 +8113,331 @@ test "x86 lowers carry chains, adds_c/subs_b, and branchless joined branches on 
                     }
                 }
             }
+        }
+    }
+}
+
+test "x86 lowers three-way comparisons and flag-consuming carry increments on SysV and Win64" {
+    const t = testing;
+    const a = t.allocator;
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. Materialized three-way comparisons: unsigned raw/masked/const and signed raw/masked.
+    const ord_u64_raw = blk: {
+        var b = try ssa.SsaBuilder.init(a, "ord_u64_raw", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.ret(try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const ord_u64_mask8 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "ord_u64_mask8", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const diff = try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y));
+        try b.ret(try b.bitAnd(diff, try b.constU64(0xff)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const ord_u32_mask8 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "ord_u32_mask8", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const mask = try b.constU64(0xffff_ffff);
+        const x = try b.bitAnd(try b.param(0), mask);
+        const y = try b.bitAnd(try b.param(1), mask);
+        const diff = try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y));
+        try b.ret(try b.bitAnd(diff, try b.constU64(0xff)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const ord_u64_imm = blk: {
+        var b = try ssa.SsaBuilder.init(a, "ord_u64_imm", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const five = try b.constU64(5);
+        const diff = try b.sub(try b.cmp(.cmp_ult, five, x), try b.cmp(.cmp_ult, x, five));
+        try b.ret(try b.bitAnd(diff, try b.constU64(0xff)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const ord_i64_raw = blk: {
+        var b = try ssa.SsaBuilder.init(a, "ord_i64_raw", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.ret(try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const ord_i64_mask8 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "ord_i64_mask8", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const diff = try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y));
+        try b.ret(try b.bitAnd(diff, try b.constU64(0xff)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. Flag-consuming conditional increments/decrements:
+    //    add(acc, cmp_ult(a, b)), sub(acc, cmp_ult(a, b)), add(acc, cmp_ule(C, x)), sub(acc, cmp_ule(C, x)),
+    //    add(acc, cmp_eq(x, 0)), add(acc, cmp_ne(x, 0)), memory-folded Lomuto loop, and non-adjacent swap Lomuto.
+    const carry_add_ult = blk: {
+        var b = try ssa.SsaBuilder.init(a, "carry_add_ult", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const acc = try b.param(0);
+        const x = try b.param(1);
+        const y = try b.param(2);
+        try b.ret(try b.add(acc, try b.cmp(.cmp_ult, x, y)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const carry_sub_ult = blk: {
+        var b = try ssa.SsaBuilder.init(a, "carry_sub_ult", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const acc = try b.param(0);
+        const x = try b.param(1);
+        const y = try b.param(2);
+        try b.ret(try b.sub(acc, try b.cmp(.cmp_ult, x, y)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const carry_add_ule_c = blk: {
+        var b = try ssa.SsaBuilder.init(a, "carry_add_ule_c", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const acc = try b.param(0);
+        const x = try b.param(1);
+        try b.ret(try b.add(acc, try b.cmp(.cmp_ule, try b.constU64(10), x)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const carry_sub_ule_c = blk: {
+        var b = try ssa.SsaBuilder.init(a, "carry_sub_ule_c", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const acc = try b.param(0);
+        const x = try b.param(1);
+        try b.ret(try b.sub(acc, try b.cmp(.cmp_ule, try b.constU64(10), x)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const carry_add_eq0 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "carry_add_eq0", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const acc = try b.param(0);
+        const x = try b.param(1);
+        try b.ret(try b.add(acc, try b.cmp(.cmp_eq, x, try b.constU64(0))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const carry_add_ne0 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "carry_add_ne0", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const acc = try b.param(0);
+        const x = try b.param(1);
+        try b.ret(try b.add(acc, try b.cmp(.cmp_ne, x, try b.constU64(0))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const mem_lomuto = blk: {
+        var b = try ssa.SsaBuilder.init(a, "mem_lomuto", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const piv = try b.param(1);
+        const acc = try b.param(2);
+        const v = try b.load64(ptr, 8);
+        try b.ret(try b.add(acc, try b.cmp(.cmp_ult, v, piv)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const swap_lomuto = blk: {
+        var b = try ssa.SsaBuilder.init(a, "swap_lomuto", &.{ .ptr, .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const base = try b.param(0);
+        const right = try b.param(1);
+        const piv = try b.param(2);
+        const count = try b.param(3);
+        const elem = try b.load64(right, 0);
+        const less = try b.cmp(.cmp_ult, elem, piv);
+        const dst_ptr = try b.add(base, try b.shl(count, try b.constU64(3)));
+        const old = try b.load64(dst_ptr, 0);
+        try b.store64(right, old, 0);
+        try b.store64(dst_ptr, elem, 0);
+        try b.ret(try b.add(count, less));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+
+        // Unsigned 3-way emits 1 cmp + seta + sbb $0 (64-bit `83 /3` raw, 8-bit `80 /3` masked).
+        for ([_]struct { id: u32, want_sbb_op: u8 }{
+            .{ .id = ord_u64_raw, .want_sbb_op = 0x83 },
+            .{ .id = ord_u64_mask8, .want_sbb_op = 0x80 },
+            .{ .id = ord_u32_mask8, .want_sbb_op = 0x80 },
+            .{ .id = ord_u64_imm, .want_sbb_op = 0x80 },
+        }) |case| {
+            const bytes = code.functionBytes(case.id);
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var cmps: usize = 0;
+            var saw_sbb = false;
+            var saw_movzbl = false;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                const op_pos = skipRex(bytes, pos);
+                if (bytes[op_pos] == 0x39 or bytes[op_pos] == 0x3b or
+                    ((bytes[op_pos] == 0x81 or bytes[op_pos] == 0x83) and ((bytes[op_pos + 1] >> 3) & 7) == 7))
+                {
+                    cmps += 1;
+                }
+                if (bytes[op_pos] == case.want_sbb_op and ((bytes[op_pos + 1] >> 3) & 7) == 3) saw_sbb = true;
+                if (op_pos + 1 < s.next and bytes[op_pos] == 0x0f and bytes[op_pos + 1] == 0xb6) saw_movzbl = true;
+                pos = s.next;
+            }
+            try t.expectEqual(@as(usize, 1), cmps);
+            try t.expect(saw_sbb);
+            if (case.want_sbb_op == 0x80) try t.expect(!saw_movzbl);
+        }
+
+        // Signed 3-way emits 1 cmp + setl + setg + sub (64-bit `29` raw, 8-bit `28` masked).
+        for ([_]struct { id: u32, want_sub_op: u8 }{
+            .{ .id = ord_i64_raw, .want_sub_op = 0x29 },
+            .{ .id = ord_i64_mask8, .want_sub_op = 0x28 },
+        }) |case| {
+            const bytes = code.functionBytes(case.id);
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var cmps: usize = 0;
+            var setccs: usize = 0;
+            var saw_sub = false;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                const op_pos = skipRex(bytes, pos);
+                if (bytes[op_pos] == 0x39 or bytes[op_pos] == 0x3b) cmps += 1;
+                if (op_pos + 1 < s.next and bytes[op_pos] == 0x0f and (bytes[op_pos + 1] & 0xf0) == 0x90) setccs += 1;
+                if (bytes[op_pos] == case.want_sub_op) saw_sub = true;
+                pos = s.next;
+            }
+            try t.expectEqual(@as(usize, 1), cmps);
+            try t.expectEqual(@as(usize, 2), setccs);
+            try t.expect(saw_sub);
+        }
+
+        // Carry-consuming increments/decrements emit `adc`/`sbb` (`83 /2` or `83 /3`) with zero `setcc`.
+        for ([_]struct { id: u32, ext: u8 }{
+            .{ .id = carry_add_ult, .ext = 2 },
+            .{ .id = carry_sub_ult, .ext = 3 },
+            .{ .id = carry_add_ule_c, .ext = 3 },
+            .{ .id = carry_sub_ule_c, .ext = 2 },
+            .{ .id = carry_add_eq0, .ext = 2 },
+            .{ .id = carry_add_ne0, .ext = 3 },
+            .{ .id = mem_lomuto, .ext = 2 },
+            .{ .id = swap_lomuto, .ext = 2 },
+        }) |case| {
+            const bytes = code.functionBytes(case.id);
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var saw_carry = false;
+            var setccs: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                const op_pos = skipRex(bytes, pos);
+                if (bytes[op_pos] == 0x83 and ((bytes[op_pos + 1] >> 3) & 7) == case.ext) saw_carry = true;
+                if (op_pos + 1 < s.next and bytes[op_pos] == 0x0f and (bytes[op_pos + 1] & 0xf0) == 0x90) setccs += 1;
+                pos = s.next;
+            }
+            try t.expect(saw_carry);
+            try t.expectEqual(@as(usize, 0), setccs);
+        }
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+
+            const vals = [_]u64{
+                0,
+                1,
+                2,
+                5,
+                9,
+                10,
+                11,
+                0x7fff_ffff,
+                0x8000_0000,
+                0xffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+                0x8000_0000_0000_0000,
+                math.maxInt(u64) - 1,
+                math.maxInt(u64),
+            };
+            const fnU64Raw = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, ord_u64_raw);
+            const fnU64Mask = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, ord_u64_mask8);
+            const fnU32Mask = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, ord_u32_mask8);
+            const fnU64Imm = try arena.getFn(*const fn (u64) callconv(abi) u64, ord_u64_imm);
+            const fnI64Raw = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, ord_i64_raw);
+            const fnI64Mask = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, ord_i64_mask8);
+            for (vals) |x| {
+                const want_imm: u64 = (@as(u64, @intFromBool(5 < x)) -% @as(u64, @intFromBool(x < 5))) & 0xff;
+                try t.expectEqual(want_imm, fnU64Imm(x));
+                for (vals) |y| {
+                    const wu: u64 = @as(u64, @intFromBool(y < x)) -% @as(u64, @intFromBool(x < y));
+                    try t.expectEqual(wu, fnU64Raw(x, y));
+                    try t.expectEqual(wu & 0xff, fnU64Mask(x, y));
+                    const x32: u32 = @truncate(x);
+                    const y32: u32 = @truncate(y);
+                    const wu32: u64 = (@as(u64, @intFromBool(y32 < x32)) -% @as(u64, @intFromBool(x32 < y32))) & 0xff;
+                    try t.expectEqual(wu32, fnU32Mask(x, y));
+                    const sx: i64 = @bitCast(x);
+                    const sy: i64 = @bitCast(y);
+                    const ws: u64 = @as(u64, @intFromBool(sy < sx)) -% @as(u64, @intFromBool(sx < sy));
+                    try t.expectEqual(ws, fnI64Raw(x, y));
+                    try t.expectEqual(ws & 0xff, fnI64Mask(x, y));
+                }
+            }
+
+            const fnAddUlt = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, carry_add_ult);
+            const fnSubUlt = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, carry_sub_ult);
+            const fnAddUleC = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, carry_add_ule_c);
+            const fnSubUleC = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, carry_sub_ule_c);
+            const fnAddEq0 = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, carry_add_eq0);
+            const fnAddNe0 = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, carry_add_ne0);
+            const fnMemLomuto = try arena.getFn(*const fn (*const u64, u64, u64) callconv(abi) u64, mem_lomuto);
+            const fnSwapLomuto = try arena.getFn(*const fn (*u64, *u64, u64, u64) callconv(abi) u64, swap_lomuto);
+            for ([_]u64{ 0, 1, math.maxInt(u64) }) |acc| {
+                for ([_]u64{ 0, 1, 9, 10, 11, math.maxInt(u64) }) |x| {
+                    try t.expectEqual(acc +% @intFromBool(10 <= x), fnAddUleC(acc, x));
+                    try t.expectEqual(acc -% @intFromBool(10 <= x), fnSubUleC(acc, x));
+                    try t.expectEqual(acc +% @intFromBool(x == 0), fnAddEq0(acc, x));
+                    try t.expectEqual(acc +% @intFromBool(x != 0), fnAddNe0(acc, x));
+                    const buf = [2]u64{ 99, x };
+                    for ([_]u64{ 0, 10, math.maxInt(u64) }) |y| {
+                        try t.expectEqual(acc +% @intFromBool(x < y), fnAddUlt(acc, x, y));
+                        try t.expectEqual(acc -% @intFromBool(x < y), fnSubUlt(acc, x, y));
+                        try t.expectEqual(acc +% @intFromBool(x < y), fnMemLomuto(&buf[0], y, acc));
+                    }
+                }
+            }
+            var arr = [_]u64{ 50, 10, 80, 20 };
+            var right_val: u64 = 15;
+            try t.expectEqual(@as(u64, 2), fnSwapLomuto(&arr[0], &right_val, 30, 1));
+            try t.expectEqual(@as(u64, 15), arr[1]);
+            try t.expectEqual(@as(u64, 10), right_val);
+            right_val = 45;
+            try t.expectEqual(@as(u64, 2), fnSwapLomuto(&arr[0], &right_val, 30, 2));
+            try t.expectEqual(@as(u64, 45), arr[2]);
+            try t.expectEqual(@as(u64, 80), right_val);
         }
     }
 }
