@@ -470,6 +470,8 @@ const Passes = struct {
             try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
         try p.done("licm", moved);
         try p.scalar();
+        // Unrolling exposes same-base disjoint offsets across iterations; forward redundant loads once.
+        if (unrolled and try p.loads()) try p.scalar();
     }
 
     fn divisions(p: *Passes) !bool {

@@ -272,6 +272,26 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             return if (addr.disp == 0) addr.base else null;
         }
 
+        /// Logical inverse of an integer comparison (total order only; excludes floats).
+        fn inverseCmpKey(op: Op, ty: IrType, lhs: ValueId, rhs: ValueId) ?GvnKey {
+            const inv: struct { op: Op, l: ValueId, r: ValueId } = switch (op) {
+                .cmp_ult => .{ .op = .cmp_ule, .l = rhs, .r = lhs },
+                .cmp_ule => .{ .op = .cmp_ult, .l = rhs, .r = lhs },
+                .cmp_lt => .{ .op = .cmp_le, .l = rhs, .r = lhs },
+                .cmp_le => .{ .op = .cmp_lt, .l = rhs, .r = lhs },
+                .cmp_eq => .{ .op = .cmp_ne, .l = lhs, .r = rhs },
+                .cmp_ne => .{ .op = .cmp_eq, .l = lhs, .r = rhs },
+                else => return null,
+            };
+            return .{
+                .op = @backingInt(inv.op),
+                .ty = @backingInt(ty),
+                .lhs = inv.l,
+                .rhs = inv.r,
+                .aux = NONE,
+            };
+        }
+
         /// Select and gep: three operands, of which gep's last is its scale.
         pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) Allocator.Error!void {
             const insts = &self.func.insts;
@@ -282,8 +302,37 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     self.stats.folded += 1;
                 }
             }
-            const b = self.canonical[insts.items(.rhs)[i]];
-            const c = if (op == .gep) insts.items(.aux)[i] else self.canonical[insts.items(.aux)[i]];
+            var b = self.canonical[insts.items(.rhs)[i]];
+            var c = if (op == .gep) insts.items(.aux)[i] else self.canonical[insts.items(.aux)[i]];
+            if (op == .select and release and a < insts.len) {
+                const cond = insts.get(a);
+                if (cond.op == .cmp_eq and self.is_const.get(cond.rhs) and self.const_val[cond.rhs] == 0 and
+                    cond.lhs < self.gvn.is_bool.bit_len and self.gvn.is_bool.get(cond.lhs) and
+                    cond.lhs < insts.len and insts.items(.ty)[cond.lhs].isInt())
+                {
+                    a = cond.lhs;
+                    mem.swap(ValueId, &b, &c);
+                    self.stats.folded += 1;
+                } else if (cond.op == .bit_xor and self.is_const.get(cond.rhs) and self.const_val[cond.rhs] == 1 and
+                    cond.lhs < self.gvn.is_bool.bit_len and self.gvn.is_bool.get(cond.lhs) and
+                    cond.lhs < insts.len and insts.items(.ty)[cond.lhs].isInt())
+                {
+                    a = cond.lhs;
+                    mem.swap(ValueId, &b, &c);
+                    self.stats.folded += 1;
+                } else if (cond.lhs < insts.len and cond.rhs < insts.len and
+                    insts.items(.ty)[cond.lhs] != .u16 and insts.items(.ty)[cond.rhs] != .u16)
+                {
+                    if (inverseCmpKey(cond.op, cond.ty, cond.lhs, cond.rhs)) |inv_key| {
+                        const earlier = gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, inv_key);
+                        if (earlier != NONE and earlier < a and try self.useCount(a) <= 1) {
+                            a = earlier;
+                            mem.swap(ValueId, &b, &c);
+                            self.stats.cse_hits += 1;
+                        }
+                    }
+                }
+            }
             insts.items(.lhs)[i] = a;
             insts.items(.rhs)[i] = b;
             insts.items(.aux)[i] = c;
@@ -1691,5 +1740,137 @@ test "comparisons against a three-way comparison fold to a single scalar compari
                 }
             }
         }
+    }
+}
+
+test "select reuses dominating inverse comparison and folds negated conditions" {
+    const a = testing.allocator;
+    const Case = struct { first: Op, second: Op, swap_second: bool };
+    const cases = [_]Case{
+        .{ .first = .cmp_ult, .second = .cmp_ule, .swap_second = true },
+        .{ .first = .cmp_ule, .second = .cmp_ult, .swap_second = true },
+        .{ .first = .cmp_lt, .second = .cmp_le, .swap_second = true },
+        .{ .first = .cmp_le, .second = .cmp_lt, .swap_second = true },
+        .{ .first = .cmp_eq, .second = .cmp_ne, .swap_second = false },
+        .{ .first = .cmp_ne, .second = .cmp_eq, .swap_second = false },
+    };
+    const corners = [_]u64{ 0, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, math.maxInt(u64) };
+    for (cases) |tc| {
+        for ([_]bool{ false, true }) |extra_use| {
+            var b = try ssa.SsaBuilder.init(a, "inv_cmp_select", &.{ .u64, .u64, .u64, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            const y = try b.param(1);
+            const tval = try b.param(2);
+            const fval = try b.param(3);
+            const c1 = try b.cmp(tc.first, x, y);
+            const c2 = if (tc.swap_second) try b.cmp(tc.second, y, x) else try b.cmp(tc.second, x, y);
+            const s1 = try b.select(.u64, c1, tval, fval);
+            const s2 = try b.select(.u64, c2, tval, fval);
+            const base = try b.add(s1, s2);
+            try b.ret(if (extra_use) try b.add(base, c2) else base);
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            const orig_id = try m.addFunction(a, try b.finish());
+            const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+            const f = &m.functions.items[opt_id];
+            _ = try @import("pipeline.zig").optimizeFunc(a, f);
+            try ssa.validateFunc(a, f, null);
+            var cmps: usize = 0;
+            for (f.insts.items(.op)) |op| {
+                if (op.isCompare()) cmps += 1;
+            }
+            // Single-use inverse compare dies when select flips onto `c1`; multi-use stays alive.
+            try testing.expectEqual(@as(usize, if (extra_use) 2 else 1), cmps);
+            for (corners) |vx| {
+                for (corners) |vy| {
+                    var vm = ssa.Interp.init(a, &m, .{});
+                    const args = [_]ssa.Interp.Value{
+                        .{ .word = vx },
+                        .{ .word = vy },
+                        .{ .word = 11 },
+                        .{ .word = 37 },
+                    };
+                    try testing.expectEqual(
+                        try (try vm.call(orig_id, &args)).bits(),
+                        try (try vm.call(opt_id, &args)).bits(),
+                    );
+                }
+            }
+        }
+    }
+
+    // `select(bit_xor(x & 1, 1), t, f)` flips onto `select(x & 1, f, t)` without relying on cmp rules.
+    {
+        var b = try ssa.SsaBuilder.init(a, "xor_select", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const flag = try b.bitAnd(try b.param(0), try b.constU64(1));
+        const inv = try b.bitXor(flag, try b.constU64(1));
+        const tval = try b.param(1);
+        const fval = try b.param(2);
+        try b.ret(try b.select(.u64, inv, tval, fval));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        try testing.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .bit_xor));
+        for ([_]u64{ 0, 1, 2, 3 }) |x| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const args = [_]ssa.Interp.Value{ .{ .word = x }, .{ .word = 11 }, .{ .word = 37 } };
+            try testing.expectEqual(
+                try (try vm.call(orig_id, &args)).bits(),
+                try (try vm.call(opt_id, &args)).bits(),
+            );
+        }
+    }
+
+    // Mixed-width signed `.u16` comparisons must NOT reuse an inverse comparison.
+    {
+        var b = try ssa.SsaBuilder.init(a, "mixed_u16_inv", &.{ .u64, .u16 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const c1 = try b.cmp(.cmp_lt, x, y);
+        const c2 = try b.cmp(.cmp_le, y, x);
+        const s = try b.select(.u64, c2, try b.constU64(11), try b.constU64(37));
+        try b.ret(try b.add(c1, s));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        try testing.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .cmp_le));
+    }
+
+    // Pointer-typed boolean phi (`select(cmp_eq(p, 0), ...)`) must NOT become `select(p, ...)` (invalid SSA).
+    {
+        var b = try ssa.SsaBuilder.init(a, "ptr_bool_sel", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const b1 = try b.createBlock();
+        const b2 = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.branch(try b.cmp(.cmp_ne, try b.param(0), try b.constU64(0)), b1, b2);
+        b.switchToBlock(b1);
+        try b.writeVar(0, b1, try b.constTyped(.ptr, 0));
+        try b.jump(join);
+        b.switchToBlock(b2);
+        try b.writeVar(0, b2, try b.constTyped(.ptr, 1));
+        try b.jump(join);
+        b.switchToBlock(join);
+        const p = try b.readVar(0, join);
+        const z = try b.cmp(.cmp_eq, p, try b.constU64(0));
+        try b.ret(try b.select(.u64, z, try b.constU64(11), try b.constU64(37)));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
     }
 }

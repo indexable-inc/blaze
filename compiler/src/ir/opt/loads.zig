@@ -24,6 +24,7 @@ const heap = std.heap;
 const mem = std.mem;
 const memory_ssa = @import("memory_ssa.zig");
 const enums = std.enums;
+const math = std.math;
 
 /// Which memory there is: the last write, or the block where different ones meet.
 const Version = u32;
@@ -165,7 +166,7 @@ const Memory = struct {
                 }
                 // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it
                 // promised.
-                const offset = std.math.cast(u32, load.origin.at) orelse return version;
+                const offset = math.cast(u32, load.origin.at) orelse return version;
                 if (!load.origin.known or load.origin.from == load.ptr) return version;
                 load = .init(m.f, load.origin.from, offset, load.width);
                 made = if ((load.base == .global or load.base == .literal) and load.origin.known)
@@ -342,9 +343,53 @@ fn forwardJoin(a: A, f: *F, m: *const Memory, plan: *Plan, b: Block, i: Id) !voi
     const result = if (width == 8)
         word
     else
-        try plan.immediate(.bit_and, word, @as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * width));
+        try plan.immediate(.bit_and, word, @as(u64, math.maxInt(u64)) >> @intCast(64 - 8 * width));
     try plan.replace(i, result);
 }
+
+/// When `load` reads from `select(c, p, q)` (at optional constant offset `off`), and both `*p` and `*q`
+/// already hold dominating values of matching op/type at the current memory version (with no intervening
+/// aliasing store), rewrite the load into `select(c, load_p, load_q)` (or `copy` when both arms match).
+fn foldLoadSelect(
+    f: *F,
+    tree: *const ssa.DomInfo,
+    m: *Memory,
+    held: *const std.AutoHashMapUnmanaged(Key, Held),
+    b: Block,
+    i: usize,
+    x: ssa.Inst,
+    version: Version,
+) bool {
+    const width = x.op.accessWidth();
+    if (width == 0 or width > 8 or x.ty.isVector() or x.ty == .u16) return false;
+    const ptr = Place.of(f, x.lhs, true);
+    if (!ptr.known or ptr.from >= f.insts.len or f.insts.items(.op)[ptr.from] != .select) return false;
+    const off = math.cast(u32, ptr.at +% x.rhs) orelse return false;
+    const sel = f.insts.get(ptr.from);
+    if (sel.ty != .ptr and sel.ty != .u64) return false;
+    if (sel.lhs >= f.insts.len or !f.insts.items(.ty)[sel.lhs].isInt()) return false;
+    if (sel.rhs >= f.insts.len or sel.aux >= f.insts.len) return false;
+    const rhs_ty = f.insts.items(.ty)[sel.rhs];
+    const aux_ty = f.insts.items(.ty)[sel.aux];
+    if ((rhs_ty != .ptr and rhs_ty != .u64) or (aux_ty != .ptr and aux_ty != .u64)) return false;
+    if (m.own.get(sel.rhs) or m.own.get(sel.aux)) return false;
+    const access_p: Access = .init(f, sel.rhs, off, width);
+    const access_q: Access = .init(f, sel.aux, off, width);
+    const hp = held.get(.of(f, x.op, x.ty, access_p, m.last(access_p, version))) orelse return false;
+    if (!tree.dominates(hp.block, b) or hp.mask != 0 or hp.value >= f.insts.len) return false;
+    if (f.insts.items(.ty)[hp.value] != x.ty) return false;
+    const hq = held.get(.of(f, x.op, x.ty, access_q, m.last(access_q, version))) orelse return false;
+    if (!tree.dominates(hq.block, b) or hq.mask != 0 or hq.value >= f.insts.len) return false;
+    if (f.insts.items(.ty)[hq.value] != x.ty) return false;
+    if (hp.value == hq.value) {
+        f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = hp.value });
+    } else {
+        f.insts.set(i, .{ .op = .select, .ty = x.ty, .lhs = sel.lhs, .rhs = hp.value, .aux = hq.value });
+    }
+    return true;
+}
+
+const Held = struct { value: Id, block: Block, mask: u64 = 0 };
 
 /// Leaves a copy, constant or incoming value where the load was.
 pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
@@ -376,7 +421,6 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
     var m = try Memory.of(f, &tree, callees, a) orelse return changed;
     const order = try a.alloc(Block, tree.rpo_order.len);
     for (tree.rpo_order) |b| order[tree.tin[b]] = b;
-    const Held = struct { value: Id, block: Block, mask: u64 = 0 };
     var held: std.AutoHashMapUnmanaged(Key, Held) = .empty;
     var plan: Plan = .{ .a = a, .base = f.insts.len };
     defer plan.deinit();
@@ -413,6 +457,10 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
             }
             if (!x.op.isLoad()) continue;
             if (x.lhs < f.insts.len and m.own.get(x.lhs)) continue;
+            if (foldLoadSelect(f, &tree, &m, &held, b, i, x, version)) {
+                changed = true;
+                continue;
+            }
             const access: Access = .init(f, x.lhs, x.rhs, x.op.accessWidth());
             const slot = try held.getOrPut(a, .of(f, x.op, x.ty, access, m.last(access, version)));
             // Blocks come in the order of the tree, so whoever does not dominate this one dominates none that follows.
@@ -610,7 +658,7 @@ test "a load indexed by a phi reads the low bytes of the last store on every inc
             .byte, .constant => 0xff,
             .half => 0xffff,
             .int => 0xffffffff,
-            .word, .both => std.math.maxInt(u64),
+            .word, .both => math.maxInt(u64),
             else => 0,
         };
         const m: ssa.Module = .{};
@@ -1224,6 +1272,103 @@ test "loads rejects oversized lsr shifts, pointer-typed zero additions, and f32 
         }
         const facts = [_]ssa.Attributes{.{ .writes_only_arg0 = true, .lent = 1 }};
         try t.expect(!try run(a, &f, if (case == .call_unknown_range) &facts else &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+    }
+}
+
+test "loads folds load(select(c, p, q)) when both arms dominate without aliasing stores" {
+    const t = std.testing;
+    const Case = enum { same_block, dom_block, non_aliasing_store, aliasing_store, one_arm_only };
+    for (enums.values(Case)) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "load_select", &.{ .ptr, .ptr, .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const body = if (case == .dom_block) try b.createBlock() else entry;
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const r = try b.param(2);
+        const flag = try b.param(3);
+        const lp = try b.load64(p, 0);
+        const lq = if (case != .one_arm_only) try b.load64(q, 0) else NONE;
+        if (case == .dom_block) {
+            try b.jump(body);
+            b.switchToBlock(body);
+        }
+        if (case == .non_aliasing_store) {
+            const local = try b.stackAlloc(8, 8);
+            try b.store64(local, flag, 0);
+        } else if (case == .aliasing_store) {
+            try b.store64(r, flag, 0);
+        }
+        const cond = try b.cmp(.cmp_ne, flag, try b.constU64(0));
+        const ptr = try b.select(.ptr, cond, p, q);
+        const loaded = try b.load64(ptr, 0);
+        const keep = if (lq != NONE) try b.add(lp, lq) else lp;
+        try b.ret(try b.add(loaded, keep));
+        var orig = try b.finish();
+        var f = try orig.clone(a);
+        const should_fold = case == .same_block or case == .dom_block or case == .non_aliasing_store;
+        try t.expectEqual(should_fold, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+        const loads_left = mem.countScalar(ssa.Op, f.insts.items(.op), .load64);
+        try t.expectEqual(@as(usize, if (should_fold) 2 else if (case == .one_arm_only) 2 else 3), loads_left);
+
+        // Interpreter check on both branches of `flag`, including aliasing `r == q`.
+        var m0: ssa.Module = .{};
+        var m1: ssa.Module = .{};
+        _ = try m0.addFunction(a, orig);
+        _ = try m1.addFunction(a, f);
+        for ([_]u64{ 0, 1 }) |fl| {
+            var vm0 = ssa.Interp.init(a, &m0, .{});
+            var vm1 = ssa.Interp.init(a, &m1, .{});
+            const sp0 = try vm0.allocate(8, 8);
+            const sq0 = try vm0.allocate(8, 8);
+            const sp1 = try vm1.allocate(8, 8);
+            const sq1 = try vm1.allocate(8, 8);
+            try vm0.store(.{ .slot = sp0 }, 0, 8, .{ .word = 100 });
+            try vm0.store(.{ .slot = sq0 }, 0, 8, .{ .word = 200 });
+            try vm1.store(.{ .slot = sp1 }, 0, 8, .{ .word = 100 });
+            try vm1.store(.{ .slot = sq1 }, 0, 8, .{ .word = 200 });
+            const r0 = try (try vm0.run(
+                &m0.functions.items[0],
+                &.{ .{ .slot = sp0 }, .{ .slot = sq0 }, .{ .slot = sq0 }, .{ .word = fl } },
+            )).bits();
+            const r1 = try (try vm1.run(
+                &m1.functions.items[0],
+                &.{ .{ .slot = sp1 }, .{ .slot = sq1 }, .{ .slot = sq1 }, .{ .word = fl } },
+            )).bits();
+            try t.expectEqual(r0, r1);
+        }
+    }
+
+    // Negative displacement cancellation (`load64(select(c, p, q) + (-8), 8)`) folds, while a narrowing
+    // `select.u16(c, p, q)` must NOT forward to full-width `p`/`q` loads.
+    for ([_]bool{ false, true }) |narrow_select| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "load_select_edge", &.{ .ptr, .ptr, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const flag = try b.param(2);
+        const lp = try b.load64(p, 0);
+        const lq = try b.load64(q, 0);
+        const cond = try b.cmp(.cmp_ne, flag, try b.constU64(0));
+        const loaded = if (narrow_select) blk: {
+            const narrow = try b.select(.u16, cond, p, q);
+            break :blk try b.load64(narrow, 0);
+        } else blk: {
+            const sel = try b.select(.ptr, cond, p, q);
+            const shifted = try b.add(sel, try b.constU64(@bitCast(@as(i64, -8))));
+            break :blk try b.load64(shifted, 8);
+        };
+        try b.ret(try b.add(loaded, try b.add(lp, lq)));
+        var f = try b.finish();
+        try t.expectEqual(!narrow_select, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
     }
 }
