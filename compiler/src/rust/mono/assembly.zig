@@ -482,6 +482,25 @@ fn operation(a: Allocator, x: ssa.Machine.One) !ssa.Function {
     b.switchToBlock(try b.createBlock());
     const from = try b.param(0);
     const to = try b.param(1);
+    if (x.out.size == 32 and x.count == 2 and x.in[0].size == 32 and x.in[1].size == 32) {
+        var args256: [4]ssa.ValueId = undefined;
+        for (x.in[0..2], 0..) |part, j| {
+            args256[2 * j] = try b.load128(.u8x16, from, part.offset);
+            args256[2 * j + 1] = try b.load128(.u8x16, from, part.offset + 16);
+        }
+        var lo_code = x.code;
+        lo_code.onto = false;
+        var hi_code = x.code;
+        hi_code.onto = true;
+        const v_lo = try b.encoded(lo_code, .u8x16, &args256);
+        const v_hi = try b.encoded(hi_code, .u8x16, &args256);
+        try b.store128(to, v_lo, x.out.offset);
+        try b.store128(to, v_hi, x.out.offset + 16);
+        try b.ret(null);
+        var f = try b.finish();
+        f.attrs.inlining = .always;
+        return f;
+    }
     var all: [ssa.Encoded.most]ssa.ValueId = undefined;
     for (x.in[0..x.count], all[0..x.count]) |part, *v| {
         const home: Home = .{ .base = from, .offset = part.offset, .size = part.size };

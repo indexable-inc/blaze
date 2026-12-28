@@ -446,6 +446,10 @@ const Passes = struct {
     fn wide(p: *Passes) !void {
         if (!p.vectors) return;
         p.begin();
+        const pre_joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
+        try p.done("halves", pre_joined);
+        if (pre_joined) try p.scalar();
+        p.begin();
         const laned = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("loop_lanes", laned);
         // Native targets (`p.vectors`) unroll small remaining scalar loops 4x after vectorization.

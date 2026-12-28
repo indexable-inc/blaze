@@ -699,20 +699,24 @@ fn xmmRR38(c: anytype, opcode: u8, dst: u4, src: u4) !void {
 }
 
 fn emitEncodedSse(c: anytype, x86: ssa.Encoded.X86, dst: u4, src: u4) !void {
+    assert(!x86.isWide256());
     if (c.cpu.avx) switch (x86.kind) {
         .op_66_0f38 => return vexRR(c, 2, 1, false, x86.opcode, dst, if (x86.onto) dst else 0, src),
         .op_66_0f => return vexRR(c, 1, 1, false, x86.opcode, dst, if (x86.onto) dst else 0, src),
         .op_0f38, .op_0f38_xmm0 => {},
+        .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => unreachable,
     };
     switch (x86.kind) {
         .op_66_0f38, .op_66_0f => try c.b.append(c.a, 0x66),
         .op_0f38, .op_0f38_xmm0 => {},
+        .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => unreachable,
     }
     try rexXmm(c, false, dst, src);
     try c.b.append(c.a, 0x0f);
     switch (x86.kind) {
         .op_0f38, .op_0f38_xmm0, .op_66_0f38 => try c.b.append(c.a, 0x38),
         .op_66_0f => {},
+        .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => unreachable,
     }
     try c.b.appendSlice(c.a, &.{ x86.opcode, modrmReg(dst, src) });
 }
@@ -792,7 +796,6 @@ fn vecLoadMem(c: anytype, dst: u5, base: enc.Reg, d: i32, vl: evex.VL) !void {
     }
     const r: u4 = @intCast(dst);
     if (vl == .v256) {
-        assert(c.cpu.avx);
         return vexMemDisp(c, 0x6f, true, r, base, d);
     }
     if (c.cpu.avx) return vexMemDisp(c, 0x6f, false, r, base, d);
@@ -810,7 +813,6 @@ fn vecStoreMem(c: anytype, base: enc.Reg, d: i32, src: u5, vl: evex.VL) !void {
     }
     const r: u4 = @intCast(src);
     if (vl == .v256) {
-        assert(c.cpu.avx);
         return vexMemDisp(c, 0x7f, true, r, base, d);
     }
     if (c.cpu.avx) return vexMemDisp(c, 0x7f, false, r, base, d);
@@ -822,7 +824,8 @@ fn vinserti128(c: anytype, dst: u5, lo: u5, hi: u5, lane: u8) !void {
         assert(c.cpu.avx512f and c.cpu.avx512vl);
         return evex.vinserti32x4(c.b, c.a, dst, lo, hi, lane);
     }
-    try vexRRW(c, 3, 1, false, true, 0x38, @intCast(dst), @intCast(lo), @intCast(hi));
+    const op: u8 = if (c.cpu.avx2) 0x38 else 0x18; // vinserti128 (AVX2) vs vinsertf128 (AVX)
+    try vexRRW(c, 3, 1, false, true, op, @intCast(dst), @intCast(lo), @intCast(hi));
     try c.b.append(c.a, lane);
 }
 
@@ -831,7 +834,8 @@ fn vextracti128(c: anytype, dst: u5, src: u5, lane: u8) !void {
         assert(c.cpu.avx512f and c.cpu.avx512vl);
         return evex.vextracti32x4(c.b, c.a, dst, src, lane);
     }
-    try vexRRW(c, 3, 1, false, true, 0x39, @intCast(src), 0, @intCast(dst));
+    const op: u8 = if (c.cpu.avx2) 0x39 else 0x19; // vextracti128 (AVX2) vs vextractf128 (AVX)
+    try vexRRW(c, 3, 1, false, true, op, @intCast(src), 0, @intCast(dst));
     try c.b.append(c.a, lane);
 }
 
@@ -1614,6 +1618,16 @@ fn lookupTable(c: anytype) !void {
 
 /// 256-bit AVX2/AVX-512 YMM and 512-bit AVX-512 ZMM vector operations over promoted homes (`4..15`, or `4..31`
 /// with AVX-512VL) or 32/64-byte memory slots. Scratch `0..3` are volatile on both SysV and Win64.
+/// Explicit 256-bit vendor lowering (`vpair256`/`vcode2`/`vlo128`/`vhi128`) is allowed even when the baseline
+/// target lacks AVX2, because callers guard those ops with `#[target_feature(enable = "avx" / "avx2")]`.
+pub fn allowsWideWithoutAvx2(vop: ?ssa.VectorOp) bool {
+    const op = vop orelse return false;
+    return switch (op) {
+        .vcode2, .vpair256, .vlo128, .vhi128 => true,
+        else => false,
+    };
+}
+
 fn vectorWide(
     c: anytype,
     op: ssa.VectorOp,
@@ -1626,7 +1640,7 @@ fn vectorWide(
     const vl: evex.VL = if (is_512) .v512 else .v256;
     if (is_512 or op == .vpair512 or op == .vlo256 or op == .vhi256) {
         if (!c.cpu.avx or !c.cpu.avx512f) return error.UnsupportedOp;
-    } else if (!c.cpu.avx or !c.cpu.avx2) {
+    } else if (!allowsWideWithoutAvx2(op) and (!c.cpu.avx or !c.cpu.avx2)) {
         return error.UnsupportedOp;
     }
     const b = c.b;
@@ -1790,23 +1804,62 @@ fn vectorWide(
             if (c.vecReg(args[2]) == null) try storeVec(c, vl, args[2], 0);
             return;
         },
-        .vmla_f64x2 => {
+        .vmla_f32x4, .vmla_f64x2 => {
             if (vl != .v512 and !c.cpu.fma) return error.UnsupportedOp;
+            const wide_w = op == .vmla_f64x2;
             const lhs = try operandVec(c, vl, args[0], 0);
             const rhs = try operandVec(c, vl, args[1], 1);
             if (c.vecReg(args[2])) |out| {
                 if (vl == .v512 or out >= 16 or lhs >= 16 or rhs >= 16) {
-                    return evex.vfmadd231pd(b, a, vl, out, lhs, rhs);
+                    return if (wide_w)
+                        evex.vfmadd231pd(b, a, vl, out, lhs, rhs)
+                    else
+                        evex.vfmadd231ps(b, a, vl, out, lhs, rhs);
                 }
-                return vexRRW(c, 2, 1, true, true, 0xb8, @intCast(out), @intCast(lhs), @intCast(rhs));
+                return vexRRW(c, 2, 1, wide_w, true, 0xb8, @intCast(out), @intCast(lhs), @intCast(rhs));
             }
             try readVec(c, vl, args[2], 3);
             if (vl == .v512 or lhs >= 16 or rhs >= 16) {
-                try evex.vfmadd231pd(b, a, vl, 3, lhs, rhs);
+                if (wide_w)
+                    try evex.vfmadd231pd(b, a, vl, 3, lhs, rhs)
+                else
+                    try evex.vfmadd231ps(b, a, vl, 3, lhs, rhs);
             } else {
-                try vexRRW(c, 2, 1, true, true, 0xb8, 3, @intCast(lhs), @intCast(rhs));
+                try vexRRW(c, 2, 1, wide_w, true, 0xb8, 3, @intCast(lhs), @intCast(rhs));
             }
             return storeVec(c, vl, args[2], 3);
+        },
+        .vcode2 => {
+            if (vl != .v256) return error.UnsupportedOp;
+            const word_id = args[2];
+            if (c.f.insts.items(.op)[word_id] != .const_u64) return error.UnsupportedOp;
+            const raw = std.math.cast(u32, c.f.constValueAt(word_id)) orelse return error.UnsupportedOp;
+            const x86 = ssa.Encoded.X86.decode(@bitCast(raw)) orelse return error.UnsupportedOp;
+            if (!x86.isWide256() or x86.onto) return error.UnsupportedOp;
+            const map: u5 = if (x86.kind == .vex256_66_0f) 1 else 2;
+            const wide_w = x86.kind == .vex256_66_0f38_w1;
+            const lhs_v = try operandVec(c, .v256, args[0], 0);
+            const rhs_v = try operandVec(c, .v256, args[1], 1);
+            assert(lhs_v != 1);
+            assert(rhs_v != 0);
+            const dst_home = c.vecReg(args[3]);
+            // VEX encodes ymm0..ymm15; stage ymm0..ymm2 if AVX-512 allocated ymm16..ymm31 or spilled.
+            const l_lo: u4 = if (lhs_v >= 16) blk: {
+                try ymmMov(c, 0, lhs_v);
+                break :blk 0;
+            } else @intCast(lhs_v);
+            const r_lo: u4 = if (rhs_v >= 16) blk: {
+                try ymmMov(c, 1, rhs_v);
+                break :blk 1;
+            } else @intCast(rhs_v);
+            const d_lo: u4 = if (dst_home) |dr| (if (dr >= 16) 2 else @intCast(dr)) else 2;
+            try vexRRW(c, map, 1, wide_w, true, x86.opcode, d_lo, l_lo, r_lo);
+            if (dst_home) |dr| {
+                if (dr >= 16) try ymmMov(c, dr, d_lo);
+            } else {
+                try storeVec(c, .v256, args[3], d_lo);
+            }
+            return;
         },
         .vmul_u64x2 => {
             if (vl == .v512 or (c.cpu.avx512f and c.cpu.avx512dq and c.cpu.avx512vl)) {
@@ -2359,28 +2412,52 @@ pub fn vector(
             try xmmRR(c, 0x66, 0xdf, 3, 1);
             try xmmRR(c, 0x66, 0xeb, 0, 3);
         },
-        .vmul_u8x16, .vmla_f64x2 => {
+        .vmla_f32x4, .vmla_f64x2 => {
+            const wide_w = op == .vmla_f64x2;
+            if (!c.cpu.avx) {
+                try readXmm(c, args[0], 0);
+                try readXmm(c, args[1], 1);
+                try readXmm(c, args[2], 3);
+                // VFMADD213PD / VFMADD213PS xmm0,xmm1,xmm3. Explicit fused ops require
+                // FMA3; splitting the multiply would round twice.
+                try b.appendSlice(a, if (wide_w) "\xc4\xe2\xf1\xa8\xc3" else "\xc4\xe2\x71\xa8\xc3");
+                return storeXmm(c, args[2], 0);
+            }
+            const lhs = try operandXmm(c, args[0], 0);
+            const rhs = try operandXmm(c, args[1], 1);
+            if (c.vecReg(args[2])) |out| {
+                if (out >= 16 or lhs >= 16 or rhs >= 16) {
+                    return if (wide_w)
+                        evex.vfmadd231pd(b, a, .v128, out, lhs, rhs)
+                    else
+                        evex.vfmadd231ps(b, a, .v128, out, lhs, rhs);
+                }
+                return vexRRW(c, 2, 1, wide_w, false, 0xb8, @intCast(out), @intCast(lhs), @intCast(rhs));
+            }
+            try readXmm(c, args[2], 3);
+            if (lhs >= 16 or rhs >= 16) {
+                if (wide_w)
+                    try evex.vfmadd231pd(b, a, .v128, 3, lhs, rhs)
+                else
+                    try evex.vfmadd231ps(b, a, .v128, 3, lhs, rhs);
+            } else {
+                try vexRRW(c, 2, 1, wide_w, false, 0xb8, 3, @intCast(lhs), @intCast(rhs));
+            }
+            return storeXmm(c, args[2], 3);
+        },
+        .vmul_u8x16 => {
             try readXmm(c, args[0], 0);
             try readXmm(c, args[1], 1);
-            if (op.updates()) try readXmm(c, args[2], 3);
-            switch (op) {
-                // VFMADD213PD xmm0,xmm1,xmm3. Explicit fused ops require
-                // FMA3; splitting the multiply would round twice.
-                .vmla_f64x2 => try b.appendSlice(a, "\xc4\xe2\xf1\xa8\xc3"),
-                // Products of the even and of the odd bytes as words. Only the low half of each counts.
-                .vmul_u8x16 => {
-                    try xmmMov(c, 2, 0);
-                    try xmmRR(c, 0x66, 0xd5, 2, 1);
-                    try shiftImm(c, 0, 16, .shr, 8);
-                    try shiftImm(c, 1, 16, .shr, 8);
-                    try xmmRR(c, 0x66, 0xd5, 0, 1);
-                    try shiftImm(c, 0, 16, .shl, 8);
-                    try shiftImm(c, 2, 16, .shl, 8);
-                    try shiftImm(c, 2, 16, .shr, 8);
-                    try xmmRR(c, 0x66, 0xeb, 0, 2);
-                },
-                else => unreachable,
-            }
+            // Products of the even and of the odd bytes as words. Only the low half of each counts.
+            try xmmMov(c, 2, 0);
+            try xmmRR(c, 0x66, 0xd5, 2, 1);
+            try shiftImm(c, 0, 16, .shr, 8);
+            try shiftImm(c, 1, 16, .shr, 8);
+            try xmmRR(c, 0x66, 0xd5, 0, 1);
+            try shiftImm(c, 0, 16, .shl, 8);
+            try shiftImm(c, 2, 16, .shl, 8);
+            try shiftImm(c, 2, 16, .shr, 8);
+            try xmmRR(c, 0x66, 0xeb, 0, 2);
         },
         .vwindow => {
             const by = ssa.VectorOp.turn(aux).?.by;
@@ -2585,6 +2662,7 @@ pub fn vector(
             if (c.f.insts.items(.op)[word_id] != .const_u64) return error.UnsupportedOp;
             const raw = std.math.cast(u32, c.f.constValueAt(word_id)) orelse return error.UnsupportedOp;
             const x86 = ssa.Encoded.X86.decode(@bitCast(raw)) orelse return error.UnsupportedOp;
+            if (x86.isWide256()) return error.UnsupportedOp;
             const want_sources: u8 = if (x86.kind == .op_0f38_xmm0) 2 else 1;
             if (x86.onto != op.updates() or n_src != want_sources) return error.UnsupportedOp;
             const dst_id = args[n_src + 1];

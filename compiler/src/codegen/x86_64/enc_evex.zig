@@ -553,6 +553,10 @@ pub fn vfmadd231pd(b: anytype, a: Allocator, vl: VL, dst: u5, lhs: u5, rhs: u5) 
     return rr(b, a, 2, 1, true, vl, 0xb8, dst, lhs, rhs);
 }
 
+pub fn vfmadd231ps(b: anytype, a: Allocator, vl: VL, dst: u5, lhs: u5, rhs: u5) !void {
+    return rr(b, a, 2, 1, false, vl, 0xb8, dst, lhs, rhs);
+}
+
 test "x86 enc_evex matches GNU as across 128/256/512-bit, xmm16..31, and disp8*N scaling" {
     const t = std.testing;
     const a = t.allocator;

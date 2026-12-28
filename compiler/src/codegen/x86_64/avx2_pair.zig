@@ -20,7 +20,7 @@ const chain_max: usize = 16;
 const rounds_max: usize = 8;
 const phi_linear_max: usize = 64;
 
-const PairKind = enum { load, store, v128, phi };
+const PairKind = enum { load, store, v128, vfma, encoded256, phi };
 const InputKind = enum { none, pair, broadcast };
 
 const Input = struct {
@@ -38,6 +38,7 @@ const Pair = struct {
     block: u32,
     lhs: Input = .{},
     rhs: Input = .{},
+    acc: Input = .{},
     alive: bool = true,
 };
 
@@ -136,6 +137,7 @@ const Analyzer = struct {
     a: Allocator,
     f: *const Function,
     can_sra64: bool,
+    can_fma: bool,
     block_of: []u32,
     first_use_in_block: []u32,
     dom: ssa.DomInfo,
@@ -146,7 +148,7 @@ const Analyzer = struct {
     pair_emit_at: []u32 = &.{},
     quads: ArrayList(Quad) = .empty,
 
-    fn init(a: Allocator, f: *const Function, can_sra64: bool) !Analyzer {
+    fn init(a: Allocator, f: *const Function, can_sra64: bool, can_fma: bool) !Analyzer {
         const n = f.insts.len;
         const block_of = try a.alloc(u32, n);
         @memset(block_of, NONE);
@@ -174,6 +176,7 @@ const Analyzer = struct {
             .a = a,
             .f = f,
             .can_sra64 = can_sra64,
+            .can_fma = can_fma,
             .block_of = block_of,
             .first_use_in_block = first_use,
             .dom = dom,
@@ -192,18 +195,31 @@ const Analyzer = struct {
         return idx;
     }
 
+    fn peelCopy(self: *const Analyzer, id: Id) Id {
+        var cur = id;
+        var steps: usize = 0;
+        while (steps < 8 and self.f.insts.items(.op)[cur] == .copy) : (steps += 1) {
+            const next = self.f.insts.items(.lhs)[cur];
+            if (next == cur or next >= self.f.insts.len) break;
+            cur = next;
+        }
+        return cur;
+    }
+
     fn matchInput(self: *const Analyzer, lo: Id, hi: Id) ?Input {
-        const sl = self.slot_of[lo];
-        const sh = self.slot_of[hi];
+        const alo = self.peelCopy(lo);
+        const ahi = self.peelCopy(hi);
+        const sl = self.slot_of[alo];
+        const sh = self.slot_of[ahi];
         if (sl.pair != NONE and sl.pair == sh.pair and sl.lane == 0 and sh.lane == 1 and
             self.pairs.items[sl.pair].alive)
         {
             return .{ .kind = .pair, .ref = sl.pair };
         }
-        if (lo == hi) {
-            const ty = self.f.insts.items(.ty)[lo];
+        if (alo == ahi) {
+            const ty = self.f.insts.items(.ty)[alo];
             if (ty.isVector() and ty.byteWidth() == 16) {
-                return .{ .kind = .broadcast, .ref = lo };
+                return .{ .kind = .broadcast, .ref = alo };
             }
         }
         return null;
@@ -233,11 +249,29 @@ const Analyzer = struct {
 
     /// Safe unique emit slot in `blk` for a pure pair `(lo, hi)` given its matched inputs.
     fn computeEmitPos(self: *const Analyzer, blk: u32, lo: Id, hi: Id, lhs: Input, rhs: Input) ?Id {
+        return self.computeEmitPosDep(blk, lo, hi, @max(self.availInBlock(blk, lhs), self.availInBlock(blk, rhs)));
+    }
+
+    fn computeEmitPos3(self: *const Analyzer, blk: u32, lo: Id, hi: Id, a: Input, b: Input, c: Input) ?Id {
+        const dep = @max(@max(self.availInBlock(blk, a), self.availInBlock(blk, b)), self.availInBlock(blk, c));
+        return self.computeEmitPosDep(blk, lo, hi, dep);
+    }
+
+    fn availValueInBlock(self: *const Analyzer, blk: u32, v: Id) u32 {
+        if (self.block_of[v] != blk or self.f.insts.items(.op)[v] == .phi) return 0;
+        const sl = self.slot_of[v];
+        if (sl.pair != NONE and self.pairs.items[sl.pair].alive) {
+            const p = self.pairs.items[sl.pair];
+            return if (p.kind == .phi) 0 else p.emit_at;
+        }
+        return v;
+    }
+
+    fn computeEmitPosDep(self: *const Analyzer, blk: u32, lo: Id, hi: Id, dep: u32) ?Id {
         assert(self.block_of[lo] == blk);
         assert(self.block_of[hi] == blk);
         const first = @min(lo, hi);
         const second = @max(lo, hi);
-        const dep = @max(self.availInBlock(blk, lhs), self.availInBlock(blk, rhs));
         if (dep < first) return first;
         if (dep < second) {
             const fu = self.first_use_in_block[first];
@@ -330,7 +364,32 @@ const Analyzer = struct {
         return null;
     }
 
-    fn propagateV128(self: *Analyzer) !bool {
+    fn matchVfmaPair(
+        self: *const Analyzer,
+        blk: u32,
+        lo: Id,
+        hi: Id,
+    ) ?struct { lhs: Input, rhs: Input, acc: Input, emit_at: Id } {
+        if (!self.can_fma) return null;
+        const x = self.f.insts.get(lo);
+        const y = self.f.insts.get(hi);
+        if (x.op != .vfma or y.op != .vfma or x.ty != y.ty) return null;
+        const ain = self.matchInput(x.aux, y.aux) orelse return null;
+        for ([2][4]Id{
+            .{ x.lhs, y.lhs, x.rhs, y.rhs },
+            .{ x.lhs, y.rhs, x.rhs, y.lhs },
+        }) |c| {
+            const lin = self.matchInput(c[0], c[1]) orelse continue;
+            const rin = self.matchInput(c[2], c[3]) orelse continue;
+            if (lin.kind != .pair and rin.kind != .pair and ain.kind != .pair) continue;
+            if (self.computeEmitPos3(blk, lo, hi, lin, rin, ain)) |emit_at| {
+                return .{ .lhs = lin, .rhs = rin, .acc = ain, .emit_at = emit_at };
+            }
+        }
+        return null;
+    }
+
+    fn propagateEncoded256(self: *Analyzer, require_paired: bool) !bool {
         var changed = false;
         const ops = self.f.insts.items(.op);
         const aux = self.f.insts.items(.aux);
@@ -338,7 +397,91 @@ const Analyzer = struct {
             const b_id: u32 = @intCast(b);
             var i = blk.inst_start + 1;
             while (i < blk.inst_end) : (i += 1) {
-                if (ops[i] != .v128 or self.slot_of[i].pair != NONE) continue;
+                if (ops[i] != .encoded or self.slot_of[i].pair != NONE) continue;
+                const xi = ssa.Encoded.X86.decode(@bitCast(aux[i])) orelse continue;
+                if (!xi.isWide256()) continue;
+                const args_i = self.f.callArgsOf(i);
+                if (args_i.len != 4) continue;
+                const stop = @min(blk.inst_end, i + 1 + window_max);
+                var j = i + 1;
+                while (j < stop) : (j += 1) {
+                    if (ops[j] != .encoded or self.slot_of[j].pair != NONE) continue;
+                    const xj = ssa.Encoded.X86.decode(@bitCast(aux[j])) orelse continue;
+                    if (xj.kind != xi.kind or xj.opcode != xi.opcode or xj.onto == xi.onto) continue;
+                    const args_j = self.f.callArgsOf(j);
+                    if (!mem.eql(Id, args_i, args_j)) continue;
+                    const lo = if (!xi.onto) i else j;
+                    const hi = if (!xi.onto) j else i;
+                    const lin = self.matchInput(args_i[0], args_i[1]);
+                    const rin = self.matchInput(args_i[2], args_i[3]);
+                    if (require_paired and (lin == null or rin == null)) continue;
+                    var dep: u32 = 0;
+                    for (args_i) |v| dep = @max(dep, self.availValueInBlock(b_id, v));
+                    const emit_at = self.computeEmitPosDep(b_id, lo, hi, dep) orelse continue;
+                    _ = try self.addPair(.{
+                        .kind = .encoded256,
+                        .lo = lo,
+                        .hi = hi,
+                        .emit_at = emit_at,
+                        .block = b_id,
+                        .lhs = lin orelse .{},
+                        .rhs = rin orelse .{},
+                    });
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return changed;
+    }
+
+    fn propagateV128(self: *Analyzer) !bool {
+        var changed = false;
+        const ops = self.f.insts.items(.op);
+        const aux = self.f.insts.items(.aux);
+        const tys = self.f.insts.items(.ty);
+        for (self.f.blocks.items, 0..) |blk, b| {
+            const b_id: u32 = @intCast(b);
+            var i = blk.inst_start + 1;
+            while (i < blk.inst_end) : (i += 1) {
+                if (self.slot_of[i].pair != NONE) continue;
+                if (ops[i] == .vfma and self.can_fma) {
+                    const stop = @min(blk.inst_end, i + 1 + window_max);
+                    var j = i + 1;
+                    while (j < stop) : (j += 1) {
+                        if (ops[j] != .vfma or tys[j] != tys[i] or self.slot_of[j].pair != NONE) continue;
+                        if (self.matchVfmaPair(b_id, i, j)) |m| {
+                            _ = try self.addPair(.{
+                                .kind = .vfma,
+                                .lo = i,
+                                .hi = j,
+                                .emit_at = m.emit_at,
+                                .block = b_id,
+                                .lhs = m.lhs,
+                                .rhs = m.rhs,
+                                .acc = m.acc,
+                            });
+                            changed = true;
+                            break;
+                        }
+                        if (self.matchVfmaPair(b_id, j, i)) |m| {
+                            _ = try self.addPair(.{
+                                .kind = .vfma,
+                                .lo = j,
+                                .hi = i,
+                                .emit_at = m.emit_at,
+                                .block = b_id,
+                                .lhs = m.lhs,
+                                .rhs = m.rhs,
+                                .acc = m.acc,
+                            });
+                            changed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (ops[i] != .v128) continue;
                 const op = ssa.VectorOp.decode(aux[i]) orelse continue;
                 if (!pairableV128(op, aux[i], self.can_sra64)) continue;
                 const stop = @min(blk.inst_end, i + 1 + window_max);
@@ -437,15 +580,18 @@ const Analyzer = struct {
     }
 
     const ChainStep = struct {
+        kind: enum { v128, vfma } = .v128,
         lo: Id,
         hi: Id,
         block: u32,
-        other_is_rhs: bool,
-        other: Input,
+        other_is_rhs: bool = false,
+        other: Input = .{},
+        fma_lhs: Input = .{},
+        fma_rhs: Input = .{},
     };
 
     /// Traces a backedge chain from `(v_lo, v_hi)` backward to `(p_lo, p_hi)`.
-    /// Every step must be an unpaired pairable `v128` in the same block with an already-paired other operand.
+    /// Every step must be an unpaired pairable `v128` or `vfma` in the same block with already-paired other operands.
     fn traceBackedgeChain(
         self: *const Analyzer,
         p_lo: Id,
@@ -454,23 +600,52 @@ const Analyzer = struct {
         start_hi: Id,
         out: *[chain_max]ChainStep,
     ) ?usize {
-        var cur_lo = start_lo;
-        var cur_hi = start_hi;
+        var cur_lo = self.peelCopy(start_lo);
+        var cur_hi = self.peelCopy(start_hi);
         var len: usize = 0;
         const ops = self.f.insts.items(.op);
         const aux = self.f.insts.items(.aux);
+        const tys = self.f.insts.items(.ty);
         while (cur_lo != p_lo or cur_hi != p_hi) {
+            cur_lo = self.peelCopy(cur_lo);
+            cur_hi = self.peelCopy(cur_hi);
+            if (cur_lo == p_lo and cur_hi == p_hi) break;
             if (len >= chain_max) return null;
             if (cur_lo == cur_hi) return null;
             if (self.slot_of[cur_lo].pair != NONE or self.slot_of[cur_hi].pair != NONE) return null;
             if (self.block_of[cur_lo] != self.block_of[cur_hi]) return null;
-            if (ops[cur_lo] != .v128 or ops[cur_hi] != .v128 or aux[cur_lo] != aux[cur_hi]) return null;
-            const op = ssa.VectorOp.decode(aux[cur_lo]) orelse return null;
-            if (!pairableV128(op, aux[cur_lo], self.can_sra64) or !op.binary()) return null;
-            // Ensure no cycle or duplicate node within the chain.
             for (out[0..len]) |prev| {
                 if (prev.lo == cur_lo or prev.hi == cur_lo or prev.lo == cur_hi or prev.hi == cur_hi) return null;
             }
+            if (ops[cur_lo] == .vfma and ops[cur_hi] == .vfma and self.can_fma and tys[cur_lo] == tys[cur_hi]) {
+                const x = self.f.insts.get(cur_lo);
+                const y = self.f.insts.get(cur_hi);
+                const blk = self.block_of[cur_lo];
+                const matched: ?[2]Input = blk_m: for ([2][4]Id{
+                    .{ x.lhs, y.lhs, x.rhs, y.rhs },
+                    .{ x.lhs, y.rhs, x.rhs, y.lhs },
+                }) |c| {
+                    const lin = self.matchInput(c[0], c[1]) orelse continue;
+                    const rin = self.matchInput(c[2], c[3]) orelse continue;
+                    break :blk_m .{ lin, rin };
+                } else null;
+                const pair_in = matched orelse return null;
+                out[len] = .{
+                    .kind = .vfma,
+                    .lo = cur_lo,
+                    .hi = cur_hi,
+                    .block = blk,
+                    .fma_lhs = pair_in[0],
+                    .fma_rhs = pair_in[1],
+                };
+                len += 1;
+                cur_lo = x.aux;
+                cur_hi = y.aux;
+                continue;
+            }
+            if (ops[cur_lo] != .v128 or ops[cur_hi] != .v128 or aux[cur_lo] != aux[cur_hi]) return null;
+            const op = ssa.VectorOp.decode(aux[cur_lo]) orelse return null;
+            if (!pairableV128(op, aux[cur_lo], self.can_sra64) or !op.binary()) return null;
             const x = self.f.insts.get(cur_lo);
             const y = self.f.insts.get(cur_hi);
             const blk = self.block_of[cur_lo];
@@ -542,7 +717,11 @@ const Analyzer = struct {
         var any_paired_input = false;
         for (0..num_back) |c_idx| {
             for (chains_buf[c_idx][0..chain_lens[c_idx]]) |step| {
-                if (step.other.kind == .pair) any_paired_input = true;
+                if (step.kind == .vfma) {
+                    if (step.fma_lhs.kind == .pair or step.fma_rhs.kind == .pair) any_paired_input = true;
+                } else if (step.other.kind == .pair) {
+                    any_paired_input = true;
+                }
             }
         }
         if (!any_paired_input) return false;
@@ -579,21 +758,45 @@ const Analyzer = struct {
                     break :commit_all;
                 }
                 const chain_in: Input = .{ .kind = .pair, .ref = prev_pair };
-                const lhs_in = if (step.other_is_rhs) chain_in else step.other;
-                const rhs_in = if (step.other_is_rhs) step.other else chain_in;
-                const emit_at = self.computeEmitPos(step.block, step.lo, step.hi, lhs_in, rhs_in) orelse {
-                    ok = false;
-                    break :commit_all;
-                };
-                prev_pair = try self.addPair(.{
-                    .kind = .v128,
-                    .lo = step.lo,
-                    .hi = step.hi,
-                    .emit_at = emit_at,
-                    .block = step.block,
-                    .lhs = lhs_in,
-                    .rhs = rhs_in,
-                });
+                if (step.kind == .vfma) {
+                    const emit_at = self.computeEmitPos3(
+                        step.block,
+                        step.lo,
+                        step.hi,
+                        step.fma_lhs,
+                        step.fma_rhs,
+                        chain_in,
+                    ) orelse {
+                        ok = false;
+                        break :commit_all;
+                    };
+                    prev_pair = try self.addPair(.{
+                        .kind = .vfma,
+                        .lo = step.lo,
+                        .hi = step.hi,
+                        .emit_at = emit_at,
+                        .block = step.block,
+                        .lhs = step.fma_lhs,
+                        .rhs = step.fma_rhs,
+                        .acc = chain_in,
+                    });
+                } else {
+                    const lhs_in = if (step.other_is_rhs) chain_in else step.other;
+                    const rhs_in = if (step.other_is_rhs) step.other else chain_in;
+                    const emit_at = self.computeEmitPos(step.block, step.lo, step.hi, lhs_in, rhs_in) orelse {
+                        ok = false;
+                        break :commit_all;
+                    };
+                    prev_pair = try self.addPair(.{
+                        .kind = .v128,
+                        .lo = step.lo,
+                        .hi = step.hi,
+                        .emit_at = emit_at,
+                        .block = step.block,
+                        .lhs = lhs_in,
+                        .rhs = rhs_in,
+                    });
+                }
             }
         }
         if (!ok) {
@@ -611,10 +814,37 @@ const Analyzer = struct {
         var changed = false;
         const ops = self.f.insts.items(.op);
         const aux = self.f.insts.items(.aux);
+        const tys = self.f.insts.items(.ty);
         for (self.f.blocks.items) |blk| {
             var i = blk.inst_start + 1;
             while (i < blk.inst_end) : (i += 1) {
-                if (ops[i] != .v128 or self.slot_of[i].pair != NONE) continue;
+                if (self.slot_of[i].pair != NONE) continue;
+                if (ops[i] == .vfma and self.can_fma) {
+                    const x = self.f.insts.get(i);
+                    const stop = @min(blk.inst_end, i + 1 + window_max);
+                    var j = i + 1;
+                    while (j < stop) : (j += 1) {
+                        if (ops[j] != .vfma or tys[j] != tys[i] or self.slot_of[j].pair != NONE) continue;
+                        const y = self.f.insts.get(j);
+                        var paired = false;
+                        for ([2][6]Id{
+                            .{ x.aux, y.aux, x.lhs, y.lhs, x.rhs, y.rhs },
+                            .{ y.aux, x.aux, y.lhs, x.lhs, y.rhs, x.rhs },
+                        }) |c| {
+                            const m0 = self.matchInput(c[2], c[3]) orelse self.matchInput(c[2], c[5]) orelse continue;
+                            const m1 = self.matchInput(c[4], c[5]) orelse self.matchInput(c[4], c[3]) orelse continue;
+                            if (m0.kind != .pair and m1.kind != .pair) continue;
+                            if (try self.tryLoopPhiPair(self.peelCopy(c[0]), self.peelCopy(c[1]))) {
+                                changed = true;
+                                paired = true;
+                                break;
+                            }
+                        }
+                        if (paired) break;
+                    }
+                    continue;
+                }
+                if (ops[i] != .v128) continue;
                 const op = ssa.VectorOp.decode(aux[i]) orelse continue;
                 if (!pairableV128(op, aux[i], self.can_sra64) or !op.binary()) continue;
                 const x = self.f.insts.get(i);
@@ -633,7 +863,7 @@ const Analyzer = struct {
                     for (cands) |c| {
                         const known = self.matchInput(c[2], c[3]) orelse continue;
                         if (known.kind != .pair) continue;
-                        if (try self.tryLoopPhiPair(c[0], c[1])) {
+                        if (try self.tryLoopPhiPair(self.peelCopy(c[0]), self.peelCopy(c[1]))) {
                             changed = true;
                             paired = true;
                             break;
@@ -696,6 +926,7 @@ const Analyzer = struct {
             if (!p.alive) continue;
             if (p.lhs.kind == .pair) used[p.lhs.ref] = true;
             if (p.rhs.kind == .pair) used[p.rhs.ref] = true;
+            if (p.acc.kind == .pair) used[p.acc.ref] = true;
             if (p.kind == .phi) {
                 for (self.f.phiArgsOf(p.lo), 0..) |inc_lo, k| {
                     const v_hi = self.phiIncomingForHint(p.hi, inc_lo.block, k) orelse continue;
@@ -726,9 +957,20 @@ const Analyzer = struct {
         for (0..rounds_max) |_| {
             var changed = false;
             if (try self.propagateV128()) changed = true;
+            if (try self.propagateEncoded256(true)) changed = true;
             if (try self.propagateJoinPhis()) changed = true;
             if (try self.discoverLoopPhis()) changed = true;
             if (!changed) break;
+        }
+        if (try self.propagateEncoded256(false)) {
+            for (0..rounds_max) |_| {
+                var changed = false;
+                if (try self.propagateV128()) changed = true;
+                if (try self.propagateEncoded256(false)) changed = true;
+                if (try self.propagateJoinPhis()) changed = true;
+                if (try self.discoverLoopPhis()) changed = true;
+                if (!changed) break;
+            }
         }
         try self.pairStores();
         const live_pairs = try self.pruneUnconsumedLoads();
@@ -1560,6 +1802,11 @@ fn countVectorUses(a: Allocator, an: *const Analyzer) ![]u32 {
                     if (vop.binary() or vop.hasConstArg()) uses[r] += 1;
                 }
             },
+            .vfma => {
+                uses[l] += 1;
+                uses[r] += 1;
+                uses[f.insts.items(.aux)[i]] += 1;
+            },
             .encoded => for (f.callArgsOf(@intCast(i))) |v| {
                 uses[v] += 1;
             },
@@ -1571,9 +1818,23 @@ fn countVectorUses(a: Allocator, an: *const Analyzer) ![]u32 {
             else => {},
         }
     }
-    // Paired phis whose incoming edges fall back to `vpair256` still read both 128-bit homes.
+    // Paired phis whose incoming edges fall back to `vpair256` and encoded256 pairs with unpacked inputs still read
+    // their 128-bit homes.
     for (pairs) |p| {
-        if (!p.alive or p.kind != .phi) continue;
+        if (!p.alive) continue;
+        if (p.kind == .encoded256) {
+            const args = f.callArgsOf(p.lo);
+            if (p.lhs.kind == .none) {
+                uses[args[0]] += 1;
+                uses[args[1]] += 1;
+            }
+            if (p.rhs.kind == .none) {
+                uses[args[2]] += 1;
+                uses[args[3]] += 1;
+            }
+            continue;
+        }
+        if (p.kind != .phi) continue;
         for (f.phiArgsOf(p.lo), 0..) |inc_lo, k| {
             const v_hi = an.phiIncomingForHint(p.hi, inc_lo.block, k) orelse continue;
             if (an.matchInput(inc_lo.value, v_hi) == null) {
@@ -1657,6 +1918,7 @@ fn foldQuadPicks(
         if (!p.alive or an.isLiveQuadPair(@intCast(idx))) continue;
         if (p.lhs.kind == .pair and an.isLiveQuadPair(p.lhs.ref)) q_uses[an.qslot_of[p.lhs.ref].pair] += 2;
         if (p.rhs.kind == .pair and an.isLiveQuadPair(p.rhs.ref)) q_uses[an.qslot_of[p.rhs.ref].pair] += 2;
+        if (p.acc.kind == .pair and an.isLiveQuadPair(p.acc.ref)) q_uses[an.qslot_of[p.acc.ref].pair] += 2;
         if (p.kind == .phi) {
             for (an.f.phiArgsOf(p.lo), 0..) |inc, k| {
                 const v_hi = an.phiIncomingForHint(p.hi, inc.block, k) orelse continue;
@@ -1771,7 +2033,7 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
     defer scratch_arena.deinit();
     const s = scratch_arena.allocator();
 
-    var an = try Analyzer.init(s, source, cpu.avx512f and cpu.avx512vl);
+    var an = try Analyzer.init(s, source, cpu.avx512f and cpu.avx512vl, cpu.fma);
     const live_pairs = try an.run(widen_512);
     if (live_pairs == 0) return null;
 
@@ -1842,6 +2104,9 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
         }
         if (p.rhs.kind == .broadcast and b.bcast_home[p.rhs.ref] == NONE) {
             b.bcast_home[p.rhs.ref] = try b.reserve();
+        }
+        if (p.acc.kind == .broadcast and b.bcast_home[p.acc.ref] == NONE) {
+            b.bcast_home[p.acc.ref] = try b.reserve();
         }
         if (p.kind == .phi) {
             for (source.phiArgsOf(p.lo), 0..) |inc_lo, k| {
@@ -2131,7 +2396,7 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                                 );
                             }
                         },
-                        .phi => unreachable,
+                        .phi, .vfma, .encoded256 => unreachable,
                     }
                     if (quad.kind != .store) {
                         try b.emitBroadcastPair(quad.lo);
@@ -2181,6 +2446,48 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                                 &.{ try b.resolve256(pair.lhs), b.wide_home[p_idx] },
                             );
                         }
+                    },
+                    .vfma => {
+                        const fx = source.insts.get(pair.lo);
+                        const vop: ssa.VectorOp = if (fx.ty == .f32x4) .vmla_f32x4 else .vmla_f64x2;
+                        try b.bind(b.wide_home[p_idx], Builder.slot32);
+                        try b.vectorWide(.vload128, .void, &.{ try b.resolve256(pair.acc), b.wide_home[p_idx] });
+                        try b.vectorWide(vop, .void, &.{
+                            try b.resolve256(pair.lhs),
+                            try b.resolve256(pair.rhs),
+                            b.wide_home[p_idx],
+                        });
+                    },
+                    .encoded256 => {
+                        const ex = source.insts.get(pair.lo);
+                        const args = source.callArgsOf(pair.lo);
+                        const lhs32 = if (pair.lhs.kind != .none)
+                            try b.resolve256(pair.lhs)
+                        else blk: {
+                            const tmp32 = try b.fresh(Builder.slot32);
+                            try b.vector(.vpair256, .void, &.{
+                                try b.resolve128(args[0]),
+                                try b.resolve128(args[1]),
+                                tmp32,
+                            });
+                            break :blk tmp32;
+                        };
+                        const rhs32 = if (pair.rhs.kind != .none)
+                            try b.resolve256(pair.rhs)
+                        else blk: {
+                            const tmp32 = try b.fresh(Builder.slot32);
+                            try b.vector(.vpair256, .void, &.{
+                                try b.resolve128(args[2]),
+                                try b.resolve128(args[3]),
+                                tmp32,
+                            });
+                            break :blk tmp32;
+                        };
+                        var lo_code: ssa.Encoded = @bitCast(ex.aux);
+                        lo_code.onto = false;
+                        const word = try b.fresh(ssa.Inst.makeConst(.u64, lo_code.encode()));
+                        try b.bind(b.wide_home[p_idx], Builder.slot32);
+                        try b.vectorWide(.vcode2, .void, &.{ lhs32, rhs32, word, b.wide_home[p_idx] });
                     },
                     .phi => unreachable,
                 }
@@ -2244,9 +2551,45 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                 if (x.ty.isVector()) try b.emitBroadcast(id);
                 continue;
             }
+            if (x.op == .vfma) {
+                const vop: ssa.VectorOp = if (x.ty == .f32x4) .vmla_f32x4 else .vmla_f64x2;
+                try b.bind(id, Builder.slot16);
+                const lhs = try b.resolve128(x.lhs);
+                const rhs = try b.resolve128(x.rhs);
+                const acc = try b.resolve128(x.aux);
+                try b.vector(.vload128, .void, &.{ acc, id });
+                try b.vector(vop, .void, &.{ lhs, rhs, id });
+                try b.emitBroadcast(id);
+                continue;
+            }
             if (x.op == .encoded and x.ty.isVector()) {
                 const code: ssa.Encoded = @bitCast(x.aux);
                 const args = source.callArgsOf(id);
+                if (ssa.Encoded.X86.decode(code)) |x86_enc| {
+                    if (x86_enc.isWide256()) {
+                        const a32 = try b.fresh(Builder.slot32);
+                        const b32 = try b.fresh(Builder.slot32);
+                        const r32 = try b.fresh(Builder.slot32);
+                        try b.vector(.vpair256, .void, &.{
+                            try b.resolve128(args[0]),
+                            try b.resolve128(args[1]),
+                            a32,
+                        });
+                        try b.vector(.vpair256, .void, &.{
+                            try b.resolve128(args[2]),
+                            try b.resolve128(args[3]),
+                            b32,
+                        });
+                        var lo_code = code;
+                        lo_code.onto = false;
+                        const word = try b.fresh(ssa.Inst.makeConst(.u64, lo_code.encode()));
+                        try b.vectorWide(.vcode2, .void, &.{ a32, b32, word, r32 });
+                        try b.bind(id, Builder.slot16);
+                        try b.vector(if (code.onto) .vhi128 else .vlo128, .void, &.{ r32, id });
+                        try b.emitBroadcast(id);
+                        continue;
+                    }
+                }
                 const word = try b.fresh(ssa.Inst.makeConst(.u64, x.aux));
                 try b.bind(id, Builder.slot16);
                 if (code.onto) try b.vector(.vload128, .void, &.{ try b.resolve128(args[0]), id });
@@ -2259,6 +2602,13 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                 continue;
             }
             if (x.ty.isVector()) {
+                if (x.op == .copy and unpaired_uses[id] == 0 and
+                    b.bcast_home[id] == NONE and b.bcast512_v128[id] == NONE)
+                {
+                    b.map.items[id] = @intCast(out.insts.len);
+                    try b.emit(.{ .op = .nop, .ty = .void });
+                    continue;
+                }
                 try b.bind(id, Builder.slot16);
                 const from = switch (x.op) {
                     .load128, .peek128 => try b.address(x.lhs, x.rhs),
@@ -4342,5 +4692,431 @@ test "x86 AVX2 YMM pairs loop_lanes u8 xor reduction and slp 8x u32 straight-lin
                 for (0..8) |k| try testing.expectEqual(va[k] +% vb[k], vo[k]);
             }
         }
+    }
+}
+
+test "x86 AVX2 YMM pairs rotated vfma loops across backedge copies and optimizes deep vfma chains" {
+    const a = testing.allocator;
+    const host = @import("builtin");
+    const opt = @import("../../ir/opt.zig");
+    const avx2_cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .fma = true };
+
+    // 1. Rotated `vfma` loop with `.copy` on the backedge pairs into 256-bit `vfmadd231ps`/`vfmadd231pd`
+    //    on both SysV and Win64, passes `regalloc_check`, and executes bit-exactly.
+    inline for (.{
+        .{ ssa.IrType.f32x4, f32, 8 },
+        .{ ssa.IrType.f64x2, f64, 4 },
+    }) |spec| {
+        const ty = spec[0];
+        const Elem = spec[1];
+        const lanes = spec[2];
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "fma_loop", &.{ .ptr, .ptr, .u64, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const iters = try b.param(2);
+        const pout = try b.param(3);
+        const zero_bits = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, ty);
+        try b.declareVar(2, ty);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, zero_bits);
+        try b.writeVar(2, entry, zero_bits);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc0 = try b.readVar(1, head);
+        const acc1 = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, i, iters), body, exit);
+
+        b.switchToBlock(body);
+        const off = try b.gep(pa, i, 32);
+        const off_b = try b.gep(pb, i, 32);
+        const a0 = try b.load128(ty, off, 0);
+        const a1 = try b.load128(ty, off, 16);
+        const b0 = try b.load128(ty, off_b, 0);
+        const b1 = try b.load128(ty, off_b, 16);
+        try b.writeVar(1, body, try b.vfma(ty, a0, b0, acc0));
+        try b.writeVar(2, body, try b.vfma(ty, a1, b1, acc1));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.store128(pout, acc0, 0);
+        try b.store128(pout, acc1, 16);
+        try b.ret(NONE);
+
+        const id = try m.addFunction(a, try b.finish());
+        _ = try opt.optimizeModule(a, &m);
+        var sysv_img = try x86.compileModuleFor(a, &m, .native, avx2_cpu);
+        defer sysv_img.deinit(a);
+        const stats = inspectAvx2(sysv_img.functionBytes(id));
+        try testing.expect(stats.loads_256 >= 2);
+        try testing.expect(stats.stores_256 >= 1);
+        try testing.expect(stats.vfmadd231pd_256 >= 1);
+        try testing.expect(stats.vzeroupper_before_all_exits);
+
+        var win_img = try x86.compileModuleFor(a, &m, .native_windows, avx2_cpu);
+        defer win_img.deinit(a);
+        try testing.expect(inspectAvx2(win_img.functionBytes(id)).vzeroupper_before_all_exits);
+
+        if (comptime host.cpu.arch == .x86_64) {
+            const hcpu = CpuFeatures.native();
+            if (hcpu.avx2 and hcpu.fma) {
+                var arena = try @import("../jit.zig").JitArena.load(a, &sysv_img);
+                defer arena.deinit();
+                const run_fn = try arena.getFn(
+                    *const fn ([*]const Elem, [*]const Elem, u64, [*]Elem) callconv(.{ .x86_64_sysv = .{} }) void,
+                    id,
+                );
+                var va: [4 * lanes]Elem = undefined;
+                var vb: [4 * lanes]Elem = undefined;
+                for (0..4 * lanes) |k| {
+                    va[k] = @as(Elem, @floatFromInt(k + 1)) * 0.75;
+                    vb[k] = @as(Elem, @floatFromInt(4 * lanes - k)) * 0.125;
+                }
+                var got: [lanes]Elem = @splat(0);
+                var want: [lanes]Elem = @splat(0);
+                run_fn(&va, &vb, 4, &got);
+                for (0..4) |step| {
+                    for (0..lanes) |lane| {
+                        want[lane] = @mulAdd(Elem, va[step * lanes + lane], vb[step * lanes + lane], want[lane]);
+                    }
+                }
+                for (0..lanes) |lane| try testing.expectEqual(want[lane], got[lane]);
+            }
+        }
+    }
+
+    // 2. Straight-line chain of >16 distinct `.vfma` ops must size the GVN table cleanly without looping.
+    {
+        var b = try ssa.SsaBuilder.init(a, "deep_vfma_chain", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const po = try b.param(2);
+        const x = try b.load128(.f32x4, pa, 0);
+        const y = try b.load128(.f32x4, pb, 0);
+        var acc = try b.load128(.f32x4, po, 0);
+        for (0..20) |_| acc = try b.vfma(.f32x4, x, y, acc);
+        try b.store128(po, acc, 0);
+        try b.ret(NONE);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFunc(a, &f);
+        try testing.expectEqual(@as(usize, 20), mem.countScalar(ssa.Op, f.insts.items(.op), .vfma));
+    }
+}
+
+test "x86 256-bit encoded vendor ops lower cleanly across baseline AVX, AVX2, AVX-512, and guarded CFGs" {
+    const a = testing.allocator;
+    const host = @import("builtin");
+    const avx2_cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .fma = true };
+    const avx512_cpu: CpuFeatures = .{
+        .avx = true,
+        .avx2 = true,
+        .fma = true,
+        .avx512f = true,
+        .avx512bw = true,
+        .avx512dq = true,
+        .avx512vl = true,
+    };
+
+    // 1. Paired and single-half 256-bit `Encoded.X86` ops (`vpshufb`, `vpsllvq`, and AVX1-only `vpermilps`).
+    const vpshufb_lo = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+    const vpshufb_hi = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = true }).encode();
+    const vpsllvq_lo = (ssa.Encoded.X86{ .kind = .vex256_66_0f38_w1, .opcode = 0x47, .onto = false }).encode();
+    const vpsllvq_hi = (ssa.Encoded.X86{ .kind = .vex256_66_0f38_w1, .opcode = 0x47, .onto = true }).encode();
+    const vpermilps_lo = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x0c, .onto = false }).encode();
+    const vpermilps_hi = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x0c, .onto = true }).encode();
+
+    // `vpermilps` on AVX-only target (no AVX2) must emit AVX1 `vinsertf128`/`vextractf128` (0x18/0x19), never AVX2 0x38/0x39.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "vpermilps_avx1", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const po = try b.param(2);
+        const a0 = try b.load128(.u8x16, pa, 0);
+        const a1 = try b.load128(.u8x16, pa, 16);
+        const b0 = try b.load128(.u8x16, pb, 0);
+        const b1 = try b.load128(.u8x16, pb, 16);
+        try b.store128(po, try b.encoded(vpermilps_lo, .u8x16, &.{ a0, a1, b0, b1 }), 0);
+        try b.store128(po, try b.encoded(vpermilps_hi, .u8x16, &.{ a0, a1, b0, b1 }), 16);
+        try b.ret(NONE);
+        const id = try m.addFunction(a, try b.finish());
+        var img = try x86.compileModuleFor(a, &m, .native, .{ .avx = true });
+        defer img.deinit(a);
+        const code = img.functionBytes(id);
+        try testing.expect(inspectAvx2(code).vzeroupper_before_all_exits);
+        // Verify no AVX2-only `vinserti128` (`0x38`) or `vextracti128` (`0x39`) in 0F3A map.
+        var pos: u32 = 0;
+        const isa = decode.Decoder{ .code = code };
+        while (pos < code.len) {
+            const st = isa.decode(pos) orelse break;
+            if (code[pos] == 0xc4 and (code[pos + 1] & 0x1f) == 3) {
+                try testing.expect(code[pos + 3] != 0x38 and code[pos + 3] != 0x39);
+            }
+            pos = st.next;
+        }
+    }
+
+    inline for (.{
+        .{ vpshufb_lo, vpshufb_hi, false },
+        .{ vpsllvq_lo, vpsllvq_hi, false },
+        .{ vpshufb_lo, vpshufb_hi, true },
+    }) |spec| {
+        const lo_code = spec[0];
+        const hi_code = spec[1];
+        const hi_only = spec[2];
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "vex256_op", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const po = try b.param(2);
+        const a0 = try b.load128(.u8x16, pa, 0);
+        const a1 = try b.load128(.u8x16, pa, 16);
+        const b0 = try b.load128(.u8x16, pb, 0);
+        const b1 = try b.load128(.u8x16, pb, 16);
+        const hi = try b.encoded(hi_code, .u8x16, &.{ a0, a1, b0, b1 });
+        if (hi_only) {
+            try b.store128(po, hi, 0);
+        } else {
+            const lo = try b.encoded(lo_code, .u8x16, &.{ a0, a1, b0, b1 });
+            try b.store128(po, lo, 0);
+            try b.store128(po, hi, 16);
+        }
+        try b.ret(NONE);
+        const id = try m.addFunction(a, try b.finish());
+
+        for ([_]struct { mode: x86.CodegenMode, cpu: CpuFeatures }{
+            .{ .mode = .native, .cpu = .{} },
+            .{ .mode = .native, .cpu = avx2_cpu },
+            .{ .mode = .native, .cpu = avx512_cpu },
+            .{ .mode = .native_windows, .cpu = avx2_cpu },
+        }) |cfg| {
+            var img = try x86.compileModuleFor(a, &m, cfg.mode, cfg.cpu);
+            defer img.deinit(a);
+            const stats = inspectAvx2(img.functionBytes(id));
+            try testing.expect(stats.vex_l1_total >= 1);
+            try testing.expect(stats.vzeroupper_before_all_exits);
+            if (!hi_only and cfg.cpu.avx2) {
+                try testing.expect(stats.loads_256 >= 2);
+                try testing.expect(stats.stores_256 >= 1);
+            }
+        }
+
+        if (comptime host.cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2) {
+                var img = try x86.compileModuleFor(a, &m, .native, avx2_cpu);
+                defer img.deinit(a);
+                var arena = try @import("../jit.zig").JitArena.load(a, &img);
+                defer arena.deinit();
+                const run_fn = try arena.getFn(
+                    *const fn ([*]const u8, [*]const u8, [*]u8) callconv(.{ .x86_64_sysv = .{} }) void,
+                    id,
+                );
+                if (lo_code.encode() == vpshufb_lo.encode()) {
+                    var src: [32]u8 = undefined;
+                    var mask: [32]u8 = undefined;
+                    for (0..32) |k| {
+                        src[k] = @intCast(k + 10);
+                        mask[k] = @intCast(15 - (k % 16));
+                    }
+                    var got: [32]u8 = @splat(0);
+                    run_fn(&src, &mask, &got);
+                    if (hi_only) {
+                        for (0..16) |k| try testing.expectEqual(src[16 + (15 - k)], got[k]);
+                    } else {
+                        for (0..16) |k| {
+                            try testing.expectEqual(src[15 - k], got[k]);
+                            try testing.expectEqual(src[16 + (15 - k)], got[16 + k]);
+                        }
+                    }
+                } else {
+                    const src = [4]u64{ 1, 3, 5, 7 };
+                    const sh = [4]u64{ 1, 4, 8, 12 };
+                    var got: [4]u64 = @splat(0);
+                    run_fn(mem.sliceAsBytes(&src).ptr, mem.sliceAsBytes(&sh).ptr, mem.sliceAsBytes(&got).ptr);
+                    for (0..4) |k| try testing.expectEqual(src[k] << @as(u6, @intCast(sh[k])), got[k]);
+                }
+            }
+        }
+    }
+
+    // 2. Guarded diamond CFG on baseline `cpu = .{}`: `vzeroupper` must stay inside the AVX2 arm and never reach
+    //    the scalar fallback arm or shared return block.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "guarded_avx2_diamond", &.{ .u64, .ptr, .ptr, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const fast = try b.createBlock();
+        const slow = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const flag = try b.param(0);
+        const pa = try b.param(1);
+        const pb = try b.param(2);
+        const po = try b.param(3);
+        try b.declareVar(0, .u64);
+        try b.branch(flag, fast, slow);
+
+        b.switchToBlock(fast);
+        const a0 = try b.load128(.u8x16, pa, 0);
+        const a1 = try b.load128(.u8x16, pa, 16);
+        const b0 = try b.load128(.u8x16, pb, 0);
+        const b1 = try b.load128(.u8x16, pb, 16);
+        try b.store128(po, try b.encoded(vpshufb_lo, .u8x16, &.{ a0, a1, b0, b1 }), 0);
+        try b.store128(po, try b.encoded(vpshufb_hi, .u8x16, &.{ a0, a1, b0, b1 }), 16);
+        try b.writeVar(0, fast, try b.constU64(1));
+        try b.jump(join);
+
+        b.switchToBlock(slow);
+        try b.store64(po, try b.load64(pa, 0), 0);
+        try b.writeVar(0, slow, try b.constU64(2));
+        try b.jump(join);
+
+        b.switchToBlock(join);
+        try b.sealBlock(join);
+        try b.ret(try b.readVar(0, join));
+        const id = try m.addFunction(a, try b.finish());
+
+        var img = try x86.compileModuleFor(a, &m, .native, .{});
+        defer img.deinit(a);
+        const code = img.functionBytes(id);
+        const st = inspectAvx2(code);
+        try testing.expect(st.vzeroupper == 1);
+        try testing.expect(st.vzeroupper_before_all_exits);
+        // The single `vzeroupper` must precede the scalar branch/shared `ret` (inside `fast`, before `slow`/`join`).
+        const vzero_pos = mem.indexOf(u8, code, "\xc5\xf8\x77").?;
+        const ret_pos = mem.lastIndexOfScalar(u8, code, 0xc3).?;
+        try testing.expect(vzero_pos + 3 < ret_pos);
+    }
+}
+
+test "x86 AVX-512 quad-pick preserves intermediate feeding a paired vfma accumulator and rejects swapped fma3" {
+    const a = testing.allocator;
+    const checker = @import("../regalloc_check.zig");
+    const avx512_cpu: CpuFeatures = .{
+        .avx = true,
+        .avx2 = true,
+        .fma = true,
+        .avx512f = true,
+        .avx512bw = true,
+        .avx512dq = true,
+        .avx512vl = true,
+    };
+
+    // 1. ZMM selection intermediate (`diff = yes ^ no`) also feeding a paired `vfma` accumulator must not be elided.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "quad_pick_fma_acc", &.{ .ptr, .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pm = try b.param(0);
+        const py = try b.param(1);
+        const pn = try b.param(2);
+        const po = try b.param(3);
+        var diff: [4]Id = undefined;
+        var out_sel: [4]Id = undefined;
+        for (0..4) |k| {
+            const off: u32 = @intCast(k * 16);
+            const mask = try b.load128(.u8x16, pm, off);
+            const yes = try b.load128(.u8x16, py, off);
+            const no = try b.load128(.u8x16, pn, off);
+            diff[k] = try b.v128(.vxor128, yes, no);
+            const kept = try b.v128(.vand128, mask, diff[k]);
+            out_sel[k] = try b.v128(.vxor128, no, kept);
+        }
+        for (0..4) |k| try b.store128(po, out_sel[k], @intCast(k * 16));
+        const a0 = try b.load128(.f32x4, py, 0);
+        const a1 = try b.load128(.f32x4, py, 16);
+        const b0 = try b.load128(.f32x4, pn, 0);
+        const b1 = try b.load128(.f32x4, pn, 16);
+        try b.store128(po, try b.vfma(.f32x4, a0, b0, diff[0]), 64);
+        try b.store128(po, try b.vfma(.f32x4, a1, b1, diff[1]), 80);
+        try b.ret(NONE);
+        _ = try m.addFunction(a, try b.finish());
+        var img = try x86.compileModuleFor(a, &m, .native, avx512_cpu);
+        defer img.deinit(a);
+    }
+
+    // 2. Mutation test: swapping accumulator and multiplicand in `vfmadd231ps` or `vfmadd213ps` fails `regalloc_check`.
+    {
+        const MutateFma = struct {
+            witness: decode.Witness = .{ .see = see },
+            a: Allocator,
+            checked_231: bool = false,
+            checked_213: bool = false,
+
+            fn see(w: *decode.Witness, in: checker.Input, isa: decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                var arena = heap.ArenaAllocator.init(self.a);
+                defer arena.deinit();
+                const tmp = arena.allocator();
+                const code = isa.code;
+                var pos: u32 = 0;
+                while (pos < code.len) {
+                    const s = isa.decode(pos) orelse break;
+                    if (s.order == .fma3 and code[pos] == 0xc4) {
+                        const mutated = tmp.dupe(u8, code) catch unreachable;
+                        // Flip opcode between `vfmadd231ps` (0xb8) and `vfmadd213ps` (0xa8): swaps acc with
+                        // multiplicand!
+                        mutated[pos + 3] = if (code[pos + 3] == 0xb8) 0xa8 else 0xb8;
+                        const err = checker.For(decode.Decoder).prove(tmp, in, .{ .code = mutated });
+                        if (err) |_| unreachable else |e| assert(e == error.WrongAllocation);
+                        if (code[pos + 3] == 0xb8) self.checked_231 = true else self.checked_213 = true;
+                        break;
+                    }
+                    pos = s.next;
+                }
+            }
+        };
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "mut_fma3", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const pc = try b.param(2);
+        const x = try b.load128(.f32x4, pa, 0);
+        const y = try b.load128(.f32x4, pb, 0);
+        const z = try b.load128(.f32x4, pc, 0);
+        try b.store128(pc, try b.vfma(.f32x4, x, y, z), 0);
+        try b.ret(NONE);
+        _ = try m.addFunction(a, try b.finish());
+
+        var mf = MutateFma{ .a = a };
+        decode.witness = &mf.witness;
+        defer decode.witness = null;
+        var img_213 = try x86.compileModuleFor(a, &m, .native, .{});
+        defer img_213.deinit(a);
+        var img_231 = try x86.compileModuleFor(a, &m, .native, .{ .avx = true, .avx2 = true, .fma = true });
+        defer img_231.deinit(a);
+        try testing.expect(mf.checked_213);
+        try testing.expect(mf.checked_231);
     }
 }

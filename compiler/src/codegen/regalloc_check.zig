@@ -31,7 +31,7 @@ pub const SP: u8 = 253;
 pub const ZERO: u8 = 254;
 pub const NO: u8 = 255;
 
-pub const Order = enum { none, arith, compare, choose, pick3 };
+pub const Order = enum { none, arith, compare, choose, pick3, fma3 };
 pub const Step = struct {
     kind: enum {
         nop,
@@ -555,6 +555,7 @@ pub fn For(comptime Isa: type) type {
         /// The low and the high word of a pair, and where a target without vector registers puts them.
         words: ?struct { data: [2]u28, to: u32 } = null,
         pick3: ?struct { mask: u28, yes: u28, no: u28 } = null,
+        fma3: ?struct { acc: u28, mul0: u28, mul1: u28 } = null,
         lane_scalar: ?u32 = null,
         stored: usize = 0,
         halves: u4 = 0,
@@ -1319,7 +1320,13 @@ pub fn For(comptime Isa: type) type {
                         try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
                     }
                     if (c.vectorOp(i)) |v| {
-                        if (v == .vonto1 and c.in.abi.x86) {
+                        if (v == .vmla_f32x4 or v == .vmla_f64x2 or v == .vmla_u32x4) {
+                            c.fma3 = .{
+                                .acc = try c.operand(args[2]),
+                                .mul0 = try c.operand(args[0]),
+                                .mul1 = try c.operand(args[1]),
+                            };
+                        } else if (v == .vonto1 and c.in.abi.x86) {
                             try c.pair(.arith, try c.operand(args[0]), try c.operand(args[2]));
                         } else if (v.ordered()) {
                             const l = try c.operand(args[0]);
@@ -1842,6 +1849,13 @@ pub fn For(comptime Isa: type) type {
                     if (s.order == .pick3) {
                         const p = c.pick3 orelse return c.fail(.unsupported, NONE, NONE, .junk);
                         if (d0 & ~p.mask != 0 or d1 & ~p.no != 0 or d2 & ~p.yes != 0) {
+                            return c.fail(.operands_swapped, NONE, NONE, .junk);
+                        }
+                    } else if (s.order == .fma3) {
+                        const fm = c.fma3 orelse return c.fail(.unsupported, NONE, NONE, .junk);
+                        const muls_ok = (d1 & ~fm.mul0 == 0 and d2 & ~fm.mul1 == 0) or
+                            (d1 & ~fm.mul1 == 0 and d2 & ~fm.mul0 == 0);
+                        if (d0 & ~fm.acc != 0 or !muls_ok) {
                             return c.fail(.operands_swapped, NONE, NONE, .junk);
                         }
                     } else {
@@ -3239,6 +3253,7 @@ pub fn For(comptime Isa: type) type {
             c.shared = 0;
             c.words = null;
             c.pick3 = null;
+            c.fma3 = null;
             c.stored = 0;
             c.halves = 0;
             c.returned = false;

@@ -4268,7 +4268,7 @@ const Lower = struct {
                     if (!c.cpu.avx or !c.cpu.avx512f) return error.UnsupportedOp;
                     c.has_ymm = true;
                 } else if (needs_256) {
-                    if (!c.cpu.avx or !c.cpu.avx2) return error.UnsupportedOp;
+                    if (!floats.allowsWideWithoutAvx2(vop) and (!c.cpu.avx or !c.cpu.avx2)) return error.UnsupportedOp;
                     c.has_ymm = true;
                 }
             },
@@ -4789,9 +4789,11 @@ const Lower = struct {
     }
 
     /// Exact forward CFG dataflow: `block_ymm_dirty[b]` is true iff any 256/512-bit instruction can
-    /// reach entry of block `b` without an intervening `vzeroupper` boundary.
+    /// reach entry of block `b` without an intervening `vzeroupper` boundary. When baseline `cpu.avx` is
+    /// false, YMM ops live inside runtime-guarded blocks, so dirty state never crosses block boundaries
+    /// (preventing `vzeroupper` from reaching a scalar fallback path on non-AVX CPUs).
     fn computeYmmDirty(c: *Lower) !void {
-        if (!c.has_ymm) {
+        if (!c.has_ymm or !c.cpu.avx) {
             c.block_ymm_dirty = &.{};
             return;
         }
@@ -6116,7 +6118,7 @@ const Lower = struct {
                     .site = lowering.refSite(inst_index),
                 } });
             },
-            .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
+            .v128, .vfma, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
             .call, .call_indirect, .syscall, .vector => {
                 if (!try lowering.emitCall(inst_index, ssa_inst, null, 0)) return;
             },
@@ -6151,14 +6153,19 @@ const Lower = struct {
         const machine_code = lowering.b;
         const a = lowering.a;
         switch (ssa_inst.op) {
-            .jump => try lowering.edge(block_id, ssa_inst.aux),
+            .jump => {
+                if (!lowering.cpu.avx) try lowering.emitVzeroupperIfDirty();
+                try lowering.edge(block_id, ssa_inst.aux);
+            },
             .unwind => {
                 if (lowering.strict) return error.UnsupportedOp;
+                if (!lowering.cpu.avx) try lowering.emitVzeroupperIfDirty();
                 try lowering.carry(block_id, ssa_inst.aux);
                 // A landing pad costs a returning call nothing.
                 if (ssa_inst.aux != block_id + 1) try lowering.hop(ssa_inst.aux);
             },
             .branch => {
+                if (!lowering.cpu.avx) try lowering.emitVzeroupperIfDirty();
                 if (lowering.jt_by_head.len != 0 and lowering.jt_by_head[block_id] != ssa.NONE) {
                     const jt = &lowering.jump_tables[lowering.jt_by_head[block_id]];
                     try lowering.read(jt.scrutinee, .rax);

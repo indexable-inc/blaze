@@ -364,7 +364,7 @@ pub const Reader = struct {
             if (insts > most_insts) return false;
             for (ops[info.inst_start + 1 .. info.inst_end], info.inst_start + 1..) |op, i| switch (op) {
                 .call => if (!ssa.Attributes.movable(r.callees, r.f, @intCast(i))) return false,
-                .vector, .v128, .peek128, .encoded, .call_indirect => return false,
+                .vector, .v128, .vfma, .peek128, .encoded, .call_indirect => return false,
                 else => {
                     if (op.isSideEffecting() and !op.isStore() and op.terminator() == null) return false;
                     touches = touches or op.accessWidth() != 0 or (op == .phi and r.f.insts.items(.ty)[i] == .f64);
@@ -599,7 +599,7 @@ const Build = struct {
             .nop, .jump, .branch, .phi => {},
             .call => if (!ssa.Attributes.movable(b.r.callees, b.f, id)) return b.refuse(.call, id),
             .call_indirect => return b.refuse(.call, id),
-            .vector, .v128, .peek128, .encoded => b.form.vectors = true,
+            .vector, .v128, .vfma, .peek128, .encoded => b.form.vectors = true,
             // Its place in the frame is one for all turns.
             .stack_alloc => if (x.aux != NONE) return b.refuse(.effect, id),
             .argument_area, .memchr, .caught, .unwind, .ret, .trap, .block => return b.refuse(.effect, id),

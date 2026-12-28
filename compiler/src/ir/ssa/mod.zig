@@ -401,6 +401,8 @@ pub const Machine = struct {
         code: Encoded,
         /// The operands are integers in general registers, not vectors.
         words: bool,
+        /// Two-input VEX instruction whose operand order (`vvvv`, `rm`) is reversed from `in[0]`, `in[1]`.
+        swapped: bool = false,
         in: [Encoded.most]Part,
         count: u8,
         out: Part,

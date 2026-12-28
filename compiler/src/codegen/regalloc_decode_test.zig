@@ -463,6 +463,14 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .vector => return null,
         // On words, for one processor: CRC32CX. The test below has it, and the other processor refuses it.
         .encoded => return null,
+        .vfma => blk: {
+            const vty: ssa.IrType = if (ty == .f32) .f32x4 else .f64x2;
+            const a_v = try b.load128(vty, try in.p(0), 0);
+            const b_v = try b.load128(vty, try in.p(1), 0);
+            const c_v = try b.load128(vty, try in.p(2), 0);
+            const r_v = try b.vfma(vty, a_v, b_v, c_v);
+            break :blk try b.v128(.vword0, r_v, ssa.NONE);
+        },
         .peek128 => blk: {
             const v = try b.load128(.u8x16, try in.p(0), 32);
             b.insts.items(.op)[v] = .peek128;

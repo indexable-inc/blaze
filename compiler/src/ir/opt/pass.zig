@@ -124,8 +124,8 @@ fn run(
         }
         if (release) {
             if (op.isStore()) has_store = true;
-            // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .call or op.isLoad()) pure_count += 1;
+            // Forwarded scalar loads may become constants before GVN; `.vfma` and `.encoded` also insert entries.
+            if (op.isPureValue() or op == .call or op.isLoad() or op == .vfma or op == .encoded) pure_count += 1;
         }
     }
     if (release) {
@@ -290,6 +290,21 @@ fn run(
                         _ = try scalar.intern(i, .{
                             .op = @backingInt(op),
                             .ty = @backingInt(tys[i]),
+                            .lhs = lhss[i],
+                            .rhs = rhss[i],
+                            .aux = auxs[i],
+                        });
+                    }
+                },
+                .vfma => {
+                    lhss[i] = canonical[lhss[i]];
+                    rhss[i] = canonical[rhss[i]];
+                    auxs[i] = canonical[auxs[i]];
+                    // The dominating one proves the processor has FMA at this point.
+                    if (release) {
+                        _ = try scalar.intern(i, .{
+                            .op = @backingInt(op),
+                            .ty = @backingInt(ty),
                             .lhs = lhss[i],
                             .rhs = rhss[i],
                             .aux = auxs[i],

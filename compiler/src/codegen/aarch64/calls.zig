@@ -609,6 +609,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
         .vadd_f64x2 => enc.neonBinary(0x4e60d400, out_reg, n, m),
         .vmla_f64x2 => enc.neonBinary(0x4e60cc00, out_reg, n, m),
+        .vmla_f32x4 => enc.neonBinary(0x4e20cc00, out_reg, n, m),
         .vwindow => @as(u32, 0x6e000000) |
             @as(u32, m) << 16 |
             @as(u32, ssa.VectorOp.turn(self.func.insts.items(.aux)[i]).?.by) << 11 |

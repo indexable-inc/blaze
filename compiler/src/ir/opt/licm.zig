@@ -300,6 +300,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     .encoded => b == mandatory and for (func.callArgsOf(i)) |arg| {
                         if (inside.get(owner[arg])) break false;
                     } else true,
+                    .vfma => b == mandatory and invariantOperands(inst, owner, inside),
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         const raw_ptr = inst.lhs;
                         const width = inst.op.accessWidth();

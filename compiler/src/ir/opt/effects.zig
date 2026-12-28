@@ -944,7 +944,7 @@ fn analyze(f: *const ssa.Function, module: *const ssa.Module, facts: ssa.CalleeF
                 // Division can trap even though it neither unwinds nor touches memory.
                 .udiv, .sdiv, .urem => out.removable = false,
                 // Removable would let a call of it run before the test that the processor has the instruction.
-                .encoded => out.removable = false,
+                .encoded, .vfma => out.removable = false,
                 .call_indirect => {
                     if (f.unwinds(idx)) return unknown;
                     // Blaze guarantees canonical C-library semantics for `derived.library` (see `derived.zig` & `cfg.zig`).
@@ -1207,6 +1207,7 @@ const Graph = struct {
             .sdiv,
             .urem,
             .encoded,
+            .vfma,
             .memchr,
             .peek128,
             .sfi_load8,
