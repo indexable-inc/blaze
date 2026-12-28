@@ -22,6 +22,8 @@ comptime {
     _ = @import("cli/cell.zig");
     _ = @import("cli/cell_events.zig");
     _ = @import("cli/command_index.zig");
+    _ = @import("cli/daemon.zig");
+    _ = @import("cli/daemon_wire.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/effects.zig");
     _ = @import("cli/env_cmd.zig");
