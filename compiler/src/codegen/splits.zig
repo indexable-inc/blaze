@@ -60,7 +60,17 @@ pub fn For(comptime Ra: type) type {
 
         /// `a` is an arena, and keeps all that is made here.
         pub fn run(a: Allocator, f: *const Function, mode: anytype, masks: ?[]const u32) !Result {
-            return runWith(a, heap.smp_allocator, f, mode, masks);
+            return runWithFp(a, heap.smp_allocator, f, mode, masks, null);
+        }
+
+        pub fn runFp(
+            a: Allocator,
+            f: *const Function,
+            mode: anytype,
+            masks: ?[]const u32,
+            fp_masks: ?[]const u16,
+        ) !Result {
+            return runWithFp(a, heap.smp_allocator, f, mode, masks, fp_masks);
         }
 
         /// Runs block-level and intra-block splitting, allocating surviving results from `out`
@@ -72,8 +82,19 @@ pub fn For(comptime Ra: type) type {
             mode: anytype,
             masks: ?[]const u32,
         ) !Result {
+            return runWithFp(out, tmp_backing, f, mode, masks, null);
+        }
+
+        pub fn runWithFp(
+            out: Allocator,
+            tmp_backing: Allocator,
+            f: *const Function,
+            mode: anytype,
+            masks: ?[]const u32,
+            fp_masks: ?[]const u16,
+        ) !Result {
             const plan = try out.create(Plan);
-            plan.* = try Plan.init(out, f, mode, masks, &.{});
+            plan.* = try Plan.initWithFp(out, f, mode, masks, fp_masks, &.{});
             const whole: Result = .{ .plan = plan };
             if (mode != .native or !@import("../ir/opt.zig").passes.runs(.splits)) return whole;
             var best_plan: *const Plan = plan;
@@ -93,7 +114,7 @@ pub fn For(comptime Ra: type) type {
                         var edit: Edit = .{ .s = &search, .row = try tmp.alloc(u32, f.insts.len) };
                         const parted = try edit.make(out);
                         const now = try out.create(Plan);
-                        now.* = try Plan.init(out, parted.func, mode, masks, parted.given);
+                        now.* = try Plan.initWithFp(out, parted.func, mode, masks, fp_masks, parted.given);
                         plan.placing.used = used;
                         if ((@import("builtin").is_test and always_in_test) or now.cost() < plan.cost()) {
                             try splits_check.prove(tmp, f, parted.func, parted.map);
@@ -107,7 +128,7 @@ pub fn For(comptime Ra: type) type {
                 var intra_arena = heap.ArenaAllocator.init(tmp_backing);
                 defer intra_arena.deinit();
                 const tmp = intra_arena.allocator();
-                if (try Intra.run(out, tmp, best_plan, mode, masks)) |intra| {
+                if (try Intra.run(out, tmp, best_plan, mode, masks, fp_masks)) |intra| {
                     const final_map = if (best_map.len == 0) intra.map else blk: {
                         assert(best_map.len == f.insts.len);
                         const composed = try out.alloc(Id, f.insts.len);
@@ -1906,7 +1927,14 @@ pub fn For(comptime Ra: type) type {
                 return .{ .func = out, .given = given, .map = map[0..n] };
             }
 
-            fn run(out_a: Allocator, tmp: Allocator, plan: *const Plan, mode: anytype, masks: ?[]const u32) !?Result {
+            fn run(
+                out_a: Allocator,
+                tmp: Allocator,
+                plan: *const Plan,
+                mode: anytype,
+                masks: ?[]const u32,
+                fp_masks: ?[]const u16,
+            ) !?Result {
                 var self = (try Intra.init(tmp, plan)) orelse return null;
                 const f = plan.func;
                 const ops = f.insts.items(.op);
@@ -1948,7 +1976,7 @@ pub fn For(comptime Ra: type) type {
                 if (self.inserts.items.len == 0) return null;
                 const parted = try self.build(out_a);
                 const now = try out_a.create(Plan);
-                now.* = try Plan.init(out_a, parted.func, mode, masks, parted.given);
+                now.* = try Plan.initWithFp(out_a, parted.func, mode, masks, fp_masks, parted.given);
                 if (!(@import("builtin").is_test and always_in_test) and now.cost() >= plan.cost()) return null;
                 return .{ .plan = now, .map = parted.map };
             }
@@ -2165,7 +2193,7 @@ const X86TestArch = @import("regalloc.zig").For(struct {
         return CALLEE_REGS_NATIVE;
     }
 
-    pub fn fpClobbers(_: *const Function, _: usize) u16 {
+    pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
         return 0;
     }
 });

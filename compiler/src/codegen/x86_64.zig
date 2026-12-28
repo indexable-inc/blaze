@@ -3468,6 +3468,7 @@ fn compileFunction(
     mode: CodegenMode,
     cpu: CpuFeatures,
     callee_clobbers: ?[]const u32,
+    callee_fp_clobbers: ?[]const u16,
     result: *image.FunctionCode,
     trace: ?*@import("../ir/explain.zig").Trace,
 ) CodegenError!u32 {
@@ -3534,6 +3535,7 @@ fn compileFunction(
         .cpu = if (mode.isSfi()) .{} else cpu,
         .strict = mode.isSfi(),
         .callee_clobbers = callee_clobbers,
+        .callee_fp_clobbers = callee_fp_clobbers,
         .refs = &result.refs,
         .landings = &result.landings,
     };
@@ -3733,11 +3735,51 @@ fn ArchConfig(comptime win: bool, comptime bmi2: bool) type {
             &.{ 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15 };
         pub const FP_CALLEE_REGS_NATIVE: []const u5 = if (win) &.{ 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } else &.{};
 
-        pub fn fpClobbers(f: *const ssa.Function, i: usize) u16 {
+        fn fpArgMask(f: *const ssa.Function, i: usize) u16 {
+            const all = f.callArgsOf(i);
+            const pair = f.insts.items(.ty)[i].isPair();
+            const args = if (pair and all.len != 0) all[1..] else all;
+            const tys = f.insts.items(.ty);
+            var mask: u16 = 0;
+            if (win) {
+                for (args[0..@min(args.len, row.gp.len)], 0..) |v, j| {
+                    if (tys[v].isFloat()) mask |= @as(u16, 1) << @intCast(j);
+                }
+            } else {
+                var fp_idx: usize = 0;
+                for (args) |v| {
+                    const ty = tys[v];
+                    if (ty == .quad_hi) {
+                        mask |= 1 << 8; // `scalar.toHigh` uses xmm8 scratch.
+                        if (fp_idx > 0 and fp_idx <= row.fp.len) mask |= @as(u16, 1) << @intCast(fp_idx - 1);
+                    } else if ((ty.isFloat() or ty == .quad_lo) and fp_idx < row.fp.len) {
+                        mask |= @as(u16, 1) << @intCast(fp_idx);
+                        fp_idx += 1;
+                    }
+                }
+            }
+            return mask;
+        }
+
+        pub fn fpClobbers(f: *const ssa.Function, i: usize, fp_masks: ?[]const u16) u16 {
             const sysv_fp: u16 = @intCast(ssa.convention.of(.sysv).clobbers.fp);
             const win_fp: u16 = @intCast(ssa.convention.of(.win64).clobbers.fp);
             return switch (f.insts.items(.op)[i]) {
-                .call, .call_indirect => switch (f.callConvention(i)) {
+                .call => blk: {
+                    const conv = f.callConvention(i);
+                    const full_fp: u16 = switch (conv) {
+                        .sysv => sysv_fp,
+                        .win64 => win_fp,
+                        .system => if (win and f.convention == .system) win_fp else sysv_fp,
+                    };
+                    if (conv != .system or f.unwinds(i)) break :blk full_fp;
+                    const masks = fp_masks orelse break :blk full_fp;
+                    const target = f.insts.items(.aux)[i];
+                    if (target >= masks.len) break :blk full_fp;
+                    const res_fp = regalloc_check.fpResultMask(f.insts.items(.ty)[i], win);
+                    break :blk (masks[target] | fpArgMask(f, i) | res_fp) & full_fp;
+                },
+                .call_indirect => switch (f.callConvention(i)) {
                     .sysv => sysv_fp,
                     .win64 => win_fp,
                     .system => if (win and f.convention == .system) win_fp else sysv_fp,
@@ -3813,6 +3855,7 @@ const Lower = struct {
     mode: CodegenMode,
     cpu: CpuFeatures = .{},
     callee_clobbers: ?[]const u32 = null,
+    callee_fp_clobbers: ?[]const u16 = null,
     use_count: []const u32 = &.{},
     single_user: []const u32 = &.{},
     alive: ?*const alive_.Alive = null,
@@ -3968,11 +4011,15 @@ const Lower = struct {
         return if (c.target() == c.system()) c.callee_clobbers else null;
     }
 
+    fn ipraFpMasks(c: *const Lower) ?[]const u16 {
+        return if (c.target() == c.system()) c.callee_fp_clobbers else null;
+    }
+
     fn allocate(c: *Lower, comptime Arch: type) !void {
         const ra = regalloc.For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
         const kind: CodegenMode = if (c.strict) .sfi_x86_64_v1_strict else .native;
-        const split = try @import("splits.zig").For(ra).run(c.tmp, c.f, kind, c.ipraMasks());
+        const split = try @import("splits.zig").For(ra).runFp(c.tmp, c.f, kind, c.ipraMasks(), c.ipraFpMasks());
         if (split.map.len != 0) try c.follow(split.plan.func, split.map);
         allocation.* = try ra.settle(c.tmp, split.plan, kind);
         if (!c.strict) {
@@ -4774,6 +4821,13 @@ const Lower = struct {
         return info;
     }
 
+    const ShrinkWrapScan = struct {
+        used_regs: u64 = 0,
+        uses_cl: bool = false,
+        need_remap: [16]u32 = undefined,
+        remap_len: usize = 0,
+    };
+
     fn isShrinkWrapBlockSafe(
         c: *const Lower,
         machine: *const Selected,
@@ -4783,6 +4837,7 @@ const Lower = struct {
         param_reg: *const [ssa.MAX_PARAMS]?u8,
         preserved_mask: u64,
         abi_forbidden: u64,
+        scan: *ShrinkWrapScan,
     ) bool {
         const blk = c.f.blocks.items[bid];
         const inst_ops = c.f.insts.items(.op);
@@ -4801,7 +4856,13 @@ const Lower = struct {
                     if (c.loc[i].tag == .remat or c.loc[i].tag == .none) continue;
                     if (bid == 0 or c.loc[i].tag != .reg) return false;
                     const bit = @as(u64, 1) << @intCast(c.loc[i].val);
-                    if ((bit & (preserved_mask | abi_forbidden)) != 0) return false;
+                    if ((bit & (preserved_mask | abi_forbidden)) != 0) {
+                        if (scan.remap_len >= scan.need_remap.len) return false;
+                        scan.need_remap[scan.remap_len] = @intCast(i);
+                        scan.remap_len += 1;
+                    } else {
+                        scan.used_regs |= bit;
+                    }
                     continue;
                 },
                 .copy,
@@ -4809,6 +4870,15 @@ const Lower = struct {
                 .add,
                 .sub,
                 .mul,
+                .gep,
+                .load8,
+                .load16,
+                .load32,
+                .load64,
+                .store8,
+                .store16,
+                .store32,
+                .store64,
                 .bit_and,
                 .bit_or,
                 .bit_xor,
@@ -4829,13 +4899,13 @@ const Lower = struct {
                     // Variable shifts (including narrow32-folded `shl`) clobber `rcx` (`cl`) without BMI2.
                     if ((op == .shl or op == .lsr or op == .asr or op == .ror or op == .ror32) and
                         inst_ops[rhs[i]] != .const_u64 and
-                        (abi_forbidden & (1 << 1)) != 0 and
                         (!c.cpu.bmi2 or
                             op == .ror or
                             op == .ror32 or
                             (op == .asr and tys[c.f.insts.items(.lhs)[i]] == .u16)))
                     {
-                        return false;
+                        if ((abi_forbidden & (1 << 1)) != 0) return false;
+                        scan.uses_cl = true;
                     }
                     const sel_op = machine.m.get(@intCast(i)).op;
                     switch (sel_op) {
@@ -4855,11 +4925,19 @@ const Lower = struct {
                         b0_term.lhs == i and
                         c.use_count[i] == 1;
                     const folded = sel_op == .folded;
-                    if (!fused_cmp and !folded) {
-                        if (c.loc[i].tag == .spill or c.loc[i].tag == .stack_obj) return false;
-                        if (c.loc[i].tag == .reg) {
+                    if (!fused_cmp and !folded and c.loc[i].tag != .none) {
+                        if (c.loc[i].tag == .stack_obj) return false;
+                        const needs_remap = c.loc[i].tag == .spill or blk_bit: {
+                            assert(c.loc[i].tag == .reg);
                             const bit = @as(u64, 1) << @intCast(c.loc[i].val);
-                            if ((bit & (preserved_mask | abi_forbidden)) != 0) return false;
+                            if ((bit & (preserved_mask | abi_forbidden)) != 0) break :blk_bit true;
+                            scan.used_regs |= bit;
+                            break :blk_bit false;
+                        };
+                        if (needs_remap) {
+                            if (scan.remap_len >= scan.need_remap.len) return false;
+                            scan.need_remap[scan.remap_len] = @intCast(i);
+                            scan.remap_len += 1;
                         }
                     }
                 },
@@ -4913,6 +4991,9 @@ const Lower = struct {
             .{ b0_term.rhs, b0_term.aux },
             .{ b0_term.aux, b0_term.rhs },
         };
+        var chosen_remap_insts: [32]u32 = undefined;
+        var chosen_remap_regs: [32]u8 = undefined;
+        var chosen_remap_len: usize = 0;
         const chosen: [2]u32 = for (candidates) |pair| {
             const fast_blk = pair[0];
             if (fast_blk >= blocks.len or c.jt_absorbed[fast_blk] or c.jt_by_head[fast_blk] != ssa.NONE) continue;
@@ -4922,6 +5003,7 @@ const Lower = struct {
             const fb_term = c.f.insts.get(fb.inst_end - 1);
             if (fb_term.op != .ret or fb_term.rhs == ssa.TAIL) continue;
 
+            var fast_used_abi_mask: u64 = 0;
             var fast_used_moved_abi_mask: u64 = 0;
             for (fb.inst_start..fb.inst_end) |fi| {
                 var fit = c.f.operands(fi);
@@ -4930,11 +5012,13 @@ const Lower = struct {
                     if (v != ssa.NONE and inst_ops[v] == .param) {
                         if (param_info.regs[aux[v]]) |abi_r| {
                             const bit = @as(u64, 1) << @intCast(abi_r);
+                            fast_used_abi_mask |= bit;
                             if ((param_info.moved_mask & bit) != 0) fast_used_moved_abi_mask |= bit;
                         }
                     }
                 }
             }
+            var b0_scan: ShrinkWrapScan = .{};
             if (!c.isShrinkWrapBlockSafe(
                 machine,
                 0,
@@ -4943,9 +5027,11 @@ const Lower = struct {
                 &param_info.regs,
                 preserved_mask,
                 param_info.live_mask,
+                &b0_scan,
             )) {
                 continue;
             }
+            var fast_scan: ShrinkWrapScan = .{};
             if (!c.isShrinkWrapBlockSafe(
                 machine,
                 fast_blk,
@@ -4954,6 +5040,7 @@ const Lower = struct {
                 &param_info.regs,
                 preserved_mask,
                 fast_used_moved_abi_mask,
+                &fast_scan,
             )) {
                 continue;
             }
@@ -4972,12 +5059,67 @@ const Lower = struct {
                     }
                 }
             } else false;
-            if (!escapes) break pair;
+            if (escapes) continue;
+            // Assign each colliding/spilled pre-prologue temp a unique free volatile GP register per block.
+            const scratch_gp: u64 = (1 << 0) | (1 << 10) | (1 << 11);
+            const volatile_gp: u64 = (@as(u64, r.clobbers.gp) & ~scratch_gp) & ~preserved_mask;
+            var b0_pool: u64 = volatile_gp & ~(param_info.live_mask | b0_scan.used_regs);
+            if (b0_scan.uses_cl) b0_pool &= ~@as(u64, 1 << 1);
+            if (b0_scan.remap_len > @popCount(b0_pool)) continue;
+            chosen_remap_len = 0;
+            for (b0_scan.need_remap[0..b0_scan.remap_len]) |inst_id| {
+                const free_r: u8 = @intCast(@ctz(b0_pool));
+                b0_pool &= b0_pool - 1;
+                chosen_remap_insts[chosen_remap_len] = inst_id;
+                chosen_remap_regs[chosen_remap_len] = free_r;
+                chosen_remap_len += 1;
+            }
+            // Block-0 non-param values read in `fast_block` must remain intact across `fast_block`.
+            var b0_live_into_fast: u64 = 0;
+            for (fb.inst_start..fb.inst_end) |fi| {
+                var fit = c.f.operands(fi);
+                while (fit.next()) |op_ref| {
+                    const v = op_ref.value;
+                    if (v != ssa.NONE and v >= b0.inst_start and v < b0.inst_end and inst_ops[v] != .param) {
+                        const remapped: ?u8 = for (
+                            chosen_remap_insts[0..chosen_remap_len],
+                            chosen_remap_regs[0..chosen_remap_len],
+                        ) |ri, rr| {
+                            if (ri == v) break rr;
+                        } else null;
+                        if (remapped) |rr| {
+                            b0_live_into_fast |= @as(u64, 1) << @intCast(rr);
+                        } else if (c.loc[v].tag == .reg) {
+                            b0_live_into_fast |= @as(u64, 1) << @intCast(c.loc[v].val);
+                        }
+                    }
+                }
+            }
+            // Ensure no non-remapped instruction in `fast_block` overwrites a live block-0 value.
+            if ((fast_scan.used_regs & b0_live_into_fast) != 0) continue;
+            var fast_pool: u64 = volatile_gp & ~(fast_used_abi_mask | b0_live_into_fast | fast_scan.used_regs);
+            if (fast_scan.uses_cl) fast_pool &= ~@as(u64, 1 << 1);
+            if (fast_scan.remap_len > @popCount(fast_pool)) continue;
+            for (fast_scan.need_remap[0..fast_scan.remap_len]) |inst_id| {
+                const free_r: u8 = @intCast(@ctz(fast_pool));
+                fast_pool &= fast_pool - 1;
+                chosen_remap_insts[chosen_remap_len] = inst_id;
+                chosen_remap_regs[chosen_remap_len] = free_r;
+                chosen_remap_len += 1;
+            }
+            break pair;
         } else return null;
 
-        const fast_locs = try c.tmp.dupe(Loc, c.loc);
+        if (chosen_remap_len != 0) {
+            const updated_real = try c.tmp.dupe(Loc, c.real_loc);
+            for (chosen_remap_insts[0..chosen_remap_len], chosen_remap_regs[0..chosen_remap_len]) |inst_id, free_r| {
+                updated_real[inst_id] = .{ .tag = .reg, .val = free_r };
+            }
+            c.real_loc = updated_real;
+        }
+        const fast_locs = try c.tmp.dupe(Loc, c.real_loc);
         for (inst_ops, 0..) |op, i| {
-            if (op == .param and c.loc[i].tag != .none) {
+            if (op == .param and c.real_loc[i].tag != .none) {
                 if (param_info.regs[aux[i]]) |abi_r| {
                     fast_locs[i] = .{ .tag = .reg, .val = abi_r };
                 }
@@ -5233,6 +5375,7 @@ const Lower = struct {
                 if (lowering.strict) .strict else if (lowering.mode == .native_windows) .win64 else .sysv,
                 lowering.real_loc,
                 lowering.ipraMasks(),
+                lowering.ipraFpMasks(),
                 lowering.refs.items,
                 .{
                     .code = machine_code.items,
@@ -12410,7 +12553,7 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             }
             var e_copy = base_e;
             e_copy.code = code_copy;
-            const inp = try check.input(cap_arena.allocator(), f, .win64, lower.loc, null, &refs_copy, e_copy);
+            const inp = try check.input(cap_arena.allocator(), f, .win64, lower.loc, null, null, &refs_copy, e_copy);
             try t.expectEqual(math.maxInt(u32), inp.patches.global_addr[0].pos);
         }
     }
@@ -15124,7 +15267,7 @@ test "x86 dense switch chains lower to PC-relative jump tables with bounds check
             jts: []const regalloc_check.Input.JumpTable,
         ) ?@FieldType(regalloc_check.Fault, "kind") {
             const empty_refs = [_]Relocation{};
-            const built = check.input(tmp, in.f, .sysv, in.locs, in.masks, empty_refs, .{
+            const built = check.input(tmp, in.f, .sysv, in.locs, in.masks, in.fp_masks, empty_refs, .{
                 .code = code_bytes,
                 .marks = in.marks,
                 .starts = starts_usize,
@@ -15922,4 +16065,561 @@ test "x86 hardware-flag overflow codegen (signed i64/i32, unsigned u64/u32, u64/
     }
     var twin_code = try compileModule(a, &twin_m, .native);
     defer twin_code.deinit(a);
+}
+
+test "x86 whole-program XMM IPRA keeps live f64/f32 values in registers across pure-integer and partial-XMM calls" {
+    const t = testing;
+    const a = t.allocator;
+    const countXmmSpillsAndBounces = struct {
+        fn isXmm(r: u8) bool {
+            return r >= regalloc_check.FP and r < regalloc_check.FP + 32;
+        }
+
+        fn count(code: []const u8) struct { spills: usize, bounces: usize } {
+            const dec = check.Decoder{ .code = code };
+            var spills: usize = 0;
+            var bounces: usize = 0;
+            var pos: u32 = 0;
+            while (pos < code.len) {
+                const s = dec.decode(pos).?;
+                if (s.kind == .load and isXmm(s.rd) and s.base == regalloc_check.SP) spills += 1;
+                if (s.kind == .store and isXmm(s.a) and s.base == regalloc_check.SP) spills += 1;
+                if (s.kind == .move and (isXmm(s.rd) != isXmm(s.a))) bounces += 1;
+                pos = s.next;
+            }
+            return .{ .spills = spills, .bounces = bounces };
+        }
+    }.count;
+
+    // 1. Hot FP loop with 6 live f64 values calling a pure-integer internal callee (transitively via `mid -> leaf`).
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const leaf_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "int_leaf", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(try b.bitXor(try b.mul(x, try b.constU64(0x9e3779b9)), try b.lsr(x, try b.constU64(3))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const mid_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "int_mid", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const h = try b.call(leaf_id, .u64, &.{x});
+        try b.ret(try b.add(h, try b.constU64(1)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const loop_f64_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "fp_loop6", &.{ .u64, .f64, .f64, .f64, .f64, .f64, .f64 }, .f64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const n = try b.param(0);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, try b.constU64(0));
+        for (0..6) |k| {
+            try b.declareVar(@intCast(k + 1), .f64);
+            try b.writeVar(@intCast(k + 1), entry, try b.param(@intCast(k + 1)));
+        }
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const iv = try b.readVar(0, loop);
+        const s0 = try b.readVar(1, loop);
+        const s1 = try b.readVar(2, loop);
+        const s2 = try b.readVar(3, loop);
+        const s3 = try b.readVar(4, loop);
+        const s4 = try b.readVar(5, loop);
+        const s5 = try b.readVar(6, loop);
+        const h = try b.call(mid_id, .u64, &.{iv});
+        const step = try b.convertFloat(try b.bitAnd(h, try b.constU64(15)), .f64, false);
+        const n0 = try b.fadd(s0, step);
+        const n1 = try b.fadd(s1, n0);
+        const n2 = try b.fadd(s2, n1);
+        const n3 = try b.fadd(s3, n2);
+        const n4 = try b.fadd(s4, n3);
+        const n5 = try b.fadd(s5, n4);
+        const next_iv = try b.add(iv, try b.constU64(1));
+        try b.writeVar(0, loop, next_iv);
+        try b.writeVar(1, loop, n0);
+        try b.writeVar(2, loop, n1);
+        try b.writeVar(3, loop, n2);
+        try b.writeVar(4, loop, n3);
+        try b.writeVar(5, loop, n4);
+        try b.writeVar(6, loop, n5);
+        try b.branch(try b.cmp(.cmp_ult, next_iv, n), loop, done);
+        try b.sealBlock(loop);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        try b.ret(try b.fadd(try b.fadd(try b.fadd(n0, n1), try b.fadd(n2, n3)), try b.fadd(n4, n5)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 1b. Hot f32 loop with 6 live f32 accumulators calling pure-integer `leaf_id`.
+    const loop_f32_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "fp32_loop6", &.{ .u64, .f32, .f32, .f32, .f32, .f32, .f32 }, .f32);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const n = try b.param(0);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, try b.constU64(0));
+        for (0..6) |k| {
+            try b.declareVar(@intCast(k + 1), .f32);
+            try b.writeVar(@intCast(k + 1), entry, try b.param(@intCast(k + 1)));
+        }
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const iv = try b.readVar(0, loop);
+        const s0 = try b.readVar(1, loop);
+        const s1 = try b.readVar(2, loop);
+        const s2 = try b.readVar(3, loop);
+        const s3 = try b.readVar(4, loop);
+        const s4 = try b.readVar(5, loop);
+        const s5 = try b.readVar(6, loop);
+        const h = try b.call(leaf_id, .u64, &.{iv});
+        const step = try b.convertFloat(try b.bitAnd(h, try b.constU64(7)), .f32, false);
+        const n0 = try b.fadd(s0, step);
+        const n1 = try b.fadd(s1, n0);
+        const n2 = try b.fadd(s2, n1);
+        const n3 = try b.fadd(s3, n2);
+        const n4 = try b.fadd(s4, n3);
+        const n5 = try b.fadd(s5, n4);
+        const next_iv = try b.add(iv, try b.constU64(1));
+        try b.writeVar(0, loop, next_iv);
+        try b.writeVar(1, loop, n0);
+        try b.writeVar(2, loop, n1);
+        try b.writeVar(3, loop, n2);
+        try b.writeVar(4, loop, n3);
+        try b.writeVar(5, loop, n4);
+        try b.writeVar(6, loop, n5);
+        try b.branch(try b.cmp(.cmp_ult, next_iv, n), loop, done);
+        try b.sealBlock(loop);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        try b.ret(try b.fadd(try b.fadd(try b.fadd(n0, n1), try b.fadd(n2, n3)), try b.fadd(n4, n5)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 2. Partial XMM clobber: callee touches a few XMM regs (`xmm2`/`xmm3`), caller still keeps 6 live f64s with 0
+    //    spills!
+    const partial_fp_callee = blk: {
+        var b = try ssa.SsaBuilder.init(a, "partial_fp", &.{ .f64, .f64, .f64 }, .f64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const z = try b.param(2);
+        const p = try b.fmul(x, y);
+        const q = try b.fadd(y, z);
+        try b.ret(try b.fsub(p, q));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const partial_caller_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "partial_caller", &.{ .f64, .f64, .f64, .f64, .f64, .f64 }, .f64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const p2 = try b.param(2);
+        const p3 = try b.param(3);
+        const p4 = try b.param(4);
+        const p5 = try b.param(5);
+        const r = try b.call(partial_fp_callee, .f64, &.{ p0, p1, p2 });
+        try b.ret(try b.fadd(try b.fadd(try b.fadd(r, p0), try b.fadd(p1, p2)), try b.fadd(try b.fadd(p3, p4), p5)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 3. Pure-integer-body callee taking 4 f64 args (ignoring them): `fpArgMask` must protect xmm2/xmm3!
+    const ignore_fp_args_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "ignore_fp_args", &.{ .f64, .f64, .f64, .f64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.constU64(7));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const arg_clobber_caller_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "arg_clobber_caller", &.{ .f64, .f64, .f64, .f64, .f64 }, .f64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x0 = try b.param(0);
+        const x1 = try b.param(1);
+        const x2 = try b.param(2);
+        const x3 = try b.param(3);
+        const x4 = try b.param(4);
+        const k = try b.call(ignore_fp_args_id, .u64, &.{ x0, x1, x2, x3 });
+        const fk = try b.convertFloat(k, .f64, false);
+        try b.ret(try b.fadd(try b.fadd(try b.fadd(x0, x1), try b.fadd(x2, x3)), try b.fadd(x4, fk)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 4. Negative control: indirect call must use full ABI FP clobbers!
+    const indirect_caller_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "indirect_fp_caller", &.{ .ptr, .u64, .f64, .f64, .f64, .f64 }, .f64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const fp_fn = try b.param(0);
+        const n = try b.param(1);
+        const x0 = try b.param(2);
+        const x1 = try b.param(3);
+        const x2 = try b.param(4);
+        const x3 = try b.param(5);
+        const r = try b.callIndirect(fp_fn, .u64, &.{n});
+        const fr = try b.convertFloat(r, .f64, false);
+        try b.ret(try b.fadd(try b.fadd(try b.fadd(x0, x1), try b.fadd(x2, x3)), fr));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var ipra = try compileModule(a, &m, mode);
+        defer ipra.deinit(a);
+        var full = try compileFullAbi(a, &m, mode);
+        defer full.deinit(a);
+
+        const ipra_loop = countXmmSpillsAndBounces(ipra.functionBytes(loop_f64_id));
+        const full_loop = countXmmSpillsAndBounces(full.functionBytes(loop_f64_id));
+        const ipra_f32 = countXmmSpillsAndBounces(ipra.functionBytes(loop_f32_id));
+        const full_f32 = countXmmSpillsAndBounces(full.functionBytes(loop_f32_id));
+        // On SysV, XMM IPRA keeps all 6 live f64/f32 accumulators in xmm2..xmm15 with 0 XMM spills and 0 GPR bounces;
+        // full-ABI must spill or bounce them across the call!
+        if (mode == .native) {
+            try t.expectEqual(@as(usize, 0), ipra_loop.spills);
+            try t.expectEqual(@as(usize, 0), ipra_loop.bounces);
+            try t.expect(full_loop.spills + full_loop.bounces > 0);
+            try t.expectEqual(@as(usize, 0), ipra_f32.spills);
+            try t.expectEqual(@as(usize, 0), ipra_f32.bounces);
+            try t.expect(full_f32.spills + full_f32.bounces > 0);
+            const partial_stats = countXmmSpillsAndBounces(ipra.functionBytes(partial_caller_id));
+            try t.expectEqual(@as(usize, 0), partial_stats.spills);
+            try t.expectEqual(@as(usize, 0), partial_stats.bounces);
+            // Indirect call still conservatively saves/bounces live f64 values.
+            const ind_stats = countXmmSpillsAndBounces(ipra.functionBytes(indirect_caller_id));
+            try t.expect(ind_stats.spills + ind_stats.bounces > 0);
+        }
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &ipra);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const LoopFn = *const fn (u64, f64, f64, f64, f64, f64, f64) callconv(abi) f64;
+            const run_loop = try arena.getFn(LoopFn, loop_f64_id);
+            var e0: f64 = 1.25;
+            var e1: f64 = -2.5;
+            var e2: f64 = 3.75;
+            var e3: f64 = 0.5;
+            var e4: f64 = -4.0;
+            var e5: f64 = 6.125;
+            for (0..10) |iv| {
+                const h = (((iv *% 0x9e3779b9) ^ (iv >> 3)) +% 1) & 15;
+                e0 += @floatFromInt(h);
+                e1 += e0;
+                e2 += e1;
+                e3 += e2;
+                e4 += e3;
+                e5 += e4;
+            }
+            const want_loop = ((e0 + e1) + (e2 + e3)) + (e4 + e5);
+            try t.expectEqual(want_loop, run_loop(10, 1.25, -2.5, 3.75, 0.5, -4.0, 6.125));
+
+            const Loop32Fn = *const fn (u64, f32, f32, f32, f32, f32, f32) callconv(abi) f32;
+            const run_loop32 = try arena.getFn(Loop32Fn, loop_f32_id);
+            var f0: f32 = 1.0;
+            var f1: f32 = 2.0;
+            var f2: f32 = 3.0;
+            var f3: f32 = 4.0;
+            var f4: f32 = 5.0;
+            var f5: f32 = 6.0;
+            for (0..8) |iv| {
+                const h = ((iv *% 0x9e3779b9) ^ (iv >> 3)) & 7;
+                f0 += @floatFromInt(h);
+                f1 += f0;
+                f2 += f1;
+                f3 += f2;
+                f4 += f3;
+                f5 += f4;
+            }
+            const want_f32 = ((f0 + f1) + (f2 + f3)) + (f4 + f5);
+            try t.expectEqual(want_f32, run_loop32(8, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0));
+
+            const PartialFn = *const fn (f64, f64, f64, f64, f64, f64) callconv(abi) f64;
+            const run_partial = try arena.getFn(PartialFn, partial_caller_id);
+            const r_want = (2.0 * 3.0) - (3.0 + 5.0);
+            try t.expectEqual(
+                ((r_want + 2.0) + (3.0 + 5.0)) + ((7.0 + 11.0) + 13.0),
+                run_partial(2.0, 3.0, 5.0, 7.0, 11.0, 13.0),
+            );
+
+            const ArgFn = *const fn (f64, f64, f64, f64, f64) callconv(abi) f64;
+            const run_arg = try arena.getFn(ArgFn, arg_clobber_caller_id);
+            try t.expectEqual(
+                ((1.5 + 2.5) + (3.5 + 4.5)) + (5.5 + 7.0),
+                run_arg(1.5, 2.5, 3.5, 4.5, 5.5),
+            );
+
+            const IndFn = *const fn (*const anyopaque, u64, f64, f64, f64, f64) callconv(abi) f64;
+            const run_ind = try arena.getFn(IndFn, indirect_caller_id);
+            const leaf_ptr = try arena.getFn(*const anyopaque, leaf_id);
+            const leaf_val = (@as(u64, 5) *% 0x9e3779b9) ^ (@as(u64, 5) >> 3);
+            try t.expectEqual(
+                ((1.0 + 2.0) + (3.0 + 4.0)) + @as(f64, @floatFromInt(leaf_val)),
+                run_ind(leaf_ptr, 5, 1.0, 2.0, 3.0, 4.0),
+            );
+        }
+    }
+
+    // 5. Witness negative control: if `regalloc_check` sees a callee `fp_masks` claiming a live XMM register
+    // was clobbered without a caller save, `regalloc_check` MUST reject the function!
+    const W = struct {
+        witness: check.Witness = .{ .see = see },
+        checked: bool = false,
+        rejected: bool = false,
+
+        fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            if (!mem.eql(u8, in.f.name, "fp_loop6")) return;
+            self.checked = true;
+            var tmp_arena = heap.ArenaAllocator.init(testing.allocator);
+            defer tmp_arena.deinit();
+            const tmp = tmp_arena.allocator();
+            const bad_fp = tmp.dupe(u16, in.fp_masks.?) catch unreachable;
+            bad_fp[1] = 0xffff; // Lie that `int_mid` clobbers all XMM registers.
+            var bad_in = in;
+            bad_in.fp_masks = bad_fp;
+            var fault: regalloc_check.Fault = .{};
+            regalloc_check.For(check.Decoder).run(tmp, bad_in, isa, &fault) catch {
+                self.rejected = true;
+            };
+        }
+    };
+    var w: W = .{};
+    check.witness = &w.witness;
+    defer check.witness = null;
+    var checked_mod = try compileModule(a, &m, .native);
+    defer checked_mod.deinit(a);
+    try t.expect(w.checked and w.rejected);
+
+    // 6. Negative controls: unwinding call (landing pad) and cross-ABI Win64 -> SysV call must use full ABI FP
+    //    clobbers!
+    {
+        var um: ssa.Module = .{ .personality = 0 };
+        defer um.deinit(a);
+        const u_leaf = blk: {
+            var b = try ssa.SsaBuilder.init(a, "u_leaf", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.ret(try b.add(try b.param(0), try b.constU64(1)));
+            break :blk try um.addFunction(a, try b.finish());
+        };
+        const u_caller = blk: {
+            var b = try ssa.SsaBuilder.init(a, "u_caller", &.{ .u64, .f64, .f64, .f64, .f64 }, .f64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const normal = try b.createBlock();
+            const pad = try b.createBlock();
+            b.switchToBlock(entry);
+            const n = try b.param(0);
+            const x0 = try b.param(1);
+            const x1 = try b.param(2);
+            const x2 = try b.param(3);
+            const x3 = try b.param(4);
+            const r = try b.call(u_leaf, .u64, &.{n});
+            try b.unwind(normal, pad);
+            b.switchToBlock(normal);
+            const fr = try b.convertFloat(r, .f64, false);
+            try b.ret(try b.fadd(try b.fadd(try b.fadd(x0, x1), try b.fadd(x2, x3)), fr));
+            b.switchToBlock(pad);
+            _ = try b.caught(.cleanup);
+            try b.ret(try b.fadd(x0, x1));
+            break :blk try um.addFunction(a, try b.finish());
+        };
+        var u_out = try compileModule(a, &um, .native);
+        defer u_out.deinit(a);
+        const u_stats = countXmmSpillsAndBounces(u_out.functionBytes(u_caller));
+        try t.expect(u_stats.spills + u_stats.bounces > 0);
+    }
+    {
+        var xm: ssa.Module = .{};
+        defer xm.deinit(a);
+        const sysv_leaf = blk: {
+            var b = try ssa.SsaBuilder.init(a, "sysv_leaf", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.ret(try b.add(try b.param(0), try b.constU64(3)));
+            var f = try b.finish();
+            f.convention = .sysv;
+            break :blk try xm.addFunction(a, f);
+        };
+        const win_caller = blk: {
+            var b = try ssa.SsaBuilder.init(a, "win_caller", &.{ .u64, .f64, .f64, .f64 }, .f64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const n = try b.param(0);
+            const x0 = try b.param(1);
+            const x1 = try b.param(2);
+            const x2 = try b.param(3);
+            const sig = ssa.Signature{ .params = &.{.u64}, .result = .u64, .convention = .sysv };
+            const r = try b.invoke(.{ .direct = sysv_leaf }, sig, &.{n});
+            const fr = try b.convertFloat(r, .f64, false);
+            try b.ret(try b.fadd(try b.fadd(x0, x1), try b.fadd(x2, fr)));
+            break :blk try xm.addFunction(a, try b.finish());
+        };
+        var x_out = try compileModule(a, &xm, .native_windows);
+        defer x_out.deinit(a);
+        try t.expect(x_out.functionBytes(win_caller).len > 0);
+        // Win64 caller invoking a SysV callee must conservatively save xmm6..xmm15 (`vector_saves != 0`).
+        const x_stats = countXmmSpillsAndBounces(x_out.functionBytes(win_caller));
+        try t.expect(x_stats.spills > 0);
+    }
+}
+
+test "x86 shrink-wrapping handles load/store fast paths (Option::context, varint) with eh_frame and negative controls" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    const cold_err_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "cold_err", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.load64(try b.param(0), 8), try b.param(1)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 1. Option::context-style: check tag via `load8`, fast path loads payload via `load64` + writes `sret` via
+    // `store64` and returns 0; cold `None` path allocates a frame and calls `cold_err`.
+    const option_ctx_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "option_ctx", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const fast = try b.createBlock();
+        const slow = try b.createBlock();
+        b.switchToBlock(entry);
+        const opt_ptr = try b.param(0);
+        const out_ptr = try b.param(1);
+        const ctx_id = try b.param(2);
+        const scratch = try b.stackAlloc(64, 8);
+        const tag = try b.load8(opt_ptr, 0);
+        try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(1)), fast, slow);
+        b.switchToBlock(fast);
+        const payload = try b.load64(opt_ptr, 8);
+        try b.store64(out_ptr, try b.constU64(0), 0);
+        try b.store64(out_ptr, payload, 8);
+        try b.ret(payload);
+        b.switchToBlock(slow);
+        try b.store64(scratch, ctx_id, 0);
+        const err_code = try b.call(cold_err_id, .u64, &.{ opt_ptr, ctx_id });
+        const saved_ctx = try b.load64(scratch, 0);
+        try b.store64(out_ptr, try b.constU64(1), 0);
+        try b.store64(out_ptr, try b.add(err_code, saved_ctx), 8);
+        try b.ret(err_code);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 2. 1-byte varint fast-path parser: `b = *ptr; if b < 128 { *out_len = 1; return b; } else { slow }`
+    const varint_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "decode_varint", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const fast = try b.createBlock();
+        const slow = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const out_len = try b.param(1);
+        const byte = try b.load8(ptr, 0);
+        try b.branch(try b.cmp(.cmp_ult, byte, try b.constU64(128)), fast, slow);
+        b.switchToBlock(fast);
+        try b.store64(out_len, try b.constU64(1), 0);
+        try b.ret(byte);
+        b.switchToBlock(slow);
+        const v = try b.call(cold_err_id, .u64, &.{ ptr, try b.constU64(2) });
+        try b.store64(out_len, try b.constU64(2), 0);
+        try b.ret(v);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 3. Negative control: fast block loads from a `stack_alloc` -> MUST NOT shrink-wrap!
+    const neg_load_stack_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_load_stack", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const fast = try b.createBlock();
+        const slow = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const k = try b.param(1);
+        const slot = try b.stackAlloc(16, 8);
+        try b.branch(try b.cmp(.cmp_eq, k, try b.constU64(0)), fast, slow);
+        b.switchToBlock(fast);
+        try b.store64(slot, k, 0);
+        try b.ret(try b.load64(slot, 0));
+        b.switchToBlock(slow);
+        try b.ret(try b.call(cold_err_id, .u64, &.{ ptr, k }));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    // 4. Negative control: block-0 `load8` escapes into slow block -> MUST NOT shrink-wrap!
+    const neg_load_escape_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_load_escape", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const fast = try b.createBlock();
+        const slow = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const byte = try b.load8(ptr, 0);
+        try b.branch(try b.cmp(.cmp_ult, byte, try b.constU64(128)), fast, slow);
+        b.switchToBlock(fast);
+        try b.ret(byte);
+        b.switchToBlock(slow);
+        const r = try b.call(cold_err_id, .u64, &.{ ptr, byte });
+        try b.ret(try b.add(r, byte));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    m.personality = cold_err_id;
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var c = try compileModuleFor(a, &m, mode, .{});
+        defer c.deinit(a);
+        try t.expect(c.functionBytes(option_ctx_id)[0] != 0x55);
+        try t.expect(c.functionBytes(varint_id)[0] != 0x55);
+        try t.expectEqual(@as(u8, 0x55), c.functionBytes(neg_load_stack_id)[0]);
+        try t.expectEqual(@as(u8, 0x55), c.functionBytes(neg_load_escape_id)[0]);
+        if (mode == .native) {
+            // `.eh_frame` entries exist for every function that makes calls, including shrink-wrapped ones.
+            try t.expect(c.unwind.len > 0);
+            try t.expect(c.unwind.entries[option_ctx_id].at != null);
+            try t.expect(c.unwind.entries[varint_id].at != null);
+        }
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &c);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const OptFn = *const fn (*const [2]u64, *[2]u64, u64) callconv(abi) u64;
+            const run_opt = try arena.getFn(OptFn, option_ctx_id);
+            const some = [2]u64{ 1, 0x1234_5678_9abc };
+            var out = [2]u64{ 99, 99 };
+            try t.expectEqual(@as(u64, 0x1234_5678_9abc), run_opt(&some, &out, 42));
+            try t.expectEqualSlices(u64, &.{ 0, 0x1234_5678_9abc }, &out);
+            const none = [2]u64{ 0, 100 };
+            try t.expectEqual(@as(u64, 142), run_opt(&none, &out, 42));
+            try t.expectEqualSlices(u64, &.{ 1, 184 }, &out);
+
+            const VarFn = *const fn (*const [2]u64, *u64) callconv(abi) u64;
+            const run_var = try arena.getFn(VarFn, varint_id);
+            var len: u64 = 0;
+            const one_byte = [2]u64{ 73, 999 };
+            try t.expectEqual(@as(u64, 73), run_var(&one_byte, &len));
+            try t.expectEqual(@as(u64, 1), len);
+            const multi_byte = [2]u64{ 0x85, 500 };
+            try t.expectEqual(@as(u64, 502), run_var(&multi_byte, &len));
+            try t.expectEqual(@as(u64, 2), len);
+        }
+    }
 }
