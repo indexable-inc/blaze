@@ -296,6 +296,7 @@ comptime {
     _ = @import("rust/package/corpus.zig");
     _ = @import("rust/package/discover.zig");
     _ = @import("rust/package/environment.zig");
+    _ = @import("rust/package/failure.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
     _ = @import("rust/package/from_cargo.zig");

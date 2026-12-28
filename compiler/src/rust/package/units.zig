@@ -47,7 +47,7 @@ pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
 pub fn emitDiagnosed(a: A, nodes: []const m.Node, opts: m.Options, why: ?*S) ![]const Unit {
     const state = try a.alloc(State, nodes.len);
     @memset(state, .{});
-    var plan: Plan = .{ .a = a, .opts = opts, .state = state };
+    var plan: Plan = .{ .a = a, .opts = opts, .state = state, .why = why };
     try plan.units.ensureTotalCapacity(a, nodes.len);
     var stack: ArrayList(usize) = .empty;
     for (state, 0..) |s, start| {
@@ -92,7 +92,12 @@ pub fn emitDiagnosed(a: A, nodes: []const m.Node, opts: m.Options, why: ?*S) ![]
                 },
                 .bin, .build, .@"test" => {},
             };
-            if (current.lib == null and !n.root) return error.MissingLibraryTarget;
+            if (current.lib == null and !n.root) {
+                if (why) |to| {
+                    to.* = try std.fmt.allocPrint(a, "{s} {s} has no library", .{ n.pkg.name, n.pkg.version });
+                }
+                return error.MissingLibraryTarget;
+            }
             current.mark = .done;
             _ = stack.pop();
         }
@@ -171,6 +176,7 @@ const Plan = struct {
     a: A,
     opts: m.Options,
     state: []const State,
+    why: ?*S,
     units: ArrayList(Unit) = .empty,
     /// By root file: the libraries and scripts that `add` made.
     made: std.StringHashMapUnmanaged(ArrayList(usize)) = .empty,
@@ -207,7 +213,15 @@ const Plan = struct {
                 try normalized(a, d.name)
             else
                 self.units.items[index].crate_name;
-            try deps.put(a, external, index);
+            deps.put(a, external, index) catch |err| {
+                if (err == error.AmbiguousExtern) {
+                    if (self.why) |to| {
+                        const text = "{s} {s} has two crates of the name {s}";
+                        to.* = try std.fmt.allocPrint(a, text, .{ n.pkg.name, n.pkg.version, external });
+                    }
+                }
+                return err;
+            };
         }
         if (own_lib) |lib| {
             try deps.put(a, self.units.items[lib].crate_name, lib);

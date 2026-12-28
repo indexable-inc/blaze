@@ -785,7 +785,6 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
 }
 
 test "rust.package from-cargo converts locked git dependencies and compares cleanly" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -807,32 +806,9 @@ test "rust.package from-cargo converts locked git dependencies and compares clea
     const repo = try tmp.dir.realPathFileAlloc(io, "repo", a);
     const home = try tmp.dir.realPathFileAlloc(io, "home", a);
     const root = try tmp.dir.realPathFileAlloc(io, "ws", a);
-    var env = try t.environ.createMap(a);
-    try env.put("GIT_TERMINAL_PROMPT", "0");
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
-    for ([_][]const S{
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "init", "--quiet", "-b", "main", "--", repo },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.email", "test@example.invalid" },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.name", "Test" },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "add", "." },
-        &.{
-            "git",                  "-c",     "core.hooksPath=/dev/null",
-            "-C",                   repo,     "-c",
-            "commit.gpgsign=false", "commit", "--quiet",
-            "-m",                   "init",
-        },
-    }) |argv| {
-        const res = try std.process.run(a, io, .{ .argv = argv, .environ_map = &env });
-        try t.expect(res.term == .exited and res.term.exited == 0);
-    }
-    const rev_res = try std.process.run(a, io, .{
-        .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" },
-        .environ_map = &env,
-    });
-    try t.expect(rev_res.term == .exited and rev_res.term.exited == 0);
-    const rev = mem.trimEnd(u8, rev_res.stdout, "\r\n");
-    const url = try fmt.allocPrint(a, "file://{s}", .{repo});
+    const made = try @import("test_repo.zig").commit(a, io, repo);
+    const rev = made.commit;
+    const url = made.url;
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/packages/app/Cargo.toml", .data = try fmt.allocPrint(a,
         \\[package]
         \\name = "app"
@@ -865,7 +841,7 @@ test "rust.package from-cargo converts locked git dependencies and compares clea
         .home = home,
         .src_dir = "",
         .index_dir = root,
-        .download = .{ .allocator = a, .log = &log.writer, .env = &env },
+        .download = .{ .allocator = a, .log = &log.writer, .env = &made.env },
     };
     try graph.updateLock(a, &cache, root);
     out.clearRetainingCapacity();

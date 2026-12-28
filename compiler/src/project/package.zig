@@ -648,17 +648,12 @@ pub fn lock(a: A, io: Io, dir: S, w: *Io.Writer) !void {
     var cache = try registry(a, io, null);
     defer if (cache.note.len != 0) w.print("{s}\n", .{cache.note}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    graph.updateLock(a, &cache, dir) catch |err| {
-        if (err != error.MissingIndex and err != error.MissingRegistrySource and err != error.VersionConflict) {
-            return err;
-        }
-        cache = try registry(a, io, null);
-        var env = try os_fast.environment(a);
-        try env.put("GIT_TERMINAL_PROMPT", "0");
-        try env.put("LC_ALL", "C");
-        cache.download = .{ .allocator = general, .log = w, .env = &env };
-        try graph.updateLock(a, &cache, dir);
-    };
+    var env = try os_fast.environment(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("LC_ALL", "C");
+    var online = try registry(a, io, null);
+    online.download = .{ .allocator = general, .log = w, .env = &env };
+    try graph.updateLockFrom(a, &cache, &online, dir);
 }
 
 test "rust.check a source names files of its own workspace alone, and only a member's does" {

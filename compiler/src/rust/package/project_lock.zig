@@ -1,11 +1,13 @@
 //! Bind each reached crate to the files on disk, including vendored
 //! changes that an archive checksum in Cargo.lock would miss.
 //!
-//! `blaze lock` pins the outside crates of every build that a supported machine can ask for, for any target
-//! (project_platforms.zig). A build demands a pin for each crate that it uses itself. It accepts other well-formed
-//! pins, as they can be of another platform, whose crates need not be here. Only `blaze lock` takes an unused one out.
+//! `blaze lock` pins the outside crates that the project uses on any supported machine for any target
+//! (project_platforms.zig). A build chooses among the pins alone, and demands one for each crate that it uses itself.
+//! It accepts other well-formed pins, as they can be of another platform, whose crates need not be here. Only
+//! `blaze lock` takes an unused one out.
 const std = @import("std");
 const m = @import("model.zig");
+const Lock = @import("lock.zig").Lock;
 const hash = @import("../../store/file_hash.zig");
 pub const publication = @import("../../store/publication.zig");
 const A = std.mem.Allocator;
@@ -55,47 +57,48 @@ fn before(_: void, left: S, right: S) bool {
 
 const limit = 32 << 20;
 
-/// Keep a new index entry from moving a transitive dependency during a build.
-/// The complete rows, including the digests, are checked after resolution.
-pub fn preferences(a: A, io: Io, root: S) !@import("lock.zig").Lock {
+/// One crate from outside. `version` is where it is from if that is Git.
+pub const Pin = struct { name: S, version: S, dir: S };
+
+/// Lets a build choose the pin of this name and version.
+pub fn allow(a: A, lock: *Lock, name: S, version: S) !void {
+    const id = lock.registry.count();
+    try lock.registry.put(a, .{ .name = name, .version = version }, id);
+    if (!std.mem.startsWith(u8, version, "git+")) return;
+    const source = @import("package_source.zig").Source.parse(version) catch return orelse return;
+    if (source == .git) try lock.git.append(a, .{
+        .name = name,
+        .version = "",
+        .source = version[0 .. version.len - source.git.commit.len - 1],
+        .url = source.git.url,
+        .commit = source.git.commit,
+    });
+}
+
+/// What a build of the project may choose: the pins, and nothing else. A pin can be of another platform, and what its
+/// crate needs here is then not pinned. As that is out of reach too, a build goes on to the version that `blaze lock`
+/// chose for it. The complete rows, including the digests, are checked after resolution.
+pub fn preferences(a: A, io: Io, root: S) !Lock {
     const path = try fs.path.join(a, &.{ root, "blaze.lock" });
     const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit)) catch |err| {
         if (err == error.FileNotFound) return @import("mod.zig").readLock(a, io, root);
         return err;
     };
-    var lock: @import("lock.zig").Lock = .{};
+    var lock: Lock = .{ .only = true };
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, ' ');
         const name = fields.first();
-        const version = fields.next() orelse continue;
-        if (std.mem.startsWith(u8, version, "github:")) continue;
-        if (std.mem.startsWith(u8, version, "git+")) {
-            if (@import("package_source.zig").Source.parse(version) catch null) |s| switch (s) {
-                .git => |g| {
-                    try lock.git.append(a, .{
-                        .name = name,
-                        .version = "",
-                        .source = version[0 .. version.len - g.commit.len - 1],
-                        .url = g.url,
-                        .commit = g.commit,
-                    });
-                },
-                else => {},
-            };
-            continue;
-        }
-        const id = lock.registry.count();
-        try lock.registry.put(a, .{ .name = name, .version = version }, id);
+        try allow(a, &lock, name, fields.next() orelse continue);
     }
     return lock;
 }
 
-fn rows(a: A, io: Io, external: []const m.Package) ![]const S {
+fn rows(a: A, io: Io, pins: []const Pin) ![]const S {
     var seen: std.StringHashMapUnmanaged([32]u8) = .empty;
     var lines: std.StringArrayHashMapUnmanaged(void) = .empty;
     var size: usize = 0;
-    for (external) |pkg| {
+    for (pins) |pkg| {
         if (pkg.dir.len == 0) return error.MissingRegistrySource;
         if (pkg.name.len == 0 or std.mem.findAny(u8, pkg.name, " \t\r\n") != null) return error.InvalidRegistryName;
         if (pkg.version.len == 0 or std.mem.findAny(u8, pkg.version, " \t\r\n") != null) return error.InvalidVersion;
@@ -145,21 +148,30 @@ fn holds(saved: S, wanted: []const S) bool {
     return pos == wanted.len;
 }
 
-pub fn sync(a: A, io: Io, root: S, external: []const m.Package, write: bool, why: *S) !void {
-    const want = try rows(a, io, external);
+pub fn write(a: A, io: Io, root: S, pins: []const Pin) !void {
+    const want = try rows(a, io, pins);
     const path = try fs.path.join(a, &.{ root, "blaze.lock" });
-    const cwd = Io.Dir.cwd();
-    if (write) return publication.write(io, cwd, path, want, .{ .sync = .file });
-    const saved = cwd.readFileAlloc(io, path, a, .limited(limit)) catch |err| {
+    return publication.write(io, Io.Dir.cwd(), path, want, .{ .sync = .file });
+}
+
+/// Demands a row for each of `pins`, with the files that are on disk now.
+pub fn check(a: A, io: Io, root: S, pins: []const Pin, why: *S) !void {
+    const want = try rows(a, io, pins);
+    const path = try fs.path.join(a, &.{ root, "blaze.lock" });
+    const saved = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit)) catch |err| {
         if (err != error.FileNotFound) return err;
         if (want.len == 0) return;
         why.* = try fmt.allocPrint(a, "missing blaze.lock, run blaze lock {s}", .{root});
         return error.MissingProjectLock;
     };
     if (!holds(saved, want)) {
-        why.* = try fmt.allocPrint(a, "stale blaze.lock, run blaze lock {s}", .{root});
+        why.* = try stale(a, root);
         return error.StaleProjectLock;
     }
+}
+
+pub fn stale(a: A, root: S) !S {
+    return fmt.allocPrint(a, "stale blaze.lock, run blaze lock {s}", .{root});
 }
 
 test "blaze.lock binds sorted reached sources and builds never repair it" {
@@ -175,24 +187,24 @@ test "blaze.lock binds sorted reached sources and builds never repair it" {
     const file = "vendor/lib/src/lib.rs";
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "pub fn ok() {}" });
     const dir = try tmp.dir.realPathFileAlloc(io, "vendor/lib", a);
-    const z: m.Package = .{ .dir = dir, .name = "z", .version = "1.0.0" };
-    const b: m.Package = .{ .dir = dir, .name = "b", .version = "1.1.0" };
+    const z: Pin = .{ .dir = dir, .name = "z", .version = "1.0.0" };
+    const b: Pin = .{ .dir = dir, .name = "b", .version = "1.1.0" };
     var why: S = "";
-    try sync(a, io, root, &.{}, false, &why);
-    try t.expectError(error.MissingProjectLock, sync(a, io, root, &.{z}, false, &why));
+    try check(a, io, root, &.{}, &why);
+    try t.expectError(error.MissingProjectLock, check(a, io, root, &.{z}, &why));
     try t.expect(std.mem.find(u8, why, "blaze lock") != null);
-    try sync(a, io, root, &.{ z, b, z }, true, &why);
+    try write(a, io, root, &.{ z, b, z });
     const saved = try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(limit));
     const pins = try preferences(a, io, root);
     try t.expect(pins.contains("b", "1.1.0"));
     try t.expect(!pins.contains("b", "1.2.0"));
     try t.expect(std.mem.startsWith(u8, saved, "b 1.1.0 "));
-    try sync(a, io, root, &.{ b, z }, false, &why);
+    try check(a, io, root, &.{ b, z }, &why);
     // The other pin can be of another platform.
-    try sync(a, io, root, &.{z}, false, &why);
-    const newer: m.Package = .{ .dir = dir, .name = "z", .version = "1.0.1" };
-    try t.expectError(error.StaleProjectLock, sync(a, io, root, &.{newer}, false, &why));
+    try check(a, io, root, &.{z}, &why);
+    const newer: Pin = .{ .dir = dir, .name = "z", .version = "1.0.1" };
+    try t.expectError(error.StaleProjectLock, check(a, io, root, &.{newer}, &why));
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "pub fn changed() {}" });
-    try t.expectError(error.StaleProjectLock, sync(a, io, root, &.{ b, z }, false, &why));
+    try t.expectError(error.StaleProjectLock, check(a, io, root, &.{ b, z }, &why));
     try t.expectEqualStrings(saved, try tmp.dir.readFileAlloc(io, "blaze.lock", a, .limited(limit)));
 }

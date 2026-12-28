@@ -5,12 +5,15 @@ const graph = @import("mod.zig");
 const discover = @import("discover.zig");
 const Member = discover.Member;
 const references = @import("references.zig");
+const failure = @import("failure.zig");
 const file = @import("project_file.zig");
 const facts = @import("package_file.zig");
 const cfg = @import("cfg.zig");
 const units = @import("units.zig");
 const Vendor = @import("vendor.zig").Vendor;
 const Record = @import("index.zig").Record;
+const Lock = @import("lock.zig").Lock;
+const project_lock = @import("project_lock.zig");
 const A = std.mem.Allocator;
 const S = m.S;
 const path = std.fs.path;
@@ -222,7 +225,7 @@ pub const Provider = struct {
     const Names = std.StringArrayHashMapUnmanaged(void);
 
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
-        const project = try Project.open(a, c, root);
+        const project = if (c.shared) |shared| try shared.open(root) else try Project.open(a, c, root);
         var p: Provider = .{
             .a = a,
             .c = c,
@@ -424,6 +427,9 @@ pub const Provider = struct {
     }
 
     fn package(p: *Provider, member: Member, root: bool) !m.Package {
+        errdefer if (p.c.clash.len == 0) {
+            p.c.clash = member.name;
+        };
         const a = p.a;
         const targets = try a.dupe(m.Target, try @import("targets.zig").laid(a, p.c.io, member.dir, .{
             .library = try units.normalized(a, member.name),
@@ -516,7 +522,7 @@ pub const Provider = struct {
         return out.written();
     }
 
-    pub fn git(p: *Provider, pin: @import("lock.zig").Lock.GitPin, req: S) !S {
+    pub fn git(p: *Provider, pin: Lock.GitPin, req: S) !S {
         const dir = try p.c.resolveGit(pin.url, pin.commit, pin.name, pin.version, req);
         const spec = try fmt.allocPrint(p.a, "{s}#{s}", .{ pin.source, pin.commit });
         try p.recordGitSpec(dir, spec);
@@ -536,6 +542,59 @@ pub const Provider = struct {
 
     pub fn registry(p: *Provider, name: S, r: Record) !m.Package {
         return p.vendor.registry(name, r);
+    }
+
+    fn answer(p: *Provider, roots: []const m.Package, lock: Lock) ![]m.Node {
+        // `start` has turned on what the project's own packages have.
+        var opts = p.opts;
+        opts.features = &.{};
+        opts.all_features = false;
+        opts.default_features = true;
+        return graph.resolve(p.a, p, .{ .roots = roots, .opts = opts, .clash = &p.c.clash, .lock = lock });
+    }
+
+    /// As `blaze.lock` in `root` says, or that of the package which a project that the compiler wrote is about.
+    fn answerFromDisk(p: *Provider, roots: []const m.Package, root: S) ![]m.Node {
+        const c = p.c;
+        const about = generated(p.project);
+        const place = if (about) |dir| try graph.workspaceDir(p.a, c, dir) else root;
+        var lock = try project_lock.preferences(p.a, c.io, place);
+        return p.answer(roots, lock) catch |err| {
+            if (lock.only and failure.conflict(err)) {
+                if (about != null) {
+                    // It can also name packages of other projects, whose crates this lock does not have.
+                    lock.only = false;
+                    return p.answer(roots, lock);
+                }
+                c.clash = try mem.join(p.a, "\n", &.{ c.clash, try project_lock.stale(p.a, root) });
+                return error.StaleProjectLock;
+            }
+            if (failure.conflict(err) or err == error.MissingIndex or err == error.MissingRegistrySource) {
+                c.clash = try fmt.allocPrint(p.a, "{s}\nrun blaze lock {s}", .{ c.clash, root });
+            }
+            return err;
+        };
+    }
+
+    fn pinOf(p: *const Provider, pkg: m.Package) project_lock.Pin {
+        const spec = p.github_dirs.get(pkg.dir) orelse
+            (if (p.c.checkoutRoot(pkg.dir)) |root| p.checkout_specs.get(root) else null) orelse
+            p.c.checkoutSpec(pkg.dir);
+        return .{ .name = pkg.name, .version = spec orelse pkg.version, .dir = pkg.dir };
+    }
+
+    /// Whether a build may use this package, which is not from the registry. A lock has none of its own project, and
+    /// what the compiler wrote names those from outside.
+    pub fn allows(p: *const Provider, lock: *const Lock, pkg: m.Package) bool {
+        if (!lock.only or p.by_dir.contains(pkg.dir) or generated(p.project) != null) return true;
+        const wanted = p.pinOf(pkg);
+        return lock.contains(wanted.name, wanted.version);
+    }
+
+    fn outside(p: *const Provider, nodes: []const m.Node) ![]const project_lock.Pin {
+        var pins: ArrayList(project_lock.Pin) = .empty;
+        for (nodes) |node| if (!p.by_dir.contains(node.pkg.dir)) try pins.append(p.a, p.pinOf(node.pkg));
+        return pins.items;
     }
 };
 
@@ -587,21 +646,10 @@ fn open(a: A, c: *graph.Cache, l: Location, opts: m.Options) !Provider {
 }
 
 pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options) ![]const units.Unit {
-    var provider = try open(a, c, l, opts);
-    var external: ArrayList(m.Package) = .empty;
-    const result = try resolve(&provider, l, opts, false, &external);
+    const built = try resolve(a, c, l, opts, null);
     // What the package there pins, its own project checks.
-    if (generated(provider.project) != null) return result;
-    try @import("project_lock.zig").sync(a, c.io, l.root, external.items, false, &c.clash);
-    return result;
-}
-
-/// The crates from outside that a build of `l` with `opts` uses. In `a`, except for what the caches keep.
-pub fn outside(a: A, c: *graph.Cache, l: Location, opts: m.Options) ![]const m.Package {
-    var provider = try open(a, c, l, opts);
-    var external: ArrayList(m.Package) = .empty;
-    _ = try resolve(&provider, l, opts, true, &external);
-    return external.items;
+    if (generated(built.project) == null) try project_lock.check(a, c.io, l.root, built.outside, &c.clash);
+    return built.units;
 }
 
 /// The first package that a project which the compiler wrote names where it lies.
@@ -641,70 +689,49 @@ pub fn settleFeatures(a: A, c: *const graph.Cache, primary: ?*const Provider, no
     }
 }
 
-fn resolve(
-    provider: *Provider,
-    l: Location,
-    opts: m.Options,
-    write: bool,
-    external: *ArrayList(m.Package),
-) ![]const units.Unit {
-    const a = provider.a;
-    const c = provider.c;
+/// One build. In the arena of the caller, except for what the caches keep.
+pub const Resolved = struct {
+    project: Project,
+    units: []const units.Unit,
+    /// The crates that are not of the project.
+    outside: []const project_lock.Pin,
+};
+
+/// Which versions `lock` prefers or allows. Without it the lock beside the project says so.
+pub fn resolve(a: A, c: *graph.Cache, l: Location, opts: m.Options, lock: ?Lock) !Resolved {
+    var provider = try open(a, c, l, opts);
     const chosen = try l.selected(a, provider.project.members);
     try provider.start(chosen, opts);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true);
-    const lock = if (write)
-        try graph.readLock(a, c.io, l.root)
+    const nodes = if (lock) |given|
+        try provider.answer(roots, given)
     else
-        try @import("project_lock.zig").preferences(
-            a,
-            c.io,
-            if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root,
-        );
-    var solve_opts = opts;
-    solve_opts.features = &.{};
-    solve_opts.all_features = false;
-    solve_opts.default_features = true;
-    const nodes = graph.resolve(a, provider, .{
-        .roots = roots,
-        .opts = solve_opts,
-        .clash = &c.clash,
-        .lock = lock,
-    }) catch |err| {
-        if (!write and
-            (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
-            c.clash = try fmt.allocPrint(a, "{s}run blaze lock {s}", .{
-                if (c.clash.len == 0) "" else try mem.concat(a, u8, &.{ c.clash, "\n" }),
-                l.root,
-            });
-        return err;
-    };
+        try provider.answerFromDisk(roots, l.root);
     c.clash = "";
-    try settleFeatures(a, c, provider, nodes);
+    try settleFeatures(a, c, &provider, nodes);
     if (opts.testing) try @import("test_writes.zig").settle(a, c.io, l.root, .project, nodes, &c.clash);
     // Semver precedence ignores build metadata. An explicit pin includes it.
     for (nodes) |node| {
         if (!provider.by_dir.contains(node.pkg.dir)) continue;
         for (node.edges) |edge| {
             const dep = node.pkg.deps[edge.dep];
-            if (dep.path == null and !eq(dep.req[1..], nodes[edge.node].pkg.version)) return error.PathVersionMismatch;
+            const got = nodes[edge.node].pkg.version;
+            if (dep.path != null or eq(dep.req[1..], got)) continue;
+            c.clash = try fmt.allocPrint(a, "{s} needs {s} {s}, not {s}", .{
+                node.pkg.name,
+                dep.package,
+                dep.req,
+                got,
+            });
+            return error.PathVersionMismatch;
         }
     }
-    const result = units.emitDiagnosed(a, nodes, opts, &c.clash) catch |err| {
+    const planned = units.emitDiagnosed(a, nodes, opts, &c.clash) catch |err| {
         if (err == error.PackageCycle) c.clash = try provider.places(c.clash);
         return err;
     };
-    for (nodes) |node| {
-        var pkg = node.pkg;
-        if (provider.by_dir.contains(pkg.dir)) continue;
-        const spec = provider.github_dirs.get(pkg.dir) orelse
-            (if (c.checkoutRoot(pkg.dir)) |root| provider.checkout_specs.get(root) else null) orelse
-            c.checkoutSpec(pkg.dir);
-        if (spec) |s| pkg.version = s;
-        try external.append(a, pkg);
-    }
-    return result;
+    return .{ .project = provider.project, .units = planned, .outside = try provider.outside(nodes) };
 }
 
 test "rust.package project reaches two of three members and prints a cycle" {

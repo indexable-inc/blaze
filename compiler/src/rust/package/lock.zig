@@ -81,6 +81,8 @@ pub const Lock = struct {
     registry: Index = .empty,
     local: Index = .empty,
     edges: std.AutoHashMapUnmanaged(Edge, void) = .empty,
+    /// Nothing else from the registry may be chosen. A Cargo.lock only says what is preferred, blaze.lock says all.
+    only: bool = false,
 
     pub fn gitPin(self: *const Lock, name: S, source: S) !GitPin {
         var found: ?GitPin = null;
@@ -104,6 +106,15 @@ pub const Lock = struct {
             }
         }
         return error.MissingGitPin;
+    }
+
+    /// Whether some version of `name` may be chosen, before anything asks the index for it.
+    pub fn allows(self: *const Lock, name: S) bool {
+        if (!self.only) return true;
+        var ids = self.registry.keyIterator();
+        return while (ids.next()) |id| {
+            if (mem.eql(u8, id.name, name)) break true;
+        } else false;
     }
 
     pub fn contains(self: *const Lock, name: S, version: S) bool {

@@ -179,6 +179,8 @@ const Walk = struct {
     absolute: std.StringArrayHashMapUnmanaged(Use) = .empty,
     proc_macro: bool = false,
 
+    /// `condition` goes on to what ends it in the source, the bracket or for `cfg_attr` a comma and the rest. See
+    /// `cfg.holds`.
     fn on(w: *Walk, condition: S) !bool {
         const slot = try w.asked.getOrPut(w.a, condition);
         if (!slot.found_existing) slot.value_ptr.* = isOn(condition, w.flags);

@@ -3,6 +3,7 @@ const m = @import("model.zig");
 const A = std.mem.Allocator;
 const S = m.S;
 const sv = @import("semver.zig");
+const failure = @import("failure.zig");
 const Record = @import("index.zig").Record;
 const Lock = @import("lock.zig").Lock;
 const ArrayList = std.ArrayList;
@@ -15,8 +16,7 @@ pub const Inputs = struct {
     lock: Lock = .{},
     cutoff: ?S = null,
     together: ?*const m.Together = null,
-    /// Set where no version of a package serves all: who asked last, and what the others got. Also set to the feature
-    /// that a package does not have.
+    /// Set to what an error is about: the packages, and what one wants of the other.
     clash: ?*S = null,
 };
 const State = struct {
@@ -84,6 +84,13 @@ const Solver = struct {
     links: std.StringHashMapUnmanaged(usize) = .empty,
     conflict: ArrayList(usize) = .empty,
 
+    /// Says what `err` is about, if what raised it did not.
+    fn about(s: *Solver, err: anyerror, comptime format: S, args: anytype) anyerror {
+        const to = s.in.clash orelse return err;
+        if (to.len == 0) to.* = fmt.allocPrint(s.a, format, args) catch |full| return full;
+        return err;
+    }
+
     fn enqueue(s: *Solver, id: usize) !void {
         if (s.nodes.items[id].queued) return;
         s.nodes.items[id].queued = true;
@@ -120,7 +127,10 @@ const Solver = struct {
             const e = try s.links.getOrPut(s.a, link);
             if (e.found_existing) {
                 try s.conflict.appendSlice(s.a, &.{ id, e.value_ptr.* });
-                return error.LinksConflict;
+                const other = s.nodes.items[e.value_ptr.*].p;
+                return s.about(error.LinksConflict, "{s} {s} and {s} {s} both link {s}, and only one package may", .{
+                    other.name, other.version, p.name, p.version, link,
+                });
             }
             e.value_ptr.* = id;
         }
@@ -184,7 +194,16 @@ const Solver = struct {
         if (path) |dir| {
             const key: LocalKey = .{ .dir = dir, .git_source = git_source };
             const id = s.locals.get(key) orelse blk: {
-                const i = try s.add(try provider.local(dir), host, false, null, git_source);
+                const found = try provider.local(dir);
+                if (comptime std.meta.hasMethod(@TypeOf(provider), "allows")) {
+                    if (!provider.allows(&s.in.lock, found)) {
+                        const text = "{s} {s} needs {s}, which blaze.lock does not pin as it is at {s}";
+                        return s.about(error.VersionConflict, text, .{
+                            s.nodes.items[parent].p.name, s.nodes.items[parent].p.version, found.name, dir,
+                        });
+                    }
+                }
+                const i = try s.add(found, host, false, null, git_source);
                 try s.locals.put(s.a, key, i);
                 break :blk i;
             };
@@ -218,7 +237,7 @@ const Solver = struct {
             }
         }
         if (reuse != null and s.in.lock.registry.count() == 0) return s.domain(reuse.?, host);
-        const records = try provider.records(d.package);
+        const records = if (s.in.lock.allows(d.package)) try provider.records(d.package) else &.{};
         const idx = s.next;
         if (idx == s.decisions.items.len) try s.decisions.append(s.a, .{});
         const decision = &s.decisions.items[idx];
@@ -240,6 +259,7 @@ const Solver = struct {
                 }
                 if (!req.matches(r.version)) continue;
                 const locked = s.in.lock.contains(d.package, r.text);
+                if (s.in.lock.only and !locked) continue;
                 if (r.yanked and !locked) continue;
                 const score: usize = if (locked)
                     (if (s.in.lock.edgeFor(
@@ -283,20 +303,21 @@ const Solver = struct {
         const r = best orelse {
             if (reuse) |id| return s.domain(id, host);
             for (selected.items) |prev| try s.conflict.append(s.a, prev.id);
-            if (s.in.clash) |to| {
-                var out: std.Io.Writer.Allocating = .init(s.a);
-                out.writer.print("{s} {s} needs {s} {s}, which no version chosen for another package is:", .{
-                    from.name,
-                    from.version,
-                    d.package,
-                    d.req,
-                }) catch return error.OutOfMemory;
-                for (selected.items) |prev| {
-                    out.writer.print(" {s}", .{s.nodes.items[prev.id].p.version}) catch return error.OutOfMemory;
-                }
-                to.* = out.written();
-            }
-            return error.VersionConflict;
+            const chosen = try s.a.alloc(S, selected.items.len);
+            for (selected.items, chosen) |prev, *text| text.* = s.nodes.items[prev.id].p.version;
+            return s.about(error.VersionConflict, "{s} {s} needs {s} {s}, {s}{s}", .{
+                from.name,
+                from.version,
+                d.package,
+                d.req,
+                if (chosen.len != 0)
+                    "which no version chosen for another package is: "
+                else if (s.in.lock.only)
+                    "and blaze.lock pins no version that fits"
+                else
+                    "and no version fits",
+                try mem.join(s.a, " ", chosen),
+            });
         };
         s.next += 1;
         const p = try provider.registry(d.package, r);
@@ -332,17 +353,13 @@ const Solver = struct {
                 n.root and opts.testing,
                 &unknown,
             ) catch |err| {
-                if (err == error.UnknownFeature) {
-                    if (s.in.clash) |to| {
-                        to.* = try fmt.allocPrint(s.a, "{s} {s} has no feature {s}", .{
-                            n.p.name,
-                            n.p.version,
-                            unknown,
-                        });
-                    }
-                }
                 try s.conflict.append(s.a, id);
-                return err;
+                return s.about(err, "{s} {s}{s}{s}", .{
+                    n.p.name,
+                    n.p.version,
+                    if (err == error.UnknownFeature) " has no feature " else "",
+                    unknown,
+                });
             };
             s.nodes.items[id].enabled = exp.features;
             var edges: ArrayList(m.Edge) = .empty;
@@ -369,7 +386,14 @@ const Solver = struct {
                 const host = n.host or d.kind == .build;
                 const child = s.choose(provider, id, d, host) catch |err| {
                     try s.conflict.append(s.a, id);
-                    return err;
+                    const any = eq(d.req, "*");
+                    return s.about(err, "{s} {s} needs {s}{s}{s}", .{
+                        n.p.name,
+                        n.p.version,
+                        d.package,
+                        if (any) "" else " ",
+                        if (any) "" else d.req,
+                    });
                 };
                 edges.appendAssumeCapacity(.{ .dep = r.dep, .node = child });
                 s.nodes.items[id].edges = edges;
@@ -420,12 +444,13 @@ pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
     var decisions: ArrayList(Decision) = .empty;
     for (0..256) |_| {
         var s: Solver = .{ .a = a, .in = in, .decisions = &decisions };
-        return s.run(provider) catch |err| switch (err) {
-            error.UnknownFeature, error.VersionConflict, error.LinksConflict => {
-                if (try s.retry()) continue;
-                return err;
-            },
-            else => return err,
+        // What stopped the last try is not what stops this one.
+        if (in.clash) |to| to.* = "";
+        return s.run(provider) catch |err| {
+            // A pin can be of another platform, and wrong for this one in any way that its crate can be.
+            const closed = failure.conflict(err) or (in.lock.only and !failure.mayPass(err));
+            if (closed and try s.retry()) continue;
+            return err;
         };
     }
     return error.ResolutionBudget;

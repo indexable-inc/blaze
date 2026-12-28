@@ -25,13 +25,21 @@ A `package.bl` that says nothing is an error: delete it.
 
 A package of the project never has a row in the lock. An outside crate keeps its own Cargo.toml.
 
-One lock serves every machine. `blaze lock` pins what each supported machine needs to build for each supported
-target, with and without tests, and with all features. It fetches the crates of all of them. If this machine cannot
-resolve the project for itself, that is an error and the lock stays as it was. A platform where crates or packages
-do not fit together is left out, and a note names it with the reason.
+One lock serves every machine. Wherever in the project it runs, `blaze lock` pins what each supported machine needs to
+build the whole project for each supported target: with the default features, with tests, and with tests and all
+features. It fetches the crates of all of them.
 
-A build demands a pin for each crate that it uses, and checks no other configuration. It accepts other well-formed
-pins, as they can be of another platform. `blaze lock` takes out those that nothing uses.
+- If this machine cannot resolve the project for itself, that is an error and the lock stays as it was. So it is
+  while a source is missing or the registry does not answer.
+- Any other build that has no answer is left out, and a note says which and why: the reason with the crate, then the
+  targets, the machines and the kinds of build.
+- Before it leaves out a build that newer versions could help, it asks the registry for them. If the registry is out of
+  reach, it writes the lock without that build and says so.
+
+A build chooses among the pins alone and demands one for each crate that it uses. A version that is pinned for another
+platform and needs a crate that is not pinned for this one is passed over. So each build that `blaze lock` resolved, and
+that of each package in it, finds its crates in the lock. A build checks no other configuration, and accepts other
+well-formed pins, as they can be of another platform. `blaze lock` takes out those that nothing uses.
 
 ## Where each Cargo setting went
 

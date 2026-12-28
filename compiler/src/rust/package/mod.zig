@@ -16,6 +16,7 @@ const solver = @import("solve.zig");
 const project = @import("project.zig");
 const no_script = @import("no_script.zig");
 pub const updateLock = @import("project_platforms.zig").updateLock;
+pub const updateLockFrom = @import("project_platforms.zig").updateLockFrom;
 pub const Project = project.Project;
 pub const locateProject = project.locate;
 pub const Written = project.Written;
@@ -57,6 +58,17 @@ pub const Shared = struct {
     /// Has the downloads, the index and the published packages.
     cache: *Cache,
     scans: @import("references.zig").Scans,
+    /// By root, with the packages of each.
+    projects: StringHashMapUnmanaged(Project) = .empty,
+
+    pub fn open(s: *Shared, root: S) !Project {
+        const c = s.cache;
+        if (s.projects.get(root)) |known| return known;
+        const key = try c.a.dupe(u8, root);
+        const found: Project = try .open(c.a, c, key);
+        try s.projects.put(c.a, key, found);
+        return found;
+    }
 };
 
 pub const Cache = struct {
@@ -75,7 +87,7 @@ pub const Cache = struct {
     missing: StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
     together: ?*const m.Together = null,
-    /// What `error.VersionConflict` or `error.UnknownFeature` is about.
+    /// What the last error is about.
     clash: S = "",
     script_refusal: ?no_script.Refusal = null,
     note: S = "",
@@ -92,7 +104,8 @@ pub const Cache = struct {
     checkout_specs: StringHashMapUnmanaged(S) = .empty,
     git_sources: StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
-    /// Set while a lock is written. This cache is then for one platform, and its own maps hold only what depends on it.
+    /// Set while a lock is written. This cache is then for one platform, and its own maps hold only what depends on it,
+    /// and the shared list of packages of each Git checkout, as `checkoutRoot` looks for the checkouts here.
     shared: ?*Shared = null,
 
     pub fn forPlatform(a: A, shared: *Shared) Cache {
@@ -840,7 +853,6 @@ test "rust.package locked git permits links only to regular files in the same tr
 }
 
 test "rust.package local file git workspace resolves members, excludes fixtures and caches offline" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -888,32 +900,9 @@ test "rust.package local file git workspace resolves members, excludes fixtures 
     const repo = try tmp.dir.realPathFileAlloc(io, "repo", a);
     const home = try tmp.dir.realPathFileAlloc(io, "home", a);
     const app = try tmp.dir.realPathFileAlloc(io, "app", a);
-    var env = try t.environ.createMap(a);
-    try env.put("GIT_TERMINAL_PROMPT", "0");
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
-    for ([_][]const S{
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "init", "--quiet", "-b", "main", "--", repo },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.email", "test@example.invalid" },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.name", "Test" },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "add", "." },
-        &.{
-            "git",                  "-c",     "core.hooksPath=/dev/null",
-            "-C",                   repo,     "-c",
-            "commit.gpgsign=false", "commit", "--quiet",
-            "-m",                   "init",
-        },
-    }) |argv| {
-        const res = try process.run(a, io, .{ .argv = argv, .environ_map = &env });
-        try t.expect(res.term == .exited and res.term.exited == 0);
-    }
-    const rev_res = try process.run(a, io, .{
-        .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" },
-        .environ_map = &env,
-    });
-    try t.expect(rev_res.term == .exited and rev_res.term.exited == 0);
-    const rev = mem.trimEnd(u8, rev_res.stdout, "\r\n");
-    const url = try fmt.allocPrint(a, "file://{s}", .{repo});
+    const made = try @import("test_repo.zig").commit(a, io, repo);
+    const rev = made.commit;
+    const url = made.url;
     try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = try fmt.allocPrint(a,
         \\[package]
         \\name = "app"
@@ -948,7 +937,7 @@ test "rust.package local file git workspace resolves members, excludes fixtures 
         .home = home,
         .src_dir = "",
         .index_dir = "",
-        .download = .{ .allocator = a, .log = &log.writer, .env = &env },
+        .download = .{ .allocator = a, .log = &log.writer, .env = &made.env },
     };
     const units = try plan(a, &online, app, .own);
     try t.expectEqual(4, units.len);
@@ -1115,7 +1104,6 @@ test "rust.package default_features affects only the root and interacts with all
 }
 
 test "rust.package local file git project.bl workspace resolves sibling deps, editions, features and locks" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1174,32 +1162,9 @@ test "rust.package local file git project.bl workspace resolves sibling deps, ed
     const home = try tmp.dir.realPathFileAlloc(io, "home", a);
     const app = try tmp.dir.realPathFileAlloc(io, "app", a);
     const cargo_app = try tmp.dir.realPathFileAlloc(io, "cargo_app", a);
-    var env = try t.environ.createMap(a);
-    try env.put("GIT_TERMINAL_PROMPT", "0");
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
-    for ([_][]const S{
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "init", "--quiet", "-b", "main", "--", repo },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.email", "test@example.invalid" },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.name", "Test" },
-        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "add", "." },
-        &.{
-            "git",                  "-c",     "core.hooksPath=/dev/null",
-            "-C",                   repo,     "-c",
-            "commit.gpgsign=false", "commit", "--quiet",
-            "-m",                   "init",
-        },
-    }) |argv| {
-        const res = try process.run(a, io, .{ .argv = argv, .environ_map = &env });
-        try t.expect(res.term == .exited and res.term.exited == 0);
-    }
-    const rev_res = try process.run(a, io, .{
-        .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" },
-        .environ_map = &env,
-    });
-    try t.expect(rev_res.term == .exited and rev_res.term.exited == 0);
-    const rev = mem.trimEnd(u8, rev_res.stdout, "\r\n");
-    const url = try fmt.allocPrint(a, "file://{s}", .{repo});
+    const made = try @import("test_repo.zig").commit(a, io, repo);
+    const rev = made.commit;
+    const url = made.url;
     const spec = try fmt.allocPrint(a, "git+{s}#{s}", .{ url, rev });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/project.bl", .data = try fmt.allocPrint(
         a,
@@ -1218,7 +1183,7 @@ test "rust.package local file git project.bl workspace resolves sibling deps, ed
         .home = home,
         .src_dir = "",
         .index_dir = "",
-        .download = .{ .allocator = a, .log = &log.writer, .env = &env },
+        .download = .{ .allocator = a, .log = &log.writer, .env = &made.env },
     };
     try updateLock(a, &online, app);
     const lock_bytes = try tmp.dir.readFileAlloc(io, "app/blaze.lock", a, .limited(1 << 20));
