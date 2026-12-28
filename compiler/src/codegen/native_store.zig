@@ -98,11 +98,23 @@ pub const Store = struct {
         masks: ?[]const u32,
         fp_masks: ?[]const u16,
     ) !pack.Batch {
+        return s.missingWithFlags(a, m, order, masks, fp_masks, 0);
+    }
+
+    pub fn missingWithFlags(
+        s: *const Store,
+        a: A,
+        m: *const ssa.Module,
+        order: []const usize,
+        masks: ?[]const u32,
+        fp_masks: ?[]const u16,
+        flags: u8,
+    ) !pack.Batch {
         std.debug.assert(m.functions.items.len == s.pack.keys.len);
         var batch: pack.Batch = .{ .domain = s.pack.domain };
         for (order) |i| {
             std.debug.assert(i < m.functions.items.len);
-            const key = s.keyOf(&m.functions.items[i], masks, fp_masks) orelse continue;
+            const key = s.keyOf(&m.functions.items[i], masks, fp_masks, flags) orelse continue;
             if (!s.pack.rows.contains(key)) try batch.want(a, key);
         }
         return batch;
@@ -111,12 +123,19 @@ pub const Store = struct {
     /// Called by disjoint jobs after inlining, vectorization and publication
     /// of the exact callee masks seen by this allocation. Module references
     /// in the SSA are rebound before the merge resolves addresses.
-    fn keyOf(s: *const Store, f: *const ssa.Function, masks: ?[]const u32, fp_masks: ?[]const u16) ?pack.Key {
+    fn keyOf(
+        s: *const Store,
+        f: *const ssa.Function,
+        masks: ?[]const u32,
+        fp_masks: ?[]const u16,
+        flags: u8,
+    ) ?pack.Key {
         if (f.machine != null) return null;
         var h = KeyHash.init(.{});
         var body = f.*;
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
         ssa.digest.nativeBody(&h, body);
+        if (flags != 0) add(&h, flags);
         if (masks) |table| {
             if (fp_masks) |fp_table| std.debug.assert(fp_table.len == table.len);
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
@@ -141,7 +160,20 @@ pub const Store = struct {
         fp_masks: ?[]const u16,
         result: anytype,
     ) A.Error!bool {
-        const key = s.keyOf(f, masks, fp_masks) orelse return false;
+        return s.takeWithFlags(a, i, f, masks, fp_masks, 0, result);
+    }
+
+    pub fn takeWithFlags(
+        s: *Store,
+        a: A,
+        i: usize,
+        f: *const ssa.Function,
+        masks: ?[]const u32,
+        fp_masks: ?[]const u16,
+        flags: u8,
+        result: anytype,
+    ) A.Error!bool {
+        const key = s.keyOf(f, masks, fp_masks, flags) orelse return false;
         var r = s.pack.lookup(i, key) orelse return false;
         const T = std.meta.Child(@TypeOf(result));
         const x = r.one(a, T.Saved) catch |err| switch (err) {

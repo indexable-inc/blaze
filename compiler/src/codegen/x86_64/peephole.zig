@@ -42,6 +42,14 @@ pub const FastReturnSwap = struct {
     fast_end: u32,
 };
 
+pub const ColdSplit = struct {
+    /// Byte offset in `code` where the splittable cold tail begins, or `0` if unsplit.
+    offset: u32 = 0,
+    /// Cross-split `rel32` branches (both hot->cold and cold->hot) patched once hot and cold
+    /// regions are placed separately by module linking.
+    branches: *ArrayListUnmanaged(image.SplitBranch),
+};
+
 pub const Patches = struct {
     refs: []image.Relocation = &.{},
     landings: []common.Landing = &.{},
@@ -49,6 +57,7 @@ pub const Patches = struct {
     jump_tables: []const JumpTable = &.{},
     fast_return_swap: ?FastReturnSwap = null,
     code_end: u32 = 0,
+    split_cold: ?*ColdSplit = null,
 };
 
 const DecodedTable = struct {
@@ -2125,14 +2134,207 @@ fn compactZeroMovPass(items: []Inst) void {
 
 const LayoutSizes = struct { code_total: u32, total: u32 };
 
-fn layoutAndRelax(items: []Inst, tables: []DecodedTable) x86.CodegenError!LayoutSizes {
+/// Partitions trailing cold chunks `[cold_start .. live.len)` when unwind landings are present:
+/// moves cold chunks decoupled from hot-side landings after hot-coupled landing chunks so
+/// `findColdSplitIdx` can split them out without crossing any LSDA `(call, pad)` pair.
+fn sinkDecoupledColdChunks(
+    scratch: Allocator,
+    live: []Inst,
+    landing_calls: []u32,
+    landing_pads: []u32,
+    tables: []DecodedTable,
+    outlined: *bool,
+) Allocator.Error![]Inst {
+    if (landing_calls.len == 0 or tables.len != 0 or live.len < 2) return live;
+    const entry = firstLive(live);
+    if (entry >= live.len) return live;
+
+    var cold_start = live.len;
+    var i = live.len;
+    while (i > entry) {
+        i -= 1;
+        if (live[i].dead) continue;
+        if (!live[i].cold) break;
+        cold_start = i;
+    }
+    if (cold_start >= live.len or cold_start <= entry) return live;
+
+    // Advance to the first instruction after an unconditional terminator so chunks have zero fallthrough.
+    var pos = cold_start;
+    while (pos < live.len) {
+        if (!live[pos].dead) {
+            if (prevLive(live, pos)) |p| {
+                if (isUnconditionalTerm(&live[p])) break;
+            }
+        }
+        pos += 1;
+    }
+    if (pos >= live.len) return live;
+
+    var chunks: ArrayListUnmanaged(ColdRange) = .empty;
+    const inst_chunk = try scratch.alloc(u32, live.len);
+    @memset(inst_chunk, NONE);
+    while (pos < live.len) {
+        while (pos < live.len and live[pos].dead) : (pos += 1) {}
+        if (pos >= live.len) break;
+        const c_start = pos;
+        var c_end: usize = NONE;
+        while (pos < live.len) : (pos += 1) {
+            if (live[pos].dead) continue;
+            if (isUnconditionalTerm(&live[pos])) {
+                c_end = pos;
+                pos += 1;
+                break;
+            }
+        }
+        if (c_end == NONE) return live;
+        const cid: u32 = @intCast(chunks.items.len);
+        try chunks.append(scratch, .{ .start = c_start, .end = c_end });
+        for (c_start..c_end + 1) |k| {
+            if (!live[k].dead) inst_chunk[k] = cid;
+        }
+    }
+    if (chunks.items.len < 2) return live;
+
+    const coupled = try scratch.alloc(bool, chunks.items.len);
+    @memset(coupled, false);
+    for (0..chunks.items.len + 1) |_| {
+        var changed = false;
+        for (landing_calls, landing_pads) |c, p| {
+            const cc = inst_chunk[c];
+            const cp = inst_chunk[p];
+            const c_hot = cc == NONE or coupled[cc];
+            const p_hot = cp == NONE or coupled[cp];
+            if (c_hot and cp != NONE and !coupled[cp]) {
+                coupled[cp] = true;
+                changed = true;
+            }
+            if (p_hot and cc != NONE and !coupled[cc]) {
+                coupled[cc] = true;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+
+    var last_coupled: ?usize = null;
+    for (coupled, 0..) |is_c, cid| {
+        if (is_c) last_coupled = cid;
+    }
+    const cutoff = last_coupled orelse return live;
+
+    var ranges: ArrayListUnmanaged(ColdRange) = .empty;
+    const moved = try scratch.alloc(bool, live.len);
+    @memset(moved, false);
+    for (chunks.items[0..cutoff], 0..) |r, cid| {
+        if (coupled[cid]) continue;
+        try ranges.append(scratch, r);
+        for (r.start..r.end + 1) |k| {
+            if (!live[k].dead) moved[k] = true;
+        }
+    }
+    if (ranges.items.len == 0) return live;
+
+    const old_to_new = try scratch.alloc(u32, live.len);
+    const reordered = try scratch.alloc(Inst, live.len);
+    outlined.* = true;
+    return applyColdOutline(live, moved, ranges.items, reordered, old_to_new, landing_calls, landing_pads, tables);
+}
+
+/// Finds the earliest live instruction index `split_idx` separating a non-empty hot prefix
+/// `[0 .. split_idx)` from a non-empty all-cold tail `[split_idx .. items.len)` such that:
+/// - no jump tables exist in the function,
+/// - zero fallthrough crosses `split_idx` (preceding live instruction is an unconditional terminator),
+/// - no unwind landing crosses `split_idx` and no cold landing pad sits at offset 0 of cold,
+/// - at least one hot branch targets the cold tail, and cold tail size exceeds cross-split widening.
+fn findColdSplitIdx(
+    items: []const Inst,
+    landing_calls: []const u32,
+    landing_pads: []const u32,
+    tables: []const DecodedTable,
+) u32 {
+    if (tables.len != 0 or items.len < 2) return NONE;
+    const entry = firstLive(items);
+    if (entry >= items.len) return NONE;
+
+    var cold_start = items.len;
+    var i = items.len;
+    while (i > entry) {
+        i -= 1;
+        if (items[i].dead) continue;
+        if (!items[i].cold) break;
+        cold_start = i;
+    }
+    if (cold_start >= items.len or cold_start <= entry) return NONE;
+
+    var cand = cold_start;
+    while (cand < items.len) {
+        if (items[cand].dead) {
+            cand += 1;
+            continue;
+        }
+        const prev = prevLive(items, cand) orelse {
+            cand += 1;
+            continue;
+        };
+        if (!isUnconditionalTerm(&items[prev])) {
+            cand += 1;
+            continue;
+        }
+        var next_min = cand;
+        for (landing_calls, landing_pads) |c, p| {
+            const c_cold = c >= cand;
+            const p_cold = p >= cand;
+            if (c_cold != p_cold) {
+                next_min = @max(next_min, @max(c, p) + 1);
+            } else if (c_cold and p == cand) {
+                // DWARF LSDA encodes pad == 0 as "no landing pad", so a cold pad cannot sit at split offset 0.
+                next_min = @max(next_min, p + 1);
+            }
+        }
+        if (next_min > cand) {
+            cand = next_min;
+            continue;
+        }
+        break;
+    }
+    if (cand >= items.len) return NONE;
+
+    var hot_to_cold: usize = 0;
+    var widening_bytes: usize = 0;
+    for (items[0..cand]) |it| {
+        if (it.dead or (it.kind != .jmp and it.kind != .jcc)) continue;
+        if (it.target_idx >= cand) {
+            hot_to_cold += 1;
+            widening_bytes += if (it.kind == .jcc) 4 else 3;
+        }
+    }
+    if (hot_to_cold == 0) return NONE;
+
+    var cold_min_bytes: usize = 0;
+    for (items[cand..]) |it| {
+        if (it.dead) continue;
+        cold_min_bytes += switch (it.kind) {
+            .jmp, .jcc => 2,
+            .normal, .opaque_run => it.len,
+        };
+    }
+    if (cold_min_bytes <= widening_bytes) return NONE;
+    return @intCast(cand);
+}
+
+fn layoutAndRelax(items: []Inst, tables: []DecodedTable, split_idx: u32) x86.CodegenError!LayoutSizes {
     var branch_count: usize = 0;
     for (items, 0..) |*it, i| {
         if (it.dead) continue;
         if (it.kind == .jmp or it.kind == .jcc) {
-            it.is_short = true;
+            const crosses_split = split_idx != NONE and ((i < split_idx) != (it.target_idx < split_idx));
+            it.is_short = !crosses_split;
             branch_count += 1;
-            if (it.target_idx <= i) items[it.target_idx].align16 = true;
+            // Align only hot loop headers; cold tails stay dense and 1-byte packed.
+            if (it.target_idx <= i and !crosses_split and (split_idx == NONE or it.target_idx < split_idx)) {
+                items[it.target_idx].align16 = true;
+            }
         }
     }
     // Widening is strictly monotone (`is_short: true -> false`), so at most `branch_count`
@@ -2301,6 +2503,50 @@ fn verifyRewritten(
             return error.WrongAllocation;
         }
     }
+    if (patches.split_cold) |split| {
+        if (split.offset != 0) {
+            const split_off = split.offset;
+            if (split_off >= exec.len or code_end != code.len or !boundaries[split_off]) return error.WrongAllocation;
+            var prev_term_ok = false;
+            var cross_count: usize = 0;
+            pos = 0;
+            while (pos < exec.len) {
+                if (ref_at[pos] != NONE and isThreadRef(patches.refs[ref_at[pos]])) {
+                    pos += image.thread_site;
+                    continue;
+                }
+                const s = decoder.decode(pos) orelse return error.WrongAllocation;
+                if (s.next == split_off) {
+                    prev_term_ok = switch (s.kind) {
+                        .ret, .trap, .jump, .jump_reg => true,
+                        else => false,
+                    };
+                }
+                if ((s.kind == .jump or s.kind == .cond) and ref_at[pos] == NONE) {
+                    const target: u32 = @intCast(s.target);
+                    if ((pos < split_off) != (target < split_off)) {
+                        const is_jmp32 = s.next - pos == 5 and exec[pos] == 0xe9;
+                        const is_jcc32 = s.next - pos == 6 and exec[pos] == 0x0f and (exec[pos + 1] & 0xf0) == 0x80;
+                        if (!is_jmp32 and !is_jcc32) return error.WrongAllocation;
+                        const want_disp: u32 = pos + (if (is_jmp32) @as(u32, 1) else 2);
+                        if (cross_count >= split.branches.items.len) return error.WrongAllocation;
+                        const br = split.branches.items[cross_count];
+                        if (br.disp_off != want_disp or br.target_off != target) return error.WrongAllocation;
+                        cross_count += 1;
+                    }
+                }
+                pos = s.next;
+            }
+            if (!prev_term_ok or cross_count != split.branches.items.len) return error.WrongAllocation;
+            for (patches.landings) |l| {
+                const in_hot = l.returns <= split_off and l.pad < split_off;
+                const in_cold = l.returns > split_off and l.pad > split_off;
+                if (!in_hot and !in_cold) return error.WrongAllocation;
+            }
+        } else if (split.branches.items.len != 0) {
+            return error.WrongAllocation;
+        }
+    }
     for (tables) |tbl| {
         const lea_off = live[tbl.lea_idx].new_off;
         if (lea_off + 7 > exec.len or !boundaries[lea_off]) return error.WrongAllocation;
@@ -2412,12 +2658,39 @@ pub fn optimize(
     try redundantCmpPass(scratch, items, landing_pads, tables, incoming);
     compactZeroMovPass(items);
     var outlined = reordered_code;
-    const live = try outlineColdBlocks(scratch, items, landing_calls, landing_pads, tables, incoming, &outlined);
+    var live = try outlineColdBlocks(scratch, items, landing_calls, landing_pads, tables, incoming, &outlined);
     // Run a final control-flow cleanup in case instruction deletion or outlining exposed a fallthrough jump.
     controlFlow(live, landing_pads, tables, incoming[0..live.len]);
+    if (patches.split_cold != null) {
+        live = try sinkDecoupledColdChunks(scratch, live, landing_calls, landing_pads, tables, &outlined);
+    }
 
-    const sizes = try layoutAndRelax(live, tables);
+    const split_idx = if (patches.split_cold != null)
+        findColdSplitIdx(live, landing_calls, landing_pads, tables)
+    else
+        NONE;
+    const sizes = try layoutAndRelax(live, tables, split_idx);
     try emitBytes(out_alloc, code, original, live, tables, sizes);
+    if (patches.split_cold) |split| {
+        split.offset = 0;
+        split.branches.clearRetainingCapacity();
+        if (split_idx != NONE) {
+            const split_off = live[split_idx].new_off;
+            assert(split_off > 0);
+            assert(split_off < sizes.code_total);
+            assert(sizes.code_total == sizes.total);
+            split.offset = split_off;
+            for (live, 0..) |it, i| {
+                if (it.dead or (it.kind != .jmp and it.kind != .jcc)) continue;
+                if ((i < split_idx) == (it.target_idx < split_idx)) continue;
+                assert(!it.is_short);
+                const disp_off = it.new_off + (if (it.kind == .jmp) @as(u32, 1) else 2);
+                const target_off = live[it.target_idx].new_off;
+                assert((disp_off < split_off) != (target_off < split_off));
+                try split.branches.append(out_alloc, .{ .disp_off = disp_off, .target_off = target_off });
+            }
+        }
+    }
 
     for (live) |it| {
         if (!it.dead and it.ref_idx != NONE) {
@@ -4469,5 +4742,130 @@ test "x86 peephole redundantCmpPass eliminates identical/swapped cmp and control
             try testing.expectEqual(@as(u64, 2), run(0));
             try testing.expectEqual(@as(u64, 1), run(7));
         }
+    }
+}
+
+test "x86 peephole cold-tail splitting forces rel32 across split, skips micro/jt tails, and sinks decoupled chunks" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Hot -> Cold `jcc` and Cold -> Hot rejoin `jmp` both widen to rel32 and record split_branches,
+    //    while hot-internal and cold-internal branches stay short rel8.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        // 0: test rdi, rdi; je cold_1; hot_rejoin: mov rax, rdi; add rax, 1; ret
+        try x86.enc.testReg64(&code, a, .rdi, .rdi);
+        const je_pos = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const hot_rejoin: u32 = @intCast(code.items.len);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.addImm64(&code, a, .rax, 1);
+        try x86.enc.ret(&code, a);
+        const cold_start: u32 = @intCast(code.items.len);
+        try image.patch(&code, je_pos + 6, cold_start);
+        // Cold multi-block tail: test rsi, rsi; jnz cold_2; mov edi, 10; jmp hot_rejoin; cold_2: mov eax, 99; ret
+        try x86.enc.testReg64(&code, a, .rsi, .rsi);
+        const jnz_pos = code.items.len;
+        try x86.enc.jccRel32(&code, a, .ne, 0);
+        try x86.enc.movImm32(&code, a, .rdi, 10);
+        const jmp_hot_pos = code.items.len;
+        try x86.enc.jmpRel32(&code, a, 0);
+        const cold_2: u32 = @intCast(code.items.len);
+        try image.patch(&code, jnz_pos + 6, cold_2);
+        try x86.enc.movImm32(&code, a, .rax, 99);
+        try x86.enc.ret(&code, a);
+        try image.patch(&code, jmp_hot_pos + 5, hot_rejoin);
+
+        const cold = [_]ColdBlock{.{ .start_off = cold_start, .end_off = @intCast(code.items.len) }};
+        var branches: ArrayListUnmanaged(image.SplitBranch) = .empty;
+        defer branches.deinit(a);
+        var split: ColdSplit = .{ .branches = &branches };
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .cold_blocks = &cold,
+            .split_cold = &split,
+        });
+        try testing.expect(split.offset > 0 and split.offset < code.items.len);
+        // Exactly 2 cross-split branches: Hot->Cold `je rel32` and Cold->Hot `jmp rel32`.
+        try testing.expectEqual(@as(usize, 2), branches.items.len);
+        try testing.expect(branches.items[0].disp_off < split.offset and branches.items[0].target_off >= split.offset);
+        try testing.expect(branches.items[1].disp_off >= split.offset and branches.items[1].target_off < split.offset);
+        // Cold-internal `jnz cold_2` stayed compact 2-byte `rel8` (`0x75`).
+        try testing.expect(mem.find(u8, code.items[split.offset..], "\x75") != null);
+    }
+
+    // 2. Micro 2-byte `ud2` cold tail (2 <= 4-byte jcc widening cost) MUST NOT split.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.testReg64(&code, a, .rdi, .rdi);
+        const je_pos = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.ret(&code, a);
+        const ud2_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, je_pos + 6, ud2_off);
+        try code.appendSlice(a, &.{ 0x0f, 0x0b }); // ud2
+
+        const cold = [_]ColdBlock{.{ .start_off = ud2_off, .end_off = @intCast(code.items.len) }};
+        var branches: ArrayListUnmanaged(image.SplitBranch) = .empty;
+        defer branches.deinit(a);
+        var split: ColdSplit = .{ .branches = &branches };
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .cold_blocks = &cold,
+            .split_cold = &split,
+        });
+        try testing.expectEqual(@as(u32, 0), split.offset);
+        try testing.expectEqual(@as(usize, 0), branches.items.len);
+    }
+
+    // 3. Hot-coupled landing pad placed after a decoupled cold panic block:
+    //    `sinkDecoupledColdChunks` moves the decoupled panic block past the landing pad so
+    //    the landing pad stays in Hot (valid LSDA) while the decoupled panic block splits to Cold.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.testReg64(&code, a, .rdi, .rdi);
+        const jz_panic = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const hot_call = code.items.len;
+        try code.appendSlice(a, &.{ 0xe8, 0, 0, 0, 0 }); // call hot_callee
+        const hot_call_ret: u32 = @intCast(code.items.len);
+        try x86.enc.ret(&code, a);
+        // Decoupled cold panic block (no landing pad) placed BEFORE the hot-call landing pad:
+        const panic_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, jz_panic + 6, panic_off);
+        try x86.enc.movImm32(&code, a, .rdi, 7);
+        const panic_call = code.items.len;
+        try code.appendSlice(a, &.{ 0xe8, 0, 0, 0, 0 }); // call panic_fn
+        try code.appendSlice(a, &.{ 0x0f, 0x0b }); // ud2
+        // Hot-coupled landing pad at the very end:
+        const pad_off: u32 = @intCast(code.items.len);
+        try x86.enc.movImm32(&code, a, .rax, 55);
+        try x86.enc.ret(&code, a);
+
+        var refs = [_]image.Relocation{
+            .{ .call = .{ .word_idx = @intCast(hot_call + 1), .callee = 1 } },
+            .{ .call = .{ .word_idx = @intCast(panic_call + 1), .callee = 2 } },
+        };
+        var landings = [_]common.Landing{
+            .{ .returns = hot_call_ret, .pad = pad_off, .catches = true },
+        };
+        const cold = [_]ColdBlock{.{ .start_off = panic_off, .end_off = @intCast(code.items.len) }};
+        var branches: ArrayListUnmanaged(image.SplitBranch) = .empty;
+        defer branches.deinit(a);
+        var split: ColdSplit = .{ .branches = &branches };
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .refs = &refs,
+            .landings = &landings,
+            .cold_blocks = &cold,
+            .split_cold = &split,
+        });
+        try testing.expect(split.offset > 0 and split.offset < code.items.len);
+        // Hot landing stays entirely inside `[0..split.offset)`, while decoupled panic call moved to `[split.offset..)`.
+        try testing.expect(landings[0].returns <= split.offset and landings[0].pad < split.offset);
+        try testing.expect(refs[1].call.word_idx >= split.offset);
+        try testing.expectEqual(@as(usize, 1), branches.items.len);
     }
 }
