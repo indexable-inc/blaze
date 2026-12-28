@@ -82,7 +82,10 @@ const LocalKey = struct {
 };
 
 const Solver = struct {
+    /// Holds one try.
     a: A,
+    /// Holds what the next try has to know.
+    keep: A,
     in: Inputs,
     decisions: *ArrayList(Decision),
     next: usize = 0,
@@ -248,7 +251,7 @@ const Solver = struct {
         if (reuse != null and s.in.lock.registry.count() == 0) return s.domain(reuse.?, host);
         const records = if (s.in.lock.allows(d.package)) try provider.records(d.package) else &.{};
         const idx = s.next;
-        if (idx == s.decisions.items.len) try s.decisions.append(s.a, .{});
+        if (idx == s.decisions.items.len) try s.decisions.append(s.keep, .{});
         const decision = &s.decisions.items[idx];
         var skip = decision.skip;
         var best: ?Record = null;
@@ -312,6 +315,12 @@ const Solver = struct {
         }
         const r = best orelse {
             if (reuse) |id| return s.domain(id, host);
+            if (s.in.lock.only) {
+                if (try s.in.lock.lost(d.package, req, records)) |pin| {
+                    const text = "{s} {s} needs {s} {s}, and this machine does not have the {s} that blaze.lock pins";
+                    return s.about(error.MissingIndex, text, .{ from.name, from.version, d.package, d.req, pin });
+                }
+            }
             for (selected.items) |prev| try s.conflict.append(s.a, prev.id);
             const chosen = try s.a.alloc(S, selected.items.len);
             for (selected.items, chosen) |prev, *text| text.* = s.nodes.items[prev.id].p.version;
@@ -455,7 +464,7 @@ const Solver = struct {
             for (decision.blamed, blamed[0..decision.blamed.len]) |before, *now| now.* = now.* or before;
             if (decision.more) {
                 decision.skip += 1;
-                decision.blamed = blamed[0..last];
+                decision.blamed = try s.keep.dupe(bool, blamed[0..last]);
                 s.decisions.shrinkRetainingCapacity(last + 1);
                 return true;
             }
@@ -466,11 +475,16 @@ const Solver = struct {
     }
 };
 
+const tries = 1 << 14;
+
 pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
     if (in.roots.len == 0) return error.EmptyWorkspace;
     var decisions: ArrayList(Decision) = .empty;
-    for (0..256) |_| {
-        var s: Solver = .{ .a = a, .in = in, .decisions = &decisions };
+    // There can be many tries, so each takes the memory of the one before. What the last one answers stays with `a`.
+    var one: std.heap.ArenaAllocator = .init(a);
+    for (0..tries) |_| {
+        _ = one.reset(.retain_capacity);
+        var s: Solver = .{ .a = one.allocator(), .keep = a, .in = in, .decisions = &decisions };
         // What stopped the last try is not what stops this one.
         if (in.clash) |to| to.* = "";
         return s.run(provider) catch |err| {
@@ -479,6 +493,9 @@ pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
             if (closed and try s.retry()) continue;
             return err;
         };
+    }
+    if (in.clash) |to| {
+        to.* = try fmt.allocPrint(a, "no answer in {d} tries, and there are more. The last one: {s}", .{ tries, to.* });
     }
     return error.ResolutionBudget;
 }
@@ -565,4 +582,29 @@ test "rust.package a conflict goes back to every choice that it depends on" {
         for (nodes[1..], got) |n, *text| text.* = try fmt.allocPrint(a, "{s} {s}", .{ n.pkg.name, n.pkg.version });
         try t.expectEqualStrings(case.want, try mem.join(a, ", ", got));
     }
+
+    // Every version of c and d needs one version of a or of b, and only the oldest a leaves one for both. So for each
+    // a that is newer, the search goes through every b with every c.
+    var all: ArrayList(m.Package) = .empty;
+    const count = 10;
+    for ([_]S{ "a", "b", "c", "d" }) |name| {
+        for (0..count) |i| {
+            const of_a = i % 2 == 0;
+            const wanted: S = if (of_a) "=1.0.0" else if (eq(name, "c")) "=1.1.0" else "=1.2.0";
+            const deps: []const m.Dep = if (name[0] < 'c') &.{} else try a.dupe(m.Dep, &.{if (of_a)
+                .{ .name = "a", .package = "a", .req = wanted }
+            else
+                .{ .name = "b", .package = "b", .req = wanted }});
+            const version = try fmt.allocPrint(a, "1.{d}.0", .{count - 1 - i});
+            try all.append(a, .{ .name = name, .version = version, .deps = deps });
+        }
+    }
+    const root: m.Package = .{ .name = "app", .version = "0.0.0", .resolver = 2, .deps = &.{
+        .{ .name = "a", .package = "a" },
+        .{ .name = "b", .package = "b" },
+        .{ .name = "c", .package = "c" },
+        .{ .name = "d", .package = "d" },
+    } };
+    const nodes = try resolve(a, Crates{ .a = a, .all = all.items }, .{ .roots = &.{root} });
+    try t.expectEqualStrings("1.0.0", nodes[1].pkg.version);
 }

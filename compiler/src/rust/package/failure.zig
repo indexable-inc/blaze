@@ -6,7 +6,7 @@ const http = std.http;
 /// Whether other versions than those at hand can have an answer.
 pub fn conflict(err: anyerror) bool {
     return switch (err) {
-        error.UnknownFeature, error.VersionConflict, error.LinksConflict => true,
+        error.UnknownFeature, error.VersionConflict, error.LinksConflict, error.ResolutionBudget => true,
         else => false,
     };
 }

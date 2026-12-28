@@ -560,14 +560,15 @@ pub const Provider = struct {
         const place = if (about) |dir| try graph.workspaceDir(p.a, c, dir) else root;
         var lock = try project_lock.preferences(p.a, c.io, place);
         return p.answer(roots, lock) catch |err| {
-            if (!lock.only or !failure.conflict(err)) return p.advise(err, root);
+            // As in the solver, a pin of another platform can be wrong for this one in any way.
+            if (!lock.only or failure.mayPass(err)) return p.advise(err, root);
             const why = c.clash;
             lock.only = false;
             const free = p.answer(roots, lock);
+            // Without the pins there is an answer, or a crate that they lack is not here yet.
+            const stale = if (free) |_| true else |own| failure.unfetched(own);
             // It can also name packages of other projects, whose crates this lock does not have.
-            if (about != null) return free;
-            // What fails without the pins too is the fault of the project, and not of its lock.
-            if (free) |_| {} else |own| if (!failure.mayPass(own)) return p.advise(own, root);
+            if (about != null or !stale) return free catch |own| p.advise(own, root);
             c.clash = try mem.join(p.a, "\n", &.{ why, try project_lock.stale(p.a, root) });
             return error.StaleProjectLock;
         };
@@ -575,7 +576,7 @@ pub const Provider = struct {
 
     /// Adds to what `err` is about that `blaze lock` can help, if it can.
     fn advise(p: *Provider, err: anyerror, root: S) anyerror {
-        if (err != error.VersionConflict and !failure.unfetched(err)) return err;
+        if (err != error.VersionConflict and err != error.ResolutionBudget and !failure.unfetched(err)) return err;
         p.c.clash = fmt.allocPrint(p.a, "{s}\nrun blaze lock {s}", .{ p.c.clash, root }) catch |full| return full;
         return err;
     }

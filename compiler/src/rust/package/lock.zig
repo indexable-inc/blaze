@@ -2,6 +2,8 @@
 //! package. Resolve that shorthand once. The index may contain newer versions.
 const std = @import("std");
 const manifest = @import("manifest.zig");
+const semver = @import("semver.zig");
+const Record = @import("index.zig").Record;
 const S = @import("model.zig").S;
 const A = std.mem.Allocator;
 const math = std.math;
@@ -116,6 +118,20 @@ pub const Lock = struct {
         return while (ids.next()) |id| {
             if (mem.eql(u8, id.name, name)) break true;
         } else false;
+    }
+
+    /// A version of `name` that is pinned and that `req` takes, but that `records` lack.
+    pub fn lost(self: *const Lock, name: S, req: semver.Req, records: []const Record) !?S {
+        var ids = self.registry.keyIterator();
+        pins: while (ids.next()) |id| {
+            if (!mem.eql(u8, id.name, name)) continue;
+            // A pin from Git has its source here.
+            const version = semver.Version.parse(id.version) catch continue;
+            if (!req.matches(version)) continue;
+            for (records) |r| if (mem.eql(u8, r.text, id.version)) continue :pins;
+            return id.version;
+        }
+        return null;
     }
 
     pub fn contains(self: *const Lock, name: S, version: S) bool {

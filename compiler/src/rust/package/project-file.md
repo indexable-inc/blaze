@@ -33,8 +33,9 @@ features. It fetches the crates of all of them.
   while a source is missing and cannot be fetched.
 - Any other build that has no answer is left out, and a note says which and why: the reason with the crate, then the
   targets, the machines and the kinds of build.
-- Before it leaves out a build that newer versions could help, it asks the registry for them. If the registry is out of
-  reach, it writes the lock without that build and says so.
+- It asks the registry for newer versions before it leaves out a build that they could help, and also if the lock has a
+  version that this machine does not know. If the registry is out of reach, it writes the lock from what is here and
+  says so.
 
 A build chooses among the pins alone and demands one for each crate that it uses. A version that is pinned for another
 platform and needs a crate that is not pinned for this one is passed over. So each build of the whole project that

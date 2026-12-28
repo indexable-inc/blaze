@@ -159,8 +159,9 @@ pub const Cache = struct {
     }
 
     fn checkoutDirs(c: *Cache, a: A) ![]const S {
-        const out = try a.alloc(S, c.checkouts.count());
-        var roots = c.checkouts.keyIterator();
+        const checkouts = &c.common().checkouts;
+        const out = try a.alloc(S, checkouts.count());
+        var roots = checkouts.keyIterator();
         for (out) |*to| to.* = roots.next().?.*;
         return out;
     }
