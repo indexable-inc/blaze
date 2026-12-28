@@ -5147,12 +5147,22 @@ const Lower = struct {
                 for (call_saves) |save| {
                     if (save.store and save.place.tag == .spill) {
                         assert(save.place.val + 8 <= @as(u32, @intCast(lowering.frame)));
-                        try enc.storeRsp64(
-                            machine_code,
-                            lowering.a,
-                            @fromBackingInt(@intCast(save.register)),
-                            @intCast(save.place.val),
-                        );
+                        if (save.register >= regalloc_check.FP) {
+                            try floats.storeXmmMem(
+                                lowering,
+                                @intCast(save.register - regalloc_check.FP),
+                                .rsp,
+                                @intCast(save.place.val),
+                                false,
+                            );
+                        } else {
+                            try enc.storeRsp64(
+                                machine_code,
+                                lowering.a,
+                                @fromBackingInt(@intCast(save.register)),
+                                @intCast(save.place.val),
+                            );
+                        }
                     }
                 }
                 try lowering.emitInst(
@@ -6470,6 +6480,92 @@ test "x86 keeps scalar f64 and f32 loops and chains in XMM registers on both ABI
                 const ys = [_]F{ 2.0, 0.5, -4.0, 1.25 };
                 try t.expectEqual(@as(F, -6.0), run_dot(&xs, &ys, xs.len));
                 try t.expectEqual(@as(F, 2.0 * 8.0 + 3.0 * 4.0 + 4.0 * 2.0 + 5.0), run_poly(2.0, 2.0, 3.0, 4.0, 5.0));
+            }
+        }
+    }
+}
+
+test "x86 keeps loop-invariant f64 and f32 values in XMM registers across calls via FP call-saves" {
+    const t = testing;
+    const a = t.allocator;
+    inline for (.{ f64, f32 }) |F| {
+        const ty: ssa.IrType = if (F == f64) .f64 else .f32;
+        var m = ssa.Module{};
+        defer m.deinit(a);
+
+        // Callee: adds 1.0 to its float parameter.
+        const callee_id = blk: {
+            var cb = try ssa.SsaBuilder.init(a, "bump", &.{ty}, ty);
+            defer cb.deinit();
+            cb.switchToBlock(try cb.createBlock());
+            const one_bits: u64 = if (F == f64) @bitCast(@as(f64, 1.0)) else @as(u32, @bitCast(@as(f32, 1.0)));
+            const one = try cb.constTyped(ty, one_bits);
+            try cb.ret(try cb.fadd(try cb.param(0), one));
+            break :blk try m.addFunction(a, try cb.finish());
+        };
+
+        // Loop with invariant `scale`, `offset`, and float constant `142.0` live across a post-loop call.
+        const fn_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "fp_loop_call", &.{ .ptr, .u64, ty, ty }, ty);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const header = try b.createBlock();
+            const body = try b.createBlock();
+            const exit = try b.createBlock();
+            b.switchToBlock(entry);
+            const ptr = try b.param(0);
+            const n = try b.param(1);
+            const scale = try b.param(2);
+            const offset = try b.param(3);
+            const zero = try b.constTyped(ty, 0);
+            const c142_bits: u64 = if (F == f64) @bitCast(@as(f64, 142.0)) else @as(u32, @bitCast(@as(f32, 142.0)));
+            const c142 = try b.constTyped(ty, c142_bits);
+            const c0 = try b.constU64(0);
+            const c1 = try b.constU64(1);
+            try b.declareVar(0, .u64);
+            try b.declareVar(1, ty);
+            try b.writeVar(0, entry, c0);
+            try b.writeVar(1, entry, zero);
+            try b.jump(header);
+            b.switchToBlock(header);
+            const idx = try b.readVar(0, header);
+            const acc = try b.readVar(1, header);
+            try b.branch(try b.cmp(.cmp_ult, idx, n), body, exit);
+            b.switchToBlock(body);
+            const elem_addr = try b.add(ptr, try b.shl(idx, try b.constU64(if (F == f64) 3 else 2)));
+            const raw = if (F == f64) try b.load64(elem_addr, 0) else try b.load32(elem_addr, 0);
+            const fv = try b.reinterpret(raw, ty);
+            const prod = try b.fmul(fv, scale);
+            const sum1 = try b.fadd(prod, offset);
+            const sum2 = try b.fadd(sum1, c142);
+            try b.writeVar(1, body, try b.fadd(acc, sum2));
+            try b.writeVar(0, body, try b.add(idx, c1));
+            try b.jump(header);
+            b.switchToBlock(exit);
+            const bumped = try b.call(callee_id, ty, &.{acc});
+            try b.ret(try b.fadd(try b.fadd(try b.fadd(bumped, scale), offset), c142));
+            for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try compileModule(a, &m, mode);
+            defer code.deinit(a);
+            // Only the one-time materialization of `c142` (plus at most one remat after call on SysV) may use
+            // movq/movd.
+            try t.expect((try countCrossBankMoves(code.functionBytes(fn_id))) <= 2);
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var arena = try @import("jit.zig").JitArena.load(a, &code);
+                defer arena.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try arena.getFn(*const fn ([*]const F, u64, F, F) callconv(abi) F, fn_id);
+                const xs = [_]F{ 2.0, 4.0, 6.0, 8.0 };
+                // Loop: sum((x * 0.5 + 1.25 + 142.0) for x in [2,4,6,8]) = 10 + 5 + 568 = 583.0
+                // Post-call: (583.0 + 1.0) + 0.5 + 1.25 + 142.0 = 727.75
+                try t.expectEqual(@as(F, 727.75), run(&xs, xs.len, 0.5, 1.25));
             }
         }
     }
