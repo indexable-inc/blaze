@@ -295,15 +295,78 @@ test "a loop carries a whole double even when the loads read bits" {
     }
 }
 
-/// The type of a field that is one word for `mem2reg`.
+test "a loop carries a 16-byte vector field in registers and writes it back on exit" {
+    const Case = enum { input, overlap };
+    for (std.enums.values(Case)) |case| {
+        const t = std.testing;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "vec_field", &.{ .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const given = try b.param(0);
+        b.insts.items(.rhs)[given] = @bitCast(ssa.Borrow{
+            .input = 0,
+            .exclusive = true,
+            .alignment = 16,
+            .bytes = 16,
+        });
+        const count = try b.param(1);
+        const one = try b.constU64(1);
+        const step = try b.v128(.vsplat64, one, NONE);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, count), body, exit);
+        b.switchToBlock(body);
+        const old = try b.load128(.u64x2, given, 0);
+        if (case == .overlap) _ = try b.load64(given, 8);
+        try b.store128(given, try b.v128(.vadd_u64x2, old, step), 0);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(given, 0));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        f.param_noalias_mask = 1;
+        const m: ssa.Module = .{};
+        try t.expectEqual(case == .input, try run(a, &f, &.{}, &m, a));
+        if (case != .input) continue;
+        try ssa.validateFunc(a, &f, null);
+        // Second run is idempotent.
+        try t.expect(!try run(a, &f, &.{}, &m, a));
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        for (f.insts.items(.op)[f.blocks.items[body].inst_start..f.blocks.items[body].inst_end]) |op| {
+            try t.expectEqual(0, op.accessWidth());
+        }
+        var interp = ssa.Interp.init(a, &m, .{});
+        const buf = try interp.allocate(16, 16);
+        try interp.store(.{ .slot = buf }, 0, 16, .{ .packet = .{ 10, 20 } });
+        const result = try interp.run(&f, &.{ .{ .slot = buf }, .{ .word = 5 } });
+        try t.expectEqual(@as(u64, 15), try result.bits());
+        try t.expectEqual([2]u64{ 15, 25 }, (try interp.load(.{ .slot = buf }, 0, 16)).packet);
+    }
+}
+
+/// The type of a field that is one word or one 16-byte vector for `mem2reg`.
 fn wordOf(f: *const ssa.Function, uses: []const Use) ?ssa.IrType {
     var word: ?ssa.IrType = null;
     var stored: ?ssa.IrType = null;
     for (uses) |use| {
         const x = f.insts.get(use.at);
         const ty = if (x.op.isStore()) f.insts.items(.ty)[x.rhs] else x.ty;
-        if (use.width > 8 or ty == .i1 or ty.isVector() or ty.isPair() or ty.byteWidth() != 8) return null;
-        if (ty.isFloat() and use.width != 8) return null;
+        if (use.width == 16) {
+            if (!ty.isVector() or ty.byteWidth() != 16) return null;
+        } else {
+            if (use.width > 8 or ty == .i1 or ty.isVector() or ty.isPair() or ty.byteWidth() != 8) return null;
+            if (ty.isFloat() and use.width != 8) return null;
+        }
         if (x.op.isStore()) {
             if (stored) |prior| if (!prior.sameRegister(ty)) return null;
             stored = ty;
@@ -444,7 +507,8 @@ fn rewrite(a: Allocator, l: *Loops) !void {
         const start = plan.code.items.len;
         if (at == top) {
             for (l.fields.items) |*field| {
-                field.own = try plan.emit(.{ .op = .stack_alloc, .ty = .ptr, .lhs = 8, .rhs = 8 });
+                const size: u32 = if (field.width == 16) 16 else 8;
+                field.own = try plan.emit(.{ .op = .stack_alloc, .ty = .ptr, .lhs = size, .rhs = size });
             }
         }
         while (next < l.moves.items.len and l.moves.items[next].at == at) : (next += 1) {

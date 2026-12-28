@@ -26,15 +26,26 @@ const Given = webs_.Given;
 const splits_check = @import("splits_check.zig");
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+const heap = std.heap;
+const assert = std.debug.assert;
+const math = std.math;
 
 /// For tests: a split stays though it costs more, so that random programs have many.
 pub threadlocal var always_in_test = false;
 
 /// Blocks times cuts of one function.
 const most_places = 1 << 22;
-const most_limits = 12;
+const most_limits = 16;
+const most_parts: u16 = 1024;
 /// Webs that give way for one.
-const most_victims = 8;
+const most_victims = 16;
+/// Deterministic cap on limit/mode evaluations per function to prevent quadratic search blowup.
+const most_steps: u32 = 4096;
+/// Deterministic caps for intra-block live-range splitting.
+const max_intra_insts: usize = 16384;
+const max_intra_splits: usize = 512;
+const max_intra_candidates: usize = 1024;
+const max_intra_steps: u32 = 32768;
 
 pub fn For(comptime Ra: type) type {
     return struct {
@@ -49,34 +60,100 @@ pub fn For(comptime Ra: type) type {
 
         /// `a` is an arena, and keeps all that is made here.
         pub fn run(a: Allocator, f: *const Function, mode: anytype, masks: ?[]const u32) !Result {
-            const plan = try a.create(Plan);
-            plan.* = try Plan.init(a, f, mode, masks, &.{});
+            return runWithFp(a, heap.smp_allocator, f, mode, masks, null);
+        }
+
+        pub fn runFp(
+            a: Allocator,
+            f: *const Function,
+            mode: anytype,
+            masks: ?[]const u32,
+            fp_masks: ?[]const u16,
+        ) !Result {
+            return runWithFp(a, heap.smp_allocator, f, mode, masks, fp_masks);
+        }
+
+        /// Runs block-level and intra-block splitting, allocating surviving results from `out`
+        /// and releasing all search/edit/verification scratch via `tmp_backing` between phases.
+        pub fn runWith(
+            out: Allocator,
+            tmp_backing: Allocator,
+            f: *const Function,
+            mode: anytype,
+            masks: ?[]const u32,
+        ) !Result {
+            return runWithFp(out, tmp_backing, f, mode, masks, null);
+        }
+
+        pub fn runWithFp(
+            out: Allocator,
+            tmp_backing: Allocator,
+            f: *const Function,
+            mode: anytype,
+            masks: ?[]const u32,
+            fp_masks: ?[]const u16,
+        ) !Result {
+            const plan = try out.create(Plan);
+            plan.* = try Plan.initWithFp(out, f, mode, masks, fp_masks, &.{});
             const whole: Result = .{ .plan = plan };
             if (mode != .native or !@import("../ir/opt.zig").passes.runs(.splits)) return whole;
-            // A parameter would be made again there.
-            if (f.blocks.items.len < 2 or f.predsOf(0).len != 0) return whole;
-            const used = plan.placing.used;
-            defer plan.placing.used = used;
-            var search = try Search.init(a, plan) orelse return whole;
-            for (search.waiting) |w| try search.fill(w);
-            for (search.waiting) |w| try search.take(w);
-            if (search.cuts.items.len == 0) return whole;
-            var edit: Edit = .{ .s = &search, .row = try a.alloc(u32, f.insts.len) };
-            const parted = try edit.make();
-            const now = try a.create(Plan);
-            now.* = try Plan.init(a, parted.func, mode, masks, parted.given);
-            plan.placing.used = used;
-            if (!(@import("builtin").is_test and always_in_test) and now.cost() >= plan.cost()) return whole;
-            try splits_check.prove(a, f, parted.func, parted.map);
-            return .{ .plan = now, .map = parted.map };
+            var best_plan: *const Plan = plan;
+            var best_map: []const Id = &.{};
+            // Block-level splitting requires multiple blocks and an entry without predecessors.
+            if (f.blocks.items.len >= 2 and f.predsOf(0).len == 0) {
+                var search_arena = heap.ArenaAllocator.init(tmp_backing);
+                defer search_arena.deinit();
+                const tmp = search_arena.allocator();
+                const used = plan.placing.used;
+                defer plan.placing.used = used;
+                if (try Search.init(tmp, plan)) |init_search| {
+                    var search = init_search;
+                    for (search.waiting) |w| try search.fill(w);
+                    for (search.waiting) |w| try search.take(w);
+                    if (search.cuts.items.len != 0) {
+                        var edit: Edit = .{ .s = &search, .row = try tmp.alloc(u32, f.insts.len) };
+                        const parted = try edit.make(out);
+                        const now = try out.create(Plan);
+                        now.* = try Plan.initWithFp(out, parted.func, mode, masks, fp_masks, parted.given);
+                        plan.placing.used = used;
+                        if ((@import("builtin").is_test and always_in_test) or now.cost() < plan.cost()) {
+                            try splits_check.prove(tmp, f, parted.func, parted.map);
+                            best_plan = now;
+                            best_map = parted.map;
+                        }
+                    }
+                }
+            }
+            if (best_plan.placing.slots.items.len != 0 and best_plan.func.insts.len <= max_intra_insts) {
+                var intra_arena = heap.ArenaAllocator.init(tmp_backing);
+                defer intra_arena.deinit();
+                const tmp = intra_arena.allocator();
+                if (try Intra.run(out, tmp, best_plan, mode, masks, fp_masks)) |intra| {
+                    const final_map = if (best_map.len == 0) intra.map else blk: {
+                        assert(best_map.len == f.insts.len);
+                        const composed = try out.alloc(Id, f.insts.len);
+                        for (composed, best_map) |*dst, mid| {
+                            assert(mid < intra.map.len);
+                            dst.* = intra.map[mid];
+                        }
+                        break :blk composed;
+                    };
+                    try splits_check.prove(tmp, f, intra.plan.func, final_map);
+                    return .{ .plan = intra.plan, .map = final_map };
+                }
+            }
+            return .{ .plan = best_plan, .map = best_map };
         }
 
         /// Side 0 of a cut is memory, side `k` is the register `registers[k - 1]`.
         const Cut = struct {
             web: Id,
             /// For each block.
-            side: []const u16,
+            side: []u16,
             registers: []const u5,
+            /// Active register spans of a single-register victim cut, with reusable buffer capacity.
+            active: []Span = &.{},
+            active_cap: usize = 0,
         };
 
         /// What a web does in the blocks where it lives.
@@ -92,6 +169,8 @@ pub fn For(comptime Ra: type) type {
                 often: u64,
                 /// Of the value that goes this way.
                 home: u32,
+                /// Whether `to` defines a coalesced `.phi` in this web (always needs a store on reg -> mem).
+                phi: bool,
             };
         };
 
@@ -114,7 +193,14 @@ pub fn For(comptime Ra: type) type {
             // While one web is looked at, by block.
             place: []u32,
             side: []u16,
+            best_side: []u16,
             work: []u32,
+            /// Reusable scratch buffers for candidate evaluation.
+            stolen: []u64,
+            span_buf: ArrayList(Span) = .empty,
+            extra: ArrayList(Span) = .empty,
+            merged_buf: ArrayList(Span) = .empty,
+            steps: u32 = 0,
 
             const Read = struct { block: u32, often: u32, next: u32 };
 
@@ -160,7 +246,9 @@ pub fn For(comptime Ra: type) type {
                     .lives = try a.alloc(?*const Life, n),
                     .place = try a.alloc(u32, f.blocks.items.len),
                     .side = try a.alloc(u16, f.blocks.items.len),
+                    .best_side = try a.alloc(u16, f.blocks.items.len),
                     .work = try a.alloc(u32, f.blocks.items.len),
+                    .stolen = try a.alloc(u64, plan.placing.chunks),
                 };
                 @memset(self.of, NONE);
                 @memset(self.lives, null);
@@ -202,11 +290,15 @@ pub fn For(comptime Ra: type) type {
             }
 
             /// Whether `w` holds nothing but words that a copy can move.
+            /// Parameters whose SSA instruction sits outside block 0 are live from entry, so exclude
+            /// them from block-granular splitting to keep SSA dominance intact.
             fn words(s: *const Search, w: Id) bool {
                 const ops = s.f.insts.items(.op);
                 const tys = s.f.insts.items(.ty);
+                const home = s.plan.alive.home;
                 for (s.webOf(w)) |v| {
                     if (!tys[v].isIntOrPtr() or ops[v] == .const_u64) return false;
+                    if (ops[v] == .param and home[v] != 0) return false;
                 }
                 return (s.cuts.items.len + 1) * s.f.blocks.items.len <= most_places;
             }
@@ -225,7 +317,7 @@ pub fn For(comptime Ra: type) type {
                         const i = from + @ctz(bits) / 2;
                         const b = alive.home[@min(i, alive.home.len - 1)];
                         const end = f.blocks.items[b].inst_end - from;
-                        bits = if (end >= 32) 0 else bits & @as(u64, std.math.maxInt(u64)) << @intCast(2 * end);
+                        bits = if (end >= 32) 0 else bits & @as(u64, math.maxInt(u64)) << @intCast(2 * end);
                         if (s.place[b] != NONE) continue;
                         s.place[b] = @intCast(blocks.items.len);
                         try blocks.append(s.a, b);
@@ -256,6 +348,7 @@ pub fn For(comptime Ra: type) type {
                     const v = for (s.webOf(w)) |v| {
                         if (alive_.holds(alive.of(v), start)) break v;
                     } else unreachable;
+                    const is_phi = f.insts.items(.op)[v] == .phi and alive.home[v] == b;
                     for (f.predsOf(b)) |p| {
                         if (s.place[p] == NONE or
                             !alive_.holds(spans, alive_.reads(f.blocks.items[p].inst_end - 1) + 1))
@@ -267,6 +360,7 @@ pub fn For(comptime Ra: type) type {
                             .to = b,
                             .often = @min(often[p], often[b]),
                             .home = alive.home[v],
+                            .phi = is_phi,
                         });
                     }
                 }
@@ -277,16 +371,46 @@ pub fn For(comptime Ra: type) type {
                 return life;
             }
 
+            /// Whether `w` crosses at least one clobbering call in block `b`.
+            fn crossesCallIn(s: *const Search, w: Id, b: u32) bool {
+                const p = &s.plan.placing;
+                const block = s.f.blocks.items[b];
+                const first_chunk = block.inst_start / 32;
+                const last_chunk = (block.inst_end - 1) / 32;
+                const start = p.first_call[first_chunk];
+                const stop = p.first_call[last_chunk + 1];
+                if (start == stop) return false;
+                const spans = p.webs.web[w].spans;
+                for (p.calls[start..stop]) |c| {
+                    if (c.at < block.inst_start or c.at >= block.inst_end or c.lost == 0) continue;
+                    if (p.webs.find(c.at) == w) continue;
+                    const before = alive_.reads(c.at);
+                    if (alive_.holds(spans, before) and alive_.holds(spans, before + 2)) return true;
+                }
+                return false;
+            }
+
             /// Leaves in `side` a number for each part of the life of `w` that hangs together and runs at least as
             /// often as `limit`. A landing pad goes with its call, as nothing can stand on the way into it.
-            fn parts(s: *Search, life: *const Life, limit: u32) !u16 {
+            /// When `skip_calls` is set, blocks where `w` crosses a clobbering call stay in memory so call-free
+            /// regions can use caller-saved registers without call-save traffic.
+            fn parts(s: *Search, w: Id, life: *const Life, limit: u32, skip_calls: bool) !u16 {
                 const f = s.f;
                 var count: u16 = 0;
-                const unseen = std.math.maxInt(u16);
-                for (life.blocks) |b| s.side[b] = if (s.plan.often[s.callOf(b)] >= limit) unseen else 0;
+                const unseen = math.maxInt(u16);
+                for (life.blocks) |b| {
+                    const host = s.callOf(b);
+                    const keep = s.plan.often[host] >= limit and (!skip_calls or !s.crossesCallIn(w, host));
+                    s.side[b] = if (keep) unseen else 0;
+                }
                 for (life.blocks) |b| {
                     if (s.side[b] != unseen) continue;
-                    if (count == unseen - 1) return count;
+                    if (count == most_parts) {
+                        for (life.blocks) |rem| {
+                            if (s.side[rem] == unseen) s.side[rem] = 0;
+                        }
+                        break;
+                    }
                     count += 1;
                     var len: usize = 1;
                     s.work[0] = b;
@@ -304,6 +428,7 @@ pub fn For(comptime Ra: type) type {
                         }
                     }
                 }
+                for (life.blocks) |b| assert(s.side[b] <= count);
                 return count;
             }
 
@@ -320,8 +445,9 @@ pub fn For(comptime Ra: type) type {
             }
 
             /// What each side saves against memory.
-            fn gains(s: *Search, life: *const Life, count: u16) ![]i64 {
-                const sums = try s.a.alloc(i64, count + 1);
+            fn gains(s: *const Search, life: *const Life, count: u16, buf: *[most_parts + 1]i64) []i64 {
+                assert(count <= most_parts);
+                const sums = buf[0 .. count + 1];
                 @memset(sums, 0);
                 for (life.blocks, life.inside) |b, cost| sums[s.side[b]] += @intCast(cost);
                 for (life.edges) |e| {
@@ -329,10 +455,10 @@ pub fn For(comptime Ra: type) type {
                     const to = s.side[e.to];
                     if (from == to) continue;
                     // Both ends are of one side if both are registers.
-                    std.debug.assert(from == 0 or to == 0);
+                    assert(from == 0 or to == 0);
                     if (to != 0) {
                         sums[to] -= @intCast(e.often);
-                    } else if (s.side[e.home] != 0) {
+                    } else if (e.phi or s.side[e.home] != 0) {
                         sums[from] -= @intCast(e.often);
                     }
                 }
@@ -340,10 +466,12 @@ pub fn For(comptime Ra: type) type {
             }
 
             /// The moments of `w` on `side`, and those at which the ways out of it store.
+            /// Returns a slice backed by reusable scratch buffers; callers that persist it must dupe.
             fn spansOf(s: *Search, w: Id, life: *const Life, side: u16) ![]const Span {
+                assert(side != 0);
                 const f = s.f;
                 const home = s.plan.alive.home;
-                var list: ArrayList(Span) = .empty;
+                s.span_buf.items.len = 0;
                 for (s.plan.placing.webs.web[w].spans) |span| {
                     var bits = span.bits;
                     var kept: u64 = 0;
@@ -351,20 +479,60 @@ pub fn For(comptime Ra: type) type {
                         const i = 32 * @as(usize, span.chunk) + @ctz(bits) / 2;
                         if (s.side[home[@min(i, home.len - 1)]] == side) kept |= bits & (~bits + 1);
                     }
-                    if (kept != 0) try list.append(s.a, .{ .chunk = span.chunk, .bits = kept });
+                    if (kept != 0) try s.span_buf.append(s.a, .{ .chunk = span.chunk, .bits = kept });
                 }
+                s.extra.items.len = 0;
                 for (life.edges) |e| {
-                    if (s.side[e.from] != side or s.side[e.to] == side or f.predsOf(e.to).len != 1) continue;
-                    for (f.blocks.items[e.to].inst_start..f.bodyOf(e.to) + 1) |i| {
-                        const one = [1]Span{.{
+                    if (s.side[e.from] != side or
+                        s.side[e.to] == side or
+                        e.phi or
+                        s.side[e.home] == 0 or
+                        f.predsOf(e.to).len != 1)
+                    {
+                        continue;
+                    }
+                    for (f.blocks.items[e.to].inst_start..f.bodyOf(e.to)) |i| {
+                        try s.extra.append(s.a, .{
                             .chunk = @intCast(i / 32),
                             .bits = @as(u64, 3) << @intCast(2 * (i % 32)),
-                        }};
-                        const more = try alive_.join(s.a, list.items, &one);
-                        list = .fromOwnedSlice(@constCast(more));
+                        });
                     }
                 }
-                return list.items;
+                if (s.extra.items.len == 0) return s.span_buf.items;
+                mem.sort(Span, s.extra.items, {}, struct {
+                    fn before(_: void, x: Span, y: Span) bool {
+                        return x.chunk < y.chunk;
+                    }
+                }.before);
+                var merged: usize = 0;
+                for (s.extra.items) |sp| {
+                    if (merged > 0 and s.extra.items[merged - 1].chunk == sp.chunk) {
+                        s.extra.items[merged - 1].bits |= sp.bits;
+                    } else {
+                        s.extra.items[merged] = sp;
+                        merged += 1;
+                    }
+                }
+                const x = s.span_buf.items;
+                const y = s.extra.items[0..merged];
+                s.merged_buf.items.len = 0;
+                try s.merged_buf.ensureTotalCapacity(s.a, x.len + y.len);
+                var i: usize = 0;
+                var k: usize = 0;
+                while (i < x.len or k < y.len) {
+                    if (k == y.len or (i < x.len and x[i].chunk < y[k].chunk)) {
+                        s.merged_buf.appendAssumeCapacity(x[i]);
+                        i += 1;
+                    } else if (i == x.len or y[k].chunk < x[i].chunk) {
+                        s.merged_buf.appendAssumeCapacity(y[k]);
+                        k += 1;
+                    } else {
+                        s.merged_buf.appendAssumeCapacity(.{ .chunk = x[i].chunk, .bits = x[i].bits | y[k].bits });
+                        i += 1;
+                        k += 1;
+                    }
+                }
+                return s.merged_buf.items;
             }
 
             /// Different numbers of runs of the blocks that read or write, the highest first.
@@ -394,19 +562,20 @@ pub fn For(comptime Ra: type) type {
                 return if (loc.tag == .reg) loc.val else NONE;
             }
 
-            /// For each register, how often `w` is moved to or from another one on side `k` if it is in that one. In
-            /// memory each of these is a load or a store.
-            fn moves(s: *const Search, w: Id, k: u16) [Ra.MAX_REGS]i64 {
+            /// For each register, how often `w` is moved to or from another one on side `k` if it is in that one.
+            /// When `v_cut` is non-null, restrict to blocks where `w` is still register-resident in `v_cut`.
+            fn moves(s: *const Search, w: Id, k: u16, v_cut: ?*const Cut) [Ra.MAX_REGS]i64 {
                 const p = &s.plan.placing;
                 var saved: [Ra.MAX_REGS]i64 = @splat(0);
                 var all: i64 = 0;
                 for (p.wishes[p.first_wish[w]..p.first_wish[w + 1]]) |x| {
                     if (s.side[x.at] != k) continue;
+                    if (v_cut) |cut| if (cut.side[x.at] == 0) continue;
                     const r = if (x.other >= webs_.Wish.fixed)
                         x.other - webs_.Wish.fixed
                     else
                         s.registerOf(x.other, x.other_at);
-                    if (r == NONE) continue;
+                    if (r >= Ra.MAX_REGS) continue;
                     const often: i64 = @min(s.plan.often[x.at], s.plan.often[x.other_at]);
                     all += often;
                     saved[r] += often;
@@ -417,15 +586,17 @@ pub fn For(comptime Ra: type) type {
 
             const Offer = struct { net: i64, register: u5 };
 
-            /// The register that is free for `spans` and costs least.
+            /// The register that is free for `spans` and costs least (2x weight for memory vs 1x for reg-reg moves,
+            /// matching `Plan.cost()`).
             fn offer(s: *const Search, w: Id, k: u16, spans: []const Span, gain: i64) ?Offer {
                 const p = &s.plan.placing;
                 const costs = p.prices(w, spans);
-                const moved = s.moves(w, k);
+                const moved = s.moves(w, k, null);
                 var best: ?Offer = null;
                 for ([_][]const u5{ p.pool, p.kept }) |pool| {
                     for (pool) |r| {
-                        const net = gain - costs[r] - moved[r];
+                        if (costs[r] >= gain) continue;
+                        const net = 2 * (gain - costs[r]) - moved[r];
                         if (net <= (if (best) |b| b.net else 0) or !p.free(r, spans)) continue;
                         best = .{ .net = net, .register = r };
                     }
@@ -435,116 +606,198 @@ pub fn For(comptime Ra: type) type {
 
             /// Puts `w` into registers that nobody has, where that saves something.
             fn fill(s: *Search, w: Id) !void {
-                if (!s.words(w)) return;
+                if (s.steps >= most_steps or !s.words(w)) return;
                 const life = try s.lifeOf(w);
+                var calls = s.plan.placing.crossed(w);
+                const has_calls = calls.next() != null;
                 var buffer: [most_limits]u32 = undefined;
-                var best: ?Cut = null;
+                const limits = s.limitsOf(life, &buffer);
+                var sums_buf: [most_parts + 1]i64 = undefined;
+                var best_regs: [most_parts]u5 = undefined;
+                var best_regs_len: u16 = 0;
                 var most: i64 = 0;
-                for (s.limitsOf(life, &buffer)) |limit| {
-                    defer s.clear(life);
-                    const count = try s.parts(life, limit);
-                    const sums = try s.gains(life, count);
-                    const registers = try s.a.alloc(u5, count);
-                    const drop = try s.a.alloc(bool, count + 1);
-                    @memset(drop, true);
-                    var net: i64 = 0;
-                    for (1..count + 1) |k| {
-                        if (sums[k] <= 0) continue;
-                        const x = s.offer(w, @intCast(k), try s.spansOf(w, life, @intCast(k)), sums[k]) orelse continue;
-                        registers[k - 1] = x.register;
-                        drop[k] = false;
-                        net += x.net;
-                    }
-                    if (net <= most) continue;
-                    most = net;
-                    for (life.blocks) |b| {
-                        if (drop[s.side[b]]) {
-                            s.side[b] = 0;
+                for ([_]bool{ false, true }) |skip_calls| {
+                    if (skip_calls and !has_calls) continue;
+                    for (limits) |limit| {
+                        if (s.steps >= most_steps) break;
+                        s.steps += 1;
+                        defer s.clear(life);
+                        const count = try s.parts(w, life, limit, skip_calls);
+                        const sums = s.gains(life, count, &sums_buf);
+                        var registers: [most_parts]u5 = undefined;
+                        var drop: [most_parts + 1]bool = @splat(true);
+                        var net: i64 = 0;
+                        for (1..count + 1) |k| {
+                            if (sums[k] <= 0) continue;
+                            if (s.steps >= most_steps) break;
+                            s.steps += 1;
+                            const x = s.offer(w, @intCast(k), try s.spansOf(w, life, @intCast(k)), sums[k]) orelse
+                                continue;
+                            registers[k - 1] = x.register;
+                            drop[k] = false;
+                            net += x.net;
                         }
+                        if (net <= most) continue;
+                        most = net;
+                        // Compact accepted components so `commit()` only scans kept sides.
+                        var remap: [most_parts + 1]u16 = undefined;
+                        remap[0] = 0;
+                        var kept_count: u16 = 0;
+                        for (1..count + 1) |k| {
+                            if (drop[k]) {
+                                remap[k] = 0;
+                            } else {
+                                best_regs[kept_count] = registers[k - 1];
+                                kept_count += 1;
+                                remap[k] = kept_count;
+                            }
+                        }
+                        assert(kept_count > 0);
+                        best_regs_len = kept_count;
+                        for (life.blocks) |b| s.side[b] = remap[s.side[b]];
+                        @memcpy(s.best_side, s.side);
                     }
-                    best = .{ .web = w, .side = try s.a.dupe(u16, s.side), .registers = registers };
                 }
-                const cut = best orelse return;
-                try s.commit(cut);
+                if (best_regs_len == 0) return;
+                try s.commit(.{
+                    .web = w,
+                    .side = try s.a.dupe(u16, s.best_side),
+                    .registers = try s.a.dupe(u5, best_regs[0..best_regs_len]),
+                });
             }
 
             fn commit(s: *Search, cut: Cut) !void {
+                assert(s.of[cut.web] == NONE);
+                assert((s.cuts.items.len + 1) * s.f.blocks.items.len <= most_places);
                 const life = try s.lifeOf(cut.web);
                 const p = &s.plan.placing;
                 @memcpy(s.side, cut.side);
                 defer @memset(s.side, 0);
+                var stored = cut;
                 for (cut.registers, 1..) |r, k| {
                     const spans = try s.spansOf(cut.web, life, @intCast(k));
                     if (spans.len == 0) continue;
+                    if (cut.registers.len == 1) {
+                        stored.active = try s.a.dupe(Span, spans);
+                        stored.active_cap = stored.active.len;
+                    }
                     p.used |= @as(u32, 1) << r;
                     for (spans) |x| p.taken[@as(usize, r) * p.chunks + x.chunk] |= x.bits;
                 }
                 s.of[cut.web] = @intCast(s.cuts.items.len);
-                try s.cuts.append(s.a, cut);
+                try s.cuts.append(s.a, stored);
             }
 
             /// Takes a register from others for the part of `w` that wins most.
             fn take(s: *Search, w: Id) !void {
-                if (s.of[w] != NONE or !s.words(w)) return;
+                if (s.steps >= most_steps or s.of[w] != NONE or !s.words(w)) return;
                 const life = try s.lifeOf(w);
+                var calls = s.plan.placing.crossed(w);
+                const has_calls = calls.next() != null;
                 var buffer: [most_limits]u32 = undefined;
+                const limits = s.limitsOf(life, &buffer);
+                var sums_buf: [most_parts + 1]i64 = undefined;
                 var best: ?Theft = null;
-                for (s.limitsOf(life, &buffer)) |limit| {
-                    defer s.clear(life);
-                    const count = try s.parts(life, limit);
-                    const sums = try s.gains(life, count);
-                    for (sums[1..], 1..) |gain, k| {
-                        const net = if (best) |b| b.net else 0;
-                        if (gain <= net) continue;
-                        const found = try s.theft(w, life, @intCast(k), gain, net) orelse continue;
-                        best = found;
+                for ([_]bool{ false, true }) |skip_calls| {
+                    if (skip_calls and !has_calls) continue;
+                    for (limits) |limit| {
+                        if (s.steps >= most_steps) break;
+                        s.steps += 1;
+                        defer s.clear(life);
+                        const count = try s.parts(w, life, limit, skip_calls);
+                        const sums = s.gains(life, count, &sums_buf);
+                        for (sums[1..], 1..) |gain, k| {
+                            if (gain <= 0) continue;
+                            if (s.steps >= most_steps) break;
+                            s.steps += 1;
+                            const net = if (best) |b| b.net else 0;
+                            const found = try s.theft(w, life, @intCast(k), gain, net) orelse continue;
+                            best = found;
+                        }
                     }
                 }
                 const x = best orelse return;
                 const p = &s.plan.placing;
+                assert(p.allowed(x.register));
                 for (x.victims[0..x.count]) |v| {
                     const theirs = try s.lifeOf(v);
-                    const side = try s.a.alloc(u16, s.f.blocks.items.len);
-                    @memset(side, 0);
-                    for (theirs.blocks) |b| side[b] = @intFromBool(x.side[b] == 0);
-                    for (p.webs.web[v].spans) |span| {
-                        p.taken[@as(usize, x.register) * p.chunks + span.chunk] &= ~span.bits;
+                    if (s.of[v] != NONE) {
+                        const cut = &s.cuts.items[s.of[v]];
+                        assert(cut.registers.len == 1);
+                        assert(cut.registers[0] == x.register);
+                        for (cut.active) |span| {
+                            p.taken[@as(usize, x.register) * p.chunks + span.chunk] &= ~span.bits;
+                        }
+                        for (theirs.blocks) |b| {
+                            if (s.best_side[b] != 0) cut.side[b] = 0;
+                        }
+                        @memcpy(s.side, cut.side);
+                        defer @memset(s.side, 0);
+                        const spans = try s.spansOf(v, theirs, 1);
+                        if (spans.len <= cut.active_cap) {
+                            const buf = cut.active.ptr[0..spans.len];
+                            @memcpy(buf, spans);
+                            cut.active = buf;
+                        } else {
+                            cut.active = try s.a.dupe(Span, spans);
+                            cut.active_cap = cut.active.len;
+                        }
+                        for (cut.active) |span| p.taken[@as(usize, x.register) * p.chunks + span.chunk] |= span.bits;
+                    } else {
+                        const side = try s.a.alloc(u16, s.f.blocks.items.len);
+                        @memset(side, 0);
+                        for (theirs.blocks) |b| side[b] = @intFromBool(s.best_side[b] == 0);
+                        for (p.webs.web[v].spans) |span| {
+                            p.taken[@as(usize, x.register) * p.chunks + span.chunk] &= ~span.bits;
+                        }
+                        try s.commit(.{ .web = v, .side = side, .registers = try s.a.dupe(u5, &.{x.register}) });
                     }
-                    try s.commit(.{ .web = v, .side = side, .registers = try s.a.dupe(u5, &.{x.register}) });
                 }
-                try s.commit(.{ .web = w, .side = x.side, .registers = try s.a.dupe(u5, &.{x.register}) });
+                try s.commit(.{
+                    .web = w,
+                    .side = try s.a.dupe(u16, s.best_side),
+                    .registers = try s.a.dupe(u5, &.{x.register}),
+                });
             }
 
-            const Theft = struct { net: i64, register: u5, side: []const u16, victims: [most_victims]Id, count: usize };
+            const Theft = struct { net: i64, register: u5, victims: [most_victims]Id, count: usize };
 
             fn theft(s: *Search, w: Id, life: *const Life, k: u16, gain: i64, least: i64) !?Theft {
                 const p = &s.plan.placing;
                 const spans = try s.spansOf(w, life, k);
                 const costs = p.prices(w, spans);
-                const moved = s.moves(w, k);
+                const moved = s.moves(w, k, null);
                 var best: ?Theft = null;
                 for ([_][]const u5{ p.pool, p.kept }) |pool| {
                     for (pool) |r| {
+                        if (!p.allowed(r) or costs[r] >= Ra.Placing.never) continue;
                         const bound = if (best) |b| b.net else least;
                         var x: Theft = .{
-                            .net = gain - costs[r] - moved[r],
+                            .net = 2 * (gain - costs[r]) - moved[r],
                             .register = r,
-                            .side = &.{},
                             .victims = undefined,
                             .count = 0,
                         };
-                        if (x.net <= bound) continue;
-                        const stolen = try s.a.alloc(u64, spans.len);
+                        var new_cuts: usize = 1;
+                        const stolen = s.stolen[0..spans.len];
                         for (spans, stolen) |span, *left| {
                             left.* = span.bits & p.taken[@as(usize, r) * p.chunks + span.chunk];
                         }
                         for (p.where, 0..) |loc, v| {
                             if (loc.tag != .reg or loc.val != r or p.webs.of[v] != v) continue;
-                            const theirs = p.webs.web[v].spans;
+                            const theirs = if (s.of[v] != NONE) blk: {
+                                const cut = &s.cuts.items[s.of[v]];
+                                if (cut.registers.len != 1 or cut.registers[0] != r) continue;
+                                break :blk cut.active;
+                            } else p.webs.web[v].spans;
                             if (!alive_.meet(theirs, spans)) continue;
-                            if (s.of[v] != NONE or x.count == most_victims or !s.words(@intCast(v))) break;
+                            if (x.count == most_victims or !s.words(@intCast(v))) break;
+                            if (s.of[v] == NONE) {
+                                new_cuts += 1;
+                                if ((s.cuts.items.len + new_cuts) * s.f.blocks.items.len > most_places) break;
+                            }
+                            if (try s.conflict(w, @intCast(v), theirs, spans, k)) break;
                             x.net -= try s.loss(@intCast(v), k, r);
-                            if (x.net <= bound) break;
                             x.victims[x.count] = @intCast(v);
                             x.count += 1;
                             var at: usize = 0;
@@ -554,70 +807,114 @@ pub fn For(comptime Ra: type) type {
                             }
                         } else {
                             // What is still there is a piece of a web that was cut, or lies where this one only stores.
-                            for (stolen) |left| {
-                                if (left != 0) break;
-                            } else best = x;
+                            if (x.net > bound) {
+                                for (stolen) |left| {
+                                    if (left != 0) break;
+                                } else best = x;
+                            }
                         }
                     }
                 }
-                if (best) |*b| {
-                    const side = try s.a.alloc(u16, s.side.len);
-                    for (side, s.side) |*to, from| to.* = @intFromBool(from == k);
-                    b.side = side;
-                    for (b.victims[0..b.count]) |v| {
-                        if (s.outside(v, spans, k)) return null;
-                    }
+                if (best != null) {
+                    for (s.best_side, s.side) |*to, from| to.* = @intFromBool(from == k);
                 }
                 return best;
             }
 
-            /// Whether `v` lives at some moment of `spans` that is not in the blocks of side `k`.
-            fn outside(s: *const Search, v: Id, spans: []const Span, k: u16) bool {
+            fn definesHeader(s: *const Search, web: Id, b: u32) bool {
+                const webs = s.plan.placing.webs;
+                for (s.f.blocks.items[b].inst_start + 1..s.f.bodyOf(b)) |i| {
+                    if (webs.find(@intCast(i)) == web) return true;
+                }
+                return false;
+            }
+
+            /// Whether evicting `v` from side `k` conflicts with `w` at a single-predecessor transition block.
+            /// On exit from side `k`, `Edit.build` places `w`'s store before `v`'s reload; on entry into side `k`,
+            /// `v`'s store precedes `w`'s reload. Only a header definition (`.phi`/`.caught`) or a live-in mismatch
+            /// violates that ordering.
+            fn conflict(s: *Search, w: Id, v: Id, v_active: []const Span, spans: []const Span, k: u16) !bool {
+                const f = s.f;
                 const home = s.plan.alive.home;
+                const v_spans = s.plan.placing.webs.web[v].spans;
+                const v_cut: ?*const Cut = if (s.of[v] != NONE) &s.cuts.items[s.of[v]] else null;
                 for (spans) |span| {
                     var bits = span.bits;
                     while (bits != 0) : (bits &= bits - 1) {
                         const i = 32 * @as(usize, span.chunk) + @ctz(bits) / 2;
-                        if (s.side[home[@min(i, home.len - 1)]] == k) continue;
-                        if (alive_.holds(s.plan.placing.webs.web[v].spans, 64 * span.chunk + @ctz(bits))) return true;
+                        const b = home[@min(i, home.len - 1)];
+                        if (s.side[b] == k) continue;
+                        if (!alive_.holds(v_active, 64 * span.chunk + @ctz(bits))) continue;
+                        if (v_cut) |cut| if (cut.side[b] == 0) continue;
+                        const preds = f.predsOf(b);
+                        if (preds.len != 1 or s.side[preds[0]] != k) return true;
+                        const end_pred = alive_.reads(f.blocks.items[preds[0]].inst_end - 1) + 1;
+                        if (!alive_.holds(v_spans, end_pred) or s.definesHeader(v, b)) return true;
                     }
                 }
+                const v_life = try s.lifeOf(v);
+                for (v_life.edges) |e| {
+                    const from_in_reg = if (v_cut) |cut| cut.side[e.from] != 0 else true;
+                    const home_in_reg = if (v_cut) |cut| cut.side[e.home] != 0 else true;
+                    if (!from_in_reg or !home_in_reg or s.side[e.from] == k or s.side[e.to] != k or
+                        s.side[e.home] == k or f.predsOf(e.to).len != 1)
+                    {
+                        continue;
+                    }
+                    if (s.definesHeader(w, e.to)) return true;
+                }
                 return false;
+            }
+
+            fn edgeCost(from: bool, to: bool, home: bool, is_phi: bool, often: u64) i64 {
+                if (!from and to) return @intCast(often);
+                if (from and !to and (home or is_phi)) return @intCast(often);
+                return 0;
             }
 
             /// What it costs `v` to be in memory in the blocks of side `k`, and not in register `r`.
             fn loss(s: *Search, v: Id, k: u16, r: u5) !i64 {
                 const life = try s.lifeOf(v);
-                var sum: u64 = 0;
+                const v_cut: ?*const Cut = if (s.of[v] != NONE) &s.cuts.items[s.of[v]] else null;
+                var sum: i64 = 0;
                 for (life.blocks, life.inside) |b, cost| {
-                    if (s.side[b] == k) sum += cost;
+                    const in_reg = if (v_cut) |cut| cut.side[b] != 0 else true;
+                    if (in_reg and s.side[b] == k) sum += @intCast(cost);
                 }
                 for (life.edges) |e| {
-                    const from = s.side[e.from] == k;
-                    const to = s.side[e.to] == k;
-                    if (to and !from and s.side[e.home] != k or from and !to) sum += e.often;
+                    const from0 = if (v_cut) |cut| cut.side[e.from] != 0 else true;
+                    const to0 = if (v_cut) |cut| cut.side[e.to] != 0 else true;
+                    const home0 = if (v_cut) |cut| cut.side[e.home] != 0 else true;
+                    const from1 = from0 and s.side[e.from] != k;
+                    const to1 = to0 and s.side[e.to] != k;
+                    const home1 = home0 and s.side[e.home] != k;
+                    sum += edgeCost(from1, to1, home1, e.phi, e.often) - edgeCost(from0, to0, home0, e.phi, e.often);
                 }
                 const p = &s.plan.placing;
                 var saves: i64 = 0;
                 if (mem.findScalar(u5, p.pool, r) != null) {
+                    const v_spans = p.webs.web[v].spans;
                     var calls = p.crossed(v);
                     while (calls.next()) |c| {
-                        if (c.lost >> @intCast(r) & 1 != 0 and s.side[s.plan.alive.home[c.at]] == k) {
-                            saves += 2 * @as(i64, c.often);
+                        const cb = s.plan.alive.home[c.at];
+                        const in_reg = if (v_cut) |cut| cut.side[cb] != 0 else true;
+                        if (in_reg and c.lost >> @intCast(r) & 1 != 0 and s.side[cb] == k) {
+                            saves += p.savePrice(v, v_spans, c);
                         }
                     }
                 }
-                return @as(i64, @intCast(sum)) - s.moves(v, k)[r] - saves;
+                return 2 * (sum - saves) - s.moves(v, k, v_cut)[r];
             }
         };
 
         /// One new function. A value is named by its number in the old one, a new value by the numbers behind those.
         const Edit = struct {
             s: *const Search,
-            /// Of each value that is cut, its line in `names`.
+            /// Of each value that is cut, its cut row in `names`.
             row: []u32,
-            /// What a value is called where a block begins, a line of all blocks for each value.
-            names: ArrayList(Id) = .empty,
+            /// What a cut web's live-in value is called where each block begins: one row of all blocks per cut
+            /// (members of one web are pairwise disjoint, so at most one is live at any block entry).
+            names: []Id = &.{},
             fresh: ArrayList(Fresh) = .empty,
 
             const Fresh = struct { block: u32, value: Id, given: Given };
@@ -635,20 +932,24 @@ pub fn For(comptime Ra: type) type {
                 };
             }
 
-            fn make(e: *Edit) !Parted {
+            fn make(e: *Edit, out_a: Allocator) !Parted {
+                const n = e.s.f.blocks.items.len;
+                assert(e.s.cuts.items.len * n <= most_places);
+                e.names = try e.s.a.alloc(Id, e.s.cuts.items.len * n);
+                @memset(e.names, NONE);
                 @memset(e.row, NONE);
                 for (e.s.cuts.items, 0..) |cut, k| {
                     for (e.s.webOf(cut.web)) |v| {
                         if (e.s.plan.alive.of(v).len != 0) try e.name(@intCast(k), v);
                     }
                 }
-                return e.build();
+                return e.build(out_a);
             }
 
             fn atEnd(e: *const Edit, v: Id, b: u32) Id {
                 const row = e.row[v];
                 if (row == NONE or e.s.plan.alive.home[v] == b) return v;
-                const name_ = e.names.items[row * e.s.f.blocks.items.len + b];
+                const name_ = e.names[row * e.s.f.blocks.items.len + b];
                 return if (name_ == NONE) v else name_;
             }
 
@@ -660,20 +961,20 @@ pub fn For(comptime Ra: type) type {
                 const alive = e.s.plan.alive;
                 const home = alive.home[v];
                 const kept = e.sideOf(cut, home) == 0;
-                e.row[v] = @intCast(e.names.items.len / n);
-                const line = try e.names.addManyAsSlice(e.s.a, n);
-                @memset(line, NONE);
+                const life = e.s.lives[e.s.cuts.items[cut].web].?;
+                e.row[v] = cut;
+                const line = e.names[@as(usize, cut) * n ..][0..n];
                 var changed = true;
                 while (changed) {
                     changed = false;
-                    for (line, 0..) |*here, i| {
-                        const b: u32 = @intCast(i);
+                    for (life.blocks) |b| {
                         if (b == home) continue;
+                        if (!alive_.holds(alive.of(v), alive_.reads(f.blocks.items[b].inst_start))) continue;
+                        const here = &line[b];
                         const own = here.* != NONE and
                             here.* >= f.insts.len and
                             e.fresh.items[here.* - f.insts.len].block == b;
                         if (own) continue;
-                        if (!alive_.holds(alive.of(v), alive_.reads(f.blocks.items[b].inst_start))) continue;
                         const side = e.sideOf(cut, b);
                         const several = NONE - 1;
                         // The slot of a value that was made in memory holds it for good.
@@ -706,20 +1007,20 @@ pub fn For(comptime Ra: type) type {
                 map: []const Id,
             };
 
-            fn build(e: *Edit) !Parted {
-                const a = e.s.a;
+            fn build(e: *Edit, out_a: Allocator) !Parted {
+                const tmp = e.s.a;
                 const f = e.s.f;
                 const n = f.insts.len;
-                const out = try a.create(Function);
+                const out = try out_a.create(Function);
                 out.* = f.emptyBody();
-                try out.blocks.appendSlice(a, f.blocks.items);
-                try out.block_preds.appendSlice(a, f.block_preds.items);
-                try out.phi_incomings.appendSlice(a, f.phi_incomings.items);
-                try out.call_args.appendSlice(a, f.call_args.items);
-                try out.insts.ensureTotalCapacity(a, n + e.fresh.items.len);
-                const map = try a.alloc(Id, n + e.fresh.items.len);
-                const given = try a.alloc(Given, map.len);
-                const by_block = try a.alloc(u32, e.fresh.items.len);
+                try out.blocks.appendSlice(out_a, f.blocks.items);
+                try out.block_preds.appendSlice(out_a, f.block_preds.items);
+                try out.phi_incomings.appendSlice(out_a, f.phi_incomings.items);
+                try out.call_args.appendSlice(out_a, f.call_args.items);
+                try out.insts.ensureTotalCapacity(out_a, n + e.fresh.items.len);
+                const map = try out_a.alloc(Id, n + e.fresh.items.len);
+                const given = try tmp.alloc(Given, map.len);
+                const by_block = try tmp.alloc(u32, e.fresh.items.len);
                 for (by_block, 0..) |*x, i| x.* = @intCast(i);
                 mem.sort(u32, by_block, e.fresh.items, struct {
                     fn before(all: []const Fresh, x: u32, y: u32) bool {
@@ -742,7 +1043,7 @@ pub fn For(comptime Ra: type) type {
                                 const x = e.fresh.items[k];
                                 map[n + k] = @intCast(out.insts.len);
                                 given[out.insts.len] = x.given;
-                                out.insts.appendAssumeCapacity(try e.enters(out, x, joins));
+                                out.insts.appendAssumeCapacity(try e.enters(out_a, out, x, joins));
                             }
                         }
                         map[i] = @intCast(out.insts.len);
@@ -751,7 +1052,7 @@ pub fn For(comptime Ra: type) type {
                     }
                     to.inst_end = @intCast(out.insts.len);
                 }
-                std.debug.assert(next == by_block.len and out.insts.len == map.len);
+                assert(next == by_block.len and out.insts.len == map.len);
                 ssa.remap.values(out, map);
                 return .{ .func = out, .given = given, .map = map[0..n] };
             }
@@ -764,12 +1065,12 @@ pub fn For(comptime Ra: type) type {
                 return .{ .web = web, .place = if (loc.tag == .reg) @intCast(loc.val) else Given.memory };
             }
 
-            fn enters(e: *const Edit, out: *Function, x: Fresh, joins: bool) !ssa.Inst {
+            fn enters(e: *const Edit, out_a: Allocator, out: *Function, x: Fresh, joins: bool) !ssa.Inst {
                 const ty = e.s.f.insts.items(.ty)[x.value];
                 const from = e.s.f.predsOf(x.block);
                 if (!joins) return .{ .op = .copy, .ty = ty, .lhs = e.atEnd(x.value, from[0]) };
                 const start: u32 = @intCast(out.phi_incomings.items.len);
-                for (from) |p| try out.phi_incomings.append(e.s.a, .{ .block = p, .value = e.atEnd(x.value, p) });
+                for (from) |p| try out.phi_incomings.append(out_a, .{ .block = p, .value = e.atEnd(x.value, p) });
                 return .{ .op = .phi, .ty = ty, .lhs = start, .rhs = @intCast(from.len), .aux = x.block };
             }
 
@@ -790,6 +1091,894 @@ pub fn For(comptime Ra: type) type {
                 var uses = inst.directOperands();
                 while (uses.next()) |use| use.setDirect(&inst, if (use.value == NONE) NONE else e.atEnd(use.value, b));
                 return inst;
+            }
+        };
+
+        /// Intra-block live-range splitting for high-pressure straight-line and loop bodies.
+        ///
+        /// Splits spilled values around dormant gaps inside a single basic block via SSA `.copy`:
+        /// 1. Def-Split: keeps a value in a free register from its definition through its early
+        ///    use cluster, spilling once via `v_mem = copy v` for later/cross-block uses.
+        /// 2. Cluster-Reload: reloads a spilled value into a free register across dense clusters
+        ///    of `>= 2` reads.
+        /// 3. Belady dormant-victim stealing: when a high-value cluster (`>= 4` reads) has no
+        ///    completely free register, evicts a single register occupant that is dormant across
+        ///    the cluster (choosing the furthest-next-use occupant) and restores it afterward.
+        const Intra = struct {
+            a: Allocator,
+            f: *const Function,
+            plan: *const Plan,
+            chunks: usize,
+            taken: []u64,
+            split_taken: []u64,
+            used: u32,
+            kept_mask: u32,
+            allowed_mask: u32,
+            web_size: []u32,
+            use_first: []u32,
+            use_sites: []const UseSite,
+            has_other_blocks: []bool,
+            reg_owners: [Ra.MAX_REGS]ArrayList(Owner),
+            evicted: []bool,
+            def_splits: []DefSplit,
+            victim_splits: []VictimSplit,
+            reloads: ArrayList(Reload),
+            inserts: ArrayList(Insert),
+            steps: u32 = 0,
+
+            const UseSite = struct {
+                block: u32,
+                at: u32,
+                reads: u32,
+                has_phi: bool,
+            };
+
+            const Owner = struct {
+                web: Id,
+                first_chunk: u32,
+                last_chunk: u32,
+            };
+
+            const DefSplit = struct {
+                block: u32 = NONE,
+                last_use: u32 = 0,
+                spill_pos: u32 = 0,
+                mem_id: Id = NONE,
+                reg: u5 = 0,
+            };
+
+            const VictimSplit = struct {
+                block: u32 = NONE,
+                cluster_end: u32 = 0,
+                after_id: Id = NONE,
+            };
+
+            const Reload = struct {
+                val: Id,
+                block: u32,
+                first_use: u32,
+                last_use: u32,
+                new_id: Id,
+            };
+
+            const Insert = struct {
+                at: u32,
+                /// 0 = victim store (frees reg), 1 = def-split store, 2 = register reload.
+                order: u8,
+                seq: u32,
+                src: Id,
+                ty: ssa.IrType,
+                given: Given,
+            };
+
+            fn isCmpOp(op: ssa.Op) bool {
+                return switch (op) {
+                    .cmp_eq,
+                    .cmp_ne,
+                    .cmp_lt,
+                    .cmp_le,
+                    .cmp_ult,
+                    .cmp_ule,
+                    .fcmp_eq,
+                    .fcmp_ne,
+                    .fcmp_lt,
+                    .fcmp_le,
+                    => true,
+                    else => false,
+                };
+            }
+
+            fn useEnd(ops: []const ssa.Op, u: UseSite) u32 {
+                return 2 * u.at + @as(u32, if (!u.has_phi and alive_.readsFirst(ops[u.at], Ra.TWO_ADDRESS)) 1 else 2);
+            }
+
+            fn isFreeRange(buf: []const u64, chunks: usize, r: u5, start_m: u32, end_m: u32) bool {
+                assert(start_m < end_m);
+                const row = buf[@as(usize, r) * chunks ..][0..chunks];
+                var at = start_m;
+                while (at < end_m) {
+                    const chunk = at / 64;
+                    const stop = @min(end_m, 64 * (chunk + 1));
+                    const bits = (@as(u64, math.maxInt(u64)) >> @intCast(64 - (stop - at))) << @intCast(at % 64);
+                    if (row[chunk] & bits != 0) return false;
+                    at = stop;
+                }
+                return true;
+            }
+
+            fn markRange(buf: []u64, chunks: usize, r: u5, start_m: u32, end_m: u32) void {
+                assert(start_m < end_m);
+                const row = buf[@as(usize, r) * chunks ..][0..chunks];
+                var at = start_m;
+                while (at < end_m) {
+                    const chunk = at / 64;
+                    const stop = @min(end_m, 64 * (chunk + 1));
+                    const bits = (@as(u64, math.maxInt(u64)) >> @intCast(64 - (stop - at))) << @intCast(at % 64);
+                    row[chunk] |= bits;
+                    at = stop;
+                }
+            }
+
+            fn spansOverlapRange(spans: []const Span, start_m: u32, end_m: u32) bool {
+                assert(start_m < end_m);
+                const first_chunk = start_m / 64;
+                const last_chunk = (end_m - 1) / 64;
+                for (spans) |s| {
+                    if (s.chunk < first_chunk) continue;
+                    if (s.chunk > last_chunk) break;
+                    const lo = @max(start_m, 64 * s.chunk);
+                    const hi = @min(end_m, 64 * (s.chunk + 1));
+                    const mask = (@as(u64, math.maxInt(u64)) >> @intCast(64 - (hi - lo))) << @intCast(lo % 64);
+                    if (s.bits & mask != 0) return true;
+                }
+                return false;
+            }
+
+            fn regCost(self: *const Intra, v: Id, start_m: u32, end_m: u32, r: u5) i64 {
+                const p = &self.plan.placing;
+                var total: i64 = 0;
+                if ((self.kept_mask >> r) & 1 != 0) {
+                    if ((self.used >> r) & 1 == 0) total += Ra.kept_price;
+                    return total;
+                }
+                const first_chunk = start_m / 64;
+                const last_chunk = (end_m - 1) / 64;
+                const c_start = p.first_call[first_chunk];
+                const c_stop = p.first_call[last_chunk + 1];
+                for (p.calls[c_start..c_stop]) |c| {
+                    if (c.at == v) continue;
+                    const before = 2 * c.at;
+                    if (before < start_m or before + 2 >= end_m) continue;
+                    if ((c.lost >> @intCast(r)) & 1 == 0) continue;
+                    if (!p.saveable(&c)) return Ra.Placing.never;
+                    // Strictly crossed calls inside a block never unwind (unwind terminates the block).
+                    total = @min(Ra.Placing.never, total + 2 * @as(i64, c.often));
+                }
+                return total;
+            }
+
+            fn fixedWishPenalty(self: *const Intra, v: Id, r: u5) i64 {
+                const p = &self.plan.placing;
+                const w = p.webs.find(v);
+                var penalty: i64 = 0;
+                for (p.wishes[p.first_wish[w]..p.first_wish[w + 1]]) |x| {
+                    if (x.value == v and x.other >= webs_.Wish.fixed and x.other - webs_.Wish.fixed != r) {
+                        penalty += x.often;
+                    }
+                }
+                return penalty;
+            }
+
+            fn safeInsertPos(self: *const Intra, b: u32, pos: u32, min_after: u32) ?u32 {
+                const ops = self.f.insts.items(.op);
+                const min_pos = if (b == 0) self.f.top() else self.f.bodyOf(b);
+                if (pos < min_pos or pos >= self.f.blocks.items[b].inst_end or ops[pos] == .unwind) return null;
+                var out = pos;
+                if ((ops[out] == .branch or ops[out] == .select) and out > min_pos) {
+                    const prev = out - 1;
+                    if (isCmpOp(ops[prev]) and
+                        self.f.insts.items(.lhs)[out] == prev and
+                        ops[prev] != .unwind and
+                        prev >= min_after)
+                    {
+                        out = prev;
+                    }
+                }
+                return out;
+            }
+
+            fn init(a: Allocator, plan: *const Plan) !?Intra {
+                const f = plan.func;
+                const n = f.insts.len;
+                const ops = f.insts.items(.op);
+                const tys = f.insts.items(.ty);
+                const p = &plan.placing;
+                const webs = p.webs;
+
+                var kept_mask: u32 = 0;
+                var allowed_mask: u32 = 0;
+                for (p.pool) |r| {
+                    if (p.allowed(r)) {
+                        allowed_mask |= @as(u32, 1) << r;
+                    }
+                }
+                for (p.kept) |r| {
+                    kept_mask |= @as(u32, 1) << r;
+                    if (p.allowed(r)) allowed_mask |= @as(u32, 1) << r;
+                }
+                if (allowed_mask == 0) return null;
+
+                const web_size = try a.alloc(u32, n);
+                @memset(web_size, 0);
+                var cand_count: usize = 0;
+                for (0..n) |v| {
+                    if (plan.alive.of(v).len == 0) continue;
+                    web_size[webs.find(@intCast(v))] += 1;
+                    if (plan.at(@intCast(v)).tag == .spill and tys[v].isIntOrPtr() and ops[v] != .const_u64 and
+                        !(ops[v] == .param and plan.alive.home[v] != 0))
+                    {
+                        cand_count += 1;
+                    }
+                }
+                if (cand_count == 0) return null;
+
+                const RawUse = struct { val: Id, block: u32, at: u32, is_phi: bool };
+                var raw: ArrayList(RawUse) = .empty;
+                defer raw.deinit(a);
+                for (f.blocks.items, 0..) |block, b_usize| {
+                    const b: u32 = @intCast(b_usize);
+                    for (block.inst_start..block.inst_end) |i| {
+                        const is_phi = ops[i] == .phi;
+                        if (is_phi and plan.alive.of(i).len == 0) continue;
+                        var inputs = f.operands(i);
+                        while (inputs.next()) |x| {
+                            if (x.value >= n or plan.alive.of(x.value).len == 0) continue;
+                            const use_blk = x.block orelse b;
+                            const use_at: u32 = if (is_phi) f.blocks.items[use_blk].inst_end - 1 else @intCast(i);
+                            try raw.append(a, .{ .val = x.value, .block = use_blk, .at = use_at, .is_phi = is_phi });
+                        }
+                    }
+                }
+                mem.sort(RawUse, raw.items, {}, struct {
+                    fn before(_: void, x: RawUse, y: RawUse) bool {
+                        if (x.val != y.val) return x.val < y.val;
+                        if (x.block != y.block) return x.block < y.block;
+                        return x.at < y.at;
+                    }
+                }.before);
+
+                const use_first = try a.alloc(u32, n + 1);
+                @memset(use_first, 0);
+                var sites: ArrayList(UseSite) = .empty;
+                const has_other_blocks = try a.alloc(bool, n);
+                @memset(has_other_blocks, false);
+                var cur_v: usize = 0;
+                var ri: usize = 0;
+                while (cur_v < n) : (cur_v += 1) {
+                    use_first[cur_v] = @intCast(sites.items.len);
+                    const home_b = plan.alive.home[cur_v];
+                    while (ri < raw.items.len and raw.items[ri].val == cur_v) {
+                        const b = raw.items[ri].block;
+                        const at = raw.items[ri].at;
+                        var reads: u32 = 0;
+                        var has_phi = false;
+                        while (ri < raw.items.len and
+                            raw.items[ri].val == cur_v and
+                            raw.items[ri].block == b and
+                            raw.items[ri].at == at) : (ri += 1)
+                        {
+                            reads += 1;
+                            if (raw.items[ri].is_phi) has_phi = true;
+                        }
+                        if (b != home_b) has_other_blocks[cur_v] = true;
+                        try sites.append(a, .{ .block = b, .at = at, .reads = reads, .has_phi = has_phi });
+                    }
+                }
+                use_first[n] = @intCast(sites.items.len);
+
+                var reg_owners: [Ra.MAX_REGS]ArrayList(Owner) = @splat(.empty);
+                for (0..n) |v| {
+                    if (webs.of[v] != v or p.webs.web[v].spans.len == 0) continue;
+                    const loc = p.where[v];
+                    if (loc.tag != .reg or loc.val >= Ra.MAX_REGS) continue;
+                    const sp = p.webs.web[v].spans;
+                    try reg_owners[loc.val].append(a, .{
+                        .web = @intCast(v),
+                        .first_chunk = sp[0].chunk,
+                        .last_chunk = sp[sp.len - 1].chunk,
+                    });
+                }
+
+                const split_taken = try a.alloc(u64, p.taken.len);
+                @memset(split_taken, 0);
+                const evicted = try a.alloc(bool, n);
+                @memset(evicted, false);
+                const def_splits = try a.alloc(DefSplit, n);
+                @memset(def_splits, .{});
+                const victim_splits = try a.alloc(VictimSplit, n);
+                @memset(victim_splits, .{});
+
+                return .{
+                    .a = a,
+                    .f = f,
+                    .plan = plan,
+                    .chunks = p.chunks,
+                    .taken = try a.dupe(u64, p.taken),
+                    .split_taken = split_taken,
+                    .used = p.used,
+                    .kept_mask = kept_mask,
+                    .allowed_mask = allowed_mask,
+                    .web_size = web_size,
+                    .use_first = use_first,
+                    .use_sites = sites.items,
+                    .has_other_blocks = has_other_blocks,
+                    .reg_owners = reg_owners,
+                    .evicted = evicted,
+                    .def_splits = def_splits,
+                    .victim_splits = victim_splits,
+                    .reloads = .empty,
+                    .inserts = .empty,
+                };
+            }
+
+            fn usesOf(self: *const Intra, v: Id) []const UseSite {
+                return self.use_sites[self.use_first[v]..self.use_first[v + 1]];
+            }
+
+            fn addInsert(self: *Intra, ins: Insert) !Id {
+                const id: Id = @intCast(self.f.insts.len + self.inserts.items.len);
+                try self.inserts.append(self.a, ins);
+                return id;
+            }
+
+            fn tryDefSplit(self: *Intra, v: Id, b: u32, block_uses: []const UseSite) !usize {
+                const ops = self.f.insts.items(.op);
+                const op = ops[v];
+                const p = &self.plan.placing;
+                if (self.plan.alive.home[v] != b or
+                    self.web_size[p.webs.find(v)] != 1 or
+                    op == .phi or op == .caught or isCmpOp(op) or
+                    self.f.unwinds(v) or
+                    (op == .param and self.f.predsOf(0).len != 0))
+                {
+                    return 0;
+                }
+                const min_pos = if (b == 0) self.f.top() else self.f.bodyOf(b);
+                const spill_pos = @max(min_pos, v + 1);
+                if (spill_pos >= self.f.blocks.items[b].inst_end or
+                    ops[spill_pos] == .unwind or
+                    ops[spill_pos] == .reinterpret)
+                {
+                    return 0;
+                }
+                const start_m: u32 = if (op == .param) 2 * self.f.blocks.items[0].inst_start else 2 * v + 1;
+                const here: i64 = self.plan.often[b];
+                if (here == 0) return 0;
+
+                var avail: u32 = 0;
+                const first_end = @max(2 * spill_pos + 1, useEnd(ops, block_uses[0]));
+                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                    for (pool) |r| {
+                        if ((self.allowed_mask >> r) & 1 != 0 and
+                            isFreeRange(self.taken, self.chunks, r, start_m, first_end))
+                        {
+                            avail |= @as(u32, 1) << r;
+                        }
+                    }
+                }
+                if (avail == 0) return 0;
+
+                var best_k: usize = 0;
+                var best_r: u5 = 0;
+                var best_net: i64 = 0;
+                var reads_so_far: u64 = 0;
+                var prev_end: u32 = start_m;
+                for (block_uses, 0..) |u, j| {
+                    reads_so_far += u.reads;
+                    const end_m = @max(2 * spill_pos + 1, useEnd(ops, u));
+                    const needs_mem = (j + 1 < block_uses.len) or self.has_other_blocks[v];
+                    if (needs_mem) {
+                        var rest = avail;
+                        while (rest != 0) : (rest &= rest - 1) {
+                            const r: u5 = @intCast(@ctz(rest));
+                            if (end_m > prev_end and !isFreeRange(self.taken, self.chunks, r, prev_end, end_m)) {
+                                avail &= ~(@as(u32, 1) << r);
+                                continue;
+                            }
+                            const cost = self.regCost(v, start_m, end_m, r);
+                            if (cost >= Ra.Placing.never) continue;
+                            const net = 2 * (@as(
+                                i64,
+                                @intCast(reads_so_far),
+                            ) * here - cost) - self.fixedWishPenalty(v, r);
+                            if (net > best_net) {
+                                best_net = net;
+                                best_k = j + 1;
+                                best_r = r;
+                            }
+                        }
+                    }
+                    prev_end = @max(prev_end, end_m);
+                    if (avail == 0) break;
+                }
+                if (best_k == 0) return 0;
+                const final_end = @max(2 * spill_pos + 1, useEnd(ops, block_uses[best_k - 1]));
+                markRange(self.taken, self.chunks, best_r, start_m, final_end);
+                markRange(self.split_taken, self.chunks, best_r, start_m, final_end);
+                self.used |= @as(u32, 1) << best_r;
+                const mem_id = try self.addInsert(.{
+                    .at = spill_pos,
+                    .order = 1,
+                    .seq = @intCast(self.inserts.items.len),
+                    .src = v,
+                    .ty = self.f.insts.items(.ty)[v],
+                    .given = .{ .web = p.webs.find(v), .place = Given.memory },
+                });
+                self.def_splits[v] = .{
+                    .block = b,
+                    .last_use = block_uses[best_k - 1].at,
+                    .spill_pos = spill_pos,
+                    .mem_id = mem_id,
+                    .reg = best_r,
+                };
+                return best_k;
+            }
+
+            const VictimPick = struct {
+                reg: u5,
+                victim: Id,
+                next_use: u32,
+                need_back: bool,
+                back_pos: u32,
+                net: i64,
+            };
+
+            fn findDormantVictim(
+                self: *const Intra,
+                v: Id,
+                b: u32,
+                reload_pos: u32,
+                end_pos: u32,
+                start_m: u32,
+                end_m: u32,
+                reads_saved: u64,
+            ) ?VictimPick {
+                const ops = self.f.insts.items(.op);
+                const tys = self.f.insts.items(.ty);
+                const p = &self.plan.placing;
+                const here: i64 = self.plan.often[b];
+                if (reads_saved < 3 or here == 0) return null;
+                const first_chunk = start_m / 64;
+                const last_chunk = (end_m - 1) / 64;
+                const blk_end = self.f.blocks.items[b].inst_end;
+
+                var best: ?VictimPick = null;
+                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                    for (pool) |r| {
+                        if ((self.allowed_mask >> r) & 1 == 0) continue;
+                        if (!isFreeRange(self.split_taken, self.chunks, r, start_m, end_m)) continue;
+                        const v_cost = self.regCost(v, start_m, end_m, r);
+                        if (v_cost >= Ra.Placing.never) continue;
+                        const net = 2 * ((@as(i64, @intCast(reads_saved)) - 2) * here - v_cost);
+                        if (net <= 0) continue;
+                        if (best) |cur| if (net < cur.net) continue;
+
+                        var victim: Id = NONE;
+                        var multi = false;
+                        for (self.reg_owners[r].items) |o| {
+                            if (o.last_chunk < first_chunk or o.first_chunk > last_chunk) continue;
+                            if (!spansOverlapRange(p.webs.web[o.web].spans, start_m, end_m)) continue;
+                            if (victim != NONE) {
+                                multi = true;
+                                break;
+                            }
+                            victim = o.web;
+                        }
+                        if (multi or victim == NONE or self.evicted[victim]) continue;
+                        if (self.web_size[victim] != 1 or
+                            self.plan.alive.home[victim] != b or
+                            victim >= reload_pos or
+                            !tys[victim].isIntOrPtr() or
+                            ops[victim] == .const_u64 or
+                            ops[victim] == .phi or
+                            ops[victim] == .caught or
+                            isCmpOp(ops[victim]) or
+                            self.f.unwinds(victim) or
+                            (ops[victim] == .param and self.f.predsOf(0).len != 0))
+                        {
+                            continue;
+                        }
+                        // Victim must be completely dormant during `[reload_pos .. end_pos]`.
+                        var dormant = true;
+                        var next_use: u32 = NONE;
+                        var rem_reads: u64 = 0;
+                        for (self.usesOf(victim)) |uu| {
+                            if (uu.block != b) continue;
+                            if (uu.at >= reload_pos and uu.at <= end_pos) {
+                                dormant = false;
+                                break;
+                            }
+                            if (uu.at > end_pos) {
+                                if (next_use == NONE) next_use = uu.at;
+                                rem_reads += uu.reads;
+                            }
+                        }
+                        if (!dormant) continue;
+                        const other_blks = self.has_other_blocks[victim];
+                        if (rem_reads == 0 and !other_blks) continue;
+                        const need_back = rem_reads >= 2 or other_blks;
+                        var back_pos: u32 = 0;
+                        if (need_back) {
+                            const raw_back = if (next_use != NONE) next_use else blk_end - 1;
+                            if (raw_back <= end_pos) continue;
+                            back_pos = self.safeInsertPos(b, raw_back, end_pos + 1) orelse continue;
+                            if (back_pos <= end_pos) continue;
+                        }
+                        const better = if (best) |cur|
+                            (net > cur.net or (net == cur.net and next_use > cur.next_use))
+                        else
+                            true;
+                        if (better) {
+                            best = .{
+                                .reg = r,
+                                .victim = victim,
+                                .next_use = next_use,
+                                .need_back = need_back,
+                                .back_pos = back_pos,
+                                .net = net,
+                            };
+                        }
+                    }
+                }
+                return best;
+            }
+
+            fn fillClusters(self: *Intra, v: Id, b: u32, block_uses: []const UseSite, start_idx: usize) !void {
+                const ops = self.f.insts.items(.op);
+                const p = &self.plan.placing;
+                const here: i64 = self.plan.often[b];
+                if (here == 0) return;
+                const src_val: Id = if (self.def_splits[v].mem_id != NONE) self.def_splits[v].mem_id else v;
+                const min_after: u32 = if (self.def_splits[v].block == b)
+                    self.def_splits[v].spill_pos
+                else if (self.plan.alive.home[v] == b)
+                    v + 1
+                else
+                    0;
+
+                var idx = start_idx;
+                while (idx < block_uses.len and
+                    self.inserts.items.len + 3 <= max_intra_splits and
+                    self.steps < max_intra_steps)
+                {
+                    const reload_pos = self.safeInsertPos(b, block_uses[idx].at, min_after) orelse {
+                        idx += 1;
+                        continue;
+                    };
+                    const start_m = 2 * reload_pos;
+                    var avail: u32 = 0;
+                    const first_end = useEnd(ops, block_uses[idx]);
+                    for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                        for (pool) |r| {
+                            if ((self.allowed_mask >> r) & 1 != 0 and
+                                isFreeRange(self.taken, self.chunks, r, start_m, first_end))
+                            {
+                                avail |= @as(u32, 1) << r;
+                            }
+                        }
+                    }
+                    var best_j: usize = NONE;
+                    var best_r: u5 = 0;
+                    var best_net: i64 = 0;
+                    var reads_so_far: u64 = 0;
+                    var prev_end: u32 = start_m;
+                    var j = idx;
+                    while (j < block_uses.len and avail != 0 and self.steps < max_intra_steps) : (j += 1) {
+                        self.steps += 1;
+                        reads_so_far += block_uses[j].reads;
+                        const end_m = useEnd(ops, block_uses[j]);
+                        var rest = avail;
+                        while (rest != 0) : (rest &= rest - 1) {
+                            const r: u5 = @intCast(@ctz(rest));
+                            if (end_m > prev_end and !isFreeRange(self.taken, self.chunks, r, prev_end, end_m)) {
+                                avail &= ~(@as(u32, 1) << r);
+                                continue;
+                            }
+                            if (reads_so_far < 2) continue;
+                            // Under two-address lowering, two reads within a few instructions already
+                            // share a scratch reload; splitting only two of them can clobber forwarding
+                            // to an adjacent third read.
+                            if (Ra.TWO_ADDRESS and reads_so_far == 2 and block_uses[j].at - block_uses[idx].at <= 12) {
+                                continue;
+                            }
+                            const cost = self.regCost(v, start_m, end_m, r);
+                            if (cost >= Ra.Placing.never) continue;
+                            const net = 2 * (@as(i64, @intCast(reads_so_far - 1)) * here - cost);
+                            if (net > best_net) {
+                                best_net = net;
+                                best_j = j;
+                                best_r = r;
+                            }
+                        }
+                        prev_end = @max(prev_end, end_m);
+                    }
+                    if (best_j != NONE) {
+                        const final_end = useEnd(ops, block_uses[best_j]);
+                        markRange(self.taken, self.chunks, best_r, start_m, final_end);
+                        markRange(self.split_taken, self.chunks, best_r, start_m, final_end);
+                        self.used |= @as(u32, 1) << best_r;
+                        const new_id = try self.addInsert(.{
+                            .at = reload_pos,
+                            .order = 2,
+                            .seq = @intCast(self.inserts.items.len),
+                            .src = src_val,
+                            .ty = self.f.insts.items(.ty)[v],
+                            .given = .{
+                                .web = @intCast(self.f.insts.len + self.inserts.items.len),
+                                .place = best_r,
+                            },
+                        });
+                        try self.reloads.append(self.a, .{
+                            .val = v,
+                            .block = b,
+                            .first_use = block_uses[idx].at,
+                            .last_use = block_uses[best_j].at,
+                            .new_id = new_id,
+                        });
+                        idx = best_j + 1;
+                        continue;
+                    }
+                    // No free register: try Belady dormant-victim stealing for a dense cluster (`>= 4` reads).
+                    var steal_j: usize = NONE;
+                    var steal_pick: ?VictimPick = null;
+                    var steal_reads: u64 = 0;
+                    var k = idx;
+                    while (k < block_uses.len and k - idx < 16 and self.steps < max_intra_steps) : (k += 1) {
+                        self.steps += 1;
+                        steal_reads += block_uses[k].reads;
+                        if (steal_reads < 4) continue;
+                        const end_m = useEnd(ops, block_uses[k]);
+                        if (self.findDormantVictim(
+                            v,
+                            b,
+                            reload_pos,
+                            block_uses[k].at,
+                            start_m,
+                            end_m,
+                            steal_reads - 1,
+                        )) |pick| {
+                            if (steal_pick == null or pick.net > steal_pick.?.net) {
+                                steal_pick = pick;
+                                steal_j = k;
+                            }
+                        }
+                    }
+                    if (steal_pick) |pick| {
+                        const final_end = useEnd(ops, block_uses[steal_j]);
+                        self.evicted[pick.victim] = true;
+                        markRange(self.taken, self.chunks, pick.reg, start_m, final_end);
+                        markRange(self.split_taken, self.chunks, pick.reg, start_m, final_end);
+                        self.used |= @as(u32, 1) << pick.reg;
+                        const u_mem = try self.addInsert(.{
+                            .at = reload_pos,
+                            .order = 0,
+                            .seq = @intCast(self.inserts.items.len),
+                            .src = pick.victim,
+                            .ty = self.f.insts.items(.ty)[pick.victim],
+                            .given = .{
+                                .web = @intCast(self.f.insts.len + self.inserts.items.len),
+                                .place = Given.memory,
+                            },
+                        });
+                        const v_reg = try self.addInsert(.{
+                            .at = reload_pos,
+                            .order = 2,
+                            .seq = @intCast(self.inserts.items.len),
+                            .src = src_val,
+                            .ty = self.f.insts.items(.ty)[v],
+                            .given = .{
+                                .web = @intCast(self.f.insts.len + self.inserts.items.len),
+                                .place = pick.reg,
+                            },
+                        });
+                        const after_id = if (pick.need_back) try self.addInsert(.{
+                            .at = pick.back_pos,
+                            .order = 2,
+                            .seq = @intCast(self.inserts.items.len),
+                            .src = u_mem,
+                            .ty = self.f.insts.items(.ty)[pick.victim],
+                            .given = .{
+                                .web = @intCast(self.f.insts.len + self.inserts.items.len),
+                                .place = pick.reg,
+                            },
+                        }) else u_mem;
+                        self.victim_splits[pick.victim] = .{
+                            .block = b,
+                            .cluster_end = block_uses[steal_j].at,
+                            .after_id = after_id,
+                        };
+                        try self.reloads.append(self.a, .{
+                            .val = v,
+                            .block = b,
+                            .first_use = block_uses[idx].at,
+                            .last_use = block_uses[steal_j].at,
+                            .new_id = v_reg,
+                        });
+                        idx = steal_j + 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+
+            fn rename(self: *const Intra, reload_first: []const u32, v: Id, b: u32, at: u32) Id {
+                if (v >= self.f.insts.len) return v;
+                for (self.reloads.items[reload_first[v]..reload_first[v + 1]]) |rel| {
+                    if (rel.block == b and at >= rel.first_use and at <= rel.last_use) return rel.new_id;
+                }
+                const ds = self.def_splits[v];
+                if (ds.mem_id != NONE and (b != ds.block or at > ds.last_use)) return ds.mem_id;
+                const vs = self.victim_splits[v];
+                if (vs.after_id != NONE and (b != vs.block or at > vs.cluster_end)) return vs.after_id;
+                return v;
+            }
+
+            fn build(self: *Intra, out_a: Allocator) !Edit.Parted {
+                const tmp = self.a;
+                const f = self.f;
+                const n = f.insts.len;
+                const ins_len = self.inserts.items.len;
+                assert(ins_len > 0);
+
+                // Sort reloads by `(val, block, first_use)` and index by `val` for O(1) lookup.
+                mem.sort(Reload, self.reloads.items, {}, struct {
+                    fn before(_: void, x: Reload, y: Reload) bool {
+                        if (x.val != y.val) return x.val < y.val;
+                        if (x.block != y.block) return x.block < y.block;
+                        return x.first_use < y.first_use;
+                    }
+                }.before);
+                const reload_first = try tmp.alloc(u32, n + 1);
+                @memset(reload_first, 0);
+                var r_idx: usize = 0;
+                for (0..n) |v| {
+                    reload_first[v] = @intCast(r_idx);
+                    while (r_idx < self.reloads.items.len and self.reloads.items[r_idx].val == v) : (r_idx += 1) {}
+                }
+                reload_first[n] = @intCast(r_idx);
+
+                const by_pos = try tmp.alloc(u32, ins_len);
+                for (by_pos, 0..) |*x, i| x.* = @intCast(i);
+                mem.sort(u32, by_pos, self.inserts.items, struct {
+                    fn before(all: []const Insert, x: u32, y: u32) bool {
+                        if (all[x].at != all[y].at) return all[x].at < all[y].at;
+                        if (all[x].order != all[y].order) return all[x].order < all[y].order;
+                        return all[x].seq < all[y].seq;
+                    }
+                }.before);
+
+                const out = try out_a.create(Function);
+                out.* = f.emptyBody();
+                try out.blocks.appendSlice(out_a, f.blocks.items);
+                try out.block_preds.appendSlice(out_a, f.block_preds.items);
+                try out.phi_incomings.appendSlice(out_a, f.phi_incomings.items);
+                try out.call_args.appendSlice(out_a, f.call_args.items);
+                try out.insts.ensureTotalCapacity(out_a, n + ins_len);
+
+                const map = try out_a.alloc(Id, n + ins_len);
+                const given = try tmp.alloc(Given, n + ins_len);
+                var next_ins: usize = 0;
+                for (f.blocks.items, out.blocks.items, 0..) |block, *to, b_usize| {
+                    const b: u32 = @intCast(b_usize);
+                    to.inst_start = @intCast(out.insts.len);
+                    for (block.inst_start..block.inst_end) |i_usize| {
+                        const i: u32 = @intCast(i_usize);
+                        while (next_ins < by_pos.len and
+                            self.inserts.items[by_pos[next_ins]].at == i) : (next_ins += 1)
+                        {
+                            const k = by_pos[next_ins];
+                            const ins = self.inserts.items[k];
+                            map[n + k] = @intCast(out.insts.len);
+                            given[out.insts.len] = ins.given;
+                            out.insts.appendAssumeCapacity(.{ .op = .copy, .ty = ins.ty, .lhs = ins.src });
+                        }
+                        map[i] = @intCast(out.insts.len);
+                        const ds = self.def_splits[i];
+                        if (ds.mem_id != NONE) {
+                            given[out.insts.len] = .{ .web = @intCast(n + ins_len + i), .place = ds.reg };
+                        } else {
+                            const loc = self.plan.at(i);
+                            given[out.insts.len] = .{
+                                .web = self.plan.placing.webs.find(i),
+                                .place = if (loc.tag == .reg) @intCast(loc.val) else Given.memory,
+                            };
+                        }
+                        var inst = f.insts.get(i);
+                        if (inst.op == .phi) {
+                            for (out.phi_incomings.items[inst.lhs..][0..inst.rhs]) |*inc| {
+                                inc.value = self.rename(
+                                    reload_first,
+                                    inc.value,
+                                    inc.block,
+                                    f.blocks.items[inc.block].inst_end - 1,
+                                );
+                            }
+                        } else {
+                            if (inst.op.operands() == .arguments or inst.op.operands() == .indirect) {
+                                for (out.call_args.items[inst.lhs..][0..inst.rhs], f.callArgsOf(i)) |*arg, opnd| {
+                                    arg.* = self.rename(reload_first, opnd, b, i);
+                                }
+                            }
+                            var uses = inst.directOperands();
+                            while (uses.next()) |use| {
+                                use.setDirect(
+                                    &inst,
+                                    if (use.value == NONE) NONE else self.rename(reload_first, use.value, b, i),
+                                );
+                            }
+                        }
+                        out.insts.appendAssumeCapacity(inst);
+                    }
+                    to.inst_end = @intCast(out.insts.len);
+                }
+                assert(next_ins == by_pos.len);
+                assert(out.insts.len == map.len);
+                ssa.remap.values(out, map);
+                return .{ .func = out, .given = given, .map = map[0..n] };
+            }
+
+            fn run(
+                out_a: Allocator,
+                tmp: Allocator,
+                plan: *const Plan,
+                mode: anytype,
+                masks: ?[]const u32,
+                fp_masks: ?[]const u16,
+            ) !?Result {
+                var self = (try Intra.init(tmp, plan)) orelse return null;
+                const f = plan.func;
+                const ops = f.insts.items(.op);
+                const tys = f.insts.items(.ty);
+
+                var cands: ArrayList(Id) = .empty;
+                for (0..f.insts.len) |v| {
+                    if (plan.alive.of(v).len == 0 or plan.at(@intCast(v)).tag != .spill) continue;
+                    if (!tys[v].isIntOrPtr() or ops[v] == .const_u64) continue;
+                    if (ops[v] == .param and plan.alive.home[v] != 0) continue;
+                    if (self.usesOf(@intCast(v)).len == 0) continue;
+                    try cands.append(tmp, @intCast(v));
+                }
+                if (cands.items.len == 0) return null;
+                mem.sort(Id, cands.items, plan.worth, struct {
+                    fn before(worth: []const u64, x: Id, y: Id) bool {
+                        return if (worth[x] != worth[y]) worth[x] > worth[y] else x < y;
+                    }
+                }.before);
+
+                const limit = @min(cands.items.len, max_intra_candidates);
+                for (cands.items[0..limit]) |v| {
+                    if (self.inserts.items.len + 3 > max_intra_splits or self.steps >= max_intra_steps) break;
+                    const all_uses = self.usesOf(v);
+                    var pos: usize = 0;
+                    while (pos < all_uses.len) {
+                        const b = all_uses[pos].block;
+                        var end = pos + 1;
+                        while (end < all_uses.len and all_uses[end].block == b) : (end += 1) {}
+                        const slice = all_uses[pos..end];
+                        const skip = if (self.inserts.items.len + 1 <= max_intra_splits)
+                            try self.tryDefSplit(v, b, slice)
+                        else
+                            0;
+                        try self.fillClusters(v, b, slice, skip);
+                        pos = end;
+                    }
+                }
+                if (self.inserts.items.len == 0) return null;
+                const parted = try self.build(out_a);
+                const now = try out_a.create(Plan);
+                now.* = try Plan.initWithFp(out_a, parted.func, mode, masks, fp_masks, parted.given);
+                if (!(@import("builtin").is_test and always_in_test) and now.cost() >= plan.cost()) return null;
+                return .{ .plan = now, .map = parted.map };
             }
         };
     };
@@ -856,7 +2045,7 @@ const Sample = struct {
 test "a value that waits through a loop gives its register to one that the loop reads" {
     const t = std.testing;
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = try Sample.function(a);
@@ -887,7 +2076,7 @@ const Whole = @import("aarch64/regalloc.zig").Splits.Plan;
 test "the proof of a split finds each wrong name" {
     const t = std.testing;
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = try Sample.function(a);
@@ -946,4 +2135,1179 @@ fn replace(f: *Function, i: usize, k: usize, v: Id) void {
     }
     const start = inst.lhs + k - at;
     if (inst.op == .phi) f.phi_incomings.items[start].value = v else f.call_args.items[start] = v;
+}
+
+const X86TestArch = @import("regalloc.zig").For(struct {
+    pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+    pub const CodegenError = @import("x86_64.zig").CodegenError;
+    pub const MAX_PARAMS = 16;
+    pub const row = ssa.convention.of(.sysv);
+    pub const LINK_REGISTER = false;
+    pub const THREAD_LOST: ?u16 = null;
+    pub const REMAT_CONSTANTS = true;
+    pub const SAVES = true;
+    pub const TWO_ADDRESS = true;
+    pub const MAX_REGS = 16;
+    pub const ARG_REGS: []const u5 = row.gp;
+    pub const RESULT_REGS: []const u5 = row.result_gp;
+    pub const CALLER_REGS: []const u5 = &.{ 7, 6, 8, 9 };
+    pub const NATIVE_CALLER_REGS = CALLER_REGS;
+    pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+    pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15 };
+    pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+    pub const MAX_FRAME = math.maxInt(u24);
+
+    pub fn guardedFrame(_: CodegenMode) bool {
+        return false;
+    }
+
+    pub fn validAlignment(_: u32) bool {
+        return true;
+    }
+
+    pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+        return true;
+    }
+
+    pub fn savedVector(_: u5) bool {
+        return false;
+    }
+
+    pub fn canFoldConst(_: *const Function, _: Id, _: u32, _: bool) bool {
+        return false;
+    }
+
+    pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+        return false;
+    }
+
+    pub fn constMaterializeCost(_: u64) u32 {
+        return 1;
+    }
+
+    pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+        return false;
+    }
+
+    pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+        return CALLEE_REGS_NATIVE;
+    }
+
+    pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
+        return 0;
+    }
+});
+
+fn countX86SpillMem(bytes: []const u8) !u32 {
+    const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+    const check = @import("regalloc_check.zig");
+    var spills: u32 = 0;
+    var pos: u32 = 0;
+    while (pos < bytes.len) {
+        const s = dec.decode(pos) orelse return error.InvalidInstruction;
+        if ((s.kind == .load or s.kind == .store) and s.base == check.SP) spills += 1;
+        pos = s.next;
+    }
+    try std.testing.expectEqual(@as(u32, @intCast(bytes.len)), pos);
+    return spills;
+}
+
+test "splits keeps a value in a caller-saved register across a call-free loop while live across a cold call" {
+    const t = std.testing;
+    const x86 = @import("x86_64.zig");
+    const regalloc = @import("regalloc.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Helper callee that returns arg0 ^ 0x55.
+    var callee_b = try ssa.SsaBuilder.init(a, "cold_callee", &.{.u64}, .u64);
+    callee_b.switchToBlock(try callee_b.createBlock());
+    try callee_b.ret(try callee_b.bitXor(try callee_b.param(0), try callee_b.constU64(0x55)));
+    const callee_fn = try callee_b.finish();
+
+    // `hot_key` is read inside a call-free hot loop (`often = 8192`) and also lives across 6 calls
+    // in `after` (`call_save_cost = 12288 > worth = 10240`). With only caller-saved registers available,
+    // whole-function allocation MUST spill `hot_key`, and call-free splitting MUST move it into a
+    // caller-saved register inside the hot loop with zero in-loop spills.
+    var b = try ssa.SsaBuilder.init(a, "call_free_loop", &.{ .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const after = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const hot_key = try b.param(1);
+    const seed = try b.param(2);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.writeVar(0, entry, n);
+    try b.writeVar(1, entry, seed);
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const s1 = try b.bitXor(acc, hot_key);
+    const s2 = try b.add(s1, i);
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, loop, next_i);
+    try b.writeVar(1, loop, s2);
+    try b.branch(next_i, loop, after);
+    try b.sealBlock(loop);
+
+    b.switchToBlock(after);
+    try b.sealBlock(after);
+    var called = s2;
+    for (0..6) |_| called = try b.call(0, .u64, &.{called});
+    try b.ret(try b.add(called, hot_key));
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8, 9 });
+    const X86Splits = For(X86TestArch);
+    const whole = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    const hot_key_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 1) break @intCast(idx);
+    } else unreachable;
+    try t.expectEqual(.spill, whole.at(hot_key_id).tag);
+
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+
+    // Every value produced or read inside the hot loop (excluding one-time entry phi inputs)
+    // must live in a register (zero spill traffic inside the hot loop).
+    const hot_blk = split.plan.func.blocks.items[loop];
+    for (hot_blk.inst_start..hot_blk.inst_end) |idx| {
+        if (split.plan.alive.of(idx).len != 0) {
+            const loc = split.plan.at(@intCast(idx));
+            try t.expect(loc.tag == .reg or loc.tag == .remat);
+        }
+        var uses = split.plan.func.operands(idx);
+        while (uses.next()) |u| {
+            if (u.block != null and u.block.? != loop) continue;
+            const loc = split.plan.at(u.value);
+            try t.expect(loc.tag == .reg or loc.tag == .remat);
+        }
+    }
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, callee_fn);
+    _ = try m.addFunction(a, f);
+    // Compile and JIT-execute under the same constrained register bank, exercising both the hot loop and calls.
+    var img = try x86.compileModule(a, &m, .native);
+    defer img.deinit(a);
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &img);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn (u64, u64, u64) callconv(.c) u64, 1);
+        const got = run(10, 7, 19);
+        var acc_exp: u64 = 19;
+        var ii: u64 = 10;
+        while (ii > 0) : (ii -= 1) acc_exp = (acc_exp ^ 7) +% ii;
+        // 6 XORs with 0x55 cancel out.
+        try t.expectEqual(acc_exp +% 7, got);
+    }
+}
+
+test "splits evicts a long-lived outer victim across two disjoint hot loops" {
+    const t = std.testing;
+    const x86 = @import("x86_64.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Three sequential loops: `outer0` is read 4 times in `mid_loop` so it wins the spare
+    // register in the whole-function allocation while `hot1` (loop1) and `hot2` (loop2) spill.
+    // Splitting must evict `outer0` in `loop1`, reload it into its register for `mid_loop`,
+    // and evict the already-cut `outer0` a second time in `loop2`.
+    var b = try ssa.SsaBuilder.init(a, "two_loops", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const loop1 = try b.createBlock();
+    const mid_pre = try b.createBlock();
+    const mid_loop = try b.createBlock();
+    const loop2_pre = try b.createBlock();
+    const loop2 = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const outer0 = try b.param(1);
+    const hot1 = try b.param(2);
+    const hot2 = try b.param(3);
+    const seed = try b.param(4);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.writeVar(0, entry, n);
+    try b.writeVar(1, entry, seed);
+    try b.jump(loop1);
+
+    b.switchToBlock(loop1);
+    const idx1 = try b.readVar(0, loop1);
+    const a1 = try b.readVar(1, loop1);
+    const t1 = try b.add(try b.bitXor(a1, hot1), try b.add(idx1, hot1));
+    const ni1 = try b.sub(idx1, try b.constU64(1));
+    try b.writeVar(0, loop1, ni1);
+    try b.writeVar(1, loop1, t1);
+    try b.branch(ni1, loop1, mid_pre);
+    try b.sealBlock(loop1);
+
+    b.switchToBlock(mid_pre);
+    try b.sealBlock(mid_pre);
+    try b.writeVar(0, mid_pre, n);
+    try b.writeVar(1, mid_pre, t1);
+    try b.jump(mid_loop);
+
+    b.switchToBlock(mid_loop);
+    const idxm = try b.readVar(0, mid_loop);
+    const am = try b.readVar(1, mid_loop);
+    const m0 = try b.bitXor(am, outer0);
+    const m1 = try b.add(m0, outer0);
+    const m2 = try b.bitXor(m1, outer0);
+    const tm = try b.add(m2, try b.add(idxm, outer0));
+    const nim = try b.sub(idxm, try b.constU64(1));
+    try b.writeVar(0, mid_loop, nim);
+    try b.writeVar(1, mid_loop, tm);
+    try b.branch(nim, mid_loop, loop2_pre);
+    try b.sealBlock(mid_loop);
+
+    b.switchToBlock(loop2_pre);
+    try b.sealBlock(loop2_pre);
+    try b.writeVar(0, loop2_pre, n);
+    try b.writeVar(1, loop2_pre, tm);
+    try b.jump(loop2);
+
+    b.switchToBlock(loop2);
+    const idx2 = try b.readVar(0, loop2);
+    const a2 = try b.readVar(1, loop2);
+    const t2 = try b.add(try b.bitXor(a2, hot2), try b.add(idx2, hot2));
+    const ni2 = try b.sub(idx2, try b.constU64(1));
+    try b.writeVar(0, loop2, ni2);
+    try b.writeVar(1, loop2, t2);
+    try b.branch(ni2, loop2, exit);
+    try b.sealBlock(loop2);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(try b.add(try b.add(t2, outer0), try b.add(hot1, hot2)));
+    const f = try b.finish();
+
+    // Constrain to 4 GP registers during both split planning and x86-64 emission/JIT execution.
+    const regalloc = @import("regalloc.zig");
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8, 3 });
+    const X86Splits = For(X86TestArch);
+    const whole = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    const outer_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 1) break @intCast(idx);
+    } else unreachable;
+    const hot1_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 2) break @intCast(idx);
+    } else unreachable;
+    const hot2_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 3) break @intCast(idx);
+    } else unreachable;
+    try t.expectEqual(.reg, whole.at(outer_id).tag);
+    try t.expectEqual(.spill, whole.at(hot1_id).tag);
+    try t.expectEqual(.spill, whole.at(hot2_id).tag);
+
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+
+    // `hot1` in loop1, `outer0` in mid_loop, and `hot2` in loop2 must all be in registers.
+    for ([_]u32{ loop1, mid_loop, loop2 }) |blk_id| {
+        const blk = split.plan.func.blocks.items[blk_id];
+        for (blk.inst_start..blk.inst_end) |idx| {
+            const op = split.plan.func.insts.items(.op)[idx];
+            if (op == .bit_xor) {
+                const rhs = split.plan.func.insts.items(.rhs)[idx];
+                try t.expectEqual(.reg, split.plan.at(rhs).tag);
+            }
+        }
+    }
+    // Verify that `outer0` itself is evicted to memory in loop1, regains a register before/in mid_loop,
+    // and is evicted to memory a second time in loop2.
+    var evict_loop1 = false;
+    var regain_mid = false;
+    var evict_loop2 = false;
+    for (0..split.plan.func.insts.len) |idx| {
+        if (mem.findScalar(Id, split.map, @intCast(idx)) != null) continue;
+        if (originOf(split.plan.func, split.map, @intCast(idx)) != outer_id) continue;
+        const blk = split.plan.alive.home[idx];
+        const tag = split.plan.at(@intCast(idx)).tag;
+        if (blk == loop1 and tag == .spill) evict_loop1 = true;
+        if ((blk == mid_pre or blk == mid_loop) and tag == .reg) regain_mid = true;
+        if (blk == loop2 and tag == .spill) evict_loop2 = true;
+    }
+    try t.expect(evict_loop1 and regain_mid and evict_loop2);
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var img = try x86.compileModule(a, &m, .native);
+    defer img.deinit(a);
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &img);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn (u64, u64, u64, u64, u64) callconv(.c) u64, 0);
+        const got = run(8, 100, 11, 23, 5);
+        var acc_exp: u64 = 5;
+        var ii: u64 = 8;
+        while (ii > 0) : (ii -= 1) acc_exp = (acc_exp ^ 11) +% (ii +% 11);
+        ii = 8;
+        while (ii > 0) : (ii -= 1) acc_exp = (((acc_exp ^ 100) +% 100) ^ 100) +% (ii +% 100);
+        ii = 8;
+        while (ii > 0) : (ii -= 1) acc_exp = (acc_exp ^ 23) +% (ii +% 23);
+        try t.expectEqual(acc_exp +% 100 +% 11 +% 23, got);
+    }
+}
+
+test "splits excludes late parameters defined outside entry from splitting and eviction" {
+    const t = std.testing;
+    const x86 = @import("x86_64.zig");
+    const regalloc = @import("regalloc.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b = try ssa.SsaBuilder.init(a, "late_param_split", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const loop2 = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const hot = try b.param(2);
+    const extra = try b.param(3);
+    const outer = try b.param(4);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.declareVar(2, .u64);
+    try b.writeVar(0, entry, n);
+    try b.writeVar(1, entry, extra);
+    try b.writeVar(2, entry, n);
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const next_acc = try b.add(try b.bitXor(acc, hot), try b.add(i, hot));
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, loop, next_i);
+    try b.writeVar(1, loop, next_acc);
+    try b.branch(next_i, loop, loop2);
+    try b.sealBlock(loop);
+
+    b.switchToBlock(loop2);
+    const j = try b.readVar(2, loop2);
+    const acc2 = try b.readVar(1, loop2);
+    const next_acc2 = try b.add(try b.bitXor(acc2, outer), try b.add(j, outer));
+    const next_j = try b.sub(j, try b.constU64(1));
+    try b.writeVar(2, loop2, next_j);
+    try b.writeVar(1, loop2, next_acc2);
+    try b.branch(next_j, loop2, exit);
+    try b.sealBlock(loop2);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    // Late `.param` instruction placed outside block 0.
+    const late = try b.param(1);
+    try b.ret(try b.add(try b.add(next_acc2, late), try b.add(hot, outer)));
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 3 });
+    const X86Splits = For(X86TestArch);
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.map.len != 0);
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+    // Locate the late `.param` in `f` and verify it was never split or given fresh copies.
+    const late_id: Id = @intCast(mem.findScalarLast(ssa.Op, f.insts.items(.op), .param).?);
+    try t.expect(split.plan.alive.home[split.map[late_id]] == exit);
+    try t.expectEqual(.param, split.plan.func.insts.items(.op)[split.map[late_id]]);
+    for (0..split.plan.func.insts.len) |idx| {
+        if (mem.findScalar(Id, split.map, @intCast(idx)) != null) continue;
+        try t.expect(originOf(split.plan.func, split.map, @intCast(idx)) != late_id);
+    }
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var img = try x86.compileModule(a, &m, .native);
+    defer img.deinit(a);
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &img);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn (u64, u64, u64, u64, u64) callconv(.c) u64, 0);
+        var exp: u64 = 9;
+        var ii: u64 = 6;
+        while (ii > 0) : (ii -= 1) exp = (exp ^ 13) +% (ii +% 13);
+        ii = 6;
+        while (ii > 0) : (ii -= 1) exp = (exp ^ 77) +% (ii +% 77);
+        try t.expectEqual(exp +% 42 +% 13 +% 77, run(6, 42, 13, 9, 77));
+    }
+}
+
+test "splits handles a 128-block high-pressure function with nested hot loop cleanly" {
+    const t = std.testing;
+    const x86 = @import("x86_64.zig");
+    const opt = @import("../ir/opt.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 60 diamond cold blocks (120 blocks) + entry + outer loop + inner hot loop + exit = >124 blocks,
+    // with 18 live values across the function and a nested hot loop.
+    var b = try ssa.SsaBuilder.init(a, "big_nested", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const outer_n = try b.param(0);
+    const inner_n = try b.param(1);
+    const p2 = try b.param(2);
+    const p3 = try b.param(3);
+    const p4 = try b.param(4);
+    const p5 = try b.param(5);
+    var live: [16]Id = undefined;
+    live[0] = try b.add(p2, p3);
+    live[1] = try b.bitXor(p3, p4);
+    live[2] = try b.add(p4, p5);
+    live[3] = try b.sub(p5, p2);
+    for (4..live.len) |k| {
+        live[k] = try b.add(live[k - 4], try b.constU64(k * 7 + 1));
+    }
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.declareVar(2, .u64);
+    try b.writeVar(0, entry, outer_n);
+    try b.writeVar(2, entry, live[0]);
+
+    const outer_head = try b.createBlock();
+    const inner_head = try b.createBlock();
+    const outer_latch = try b.createBlock();
+    const chain_start = try b.createBlock();
+    try b.jump(outer_head);
+
+    b.switchToBlock(outer_head);
+    const oi = try b.readVar(0, outer_head);
+    try b.writeVar(1, outer_head, inner_n);
+    try b.jump(inner_head);
+
+    b.switchToBlock(inner_head);
+    const ii = try b.readVar(1, inner_head);
+    const acc = try b.readVar(2, inner_head);
+    const step1 = try b.add(acc, live[0]);
+    const step2 = try b.bitXor(step1, live[1]);
+    const step3 = try b.add(step2, live[2]);
+    const step4 = try b.bitXor(step3, ii);
+    const next_ii = try b.sub(ii, try b.constU64(1));
+    try b.writeVar(1, inner_head, next_ii);
+    try b.writeVar(2, inner_head, step4);
+    try b.branch(next_ii, inner_head, outer_latch);
+    try b.sealBlock(inner_head);
+
+    b.switchToBlock(outer_latch);
+    try b.sealBlock(outer_latch);
+    const next_oi = try b.sub(oi, try b.constU64(1));
+    try b.writeVar(0, outer_latch, next_oi);
+    try b.branch(next_oi, outer_head, chain_start);
+    try b.sealBlock(outer_head);
+
+    // 60 cold diamond blocks (>120 blocks total) reading all 16 live values after the nested loop.
+    var cur = chain_start;
+    var cur_val = step4;
+    for (0..60) |step| {
+        const side_blk = try b.createBlock();
+        const join_blk = try b.createBlock();
+        b.switchToBlock(cur);
+        try b.sealBlock(cur);
+        try b.writeVar(2, cur, cur_val);
+        const cond = try b.bitAnd(cur_val, try b.constU64(1));
+        try b.branch(cond, side_blk, join_blk);
+
+        b.switchToBlock(side_blk);
+        try b.sealBlock(side_blk);
+        try b.writeVar(2, side_blk, try b.add(cur_val, live[step % live.len]));
+        try b.jump(join_blk);
+
+        b.switchToBlock(join_blk);
+        try b.sealBlock(join_blk);
+        cur_val = try b.readVar(2, join_blk);
+        cur = join_blk;
+    }
+    b.switchToBlock(cur);
+    for (live) |v| cur_val = try b.add(cur_val, v);
+    try b.ret(cur_val);
+    const f = try b.finish();
+    try t.expect(f.blocks.items.len > 120);
+
+    const X86Splits = For(X86TestArch);
+    const whole = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.plan.cost() <= whole.cost());
+    if (split.map.len != 0) try splits_check.prove(a, &f, split.plan.func, split.map);
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    const saved_left_out = opt.passes.left_out;
+    defer opt.passes.left_out = saved_left_out;
+    opt.passes.left_out.insert(.splits);
+    var img_no_split = try x86.compileModule(a, &m, .native);
+    defer img_no_split.deinit(a);
+    opt.passes.left_out = saved_left_out;
+    var img = try x86.compileModule(a, &m, .native);
+    defer img.deinit(a);
+    try t.expect((try countX86SpillMem(img.functionBytes(0))) <= (try countX86SpillMem(img_no_split.functionBytes(0))));
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &img);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn (u64, u64, u64, u64, u64, u64) callconv(.c) u64, 0);
+        const got = run(4, 5, 10, 20, 30, 40);
+        var l_exp: [16]u64 = undefined;
+        l_exp[0] = 10 +% 20;
+        l_exp[1] = 20 ^ 30;
+        l_exp[2] = 30 +% 40;
+        l_exp[3] = 40 -% 10;
+        for (4..l_exp.len) |k| l_exp[k] = l_exp[k - 4] +% (k * 7 + 1);
+        var exp = l_exp[0];
+        var o: u64 = 4;
+        while (o > 0) : (o -= 1) {
+            var j: u64 = 5;
+            while (j > 0) : (j -= 1) exp = (((exp +% l_exp[0]) ^ l_exp[1]) +% l_exp[2]) ^ j;
+        }
+        for (0..60) |step| {
+            if (exp & 1 != 0) exp = exp +% l_exp[step % l_exp.len];
+        }
+        for (l_exp) |v| exp = exp +% v;
+        try t.expectEqual(exp, got);
+    }
+}
+
+test "splits handles unwind landing-pad transitions and exact save prices" {
+    const t = std.testing;
+    const regalloc = @import("regalloc.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b = try ssa.SsaBuilder.init(a, "unwind_split", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const call_blk = try b.createBlock();
+    const normal = try b.createBlock();
+    const pad = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const fp = try b.param(0);
+    const n = try b.param(1);
+    const both = try b.param(2);
+    const pad_only = try b.param(3);
+    const seed = try b.param(4);
+    try b.jump(call_blk);
+
+    b.switchToBlock(call_blk);
+    try b.sealBlock(call_blk);
+    const call_res = try b.callIndirect(fp, .u64, &.{seed});
+    try b.unwind(normal, pad);
+
+    b.switchToBlock(normal);
+    try b.sealBlock(normal);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.writeVar(0, normal, n);
+    try b.writeVar(1, normal, call_res);
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const next_acc = try b.add(try b.bitXor(acc, both), try b.add(i, both));
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, loop, next_i);
+    try b.writeVar(1, loop, next_acc);
+    try b.branch(next_i, loop, exit);
+    try b.sealBlock(loop);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(try b.add(next_acc, both));
+
+    b.switchToBlock(pad);
+    try b.sealBlock(pad);
+    _ = try b.caught(.cleanup);
+    try b.ret(try b.add(both, pad_only));
+
+    const f = try b.finish();
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    // Caller-saved only so the call-crossing value in the unwind block pays save costs
+    // and `splits` splits the call-free loop into a register cleanly.
+    Sample.only(&.{ 7, 6, 8 });
+    const X86Splits = For(X86TestArch);
+    const whole = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    const p = &whole.placing;
+    try t.expectEqual(@as(usize, 1), p.calls.len);
+    const c = &p.calls[0];
+    try t.expectEqual(pad, c.pad);
+
+    // Find `both` (param 2, live on both normal return and landing pad) and `pad_only` (param 3, live only in pad).
+    var both_w: Id = NONE;
+    var pad_only_w: Id = NONE;
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 2) both_w = p.webs.find(@intCast(idx));
+        if (op == .param and aux == 3) pad_only_w = p.webs.find(@intCast(idx));
+    }
+    try t.expect(both_w != NONE and pad_only_w != NONE);
+    const call_often: i64 = c.often;
+    const pad_often: i64 = whole.often[pad];
+    // `both` emits store + normal reload + pad reload; `pad_only` emits store + pad reload only.
+    try t.expectEqual(2 * call_often + pad_often, p.savePrice(both_w, p.webs.web[both_w].spans, c));
+    try t.expectEqual(call_often + pad_often, p.savePrice(pad_only_w, p.webs.web[pad_only_w].spans, c));
+
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+}
+
+test "splits handles negative-loss call-crossing victims and respects step and place budgets" {
+    const t = std.testing;
+    const regalloc = @import("regalloc.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build a function where a call-crossing value lives in a caller-saved register across
+    // a loop containing calls, so evicting it in that region produces a negative `loss()`.
+    var b = try ssa.SsaBuilder.init(a, "neg_loss_budget", &.{ .ptr, .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const fp = try b.param(0);
+    const n = try b.param(1);
+    const victim = try b.param(2);
+    const hot = try b.param(3);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.writeVar(0, entry, n);
+    try b.writeVar(1, entry, victim);
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const c1 = try b.callIndirect(fp, .u64, &.{acc});
+    const c2 = try b.callIndirect(fp, .u64, &.{c1});
+    const next_acc = try b.add(try b.add(c2, hot), hot);
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, loop, next_i);
+    try b.writeVar(1, loop, next_acc);
+    try b.branch(next_i, loop, exit);
+    try b.sealBlock(loop);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(try b.add(try b.add(next_acc, victim), hot));
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{7});
+    const X86Splits = For(X86TestArch);
+    var plan = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    var search = (try X86Splits.Search.init(a, &plan)) orelse return error.TestUnexpectedResult;
+
+    // Directly confirm `loss()` is negative when evicting a victim across 2 calls with 0 loop reads,
+    // and that `edgeCost()` charges reg -> mem stores into coalesced phis even when `home == false`.
+    const victim_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 2) break plan.placing.webs.find(@intCast(idx));
+    } else unreachable;
+    search.side[loop] = 1;
+    const evict_loss = try search.loss(victim_id, 1, 7);
+    search.side[loop] = 0;
+    try t.expect(evict_loss < 0);
+    try t.expectEqual(@as(i64, 100), X86Splits.Search.edgeCost(true, false, false, true, 100));
+    try t.expectEqual(@as(i64, 0), X86Splits.Search.edgeCost(true, false, false, false, 100));
+
+    // Positive control: with room in `most_places` and sufficient gain to overcome call saves,
+    // `theft()` succeeds (requiring thief + >=1 uncut victim); with only one cut slot left, it returns null.
+    const hot_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 3) break plan.placing.webs.find(@intCast(idx));
+    } else unreachable;
+    const hot_life = try search.lifeOf(hot_id);
+    const high_gain: i64 = 1_000_000;
+    search.side[loop] = 1;
+    const found = (try search.theft(hot_id, hot_life, 1, high_gain, 0)) orelse return error.TestUnexpectedResult;
+    try t.expect(found.count >= 1);
+    const cap_cuts = most_places / f.blocks.items.len;
+    try search.cuts.resize(a, cap_cuts - 1);
+    try t.expectEqual(@as(?X86Splits.Search.Theft, null), try search.theft(hot_id, hot_life, 1, high_gain, 0));
+    search.side[loop] = 0;
+    search.cuts.items.len = 0;
+
+    // Exhausting `steps` stops `fill()` and `take()` cleanly with zero additional cuts.
+    search.steps = most_steps;
+    for (search.waiting) |w| {
+        try search.fill(w);
+        try search.take(w);
+    }
+    try t.expectEqual(@as(usize, 0), search.cuts.items.len);
+
+    // Full split run under tight bank still preserves verifier invariants.
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.plan.cost() <= plan.cost());
+    if (split.map.len != 0) try splits_check.prove(a, &f, split.plan.func, split.map);
+}
+
+test "splits promotes a spilled hot loop value into a register while leaving its cold trap arm in memory" {
+    const t = std.testing;
+    const regalloc = @import("regalloc.zig");
+    const frequency = ssa.frequency;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Under a 3-register caller-saved bank, `hot_val` crosses 5 clobbering calls in `pre`
+    // (save cost 10*once > worth 9*once+1, forcing a spill in the unsplit plan) and is read in `loop`
+    // plus a cold callee + `.trap` arm. Splitting reloads `hot_val` into a register for `loop`,
+    // leaves `cold_trap` in memory, strictly lowers cost, and passes `splits_check.prove`.
+    var b = try ssa.SsaBuilder.init(a, "split_hot_vs_cold_trap", &.{ .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const pre = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    const cold_trap = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const seed = try b.param(1);
+    const hot_val = try b.param(2);
+    try b.jump(pre);
+    b.switchToBlock(pre);
+    try b.sealBlock(pre);
+    var cur = seed;
+    for (0..5) |_| cur = try b.call(1, .u64, &.{cur});
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.writeVar(0, pre, n);
+    try b.writeVar(1, pre, cur);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const next_acc = try b.bitXor(acc, hot_val);
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, loop, next_i);
+    try b.writeVar(1, loop, next_acc);
+    try b.branch(next_i, loop, exit);
+    try b.sealBlock(loop);
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.branch(next_acc, cold_trap, done);
+    b.switchToBlock(cold_trap);
+    try b.sealBlock(cold_trap);
+    const err_res = try b.call(0, .u64, &.{hot_val});
+    _ = try b.add(err_res, hot_val);
+    try b.trap();
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    try b.ret(next_acc);
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8 });
+    const X86Splits = For(X86TestArch);
+    const masks = [_]u32{ 0xffff | frequency.rare, 0xffff };
+    const whole = try X86Splits.Plan.init(a, &f, .native, &masks, &.{});
+    try t.expect(whole.cold[cold_trap]);
+    try t.expectEqual(frequency.cold_weight, whole.often[cold_trap]);
+    const hot_param: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 2) break @intCast(idx);
+    } else unreachable;
+    try t.expectEqual(.spill, whole.at(hot_param).tag);
+
+    const split = try X86Splits.run(a, &f, .native, &masks);
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+    // Inside `loop`, the value read by `bit_xor` must now reside in a register, while `cold_trap` reads memory.
+    const sf = split.plan.func;
+    const loop_blk = sf.blocks.items[loop];
+    const loop_xor = mem.findScalarPos(ssa.Op, sf.insts.items(.op), loop_blk.inst_start, .bit_xor).?;
+    const loop_hot_use = sf.insts.items(.rhs)[loop_xor];
+    try t.expectEqual(.reg, split.plan.at(loop_hot_use).tag);
+    const trap_blk = sf.blocks.items[cold_trap];
+    const trap_call = mem.findScalarPos(ssa.Op, sf.insts.items(.op), trap_blk.inst_start, .call).?;
+    const trap_arg = sf.callArgsOf(trap_call)[0];
+    try t.expectEqual(.spill, split.plan.at(trap_arg).tag);
+}
+
+test "intra-block splitting keeps active entry and epilogue clusters in registers across a dormant gap" {
+    const t = std.testing;
+    const x86 = @import("x86_64.zig");
+    const regalloc = @import("regalloc.zig");
+    const opt = @import("../ir/opt.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Single-block function with 4 GPRs: `key` is read 4x at entry, dormant across a middle
+    // region where 4 values (`m0..m3`) are each read 10x, then read 4x at the epilogue.
+    // Whole-function allocation must spill `key` (all 4 GPRs go to `acc` + `m0..m3`), and
+    // intra-block Def-Split + Cluster-Reload keeps `key` in a register during both active clusters.
+    var b = try ssa.SsaBuilder.init(a, "intra_single_block", &.{ .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const key = try b.param(0);
+    var acc = try b.param(1);
+    inline for (0..4) |k| {
+        acc = try b.add(try b.bitXor(acc, key), try b.constU64(k + 3));
+    }
+    var mid: [5]Id = undefined;
+    inline for (0..5) |k| mid[k] = try b.add(acc, try b.constU64(k * 7 + 1));
+    inline for (0..10) |_| {
+        inline for (0..5) |k| acc = try b.bitXor(acc, mid[k]);
+    }
+    inline for (0..4) |k| {
+        acc = try b.add(try b.bitXor(acc, key), try b.constU64(k + 19));
+    }
+    try b.ret(acc);
+    const f = try b.finish();
+    try t.expectEqual(@as(usize, 1), f.blocks.items.len);
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8, 9 });
+    const X86Splits = For(X86TestArch);
+    const whole = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    const key_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 0) break @intCast(idx);
+    } else unreachable;
+    try t.expectEqual(.spill, whole.at(key_id).tag);
+
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    const saved_left_out = opt.passes.left_out;
+    defer opt.passes.left_out = saved_left_out;
+    opt.passes.left_out.insert(.splits);
+    var img_no_split = try x86.compileModule(a, &m, .native);
+    defer img_no_split.deinit(a);
+    opt.passes.left_out = saved_left_out;
+    var img = try x86.compileModule(a, &m, .native);
+    defer img.deinit(a);
+    const mem_before = try countX86SpillMem(img_no_split.functionBytes(0));
+    const mem_after = try countX86SpillMem(img.functionBytes(0));
+    try t.expect(mem_after < mem_before);
+
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &img);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn (u64, u64) callconv(.c) u64, 0);
+        const kv: u64 = 0x1234_5678_9abc_def0;
+        var exp: u64 = 42;
+        for (0..4) |k| exp = (exp ^ kv) +% (k + 3);
+        var mv: [5]u64 = undefined;
+        for (0..5) |k| mv[k] = exp +% (k * 7 + 1);
+        for (0..10) |_| {
+            for (0..5) |k| exp ^= mv[k];
+        }
+        for (0..4) |k| exp = (exp ^ kv) +% (k + 19);
+        try t.expectEqual(exp, run(kv, 42));
+    }
+}
+
+test "intra-block Belady stealing evicts a dormant register occupant for a dense active cluster" {
+    const t = std.testing;
+    const x86 = @import("x86_64.zig");
+    const regalloc = @import("regalloc.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Constrain to 4 GPRs. Three values `d0`, `d1`, `d2` are read 10x at the end so they win
+    // registers across the whole block, while `hot` is read 6x in a tight middle cluster where
+    // `d0`/`d1`/`d2` are completely dormant. Belady stealing must evict one dormant occupant
+    // around the middle cluster and restore it afterward.
+    var b = try ssa.SsaBuilder.init(a, "intra_belady_steal", &.{ .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const seed = try b.param(0);
+    const salt = try b.param(1);
+    const d0 = try b.add(seed, try b.constU64(11));
+    const d1 = try b.bitXor(seed, try b.constU64(23));
+    const d2 = try b.add(salt, try b.constU64(37));
+    const hot = try b.bitXor(d0, salt);
+    var acc = try b.add(d1, d2);
+    // Dense 6-read active cluster of `hot` while `d0`, `d1`, `d2` are dormant.
+    inline for (0..6) |k| {
+        acc = try b.add(try b.bitXor(acc, hot), try b.constU64(k + 5));
+    }
+    // Heavy tail uses of `d0`, `d1`, `d2` so all three outrank `hot` in whole-function allocation.
+    inline for (0..10) |k| {
+        acc = try b.add(acc, try b.bitXor(d0, try b.constU64(k + 1)));
+        acc = try b.bitXor(acc, try b.add(d1, try b.constU64(k + 2)));
+        acc = try b.add(acc, try b.bitXor(d2, try b.constU64(k + 3)));
+    }
+    try b.ret(try b.add(acc, hot));
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8, 9 });
+    const X86Splits = For(X86TestArch);
+    const whole = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.plan.cost() <= whole.cost());
+    if (split.map.len != 0) try splits_check.prove(a, &f, split.plan.func, split.map);
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var img = try x86.compileModule(a, &m, .native);
+    defer img.deinit(a);
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &img);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn (u64, u64) callconv(.c) u64, 0);
+        const sv: u64 = 1001;
+        const sa: u64 = 777;
+        const dv0 = sv +% 11;
+        const dv1 = sv ^ 23;
+        const dv2 = sa +% 37;
+        const hv = dv0 ^ sa;
+        var exp = dv1 +% dv2;
+        for (0..6) |k| exp = (exp ^ hv) +% (k + 5);
+        for (0..10) |k| {
+            exp = exp +% (dv0 ^ (k + 1));
+            exp ^= (dv1 +% (k + 2));
+            exp = exp +% (dv2 ^ (k + 3));
+        }
+        try t.expectEqual(exp +% hv, run(sv, sa));
+    }
+}
+
+const PeakTracker = struct {
+    child: Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *PeakTracker) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *PeakTracker = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.live += len;
+        if (self.live > self.peak) self.peak = self.live;
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *PeakTracker = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ra)) return false;
+        self.live = self.live - memory.len + new_len;
+        if (self.live > self.peak) self.peak = self.live;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *PeakTracker = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        self.live = self.live - memory.len + new_len;
+        if (self.live > self.peak) self.peak = self.live;
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: mem.Alignment, ra: usize) void {
+        const self: *PeakTracker = @ptrCast(@alignCast(ctx));
+        self.live -= memory.len;
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
+test "splitting a multi-loop high-pressure function bounds peak memory and releases phase scratch" {
+    const t = std.testing;
+    const regalloc = @import("regalloc.zig");
+    var build_arena = heap.ArenaAllocator.init(t.allocator);
+    defer build_arena.deinit();
+    const ba = build_arena.allocator();
+
+    // 250 sequential loops with 40 long-lived values and a coalesced accumulator web across every loop.
+    const loop_count = 250;
+    const live_count = 40;
+    var b = try ssa.SsaBuilder.init(ba, "split_mem_budget", &.{ .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const seed = try b.param(1);
+    const salt = try b.param(2);
+    const one = try b.constU64(1);
+
+    var live: [live_count]Id = undefined;
+    live[0] = try b.add(seed, salt);
+    for (1..live_count) |k| {
+        live[k] = try b.bitXor(live[k - 1], try b.constU64(k * 13 + 7));
+    }
+    var acc = seed;
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    for (0..loop_count) |step| {
+        const loop = try b.createBlock();
+        const next = try b.createBlock();
+        try b.writeVar(0, b.current_block, n);
+        try b.writeVar(1, b.current_block, acc);
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const cur = try b.readVar(1, loop);
+        const picked = live[step % live_count];
+        const a1 = try b.add(try b.bitXor(cur, picked), picked);
+        const a2 = try b.add(a1, picked);
+        const i_next = try b.sub(i, one);
+        try b.writeVar(0, loop, i_next);
+        try b.writeVar(1, loop, a2);
+        try b.branch(i_next, loop, next);
+        try b.sealBlock(loop);
+        b.switchToBlock(next);
+        try b.sealBlock(next);
+        acc = a2;
+    }
+    for (live) |v| acc = try b.add(acc, v);
+    try b.ret(acc);
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8, 3, 12 });
+    const X86Splits = For(X86TestArch);
+
+    var whole_arena = heap.ArenaAllocator.init(t.allocator);
+    defer whole_arena.deinit();
+    const whole = try X86Splits.Plan.init(whole_arena.allocator(), &f, .native, null, &.{});
+
+    var out_tracker: PeakTracker = .{ .child = t.allocator };
+    var tmp_tracker: PeakTracker = .{ .child = t.allocator };
+    var out_arena = heap.ArenaAllocator.init(out_tracker.allocator());
+    defer out_arena.deinit();
+    const split = try X86Splits.runWith(out_arena.allocator(), tmp_tracker.allocator(), &f, .native, null);
+
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(whole_arena.allocator(), &f, split.plan.func, split.map);
+    // All Search/Edit/Intra phase scratch must be released before returning to codegen.
+    try t.expectEqual(@as(usize, 0), tmp_tracker.live);
+    try t.expect(out_tracker.peak + tmp_tracker.peak <= 24 * 1024 * 1024);
+}
+
+test "shared-row Edit.names preserves exact results when splitting a multi-value coalesced web" {
+    const t = std.testing;
+    const x86 = @import("x86_64.zig");
+    const regalloc = @import("regalloc.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A coalesced accumulator web spans 4 loops while 5 outer values compete for 4 registers,
+    // ensuring multiple members of one web share a single Edit.names row across cuts.
+    var b = try ssa.SsaBuilder.init(a, "shared_row_web", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const k0 = try b.param(1);
+    const k1 = try b.param(2);
+    const k2 = try b.param(3);
+    const k3 = try b.add(k0, k1);
+    const k4 = try b.bitXor(k1, k2);
+    const one = try b.constU64(1);
+    const keys = [_]Id{ k0, k1, k2, k3, k4 };
+    var acc = k0;
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    for (0..4) |step| {
+        const loop = try b.createBlock();
+        const next = try b.createBlock();
+        try b.writeVar(0, b.current_block, n);
+        try b.writeVar(1, b.current_block, acc);
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const cur = try b.readVar(1, loop);
+        const key = keys[step];
+        const step1 = try b.add(try b.bitXor(cur, key), key);
+        const step2 = try b.add(step1, i);
+        const i_next = try b.sub(i, one);
+        try b.writeVar(0, loop, i_next);
+        try b.writeVar(1, loop, step2);
+        try b.branch(i_next, loop, next);
+        try b.sealBlock(loop);
+        b.switchToBlock(next);
+        try b.sealBlock(next);
+        acc = step2;
+    }
+    for (keys) |k| acc = try b.add(acc, k);
+    try b.ret(acc);
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8, 3 });
+    const X86Splits = For(X86TestArch);
+    const whole = try X86Splits.Plan.init(a, &f, .native, null, &.{});
+    const split = try X86Splits.run(a, &f, .native, null);
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var img = try x86.compileModule(a, &m, .native);
+    defer img.deinit(a);
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &img);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u64, 0);
+        const kv = [_]u64{ 11, 29, 43, 11 +% 29, 29 ^ 43 };
+        var exp: u64 = kv[0];
+        for (0..4) |step| {
+            var ii: u64 = 7;
+            while (ii > 0) : (ii -= 1) exp = ((exp ^ kv[step]) +% kv[step]) +% ii;
+        }
+        for (kv) |v| exp = exp +% v;
+        try t.expectEqual(exp, run(7, 11, 29, 43));
+    }
 }

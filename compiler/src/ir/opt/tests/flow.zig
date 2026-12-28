@@ -1157,3 +1157,457 @@ test "a sum that is not one of its two values says that the other one is not zer
         }
     }
 }
+
+test "checked add and min bounds eliminate slice checks while wrapping add keeps them" {
+    const t = testing;
+    for ([_]enum { checked_const, checked_var, unchecked_wrap }{
+        .checked_const,
+        .checked_var,
+        .unchecked_wrap,
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "checked_slice", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const no_wrap = try b.createBlock();
+        const in_len = try b.createBlock();
+        const has_k = try b.createBlock();
+        const ok1 = try b.createBlock();
+        const ok2 = try b.createBlock();
+        const trap_blk = try b.createBlock();
+        const miss = try b.createBlock();
+        b.switchToBlock(entry);
+        const pos = try b.param(0);
+        // Slice length is at most `maxInt(i64)`.
+        const len = try b.lsr(try b.param(1), try b.constU64(1));
+        const k = if (case == .checked_var) try b.param(2) else try b.constU64(4);
+        const end = try b.add(pos, k);
+        if (case == .unchecked_wrap) {
+            try b.jump(no_wrap);
+        } else {
+            try b.branch(try b.cmp(.cmp_ult, end, pos), miss, no_wrap);
+        }
+        b.switchToBlock(no_wrap);
+        try b.branch(try b.cmp(.cmp_ule, end, len), in_len, miss);
+        b.switchToBlock(in_len);
+        if (case == .checked_var) {
+            try b.branch(try b.cmp(.cmp_ult, k, try b.constU64(2)), miss, has_k);
+        } else {
+            try b.jump(has_k);
+        }
+        b.switchToBlock(has_k);
+        try b.branch(try b.cmp(.cmp_ult, pos, len), ok1, trap_blk);
+        b.switchToBlock(ok1);
+        const pos1 = try b.add(pos, try b.constU64(1));
+        try b.branch(try b.cmp(.cmp_ult, pos1, len), ok2, trap_blk);
+        b.switchToBlock(ok2);
+        try b.ret(pos1);
+        b.switchToBlock(trap_blk);
+        try b.trap();
+        b.switchToBlock(miss);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(case == .unchecked_wrap, has_trap);
+    }
+}
+
+test "strided offset-guarded loop through min eliminates overflow and bounds checks only when bounded" {
+    const t = testing;
+    // `slice_bound`: `limit = min(n, len)` with `len <= maxInt(i64)` proves `i + 4` cannot wrap and `i + 3 < len`.
+    // `full_bound`: `limit` may be `u64::MAX`, so `i + 4` CAN wrap and its overflow trap must remain.
+    for ([_]bool{ true, false }) |slice_bound| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "strided", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const check_len = try b.createBlock();
+        const body = try b.createBlock();
+        const ok1 = try b.createBlock();
+        const ok2 = try b.createBlock();
+        const panic_blk = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const raw_len = try b.param(0);
+        const len = if (slice_bound) try b.lsr(raw_len, try b.constU64(1)) else raw_len;
+        const n = try b.param(1);
+        const limit = try b.select(.u64, try b.cmp(.cmp_ult, n, len), n, len);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        const next = try b.add(i, try b.constU64(4));
+        try b.branch(try b.cmp(.cmp_ult, next, i), panic_blk, check_len);
+        b.switchToBlock(check_len);
+        try b.branch(try b.cmp(.cmp_ule, next, limit), body, exit);
+        b.switchToBlock(body);
+        try b.branch(try b.cmp(.cmp_ult, i, len), ok1, panic_blk);
+        b.switchToBlock(ok1);
+        const idx3 = try b.add(i, try b.constU64(3));
+        try b.branch(try b.cmp(.cmp_ult, idx3, len), ok2, panic_blk);
+        b.switchToBlock(ok2);
+        try b.writeVar(0, ok2, next);
+        try b.writeVar(1, ok2, try b.add(acc, idx3));
+        try b.jump(head);
+        b.switchToBlock(panic_blk);
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        for (0..4) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(!slice_bound, has_trap);
+    }
+}
+
+test "remaining-space guarded refill loop proves pos <= len unless base or step is invalid" {
+    const t = testing;
+    const Case = enum { valid, bad_base, bad_step };
+    for (std.enums.values(Case)) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "refill", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const try_refill = try b.createBlock();
+        const check_rem = try b.createBlock();
+        const refill = try b.createBlock();
+        const join = try b.createBlock();
+        const panic_blk = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const len = try b.lsr(try b.param(0), try b.constU64(1));
+        const flag = try b.param(1);
+        const start = if (case == .bad_base) try b.param(2) else try b.constU64(0);
+        try b.writeVar(0, entry, start);
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const pos = try b.readVar(0, head);
+        const n = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, n, flag), try_refill, join);
+        b.switchToBlock(try_refill);
+        const rem = try b.sub(len, pos);
+        try b.branch(try b.cmp(.cmp_ult, len, pos), panic_blk, check_rem);
+        b.switchToBlock(check_rem);
+        try b.branch(try b.cmp(.cmp_ult, rem, try b.constU64(4)), exit, refill);
+        b.switchToBlock(refill);
+        const step: u64 = if (case == .bad_step) 5 else 4;
+        try b.writeVar(0, refill, try b.add(pos, try b.constU64(step)));
+        try b.jump(join);
+        b.switchToBlock(join);
+        const next_pos = try b.readVar(0, join);
+        try b.writeVar(0, join, next_pos);
+        try b.writeVar(1, join, try b.add(n, try b.constU64(1)));
+        try b.branch(try b.cmp(.cmp_ult, n, try b.constU64(10)), head, exit);
+        b.switchToBlock(panic_blk);
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(pos);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        for (0..4) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(case != .valid, has_trap);
+    }
+}
+
+test "downward strided loop proves rem <= len and index bounds unless step exceeds guard" {
+    const t = testing;
+    for ([_]u64{ 4, 5 }) |step| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "countdown", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const ok1 = try b.createBlock();
+        const ok2 = try b.createBlock();
+        const panic_blk = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const len = try b.lsr(try b.param(0), try b.constU64(1));
+        try b.writeVar(0, entry, len);
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const rem = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, rem, try b.constU64(4)), exit, body);
+        b.switchToBlock(body);
+        const i = try b.sub(len, rem);
+        try b.branch(try b.cmp(.cmp_ult, len, rem), panic_blk, ok1);
+        b.switchToBlock(ok1);
+        const idx3 = try b.add(i, try b.constU64(3));
+        try b.branch(try b.cmp(.cmp_ult, idx3, len), ok2, panic_blk);
+        b.switchToBlock(ok2);
+        try b.writeVar(0, ok2, try b.sub(rem, try b.constU64(step)));
+        try b.writeVar(1, ok2, try b.add(acc, idx3));
+        try b.jump(head);
+        b.switchToBlock(panic_blk);
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        for (0..4) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(step == 5, has_trap);
+    }
+}
+
+test "adds_c, subs_b, transitive signed orders, and lsr equality narrow ranges soundly" {
+    const t = testing;
+    // 1. `subs_b` false edge proves `b <= a`; `lsr(x, 5) == 0` proves `x < 32`.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "subs_lsr", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const ok_sub = try b.createBlock();
+        const ok_shift = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.branch(try b.subsB(x, y), out, ok_sub);
+        b.switchToBlock(ok_sub);
+        const sh = try b.lsr(y, try b.constU64(5));
+        try b.branch(try b.cmp(.cmp_eq, sh, try b.constU64(0)), ok_shift, out);
+        b.switchToBlock(ok_shift);
+        const c1 = try b.cmp(.cmp_ule, y, x);
+        const c2 = try b.cmp(.cmp_ult, y, try b.constU64(32));
+        try b.ret(try b.bitAnd(try b.reinterpret(c1, .u64), try b.reinterpret(c2, .u64)));
+        b.switchToBlock(out);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        for (0..3) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(ok_shift).lhs;
+        try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[ret_val]);
+        try t.expectEqual(@as(u64, 1), f.constValueAt(ret_val));
+    }
+    // 1b. `x >> 1 == 0` leaves bit 0 unconstrained: `x < 2` folds to 1, while `x == 1` MUST stay undecided.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "lsr_lowbit", &.{.u64}, .i1);
+        const entry = try b.createBlock();
+        const ok = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(try b.cmp(.cmp_eq, try b.lsr(x, try b.constU64(1)), try b.constU64(0)), ok, out);
+        b.switchToBlock(ok);
+        try b.ret(try b.cmp(.cmp_eq, x, try b.constU64(1)));
+        b.switchToBlock(out);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(ok).lhs;
+        try t.expect(f.insts.items(.op)[ret_val] != .const_u64);
+    }
+    // 1c. `(x +% 3) < x` proves `x >= maxInt(u64) - 2`, while `x < (x +% 3)` MUST keep `x == 5` reachable.
+    for ([_]bool{ true, false }) |wrapped| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "wrap_dir", &.{.u64}, .i1);
+        const entry = try b.createBlock();
+        const taken = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const sum = try b.add(x, try b.constU64(3));
+        const cmp = if (wrapped) try b.cmp(.cmp_ult, sum, x) else try b.cmp(.cmp_ult, x, sum);
+        try b.branch(cmp, taken, out);
+        b.switchToBlock(taken);
+        try b.ret(try b.cmp(.cmp_eq, x, try b.constU64(5)));
+        b.switchToBlock(out);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(taken).lhs;
+        try t.expectEqual(wrapped, f.insts.items(.op)[ret_val] == .const_u64);
+        if (wrapped) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+    // 2. Transitive signed order `a < b && b <= c => a < c`, while reversed `c < a` is false and `a <= b` with `b <= c`
+    // does NOT imply `a < c`.
+    for ([_]bool{ true, false }) |strict_first| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "signed_trans", &.{ .u64, .u64, .u64 }, .i1);
+        const entry = try b.createBlock();
+        const mid = try b.createBlock();
+        const both = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const z = try b.param(2);
+        try b.branch(try b.cmp(if (strict_first) .cmp_lt else .cmp_le, x, y), mid, out);
+        b.switchToBlock(mid);
+        try b.branch(try b.cmp(.cmp_le, y, z), both, out);
+        b.switchToBlock(both);
+        try b.ret(try b.cmp(.cmp_lt, x, z));
+        b.switchToBlock(out);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(both).lhs;
+        try t.expectEqual(strict_first, f.insts.items(.op)[ret_val] == .const_u64);
+        if (strict_first) try t.expectEqual(@as(u64, 1), f.constValueAt(ret_val));
+    }
+}
+
+test "jump threading resolves a join branch whose comparison was computed in a dominating block" {
+    const t = testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "dom_thread", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const small = try b.createBlock();
+    const other = try b.createBlock();
+    const join = try b.createBlock();
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    // Computed in `entry`, BEFORE the join block `join` branches on it.
+    const wide_check = try b.cmp(.cmp_ult, x, try b.constU64(256));
+    try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(128)), small, other);
+    b.switchToBlock(small);
+    try b.writeVar(0, small, try b.add(x, y));
+    try b.jump(join);
+    b.switchToBlock(other);
+    try b.writeVar(0, other, try b.sub(x, y));
+    try b.jump(join);
+    b.switchToBlock(join);
+    const v = try b.readVar(0, join);
+    try b.branch(wide_check, yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.add(v, try b.constU64(1)));
+    b.switchToBlock(no);
+    try b.ret(try b.add(v, try b.constU64(2)));
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try flow.run(a, &f, a, false));
+    try ssa.validateFunc(a, &f, null);
+    // `small` threads directly to `yes`, leaving `join` with only `other` as predecessor.
+    var saw_phi = false;
+    for (f.insts.items(.op)) |op| {
+        if (op == .phi) {
+            saw_phi = true;
+        }
+    }
+    // `yes` gets a phi from `small` and `join`, while `small -> join` is gone so only 2 branches remain.
+    try t.expect(saw_phi);
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+}
+
+test "flow proves narrow signed add/sub overflow dead after sign-extended bound and keeps unsafe cases" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]struct { is_sub: bool, bit_mask: bool, safe: bool }{
+        .{ .is_sub = false, .bit_mask = false, .safe = true },
+        .{ .is_sub = false, .bit_mask = true, .safe = true },
+        .{ .is_sub = true, .bit_mask = false, .safe = true },
+        .{ .is_sub = false, .bit_mask = false, .safe = false },
+        .{ .is_sub = true, .bit_mask = false, .safe = false },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "narrow_ovf", &.{.u64}, .i1);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.bitAnd(try b.param(0), try b.constU64(0xffff_ffff));
+        const sext = try b.asr(try b.shl(x, try b.constU64(32)), try b.constU64(32));
+        // Safe add: `sext < 6` (`[-2^31, 5]`, +1 fits). Unsafe add: `sext >= 0` (`[0, 2^31-1]`, +1 can wrap).
+        // Safe sub: `-6 < sext` (`[-5, 2^31-1]`, -1 fits). Unsafe sub: `sext < 6` (`i32::MIN - 1` wraps).
+        const cond = if (!case.is_sub and case.safe)
+            try b.cmp(.cmp_le, try b.constU64(6), sext)
+        else if (case.is_sub and case.safe)
+            try b.cmp(.cmp_le, sext, try b.constU64(@bitCast(@as(i64, -6))))
+        else if (!case.is_sub)
+            try b.cmp(.cmp_lt, sext, try b.constU64(0))
+        else
+            try b.cmp(.cmp_le, try b.constU64(6), sext);
+        try b.branch(cond, exit, body);
+        b.switchToBlock(body);
+        const one = try b.constU64(1);
+        const raw = if (case.is_sub) try b.sub(x, one) else try b.add(x, one);
+        const v = try b.bitAnd(raw, try b.constU64(0xffff_ffff));
+        const both = try b.bitAnd(try b.bitXor(x, v), try b.bitXor(one, if (case.is_sub) x else v));
+        const ovf = if (case.bit_mask)
+            try b.cmp(.cmp_ne, try b.bitAnd(both, try b.constU64(0x8000_0000)), try b.constU64(0))
+        else
+            try b.cmp(.cmp_ule, try b.constU64(0x8000_0000), both);
+        try b.ret(ovf);
+        b.switchToBlock(exit);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(body).lhs;
+        try t.expectEqual(case.safe, f.insts.items(.op)[ret_val] == .const_u64);
+        if (case.safe) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+}
+
+test "flow proves umulh zero from transitive order upper bounds" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]bool{ true, false }) |safe| {
+        var b = try ssa.SsaBuilder.init(a, "mul_bound", &.{ .u64, .u64, .u64 }, .i1);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const check_n = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const idx = try b.param(0);
+        const n = try b.param(1);
+        const stride = try b.param(2);
+        const cap = try b.constU64(if (safe) 1_000_000 else (@as(u64, 1) << 40));
+        try b.branch(try b.cmp(.cmp_ule, n, cap), check_n, exit);
+        b.switchToBlock(check_n);
+        try b.branch(try b.cmp(.cmp_ult, idx, n), body, exit);
+        b.switchToBlock(body);
+        const s = try b.bitAnd(stride, try b.constU64(if (safe) 0xffff else 0xffff_ffff));
+        const hi = try b.umulh(idx, s);
+        const ovf = try b.cmp(.cmp_ne, hi, try b.constU64(0));
+        try b.ret(ovf);
+        b.switchToBlock(exit);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(body).lhs;
+        try t.expectEqual(safe, f.insts.items(.op)[ret_val] == .const_u64);
+        if (safe) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+}

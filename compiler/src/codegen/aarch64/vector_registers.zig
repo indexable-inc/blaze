@@ -58,7 +58,7 @@ pub fn hands(op: ssa.VectorOp, inputs: [3]u5, to: u5) Hands {
             r.* = take(&h, &used);
         }
     }
-    if (op.shifts() != null or (op == .vroli and h.inputs[0] == to)) h.spare = take(&h, &used);
+    if (op.shifts() != null or ((op == .vroli or op == .vshuf_u32x4) and h.inputs[0] == to)) h.spare = take(&h, &used);
     if (op == .vmul_u64x2) h.takes |= product;
     if (to == 0) h.takes |= bit(0);
     return h;
@@ -88,6 +88,12 @@ pub fn taken(op: ssa.Op, aux: u32) u32 {
         else => 0,
     };
 }
+
+pub const bank: @import("../vector_homes.zig").Bank = .{
+    .order = &order,
+    .saved = saved,
+    .taken = taken,
+};
 
 test "an operation has its operands apart, and takes no more than it said before they had registers" {
     const t = std.testing;
@@ -120,7 +126,7 @@ test "an operation has its operands apart, and takes no more than it said before
                             }
                             if (op.updates()) try t.expect(r != h.out);
                         }
-                        if (op.shifts() != null or op == .vroli and h.inputs[0] == h.out) {
+                        if (op.shifts() != null or (op == .vroli or op == .vshuf_u32x4) and h.inputs[0] == h.out) {
                             for (h.inputs[0..count]) |r| try t.expect(r != h.spare);
                         }
                     }

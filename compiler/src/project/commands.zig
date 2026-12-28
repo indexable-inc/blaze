@@ -1,5 +1,4 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
-// TODO: Let check, build and test select named features, all features or no defaults through the same options as world.
 const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
@@ -112,6 +111,8 @@ pub const Persistent = struct {
     memory: heap.ArenaAllocator = .init(general),
     lib: ?*Library = null,
     key: S = "",
+    lib_profile: @FieldType(graph.Options, "profile") = .dev,
+    lib_single: bool = false,
     test_home: if (builtin.is_test) ?S else void = if (builtin.is_test) null else {},
 
     pub fn init(io: Io) !Persistent {
@@ -152,13 +153,16 @@ pub const Persistent = struct {
         self.lease.release();
     }
 
-    // The process fixes the compiler and pinned library. Recheck script inputs and target.
+    // The process fixes the compiler and pinned library. Recheck script inputs, target, profile and mode.
     fn library(self: *Persistent, a: A, io: Io, options: graph.Options) !*Library {
         const corpus = try files.corpus(a);
         const key = try @import("replay.zig").identity(a, io, corpus);
+        const lib_opts = options.library();
         if (self.lib) |l| {
             if (std.mem.eql(u8, self.key, key) and
-                std.mem.eql(u8, l.triple, options.target) and
+                std.mem.eql(u8, l.triple, lib_opts.target) and
+                self.lib_profile == lib_opts.profile and
+                self.lib_single == lib_opts.single_package and
                 try l.uses.current(a, io, corpus))
             {
                 return l;
@@ -169,6 +173,8 @@ pub const Persistent = struct {
         _ = self.memory.reset(.free_all);
         const memory = self.memory.allocator();
         self.key = try memory.dupe(u8, key);
+        self.lib_profile = lib_opts.profile;
+        self.lib_single = lib_opts.single_package;
         const l = try memory.create(Library);
         l.* = try Library.load(memory, general, io, options, self.lease.pool);
         self.lib = l;
@@ -188,7 +194,7 @@ fn acquire(io: Io) !pool.SharedPoolLease {
 }
 
 fn threads() !u32 {
-    return try pool.requestedJobs() orelse @intCast(try std.Thread.getCpuCount());
+    return pool.defaultJobs();
 }
 
 /// What a command takes from earlier checks of the package.
@@ -224,14 +230,17 @@ const How = struct {
     depth: checker.Depth,
     goal: @FieldType(project.Options, "goal") = .targets,
     member: ?S = null,
+    bin: ?S = null,
     single_package: bool = false,
     tests: bool = false,
     stored_macros: bool = false,
     records: ?*Records = null,
     features: []const S = &.{},
     all_features: bool = false,
+    default_features: bool = true,
     until: ?S = null,
     profile: @FieldType(graph.Options, "profile") = .dev,
+    opt: native.Goal = .build,
     rust_version: ?[3]u16 = null,
 };
 
@@ -434,7 +443,6 @@ fn load(
         db,
         try p.crates(a),
         &p.plan,
-        p.keys,
         at,
         if (opened.program) |x| &x.own else judged,
         .{ .pool = workers },
@@ -473,6 +481,30 @@ fn load(
     };
 }
 
+const SourceLocation = struct { real: S, dir: S, file: ?S };
+
+fn sourceLocation(a: A, io: Io, given: S) !SourceLocation {
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
+    const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real))
+        fs.path.basename(real)
+    else
+        null;
+    const dir = if (file != null) fs.path.dirname(real).? else real;
+    return .{ .real = real, .dir = dir, .file = file };
+}
+
+fn reportMissingProgram(messages: *Io.Writer, rows: ?*Rows, name: S, dir: S) !void {
+    try messages.print("there is no program `{s}` in {s}\n", .{ name, dir });
+    if (rows) |result| {
+        try result.add(.{
+            .crate = name,
+            .file = dir,
+            .code = "missing_target",
+            .message = "no matching program to build",
+        });
+    }
+}
+
 fn openQueries(
     a: A,
     io: Io,
@@ -485,12 +517,10 @@ fn openQueries(
 ) !Opened {
     const backing = scratchBacking();
     const start = now();
-    const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
-    const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real))
-        fs.path.basename(real)
-    else
-        null;
-    const dir = if (file != null) fs.path.dirname(real).? else real;
+    const loc = try sourceLocation(a, io, given);
+    const real = loc.real;
+    const file = loc.file;
+    const dir = loc.dir;
     var cache = try project.registry(a, io, how.until);
     if (how.until == null) cache.configure_registry = project.configureRegistry;
     errdefer if (cache.last_missing) |name|
@@ -503,6 +533,7 @@ fn openQueries(
         .single_package = how.single_package,
         .features = how.features,
         .all_features = how.all_features,
+        .default_features = how.default_features,
         .profile = how.profile,
     };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), messages);
@@ -514,6 +545,14 @@ fn openQueries(
     if (scripts) |*s| {
         s.stored_macros = how.stored_macros;
         s.script_inputs = how.script_inputs;
+        s.build = .{
+            .goal = switch (how.opt) {
+                .build => .build,
+                .speed => .speed,
+                .size => .size,
+            },
+            .profile = how.profile,
+        };
         if (target == Target.host) {
             s.making.library = shared orelse if (active) |x| try x.library(a, io, options) else null;
         }
@@ -528,6 +567,7 @@ fn openQueries(
         .file = file,
         .goal = how.goal,
         .member = how.member,
+        .bin = how.bin,
         .graph = options,
         .pool = workers,
         .rust_version = how.rust_version,
@@ -569,7 +609,7 @@ fn openQueries(
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
     const what: ?S = switch (how.from) {
-        .kept => "",
+        .kept => try checkIdentity(a, how.features, how.all_features, how.default_features),
         .built => |b| b.what,
         .fresh, .verdicts => null,
     };
@@ -774,7 +814,6 @@ fn here(
         db,
         try p.crates(scratch),
         &p.plan,
-        p.keys,
         if (how.from == .fresh) null else placed(lib),
         null,
         .{ .pool = o.pool },
@@ -913,6 +952,9 @@ fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: 
         .rows = rows,
         .from = o.from,
         .depth = .flow,
+        .features = o.features,
+        .all_features = o.all_features,
+        .default_features = o.default_features,
         .rust_version = o.rust_version,
     }) catch |err| {
         if (err == error.Unchanged) return 0;
@@ -1019,6 +1061,80 @@ const Words = struct {
     }
 };
 
+const FeatureArgs = struct {
+    list: ArrayList(S) = .empty,
+    all_features: bool = false,
+    no_default_features: bool = false,
+
+    const Match = enum { consumed, unmatched, invalid };
+    const Flag = enum {
+        @"--features",
+        @"--all-features",
+        @"--no-default-features",
+    };
+
+    fn take(self: *FeatureArgs, a: A, arg: S, words: *Words) A.Error!Match {
+        const flag = meta.stringToEnum(Flag, arg) orelse return .unmatched;
+        switch (flag) {
+            .@"--all-features" => {
+                if (self.all_features) return .invalid;
+                self.all_features = true;
+            },
+            .@"--no-default-features" => {
+                if (self.no_default_features) return .invalid;
+                self.no_default_features = true;
+            },
+            .@"--features" => {
+                const raw = words.nonempty() orelse return .invalid;
+                if (raw[0] == '-') return .invalid;
+                const before = self.list.items.len;
+                var it = std.mem.tokenizeAny(u8, raw, ", \t\r\n");
+                while (it.next()) |name| {
+                    if (name[0] == '-') return .invalid;
+                    try self.list.append(a, name);
+                }
+                if (self.list.items.len == before) return .invalid;
+            },
+        }
+        return .consumed;
+    }
+
+    fn apply(self: FeatureArgs, target: anytype) void {
+        target.features = self.list.items;
+        target.all_features = self.all_features;
+        target.default_features = !self.no_default_features;
+    }
+};
+
+fn featureKey(a: A, features: []const S, all_features: bool, default_features: bool) !S {
+    if (default_features and !all_features and features.len == 0) return "";
+    var out: Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    if (!default_features) try w.writeAll("no-default ");
+    if (all_features) try w.writeAll("all-features ");
+    if (features.len != 0) {
+        const sorted = try a.dupe(S, features);
+        std.mem.sort(S, sorted, {}, struct {
+            fn less(_: void, lhs: S, rhs: S) bool {
+                return std.mem.order(u8, lhs, rhs) == .lt;
+            }
+        }.less);
+        try w.writeAll("features ");
+        var prev: ?S = null;
+        for (sorted) |name| {
+            if (prev) |p| if (std.mem.eql(u8, p, name)) continue;
+            prev = name;
+            try w.print("{d}:{s} ", .{ name.len, name });
+        }
+    }
+    return out.written();
+}
+
+fn checkIdentity(a: A, features: []const S, all_features: bool, default_features: bool) !S {
+    const key = try featureKey(a, features, all_features, default_features);
+    return if (key.len == 0) "" else fmt.allocPrint(a, "check {s}", .{key});
+}
+
 pub const Rename = struct { id: S, label: S };
 
 /// One selected crate, one checked fix. The rows writer still owns the
@@ -1085,6 +1201,7 @@ pub const WorldOptions = struct {
     /// Beside the default ones.
     features: []const S = &.{},
     all_features: bool = false,
+    default_features: bool = true,
     /// Each crate that `test` builds, one record after the other.
     tests: bool = false,
     both: bool = false,
@@ -1092,7 +1209,7 @@ pub const WorldOptions = struct {
     /// Null for what the usage does not have.
     pub fn parse(a: A, args: []const S) !?WorldOptions {
         var o: WorldOptions = .{ .dir = "" };
-        var features: ArrayList(S) = .empty;
+        var feature_args: FeatureArgs = .{};
         var words: Words = .{ .args = args };
         const Flag = enum {
             @"--definition",
@@ -1101,11 +1218,14 @@ pub const WorldOptions = struct {
             @"--reached",
             @"--tests",
             @"--both",
-            @"--all-features",
             @"--bin",
-            @"--features",
         };
         while (words.next()) |arg| {
+            switch (try feature_args.take(a, arg, &words)) {
+                .consumed => continue,
+                .invalid => return null,
+                .unmatched => {},
+            }
             if (std.mem.eql(u8, arg, "--facts") or std.mem.startsWith(u8, arg, "--facts=")) {
                 if (o.facts != null) return null;
                 o.facts = .{
@@ -1132,16 +1252,11 @@ pub const WorldOptions = struct {
                 .@"--reached" => o.reached = true,
                 .@"--tests" => o.tests = true,
                 .@"--both" => o.both = true,
-                .@"--all-features" => o.all_features = true,
                 .@"--bin" => o.bin = if (o.bin == null) words.nonempty() orelse return null else return null,
-                .@"--features" => {
-                    var it = std.mem.tokenizeAny(u8, words.nonempty() orelse return null, ", ");
-                    while (it.next()) |name| try features.append(a, name);
-                },
             }
         }
         if (o.facts != null and (o.graphs or o.duplicates)) return null;
-        o.features = features.items;
+        feature_args.apply(&o);
         if (o.duplicates and (o.graphs or o.both)) return null;
         return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
     }
@@ -1222,6 +1337,7 @@ fn worldPlan(
         .records = &asking,
         .features = o.features,
         .all_features = o.all_features,
+        .default_features = o.default_features,
     }) catch |err| {
         try notDone(a, w, read_word, dir, err);
         return 2;
@@ -1358,17 +1474,33 @@ const Optimization = struct {
 
 /// A later pass must see the original argument even if it looks like another flag.
 fn expectsValue(args: []const S, i: usize) bool {
-    return i != 0 and std.mem.eql(u8, args[i - 1], "--opt");
+    if (i == 0) return false;
+    const prev = args[i - 1];
+    return std.mem.eql(u8, prev, "--opt") or std.mem.eql(u8, prev, "--features");
 }
 
-pub const CheckOptions = struct { dir: S, from: From, stays: bool = false, rust_version: ?[3]u16 = null };
+pub const CheckOptions = struct {
+    dir: S,
+    from: From,
+    stays: bool = false,
+    features: []const S = &.{},
+    all_features: bool = false,
+    default_features: bool = true,
+    rust_version: ?[3]u16 = null,
+};
 
-pub fn checkOptions(args: []const S) ?CheckOptions {
+pub fn checkOptions(a: A, args: []const S) !?CheckOptions {
     var fresh = false;
     var selected: ?S = null;
     var release: ?[3]u16 = null;
+    var feature_args: FeatureArgs = .{};
     var words: Words = .{ .args = args };
     while (words.next()) |arg| {
+        switch (try feature_args.take(a, arg, &words)) {
+            .consumed => continue,
+            .invalid => return null,
+            .unmatched => {},
+        }
         if (std.mem.eql(u8, arg, "--fresh")) {
             if (fresh) return null;
             fresh = true;
@@ -1380,22 +1512,31 @@ pub fn checkOptions(args: []const S) ?CheckOptions {
             selected = arg;
         }
     }
-    return .{ .dir = selected orelse ".", .from = if (fresh) .fresh else .kept, .rust_version = release };
+    var o: CheckOptions = .{
+        .dir = selected orelse ".",
+        .from = if (fresh) .fresh else .kept,
+        .rust_version = release,
+    };
+    feature_args.apply(&o);
+    return o;
 }
 
 test "rust.check rust-version accepts a single explicit release" {
     const t = testing;
-    const selected = checkOptions(&.{ "pkg", "--rust-version", "1.81", "--fresh" }).?;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const selected = (try checkOptions(a, &.{ "pkg", "--rust-version", "1.81", "--fresh" })).?;
     try t.expectEqualStrings("pkg", selected.dir);
     try t.expect(selected.from == .fresh);
     try t.expectEqual([3]u16{ 1, 81, 0 }, selected.rust_version.?);
-    try t.expectEqual(null, checkOptions(&.{}).?.rust_version);
+    try t.expectEqual(null, (try checkOptions(a, &.{})).?.rust_version);
     for ([_][]const S{
         &.{"--rust-version"},
         &.{ "--rust-version", "old" },
         &.{ "--rust-version", "1.81", "--rust-version", "1.82" },
     }) |args| {
-        try t.expect(checkOptions(args) == null);
+        try t.expect(try checkOptions(a, args) == null);
     }
 }
 
@@ -1428,6 +1569,10 @@ pub const BuildOptions = struct {
     target: ?Target = null,
     /// The programs that run the package's tests, in place of its own.
     tests: bool = false,
+    /// Feature selection for the root package(s).
+    features: []const S = &.{},
+    all_features: bool = false,
+    default_features: bool = true,
     /// Those of them that are to run, or null for all. The programs have all of them in any case.
     select: ?passed.Filter = null,
     /// See `scripts.Command`.
@@ -1438,12 +1583,13 @@ pub const BuildOptions = struct {
     each: bool = false,
 
     /// Null when the words do not fit.
-    pub fn parse(args: []const S) ?BuildOptions {
-        return parseArgs(args, true);
+    pub fn parse(a: A, args: []const S) !?BuildOptions {
+        return parseArgs(a, args, true);
     }
 
-    fn parseArgs(args: []const S, allow_dir: bool) ?BuildOptions {
+    fn parseArgs(a: A, args: []const S, allow_dir: bool) !?BuildOptions {
         var o: BuildOptions = .{};
+        var feature_args: FeatureArgs = .{};
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
@@ -1461,6 +1607,11 @@ pub const BuildOptions = struct {
             @"-o",
         };
         while (words.next()) |arg| {
+            switch (try feature_args.take(a, arg, &words)) {
+                .consumed => continue,
+                .invalid => return null,
+                .unmatched => {},
+            }
             const flag = meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
@@ -1497,6 +1648,7 @@ pub const BuildOptions = struct {
                 .@"-o" => o.output = if (o.output == null) word else return null,
             }
         }
+        feature_args.apply(&o);
         if (o.explain_only != null and o.explain == null) return null;
         if (o.explain != null and o.module != null) return null;
         if (o.freeze != null and (o.goal != .speed or o.module != null)) return null;
@@ -1508,19 +1660,26 @@ pub const BuildOptions = struct {
         return if (o.without.count() == 0) "" else fmt.allocPrint(a, "without {x} ", .{o.without.bits.mask});
     }
 
-    // Only the executable depends on the goal. Retain the existing key for ordinary builds.
+    // Both target build scripts and executables depend on the goal. Retain the existing key for ordinary builds.
     fn identity(o: BuildOptions, a: A, target: Target) !S {
         const prefix: S = switch (o.goal) {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{
-            try o.withoutKey(a),                      if (o.sample_run) "sample-map " else "",
-            prefix,                                   if (o.single_package) "package " else "",
-            target,                                   o.tests,
-            o.stored_macros,                          o.each,
-            o.until orelse "",                        o.bin orelse "",
-            if (o.module == null) "" else " module ", o.module orelse "",
+        return fmt.allocPrint(a, "{s}{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{
+            try o.withoutKey(a),
+            if (o.sample_run) "sample-map " else "",
+            prefix,
+            if (o.single_package) "package " else "",
+            try featureKey(a, o.features, o.all_features, o.default_features),
+            target,
+            o.tests,
+            o.stored_macros,
+            o.each,
+            o.until orelse "",
+            o.bin orelse "",
+            if (o.module == null) "" else " module ",
+            o.module orelse "",
         });
     }
 };
@@ -1632,7 +1791,7 @@ pub const RunOptions = struct {
         {
             return null;
         }
-        o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
+        o.build = try BuildOptions.parseArgs(a, rest.items, o.member == null) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         o.build.limits = limits.items;
         o.build.caps_default = caps_default;
@@ -1710,34 +1869,36 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
 }
 
 fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, requested: ?*Rows, sink: anytype) !u8 {
-    var arena: Arena = .init(general);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var local: Rows = .{ .a = a, .count_only = true };
+    var run_arena: Arena = .init(scratchBacking());
+    defer run_arena.deinit();
+    const run_a = run_arena.allocator();
+    var local: Rows = .{ .a = run_a, .count_only = true };
     var o = given.build;
     if (launch != null) {
         if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
         try confined.supported();
         if (given.member) |name| {
-            o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
-                try notDone(a, w, read_word, o.dir, err);
+            o.dir = (memberDir(run_a, io, o.dir, name, w) catch |err| {
+                try notDone(run_a, w, read_word, o.dir, err);
                 return 2;
             }) orelse return 1;
             o.single_package = true;
         }
         if (given.saved) return error.UnresolvedGrants;
     } else o.rows = requested orelse &local;
-    const isolated = try fetched(a, io, &o, w);
+    const isolated = try fetched(run_a, io, &o, w);
     const others = isolated or given.restricted;
+    const saved_left_out = passes.left_out;
+    defer passes.left_out = saved_left_out;
     passes.left_out = o.without;
     o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
-    const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
-    // The program does not wait for this.
-    defer if (made.library) |l| done(l, w, o.stays);
     const args = launch orelse {
+        const made = try make(run_a, io, try store(o), testLibrary(), o, lease.pool, w);
+        // The program does not wait for this.
+        defer if (made.library) |l| done(l, w, o.stays);
         if (@TypeOf(sink) != void and made.status == 0) {
             for (made.programs) |file| try sink.program(file);
             for (made.modules) |file| try sink.program(file);
@@ -1748,22 +1909,41 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
         if (o.script_inputs) |trace| try trace.finish(made.status);
         return made.status;
     };
-    if (made.status != 0) return made.status;
-    if (made.programs.len != 1) {
-        try w.writeAll("the package has several programs: add --bin NAME\n");
-        return 1;
-    }
-    try w.flush();
+    const Launch = struct { file: S, package_dir: ?S, variables: @FieldType(confined.May, "variables") };
+    const ready: Launch = blk: {
+        var build_arena: Arena = .init(scratchBacking());
+        defer build_arena.deinit();
+        const build_a = build_arena.allocator();
+        const made = try make(build_a, io, try store(o), testLibrary(), o, lease.pool, w);
+        var library = made.library;
+        defer if (library) |l| done(l, w, o.stays);
+        if (made.status != 0) return made.status;
+        if (made.programs.len != 1) {
+            try w.writeAll("the package has several programs: add --bin NAME\n");
+            return 1;
+        }
+        try w.flush();
+        if (try machine_files.refused(build_a, io, made.programs[0], w)) return 1;
+        // One that others wrote gets only what it was granted.
+        const variables: @FieldType(confined.May, "variables") = if (!others)
+            if (try unitOf(build_a, made, made.programs[0], false)) |u|
+                try dupeEnv(run_a, u.package.env)
+            else
+                given.variables
+        else
+            given.variables;
+        const file = try run_a.dupe(u8, made.programs[0]);
+        const package_dir: ?S = if (made.alone) null else try run_a.dupe(u8, made.dir);
+        if (library) |l| {
+            library = null;
+            done(l, w, true);
+        }
+        break :blk .{ .file = file, .package_dir = package_dir, .variables = variables };
+    };
     var run_options = given;
     run_options.build.sample_run = o.sample_run;
-    // One that others wrote gets only what it was granted.
-    if (!others) {
-        if (try unitOf(a, made, made.programs[0], false)) |u| {
-            run_options.variables = u.package.env;
-        }
-    }
-    if (try machine_files.refused(a, io, made.programs[0], w)) return 1;
-    return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
+    run_options.variables = ready.variables;
+    return runFile(run_a, io, run_options, ready.package_dir, isolated, ready.file, args);
 }
 
 /// Session images and fetched programs receive only explicit grants.
@@ -1821,10 +2001,10 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
 }
 
 fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
-    var arena: Arena = .init(scratchBacking());
-    defer arena.deinit();
-    const a = arena.allocator();
-    var local: Rows = .{ .a = a, .count_only = true };
+    var run_arena: Arena = .init(scratchBacking());
+    defer run_arena.deinit();
+    const run_a = run_arena.allocator();
+    var local: Rows = .{ .a = run_a, .count_only = true };
     const rows = requested orelse &local;
     var o = asked.build;
     o.rows = rows;
@@ -1842,21 +2022,120 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
         if (builtin.os.tag == .windows) return error.GapConfinedRunner;
         var with_rows = asked;
         with_rows.build = o;
-        return @import("weak.zig").run(a, io, with_rows, lease.pool, w);
+        return @import("weak.zig").run(run_a, io, with_rows, lease.pool, w);
     }
-    o.select = try passed.Filter.of(a, args);
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| done(l, w, o.stays);
-    if (made.status != 0) return made.status;
+    const made = blk: {
+        var build_arena: Arena = .init(scratchBacking());
+        defer build_arena.deinit();
+        const build_a = build_arena.allocator();
+        o.select = try passed.Filter.of(build_a, args);
+        const built = try make(build_a, io, try store(o), testLibrary(), o, lease.pool, w);
+        var library = built.library;
+        defer if (library) |l| done(l, w, o.stays);
+        if (built.status != 0) return built.status;
+        const detached = try detachForRun(run_a, built);
+        if (library) |l| {
+            library = null;
+            done(l, w, true);
+        }
+        break :blk detached;
+    };
+    o.select = null;
     var with_rows = asked;
     with_rows.build = o;
-    return runMade(a, io, made, with_rows, args, w);
+    return runMade(run_a, io, made, with_rows, args, w);
+}
+
+fn dupeStrings(a: A, list: []const S) ![]const S {
+    if (list.len == 0) return &.{};
+    const out = try a.alloc(S, list.len);
+    for (out, list) |*to, item| to.* = try a.dupe(u8, item);
+    return out;
+}
+
+fn dupeEnv(a: A, list: @FieldType(confined.May, "variables")) !@FieldType(confined.May, "variables") {
+    if (list.len == 0) return &.{};
+    const Entry = meta.Elem(@FieldType(confined.May, "variables"));
+    const out = try a.alloc(Entry, list.len);
+    for (out, list) |*to, item| to.* = .{ .name = try a.dupe(u8, item.name), .value = try a.dupe(u8, item.value) };
+    return out;
+}
+
+/// Copies only the paths and unit metadata `runMade` and `runSuites` read,
+/// allowing the build arena and loaded compiler database to be freed first.
+fn detachForRun(a: A, made: Made) !Made {
+    const plan: ?session.Plan = if (made.plan) |p| blk: {
+        const PackageMeta = @FieldType(project.Unit, "package");
+        const TargetMeta = @FieldType(project.Unit, "target");
+        var packages: std.StringHashMapUnmanaged(PackageMeta) = .empty;
+        const units = try a.alloc(project.Unit, p.units.len);
+        for (units, p.units) |*to, u| {
+            const slot = try packages.getOrPut(a, u.package.dir);
+            if (!slot.found_existing) {
+                const targets = try a.alloc(TargetMeta, u.package.targets.len);
+                for (targets, u.package.targets) |*dst, src| {
+                    dst.* = .{ .name = try a.dupe(u8, src.name), .path = "", .kind = src.kind, .tests = src.tests };
+                }
+                const dir = try a.dupe(u8, u.package.dir);
+                slot.key_ptr.* = dir;
+                slot.value_ptr.* = .{
+                    .name = "",
+                    .version = "",
+                    .dir = dir,
+                    .targets = targets,
+                    .env = try dupeEnv(a, u.package.env),
+                    .test_writes = .{
+                        .root = try a.dupe(u8, u.package.test_writes.root),
+                        .paths = try dupeStrings(a, u.package.test_writes.paths),
+                        .project = u.package.test_writes.project,
+                    },
+                };
+            }
+            to.* = .{
+                .package = slot.value_ptr.*,
+                .target = .{
+                    .name = try a.dupe(u8, u.target.name),
+                    .path = "",
+                    .kind = u.target.kind,
+                    .tests = u.target.tests,
+                },
+                .crate_name = "",
+                .root = "",
+                .edition = u.edition,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = u.host,
+                .harness = u.harness,
+            };
+        }
+        break :blk .{ .units = units, .needed = &.{}, .built = &.{}, .ns = &.{}, .instructions = &.{} };
+    } else null;
+    return .{
+        .status = made.status,
+        .dir = try a.dupe(u8, made.dir),
+        .alone = made.alone,
+        .programs = try dupeStrings(a, made.programs),
+        .started = try dupeStrings(a, made.started),
+        .modules = try dupeStrings(a, made.modules),
+        .plan = plan,
+        .times = made.times,
+    };
+}
+
+fn appendStopped(a: A, to: *ArrayList(report.Where), from: []const report.Where) !void {
+    try to.ensureUnusedCapacity(a, from.len);
+    for (from) |at| to.appendAssumeCapacity(.{ .file = try a.dupe(u8, at.file), .line = at.line });
 }
 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
     var status: u8 = 0;
     if (made.plan) |plan| {
         for (try ownHarnesses(a, plan.units, asked.build.dir)) |name| {
+            if (!matchesTarget(asked.build.bin, name)) continue;
             if (asked.build.rows) |result| {
                 try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
             }
@@ -2150,7 +2429,7 @@ pub const TestOptions = struct {
             flag.* = true;
         }
         if (o.inventory and o.list) return null;
-        o.build = BuildOptions.parse(rest.items) orelse return null;
+        o.build = try BuildOptions.parse(a, rest.items) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         if (!o.weak and o.limit != null) return null;
         if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null)) {
@@ -2241,9 +2520,7 @@ pub fn make(
     }
     var map: ?ProfileMap = null;
     var inventory: native.Inventory = .{ .a = if (build_options.result) |result| result.a else a };
-    var explanation = native.Explanation{ .filter = build_options.explain_only orelse "" };
     var optimization = Optimization{
-        .explanation = if (build_options.explain != null) &explanation else null,
         .freeze = build_options.freeze,
         .function = if (build_options.result) |result| result.function else null,
         .inventory = if (build_options.result != null) &inventory else build_options.inventory,
@@ -2303,16 +2580,25 @@ pub fn make(
         optimization.inventory == null and
         build_options.explain == null and
         !audit_caps) .{ .built = &built } else .verdicts;
+    const target_bin = if (target.programs() and build_options.result == null and build_options.module == null)
+        build_options.bin
+    else
+        null;
     const loaded_package = load(a, io, lib, build_options.dir, target, workers, messages, .{
         .select = build_options.select,
         .script_inputs = build_options.script_inputs,
         .rows = build_options.rows,
         .from = from,
         .depth = .graph,
+        .bin = target_bin,
         .single_package = build_options.single_package,
         .tests = build_options.tests,
         .stored_macros = build_options.stored_macros,
+        .features = build_options.features,
+        .all_features = build_options.all_features,
+        .default_features = build_options.default_features,
         .until = build_options.until,
+        .opt = build_options.goal,
         .profile = if (build_options.goal == .build or build_options.tests) .dev else .optimized,
     }) catch |err| {
         if (err == error.Unchanged) {
@@ -2325,6 +2611,11 @@ pub fn make(
                 .modules = built.programs.modules,
                 .plan = built.test_plan,
             };
+        }
+        if (err == error.MissingTarget) {
+            const loc = try sourceLocation(a, io, build_options.dir);
+            try reportMissingProgram(messages, build_options.rows, target_bin.?, loc.dir);
+            return .{ .status = 1 };
         }
         return .{ .status = try loadFailure(a, messages, build_options.rows, "built", build_options.dir, err) };
     };
@@ -2419,7 +2710,12 @@ pub fn make(
         if (build_options.module) |name| {
             try messages.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, loaded_package.dir });
         } else if (build_options.bin) |name| {
-            try messages.print("there is no program `{s}` in {s}\n", .{ name, loaded_package.dir });
+            try reportMissingProgram(messages, build_options.rows, name, loaded_package.dir);
+            return .{
+                .status = 1,
+                .plan = loaded_package.package.plan,
+                .library = loaded_package.library,
+            };
         } else {
             try messages.print("{s} has no {s} to build\n", .{
                 loaded_package.dir,
@@ -2427,11 +2723,11 @@ pub fn make(
             });
         }
         // As for cargo, a package without tests has passed them.
-        const none = build_options.tests and build_options.bin == null;
+        const none = build_options.tests;
         if (!none) {
             if (build_options.rows) |result| {
                 try result.add(.{
-                    .crate = build_options.bin orelse loaded_package.name,
+                    .crate = loaded_package.name,
                     .file = loaded_package.dir,
                     .code = "missing_target",
                     .message = "no matching program to build",
@@ -2447,7 +2743,9 @@ pub fn make(
     const asked = bins.items.len;
     if (starts) {
         for (loaded_package.package.plan.units, 0..) |unit, unit_index| {
-            if (unit.target.kind == .bin and !unit.harness) try bins.append(a, unit_index);
+            if (project.startsBin(loaded_package.package.plan.units, bins.items[0..asked], unit)) {
+                try bins.append(a, unit_index);
+            }
         }
     }
     if (entries.len != 0 and !executable.loads(target)) {
@@ -2475,7 +2773,7 @@ pub fn make(
     {
         return error.InvalidTarget;
     }
-    if (build_options.explain != null and (asked != 1 or entries.len != 0)) {
+    if (build_options.explain != null and (bins.items.len != 1 or entries.len != 0 or build_options.tests)) {
         try messages.writeAll("An explanation describes one program. Select it with --bin NAME.\n");
         return .{ .status = 1, .library = loaded_package.library };
     }
@@ -2495,11 +2793,24 @@ pub fn make(
     var status = if (loaded_package.report.starts()) 0 else loaded_package.report.status();
     var stopped: ArrayList(report.Where) = .empty;
     var linked = false;
-    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = loaded_package.judged };
+    var shelf_arena: Arena = .init(scratchBacking());
+    defer shelf_arena.deinit();
+    var shelf: instances.Shelf = .{
+        .a = shelf_arena.allocator(),
+        .io = io,
+        .home = home,
+        .own = loaded_package.judged,
+        .share = bins.items.len + entries.len > 1,
+    };
     for (bins.items, 0..) |unit_index, bin_index| {
         if (build_options.each and !clean[unit_index]) continue;
-        const own = loaded_package.package.plan.units[unit_index].target;
-        const name = if (loaded_package.package.plan.units[unit_index].harness) try testsOf(a, own) else own.name;
+        var target_arena: Arena = .init(scratchBacking());
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const unit = loaded_package.package.plan.units[unit_index];
+        const own = unit.target;
+        const root_crate = loaded_package.package.plan.built[unit_index].?;
+        const name = if (unit.harness) try testsOf(target_a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps)
             .{
                 .limits = build_options.limits,
@@ -2514,12 +2825,12 @@ pub fn make(
         else
             (if (bin_index < asked) build_options.output else null) orelse blk: {
                 // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
-                const place = if (loaded_package.package.plan.units[unit_index].harness)
-                    try fs.path.join(a, &.{ "deps", name })
+                const place = if (unit.harness)
+                    try fs.path.join(target_a, &.{ "deps", name })
                 else
                     name;
                 break :blk try placeFor(
-                    a,
+                    target_a,
                     io,
                     loaded_package.dir,
                     try @import("../rust/package/units.zig").program(a, loaded_package.dir, place, target.triple()),
@@ -2531,7 +2842,9 @@ pub fn make(
             .goal = build_options.goal,
             .select = if (built.unread) null else build_options.select,
         };
+        var explanation = native.Explanation{ .filter = build_options.explain_only orelse "" };
         var settings = optimization;
+        if (build_options.explain != null) settings.explanation = &explanation;
         const collect = (build_options.tests or build_options.sample_run) and
             target == .aarch64_macos and
             build_options.goal != .size and
@@ -2540,26 +2853,31 @@ pub fn make(
             build_options.output == null;
         if (collect) settings.map = &dest.sampler_map;
         settings.opportunistic = collect;
+        const private_crate: ?u32 = if (unit.harness or own.kind != .lib) @backingInt(root_crate.options.id) else null;
+        var target_stopped: ArrayList(report.Where) = .empty;
         const checked_program = try checkedProgram(
-            a,
+            target_a,
             io,
             home,
             target,
             loaded_package.db,
-            loaded_package.package.plan.built[unit_index].?,
+            root_crate,
             workers,
             messages,
-            &stopped,
+            &target_stopped,
             &shelf,
             policy,
             bin_index >= asked,
             settings,
             null,
             if (build_options.tests and bin_index < asked and build_options.output == null) &dest else null,
+            private_crate,
         ) orelse {
+            try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
             continue;
         };
+        try appendStopped(a, &stopped, target_stopped.items);
         linked = linked or checked_program.linked;
         times.lower += checked_program.lower_ns;
         times.native += checked_program.native_ns;
@@ -2580,17 +2898,14 @@ pub fn make(
             dest.owners = checked_program.product.module.functions.items.len;
             if (map) |profile| {
                 // Use the bytes just installed. Another build may replace the file.
-                const bytes = try image.install(a, io, out, checked_program.product.entry, name);
-                defer a.free(bytes);
-                const data = if (image.* == .aarch64_macos)
-                    try machMap(a, profile.template, image, bytes, dest.owners)
-                else
-                    profile.template;
+                const bytes = try image.install(target_a, io, out, checked_program.product.entry, name);
+                defer target_a.free(bytes);
+                const data = try profileMap(target_a, profile.template, image, bytes, dest.owners);
                 writeSideFile(io, profile.file, data) catch |err| {
-                    try notDone(a, messages, "write", profile.file, err);
+                    try notDone(target_a, messages, "write", profile.file, err);
                     return .{ .status = 2, .library = loaded_package.library };
                 };
-            } else dest.write(a, io, image, checked_program.product.entry) catch |err| {
+            } else dest.write(target_a, io, image, checked_program.product.entry) catch |err| {
                 const origin = failed orelse return err;
                 try messages.print("not built: `{s}`: {t} {s}: {s}\n", .{
                     name,
@@ -2603,16 +2918,16 @@ pub fn make(
             };
         }
         if (build_options.explain) |file| writeSideFile(io, file, explanation.bytes) catch |err| {
-            try notDone(a, messages, "write", file, err);
+            try notDone(target_a, messages, "write", file, err);
             return .{ .status = 2, .library = loaded_package.library };
         };
         if (build_options.tests) {
             try passed.note(
-                a,
+                target_a,
                 io,
                 out,
                 checked_program.tests,
-                if (bin_index < asked) loaded_package.package.plan.built[unit_index].?.cases else null,
+                if (bin_index < asked) root_crate.cases else null,
             );
         }
         times.write += now() - start;
@@ -2620,10 +2935,14 @@ pub fn make(
     }
     var modules: ArrayList(S) = .empty;
     for (entries) |d| {
+        var target_arena: Arena = .init(scratchBacking());
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
         const root = loaded_package.db.crates.unkept[d.crate];
-        const name = try fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        const name = try fmt.allocPrint(target_a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        var target_stopped: ArrayList(report.Where) = .empty;
         const checked_program = try checkedProgram(
-            a,
+            target_a,
             io,
             home,
             target,
@@ -2631,29 +2950,32 @@ pub fn make(
             root,
             workers,
             messages,
-            &stopped,
+            &target_stopped,
             &shelf,
             null,
             false,
             .{ .goal = build_options.goal, .inventory = build_options.inventory },
             d,
             null,
+            null,
         ) orelse {
+            try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
             continue;
         };
+        try appendStopped(a, &stopped, target_stopped.items);
         times.lower += checked_program.lower_ns;
         times.native += checked_program.native_ns;
         const start = now();
         const out = build_options.output orelse
             try placeFor(
-                a,
+                target_a,
                 io,
                 loaded_package.dir,
                 try fmt.allocPrint(a, "{s}/target/blaze/{s}.dylib", .{ loaded_package.dir, name }),
             );
         try checked_program.image.?.writeLibrary(
-            a,
+            target_a,
             io,
             out,
             checked_program.product.loads.?.functions,
@@ -2696,10 +3018,50 @@ const ProfileMap = struct {
     template: S = "",
 };
 
+pub fn profileMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    return switch (image.*) {
+        .aarch64_macos => machMap(a, template, image, bytes, owners),
+        .x86_64_linux, .aarch64_linux => elfMap(a, template, image, bytes, owners),
+        .x86_64_windows, .wasm32 => template,
+    };
+}
+
+pub fn elfMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    const layout = try @import("../codegen/elf64.zig").debugLayout(bytes);
+    const offsets, const lens = switch (image.*) {
+        .x86_64_linux => |*c| .{ c.fn_byte_offsets.items, c.fn_byte_lens.items },
+        .aarch64_linux => |*c| .{ c.fn_byte_offsets.items, c.fn_byte_lens.items },
+        else => return error.InvalidElf,
+    };
+    if (owners > offsets.len or lens.len != offsets.len) return error.InvalidMap;
+    return samples.elfMapSpans(
+        a,
+        template,
+        layout.digest,
+        layout.text_addr,
+        layout.text_offset,
+        layout.text_size,
+        offsets[0..owners],
+        lens[0..owners],
+    );
+}
+
 pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
     const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
     // Private specializations have no source row.
     const offsets = image.aarch64_macos.fn_byte_offsets.items;
+    const lens = image.aarch64_macos.fn_byte_lens.items;
+    if (lens.len == offsets.len) {
+        return samples.machMapSpans(
+            a,
+            template,
+            layout.uuid,
+            layout.text_offset,
+            layout.text_size,
+            offsets[0..owners],
+            lens[0..owners],
+        );
+    }
     const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
     return samples.machMap(a, template, layout.uuid, layout.text_offset, end, offsets[0..owners]);
 }
@@ -2746,7 +3108,7 @@ fn ownLibrary(u: *const project.Unit, dir: S) bool {
 
 /// The `#[blaze::module]` functions of the package's own libraries, or the one with this name.
 fn moduleEntries(a: A, db: *session.Database, p: *const project.Package, dir: S, only: ?S) ![]const Def {
-    var q = db.worker(a, 0);
+    var q = db.worker(db.a, 0);
     var out: ArrayList(Def) = .empty;
     for (p.roots) |i| {
         const u = p.plan.units[i];
@@ -2844,6 +3206,7 @@ pub fn program(
         .{ .goal = .build },
         null,
         null,
+        null,
     );
 }
 
@@ -2871,6 +3234,7 @@ fn checkedProgram(
     optimization: Optimization,
     entry: ?Def,
     dest: ?*TestOutput,
+    private_crate: ?u32,
 ) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
@@ -2906,7 +3270,7 @@ fn checkedProgram(
         );
         return null;
     }
-    var queries = db.worker(a, 0);
+    var queries = db.worker(db.a, 0);
     if (target != .x86_64_windows) {
         for (linked.crates) |c| {
             try @import("../rust/mono/linked.zig").named(
@@ -2919,18 +3283,24 @@ fn checkedProgram(
         }
     }
     const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
-    const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    var open_place = if (shelf) |s|
+        try s.open(a, scratchBacking(), db, root, &product, .{ .pool = workers }, private_crate)
+    else
+        null;
+    errdefer if (open_place) |p| p.kept.close();
     const early = dest != null and
-        place != null and
+        open_place != null and
         !external and
         policy == null and
         optimization.inventory == null and
         root.harness != Def.none;
     if (early) {
-        if (place.?.kept.proof) |proof| {
+        if (open_place.?.kept.proof) |proof| {
             const prepared = now();
             if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
-                try instances.Shelf.close(place.?, a, false);
+                const p = open_place.?;
+                open_place = null;
+                try instances.Shelf.close(p, a, false);
                 if (timing()) {
                     debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{
                         (prepared - start) / 1000,
@@ -2948,20 +3318,23 @@ fn checkedProgram(
             }
         }
     }
-    if (place) |p| product.kept = try p.kept.keeper();
+    if (open_place) |p| product.kept = try p.kept.keeper();
     const prepared = now();
     const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
     const lowered_code = now();
     product.kept = null;
-    if (early and refused == null) place.?.kept.watch(product.owners);
-    // The program is made in any case, so this only costs the next build time.
-    if (place) |p| {
-        instances.Shelf.close(p, a, refused == null) catch |err|
+    if (early and refused == null) open_place.?.kept.watch(product.owners);
+    const early_proof: ?reuse.Key = if (open_place) |p| blk: {
+        open_place = null;
+        instances.Shelf.close(p, a, refused == null) catch |err| {
+            if (err == error.OutOfMemory) return err;
             try diagnostics.print(
                 "the next build makes the functions of `{s}` again, because their file is not written: {t}\n",
                 .{ root.options.name, err },
             );
-    }
+        };
+        break :blk if (early) p.kept.proof else null;
+    } else null;
     if (refused) |err| {
         if (entry != null or optimization.function != null) {
             try diagnostics.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
@@ -3022,7 +3395,7 @@ fn checkedProgram(
     else
         try sampleProgram(a, &queries, &product, target);
     const symbols = measured.symbols;
-    if (if (early) place.?.kept.proof else null) |proof| {
+    if (early_proof) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module);
     } else if (dest) |d| {
         if (!external and
@@ -3102,6 +3475,14 @@ fn checkedProgram(
         }
         build_explanation.spans = spans;
     }
+    // Name the pack slot by package, portable root path, and target rather than absolute output path so worktrees share
+    // opt-1 and native-1 without collapsing distinct targets or standalone files into one slot.
+    const pack_name = try packName(
+        a,
+        root.options.package_name,
+        root.options.printed_file,
+        if (dest) |d| d.name else root.options.name,
+    );
     if (optimization.freeze) |file| {
         try @import("../codegen/frozen.zig").write(
             io,
@@ -3113,7 +3494,7 @@ fn checkedProgram(
                 .entry = product.entry,
                 .symbols = symbols,
                 .libraries = linked.libraries.keys(),
-                .name = if (dest) |d| d.file else root.options.name,
+                .name = pack_name,
             },
         );
     }
@@ -3125,7 +3506,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name },
+            .{ .goal = goal, .name = pack_name },
             build_explanation,
         )
     else
@@ -3136,7 +3517,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name },
+            .{ .goal = goal, .name = pack_name },
             optimization.inventory,
         ) catch |err| {
             if (err != error.UnresolvedWasmExternal) return err;
@@ -3243,7 +3624,7 @@ fn missing(
         "not built: `{s}` cannot be built yet. Of the functions found so far, {d} compile and these {d} do not; what those call is not known\n",
         .{ root.options.name, coverage.done.items.len, coverage.failures.items.len },
     );
-    var q = db.worker(a, 0);
+    var q = db.worker(db.a, 0);
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
@@ -3304,17 +3685,23 @@ fn path(w: *Io.Writer, q: *session.Database.Worker, d: ids.Def) !void {
 
 test "rust.check build options name one directory, one program and one output" {
     const t = testing;
-    const o = BuildOptions.parse(&.{ "app", "--bin", "x", "-o", "y" }).?;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try BuildOptions.parse(a, &.{ "app", "--bin", "x", "-o", "y" })).?;
     try t.expectEqualStrings("app", o.dir);
     try t.expectEqualStrings("x", o.bin.?);
     try t.expectEqualStrings("y", o.output.?);
-    try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
-    try t.expectEqualStrings("step", BuildOptions.parse(&.{ "app", "--module", "step" }).?.module.?);
+    try t.expectEqual(
+        .aarch64_linux,
+        (try BuildOptions.parse(a, &.{ "--target", "aarch64-unknown-linux-gnu" })).?.target.?,
+    );
+    try t.expectEqualStrings("step", (try BuildOptions.parse(a, &.{ "app", "--module", "step" })).?.module.?);
     for ([_][]const S{
         &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" },                    &.{"--bin"},
         &.{"--release"},                     &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" },
     }) |bad| {
-        try t.expect(BuildOptions.parse(bad) == null);
+        try t.expect(try BuildOptions.parse(a, bad) == null);
     }
 }
 
@@ -3324,17 +3711,23 @@ test "native samples belong to a single speed build and key the whole executable
     defer mem.deinit();
     const a = mem.allocator();
     const args = &.{ "--opt", "speed", "--profile", "counts" };
-    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?.counts);
-    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile.?.map);
-    try t.expect(BuildOptions.parse(&.{ "--without", "facts,loads" }).?.without.contains(.loads));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--without", "nothing" }));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain-only", "f" }));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain", "x", "--explain", "y" }));
-    try t.expectEqualStrings("f", BuildOptions.parse(&.{ "--explain", "x", "--explain-only", "f" }).?.explain_only.?);
+    try t.expectEqualStrings("counts", (try BuildOptions.parse(a, args)).?.profile.?.counts);
+    try t.expectEqualStrings(
+        "map",
+        (try BuildOptions.parse(a, &.{ "--profile-map", "map", "--opt", "speed" })).?.profile.?.map,
+    );
+    try t.expect((try BuildOptions.parse(a, &.{ "--without", "facts,loads" })).?.without.contains(.loads));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--without", "nothing" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--explain-only", "f" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--explain", "x", "--explain", "y" }));
+    try t.expectEqualStrings(
+        "f",
+        (try BuildOptions.parse(a, &.{ "--explain", "x", "--explain-only", "f" })).?.explain_only.?,
+    );
     try t.expectEqual(null, try TestOptions.parse(a, args));
     try t.expectEqual(null, try RunOptions.parse(a, args));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--opt", "size", "--profile", "f" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
     var opt: Optimization = .{ .goal = .speed, .counts = "first" };
     const key = try opt.identity(a, "program");
     opt.counts = "second";
@@ -3346,13 +3739,13 @@ test "native optimization goals select distinct executable records across build,
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const default = BuildOptions.parse(&.{}).?;
+    const default = (try BuildOptions.parse(a, &.{})).?;
     try t.expectEqual(native.Goal.build, default.goal);
     const key = try default.identity(a, .aarch64_linux);
     var keys: std.EnumArray(native.Goal, S) = undefined;
     for (std.enums.values(native.Goal)) |goal| {
         const args = &.{ "--opt", @tagName(goal) };
-        const build_opts = BuildOptions.parse(args).?;
+        const build_opts = (try BuildOptions.parse(a, args)).?;
         try t.expectEqual(goal, build_opts.goal);
         try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
         try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
@@ -3366,7 +3759,7 @@ test "native optimization goals select distinct executable records across build,
         &.{ "--opt", "build", "--opt", "speed" }, &.{ "--opt", "--rerun", "size" },
         &.{ "--opt", "--grant", "net", "speed" },
     }) |bad| {
-        try t.expectEqual(null, BuildOptions.parse(bad));
+        try t.expectEqual(null, try BuildOptions.parse(a, bad));
         try t.expectEqual(null, try RunOptions.parse(a, bad));
         try t.expectEqual(null, try TestOptions.parse(a, bad));
     }
@@ -3653,7 +4046,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const team: Team = .{ .pool = lease.pool };
         const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
-        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        const keys = try verdicts.keys(a, &p.plan, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
         try t.expectEqual(
@@ -3665,7 +4058,6 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
                 &db,
                 try p.crates(a),
                 &p.plan,
-                p.keys,
                 at,
                 null,
                 team,
@@ -3743,7 +4135,7 @@ test "rust.check rust-version changes library method availability even with a wa
         const team: Team = .{ .pool = lease.pool };
         const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
-        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        const keys = try verdicts.keys(a, &p.plan, at, team);
         try t.expectEqual(null, p.plan.built[0].?.options.rust_version);
         try t.expectEqual(i != 0, try stored.has(verdicts.checkedKey(keys[0])));
         try t.expectEqual(case[1], try stored.has(verdicts.checkedKey(keys[keys.len - 1])));
@@ -3754,7 +4146,6 @@ test "rust.check rust-version changes library method availability even with a wa
             &db,
             try p.crates(a),
             &p.plan,
-            p.keys,
             at,
             null,
             team,
@@ -6371,6 +6762,167 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
 }
 
+test "rust.check build --bin skips broken sibling binaries and reports missing targets" {
+    if (Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src/bin");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/lib.rs",
+        .data = "pub const CODE: i32 = 0;",
+    });
+    // Placed alphabetically before `good.rs` so `Plan.init` retains its slot as unneeded.
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/broken.rs",
+        .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { let _: bool = 1u8; 0 }",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/good.rs",
+        .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { app::CODE }",
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+
+    // Unfiltered build checks all targets and fails on `broken.rs`.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectEqual(1, try build(t.io, .{ .dir = root }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), "broken.rs") != null);
+    }
+
+    // Filtered `--bin good` builds cleanly with its library dependency without checking `broken.rs`.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        try t.expectEqual(0, try build(t.io, .{ .dir = root, .bin = "good" }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), "built ") != null);
+        try t.expect(std.mem.indexOf(u8, out.written(), "good") != null);
+        try t.expect(std.mem.indexOf(u8, out.written(), "broken") == null);
+    }
+
+    // Missing `--bin` reports status 1, the expected diagnostic, and a `missing_target` row.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        var rows: Rows = .{ .a = a };
+        try t.expectEqual(1, try buildRows(t.io, .{ .dir = root, .bin = "missing" }, &out.writer, &rows));
+        try t.expect(std.mem.indexOf(u8, out.written(), "there is no program `missing` in ") != null);
+        try t.expectEqual(1, rows.items.items.len);
+        try t.expectEqualStrings("missing_target", rows.items.items[0].code);
+        try t.expectEqualStrings("missing", rows.items.items[0].crate);
+    }
+
+    // Settled records and cache identities separate unfiltered and per-binary builds.
+    const host = Target.host.?;
+    const all_id = try (BuildOptions{ .dir = root }).identity(a, host);
+    const good_id = try (BuildOptions{ .dir = root, .bin = "good" }).identity(a, host);
+    const other_id = try (BuildOptions{ .dir = root, .bin = "broken" }).identity(a, host);
+    try t.expect(!std.mem.eql(u8, all_id, good_id));
+    try t.expect(!std.mem.eql(u8, good_id, other_id));
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const ready_all = try project.Ready.of(a, &cache, null, .{ .dir = root, .backing = t.allocator, .goal = .targets });
+    const ready_good = try project.Ready.of(
+        a,
+        &cache,
+        null,
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bin = "good" },
+    );
+    const ready_broken = try project.Ready.of(
+        a,
+        &cache,
+        null,
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bin = "broken" },
+    );
+    const settled_all = Settled.of(t.io, root, @splat(1), @splat(2), &ready_all, root, null, all_id);
+    const settled_good = Settled.of(t.io, root, @splat(1), @splat(2), &ready_good, root, null, good_id);
+    const settled_broken = Settled.of(t.io, root, @splat(1), @splat(2), &ready_broken, root, null, other_id);
+    try t.expect(!std.mem.eql(u8, &settled_all.key, &settled_good.key));
+    try t.expect(!std.mem.eql(u8, &settled_good.key, &settled_broken.key));
+    try t.expect(ready_all.inputs != ready_good.inputs);
+    try t.expect(ready_good.inputs != ready_broken.inputs);
+}
+
+test "rust.check test --bin runs one binary test harness without checking broken siblings" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    try trial.tmp.dir.createDirPath(t.io, "app/src/bin");
+    try trial.tmp.dir.createDirPath(t.io, "app/tests");
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[[test]]\nname='custom'\npath='tests/custom.rs'\nharness=false\n",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/lib.rs",
+        .data = "pub fn answer() -> i32 { 42 }",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/broken.rs",
+        .data = "fn main() { let _: bool = 1u8; }",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/good.rs",
+        .data = "fn main() {}\n#[test] fn ok() { assert_eq!(app::answer(), 42); }\n",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/tests/custom.rs",
+        .data = "fn main() {}",
+    });
+
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+    const made = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .bin = "good", .target = trial.host },
+        trial.lease.pool,
+        &out.writer,
+    );
+    try t.expectEqual(0, made.status);
+    try t.expectEqual(1, made.programs.len);
+    // An unrelated custom-harness test target must not make `--bin good` return status 2.
+    try t.expectEqual(
+        0,
+        try runMade(
+            a,
+            t.io,
+            made,
+            .{ .build = .{ .dir = trial.dir, .bin = "good" }, .quiet = true },
+            &.{},
+            &out.writer,
+        ),
+    );
+
+    var missing_out: Io.Writer.Allocating = .init(a);
+    var rows: Rows = .{ .a = a };
+    const absent = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .bin = "missing", .target = trial.host, .rows = &rows },
+        trial.lease.pool,
+        &missing_out.writer,
+    );
+    try t.expectEqual(1, absent.status);
+    try t.expect(std.mem.indexOf(u8, missing_out.written(), "there is no program `missing` in ") != null);
+    try t.expectEqual(1, rows.items.items.len);
+    try t.expectEqualStrings("missing_target", rows.items.items[0].code);
+}
+
 test "rust.world typed facts one forty-line function and a package cold and warm" {
     const t = testing;
     const Fixture = struct {
@@ -6439,4 +6991,711 @@ test "rust.world typed facts one forty-line function and a package cold and warm
             past = .{ .key = past.key, .bytes = past.left orelse past.bytes };
         }
     }
+}
+
+test "project.commands feature flags parse consistently across check, build, test, run and world" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const args = &.{ "app", "--no-default-features", "--features", "a,b", "--features", "c d", "--all-features" };
+    const want: []const S = &.{ "a", "b", "c", "d" };
+
+    const chk = (try checkOptions(a, args)).?;
+    try t.expectEqualStrings("app", chk.dir);
+    try t.expect(!chk.default_features and chk.all_features);
+    try t.expectEqualDeep(want, chk.features);
+
+    const bld = (try BuildOptions.parse(a, args)).?;
+    try t.expectEqualStrings("app", bld.dir);
+    try t.expect(!bld.default_features and bld.all_features);
+    try t.expectEqualDeep(want, bld.features);
+
+    const tst = (try TestOptions.parse(
+        a,
+        &.{ "--rerun", "--no-default-features", "--features", "a,b", "--features", "c d", "app" },
+    )).?;
+    try t.expect(tst.rerun and !tst.build.default_features and !tst.build.all_features);
+    try t.expectEqualDeep(want, tst.build.features);
+
+    const rn = (try RunOptions.parse(a, &.{ "--grant", "net", "--no-default-features", "--features", "a b", "app" })).?;
+    try t.expect(rn.net and !rn.build.default_features and !rn.build.all_features);
+    try t.expectEqualDeep(@as([]const S, &.{ "a", "b" }), rn.build.features);
+
+    const wrld = (try WorldOptions.parse(a, args)).?;
+    try t.expectEqualStrings("app", wrld.dir);
+    try t.expect(!wrld.default_features and wrld.all_features);
+    try t.expectEqualDeep(want, wrld.features);
+
+    for ([_][]const S{
+        &.{ "app", "--features" },
+        &.{ "app", "--features", "" },
+        &.{ "app", "--features", " , " },
+        &.{ "app", "--features", "--all-features" },
+        &.{ "app", "--features", "a,-b" },
+        &.{ "app", "--all-features", "--all-features" },
+        &.{ "app", "--no-default-features", "--no-default-features" },
+    }) |bad| {
+        try t.expectEqual(null, try checkOptions(a, bad));
+        try t.expectEqual(null, try BuildOptions.parse(a, bad));
+        try t.expectEqual(null, try TestOptions.parse(a, bad));
+        try t.expectEqual(null, try RunOptions.parse(a, bad));
+        try t.expectEqual(null, try WorldOptions.parse(a, bad));
+    }
+    try t.expectEqual(null, try TestOptions.parse(a, &.{ "--features", "--rerun", "app" }));
+    try t.expectEqual(null, try RunOptions.parse(a, &.{ "--features", "--grant", "net", "app" }));
+}
+
+test "project.commands check and build select features for packages and standalone files" {
+    if (Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "bad/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad/Cargo.toml", .data =
+        \\[package]
+        \\name = "bad"
+        \\version = "1.0.0"
+        \\edition = "2021"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad/src/main.rs", .data =
+        \\#![no_main]
+        \\#[cfg(feature = "bad_default")]
+        \\fn broken() { let _: bool = 1u8; }
+        \\#[unsafe(no_mangle)]
+        \\extern "C" fn main() -> i32 {
+        \\    #[cfg(feature = "alt")]
+        \\    { return 42; }
+        \\    #[cfg(not(feature = "alt"))]
+        \\    { return 1; }
+        \\}
+    });
+    const bad_dir = try tmp.dir.realPathFileAlloc(t.io, "bad", a);
+    var out: Io.Writer.Allocating = .init(a);
+    try t.expectEqual(1, try checkWith(t.io, checked, .{ .dir = bad_dir, .from = .fresh }, &out.writer, null));
+    try t.expectEqual(
+        0,
+        try checkWith(
+            t.io,
+            checked,
+            .{ .dir = bad_dir, .from = .fresh, .default_features = false, .features = &.{"alt"} },
+            &out.writer,
+            null,
+        ),
+    );
+    try t.expectEqual(
+        1,
+        try checkWith(t.io, checked, .{ .dir = bad_dir, .from = .fresh, .all_features = true }, &out.writer, null),
+    );
+    try t.expectEqual(
+        1,
+        try checkWith(
+            t.io,
+            checked,
+            .{ .dir = bad_dir, .from = .fresh, .default_features = false, .all_features = true },
+            &out.writer,
+            null,
+        ),
+    );
+    try t.expectEqual(1, try build(t.io, .{ .dir = bad_dir }, &out.writer));
+    try t.expectEqual(
+        0,
+        try build(t.io, .{ .dir = bad_dir, .default_features = false, .features = &.{"alt"} }, &out.writer),
+    );
+
+    // Standalone file honors explicit `--features` cfg flags.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "solo.rs", .data =
+        \\#![no_main]
+        \\#[cfg(not(feature = "alt"))]
+        \\fn broken() { let _: bool = 1u8; }
+        \\#[unsafe(no_mangle)]
+        \\extern "C" fn main() -> i32 { 0 }
+    });
+    const solo = try tmp.dir.realPathFileAlloc(t.io, "solo.rs", a);
+    try t.expectEqual(1, try checkWith(t.io, checked, .{ .dir = solo, .from = .fresh }, &out.writer, null));
+    try t.expectEqual(
+        0,
+        try checkWith(t.io, checked, .{ .dir = solo, .from = .fresh, .features = &.{"alt"} }, &out.writer, null),
+    );
+}
+
+test "project.commands run selects features and alternates without stale binaries" {
+    if (Target.host == null) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "pick/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/Cargo.toml", .data =
+        \\[package]
+        \\name = "pick"
+        \\version = "1.0.0"
+        \\edition = "2021"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/src/main.rs", .data =
+        \\#![no_main]
+        \\#[unsafe(no_mangle)]
+        \\extern "C" fn main() -> i32 {
+        \\    let mut code: i32 = 0;
+        \\    #[cfg(feature = "bad_default")]
+        \\    { code |= 1; }
+        \\    #[cfg(feature = "alt")]
+        \\    { code |= 42; }
+        \\    code
+        \\}
+    });
+    const pick_dir = try tmp.dir.realPathFileAlloc(t.io, "pick", a);
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, try run(t.io, .{ .build = .{ .dir = pick_dir } }, &.{}, &out.writer));
+    try t.expectEqual(
+        42,
+        try run(
+            t.io,
+            .{ .build = .{ .dir = pick_dir, .default_features = false, .features = &.{"alt"} } },
+            &.{},
+            &out.writer,
+        ),
+    );
+    try t.expectEqual(
+        43,
+        try run(t.io, .{ .build = .{ .dir = pick_dir, .all_features = true } }, &.{}, &out.writer),
+    );
+    try t.expectEqual(
+        43,
+        try run(
+            t.io,
+            .{ .build = .{ .dir = pick_dir, .default_features = false, .all_features = true } },
+            &.{},
+            &out.writer,
+        ),
+    );
+    try t.expectEqual(
+        0,
+        try run(t.io, .{ .build = .{ .dir = pick_dir, .default_features = false } }, &.{}, &out.writer),
+    );
+    // Alternating back to default never returns the previous binary.
+    try t.expectEqual(1, try run(t.io, .{ .build = .{ .dir = pick_dir } }, &.{}, &out.writer));
+}
+
+test "project.commands feature identity isolates check and build settled records" {
+    if (Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const host = Target.host.?;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "pick/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/Cargo.toml", .data =
+        \\[package]
+        \\name = "pick"
+        \\version = "1.0.0"
+        \\edition = "2021"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/src/main.rs", .data = "fn main() {}\n" });
+    const pick_dir = try tmp.dir.realPathFileAlloc(t.io, "pick", a);
+
+    const id_default = try (BuildOptions{ .dir = pick_dir }).identity(a, host);
+    const id_no_def = try (BuildOptions{ .dir = pick_dir, .default_features = false }).identity(a, host);
+    const id_alt = try (BuildOptions{ .dir = pick_dir, .default_features = false, .features = &.{"alt"} }).identity(
+        a,
+        host,
+    );
+    const id_with_def_alt = try (BuildOptions{ .dir = pick_dir, .features = &.{"alt"} }).identity(a, host);
+    const id_all = try (BuildOptions{ .dir = pick_dir, .all_features = true }).identity(a, host);
+    const id_no_def_all = try (BuildOptions{
+        .dir = pick_dir,
+        .default_features = false,
+        .all_features = true,
+    }).identity(
+        a,
+        host,
+    );
+    const id_ab = try (BuildOptions{ .dir = pick_dir, .features = &.{ "a", "b" } }).identity(a, host);
+    const id_ba_dup = try (BuildOptions{ .dir = pick_dir, .features = &.{ "b", "a", "b" } }).identity(a, host);
+    try t.expectEqualStrings(id_ab, id_ba_dup);
+    const ids_list = [_]S{ id_default, id_no_def, id_alt, id_with_def_alt, id_all, id_no_def_all };
+    for (ids_list, 0..) |lhs, i| {
+        for (ids_list[i + 1 ..]) |rhs| try t.expect(!std.mem.eql(u8, lhs, rhs));
+    }
+    const chk_default = try checkIdentity(a, &.{}, false, true);
+    const chk_alt = try checkIdentity(a, &.{"alt"}, false, false);
+    try t.expectEqualStrings("", chk_default);
+    try t.expect(!std.mem.eql(u8, chk_default, chk_alt));
+    try t.expect(!std.mem.eql(u8, chk_alt, id_alt));
+
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const opt_def: project.Options = .{ .dir = pick_dir, .backing = t.allocator, .goal = .targets };
+    var opt_alt = opt_def;
+    opt_alt.graph.default_features = false;
+    opt_alt.graph.features = &.{"alt"};
+    const ready_def = try project.Ready.of(a, &cache, null, opt_def);
+    const ready_alt = try project.Ready.of(a, &cache, null, opt_alt);
+    var witness_def: files.Witness = .{ .a = a, .io = t.io };
+    var opened_def = try ready_def.open(a, null, t.io, opt_def, &witness_def);
+    opened_def.release();
+    var witness_alt: files.Witness = .{ .a = a, .io = t.io };
+    var opened_alt = try ready_alt.open(a, null, t.io, opt_alt, &witness_alt);
+    opened_alt.release();
+
+    // Check settled records stay isolated between feature sets.
+    var rec_chk_alt = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_alt, pick_dir, null, chk_alt);
+    var rec_chk_def = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_def, pick_dir, null, chk_default);
+    try t.expect(!std.mem.eql(u8, &rec_chk_alt.key, &rec_chk_def.key));
+    try rec_chk_alt.keep(a, .{}, &witness_alt, try opened_alt.made(a), null);
+    try t.expectEqual(.yes, try rec_chk_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_chk_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+
+    // Build settled records invalidate when another feature build overwrites the output program.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/prog", .data = "default-bin" });
+    const prog = try fs.path.join(a, &.{ pick_dir, "prog" });
+    var rec_bld_def = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_def, pick_dir, null, id_default);
+    var rec_bld_alt = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_alt, pick_dir, null, id_alt);
+    try rec_bld_def.keep(a, .{}, &witness_def, &.{}, .{ .made = &.{prog} });
+    try t.expectEqual(.yes, try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_bld_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/prog", .data = "alt-bin-different-len" });
+    try rec_bld_alt.keep(a, .{}, &witness_alt, &.{}, .{ .made = &.{prog} });
+    try t.expectEqual(.yes, try rec_bld_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+}
+
+test "project.commands test respects --no-default-features, --features and --all-features" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\version = "1.0.0"
+        \\edition = "2024"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
+        \\#[cfg(feature = "bad_default")]
+        \\fn broken() { let _: bool = 1u8; }
+        \\pub fn value() -> i32 {
+        \\    let mut v = 0;
+        \\    #[cfg(feature = "alt")]
+        \\    { v += 42; }
+        \\    v
+        \\}
+        \\#[test]
+        \\fn selected_features() {
+        \\    assert_eq!(value(), 42);
+        \\}
+    });
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+
+    // Default features activate `bad_default` and fail to compile.
+    const def_made = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .target = trial.host },
+        trial.lease.pool,
+        &out.writer,
+    );
+    try t.expectEqual(1, def_made.status);
+
+    // `--all-features` also activates `bad_default` and fails to compile.
+    const all_made = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .all_features = true, .target = trial.host },
+        trial.lease.pool,
+        &out.writer,
+    );
+    try t.expectEqual(1, all_made.status);
+
+    // `--no-default-features --features alt` skips `bad_default`, compiles, and passes the test.
+    const alt_build: BuildOptions = .{
+        .dir = trial.dir,
+        .tests = true,
+        .default_features = false,
+        .features = &.{"alt"},
+        .target = trial.host,
+    };
+    const alt_made = try make(a, t.io, trial.dir, &trial.lib, alt_build, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, alt_made.status);
+    try t.expectEqual(
+        0,
+        try runMade(a, t.io, alt_made, .{ .build = alt_build, .quiet = true }, &.{}, &out.writer),
+    );
+}
+
+/// Portable pack-slot name shared across worktrees of the same target while separating workspace members and targets.
+fn packName(a: A, package_name: S, printed_file: S, target_name: S) !S {
+    return fmt.allocPrint(a, "{s}:{s}:{s}", .{ package_name, printed_file, target_name });
+}
+
+test "rust.check packName shares across worktrees and separates standalone files and targets" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const a_test = try packName(a, "demo", "crates/a/src/lib.rs", "demo-tests");
+    const b_test = try packName(a, "demo", "crates/b/src/lib.rs", "demo-tests");
+    const a_bin = try packName(a, "demo", "crates/a/src/main.rs", "demo");
+    const solo_a = try packName(a, "", "alpha.rs", "alpha");
+    const solo_b = try packName(a, "", "beta.rs", "beta");
+    try t.expect(!std.mem.eql(u8, a_test, b_test));
+    try t.expect(!std.mem.eql(u8, a_test, a_bin));
+    try t.expect(!std.mem.eql(u8, solo_a, solo_b));
+}
+
+test "rust.host two worktrees share native pack slots while keeping CARGO_MANIFEST_DIR and diagnostics exact" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+
+    const dir = trial.tmp.dir;
+    for ([_]S{ "store", "wt-a/src", "wt-b/src" }) |sub| try dir.createDirPath(t.io, sub);
+    const store_home = try dir.realPathFileAlloc(t.io, "store", a);
+    const wt_a = try dir.realPathFileAlloc(t.io, "wt-a", a);
+    const wt_b = try dir.realPathFileAlloc(t.io, "wt-b", a);
+    const manifest =
+        \\[package]
+        \\name = "wt_shared"
+        \\version = "1.0.0"
+        \\edition = "2024"
+    ;
+    const pure_src =
+        \\pub fn add(a: i32, b: i32) -> i32 { a + b }
+        \\#[test] fn math_and_file() {
+        \\    assert_eq!(add(20, 22), 42);
+        \\    assert_eq!(file!(), "src/lib.rs");
+        \\}
+    ;
+    for ([_]S{ "wt-a", "wt-b" }) |wt| {
+        try dir.writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ wt, "Cargo.toml" }), .data = manifest });
+        try dir.writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ wt, "src/lib.rs" }), .data = pure_src });
+    }
+
+    const countEntries = struct {
+        fn run(io: Io, base: S, sub: S) !usize {
+            var d = Io.Dir.openDirAbsolute(io, base, .{}) catch return 0;
+            defer d.close(io);
+            var sub_dir = d.openDir(io, sub, .{ .iterate = true }) catch return 0;
+            defer sub_dir.close(io);
+            var it = sub_dir.iterate();
+            var n: usize = 0;
+            while (try it.next(io)) |entry| {
+                if (entry.kind == .file) n += 1;
+            }
+            return n;
+        }
+    }.run;
+
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+
+    const opt_a: BuildOptions = .{ .dir = wt_a, .tests = true, .goal = .build, .target = trial.host };
+    const made_a = try make(a, t.io, store_home, &trial.lib, opt_a, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made_a.status);
+    try t.expectEqual(0, try runMade(a, t.io, made_a, .{ .build = opt_a, .quiet = true }, &.{}, &out.writer));
+    const native_files_a = try countEntries(t.io, store_home, ".blaze/store/native-1");
+    try t.expect(native_files_a >= 1);
+
+    // Identical crate in WT-B routes to the exact same native-1 pack slot (no new slot file created).
+    const opt_b: BuildOptions = .{ .dir = wt_b, .tests = true, .goal = .build, .target = trial.host };
+    const made_b = try make(a, t.io, store_home, &trial.lib, opt_b, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made_b.status);
+    try t.expectEqual(0, try runMade(a, t.io, made_b, .{ .build = opt_b, .quiet = true }, &.{}, &out.writer));
+    try t.expectEqual(native_files_a, try countEntries(t.io, store_home, ".blaze/store/native-1"));
+
+    // Soundness: env!("CARGO_MANIFEST_DIR") in WT-B must return WT-B's own directory, never WT-A's.
+    const env_src =
+        \\pub fn add(a: i32, b: i32) -> i32 { a + b }
+        \\#[test] fn manifest_dir_is_own_worktree() {
+        \\    assert_eq!(add(20, 22), 42);
+        \\    assert_eq!(file!(), "src/lib.rs");
+        \\    let runtime_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        \\    assert_eq!(env!("CARGO_MANIFEST_DIR"), runtime_dir.as_str());
+        \\}
+    ;
+    for ([_]S{ "wt-a/src/lib.rs", "wt-b/src/lib.rs" }) |sub| {
+        try dir.writeFile(t.io, .{ .sub_path = sub, .data = env_src });
+    }
+    const env_a = try make(a, t.io, store_home, &trial.lib, opt_a, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, env_a.status);
+    try t.expectEqual(0, try runMade(a, t.io, env_a, .{ .build = opt_a, .quiet = true }, &.{}, &out.writer));
+    const env_b = try make(a, t.io, store_home, &trial.lib, opt_b, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, env_b.status);
+    try t.expectEqual(0, try runMade(a, t.io, env_b, .{ .build = opt_b, .quiet = true }, &.{}, &out.writer));
+
+    // Soundness: diagnostics in WT-B report WT-B's path and never leak WT-A's path.
+    try dir.writeFile(t.io, .{ .sub_path = "wt-b/src/lib.rs", .data = "pub fn broken() -> bool { 1u8 }\n" });
+    out.clearRetainingCapacity();
+    const broken_b = try make(a, t.io, store_home, &trial.lib, opt_b, trial.lease.pool, &out.writer);
+    try t.expectEqual(1, broken_b.status);
+    try t.expect(std.mem.find(u8, out.written(), "src/lib.rs") != null);
+    try t.expect(std.mem.find(u8, out.written(), "wt-a") == null);
+}
+
+test "project.commands multi-target test and build release target arenas and preserve run modes" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (os_fast.envVar("BLAZE_STD") == null) return error.SkipZigTest;
+    defer @import("../rust/flow/drops/audit.zig").allow(.states);
+    const t = testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{ "app/src/bin", "app/tests" }) |path_name| try tmp.dir.createDirPath(t.io, path_name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\version = "1.0.0"
+        \\edition = "2024"
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
+        \\pub fn mix(seed: u64) -> u64 {
+        \\    let mut v = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        \\    v ^= v >> 17;
+        \\    v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        \\}
+        \\#[test]
+        \\fn lib_unit() {
+        \\    assert_ne!(mix(1), mix(2));
+        \\}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/bin/helper.rs", .data =
+        \\fn main() {
+        \\    println!("helper:{}", app::mix(7));
+        \\}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/bin/other.rs", .data =
+        \\fn main() {
+        \\    println!("other:{}", app::mix(9));
+        \\}
+    });
+    for (0..6) |i| {
+        const sub = try fmt.allocPrint(a, "app/tests/t{d}.rs", .{i});
+        const body = if (i == 0)
+            \\use std::process::Command;
+            \\#[test]
+            \\fn t0_runs_helper_and_tmpdir() {
+            \\    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+            \\    std::fs::write(tmp.join("ok.txt"), "yes").unwrap();
+            \\    assert_eq!(std::fs::read_to_string(tmp.join("ok.txt")).unwrap(), "yes");
+            \\    let out = Command::new(env!("CARGO_BIN_EXE_helper")).output().unwrap();
+            \\    assert!(out.status.success());
+            \\    assert!(String::from_utf8(out.stdout).unwrap().starts_with("helper:"));
+            \\}
+        else
+            try fmt.allocPrint(
+                a,
+                \\#[test]
+                \\fn t{d}_uses_lib_and_tmpdir() {{
+                \\    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+                \\    std::fs::write(tmp.join("n.txt"), "{d}").unwrap();
+                \\    assert_ne!(app::mix({d}), 0);
+                \\}}
+            ,
+                .{ i, i, i + 10 },
+            );
+        try tmp.dir.writeFile(t.io, .{ .sub_path = sub, .data = body });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    var driver: Persistent = try .init(t.io);
+    defer driver.deinit();
+    try driver.loadTestLibrary(dir);
+    driver.enter();
+    defer driver.exit();
+
+    // Persistent session: runTests with --list, --inventory, --why, stays=true, then repeat in the same session.
+    var list_events: Io.Writer.Allocating = .init(a);
+    var list_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n{s}\n", .{ list_out.written(), list_events.written() });
+    try t.expectEqual(0, try runTests(
+        t.io,
+        .{ .build = .{ .dir = dir, .stays = true }, .list = true, .events = &list_events.writer, .quiet = true },
+        &.{},
+        &list_out.writer,
+    ));
+    try t.expectEqual(7, std.mem.count(u8, list_events.written(), "\"listed\""));
+    try t.expect(std.mem.find(u8, list_events.written(), "\"complete\":true") != null);
+
+    var run_events: Io.Writer.Allocating = .init(a);
+    var run_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n{s}\n", .{ run_out.written(), run_events.written() });
+    try t.expectEqual(0, try runTests(
+        t.io,
+        .{ .build = .{ .dir = dir, .stays = true }, .why = true, .events = &run_events.writer, .quiet = true },
+        &.{},
+        &run_out.writer,
+    ));
+    try t.expectEqual(7, std.mem.count(u8, run_events.written(), "\"outcome\":\"ok\""));
+
+    // Second runTests in the same persistent session confirms the shared library survived `build_arena.deinit()`.
+    var rerun_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n", .{rerun_out.written()});
+    try t.expectEqual(0, try runTests(
+        t.io,
+        .{ .build = .{ .dir = dir, .stays = true }, .rerun = true, .quiet = true },
+        &.{},
+        &rerun_out.writer,
+    ));
+
+    // Multi-binary build and --explain on a single binary both succeed.
+    var build_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n", .{build_out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = dir, .stays = true }, &build_out.writer));
+    try t.expect(std.mem.find(u8, build_out.written(), "helper") != null);
+    try t.expect(std.mem.find(u8, build_out.written(), "other") != null);
+
+    const explain_path = try fs.path.join(a, &.{ dir, "explain.txt" });
+    var explain_out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}\n", .{explain_out.written()});
+    try t.expectEqual(
+        0,
+        try build(
+            t.io,
+            .{ .dir = dir, .bin = "helper", .explain = explain_path, .explain_only = "main", .stays = true },
+            &explain_out.writer,
+        ),
+    );
+    try t.expect((try Io.Dir.cwd().statFile(t.io, explain_path, .{})).size > 0);
+
+    // Per-target arenas keep compilation output out of `make()`'s outer arena across targets.
+    var single_arena: Arena = .init(t.allocator);
+    defer single_arena.deinit();
+    var multi_arena: Arena = .init(t.allocator);
+    defer multi_arena.deinit();
+    var m1_out: Io.Writer.Allocating = .init(a);
+    var m6_out: Io.Writer.Allocating = .init(a);
+    const one_made = try make(
+        single_arena.allocator(),
+        t.io,
+        dir,
+        testLibrary(),
+        .{ .dir = dir, .tests = true, .bin = "t1", .target = Target.host.? },
+        driver.lease.pool,
+        &m1_out.writer,
+    );
+    try t.expectEqual(0, one_made.status);
+    try t.expectEqual(1, one_made.programs.len);
+    const six_made = try make(
+        multi_arena.allocator(),
+        t.io,
+        dir,
+        testLibrary(),
+        .{ .dir = dir, .tests = true, .target = Target.host.? },
+        driver.lease.pool,
+        &m6_out.writer,
+    );
+    try t.expectEqual(0, six_made.status);
+    try t.expectEqual(9, six_made.programs.len);
+    // Without per-target arenas, compiling 9 test binaries + helper in outer `a` would grow it by many MiB.
+    try t.expect(multi_arena.capacity() < single_arena.capacity() + (16 << 20));
+}
+
+test "project.commands detachForRun shares package metadata across units and releases source arena" {
+    const t = testing;
+    const TargetMeta = @FieldType(project.Unit, "target");
+    const unit_count = 24;
+    var run_arena: Arena = .init(t.allocator);
+    defer run_arena.deinit();
+    const detached = blk: {
+        var build_arena: Arena = .init(t.allocator);
+        defer build_arena.deinit();
+        const build_a = build_arena.allocator();
+        const targets = try build_a.alloc(TargetMeta, unit_count);
+        for (targets, 0..) |*dst, i| {
+            dst.* = .{
+                .name = try fmt.allocPrint(build_a, "t{d}", .{i}),
+                .path = "",
+                .kind = .@"test",
+                .tests = if (i == 0) .own else .harness,
+            };
+        }
+        const units = try build_a.alloc(project.Unit, unit_count);
+        for (units, 0..) |*u, i| {
+            u.* = .{
+                .package = .{
+                    .name = "pkg",
+                    .version = "0.1.0",
+                    .dir = try build_a.dupe(u8, "/tmp/pkg"),
+                    .targets = targets,
+                    .env = &.{.{ .name = "KEY", .value = "VAL" }},
+                    .test_writes = .{ .root = "/tmp/pkg", .paths = &.{"/tmp/pkg/out"}, .project = false },
+                },
+                .target = targets[i],
+                .crate_name = "",
+                .root = "",
+                .edition = .rust2024,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = false,
+                .harness = true,
+            };
+        }
+        const made: Made = .{
+            .status = 0,
+            .dir = try build_a.dupe(u8, "/tmp/pkg"),
+            .programs = &.{"/tmp/pkg/target/blaze/deps/t1-test-tests"},
+            .started = &.{"/tmp/pkg/target/blaze/helper"},
+            .plan = .{ .units = units, .needed = &.{}, .built = &.{}, .ns = &.{}, .instructions = &.{} },
+        };
+        break :blk try detachForRun(run_arena.allocator(), made);
+    };
+    const plan = detached.plan.?;
+    try t.expectEqual(unit_count, plan.units.len);
+    for (plan.units[1..]) |u| {
+        // Every unit in the same package shares the deduplicated target and env slices.
+        try t.expectEqual(plan.units[0].package.targets.ptr, u.package.targets.ptr);
+        try t.expectEqual(plan.units[0].package.env.ptr, u.package.env.ptr);
+        try t.expectEqual(plan.units[0].package.test_writes.paths.ptr, u.package.test_writes.paths.ptr);
+    }
+    try t.expectEqualStrings("KEY", plan.units[0].package.env[0].name);
+    try t.expectEqualStrings("VAL", plan.units[0].package.env[0].value);
+    const own = try ownHarnesses(run_arena.allocator(), plan.units, "/tmp/pkg");
+    try t.expectEqual(1, own.len);
+    try t.expectEqualStrings("t0", own[0]);
 }

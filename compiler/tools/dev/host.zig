@@ -29,8 +29,8 @@ const tools = [_]S{
     "clang", "clang++",    "gcc",                  "g++",
     "ar",    "ranlib",     "x86_64-linux-gnu-gcc",
 };
-/// Processes, bytes of memory, processor and wall time in ns, bytes of a file.
-const limits = "5,67108864,5000000000,900000000000,268435456";
+/// Processor seconds, bytes of a file, idle and total wall time in ns, bytes of memory, processes.
+const limits = "5,67108864,5000000000,900000000000,268435456,16";
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (args.len != 0) return error.Usage;

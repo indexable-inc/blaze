@@ -4054,3 +4054,124 @@ test "rust.laws check a default trait predicate against the selected implementat
         \\#[lang="sized"] trait Sized {}
     ));
 }
+
+test "rust.body array literals coerce heterogeneous references across deref" {
+    const defs =
+        \\ #[lang="sized"] trait Sized {}
+        \\ #[lang="unsize"] trait Unsize<T: ?Sized> {}
+        \\ #[lang="coerce_unsized"] trait CoerceUnsized<T> {}
+        \\ impl<'a, 'b: 'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'b T {}
+        \\ #[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
+        \\ #[lang="deref_mut"] trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }
+        \\ struct Text;
+        \\ impl Deref for Text { type Target = str; fn deref(&self) -> &str { loop {} } }
+        \\ struct Buf;
+        \\ impl Deref for Buf { type Target = [u8]; fn deref(&self) -> &[u8] { loop {} } }
+        \\ struct MyBox<T>(T);
+        \\ impl<T> Deref for MyBox<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+        \\ struct MutBox<T>(T);
+        \\ impl<T> Deref for MutBox<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+        \\ impl<T> DerefMut for MutBox<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }
+        \\ struct A(B); struct B(C); struct C;
+        \\ impl Deref for A { type Target = B; fn deref(&self) -> &B { &self.0 } }
+        \\ impl Deref for B { type Target = C; fn deref(&self) -> &C { &self.0 } }
+        \\ fn take_slice(_: &[&str]) {}
+        \\ fn take_array(_: &[&str; 2]) {}
+        \\ fn take_bytes(_: &[&[u8]]) {}
+        \\ fn take_generic<T>(_: &[T]) {}
+        \\ fn take_array_generic<T>(_: [T; 2]) {}
+        \\ fn take_nested(_: &[&[&str]]) {}
+        \\ fn take_c(_: &[&C]) {}
+        \\ fn take_ref_unsized<T: ?Sized>(_: &[&T]) {}
+        \\ fn take_pair<T>(_: &[T], _: T) {}
+        \\ fn take_const_arr<T, const N: usize>(_: &[T; N]) {}
+        \\ fn take_tuple<T>(_: (T, T)) {}
+        \\ fn fn_a() {}
+        \\ fn fn_b() {}
+    ;
+    var table: Table = .{ .after = defs };
+    table.row("fn f(s: Text) { take_slice(&[&s, \"lit\"]); take_slice(&[\"lit\", &s]); }", null);
+    table.row("fn f(s: Text) { take_array(&[&s, \"lit\"]); take_array(&[\"lit\", &s]); }", null);
+    table.row("fn f(s: Text) { let _: &[&str] = &[&s, \"lit\"]; let _: [&str; 2] = [&s, \"lit\"]; }", null);
+    table.row("fn f(v: Buf, b: &[u8]) { take_bytes(&[&v, b]); take_bytes(&[&v, &[1u8, 2u8]]); }", null);
+    table.row("fn f(s: Text) { take_nested(&[&[&s, \"lit\"]]); take_nested(&[&[\"lit\", &s]]); }", null);
+    table.row("fn f(a: A, b: B, c: C) { take_c(&[&a, &b, &c]); }", null);
+    table.row("fn f(s: Text) { take_generic(&[&s, \"lit\"]); take_generic(&[\"lit\", &s]); }", null);
+    table.row("fn f(s: Text) { take_array_generic([&s, \"lit\"]); take_const_arr(&[&s, \"lit\"]); }", null);
+    table.row("fn f(s: Text) { take_tuple(([\"a\"], [&s])); }", null);
+    table.row("fn f(s: Text) { let _: &[_] = &[&s, \"lit\"]; let _: [_; 2] = [&s, \"lit\"]; }", null);
+    table.row("fn f(v: Buf, b: &[u8]) { take_generic(&[&v, b]); }", null);
+    table.row("fn f(s1: Text, s2: Text) { let xs = [&s1, &s2, \"lit\"]; let _: [&str; 3] = xs; }", null);
+    table.row("fn f(s: Text) { let rs = &s; let xs = [&rs, \"lit\"]; let _: [&str; 2] = xs; }", null);
+    table.row("fn f(s: Text) { take_generic(&[&[&s, \"lit\"]]); take_generic(&[&[\"lit\", &s]]); }", null);
+    table.row("fn f<S: Deref<Target = str>>(s: S) { take_generic(&[&s, \"lit\"]); }", null);
+    table.row("fn f(mut s: Text) { take_slice(&[&mut s, \"lit\"]); take_generic(&[&mut s, \"lit\"]); }", null);
+    table.row("fn f(mut b: MutBox<i32>, mut x: i32) { take_generic(&[&mut b, &mut x]); }", null);
+    table.row("fn f(mut b: MyBox<i32>, x: i32) { let xs = [&mut b, &x]; let _: [&i32; 2] = xs; }", null);
+    table.row("fn f(b: MyBox<i32>, x: i32) { take_generic(&[&b, &x]); }", null);
+    table.row("fn f() { take_generic(&[fn_a, fn_b]); }", null);
+    table.row("fn f(a: &[u8; 2], b: &[u8]) { take_generic(&[a, b]); }", null);
+    table.row("fn f(mut x: i32, y: i32) { take_generic(&[&mut x, &y]); }", null);
+    table.row("fn f() { take_pair(&[return], 1i32); let xs = [return]; let _: [i32; 1] = xs; }", null);
+    table.row("fn f() { take_generic(&[return]); }", null);
+    table.row("fn f(s: Text) { take_ref_unsized(&[\"lit\", &s]); }", null);
+    table.row("fn f(s: Text) { take_ref_unsized(&[&s, \"lit\"]); }", typed.Code.mismatched_types);
+    table.row("fn f() { let _ = [&1i32, \"lit\"]; }", typed.Code.mismatched_types);
+    table.row("fn f(mut s: Text, mut n: i32) { let _ = [&mut s, &mut n]; }", typed.Code.mismatched_types);
+    table.row("fn f(b: MyBox<i32>, mut x: i32) { let _ = [&b, &mut x]; }", typed.Code.mismatched_types);
+    table.row("fn f(mut b: MyBox<i32>, mut x: i32) { let _ = [&mut b, &mut x]; }", typed.Code.unsatisfied_bound);
+    table.row("fn f(a: A, b: B, c: C) { let _ = [&a, &b, &c]; }", typed.Code.mismatched_types);
+    table.row("fn f(s: Text) { take_pair(&[&s], \"x\"); }", typed.Code.mismatched_types);
+    try table.end();
+}
+
+test "rust.body array deref join handles projections, numeric literals and move semantics" {
+    const defs =
+        \\ #[lang="sized"] trait Sized {}
+        \\ #[lang="unsize"] trait Unsize<T: ?Sized> {}
+        \\ #[lang="coerce_unsized"] trait CoerceUnsized<T> {}
+        \\ impl<'a, 'b: 'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'b T {}
+        \\ #[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
+        \\ struct Text;
+        \\ impl Deref for Text { type Target = str; fn deref(&self) -> &str { loop {} } }
+        \\ struct Buf;
+        \\ impl Deref for Buf { type Target = [u8]; fn deref(&self) -> &[u8] { loop {} } }
+        \\ struct MyBox<T>(T);
+        \\ impl<T> Deref for MyBox<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+        \\ enum Opt<T> { None, Some(T) }
+        \\ trait HasSlice<'a> { type Out; }
+        \\ impl<'a> HasSlice<'a> for u8 { type Out = &'a [&'a str]; }
+        \\ fn take_proj<'a, X: HasSlice<'a>>(_: X, _: X::Out) {}
+        \\ trait HasElem<'a> { type Elem; }
+        \\ impl<'a> HasElem<'a> for u8 { type Elem = &'a [u8]; }
+        \\ fn take_elem_proj<'a, X: HasElem<'a>>(_: X, _: &[X::Elem]) {}
+        \\ trait HasByteSlice<'a> { type Out; }
+        \\ impl<'a> HasByteSlice<'a> for u8 { type Out = &'a [&'a [u8]]; }
+        \\ fn take_generic<T>(_: &[T]) {}
+    ;
+    var table: Table = .{ .after = defs };
+    table.row("fn f(b: MyBox<u8>) { let xs = [&b, &2]; let _: [&u8; 2] = xs; take_generic(&[&b, &2]); }", null);
+    table.row("fn f(b: MyBox<u8>) { let xs = [&2, &b]; let _: [&u8; 2] = xs; }", null);
+    table.row("fn f(x: u8) { let b = MyBox(1); let xs = [&b, &x]; let _: [&u8; 2] = xs; }", null);
+    table.row("fn f(b: MyBox<f32>) { let xs = [&b, &2.0]; let _: [&f32; 2] = xs; }", null);
+    table.row("fn f(b: MyBox<u8>) { let _ = [&b, &2.0]; }", typed.Code.mismatched_types);
+    table.row("fn f(s: Text, p: &<Text as Deref>::Target) { let xs = [&s, p]; let _: [&str; 2] = xs; }", null);
+    table.row("fn f(p: &<Buf as Deref>::Target) { let xs = [&[1u8, 2], p]; let _: [&[u8]; 2] = xs; }", null);
+    table.row("fn f(s: Text) { take_proj(0u8, &[&s, \"lit\"]); }", null);
+    table.row("fn f(v: Buf) { take_elem_proj(0u8, &[&v, &[1u8, 2u8]]); }", null);
+    table.row("fn f(v: Buf) { let _: Opt<<u8 as HasByteSlice<'_>>::Out> = Opt::Some(&[&v, &[1u8, 2u8]]); }", null);
+    table.row("fn f(s: Text) { let _: Opt<&[&str]> = Opt::Some(&[&s, \"lit\"]); }", null);
+    try table.end();
+    const move_defs =
+        \\ #[lang="sized"] trait Sized {}
+        \\ #[lang="copy"] trait Copy {}
+        \\ #[lang="drop"] trait Drop {}
+        \\ fn take_gen<T>(_: [T; 1]) {}
+        \\ fn take_con(_: [&mut i32; 1]) {}
+    ;
+    try testing.expect(!try accepts("fn f() { let mut v = 0; let x = &mut v; take_gen([x]); *x = 1; }" ++ move_defs));
+    try testing.expect(!try accepts("fn f() { let mut v = 0; let x = &mut v; let _a = [x]; *x = 1; }" ++ move_defs));
+    try testing.expect(try accepts("fn f() { let mut v = 0; let x = &mut v; take_con([x]); *x = 1; }" ++ move_defs));
+    try testing.expect(try accepts("fn f() { let mut v = 0; let x = &mut v; let y = 1; let _a = [x, &y]; *x = 1; }" ++
+        move_defs));
+}

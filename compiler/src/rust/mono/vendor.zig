@@ -121,13 +121,24 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
     const register_only = switch (row) {
         .arm => |arm| arm.registerOnly(),
-        .x86, .wasm => false,
+        .x86 => |x| x.registerOnly(),
+        .wasm => false,
     };
     var one = if (register_only) try vendor.single(a, target, made) else null;
     if (one) |*x| {
         for (x.in[0..x.count], 0..) |*part, i| part.* = try piece(assembly.slot(queue, in.?, @intCast(i)));
         x.out = try piece(slots.items[0]);
+        if (target == .sysv or target == .win64) {
+            var all_16 = x.out.size == 16;
+            for (x.in[0..x.count]) |part| all_16 = all_16 and part.size == 16;
+            if (!all_16) one = null;
+        }
     }
+    const pure_registers = switch (row) {
+        .arm => register_only,
+        .x86 => one != null,
+        .wasm => false,
+    };
     try assembly.invoke(
         queue,
         r,
@@ -139,7 +150,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
             .frame = function.frame,
             .text = function.text,
             .vendor = true,
-            .touches = if (register_only) .registers else .unknown,
+            .touches = if (pure_registers) .registers else .unknown,
             .one = one,
         },
         inputs.items,

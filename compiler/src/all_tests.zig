@@ -22,6 +22,8 @@ comptime {
     _ = @import("cli/cell.zig");
     _ = @import("cli/cell_events.zig");
     _ = @import("cli/command_index.zig");
+    _ = @import("cli/daemon.zig");
+    _ = @import("cli/daemon_wire.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/effects.zig");
     _ = @import("cli/env_cmd.zig");
@@ -142,6 +144,7 @@ comptime {
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
     _ = @import("project/rows.zig");
+    _ = @import("project/sample_report.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
@@ -242,6 +245,7 @@ comptime {
     _ = @import("rust/items/lower.zig");
     _ = @import("rust/items/processor.zig");
     _ = @import("rust/items/tests.zig");
+    _ = @import("rust/kept.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
     _ = @import("rust/layout/shapes.zig");
@@ -291,6 +295,7 @@ comptime {
     _ = @import("rust/package/cfg.zig");
     _ = @import("rust/package/corpus.zig");
     _ = @import("rust/package/discover.zig");
+    _ = @import("rust/package/environment.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
     _ = @import("rust/package/from_cargo.zig");

@@ -1,11 +1,14 @@
-//! Scalar SysV and Win64 argument assignment. GPR homes hold raw bits
-//! across instructions, including across calls that clobber XMM registers.
+//! Scalar SysV and Win64 argument assignment. Float values stay in XMM homes
+//! where allocated, falling back to GPRs or stack slots across calls that clobber them.
 const std = @import("std");
 const common = @import("../common.zig");
 const enc = @import("enc.zig");
+const floats = @import("enc_sse.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
+const FP = @import("../regalloc_check.zig").FP;
 const Loc = common.Loc;
 const testing = std.testing;
+const mem = std.mem;
 /// `high` is the upper half of the vector register that the argument before it took.
 const Slot = union(enum) { loc: Loc, xmm: u8, high: u8 };
 const Cursor = struct {
@@ -40,37 +43,38 @@ const Cursor = struct {
 const rax: Loc = .{ .tag = .reg, .val = 0 };
 
 pub fn fromXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
-    try c.b.append(c.a, 0x66);
-    if (ty != .f32) try c.b.append(c.a, 0x48);
-    try c.b.appendSlice(c.a, &.{ 0x0f, 0x7e, 0xc0 | index << 3 });
+    try floats.movXmmToGpr(c, .rax, @intCast(index), ty == .f32);
 }
 
 pub fn toXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
-    try c.b.append(c.a, 0x66);
-    if (ty != .f32) try c.b.append(c.a, 0x48);
-    try c.b.appendSlice(c.a, &.{ 0x0f, 0x6e, 0xc0 | index << 3 });
+    try floats.movGprToXmm(c, @intCast(index), .rax, ty == .f32);
 }
 
 /// Through xmm8, which holds no argument and which SysV calls may change. Win64 has no
 /// 128-bit float in a register.
 pub fn fromHigh(c: anytype, index: u8) !void {
-    try c.b.appendSlice(c.a, &.{ 0x66, 0x44, 0x0f, 0x70, 0xc0 | index, 0xee }); // pshufd xmm8, xmmN, 0xee
-    try c.b.appendSlice(c.a, "\x66\x4c\x0f\x7e\xc0"); // movq rax, xmm8
+    try floats.pshufd(c, 8, @intCast(index), 0xee);
+    try floats.movXmmToGpr(c, .rax, 8, false);
 }
 
 pub fn toHigh(c: anytype, index: u8) !void {
-    try c.b.appendSlice(c.a, "\x66\x4c\x0f\x6e\xc0"); // movq xmm8, rax
-    try c.b.appendSlice(c.a, &.{ 0x66, 0x41, 0x0f, 0x6c, 0xc0 | index << 3 }); // punpcklqdq xmmN, xmm8
+    try floats.movGprToXmm(c, 8, .rax, false);
+    try floats.punpcklqdq(c, @intCast(index), 8);
 }
 
 fn isQuad(ty: ssa.IrType) bool {
     return ty == .quad_lo or ty == .quad_hi or ty == .pair_quad;
 }
 
+fn isXmm(loc: Loc) bool {
+    return loc.tag == .reg and loc.val >= FP;
+}
+
 pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
     if (c.f.param_count > ssa.MAX_PARAMS) return error.TooManyCallArgs;
     var slots: [ssa.MAX_PARAMS]Slot = undefined;
-    var cursor = Cursor{ .row = row, .stack = @as(u32, @intCast(c.frame)) + 16 + row.shadow };
+    const ret_and_fp: u32 = if (c.has_fp) 16 else 8;
+    var cursor = Cursor{ .row = row, .stack = @as(u32, @intCast(c.frame)) + ret_and_fp + row.shadow };
     for (c.f.param_types[0..c.f.param_count], 0..) |ty, i| {
         if (ty.isVector() or
             (c.strict and (ty.isFloat() or ty == .u16)) or
@@ -80,36 +84,67 @@ pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
         }
         slots[i] = cursor.next(ty);
     }
-    var params: std.ArrayListUnmanaged(common.Move) = .empty;
+    var gp_moves: std.ArrayListUnmanaged(common.Move) = .empty;
+    var fp_moves: std.ArrayListUnmanaged(common.Move) = .empty;
     const ops = c.f.insts.items(.op);
     const aux = c.f.insts.items(.aux);
-    var delayed = false;
+    var has_high = false;
+    var needs_narrow = false;
     for (ops, 0..) |op, i| {
         if (op == .param and c.loc[i].tag != .none) {
             if (aux[i] >= c.f.param_count) return error.TooManyCallArgs;
-            switch (slots[aux[i]]) {
-                .loc => |src| try params.append(c.tmp, .{ .dst = c.loc[i], .src = src }),
-                .xmm, .high => delayed = true,
-            }
+            const dst = c.loc[i];
             const ty = c.f.param_types[aux[i]];
-            if (ty == .u16 or ty == .f32) delayed = true;
+            switch (slots[aux[i]]) {
+                .loc => |src| {
+                    if (isXmm(dst))
+                        try fp_moves.append(c.tmp, .{ .dst = dst, .src = src })
+                    else
+                        try gp_moves.append(c.tmp, .{ .dst = dst, .src = src });
+                },
+                .xmm => |index| if (ty == .quad_lo) {
+                    has_high = true;
+                } else {
+                    try fp_moves.append(c.tmp, .{
+                        .dst = dst,
+                        .src = .{ .tag = .reg, .val = FP + index },
+                        .narrow32 = ty == .f32,
+                    });
+                },
+                .high => has_high = true,
+            }
+            if (ty == .u16 or (ty == .f32 and slots[aux[i]] == .loc and !isXmm(dst))) needs_narrow = true;
         }
     }
-    try c.parallel(params.items);
-    // Do not overwrite a source of the parallel moves above.
-    if (delayed) {
+    // Move GP/non-XMM parameters first so incoming XMMs stay intact for quad extraction and XMM moves.
+    try c.parallel(gp_moves.items);
+    if (has_high) {
         for (ops, 0..) |op, i| {
             if (op == .param and c.loc[i].tag != .none) {
                 const ty = c.f.param_types[aux[i]];
                 switch (slots[aux[i]]) {
-                    .xmm => |index| try fromXmm(c, index, ty),
-                    .high => |index| try fromHigh(c, index),
-                    .loc => {
-                        if (ty != .u16 and ty != .f32) continue;
-                        try c.read(@intCast(i), .rax);
-                        if (ty == .u16) try narrow(c) else try enc.movReg32(c.b, c.a, .rax, .rax);
+                    .xmm => |index| if (ty == .quad_lo) {
+                        // Extract low word through RAX so regalloc_check unwraps .joined before any spill store.
+                        try fromXmm(c, index, .f64);
+                        try c.emitMove(c.loc[i], rax);
                     },
+                    .high => |index| {
+                        try fromHigh(c, index);
+                        try c.emitMove(c.loc[i], rax);
+                    },
+                    else => {},
                 }
+            }
+        }
+    }
+    try c.parallel(fp_moves.items);
+    if (needs_narrow) {
+        for (ops, 0..) |op, i| {
+            if (op == .param and c.loc[i].tag != .none) {
+                const ty = c.f.param_types[aux[i]];
+                if (ty != .u16 and !(ty == .f32 and slots[aux[i]] == .loc and !isXmm(c.loc[i]))) continue;
+                try c.read(@intCast(i), .rax);
+                if (ty == .u16) try narrow(c) else try enc.movReg32(c.b, c.a, .rax, .rax);
                 try c.emitMove(c.loc[i], rax);
             }
         }
@@ -125,8 +160,12 @@ pub fn arguments(
 ) !void {
     if (syscall and args.len > row.gp.len) return error.TooManyCallArgs;
     var cursor = Cursor{ .row = row, .stack = row.shadow };
-    var moves: [6]common.Move = undefined;
-    var count: usize = 0;
+    var gp_moves: [16]common.Move = undefined;
+    var gp_count: usize = 0;
+    var fp_moves: [16]common.Move = undefined;
+    var fp_count: usize = 0;
+    var highs: [8]struct { v: u32, index: u8 } = undefined;
+    var high_count: usize = 0;
     for (args, 0..) |v, j| {
         const ty = c.f.insts.items(.ty)[v];
         if (((syscall or c.strict or row.positional) and isQuad(ty)) or (syscall and ty.isFloat())) {
@@ -135,41 +174,72 @@ pub fn arguments(
         switch (cursor.next(ty)) {
             .loc => |dst| {
                 if (dst.tag == .spill) {
-                    try c.emitMove(dst, c.loc[v]);
+                    try c.emitMoveKind(dst, c.loc[v], ty == .f32);
                 } else {
-                    moves[count] = .{
+                    gp_moves[gp_count] = .{
                         .dst = if (syscall and j == 3) .{ .tag = .reg, .val = @backingInt(enc.Reg.r10) } else dst,
                         .src = c.loc[v],
+                        .narrow32 = ty == .f32,
                     };
-                    count += 1;
+                    gp_count += 1;
                 }
             },
             .xmm => |index| {
-                try c.read(v, .rax);
-                try toXmm(c, index, ty);
+                fp_moves[fp_count] = .{
+                    .dst = .{ .tag = .reg, .val = FP + index },
+                    .src = c.loc[v],
+                    .narrow32 = ty == .f32,
+                };
+                fp_count += 1;
                 if (variadic and row.variadic == .mirrored) {
-                    moves[count] = .{ .dst = .{ .tag = .reg, .val = row.gp[index] }, .src = c.loc[v] };
-                    count += 1;
+                    gp_moves[gp_count] = .{
+                        .dst = .{ .tag = .reg, .val = row.gp[index] },
+                        .src = c.loc[v],
+                        .narrow32 = ty == .f32,
+                    };
+                    gp_count += 1;
                 }
             },
             .high => |index| {
-                try c.read(v, .rax);
-                try toHigh(c, index);
+                highs[high_count] = .{ .v = v, .index = index };
+                high_count += 1;
             },
         }
     }
-    try c.parallel(moves[0..count]);
+    if (high_count == 0) {
+        // Unified parallel moves handle Win64 variadic mirrored args reading an XMM home into both XMM and GP.
+        var all: [24]common.Move = undefined;
+        @memcpy(all[0..gp_count], gp_moves[0..gp_count]);
+        @memcpy(all[gp_count..][0..fp_count], fp_moves[0..fp_count]);
+        try c.parallel(all[0 .. gp_count + fp_count]);
+    } else {
+        // SysV quad_hi reads its GP home after quad_lo is placed in XMM, before GP arg moves overwrite GP homes.
+        try c.parallel(fp_moves[0..fp_count]);
+        for (highs[0..high_count]) |h| {
+            try c.read(h.v, .rax);
+            try toHigh(c, h.index);
+        }
+        try c.parallel(gp_moves[0..gp_count]);
+    }
     if (variadic and row.variadic == .vector_count) try enc.movImm32(c.b, c.a, .rax, cursor.fp);
 }
 
-/// Whether one of `args` goes on the stack, where `arguments` would put it.
-pub fn stacked(c: anytype, args: []const u32, row: *const ssa.convention.Convention) bool {
+/// End byte offset from SP written by `arguments` (including callee shadow space).
+pub fn outgoingEnd(c: anytype, args: []const u32, row: *const ssa.convention.Convention) !u32 {
     var cursor = Cursor{ .row = row, .stack = row.shadow };
-    for (args) |v| switch (cursor.next(c.f.insts.items(.ty)[v])) {
-        .loc => |dst| if (dst.tag == .spill) return true,
-        .xmm, .high => {},
-    };
-    return false;
+    for (args) |v| {
+        const ty = c.f.insts.items(.ty)[v];
+        if (((c.strict or row.positional) and isQuad(ty)) or (ty == .quad_hi and cursor.fp == 0)) {
+            return error.UnsupportedOp;
+        }
+        _ = cursor.next(ty);
+    }
+    return cursor.stack;
+}
+
+/// Whether one of `args` goes on the stack, where `arguments` would put it.
+pub fn stacked(c: anytype, args: []const u32, row: *const ssa.convention.Convention) !bool {
+    return (try outgoingEnd(c, args, row)) > row.shadow;
 }
 
 pub fn narrow(c: anytype) !void {
@@ -239,15 +309,25 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
         for ([_][]const u8{
             "\x48\x0f\xbf\xc0",
             "\x48\xc1\xf8\x01",
-            "\x66\x41\x89\x42\x02",
-            "\x41\x0f\xb7\x42\x02",
             "\x66\xf0\x41\x0f\xc1\x02",
-            "\xf3\x0f\x58\xc1",
-            "\x66\x0f\x6e\xc0",
-        }) |bytes| try testing.expect(std.mem.count(u8, code, bytes) > 0);
-        const second: u8 = if (mode == .native) 0xc8 else 0xd8;
-        try testing.expect(std.mem.count(u8, code, &.{ 0x66, 0x0f, 0x7e, second }) > 0);
-        try testing.expect(std.mem.count(u8, c.functionBytes(call_id), &.{ 0x66, 0x0f, 0x6e, second }) > 0);
+            "\xf3\x0f\x58",
+        }) |bytes| try testing.expect(mem.count(u8, code, bytes) > 0);
+        const decoder = @import("regalloc_decode.zig").Decoder{ .code = code };
+        var saw_store16 = false;
+        var saw_load16 = false;
+        var pos: u32 = 0;
+        while (pos < code.len) {
+            const step = decoder.decode(pos).?;
+            if (step.kind == .store and step.width == 2 and step.disp == 2) saw_store16 = true;
+            if (step.kind == .load and step.width == 2 and step.disp == 2) saw_load16 = true;
+            pos = step.next;
+        }
+        try testing.expect(saw_store16 and saw_load16);
+        // Scalar f32 arguments stay in XMM registers without GPR<->XMM movd bounces.
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code, "\x66\x0f\x6e"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code, "\x66\x0f\x7e"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, c.functionBytes(call_id), "\x66\x0f\x6e"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, c.functionBytes(call_id), "\x66\x0f\x7e"));
     }
 }
 

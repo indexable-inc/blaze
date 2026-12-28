@@ -7,6 +7,8 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+const heap = std.heap;
+const assert = std.debug.assert;
 
 const apple = "-apple-";
 const target_flag = "-target";
@@ -49,9 +51,38 @@ pub const names = blk: {
     break :blk list;
 };
 
+/// Maximum standard input bytes forwarded from the shim for a single C/C++ compiler invocation.
+pub const stdin_limit_bytes: usize = 1 << 20;
+/// Maximum bytes read from a single `@<file>` response file.
+pub const response_file_limit_bytes: usize = 1 << 20;
+/// Maximum total arguments produced after expanding `@<file>` response files.
+pub const response_args_limit: u32 = 4096;
+/// Maximum total argument bytes produced after expanding `@<file>` response files.
+pub const response_total_bytes_limit: usize = 1 << 20;
+/// Maximum nesting depth of `@<file>` response files.
+pub const response_depth_limit: u32 = 4;
+/// Maximum response files opened for a single tool command.
+pub const response_files_limit: u32 = 64;
+
+comptime {
+    assert(response_file_limit_bytes > 0);
+    assert(response_file_limit_bytes <= response_total_bytes_limit);
+    assert(response_args_limit > 0);
+    assert(response_depth_limit > 0);
+    assert(response_files_limit > 0);
+}
+
 /// One command as the shim wrote it down. The script can write anything here.
-/// `files` are those that a `rustc` command names.
-pub const Request = struct { program: S, cwd: S, args: []const S, files: []const @import("probes.zig").File = &.{} };
+/// `files` are those that a `rustc` command names; `stdin_b64` holds base64-encoded standard input
+/// for a C/C++ compiler invocation with a standalone `-` operand.
+pub const Request = struct {
+    program: S,
+    cwd: S,
+    args: []const S,
+    files: []const @import("probes.zig").File = &.{},
+    stdin_b64: ?S = null,
+    stdin_too_large: bool = false,
+};
 
 pub const Call = struct {
     /// `HOST` of the script.
@@ -70,6 +101,178 @@ pub const Refused = error{
     InvalidNativeArgument,
     NativeOutputOutsideOutDir,
 };
+
+const unknown_clang_options = &[_]S{
+    "-V", "-version", "-qversion", "-herror_on_warning", "-print-multi-os-directory", "-print-sysroot",
+};
+
+fn isToldFlag(arg: S) bool {
+    return starts(arg, &.{"-print-prog-name="}) != null or mem.eql(u8, arg, "-print-search-dirs");
+}
+
+fn takesValue(arg: S) bool {
+    return equals(arg, &.{ target_flag, "--target", "-arch", "-o", "--param", "-z", "-Wl,-z" }) or equals(arg, paired);
+}
+
+/// Whether `program` is a known C/C++ compiler command.
+pub fn isCompiler(program: S) bool {
+    for (installed) |tool| {
+        if (mem.eql(u8, tool.name, program)) return tool.mode == .cc or tool.mode == .@"c++";
+    }
+    return false;
+}
+
+/// Whether `program` is a known C toolchain command whose `@<file>` arguments are expanded.
+/// macOS `ar` treats `@<file>` as a literal filename (refused in `unknown()`).
+pub fn expandsResponseFiles(call: Call, program: S) bool {
+    if (mem.eql(u8, program, "ar") and mem.find(u8, call.host, apple) != null) return false;
+    for (installed) |tool| {
+        if (mem.eql(u8, tool.name, program)) return true;
+    }
+    return false;
+}
+
+fn isResponseSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+}
+
+fn isDoubleQuoteEscape(c: u8) bool {
+    return c == '"' or c == '\\' or c == '$' or c == '`';
+}
+
+fn appendResponseByte(
+    a: A,
+    buf: *ArrayList(u8),
+    total_bytes: *usize,
+    max_bytes: usize,
+    c: u8,
+    why: *S,
+) Refused!void {
+    if (total_bytes.* >= max_bytes) {
+        why.* = try std.fmt.allocPrint(a, "response file arguments exceed {d} bytes", .{max_bytes});
+        return error.InvalidNativeArgument;
+    }
+    total_bytes.* += 1;
+    try buf.append(a, c);
+}
+
+fn flushResponseToken(a: A, out: *ArrayList(S), buf: *ArrayList(u8), max_tokens: u32, why: *S) Refused!void {
+    if (out.items.len >= max_tokens) {
+        why.* = try std.fmt.allocPrint(a, "response file exceeds {d} arguments", .{max_tokens});
+        return error.InvalidNativeArgument;
+    }
+    try out.append(a, try a.dupe(u8, buf.items));
+    buf.clearRetainingCapacity();
+}
+
+const TokenState = struct {
+    out: ArrayList(S) = .empty,
+    buf: ArrayList(u8) = .empty,
+    in_token: bool = false,
+    quote: enum { none, single, double } = .none,
+    total_bytes: usize = 0,
+};
+
+fn stepUnquoted(
+    a: A,
+    st: *TokenState,
+    text: S,
+    i: *usize,
+    max_tokens: u32,
+    max_bytes: usize,
+    why: *S,
+) Refused!void {
+    const c = text[i.*];
+    if (isResponseSpace(c)) {
+        if (!st.in_token) return;
+        try flushResponseToken(a, &st.out, &st.buf, max_tokens, why);
+        st.in_token = false;
+    } else if (c == '\'') {
+        st.in_token = true;
+        st.quote = .single;
+    } else if (c == '"') {
+        st.in_token = true;
+        st.quote = .double;
+    } else if (c == '\\') {
+        i.* += 1;
+        if (i.* == text.len) {
+            why.* = "unterminated escape in response file";
+            return error.InvalidNativeArgument;
+        }
+        if (text[i.*] == '\n') return;
+        if (text[i.*] == 0) {
+            why.* = "NUL byte in response file";
+            return error.InvalidNativeArgument;
+        }
+        st.in_token = true;
+        try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, text[i.*], why);
+    } else {
+        st.in_token = true;
+        try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, c, why);
+    }
+}
+
+/// Splits response-file text using GNU libiberty quoting rules: whitespace separates tokens,
+/// `'...'` quotes literally, `"..."` quotes with `\"`, `\\`, `\$`, `` \` ``, and `\<LF>` line
+/// continuation, and `\` outside quotes removes `\<LF>` or escapes the next byte.
+/// Intentionally stricter than libiberty: rejects NUL bytes, unterminated quotes, trailing `\`,
+/// and token/byte budgets (`max_tokens`, `max_bytes`).
+pub fn tokenizeResponseFile(a: A, text: S, max_tokens: u32, max_bytes: usize, why: *S) Refused![]const S {
+    assert(max_bytes <= response_total_bytes_limit);
+    assert(max_tokens <= response_args_limit + response_files_limit);
+    var st: TokenState = .{};
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == 0) {
+            why.* = "NUL byte in response file";
+            return error.InvalidNativeArgument;
+        }
+        switch (st.quote) {
+            .none => try stepUnquoted(a, &st, text, &i, max_tokens, max_bytes, why),
+            .single => if (c == '\'') {
+                st.quote = .none;
+            } else try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, c, why),
+            .double => if (c == '"') {
+                st.quote = .none;
+            } else if (c == '\\' and i + 1 < text.len and text[i + 1] == '\n') {
+                i += 1;
+            } else if (c == '\\' and i + 1 < text.len and isDoubleQuoteEscape(text[i + 1])) {
+                i += 1;
+                try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, text[i], why);
+            } else try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, c, why),
+        }
+    }
+    if (st.quote != .none) {
+        why.* = "unterminated quote in response file";
+        return error.InvalidNativeArgument;
+    }
+    if (st.in_token) try flushResponseToken(a, &st.out, &st.buf, max_tokens, why);
+    assert(st.out.items.len <= max_tokens);
+    assert(st.total_bytes <= max_bytes);
+    return st.out.items;
+}
+
+/// Whether a C/C++ compiler invocation reads standard input via a single standalone `-` input operand.
+pub fn readsStdin(program: S, args: []const S) bool {
+    const tool = for (installed) |tool| {
+        if (mem.eql(u8, tool.name, program)) break tool;
+    } else return false;
+    if (tool.mode != .cc and tool.mode != .@"c++") return false;
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (mem.eql(u8, arg, version_flag) or equals(arg, unknown_clang_options) or isToldFlag(arg)) return false;
+        if (takesValue(arg)) {
+            i += 1;
+            if (i == args.len) return false;
+            continue;
+        }
+        if (mem.eql(u8, arg, "-")) count += 1;
+    }
+    return count == 1;
+}
 
 /// What follows `zig`. `why` names the argument of a refusal.
 pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
@@ -96,39 +299,46 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
         for (args) |arg| if (mem.startsWith(u8, arg, "@")) return .{ "ar: No such file or directory", arg };
         return null;
     }
-    var links = mem.find(u8, call.host, apple) != null;
+    var target = for (installed) |tool| {
+        if (mem.eql(u8, tool.name, program)) break tool.target orelse call.host;
+    } else call.host;
     var foreign: ?S = null;
     var compiles = false;
     // Blaze links a program at a fixed address, with no relative relocations to pack. A script that asks whether the
     // linker packs them, to pass the flag on to the link of its program, hears no, as from an older lld.
     var packs: ?S = null;
-    for (args, 0..) |arg, i| {
-        if (equals(
-            arg,
-            &.{ "-V", "-version", "-qversion", "-herror_on_warning", "-print-multi-os-directory", "-print-sysroot" },
-        )) {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (equals(arg, unknown_clang_options)) {
             return .{ "error: unknown clang option", arg };
         }
-        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) {
-            links = false;
-            compiles = true;
-        }
+        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) compiles = true;
         if (mem.eql(u8, arg, "-Wl,-z,pack-relative-relocs")) packs = packs orelse arg;
         // A command that names its target may be for another linker.
-        const target: S = if (equals(arg, &.{ target_flag, "--target" }) and i + 1 < args.len)
-            args[i + 1]
-        else if (starts(arg, &.{"--target="})) |prefix|
-            arg[prefix.len..]
-        else
-            apple;
-        if (mem.find(u8, target, apple) == null) links = false;
+        if (equals(arg, &.{ target_flag, "--target" })) {
+            if (i + 1 < args.len) {
+                i += 1;
+                target = args[i];
+            }
+            continue;
+        }
+        if (equals(arg, &.{ "-Wl,-z", "-z" })) {
+            foreign = foreign orelse arg;
+            if (i + 1 < args.len) i += 1;
+            continue;
+        }
+        if (takesValue(arg)) {
+            if (i + 1 < args.len) i += 1;
+            continue;
+        }
+        if (starts(arg, &.{"--target="})) |prefix| target = arg[prefix.len..];
         // The words of GNU's linker and of Windows. Apple's own have one dash.
-        if (equals(arg, &.{ "-Wl,-z", "-z" }) or
-            starts(arg, &.{ "-Wl,-z,", "-Wl,-soname,", "-Wl,-M", "-Wl,--" }) != null)
-        {
+        if (starts(arg, &.{ "-Wl,-z,", "-Wl,-soname,", "-Wl,-M", "-Wl,--" }) != null) {
             foreign = foreign orelse arg;
         }
     }
+    const links = !compiles and mem.find(u8, target, apple) != null;
     if (links and foreign != null) return .{ "ld: unknown options", foreign.? };
     return if (packs != null and !compiles) .{ "ld.lld: error: unknown -z value", packs.? } else null;
 }
@@ -136,7 +346,13 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
 /// What the compiler says of itself instead of compiling. Zig would name directories of this machine, which a script
 /// cannot read.
 pub fn told(a: A, args: []const S) error{OutOfMemory}!?S {
-    for (args) |arg| {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (takesValue(arg)) {
+            if (i + 1 < args.len) i += 1;
+            continue;
+        }
         // The name alone is what clang says of a program that is not beside it.
         if (starts(arg, &.{"-print-prog-name="})) |prefix| return try mem.concat(a, u8, &.{ arg[prefix.len..], "\n" });
         if (mem.eql(u8, arg, "-print-search-dirs")) return "programs: =\nlibraries: =\n";
@@ -155,9 +371,27 @@ fn equals(arg: S, list: []const S) bool {
 }
 
 const paired = &[_]S{
-    "-I",  "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF",
+    "-I",  "-isystem", "-iquote", "-idirafter", "-include", "--include", "-imacros", "-x", "-MF",
     "-MT", "-MQ",      "-D",      "-U",         "-L",
 };
+
+const safe_z_keywords = &[_]S{ "relro", "now", "noexecstack" };
+
+/// Whether `arg` is a `-Wl,` sequence of safe ELF `-z,<keyword>` hardening options
+/// (for example `-Wl,-z,relro` or `-Wl,-z,relro,-z,now`).
+fn isSafeWlZ(arg: S) bool {
+    const prefix = "-Wl,";
+    if (!mem.startsWith(u8, arg, prefix)) return false;
+    const rest = arg[prefix.len..];
+    if (rest.len == 0) return false;
+    var it = mem.splitScalar(u8, rest, ',');
+    while (it.next()) |flag| {
+        if (!mem.eql(u8, flag, "-z")) return false;
+        const keyword = it.next() orelse return false;
+        if (!equals(keyword, safe_z_keywords)) return false;
+    }
+    return true;
+}
 
 fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S {
     const mode: S = @tagName(tool.mode);
@@ -166,6 +400,11 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
     // A later --target can change the architecture. Remember flags only, never operands like -I paths.
     var x86_baselines: ArrayList(usize) = .empty;
     var out: ArrayList(S) = .empty;
+    var stdin_inputs: u32 = 0;
+    var has_version = false;
+    var has_preprocess = false;
+    var has_compile_or_asm = false;
+    var stdout_output = false;
     var i: usize = 0;
     while (i < r.args.len) : (i += 1) {
         const arg = r.args[i];
@@ -191,15 +430,32 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             if (i == r.args.len) return error.InvalidNativeArgument;
             why.* = r.args[i];
             const name = if (arg.len == 2) r.args[i] else arg[2..];
-            const to = if (mem.eql(u8, name, "/dev/null")) call.nowhere else name;
-            if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) {
-                return error.NativeOutputOutsideOutDir;
+            if (mem.eql(u8, name, "-")) {
+                stdout_output = true;
+                try out.appendSlice(a, &.{ "-o", "-" });
+            } else {
+                const to = if (mem.eql(u8, name, "/dev/null")) call.nowhere else name;
+                if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) {
+                    return error.NativeOutputOutsideOutDir;
+                }
+                try out.appendSlice(a, &.{ "-o", to });
             }
-            try out.appendSlice(a, &.{ "-o", to });
         } else if (equals(arg, paired)) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
-            try out.appendSlice(a, &.{ arg, r.args[i] });
+            if (mem.eql(u8, arg, "--include") and r.args[i].len == 0) return error.UnsupportedNativeFlag;
+            why.* = r.args[i];
+            if (mem.eql(u8, r.args[i], "-")) return error.UnsupportedNativeFlag;
+            const flag = if (mem.eql(u8, arg, "--include")) "-include" else arg;
+            try out.appendSlice(a, &.{ flag, r.args[i] });
+        } else if (starts(arg, &.{"--include="})) |prefix| {
+            const file = arg[prefix.len..];
+            if (file.len == 0 or mem.eql(u8, file, "-")) return error.UnsupportedNativeFlag;
+            try out.appendSlice(a, &.{ "-include", file });
+        } else if (mem.eql(u8, arg, "-")) {
+            stdin_inputs += 1;
+            if (stdin_inputs > 1) return error.InvalidNativeArgument;
+            try out.append(a, arg);
         } else if (mem.eql(u8, arg, "--param")) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
@@ -233,6 +489,9 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
                 "-z now",                               "-z noexecstack",
             },
         ) or (arg.len != 0 and arg[0] != '-')) {
+            if (mem.eql(u8, arg, version_flag)) has_version = true;
+            if (mem.eql(u8, arg, "-E")) has_preprocess = true;
+            if (equals(arg, &.{ "-c", "-S" })) has_compile_or_asm = true;
             try out.append(a, arg);
         } else if (equals(arg, &.{ "-MD", "-M" })) {
             // Without the headers of Zig's folder: the script cannot read them, so to its make they are missing, and it
@@ -245,6 +504,22 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             try out.appendSlice(a, &.{ "-MMD", "-MF", file });
         } else if (mem.eql(u8, arg, "-Wl,-r")) {
             try out.append(a, "-r");
+        } else if (isSafeWlZ(arg)) {
+            try out.append(a, arg);
+        } else if (mem.eql(u8, arg, "-Wl,-z")) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            why.* = r.args[i];
+            const prefix = starts(r.args[i], &.{"-Wl,"}) orelse return error.UnsupportedNativeFlag;
+            const keyword = r.args[i][prefix.len..];
+            if (!equals(keyword, safe_z_keywords)) return error.UnsupportedNativeFlag;
+            try out.append(a, try mem.concat(a, u8, &.{ "-Wl,-z,", keyword }));
+        } else if (mem.eql(u8, arg, "-z")) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            why.* = r.args[i];
+            if (!equals(r.args[i], safe_z_keywords)) return error.UnsupportedNativeFlag;
+            try out.append(a, try mem.concat(a, u8, &.{ "-Wl,-z,", r.args[i] }));
         } else if (mem.eql(u8, arg, "-Wl,-single_module")) {
             // Apple's linker does so always, and only still knows the word.
         } else if (mem.eql(u8, arg, "-Wl,-no_fixup_chains")) {
@@ -296,6 +571,10 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             );
         }
     }
+    if (stdout_output and (!has_preprocess or has_compile_or_asm)) {
+        why.* = "-";
+        return error.UnsupportedNativeFlag;
+    }
     why.* = target;
     const triple = try zigTarget(a, target, version);
     // Zig reads cc-rs's x86-64 as CPU x86 with feature 64 disabled.
@@ -303,9 +582,7 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
         for (x86_baselines.items) |index| out.items[index] = "-march=x86_64";
     }
     // With a target alone Zig prints it and then builds a program in the package.
-    for (r.args) |arg| {
-        if (mem.eql(u8, arg, version_flag)) return a.dupe(S, &.{ mode, target_flag, triple, version_flag, "-E" });
-    }
+    if (has_version) return a.dupe(S, &.{ mode, target_flag, triple, version_flag, "-E" });
     var args: ArrayList(S) = .empty;
     try args.appendSlice(a, &.{
         mode,
@@ -361,7 +638,7 @@ pub fn assembly(a: A, command: []const S, temporary: S) Refused!?Assembly {
             if (output != null) return null;
             output = option[1];
             try pre.appendSlice(a, &.{ "-o", temporary });
-        } else if (arg.len > 0 and arg[0] != '-') {
+        } else if (mem.eql(u8, arg, "-") or (arg.len > 0 and arg[0] != '-')) {
             if (source) return null;
             source = if (mem.eql(u8, language, "none"))
                 mem.endsWith(u8, arg, ".S") or mem.endsWith(u8, arg, ".sx")
@@ -380,7 +657,7 @@ pub fn assembly(a: A, command: []const S, temporary: S) Refused!?Assembly {
             deps = deps or mem.eql(u8, arg, "-MMD");
             file = file or mem.eql(u8, arg, "-MF");
             target = target or equals(arg, &.{ "-MT", "-MQ" });
-            if (starts(arg, &.{ "-M", "-D", "-U", "-include", "-imacros" }) != null) continue;
+            if (starts(arg, &.{ "-M", "-D", "-U", "-include", "--include", "-imacros" }) != null) continue;
         }
         try obj.appendSlice(a, option);
     }
@@ -434,6 +711,7 @@ fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
         if (files.len == 0) return error.InvalidNativeArgument;
         why.* = files[0];
         const how = mem.trimStart(u8, files[0], "-");
+        if (how.len == 0) return error.UnsupportedNativeFlag;
         const reads = equals(how, &.{ "x", "t" });
         if (!reads) for (how) |c| if (mem.findScalar(u8, "rcqsuvDUS", c) == null) return error.UnsupportedNativeFlag;
         // It writes where it runs.
@@ -501,14 +779,27 @@ test "rust.host native tool lets a link fail for flags of another system's linke
     const Row = struct { Call, []const S, ?S };
     for ([_]Row{
         .{ mac, &.{ "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z,now", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z,noexecstack", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z,relro,-z,now", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z", "-Wl,relro", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-z", "relro", "a.c" }, "ld: unknown options" },
         .{ mac, &.{ "a.c", "-Wl,--as-needed" }, "ld: unknown options" },
         .{ mac, &.{ "-V", "a.c" }, "error: unknown clang option" },
+        .{ mac, &.{ "-I", "-V", "-E", "-" }, null },
+        .{ mac, &.{ "--include", "-V", "-E", "-" }, null },
+        .{ mac, &.{ "-I", "-Wl,-z,relro", "-c", "a.c" }, null },
+        .{ mac, &.{ "--include", "-Wl,-z,relro", "-c", "a.c" }, null },
         .{ mac, &.{ "-Wl,-z,relro", "-c", "a.c" }, null },
         .{ mac, &.{ "-Wl,-dead_strip", "a.c" }, null },
         .{ mac, &.{ "--target=aarch64-linux-gnu", "-Wl,-z,relro", "a.c" }, null },
         .{ mac, &.{ "--target=arm64-apple-macosx", "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
+        .{ linux, &.{ "--target=arm64-apple-macosx", "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
         .{ mac, &.{ "-shared", "-Wl,-soname,x", "a.c" }, "ld: unknown options" },
         .{ linux, &.{ "-Wl,-z,relro", "a.c" }, null },
+        .{ linux, &.{ "-Wl,-z,now", "a.c" }, null },
+        .{ linux, &.{ "-Wl,-z,noexecstack", "a.c" }, null },
+        .{ linux, &.{ "-Wl,-z,relro,-z,now", "a.c" }, null },
         .{
             linux,
             &.{ "-fPIE", "-pie", "-Wl,-z,pack-relative-relocs", "-o", "x", "a.c" },
@@ -520,16 +811,23 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         const got = unknown(row[0], "cc", row[1]);
         try t.expectEqualStrings(row[2] orelse "", if (got) |g| g[0] else "");
     }
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     try t.expectEqualStrings("ld\n", (try told(arena.allocator(), &.{"-print-prog-name=ld"})).?);
+    try t.expectEqual(null, unknown(mac, "x86_64-linux-gnu-gcc", &.{ "-Wl,-z,relro", "a.c" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "-I", "-print-search-dirs", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "--include", "-print-search-dirs", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "-z", "-print-search-dirs", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "-Wl,-z", "-print-search-dirs", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "-I", "-print-prog-name=ld", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "--include", "-print-prog-name=ld", "-E", "-" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "-c", "a.c" }));
     try t.expectEqualStrings("@list", unknown(mac, "ar", &.{ "cr", "liba.a", "@list" }).?[1]);
     try t.expectEqual(null, unknown(linux, "ar", &.{ "cr", "liba.a", "@list" }));
 }
 
 test "rust.host native tool passes known flags in Zig's words and refuses the rest" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const t = std.testing;
@@ -546,6 +844,16 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
             "cc",
             "-O3 -I include -include/s/x.h -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o",
             "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -include/s/x.h -DX=1 -c a.c -o /o/a.o",
+        },
+        .{
+            "cc",
+            "--include=/s/prefix.h -c a.c -o /o/a.o",
+            "cc -target aarch64-macos " ++ head ++ " -include /s/prefix.h -c a.c -o /o/a.o",
+        },
+        .{
+            "cc",
+            "--include /s/prefix.h -c a.c -o /o/a.o",
+            "cc -target aarch64-macos " ++ head ++ " -include /s/prefix.h -c a.c -o /o/a.o",
         },
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
@@ -614,7 +922,32 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
             "-Wl,-exported_symbols_list,l a.c",
             "cc -target aarch64-macos " ++ head ++ " -Wl,-exported_symbols_list,l a.c",
         },
+        .{
+            "x86_64-linux-gnu-gcc",
+            "-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack a.c -o /o/a",
+            "cc -target x86_64-linux-gnu " ++ head ++ " -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack a.c -o /o/a",
+        },
+        .{
+            "x86_64-linux-gnu-gcc",
+            "-Wl,-z,relro,-z,now a.c -o /o/a",
+            "cc -target x86_64-linux-gnu " ++ head ++ " -Wl,-z,relro,-z,now a.c -o /o/a",
+        },
+        .{
+            "x86_64-linux-gnu-gcc",
+            "-Wl,-z -Wl,relro -z now -z noexecstack a.c -o /o/a",
+            "cc -target x86_64-linux-gnu " ++ head ++ " -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack a.c -o /o/a",
+        },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
+        .{ "cc", "-E -", "cc -target aarch64-macos " ++ head ++ " -E -" },
+        .{ "cc", "-x c -E -", "cc -target aarch64-macos " ++ head ++ " -x c -E -" },
+        .{ "cc", "-x c -c - -o /o/a.o", "cc -target aarch64-macos " ++ head ++ " -x c -c - -o /o/a.o" },
+        .{ "cc", "-xc -c - -o /o/a.o", "cc -target aarch64-macos " ++ head ++ " -xc -c - -o /o/a.o" },
+        .{ "cc", "-x c -o /o/probe -", "cc -target aarch64-macos " ++ head ++ " -x c -o /o/probe -" },
+        .{ "cc", "-E -o - -", "cc -target aarch64-macos " ++ head ++ " -E -o - -" },
+        .{ "cc", "-E -o- -", "cc -target aarch64-macos " ++ head ++ " -E -o - -" },
+        .{ "cc", "-o - -E -", "cc -target aarch64-macos " ++ head ++ " -o - -E -" },
+        .{ "c++", "-x c++ -E -", "c++ -target aarch64-macos " ++ head ++ " -x c++ -E -" },
+        .{ "cc", "-c -", "cc -target aarch64-macos " ++ head ++ " -c -" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ar", "t /s/liba.a", "ar t /s/liba.a" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
@@ -647,7 +980,33 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c a.c --param", error.InvalidNativeArgument },
         .{ "cc", "-shared -Wl,-exported_symbols_list,l a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-Wl,-force_load,a,-x a.c", error.UnsupportedNativeFlag },
-        .{ "cc", "-c -", error.UnsupportedNativeFlag },
+        .{ "cc", "-Wl,-z", error.InvalidNativeArgument },
+        .{ "cc", "-Wl,-z relro a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-Wl,-z -Wl,origin a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-z", error.InvalidNativeArgument },
+        .{ "cc", "-z origin a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-E - -", error.InvalidNativeArgument },
+        .{ "cc", "-x c -c - - -o /o/a.o", error.InvalidNativeArgument },
+        .{ "cc", "-E - -o", error.InvalidNativeArgument },
+        .{ "cc", "-I - -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-D - -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-include - -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "--include - -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "--include=- -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "--include= -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-c a.c --include", error.InvalidNativeArgument },
+        .{ "cc", "--include/s/x.h -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-MF - -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-c a.c -o -", error.UnsupportedNativeFlag },
+        .{ "cc", "-E -c -x c - -o -", error.UnsupportedNativeFlag },
+        .{ "cc", "-S a.c -o -", error.UnsupportedNativeFlag },
+        .{ "cc", "-S a.c -o-", error.UnsupportedNativeFlag },
+        .{ "cc", "a.c -o -", error.UnsupportedNativeFlag },
+        .{ "ar", "-", error.UnsupportedNativeFlag },
+        .{ "ar", "- /o/liba.a", error.UnsupportedNativeFlag },
+        .{ "ar", "cq /o/liba.a -", error.UnsupportedNativeFlag },
+        .{ "ar", "t -", error.UnsupportedNativeFlag },
+        .{ "ranlib", "-", error.UnsupportedNativeFlag },
     };
     for (bad) |case| {
         try t.expectError(
@@ -655,10 +1014,26 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
             argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why),
         );
     }
+    // `-o -` / `-o-` without preprocessing is rejected even when cwd is inside OUT_DIR.
+    for ([_]S{ "-c a.c -o -", "-x c -c - -o -", "-S a.c -o-", "-E -c -x c - -o -", "a.c -o -" }) |case| {
+        try t.expectError(
+            error.UnsupportedNativeFlag,
+            argv(a, call, .{ .program = "cc", .cwd = "/o", .args = try words(a, case) }, &why),
+        );
+    }
     for ([_]S{
-        "-fplugin=x.so", "-Xclang",        "-B/bin",             "--sysroot=/", "-Wl,-x",
-        "-Wp,-MD,a,-DX", "-mllvm",         "-fuse-ld=/bin/sh",   "-specs=x",    "--config=x",
-        "-march=native", "-march=armv7-a", "-march=armv8-a+new",
+        "-fplugin=x.so",    "-Xclang",
+        "-B/bin",           "--sysroot=/",
+        "-Wl,-x",           "-Wl,-z,origin",
+        "-Wl,-z,execstack", "-Wl,-z,relro,-z,origin",
+        "-Wl,-z,relro,now", "-Wl,-z,relro,",
+        "-Wl,-z,",          "-Wl,-z,relro,-rpath,/tmp",
+        "-Wl,-rpath,/tmp",  "-Wl,--script=foo.ld",
+        "-Wp,-MD,a,-DX",    "-mllvm",
+        "-fuse-ld=/bin/sh", "-specs=x",
+        "--config=x",       "-march=native",
+        "-march=armv7-a",   "-march=armv8-a+new",
+        "--include=",       "--include=-",
     }) |flag| {
         try t.expectError(
             error.UnsupportedNativeFlag,
@@ -666,11 +1041,16 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         );
         try t.expectEqualStrings(flag, why);
     }
+    try t.expectError(
+        error.UnsupportedNativeFlag,
+        argv(a, call, .{ .program = "cc", .cwd = "/s", .args = &.{ "--include", "", "-c", "a.c" } }, &why),
+    );
+    try t.expectEqualStrings("--include", why);
 }
 
 test "rust.host preprocessed assembly gives dependencies to the preprocessor and the object to the assembler" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const call = Call{ .host = "x86_64-unknown-linux-gnu", .source = "/s", .out = "/o", .nowhere = "/n" };
@@ -689,6 +1069,20 @@ test "rust.host preprocessed assembly gives dependencies to the preprocessor and
         base ++ " -c -o /o/file.o /cache/one.s -Wno-unused-command-line-argument",
         try mem.join(a, " ", plan.assemble),
     );
+    const inc_raw = try words(a, "--include=/s/prefix.h --include /s/extra.h -c -o /o/file.o file.S");
+    const inc_cmd = try argv(a, call, .{ .program = "cc", .cwd = "/s", .args = inc_raw }, &why);
+    const inc_plan = (try assembly(a, inc_cmd, "/cache/inc.s")).?;
+    const inc_base =
+        "cc -target x86_64-linux-gnu -fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
+    try t.expectEqualStrings(
+        inc_base ++
+            " -include /s/prefix.h -include /s/extra.h -E -o /cache/inc.s file.S -Wno-unused-command-line-argument",
+        try mem.join(a, " ", inc_plan.preprocess),
+    );
+    try t.expectEqualStrings(
+        inc_base ++ " -c -o /o/file.o /cache/inc.s -Wno-unused-command-line-argument",
+        try mem.join(a, " ", inc_plan.assemble),
+    );
     const explicit = (try assembly(
         a,
         try words(a, "cc -target x86_64-linux-gnu -x assembler-with-cpp -c code -o /o/code.o -MMD -MT named"),
@@ -697,6 +1091,19 @@ test "rust.host preprocessed assembly gives dependencies to the preprocessor and
     try t.expectEqualStrings(
         "cc -target x86_64-linux-gnu -x assembler-with-cpp -E code -o /cache/two.s -MMD -MT named -MF /o/code.d -Wno-unused-command-line-argument",
         try mem.join(a, " ", explicit.preprocess),
+    );
+    const stdin_asm = (try assembly(
+        a,
+        try words(a, "cc -target x86_64-linux-gnu -x assembler-with-cpp -c - -o /o/code.o"),
+        "/cache/three.s",
+    )).?;
+    try t.expectEqualStrings(
+        "cc -target x86_64-linux-gnu -x assembler-with-cpp -E - -o /cache/three.s -Wno-unused-command-line-argument",
+        try mem.join(a, " ", stdin_asm.preprocess),
+    );
+    try t.expectEqualStrings(
+        "cc -target x86_64-linux-gnu -c /cache/three.s -o /o/code.o -Wno-unused-command-line-argument",
+        try mem.join(a, " ", stdin_asm.assemble),
     );
     for ([_]S{
         "-c file.s",                    "-c -I file.S other.c", "-x c -c file.S",
@@ -718,4 +1125,150 @@ fn words(a: A, text: S) ![]const S {
     var it = mem.tokenizeScalar(u8, text, ' ');
     while (it.next()) |word| try out.append(a, word);
     return out.items;
+}
+
+test "rust.host native tool detects standalone dash standard input only for C and C++ compilers" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { S, S, bool }{
+        .{ "cc", "-E -", true },
+        .{ "cc", "-x c -c - -o /o/a.o", true },
+        .{ "cc", "-E -o - -", true },
+        .{ "cc", "-E -o- -", true },
+        .{ "c++", "-x c++ -E -", true },
+        .{ "x86_64-linux-gnu-gcc", "-dM -E -", true },
+        .{ "cc", "-I --version -E -", true },
+        .{ "cc", "--include --version -E -", true },
+        .{ "cc", "-z relro -E -", true },
+        .{ "cc", "-Wl,-z -Wl,relro -E -", true },
+        .{ "cc", "-E -o - a.c", false },
+        .{ "cc", "-I - -c a.c", false },
+        .{ "cc", "--include - -c a.c", false },
+        .{ "cc", "-E - --include", false },
+        .{ "cc", "-z - -c a.c", false },
+        .{ "cc", "-Wl,-z - -c a.c", false },
+        .{ "cc", "-D - -c a.c", false },
+        .{ "cc", "-E - -", false },
+        .{ "cc", "--version -", false },
+        .{ "cc", "-V -", false },
+        .{ "cc", "-version -", false },
+        .{ "cc", "-print-search-dirs -", false },
+        .{ "cc", "-print-prog-name=ld -", false },
+        .{ "cc", "-E - -o", false },
+        .{ "ar", "cq /o/liba.a -", false },
+        .{ "ranlib", "-", false },
+        .{ "rustc", "-", false },
+    }) |case| {
+        try t.expectEqual(case[2], readsStdin(case[0], try words(a, case[1])));
+    }
+}
+
+test "rust.host native tool response file eligibility preserves macOS ar refusal" {
+    const t = std.testing;
+    const mac: Call = .{ .host = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
+    var linux = mac;
+    linux.host = "x86_64-unknown-linux-gnu";
+    for ([_]struct { Call, S, bool }{
+        .{ mac, "cc", true },
+        .{ mac, "c++", true },
+        .{ mac, "clang", true },
+        .{ mac, "gcc", true },
+        .{ mac, "x86_64-linux-gnu-ar", true },
+        .{ mac, "ranlib", true },
+        .{ mac, "ar", false },
+        .{ linux, "ar", true },
+        .{ linux, "cc", true },
+        .{ linux, "x86_64-linux-gnu-gcc", true },
+        .{ linux, "ld", false },
+        .{ linux, "rustc", false },
+    }) |case| {
+        try t.expectEqual(case[2], expandsResponseFiles(case[0], case[1]));
+    }
+}
+
+test "rust.host native tool tokenizes response files with GNU quoting and bounds" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: S = "";
+
+    try t.expectEqualDeep(
+        @as([]const S, &.{}),
+        try tokenizeResponseFile(a, " \t\r\n\x0b\x0c ", response_args_limit, response_total_bytes_limit, &why),
+    );
+    try t.expectEqualDeep(
+        @as([]const S, &.{ "-DFOO=1", "-I", "my dir", "a.c", "-o", "/o/a.o" }),
+        try tokenizeResponseFile(
+            a,
+            " -DFOO=1\t-I\r\nmy\\ dir\x0ba.c\x0c-o /o/a.o\r\n",
+            response_args_limit,
+            response_total_bytes_limit,
+            &why,
+        ),
+    );
+    try t.expectEqualDeep(
+        @as([]const S, &.{
+            "-DA=a\"b\\c\\nd",
+            "-DB=a\\b \"c\"",
+            "-DC=x yz",
+            "",
+            "",
+            "a\\b",
+            "a\"b",
+            "axb",
+        }),
+        try tokenizeResponseFile(
+            a,
+            "-DA=\"a\\\"b\\\\c\\nd\" '-DB=a\\b \"c\"' -D\"C=x y\"'z' \"\" '' a\\\\b a\\\"b a\\xb",
+            response_args_limit,
+            response_total_bytes_limit,
+            &why,
+        ),
+    );
+    try t.expectEqualDeep(
+        @as([]const S, &.{"abc\\"}),
+        try tokenizeResponseFile(a, "\"abc\\\\\"", response_args_limit, response_total_bytes_limit, &why),
+    );
+    // GNU libiberty line continuation (`\<LF>`) and double-quoted `\$` / `` \` `` escapes.
+    try t.expectEqualDeep(
+        @as([]const S, &.{ "-DFOO=ab", "-DBAR=xy", "-DDOLLAR=a$b", "-DTICK=a`b", "-DLONE=1" }),
+        try tokenizeResponseFile(
+            a,
+            "-DFOO=a\\\nb -DBAR=\"x\\\ny\" -DDOLLAR=\"a\\$b\" -DTICK=\"a\\`b\" \\\n-DLONE=1",
+            response_args_limit,
+            response_total_bytes_limit,
+            &why,
+        ),
+    );
+
+    for ([_]S{
+        "\"unterminated",
+        "'unterminated",
+        "\"trailing\\\"",
+        "trailing\\",
+        "bad\x00byte",
+        "bad\\\x00byte",
+        "'bad\x00byte'",
+        "\"bad\x00byte\"",
+    }) |bad| {
+        try t.expectError(
+            error.InvalidNativeArgument,
+            tokenizeResponseFile(a, bad, response_args_limit, response_total_bytes_limit, &why),
+        );
+    }
+
+    try t.expectError(
+        error.InvalidNativeArgument,
+        tokenizeResponseFile(a, "a b c", 2, response_total_bytes_limit, &why),
+    );
+    try t.expect(mem.find(u8, why, "2") != null);
+
+    try t.expectError(
+        error.InvalidNativeArgument,
+        tokenizeResponseFile(a, "abcd", response_args_limit, 3, &why),
+    );
+    try t.expect(mem.find(u8, why, "3") != null);
 }
