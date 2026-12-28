@@ -13,6 +13,9 @@ const choice = @import("chosen.zig");
 const Def = @import("../../ids.zig").Def;
 const ty = @import("../../types/ty.zig");
 const dispatch = @import("../dispatch.zig");
+const ssa = @import("../../../ir/ssa/mod.zig");
+const Machine = ssa.Machine;
+const Target = ssa.convention.Target;
 const ArrayList = std.ArrayList;
 const Sink = struct {
     q: @FieldType(Certain, "q"),
@@ -402,11 +405,27 @@ pub fn allocator(q: anytype, d: Def) bool {
         attrs.contains(.rustc_allocator_zeroed);
 }
 
+/// What a function of machine code does. `unchecked`: nothing, as its author says.
+pub const Does = enum { nothing, state, storage, unchecked, unknown };
+
+/// The code itself comes before the word of its author. What the processor says of itself is not in the arguments, but
+/// it is no io. A function that the code names has effects of its own.
+pub fn does(target: ?Target, machine: *const Machine) Does {
+    return switch (machine.touches) {
+        .registers => .nothing,
+        .state => .state,
+        .storage => .storage,
+        .unknown, .declared_pure => if (asksProcessor(target, machine))
+            .state
+        else if (machine.touches == .declared_pure and machine.refs.len == 0)
+            .unchecked
+        else
+            .unknown,
+    };
+}
+
 /// Whether the text of a block only reads the processor. What the compiler puts around it only moves the operands.
-fn asksProcessor(
-    target: ?@import("../../../ir/ssa/mod.zig").convention.Target,
-    machine: *const @import("../../../ir/ssa/mod.zig").Machine,
-) bool {
+fn asksProcessor(target: ?Target, machine: *const Machine) bool {
     if (target != .sysv and target != .win64) return false;
     return machine.refs.len == 0 and
         @import("../../../codegen/x86_64/processor.zig").asks(machine.code[machine.text[0]..machine.text[1]]);
@@ -624,7 +643,8 @@ fn split(queue: anytype, defs: *Definitions, all_calls: choice.Graph) !?Split {
 }
 
 const Definitions = @import("own.zig").Definitions;
-const opaque_call: u16 = 1 << 15;
+/// Nobody knows or has checked what runs.
+pub const opaque_call: u16 = 1 << 15;
 /// A pointer or an object ran. Whoever made it has what it can do.
 pub const given_call: u16 = 1 << 14;
 const flow = @import("../../flow/effects.zig");
@@ -695,6 +715,8 @@ pub fn check(queue: anytype) !void {
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         const made = queue.howOf(job);
+        // Its row is the word of somebody whom nobody checked.
+        var unchecked = false;
         queue.out.at = d;
         if (made.bounds != null or
             made.machine != null or
@@ -724,15 +746,15 @@ pub fn check(queue: anytype) !void {
                 try sink.edges.append(a, if (instance.symbol() != null) sink.jobs + instance.id else instance.id);
             }
         } else if (made.machine) |machine| {
-            // What the processor says of itself is not in the arguments, but it is no io.
-            switch (machine.touches) {
-                .registers => {},
+            switch (does(queue.out.target, machine)) {
+                .nothing => {},
                 .state => sink.seed(.state),
                 .storage => {
                     sink.seed(.state);
                     sink.seed(.alloc);
                 },
-                .unknown => if (asksProcessor(queue.out.target, machine)) sink.seed(.state) else sink.unknown(),
+                .unchecked => unchecked = true,
+                .unknown => sink.unknown(),
             }
         } else if (made.external != null) {
             sink.bits |= allowed[i];
@@ -769,7 +791,7 @@ pub fn check(queue: anytype) !void {
             // An external declaration's allowed effects are no evidence of its authority.
             bits[i] = if (made.external != null)
                 try externalCaps(queue, d)
-            else if (sink.bits == row.all)
+            else if (sink.bits == row.all or unchecked)
                 opaque_call
             else if (sink.bits & row.bit(.given) != 0)
                 given_call

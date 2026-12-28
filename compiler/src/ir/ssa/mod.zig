@@ -380,7 +380,8 @@ pub const Machine = struct {
     /// The compiler chose the instruction, for a vendor intrinsic.
     vendor: bool = false,
     /// What the instruction can touch beyond its arguments. Unclassified instructions can even do IO.
-    touches: enum(u8) { unknown, registers, state, storage } = .unknown,
+    /// `declared_pure`: its author says that it touches nothing else. Whoever asks looks at the code first.
+    touches: enum(u8) { unknown, registers, state, storage, declared_pure } = .unknown,
     /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
     one: ?One = null,
 
