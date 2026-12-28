@@ -174,6 +174,8 @@ taken: []Id,
 sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
 /// Words that a value was compared with and is not, where its range has room for them, as for the tag of an enum.
 bars: ArrayList(struct { id: Id, not: u64 }) = .empty,
+/// Non-constant value pairs proved unequal (`a != b`) along the current path.
+ne_pairs: ArrayList(struct { a: Id, b: Id }) = .empty,
 /// Signed intervals proved for sign-extended narrow integers (`asr(shl(id, shift), shift)`).
 narrow: ArrayList(struct { id: Id, shift: u6, smin: i64, smax: i64 }) = .empty,
 /// Unsigned products `(a, b)` proved not to overflow 64 bits (`umulh(a, b) == 0`), with optional `mul(a, b)` value.
@@ -188,7 +190,7 @@ block: Block = 0,
 supposing: bool = false,
 
 const Undo = struct { id: Id, range: Range, because: Because };
-pub const Mark = struct { undo: usize, bars: usize, narrow: usize, mul_safe: usize, block: Block };
+pub const Mark = struct { undo: usize, bars: usize, ne_pairs: usize, narrow: usize, mul_safe: usize, block: Block };
 
 pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const n = f.insts.len;
@@ -229,6 +231,7 @@ pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
     s.arms.deinit(s.a);
     s.bars.deinit(s.a);
+    s.ne_pairs.deinit(s.a);
     s.narrow.deinit(s.a);
     s.mul_safe.deinit(s.a);
     s.undo.deinit(s.a);
@@ -247,6 +250,7 @@ pub fn mark(s: *const Store) Mark {
     return .{
         .undo = s.undo.items.len,
         .bars = s.bars.items.len,
+        .ne_pairs = s.ne_pairs.items.len,
         .narrow = s.narrow.items.len,
         .mul_safe = s.mul_safe.items.len,
         .block = s.block,
@@ -260,6 +264,7 @@ pub fn leave(s: *Store, m: Mark) void {
         s.why[u.id] = u.because;
     }
     s.bars.shrinkRetainingCapacity(m.bars);
+    s.ne_pairs.shrinkRetainingCapacity(m.ne_pairs);
     s.narrow.shrinkRetainingCapacity(m.narrow);
     s.mul_safe.shrinkRetainingCapacity(m.mul_safe);
     s.block = m.block;
@@ -633,6 +638,22 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
                 if (one.id == s.plain(p[0])) try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
             }
         }
+        const before_ne = s.ne_pairs.items.len;
+        for (before_ne -| barred_most..before_ne) |i| {
+            const one = s.ne_pairs.items[i];
+            for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
+                const src = s.plain(p[0]);
+                const dst = s.plain(p[1]);
+                if (src == dst) continue;
+                if (one.a == src and one.b != dst) try s.ne_pairs.append(s.a, .{ .a = dst, .b = one.b });
+                if (one.b == src and one.a != dst) try s.ne_pairs.append(s.a, .{ .a = one.a, .b = dst });
+            }
+        }
+        for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
+            if (s.threeWayExcluded(p[0])) |not_val| {
+                try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = not_val });
+            }
+        }
     }
     try s.precede(x, y, 0, because);
     try s.precede(y, x, 0, because);
@@ -728,15 +749,125 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
     }
     // Different and in order is strictly in order.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.less(p[0], p[1], true, because);
+    if (s.word(x) and s.word(y) and s.of(x).single() == null and s.of(y).single() == null) {
+        const px = s.plain(x);
+        const py = s.plain(y);
+        if (px != py) try s.ne_pairs.append(s.a, .{ .a = px, .b = py });
+    }
 }
 
 /// How many of the newest are looked at.
 const barred_most = 64;
 
+fn hasExplicitBar(s: *const Store, id: Id, c: u64) bool {
+    for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    return false;
+}
+
+fn areUnequal(s: *const Store, x: Id, y: Id) bool {
+    if (!s.word(x) or !s.word(y)) return false;
+    const a = s.plain(x);
+    const b = s.plain(y);
+    if (a == b) return false;
+    if (disjoint(s.of(x), s.of(y)) or disjoint(s.of(a), s.of(b))) return true;
+    if (s.of(x).single()) |c| if (s.hasExplicitBar(b, c)) return true;
+    if (s.of(y).single()) |c| if (s.hasExplicitBar(a, c)) return true;
+    if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return true;
+    if ((a != x or b != y) and (s.bounded(a, b, -1) or s.bounded(b, a, -1))) return true;
+    for (s.ne_pairs.items[s.ne_pairs.items.len -| barred_most..]) |pair| {
+        if ((pair.a == a and pair.b == b) or (pair.a == b and pair.b == a)) return true;
+    }
+    return false;
+}
+
+/// If `id` is a materialized three-way comparison `(a < b) - (b < a)` (with optional mask,
+/// sign-extension, or negation wrappers) whose operands are known unequal along this path,
+/// returns its unique equality sentinel whenever it differs from both ordered outcomes.
+fn threeWayExcluded(s: *const Store, id: Id) ?u64 {
+    const Wrap = union(enum) { mask: u64, sext: u6, neg };
+    var wraps: [4]Wrap = undefined;
+    var n_wraps: usize = 0;
+    var v = s.plain(id);
+    const ops = s.f.insts.items(.op);
+    const tys = s.f.insts.items(.ty);
+    const lhs = s.f.insts.items(.lhs);
+    const rhs = s.f.insts.items(.rhs);
+    while (n_wraps < wraps.len and v < ops.len and tys[v] == .u64) {
+        switch (ops[v]) {
+            .bit_and => {
+                if (s.of(rhs[v]).single()) |m| {
+                    wraps[n_wraps] = .{ .mask = m };
+                    n_wraps += 1;
+                    v = s.plain(lhs[v]);
+                } else if (s.of(lhs[v]).single()) |m| {
+                    wraps[n_wraps] = .{ .mask = m };
+                    n_wraps += 1;
+                    v = s.plain(rhs[v]);
+                } else break;
+            },
+            .asr => {
+                const by = s.of(rhs[v]).single() orelse break;
+                const up = s.plain(lhs[v]);
+                if (up >= ops.len or ops[up] != .shl or tys[up] != .u64) break;
+                const sh = s.of(rhs[up]).single() orelse break;
+                const k: u6 = @intCast(by & 63);
+                if (k == 0 or k != @as(u6, @intCast(sh & 63))) break;
+                wraps[n_wraps] = .{ .sext = k };
+                n_wraps += 1;
+                v = s.plain(lhs[up]);
+            },
+            .sub => {
+                if (lhs[v] < ops.len and ops[lhs[v]] == .const_u64 and s.f.constValueAt(lhs[v]) == 0) {
+                    wraps[n_wraps] = .neg;
+                    n_wraps += 1;
+                    v = s.plain(rhs[v]);
+                } else break;
+            },
+            else => break,
+        }
+    }
+    if (v >= ops.len or ops[v] != .sub or tys[v] != .u64) return null;
+    const c0 = lhs[v];
+    const c1 = rhs[v];
+    if (c0 >= ops.len or c1 >= ops.len) return null;
+    const op0 = ops[c0];
+    if (op0 != ops[c1]) return null;
+    switch (op0) {
+        .cmp_ult, .cmp_ule, .cmp_lt, .cmp_le => {},
+        else => return null,
+    }
+    const a = lhs[c0];
+    const b = rhs[c0];
+    if (a >= ops.len or b >= ops.len) return null;
+    if ((tys[a] != .u64 and tys[a] != .ptr) or (tys[b] != .u64 and tys[b] != .ptr)) return null;
+    if (lhs[c1] >= ops.len or rhs[c1] >= ops.len) return null;
+    if ((tys[lhs[c1]] != .u64 and tys[lhs[c1]] != .ptr) or (tys[rhs[c1]] != .u64 and tys[rhs[c1]] != .ptr)) {
+        return null;
+    }
+    if (s.plain(lhs[c1]) != s.plain(b) or s.plain(rhs[c1]) != s.plain(a)) return null;
+    if (!s.areUnequal(a, b)) return null;
+    var lt_val: u64 = 1;
+    var eq_val: u64 = 0;
+    var gt_val: u64 = full;
+    while (n_wraps > 0) {
+        n_wraps -= 1;
+        const w = wraps[n_wraps];
+        inline for (.{ &lt_val, &eq_val, &gt_val }) |slot| {
+            slot.* = switch (w) {
+                .mask => |m| slot.* & m,
+                .sext => |k| @bitCast(@as(i64, @bitCast(slot.* << k)) >> k),
+                .neg => 0 -% slot.*,
+            };
+        }
+    }
+    return if (eq_val != lt_val and eq_val != gt_val) eq_val else null;
+}
+
 fn barred(s: *const Store, x: Id, c: u64) bool {
     if (!s.word(x)) return false;
     const id = s.plain(x);
-    for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    if (s.hasExplicitBar(id, c)) return true;
+    if (s.threeWayExcluded(id)) |not_val| if (not_val == c) return true;
     // A signed interval can straddle zero. From its start, the distance to the
     // first value with low bits c is (c - start) modulo (mask + 1).
     const bits = checks.made(s.f, id, .bit_and) orelse return false;
@@ -961,7 +1092,7 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
             if (l.umin == l.umax and s.barred(y, l.umin) or r.umin == r.umax and s.barred(x, r.umin)) {
                 return op == .cmp_ne;
             }
-            if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return op == .cmp_ne;
+            if (s.areUnequal(x, y)) return op == .cmp_ne;
             if (s.bounded(x, y, 0) and s.bounded(y, x, 0)) return op == .cmp_eq;
             return null;
         },
@@ -1875,4 +2006,152 @@ test "nested gep exceeding fixed-size object extent is not claimed non-null" {
     }
     try t.expect(outer_id != NONE);
     try t.expectEqual(@as(u64, 0), st.of(outer_id).umin);
+}
+
+test "chained three-way tuple comparison threads both equality and ordering branches" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "tuple_cmp_branch", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const b0 = try b.createBlock();
+    const b_eq = try b.createBlock();
+    const b_ne = try b.createBlock();
+    const b_join = try b.createBlock();
+    const b_not_gt = try b.createBlock();
+    const b_gt = try b.createBlock();
+    const b_lt = try b.createBlock();
+    const b_found = try b.createBlock();
+    b.switchToBlock(b0);
+    const a0 = try b.param(0);
+    const a1 = try b.param(1);
+    const k0 = try b.param(2);
+    const k1 = try b.param(3);
+    const c_255 = try b.constU64(255);
+    const c_0 = try b.constU64(0);
+    const c_1 = try b.constU64(1);
+    const ord0 = try b.sub(try b.cmp(.cmp_ult, k0, a0), try b.cmp(.cmp_ult, a0, k0));
+    try b.branch(try b.cmp(.cmp_eq, a0, k0), b_eq, b_ne);
+    b.switchToBlock(b_ne);
+    const m0 = try b.bitAnd(ord0, c_255);
+    try b.writeVar(0, b_ne, m0);
+    try b.jump(b_join);
+    b.switchToBlock(b_eq);
+    const ord1 = try b.sub(try b.cmp(.cmp_ult, k1, a1), try b.cmp(.cmp_ult, a1, k1));
+    const m1 = try b.bitAnd(ord1, c_255);
+    try b.writeVar(0, b_eq, m1);
+    try b.jump(b_join);
+    b.switchToBlock(b_join);
+    try b.sealBlock(b_join);
+    const ord = try b.readVar(0, b_join);
+    try b.branch(try b.cmp(.cmp_eq, ord, c_1), b_gt, b_not_gt);
+    b.switchToBlock(b_not_gt);
+    try b.branch(try b.cmp(.cmp_ne, ord, c_0), b_lt, b_found);
+    b.switchToBlock(b_gt);
+    try b.ret(try b.constU64(10));
+    b.switchToBlock(b_lt);
+    try b.ret(try b.constU64(20));
+    b.switchToBlock(b_found);
+    try b.ret(try b.constU64(30));
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const orig_id = try m.addFunction(a, try b.finish());
+    const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+    const f = &m.functions.items[opt_id];
+    _ = try @import("pipeline.zig").optimizeFunc(a, f);
+    try ssa.validateFunc(a, f, null);
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .sub));
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .bit_and));
+    var interp = ssa.Interp.init(a, &m, .{});
+    const vals = [_]u64{ 0, 5, 10 };
+    for (vals) |va0| {
+        for (vals) |vk0| {
+            for (vals) |va1| {
+                for (vals) |vk1| {
+                    const want = try interp.call(
+                        orig_id,
+                        &.{ .{ .word = va0 }, .{ .word = va1 }, .{ .word = vk0 }, .{ .word = vk1 } },
+                    );
+                    const got = try interp.call(
+                        opt_id,
+                        &.{ .{ .word = va0 }, .{ .word = va1 }, .{ .word = vk0 }, .{ .word = vk1 } },
+                    );
+                    try t.expectEqual(want.word, got.word);
+                }
+            }
+        }
+    }
+}
+
+test "three-way exclusion rejects collapsing masks and narrow u16 operands" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Collapsing masks `& 0` and `& 2` map at least one ordered outcome onto `eq_val` (0), so `a != b` cannot bar 0.
+    for ([_]u64{ 0, 2 }) |mask| {
+        var b = try ssa.SsaBuilder.init(a, "collapse_mask", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const ord = try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y));
+        const masked = try b.bitAnd(ord, try b.constU64(mask));
+        _ = try b.cmp(.cmp_ne, x, y);
+        try b.ret(masked);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const ne_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .cmp_ne).?);
+        const mask_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .bit_and).?);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        var st = try init(a, &f, &tree);
+        defer st.deinit();
+        try st.assume(ne_id, true, .operation);
+        try t.expectEqual(@as(?u64, null), st.threeWayExcluded(mask_id));
+        try t.expect(!st.barred(mask_id, 0));
+    }
+    // Non-collapsing mask `& 1` maps lt -> 1, eq -> 0, gt -> 1, so `a != b` still excludes 0.
+    {
+        var b = try ssa.SsaBuilder.init(a, "noncollapse_mask", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const ord = try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y));
+        const masked = try b.bitAnd(ord, try b.constU64(1));
+        _ = try b.cmp(.cmp_ne, x, y);
+        try b.ret(masked);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const ne_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .cmp_ne).?);
+        const mask_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .bit_and).?);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        var st = try init(a, &f, &tree);
+        defer st.deinit();
+        try st.assume(ne_id, true, .operation);
+        try t.expectEqual(@as(?u64, 0), st.threeWayExcluded(mask_id));
+        try t.expect(st.barred(mask_id, 0));
+    }
+    // Narrow `.u16` operands are not full-word values and must never be claimed excluded.
+    {
+        var b = try ssa.SsaBuilder.init(a, "narrow_u16", &.{ .u16, .u16 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const ord = try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y));
+        const masked = try b.bitAnd(ord, try b.constU64(0xff));
+        _ = try b.cmp(.cmp_ne, x, y);
+        try b.ret(masked);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const ne_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .cmp_ne).?);
+        const mask_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .bit_and).?);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        var st = try init(a, &f, &tree);
+        defer st.deinit();
+        try st.assume(ne_id, true, .operation);
+        try t.expectEqual(@as(?u64, null), st.threeWayExcluded(mask_id));
+    }
 }
