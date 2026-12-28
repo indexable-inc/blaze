@@ -626,23 +626,44 @@ fn compileImpl(
             .little,
         );
     }
-    if (m.personality) |id| {
-        if (mode == .native and count != 0) {
-            if (id >= count) return error.UnsupportedOp;
-            var list: std.ArrayList(tables.Function) = try .initCapacity(a, count);
-            defer list.deinit(a);
-            for (layout_order) |fn_id| {
-                const start = out.fn_byte_offsets.items[fn_id];
-                const len = out.fn_byte_lens.items[fn_id];
-                if (len != 0) list.appendAssumeCapacity(.{
-                    .start = start,
-                    .end = start + len,
-                    .frame = if (results[fn_id].unwinding) |*frame| frame else null,
-                    .landings = results[fn_id].landings.items,
-                });
+    var has_asm_cfi = false;
+    for (m.functions.items) |f| {
+        if (f.machine) |machine| {
+            if (machine.cfi.len != 0) {
+                has_asm_cfi = true;
+                break;
             }
-            const functions = list.items;
-            out.unwind = tables.write(a, &out.bytes, 0, .x86_64, out.fn_byte_offsets.items[id], functions) catch |err|
+        }
+    }
+    if ((m.personality != null or has_asm_cfi) and mode == .native and count != 0) {
+        const personality_off: ?u32 = if (m.personality) |id| blk: {
+            if (id >= count) return error.UnsupportedOp;
+            break :blk out.fn_byte_offsets.items[id];
+        } else null;
+        var list: std.ArrayList(tables.Function) = try .initCapacity(a, count);
+        defer list.deinit(a);
+        for (layout_order) |fn_id| {
+            const start = out.fn_byte_offsets.items[fn_id];
+            const len = out.fn_byte_lens.items[fn_id];
+            if (len == 0) continue;
+            if (m.functions.items[fn_id].machine) |machine| {
+                if (machine.cfi.len != 0) {
+                    tables.appendRaw(a, &list, start, len, machine.cfi) catch |err| return switch (err) {
+                        error.InvalidLanding => error.WrongAllocation,
+                        else => |e| e,
+                    };
+                    continue;
+                }
+            }
+            try list.append(a, .{
+                .start = start,
+                .end = start + len,
+                .frame = if (results[fn_id].unwinding) |*frame| frame else null,
+                .landings = results[fn_id].landings.items,
+            });
+        }
+        if (list.items.len != 0) {
+            out.unwind = tables.write(a, &out.bytes, 0, .x86_64, personality_off, list.items) catch |err|
                 return switch (err) {
                     error.InvalidLanding => error.WrongAllocation,
                     else => |e| e,

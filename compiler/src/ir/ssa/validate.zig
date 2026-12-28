@@ -204,6 +204,13 @@ pub fn validateFuncWithScratch(
                 if (r.target()) |id| if (id.* >= module.functions.items.len) return error.InvalidCallTarget;
             }
         }
+        var prev_end: u32 = 0;
+        for (m.cfi) |proc| {
+            if (proc.start < prev_end or proc.start >= proc.end or proc.end > m.code.len) {
+                return error.OperandOutOfBounds;
+            }
+            prev_end = proc.end;
+        }
         return;
     }
     if (n_blocks == 0 or n_insts == 0) return error.EmptyFunction;
