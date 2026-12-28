@@ -59,11 +59,7 @@ pub fn updateLockFrom(a: A, here: *graph.Cache, online: *graph.Cache, dir: S) !v
         try run.write(here);
         const why = if (online.clash.len == 0) "" else try mem.concat(a, u8, &.{ ": ", online.clash });
         const row = "note: could not look for newer versions: {t}{s}";
-        mem.sort(S, run.unknown.items, {}, struct {
-            fn less(_: void, x: S, y: S) bool {
-                return mem.lessThan(u8, x, y);
-            }
-        }.less);
+        mem.sort(S, run.unknown.items, {}, project_lock.before);
         for (run.unknown.items) |line| try note(a, here, line);
         try note(a, here, try fmt.allocPrint(a, row, .{ err, why }));
         return;
@@ -73,7 +69,7 @@ pub fn updateLockFrom(a: A, here: *graph.Cache, online: *graph.Cache, dir: S) !v
 }
 
 fn note(a: A, c: *graph.Cache, line: S) !void {
-    if (line.len == 0) return;
+    assert(line.len != 0);
     c.note = if (c.note.len == 0) line else try mem.join(a, "\n", &.{ c.note, line });
 }
 

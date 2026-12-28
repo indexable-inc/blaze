@@ -216,8 +216,6 @@ pub const Provider = struct {
     github_dirs: StringHashMapUnmanaged(S) = .empty,
     checkout_specs: StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
-    /// The project whose vendor/ and lock count: this one, or that of the package which this one is about.
-    home: S,
     /// The canonical directory of the project, whose members may name files in it.
     workspace: S,
     /// When loaded from a Git checkout, no `path:` dependency may escape this root.
@@ -230,14 +228,12 @@ pub const Provider = struct {
 
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
         const project = if (c.shared) |shared| try shared.open(root) else try Project.open(a, c, root);
-        const home = if (generated(project)) |dir| try graph.workspaceDir(a, c, dir) else root;
         var p: Provider = .{
             .a = a,
             .c = c,
             .project = project,
             .visible = try visiblePackages(a, project, &c.clash),
-            .vendor = try Vendor.init(a, c, home),
-            .home = home,
+            .vendor = try Vendor.init(a, c, root),
             .workspace = try cwd().realPathFileAlloc(c.io, root, a),
         };
         for (project.file.older) |x| if (project.find(x.package)) |member| try p.older.put(a, member.dir, x.edition);
@@ -563,20 +559,28 @@ pub const Provider = struct {
         return graph.resolve(p.a, p, .{ .roots = roots, .opts = opts, .clash = &p.c.clash, .lock = lock });
     }
 
-    /// As `blaze.lock` in `root` says, or that of the package which a project that the compiler wrote is about.
+    /// As `blaze.lock` in `root` says. A project that the compiler wrote is about a package: it takes the lock and the
+    /// vendor/ of that one's project, as long as they fit all that it names.
     fn answerFromDisk(p: *Provider, roots: []const m.Package, root: S) ![]m.Node {
         const c = p.c;
-        var lock = try project_lock.preferences(p.a, c.io, p.home);
+        const about = generated(p.project);
+        const home = if (about) |dir| try graph.workspaceDir(p.a, c, dir) else root;
+        var lock = try project_lock.preferences(p.a, c.io, home);
+        // A Cargo workspace can also have a vendor/, which is not for us.
+        const borrowed = if (about) |dir| try locate(p.a, c, dir) != null else false;
+        const own = p.vendor;
+        if (borrowed) p.vendor = try .init(p.a, c, home);
         return p.answer(roots, lock) catch |err| {
             // As in the solver, a pin of another platform can be wrong for this one in any way.
-            if (!lock.only or failure.mayPass(err)) return p.advise(err, p.home);
+            if (!(lock.only or borrowed) or failure.mayPass(err)) return p.advise(err, if (lock.only) home else root);
             const why = c.clash;
             lock.only = false;
+            p.vendor = own;
             const free = p.answer(roots, lock);
             // Without the pins there is an answer, or a crate that they lack is not here yet.
-            const stale = if (free) |_| true else |own| failure.unfetched(own);
+            const stale = if (free) |_| true else |other| failure.unfetched(other);
             // It can also name packages of other projects, whose crates this lock does not have.
-            if (generated(p.project) != null or !stale) return free catch |own| p.advise(own, root);
+            if (generated(p.project) != null or !stale) return free catch |other| p.advise(other, root);
             c.clash = try mem.join(p.a, "\n", &.{ why, try project_lock.stale(p.a, root) });
             return error.StaleProjectLock;
         };
@@ -585,9 +589,12 @@ pub const Provider = struct {
     /// Adds to what `err` is about that `blaze lock` can help, if it can.
     fn advise(p: *Provider, err: anyerror, root: S) anyerror {
         if (!failure.conflict(err) and !failure.unfetched(err)) return err;
-        const row = "{s}\n{s}blaze lock {s}{s}";
-        const run, const what = if (failure.unfetched(err)) .{ "run ", "" } else .{ "", " looks for newer versions" };
-        p.c.clash = fmt.allocPrint(p.a, row, .{ p.c.clash, run, root, what }) catch |full| return full;
+        const why = p.c.clash;
+        const text = if (failure.unfetched(err))
+            fmt.allocPrint(p.a, "{s}\nrun blaze lock {s}", .{ why, root })
+        else
+            fmt.allocPrint(p.a, "{s}\nblaze lock {s} looks for newer versions", .{ why, root });
+        p.c.clash = text catch |full| return full;
         return err;
     }
 

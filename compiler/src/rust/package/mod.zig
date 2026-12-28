@@ -1286,7 +1286,10 @@ test "rust.package local file git project.bl workspace resolves sibling deps, ed
     const outside_dir = try tmp.dir.realPathFileAlloc(io, "outside", a);
     try tmp.dir.writeFile(io, .{
         .sub_path = "escape/project.bl",
-        .data = try fmt.allocPrint(a, "uses: (out: \"path:{s}\")", .{outside_dir}),
+        .data = try fmt.allocPrint(a, "uses: (gone: \"path:{s}/gone\", out: \"path:{s}\")", .{
+            outside_dir,
+            outside_dir,
+        }),
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "escape/sub/src/lib.bl", .data = "pub fn x() { out::y(); }\n" });
     const escape_root = try tmp.dir.realPathFileAlloc(io, "escape", a);

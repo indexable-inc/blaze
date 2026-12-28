@@ -311,6 +311,7 @@ comptime {
     _ = @import("rust/package/package_source.zig");
     _ = @import("rust/package/profile.zig");
     _ = @import("rust/package/project.zig");
+    _ = @import("rust/package/project_call_test.zig");
     _ = @import("rust/package/project_file.zig");
     _ = @import("rust/package/project_lock.zig");
     _ = @import("rust/package/project_platforms_test.zig");

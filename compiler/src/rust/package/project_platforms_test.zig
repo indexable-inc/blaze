@@ -24,29 +24,29 @@ fn eq(x: S, y: S) bool {
 }
 
 /// A project on disk with a cache that has only what is in it.
-const Fixture = struct {
+pub const Fixture = struct {
     tmp: t.TmpDir,
     arena: heap.ArenaAllocator,
 
-    fn init(files: []const [2]S) !Fixture {
+    pub fn init(files: []const [2]S) !Fixture {
         var f: Fixture = .{ .tmp = t.tmpDir(.{}), .arena = .init(t.allocator) };
         errdefer f.deinit();
         for (files) |file| try f.write(file[0], file[1]);
         return f;
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.arena.deinit();
         f.tmp.cleanup();
     }
 
-    fn write(f: *Fixture, name: S, data: S) !void {
+    pub fn write(f: *Fixture, name: S, data: S) !void {
         try f.tmp.dir.createDirPath(t.io, fs.path.dirname(name) orelse ".");
         try f.tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = data });
     }
 
     /// The library `name` in `dir`. `rest` is the end of its manifest.
-    fn library(f: *Fixture, dir: S, name: S, number: S, rest: S) !void {
+    pub fn library(f: *Fixture, dir: S, name: S, number: S, rest: S) !void {
         const a = f.arena.allocator();
         const manifest = "[package]\nname='{s}'\nversion='{s}'\nedition='2021'\n{s}\n";
         try f.write(try join(a, &.{ dir, "Cargo.toml" }), try fmt.allocPrint(a, manifest, .{ name, number, rest }));
@@ -65,7 +65,7 @@ const Fixture = struct {
         try f.library(dir, name, number, rest);
     }
 
-    fn root(f: *Fixture) !S {
+    pub fn root(f: *Fixture) !S {
         return f.tmp.dir.realPathFileAlloc(t.io, ".", f.arena.allocator());
     }
 
@@ -122,9 +122,15 @@ const Fixture = struct {
     }
 };
 
-fn uses(units: []const graph.Unit, name: S) bool {
-    for (units) |unit| if (eq(unit.package.name, name)) return true;
-    return false;
+/// The version of the first unit of `name`.
+pub fn chosen(units: []const graph.Unit, name: S) ?S {
+    return for (units) |unit| {
+        if (eq(unit.package.name, name)) break unit.package.version;
+    } else null;
+}
+
+pub fn uses(units: []const graph.Unit, name: S) bool {
+    return chosen(units, name) != null;
 }
 
 test "rust.package one project lock covers target-specific dependencies" {
@@ -662,11 +668,11 @@ test "rust.package the note of the project stands also where this machine has no
 }
 
 /// What is known of the registry: an index and unpacked sources in `place`.
-const Registry = struct {
+pub const Registry = struct {
     f: *Fixture,
     place: S,
 
-    fn publish(r: Registry, name: S, number: S, rest: S) !void {
+    pub fn publish(r: Registry, name: S, number: S, rest: S) !void {
         const a = r.f.arena.allocator();
         const file = try join(a, &.{ r.place, "index", name });
         const old = r.f.tmp.dir.readFileAlloc(t.io, file, a, .limited(1 << 16)) catch |err|
@@ -677,7 +683,7 @@ const Registry = struct {
         try r.f.library(dir, name, number, rest);
     }
 
-    fn cache(r: Registry) !graph.Cache {
+    pub fn cache(r: Registry) !graph.Cache {
         const a = r.f.arena.allocator();
         var c = try r.f.cache();
         c.src_dir = try join(a, &.{ try r.f.root(), r.place, "src" });
@@ -758,74 +764,6 @@ test "rust.package a project lock asks the registry for what this machine lacks,
         try t.expectEqualStrings("", again.clash);
         try t.expect((try f.pins()).contains("old 1.1.0"));
     }
-}
-
-test "rust.package a project that the compiler wrote about a package chooses as the package does" {
-    var f: Fixture = try .init(&.{
-        .{ "ws/project.bl", "uses: (lib: \"1.0.0\", pinner: \"1.0.0\")" },
-        .{ "ws/app/lib.bl", "pub fn go() { lib::run(); }" },
-        .{ "ws/tool/main.bl", "#[cfg(unix)] use pinner::run; fn main() {}" },
-        .{ "call/main.bl", "fn main() { target::go(); }" },
-    });
-    defer f.deinit();
-    const a = f.arena.allocator();
-    const known: Registry = .{ .f = &f, .place = "registry" };
-    try known.publish("foo", "1.2.0", "");
-    try known.publish("foo", "1.5.0", "[target.'cfg(unix)'.dependencies]\nnix='1'\n");
-    try known.publish("lib", "1.0.0", "[dependencies]\nfoo='1'\n");
-    try known.publish("nix", "1.0.0", "");
-    try known.publish("pinner", "1.0.0", "[dependencies]\nfoo='=1.2.0'\n");
-    var c = try known.cache();
-    try updateLock(a, &c, try join(a, &.{ try f.root(), "ws" }));
-    const app = try join(a, &.{ try f.root(), "ws", "app" });
-    const text = try std.json.Stringify.valueAlloc(a, try mem.concat(a, u8, &.{ "path:", app }), .{});
-    try f.write("call/project.bl", try fmt.allocPrint(a, "uses: (target: {s})", .{text}));
-    const linux = "x86_64-unknown-linux-gnu";
-    for ([_]S{ "call", "ws/app" }) |dir| {
-        var fresh = try known.cache();
-        const place = try fs.path.resolveAlloc(a, &.{ try f.root(), dir });
-        const units = try graph.plan(a, &fresh, place, .{ .host = linux, .target = linux });
-        try t.expect(uses(units, "foo"));
-        try t.expect(!uses(units, "nix"));
-    }
-    // This machine's index lacks a pinned version: the call says it as the package does.
-    const less: Registry = .{ .f = &f, .place = "less" };
-    try less.publish("lib", "1.0.0", "[dependencies]\nfoo='1'\n");
-    try less.publish("pinner", "1.0.0", "[dependencies]\nfoo='=1.2.0'\n");
-    try less.publish("foo", "1.1.0", "");
-    for ([_]S{ "call", "ws/app" }) |dir| {
-        var lacking = try less.cache();
-        const place = try fs.path.resolveAlloc(a, &.{ try f.root(), dir });
-        try t.expectError(error.MissingIndex, graph.plan(a, &lacking, place, .{ .host = linux, .target = linux }));
-        try t.expectStringEndsWith(lacking.clash, try fmt.allocPrint(a, "\nrun blaze lock {s}/ws", .{try f.root()}));
-    }
-    // It takes what the package's project has in vendor/, here a crate that no index has.
-    try f.write("ws/project.bl", "uses: (lib: \"1.0.0\")");
-    try f.write("ws/tool/main.bl", "fn main() {}");
-    try f.library("ws/vendor/foo-1.6.0", "foo", "1.6.0", "[dependencies]\nown='1'\n");
-    try f.library("ws/vendor/own", "own", "1.0.0", "");
-    var vendored = try known.cache();
-    try updateLock(a, &vendored, try join(a, &.{ try f.root(), "ws" }));
-    var called = try known.cache();
-    const units = try graph.plan(a, &called, try join(a, &.{ try f.root(), "call" }), .own);
-    try t.expect(uses(units, "own"));
-    for (units) |unit| {
-        if (eq(unit.package.name, "foo")) try t.expectEqualStrings("1.6.0", unit.package.version);
-    }
-    // It also uses a project whose crate is not fetched yet. The lock of the first does not hide what helps.
-    try f.write("other/project.bl", "uses: (bar: \"1.0.0\")");
-    try f.write("other/kit/lib.bl", "pub fn go() { bar::run(); }");
-    const kit = try std.json.Stringify.valueAlloc(
-        a,
-        try mem.concat(a, u8, &.{ "path:", try f.root(), "/other/kit" }),
-        .{},
-    );
-    try f.write("call/project.bl", try fmt.allocPrint(a, "uses: (target: {s}, kit: {s})", .{ text, kit }));
-    try f.write("call/main.bl", "fn main() { target::go(); kit::go(); }");
-    var both = try known.cache();
-    const call = try join(a, &.{ try f.root(), "call" });
-    try t.expectError(error.MissingIndex, graph.plan(a, &both, call, .own));
-    try t.expect(mem.endsWith(u8, both.clash, try fmt.allocPrint(a, "\nrun blaze lock {s}", .{call})));
 }
 
 test "rust.package a project lock is not written while a source is missing" {
@@ -935,10 +873,7 @@ test "rust.package a build does not go back to an older crate where a pin that t
     const linux: graph.Options = .{ .host = "x86_64-unknown-linux-gnu", .target = "x86_64-unknown-linux-gnu" };
     var current = try new.cache();
     const units = try graph.plan(a, &current, try f.root(), linux);
-    for (units) |unit| {
-        if (eq(unit.package.name, "foo")) try t.expectEqualStrings("1.3.1", unit.package.version);
-    }
-    try t.expect(uses(units, "foo"));
+    try t.expectEqualStrings("1.3.1", chosen(units, "foo").?);
     var here = try old.cache();
     try t.expectError(error.MissingIndex, graph.plan(a, &here, try f.root(), linux));
     try t.expect(mem.find(u8, here.clash, "does not have the 1.3.1 that blaze.lock pins") != null);

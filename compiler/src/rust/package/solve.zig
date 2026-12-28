@@ -105,20 +105,20 @@ const Solver = struct {
         return err;
     }
 
-    /// The pinned version of `name` that a machine with a newer index would choose here instead of `best`.
-    fn lost(s: *const Solver, name: S, req: sv.Req, records: []const Record, best: ?Record) ?S {
+    const Lost = struct { v: sv.Version, text: S };
+
+    /// The newest pin of `name` that fits here and that the index of this machine lacks.
+    fn lost(s: *const Solver, name: S, req: sv.Req, records: []const Record) ?Lost {
         if (!s.in.lock.only) return null;
         const selected = s.registry.get(name).?.items;
-        var top: ?sv.Version = if (best) |r| r.version else null;
-        var found: ?S = null;
+        var found: ?Lost = null;
         var ids = s.in.lock.registry.keyIterator();
         pins: while (ids.next()) |id| {
             if (!eq(id.name, name)) continue;
             const version = Lock.unknown(id.version, records) orelse continue;
-            if (!req.matches(version) or (top != null and version.order(top.?) != .gt)) continue;
+            if (!req.matches(version) or (found != null and version.order(found.?.v) != .gt)) continue;
             for (selected) |prev| if (prev.v.compatible(version)) continue :pins;
-            top = version;
-            found = id.version;
+            found = .{ .v = version, .text = id.version };
         }
         return found;
     }
@@ -334,9 +334,12 @@ const Solver = struct {
             if (best != null or !later) break;
         }
         if (best == null) if (reuse) |id| return s.domain(id, host);
-        if (s.lost(d.package, req, records, best)) |pin| {
-            const text = "{s} {s} needs {s} {s}, and this machine does not have the {s} that blaze.lock pins";
-            return s.about(error.MissingIndex, text, .{ from.name, from.version, d.package, d.req, pin });
+        const gone = s.lost(d.package, req, records);
+        if (gone) |pin| {
+            if (best == null or pin.v.order(best.?.version) == .gt) {
+                const text = "{s} {s} needs {s} {s}, and this machine does not have the {s} that blaze.lock pins";
+                return s.about(error.MissingIndex, text, .{ from.name, from.version, d.package, d.req, pin.text });
+            }
         }
         const r = best orelse {
             for (selected.items) |prev| try s.conflict.append(s.a, prev.id);
@@ -357,7 +360,7 @@ const Solver = struct {
             });
         };
         // A pin that is not here can also come after this one.
-        decision.more = decision.more or s.lost(d.package, req, records, null) != null;
+        decision.more = decision.more or gone != null;
         s.next += 1;
         const p = try provider.registry(d.package, r);
         if (!eq(p.name, d.package) or !eq(p.version, r.text)) return error.RegistryMismatch;

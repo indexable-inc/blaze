@@ -52,7 +52,7 @@ fn tree(a: A, io: Io, path: S) ![32]u8 {
     return hash.finish(&h);
 }
 
-fn before(_: void, left: S, right: S) bool {
+pub fn before(_: void, left: S, right: S) bool {
     return std.mem.lessThan(u8, left, right);
 }
 
