@@ -455,6 +455,50 @@ const Flipper = struct {
         self.all(in) catch |err| debug.panic("flipping failed: {t}", .{err});
     }
 
+    /// True when flipping `bit` at `k` only swaps one source register for an earlier straight-line
+    /// copy (`mov r_a, r_b`) whose two registers are both unmodified up to `k`.
+    fn aliasFlip(words: []const u32, k: usize, bit: u5) bool {
+        const dec = regalloc_decode.Decoder{ .words = words };
+        const orig = dec.decode(@intCast(k)) orelse return false;
+        var one = [_]u32{words[k] ^ (@as(u32, 1) << bit)};
+        const alt = (regalloc_decode.Decoder{ .words = &one }).decode(0) orelse return false;
+        if (orig.kind != alt.kind or orig.rd != alt.rd or orig.rd2 != alt.rd2 or
+            orig.base != alt.base or orig.index != alt.index or orig.width != alt.width or
+            orig.signed != alt.signed or orig.order != alt.order or orig.mem_arith != alt.mem_arith or
+            orig.flags_in != alt.flags_in or orig.flags_out != alt.flags_out or
+            orig.flags_clobber != alt.flags_clobber or orig.imm != alt.imm or
+            orig.disp != alt.disp or orig.keep != alt.keep)
+        {
+            return false;
+        }
+        var r_old: u8 = check.NO;
+        var r_new: u8 = check.NO;
+        const pairs = [_][2]u8{ .{ orig.a, alt.a }, .{ orig.b, alt.b }, .{ orig.c, alt.c } };
+        for (pairs) |pair| {
+            if (pair[0] == pair[1]) continue;
+            if (r_old != check.NO) return false;
+            r_old = pair[0];
+            r_new = pair[1];
+        }
+        if (r_old == check.NO or r_old >= check.FP or r_new >= check.FP) return false;
+        var j = k;
+        while (j > 0) {
+            j -= 1;
+            const s = dec.decode(@intCast(j)) orelse return false;
+            switch (s.kind) {
+                .jump, .jump_reg, .cond, .call, .call_reg, .ret, .trap, .syscall => return false,
+                else => {},
+            }
+            if (s.kind == .move and s.width == 8 and
+                ((s.rd == r_old and s.a == r_new) or (s.rd == r_new and s.a == r_old)))
+            {
+                return true;
+            }
+            if (s.rd == r_old or s.rd == r_new or s.rd2 == r_old or s.rd2 == r_new) return false;
+        }
+        return false;
+    }
+
     fn all(self: *Flipper, in: proof.Input) !void {
         const words = try self.a.dupe(u32, in.new.words);
         var bad = in;
@@ -467,8 +511,13 @@ const Flipper = struct {
                 var fault: proof.Fault = .{};
                 if (proof.run(self.a, bad, &fault)) |_| {
                     if (@import("aarch64/tests/peephole.zig").harmless(word, @intCast(bit))) continue;
+                    words[k] = word;
+                    if (aliasFlip(words, k, @intCast(bit))) continue;
                     self.passed += 1;
-                    debug.print("word {d} 0x{x} passed as 0x{x}\n", .{ k, word, words[k] });
+                    debug.print("word {d} 0x{x} passed as 0x{x}\n", .{
+                        k,                                     word,
+                        word ^ (@as(u32, 1) << @intCast(bit)),
+                    });
                 } else |err| if (err != error.WrongPeephole) return err;
             }
         }
@@ -948,4 +997,81 @@ test "a shift that stands where the whole word should be is refused, though both
     defer Forgotten.machine.witness = null;
     _ = try arm.compileModule(a, &m, .native, .native());
     try testing.expect(forgotten.seen);
+}
+
+test "out-of-bounds stack_alloc access accepts exact native offset and rejects SFI, wrong offset, or wrong width" {
+    const x_decode = @import("x86_64/regalloc_decode.zig");
+    const Probe = struct {
+        witness: x_decode.Witness = .{ .see = see },
+        a: Allocator,
+        seen: bool = false,
+
+        fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            self.verify(in, isa) catch |err| debug.panic("checking oob stack_alloc: {t}", .{err});
+        }
+
+        fn verify(self: *@This(), in: check.Input, isa: x_decode.Decoder) !void {
+            var fault: check.Fault = .{};
+            // 1. Exact native out-of-bounds store passes regalloc_check.
+            try check.For(x_decode.Decoder).run(self.a, in, isa, &fault);
+            // 2. SFI mode must still reject out-of-bounds stack_alloc stores.
+            var sfi_in = in;
+            sfi_in.sfi = true;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, sfi_in, isa, &fault),
+            );
+            // 3. Mismatched SSA offset must still fail with frame_overlap.
+            var bad_off = try in.f.clone(self.a);
+            const st = mem.findScalar(ssa.Op, bad_off.insts.items(.op), .store64).?;
+            bad_off.insts.items(.aux)[st] = 24;
+            var off_in = in;
+            off_in.f = &bad_off;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, off_in, isa, &fault),
+            );
+            try testing.expectEqual(.frame_overlap, fault.kind);
+            // 4. Mismatched SSA width (store32 vs 8-byte emitted store) must still fail.
+            var bad_w = try in.f.clone(self.a);
+            bad_w.insts.items(.op)[st] = .store32;
+            var w_in = in;
+            w_in.f = &bad_w;
+            try testing.expectError(error.WrongAllocation, check.For(x_decode.Decoder).run(self.a, w_in, isa, &fault));
+            try testing.expectEqual(.frame_overlap, fault.kind);
+            self.seen = true;
+        }
+    };
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "oob_check", &.{ .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const dead_blk = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const flag = try b.param(0);
+    const val = try b.param(1);
+    const slot = try b.stackAlloc(24, 8);
+    try b.branch(try b.cmp(.cmp_ne, flag, try b.constU64(0)), dead_blk, done);
+    b.switchToBlock(dead_blk);
+    try b.sealBlock(dead_blk);
+    try b.store64(slot, val, 20);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    try b.ret(val);
+    _ = try m.addFunction(a, try b.finish());
+
+    var probe: Probe = .{ .a = a };
+    x_decode.witness = &probe.witness;
+    defer x_decode.witness = null;
+    var x_code = try x86.compileModule(a, &m, .native);
+    defer x_code.deinit(a);
+    try testing.expect(probe.seen);
+    var arm_code = try arm.compileModule(a, &m, .native, .native());
+    defer arm_code.deinit(a);
 }

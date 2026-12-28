@@ -13,6 +13,7 @@ const debug = std.debug;
 const mem = std.mem;
 const testing = std.testing;
 const lang = std.lang;
+const math = std.math;
 
 test "x86 native module covers every SSA opcode and rebases address patches" {
     var m: ssa.Module = .{};
@@ -70,7 +71,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.convertFloat(n, .f64, false);
     _ = try b.convertFloat(fp, .u64, true);
     _ = try b.convertFloat(fp, .u64, false);
-    _ = try b.memchr(ptr, n, d);
+    _ = try b.memchr(ptr, d, n);
     _ = try b.atomicLoad(.u64, ptr);
     try b.atomicStore(.u64, ptr, n);
     _ = try b.atomicRmwAdd(.u64, ptr, n);
@@ -414,7 +415,7 @@ test "x86 live SSE2 memchr vector boundaries scalar tail and miss" {
         try testing.expectEqual(@as(u64, i), try arena.call1(scan, @intFromPtr(&bytes)));
         bytes[i] = 0;
     }
-    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
+    try testing.expectEqual(@as(u64, math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
 }
 
 test "x86 live eight arguments recursive call and fused cmp jcc" {
@@ -1685,7 +1686,7 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
                 const arg0: u64 = 0x1234_5678;
                 const arg1: u64 = 3;
                 const s_val: u64 = switch (kind) {
-                    .leaf_full => std.math.rotr(u32, @truncate(arg0), 7),
+                    .leaf_full => math.rotr(u32, @truncate(arg0), 7),
                     .var_shift => arg0 << @intCast(arg1 & 63),
                     .has_div => arg0 / (arg1 | 1),
                 };
@@ -1712,5 +1713,197 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
         defer f.deinit(a);
         try testing.expectEqual(false, decode.canUseRcx(&f, false));
         try testing.expectEqual(false, decode.canUseRcx(&f, true));
+    }
+}
+
+test "x86 instruction folding does not defer an expired spilled operand across a clobbering call save" {
+    const regalloc = @import("../regalloc.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const callee = blk: {
+        var cb = try Builder.init(a, "callee", &.{.u64}, .void);
+        defer cb.deinit();
+        cb.switchToBlock(try cb.createBlock());
+        try cb.ret(ssa.NONE);
+        break :blk try m.addFunction(a, try cb.finish());
+    };
+    const id = blk: {
+        var b = try Builder.init(a, "fold_call_save", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const base = try b.param(0);
+        const idx = try b.param(1);
+        const seed = try b.param(2);
+        const target = try b.fnPtr(callee);
+        // Occupy both allocatable registers (`rcx`, `r8`) across `cmp` so `idx` must spill to a
+        // slot that expires at `cmp`. `cmp` (`readsFirst == false`) cannot reuse `idx`'s slot.
+        // Then `keep` claims `rcx` (freed after `cmp`) and call-saves into `idx`'s expired slot
+        // across `call_indirect` before `sel` consumes `cmp`.
+        const x0 = try b.add(seed, try b.constU64(1));
+        const x1 = try b.add(base, try b.constU64(2));
+        const cmp = try b.cmp(.cmp_ne, idx, try b.constU64(0));
+        const keep = try b.add(x0, x1);
+        _ = try b.callIndirect(target, .void, &.{base});
+        const sel = try b.select(.u64, cmp, base, try b.constU64(7));
+        const a0 = try b.add(sel, keep);
+        const a1 = try b.bitXor(a0, keep);
+        const a2 = try b.add(a1, keep);
+        const a3 = try b.bitXor(a2, keep);
+        try b.ret(try b.add(a3, keep));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    // Leave only caller-saved `rcx` (1) and `r8` (8) allocatable so `keep` takes one and
+    // call-saves into `idx`'s expired spill slot across `call_indirect`.
+    regalloc.withheld = ~((@as(u32, 1) << 1) | (@as(u32, 1) << 8));
+
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            var jit = try JitArena.load(a, &code);
+            defer jit.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const Fn = *const fn (u64, u64, u64) callconv(abi) u64;
+            const run = try jit.getFn(Fn, id);
+            const x0: u64 = 5 +% 1;
+            const x1: u64 = 99 +% 2;
+            const keep: u64 = x0 +% x1;
+            const want1 = ((((99 +% keep) ^ keep) +% keep) ^ keep) +% keep;
+            const want0 = ((((7 +% keep) ^ keep) +% keep) ^ keep) +% keep;
+            try testing.expectEqual(want1, run(99, 1, 5));
+            try testing.expectEqual(want0, run(99, 0, 5));
+        }
+    }
+}
+
+test "x86 native allows out-of-bounds stack_alloc accesses in dynamically unreachable branches" {
+    const regalloc = @import("../regalloc.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = blk: {
+        var b = try Builder.init(a, "oob_stack_branch", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const dead_blk = try b.createBlock();
+        const live_blk = try b.createBlock();
+        const merge = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const flag = try b.param(0);
+        const v0 = try b.param(1);
+        const v1 = try b.param(2);
+        const slot = try b.stackAlloc(24, 8);
+        const neighbor = try b.stackAlloc(8, 8);
+        const saved = try b.add(v0, v1);
+        try b.store64(neighbor, v1, 0);
+        try b.branch(try b.cmp(.cmp_ne, flag, try b.constU64(0)), dead_blk, live_blk);
+
+        b.switchToBlock(dead_blk);
+        try b.sealBlock(dead_blk);
+        try b.store64(slot, try b.constU64(0x1122_3344_5566_7788), 4);
+        try b.store64(slot, try b.constU64(0x2233_4455_6677_8899), 12);
+        // Unaligned out-of-bounds register store, immediate store, spill-aligned stores, and load.
+        try b.store64(slot, try b.constU64(0x3344_5566_7788_99aa), 20);
+        try b.store16(slot, try b.constU64(0xbeef), 28);
+        try b.store64(slot, v0, 32);
+        try b.store64(slot, v0, 56);
+        _ = try b.load64(slot, 20);
+        try b.jump(merge);
+
+        b.switchToBlock(live_blk);
+        try b.sealBlock(live_blk);
+        try b.store64(slot, v0, 0);
+        try b.jump(merge);
+
+        b.switchToBlock(merge);
+        try b.sealBlock(merge);
+        const a0 = try b.load64(slot, 0);
+        const a1 = try b.load64(neighbor, 0);
+        try b.ret(try b.add(try b.add(a0, a1), saved));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    // Force `saved` into spill slot at offset 32 (right past the 24 + 8 byte stack objects)
+    // to verify the out-of-bounds store at +32 neither triggers `frame_overlap` nor clobbers spill state.
+    regalloc.withheld = math.maxInt(u32);
+
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            var jit = try JitArena.load(a, &code);
+            defer jit.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const Fn = *const fn (u64, u64, u64) callconv(abi) u64;
+            const run = try jit.getFn(Fn, id);
+            try testing.expectEqual(@as(u64, 10 +% 25 +% (10 +% 25)), run(0, 10, 25));
+        }
+    }
+}
+
+test "x86 instruction folding does not defer an operand across a carry chain writing its register" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = blk: {
+        var b = try Builder.init(a, "fold_across_carry", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x_lo = try b.param(0);
+        const x_hi = try b.param(1);
+        const all_ones = try b.constU64(math.maxInt(u64));
+        // `not_lo` has a single user after the 128-bit borrow chain whose high result reuses
+        // `x_lo`'s register.
+        const not_lo = try b.bitXor(x_lo, all_ones);
+        const not_hi = try b.bitXor(x_hi, all_ones);
+        const one = try b.constU64(1);
+        const zero = try b.constU64(0);
+        const borrow = try b.cmp(.cmp_ult, x_lo, one);
+        const sub_lo = try b.sub(x_lo, one);
+        const sub_hi0 = try b.sub(x_hi, zero);
+        const sub_hi = try b.sub(sub_hi0, borrow);
+        const lo_bits = try b.bitAnd(not_lo, sub_lo);
+        const hi_bits = try b.bitAnd(not_hi, sub_hi);
+        try b.ret(try b.bitXor(lo_bits, hi_bits));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const bmi_cpu = @import("../../cpu_features.zig").CpuFeatures{ .bmi1 = true, .bmi2 = true };
+    const host_cpu = @import("../../cpu_features.zig").CpuFeatures.native();
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModuleFor(a, &m, mode, bmi_cpu);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            if (host_cpu.bmi1 and host_cpu.bmi2) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn (u64, u64) callconv(abi) u64, id);
+                for ([_][2]u64{
+                    .{ 0, 0 },
+                    .{ 0, 1 },
+                    .{ 1, 0 },
+                    .{ 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210 },
+                }) |pair| {
+                    const x128: u128 = @as(u128, pair[0]) | (@as(u128, pair[1]) << 64);
+                    const y128: u128 = (~x128) & (x128 -% 1);
+                    const want: u64 = @as(u64, @truncate(y128)) ^ @as(u64, @truncate(y128 >> 64));
+                    try testing.expectEqual(want, run(pair[0], pair[1]));
+                }
+            }
+        }
     }
 }

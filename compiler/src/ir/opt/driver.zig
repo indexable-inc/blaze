@@ -70,6 +70,20 @@ const Round = struct {
 
 const Goal = enum { dev, release, compact };
 
+/// Whether two function bodies have identical instructions, CFG blocks, preds, phis, and call args.
+fn sameBody(x: *const Function, y: *const Function) bool {
+    if (x.insts.len != y.insts.len) return false;
+    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| {
+        if (!mem.eql(@TypeOf(x.insts.items(field)[0]), x.insts.items(field), y.insts.items(field))) return false;
+    }
+    inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
+        if (!mem.eql(u8, mem.sliceAsBytes(@field(x, field).items), mem.sliceAsBytes(@field(y, field).items))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// One round over the functions that `modified` marks, each by itself.
 fn each(
     comptime goal: Goal,
@@ -84,6 +98,7 @@ fn each(
         callees: ssa.CalleeFacts,
         callee_counts: []const u64,
         output: ssa.jobs.Output,
+        work_arenas: []heap.ArenaAllocator,
         stats: []OptStats,
         failed: ssa.jobs.First(anyerror),
         round: Round,
@@ -101,12 +116,18 @@ fn each(
                 if (try kept.calls.take(kept.context, output, scratch.allocator(), i, f)) return;
             }
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
-            if (self.round.borrowed) f.* = try f.clone(output);
+            if (f.insts.len == 0 or f.blocks.items.len == 0) return;
+            // Isolate intermediate pass rebuilds in a per-lane arena so only the final function
+            // body enters the module arena.
+            const work = &self.work_arenas[lane];
+            defer _ = work.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            const work_a = work.allocator();
+            var copy = try f.clone(work_a);
             const level = if (goal == .dev) .dev else .release;
             self.stats[lane].merge(try pipeline.optimize(
                 level,
-                output,
-                f,
+                work_a,
+                &copy,
                 scratch,
                 self.callees,
                 .{
@@ -119,6 +140,23 @@ fn each(
                 },
                 trace,
             ));
+            if (!self.round.borrowed and sameBody(f, &copy)) {
+                const kept_insts = f.insts;
+                const kept_blocks = f.blocks;
+                const kept_preds = f.block_preds;
+                const kept_phis = f.phi_incomings;
+                const kept_args = f.call_args;
+                f.* = copy;
+                f.insts = kept_insts;
+                f.blocks = kept_blocks;
+                f.block_preds = kept_preds;
+                f.phi_incomings = kept_phis;
+                f.call_args = kept_args;
+            } else {
+                const fresh = try copy.clone(output);
+                if (!self.round.borrowed) f.deinit(output);
+                f.* = fresh;
+            }
         }
     };
     const order = try allocator.alloc(usize, module.functions.items.len);
@@ -135,11 +173,15 @@ fn each(
     }
     if (n == 0) return .{};
     const workers = if (n < ssa.jobs.team_min) null else team;
-    const stats = try allocator.alloc(OptStats, ssa.jobs.lanes(workers));
+    const lane_count = ssa.jobs.lanes(workers);
+    const stats = try allocator.alloc(OptStats, lane_count);
     defer allocator.free(stats);
     @memset(stats, .{});
     var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
+    const work_arenas = try arena.allocator().alloc(heap.ArenaAllocator, lane_count);
+    for (work_arenas) |*w| w.* = .init(heap.smp_allocator);
+    defer for (work_arenas) |*w| w.deinit();
     // Before any worker replaces a function.
     const callees: ssa.CalleeFacts = if (goal == .compact)
         &.{}
@@ -177,6 +219,7 @@ fn each(
         .callees = callees,
         .callee_counts = callee_counts,
         .output = .{ .child = allocator },
+        .work_arenas = work_arenas,
         .stats = stats,
         .failed = try .init(arena.allocator(), workers),
         .round = round,

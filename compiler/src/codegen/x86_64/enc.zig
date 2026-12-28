@@ -215,6 +215,13 @@ pub fn subReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x29, num(src), dst);
 }
 
+pub fn subReg8(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    assert(src != .rsp);
+    try rex(b, a, false, num(src), 0, num(dst), num(src) >= 4 or num(dst) >= 4);
+    try b.appendSlice(a, &.{ 0x28, 0xc0 | (low(src) << 3) | low(dst) });
+}
+
 pub fn sbbReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     assert(dst != .rsp);
     try rr(b, a, true, 0x19, num(src), dst);
@@ -470,6 +477,12 @@ pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
 pub fn sbbImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     assert(dst != .rsp);
     try alu(b, a, 3, dst, v);
+}
+
+pub fn sbbImm8(b: Buf, a: Allocator, dst: Reg, v: i8) !void {
+    assert(dst != .rsp);
+    try rex(b, a, false, 0, 0, num(dst), num(dst) >= 4);
+    try b.appendSlice(a, &.{ 0x80, 0xd8 | low(dst), @bitCast(v) });
 }
 
 pub fn andImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {

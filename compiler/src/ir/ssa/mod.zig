@@ -525,6 +525,8 @@ pub const Function = struct {
     param_noalias_mask: u32 = 0,
     /// Applied after restoring the front-end product. Zero means no samples.
     profile_count: u64 = 0,
+    /// True when `attrs.cold` was inferred from zero out-of-line profile samples rather than source `#[cold]`.
+    profile_cold: bool = false,
     system_heap: SystemHeap = .unknown,
     name: []const u8,
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.

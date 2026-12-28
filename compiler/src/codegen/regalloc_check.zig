@@ -89,6 +89,10 @@ pub const Step = struct {
     flags_out: bool = false,
     /// Overwrites or invalidates status flags without producing a reliable condition-code value.
     flags_clobber: bool = false,
+    /// Producer defines only CF and OF (e.g. x86 `mul`/`imul`); ZF/SF/PF are undefined.
+    flags_ovf_only: bool = false,
+    /// Consumer reads flags beyond CF/OF (e.g. ZF/SF/PF in `jz`/`jl`/`setne`/`cmove`).
+    flags_need_all: bool = false,
     disp: i64 = 0,
     imm: u64 = 0,
     /// insert, mask: bits of the old value that survive.
@@ -441,6 +445,8 @@ const State = struct {
     upper_lost: u32 = 0,
     /// FP registers (`0..31`) whose upper 256 bits were cleared (`vzeroupper` or a `<64B` write) since block entry.
     upper256_lost: u32 = 0,
+    /// True when the current `FLAGS` cell was produced by an instruction defining only CF/OF (`mul`/`imul`).
+    flags_ovf_only: bool = false,
 };
 
 /// Whether the machine code of a block's last instruction leaves for other blocks.
@@ -1454,6 +1460,43 @@ pub fn For(comptime Isa: type) type {
             return null;
         }
 
+        /// Explicit native SSA load/store targeting a `stack_alloc` at its exact SSA offset when
+        /// `[off, off + width)` exceeds the object's size (e.g. a dynamically unreachable branch).
+        /// Never applies in SFI mode and never matches a spill/reload or a mismatched offset/width.
+        fn outOfBoundsStackObject(c: *Self, s: Step, offset: i64, k: usize) ?u28 {
+            if (c.in.sfi or c.block == NONE) return null;
+            const u: u32 = switch (s.kind) {
+                .store => blk: {
+                    if (k == 0 and c.last == c.first + 1) break :blk c.first;
+                    if (s.b != NO and c.last == c.first + 2) break :blk c.first + @as(u32, @intCast(k));
+                    return null;
+                },
+                .load => blk: {
+                    if (s.signed) {
+                        if (k != 0 or !c.signedLoadOk(s.width)) return null;
+                        break :blk c.lhs[c.lhs[c.first]];
+                    }
+                    if (c.ops[c.first].isLoad()) {
+                        if (k == 0 and (c.last == c.first + 1 or s.mem_arith != .none)) break :blk c.first;
+                        if (s.rd2 != NO and c.last == c.first + 2) break :blk c.first + @as(u32, @intCast(k));
+                    }
+                    return null;
+                },
+                else => return null,
+            };
+            const op = c.ops[u];
+            if (if (s.kind == .store) !op.isStore() else !op.isLoad()) return null;
+            if (s.width != op.accessWidth()) return null;
+            const ptr = c.lhs[u];
+            if (ptr >= c.ops.len or c.ops[ptr] != .stack_alloc) return null;
+            const base = c.objectAt(ptr) orelse return null;
+            const ssa_off: i64 = if (s.kind == .store) c.aux[u] else c.rhs[u];
+            if (offset != base + ssa_off) return null;
+            const bit = c.leaf(ptr) orelse return null;
+            c.seen |= bit;
+            return bit;
+        }
+
         /// Reject reading a vector or opmask register whose available width is narrower than the consumer requires.
         fn checkVecWidth(c: *Self, r: u8, want: u8) Error!void {
             if (r >= K0 and r < K0 + 8) {
@@ -1579,7 +1622,10 @@ pub fn For(comptime Isa: type) type {
                 },
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
-                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
+                    if (s.flags_out) {
+                        c.s.regs[FLAGS] = c.temp(0, 0);
+                        c.s.flags_ovf_only = false;
+                    }
                 },
                 .insert => {
                     const old = try c.raw(s.rd);
@@ -1628,7 +1674,10 @@ pub fn For(comptime Isa: type) type {
                     }
                     const d = try c.read(s.a);
                     c.write(s.rd, c.temp(d, 0));
-                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
+                    if (s.flags_out) {
+                        c.s.regs[FLAGS] = c.temp(d, 1);
+                        c.s.flags_ovf_only = false;
+                    }
                 },
                 .op => {
                     if (s.upper) if (c.word(s.a, 1)) |cell| return c.write(s.rd, cell);
@@ -1694,6 +1743,9 @@ pub fn For(comptime Isa: type) type {
                     }
                     var d = d0 | d1 | d2;
                     if (s.flags_in) {
+                        if (s.flags_need_all and c.s.flags_ovf_only) {
+                            return c.fail(.wrong_value, FLAGS, NONE, c.s.regs[FLAGS]);
+                        }
                         const f = try c.read(FLAGS);
                         if (s.order == .choose and
                             c.ops[c.last - 1] == .select and
@@ -1712,8 +1764,10 @@ pub fn For(comptime Isa: type) type {
                     if (s.rd2 != NO) c.write(s.rd2, c.temp(d, 1));
                     if (s.flags_out) {
                         c.s.regs[FLAGS] = c.temp(d, 1);
+                        c.s.flags_ovf_only = s.flags_ovf_only;
                     } else if (s.flags_clobber) {
                         c.s.regs[FLAGS] = .junk;
+                        c.s.flags_ovf_only = false;
                     }
                 },
                 .load => try c.load(s),
@@ -2068,6 +2122,7 @@ pub fn For(comptime Isa: type) type {
             const old = try c.read(s.c);
             defer if (s.flags_out) {
                 c.s.regs[FLAGS] = c.temp(c.seen, 1);
+                c.s.flags_ovf_only = false;
             };
             const offset = try c.frameAddress(s) orelse {
                 const d0 = try c.readBase(s);
@@ -2087,7 +2142,15 @@ pub fn For(comptime Isa: type) type {
                     c.write(rd, .junk);
                     continue;
                 }
-                if (c.object(o, s.width)) |bit| {
+                var oob_stack = false;
+                const obj_bit = c.object(o, s.width) orelse blk: {
+                    if (c.outOfBoundsStackObject(s, o, k)) |bit| {
+                        oob_stack = true;
+                        break :blk bit;
+                    }
+                    break :blk null;
+                };
+                if (obj_bit) |bit| {
                     if (s.signed) {
                         const load_id = c.lhs[c.lhs[c.first]];
                         if (c.objectAt(c.lhs[load_id])) |base| {
@@ -2099,7 +2162,7 @@ pub fn For(comptime Isa: type) type {
                     try c.checkMemArith(s, old, old_temp_val, bit);
                     try c.addressed(s, bit);
                     var cell = c.temp(bit | old, @intCast(k));
-                    if (s.width == 8 and c.ops[c.last - 1] == .ret) {
+                    if (!oob_stack and s.width == 8 and c.ops[c.last - 1] == .ret) {
                         cell = .{ .tag = .mem, .deps = bit, .val = @intCast(o) };
                     }
                     c.write(rd, cell);
@@ -2157,14 +2220,19 @@ pub fn For(comptime Isa: type) type {
                 }
                 var where: u28 = 0;
                 if (offset) |base| {
-                    where = c.object(base, s.width) orelse {
+                    var oob_stack = false;
+                    where = c.object(base, s.width) orelse blk: {
+                        if (c.outOfBoundsStackObject(s, base, 0)) |bit| {
+                            oob_stack = true;
+                            break :blk bit;
+                        }
                         const at_slot = c.slotOf(base) orelse
                             return c.fail(.frame_overlap, @intCast(@max(base, 0)), NONE, .junk);
                         if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
                         try c.setSlot(at_slot, try c.constant(s.imm));
                         return;
                     };
-                    if (c.slotOf(base)) |at_slot| try c.setSlot(at_slot, .junk);
+                    if (!oob_stack) if (c.slotOf(base)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
                         return c.fail(.unsupported, NONE, NONE, .junk);
                     }
@@ -2216,7 +2284,12 @@ pub fn For(comptime Isa: type) type {
                 var where: u28 = 0;
                 if (offset) |base| {
                     const o = base + @as(i64, @intCast(k)) * s.width;
-                    where = c.object(o, s.width) orelse {
+                    var oob_stack = false;
+                    where = c.object(o, s.width) orelse blk: {
+                        if (c.outOfBoundsStackObject(s, o, k)) |bit| {
+                            oob_stack = true;
+                            break :blk bit;
+                        }
                         if (c.block == NONE and o >= c.lo and o < c.hi) continue; // va_list register save
                         const at_slot = c.slotOf(o) orelse
                             return c.fail(.frame_overlap, @intCast(@max(o, 0)), NONE, .junk);
@@ -2232,7 +2305,7 @@ pub fn For(comptime Isa: type) type {
                         continue;
                     };
                     // A store through an argument area ends what its slot held.
-                    if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
+                    if (!oob_stack) if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
                         try c.storeHalf(o, r);
                         continue;
@@ -2277,7 +2350,10 @@ pub fn For(comptime Isa: type) type {
             c.stored += 1;
             if (s.rd != NO) c.write(s.rd, c.temp(all, 0));
             if (s.rd2 != NO) c.write(s.rd2, c.temp(all, 1));
-            if (s.flags_out) c.s.regs[FLAGS] = c.temp(all, 1);
+            if (s.flags_out) {
+                c.s.regs[FLAGS] = c.temp(all, 1);
+                c.s.flags_ovf_only = false;
+            }
         }
 
         // ---- calls and returns ----
@@ -2306,6 +2382,7 @@ pub fn For(comptime Isa: type) type {
                 c.clobber(c.in.lost(i));
                 for (c.in.abi.result, 0..) |r, k| c.write(r, c.res(@intCast(k)));
                 c.s.regs[FLAGS] = c.res(2);
+                c.s.flags_ovf_only = false;
                 return;
             }
             if ((s.kind == .call) != (c.ops[i] == .call) or (s.kind == .call_reg and c.ops[i] != .call_indirect)) {
@@ -2393,6 +2470,7 @@ pub fn For(comptime Isa: type) type {
                 }
             }
             c.s.regs[FLAGS] = .junk;
+            c.s.flags_ovf_only = false;
             c.s.kmask = @splat(.junk);
             c.s.kmask_width = @splat(0);
         }
@@ -2536,6 +2614,7 @@ pub fn For(comptime Isa: type) type {
             c.s.wide512_fp &= other.wide512_fp;
             c.s.upper_lost |= other.upper_lost;
             c.s.upper256_lost |= other.upper256_lost;
+            c.s.flags_ovf_only = (c.s.flags_ovf_only or other.flags_ovf_only) and c.s.regs[FLAGS].tag != .junk;
             c.s.written |= other.written;
             c.s.guard = guard;
         }
@@ -2625,7 +2704,10 @@ pub fn For(comptime Isa: type) type {
                     c.s.upper_lost |= l.narrow_fp;
                     c.s.wide512_fp &= ~l.narrow256_fp;
                     c.s.upper256_lost |= l.narrow256_fp;
-                    if (l.flags) c.s.regs[FLAGS] = .junk;
+                    if (l.flags) {
+                        c.s.regs[FLAGS] = .junk;
+                        c.s.flags_ovf_only = false;
+                    }
                 }
             }
         }
@@ -2688,7 +2770,12 @@ pub fn For(comptime Isa: type) type {
 
         fn branchTo(c: *Self, s: Step, stop: u32) Error!void {
             var d = try c.read(s.a);
-            if (s.flags_in) d |= try c.read(FLAGS);
+            if (s.flags_in) {
+                if (s.flags_need_all and c.s.flags_ovf_only) {
+                    return c.fail(.wrong_value, FLAGS, NONE, c.s.regs[FLAGS]);
+                }
+                d |= try c.read(FLAGS);
+            }
             if (s.kind == .cond) c.s.guard |= d;
             defer if (s.kind == .jump) {
                 c.s.live = false;
@@ -3246,9 +3333,9 @@ pub fn For(comptime Isa: type) type {
             if (c.fp_chain_val != NONE and c.fp_chain_pos != c.last) {
                 return c.fail(.result_not_in_home, NONE, c.fp_chain_pos, .junk);
             }
-            const overflow = ssa.overflow.group(c.in.f, c.first, c.last - 1) != null;
+            const overflow = c.overflowGroup();
             const flags = c.s.regs[FLAGS];
-            const compared = c.answers(overflow);
+            const compared = c.answers(overflow != null);
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
@@ -3257,13 +3344,13 @@ pub fn For(comptime Isa: type) type {
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
-                if (overflow) {
+                if (overflow) |ovf| {
                     // Both results depend on the same operands. The arithmetic
                     // writes its word and flags together. A boolean written
                     // after that may reuse any register, even the word's.
                     if (!compared or cell.tag != .temp) continue;
-                    const result = if (cell.val > flags.val) c.last - 1 else c.first;
-                    if (i != result) continue;
+                    const result: ?u32 = if (cell.val > flags.val) c.last - 1 else ovf.value;
+                    if (result == null or i != result.?) continue;
                 }
                 // Forwarded FP chains never certify intermediate values: only the final result is committed.
                 if (i < c.last - 1 and c.fp_chain_val != NONE) continue;
@@ -3289,6 +3376,16 @@ pub fn For(comptime Isa: type) type {
             if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) {
                 return c.fail(.operand_not_read, NONE, c.first, .junk);
             }
+        }
+
+        fn overflowGroup(c: *const Self) ?struct { value: ?u32 } {
+            const last = c.last - 1;
+            if (last <= c.first) return null;
+            if (ssa.overflow.group(c.in.f, c.first, last) != null) return .{ .value = c.first };
+            if (ssa.overflow.group32(c.in.f, c.first, last)) |g| return .{ .value = g.value };
+            if (ssa.overflow.mulGroup(c.in.f, c.first, last)) |g| return .{ .value = g.value };
+            if (ssa.overflow.unsignedAddSub(c.in.f, c.first, last)) |g| return .{ .value = g.value };
+            return null;
         }
 
         /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on
