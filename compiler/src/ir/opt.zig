@@ -33,6 +33,7 @@ pub const inlineSingle = @import("opt/inliner.zig").inlineSingle;
 pub const reach = @import("opt/reach.zig").run;
 pub const settle = @import("opt/settled.zig").run;
 pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
+pub const stackColoring = @import("opt/stack_coloring.zig").runModule;
 
 /// For measurements.
 pub const dropPads = @import("opt/cfg.zig").dropPads;

@@ -443,6 +443,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: 
         try ssa.Devirt.clearTagsCow(work_a, &view, input);
         view.devirt = .{};
         try opt.reach(a, &view, .all);
+        _ = try opt.stackColoring(a, &view, &.{}, true, null);
         return view;
     }
     try opt.reach(work_a, &view, .functions);

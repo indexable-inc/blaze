@@ -13,6 +13,7 @@ const inlineActive = @import("inliner.zig").inlineActive;
 const heap = std.heap;
 const mem = std.mem;
 const effects = @import("effects.zig");
+const stack_coloring = @import("stack_coloring.zig");
 /// Specialized functions and at most one shared byte comparison.
 pub const max_clones = @import("specialize.zig").max_clones + 1;
 const choices = @import("choices.zig");
@@ -249,13 +250,35 @@ pub fn finish(
 ) !void {
     _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, .{ .module = module }, trace);
     scratch.reset();
+    if (runs(.stack_coloring)) {
+        if (try stack_coloring.runFunc(allocator, func, module, &.{}, scratch.allocator())) {
+            if (trace) |t| try t.record(func, "stack_coloring");
+        }
+        scratch.reset();
+    }
 }
 
 /// Small code: one short round. The columns are borrowed.
 pub fn compactModule(allocator: Allocator, module: *Module, kept: ?Kept) !void {
     const lease = try ssa.jobs.lease(module.functions.items.len, 0);
     defer if (lease) |owned| owned.release();
-    _ = try each(.compact, allocator, module, null, if (lease) |owned| owned.pool else null, .{ .kept = kept });
+    const team = if (lease) |owned| owned.pool else null;
+    _ = try each(.compact, allocator, module, null, team, .{ .kept = kept });
+    if (runs(.stack_coloring)) {
+        var any_cand = false;
+        for (module.functions.items) |*f| {
+            if (stack_coloring.hasCandidates(f)) {
+                any_cand = true;
+                break;
+            }
+        }
+        if (any_cand) {
+            var arena = heap.ArenaAllocator.init(heap.smp_allocator);
+            defer arena.deinit();
+            const callees = try effects.infer(arena.allocator(), module);
+            _ = try stack_coloring.runModule(allocator, module, callees, true, team);
+        }
+    }
 }
 
 pub fn optimizeModule(allocator: Allocator, module: *Module) !OptStats {
@@ -520,6 +543,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             .effects_cache = &effects_cache,
             .effects_dirty = effects_dirty,
         }));
+    }
+    if (pending == null and runs(.stack_coloring)) {
+        const callees = try effects_cache.refresh(module, effects_dirty, team);
+        _ = try stack_coloring.runModule(allocator, module, callees, opts.borrowed, team);
     }
     return total;
 }

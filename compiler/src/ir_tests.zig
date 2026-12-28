@@ -49,6 +49,7 @@ comptime {
     _ = @import("ir/opt/slp.zig");
     _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/sroa.zig");
+    _ = @import("ir/opt/stack_coloring.zig");
     _ = @import("ir/opt/temporary.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
