@@ -43,6 +43,8 @@ pub const Status = enum(u8) {
     file_size = 79,
 };
 
+/// The first argument is these numbers in this order, as `Limits.textFor` in `mod.zig` writes them and `worker.c` reads
+/// them.
 pub const Limits = struct {
     cpu: u64,
     file: u64,
@@ -137,7 +139,6 @@ const host_machine: u16 = switch (builtin.cpu.arch) {
 pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
-    // The driver gives them in the order of the fields.
     var limits: Limits = undefined;
     var it = mem.splitScalar(u8, args[1], ',');
     inline for (comptime std.meta.fieldNames(Limits)) |name| {
@@ -977,11 +978,20 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     const job = try parse(
         a,
         &.{
-            "worker", "1,1,1,1,1,16,1,1", "/x/image",  "/ws/a", "/x/out",
+            "worker", "1,2,3,4,8,6,7,5",  "/x/image",  "/ws/a", "/x/out",
             "+exec",  "/ws/b/Cargo.toml", "/ws/b/src", "A=1",
         },
     );
-    try testing.expectEqual(@as(u64, 16), job.limits.processes);
+    try testing.expectEqual(Limits{
+        .cpu = 1,
+        .file = 2,
+        .wall = 3,
+        .all = 4,
+        .memory = 8,
+        .processes = 6,
+        .awaited_bytes = 7,
+        .spare_bytes = 5,
+    }, job.limits);
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
         for (job.known) |known| {
             if (mem.eql(u8, known, path)) break;
