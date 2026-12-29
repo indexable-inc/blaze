@@ -2505,20 +2505,30 @@ pub const Queue = struct {
     const Batch = struct {
         queue: *Queue,
         arenas: []heap.ArenaAllocator,
+        out: A = undefined,
         ids: []const usize = &.{},
         /// Instructions of each of `ids` so far.
         prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
-            // A stored body only needs its operands patched in the final copy.
-            if (p.queue.workOf(i).linked != null) return;
-            p.queue.out.module.functions.items[i] = p.queue.lower(
-                i,
-                p.arenas[worker.worker_id].allocator(),
-            ) catch |err| {
+            if (p.queue.workOf(i).linked) |l| {
+                p.queue.out.module.functions.items[i] = record.link(p.out, l.code.?, l.sites) catch |err| {
+                    p.queue.workOf(i).failure = err;
+                    return;
+                };
+                return;
+            }
+            const arena = &p.arenas[worker.worker_id];
+            defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            var f = p.queue.lower(i, arena.allocator()) catch |err| {
                 p.queue.workOf(i).failure = err;
                 return;
             };
+            retain(p.out, &f) catch |err| {
+                p.queue.workOf(i).failure = err;
+                return;
+            };
+            p.queue.out.module.functions.items[i] = f;
         }
 
         fn lowerOne(self: *const Batch, n: usize, worker: *work.WorkerCtx) void {
@@ -2745,17 +2755,16 @@ pub const Queue = struct {
             dest.* = values;
         }
         if (workers != null and n >= 2) {
-            const arenas = try self.a.alloc(heap.ArenaAllocator, workers.?.threadCount());
+            const thread_count = workers.?.threadCount();
+            const arenas = try self.a.alloc(heap.ArenaAllocator, thread_count);
             for (arenas) |*arena| arena.* = .init(general);
             defer for (arenas) |*arena| arena.deinit();
-            const batch: Batch = .{ .queue = self, .arenas = arenas };
+            var locked: @import("../../fast/sync.zig").LockedAllocator = .{ .child = self.a };
+            const batch: Batch = .{ .queue = self, .arenas = arenas, .out = locked.allocator() };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
-            for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
+            for (self.jobs.items, self.works.list.items) |job, mine| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (mine.failure) |err| return err;
-                if (mine.linked) |l| {
-                    func.* = try record.link(self.a, l.code.?, l.sites);
-                } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;

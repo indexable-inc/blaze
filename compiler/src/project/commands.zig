@@ -474,8 +474,8 @@ fn load(
         .library = opened.library,
         .settling = settling,
         .own = opened.own,
-        .judged = judged,
-        .program = if (settling != null) opened.program else null,
+        .judged = if (opened.program) |x| &x.own else judged,
+        .program = opened.program,
         .times = .{
             .read = built - start,
             .check = whole,
@@ -713,7 +713,7 @@ fn openQueries(
     if (all) |loaded_library| {
         above.kept = .{ .library = loaded_library, .published = cache.src_dir };
         // The image holds one plan, and a mixed one is checked as two.
-        if (how.from == .kept and !mixed) {
+        if ((how.from == .kept or how.from == .built) and !mixed) {
             if (settling) |s| {
                 const image = try a.create(ProgramImage);
                 image.* = .{ .key = s.record.key, .compared = s.compared, .witness = witness };
@@ -721,6 +721,7 @@ fn openQueries(
             }
         }
     }
+    errdefer if (above.program) |p| p.close();
     const reading = now();
     var opened_package = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer opened_package.release();
@@ -965,7 +966,7 @@ fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: 
     };
     defer if (l.library) |x| done(x, w, stays);
     // It lies above the library.
-    defer if (stays) if (l.program) |p| p.close();
+    defer if (l.program) |p| p.close();
     try report.diagnose(a, w, l.dir, l.name, l.report, rows, l.db);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
@@ -979,11 +980,16 @@ fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: 
             s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err|
                 try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
         }
-        if (l.program) |p| {
-            try w.flush();
-            var front = l.package.front;
-            p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err|
-                try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
+        if (l.settling != null) {
+            if (l.program) |p| {
+                try w.flush();
+                var front = l.package.front;
+                p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err|
+                    try w.print(
+                        "the next check reads the package again, because its image is not written: {t}\n",
+                        .{err},
+                    );
+            }
         }
     }
     try w.flush();
@@ -2650,6 +2656,7 @@ pub fn make(
         return .{ .status = try loadFailure(a, messages, build_options.rows, "built", build_options.dir, err) };
     };
     errdefer if (loaded_package.library) |x| done(x, messages, false);
+    defer if (loaded_package.program) |p| p.close();
     try report.diagnose(
         a,
         messages,
@@ -2699,6 +2706,27 @@ pub fn make(
             .plan = loaded_package.package.plan,
             .library = loaded_package.library,
         };
+    }
+    if (loaded_package.report.status() == 0) {
+        if (loaded_package.settling) |settlement| {
+            try settlement.record.noteSources(a, try loaded_package.package.made(a));
+            if (loaded_package.program) |p| {
+                var front = loaded_package.package.front;
+                p.keep(
+                    a,
+                    general,
+                    loaded_package.library.?,
+                    &front,
+                    loaded_package.db,
+                    &loaded_package.report,
+                    workers.threadCount(),
+                ) catch |err|
+                    try messages.print(
+                        "the next build reads the package again, because its image is not written: {t}\n",
+                        .{err},
+                    );
+            }
+        }
     }
     const clean = try cleanUnits(a, &loaded_package.package.plan, loaded_package.report.runs);
     var bins: ArrayList(usize) = .empty;
@@ -3069,11 +3097,17 @@ pub fn make(
         build_options.result == null)
     {
         if (loaded_package.settling) |settlement| {
-            settlement.record.keep(a, loaded_package.library.?.uses, settlement.witness, &.{}, .{
-                .made = made.items,
-                .started = started.items,
-                .modules = modules.items,
-            }) catch |err| try messages.print(
+            settlement.record.keep(
+                a,
+                loaded_package.library.?.uses,
+                settlement.witness,
+                try loaded_package.package.made(a),
+                .{
+                    .made = made.items,
+                    .started = started.items,
+                    .modules = modules.items,
+                },
+            ) catch |err| try messages.print(
                 "the next build makes all of this again, because its record is not written: {t}\n",
                 .{err},
             );

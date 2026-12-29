@@ -111,6 +111,17 @@ pub fn judge(
     if (own) |o| {
         if (o.edit) |edit| {
             std.debug.assert(also == null);
+            if (at) |place| {
+                const asked_keys = try plan.asked(a);
+                const below = if (db.base) |b| b.crates.unkept.len else 0;
+                const all = try keysBelow(a, plan, asked_keys, place, below, team);
+                const bodies: Bodies = try .open(a, io, place, db, plan, asked_keys, all, false);
+                var past: reuse.Past = .{ .key = bodies.place.key };
+                const found = try check.editedWith(a, backing, db, roots, team, edit, depth, &past);
+                o.past = past;
+                o.place = bodies.place;
+                return found;
+            }
             return check.edited(a, backing, db, roots, team, edit, depth);
         }
     }
@@ -267,6 +278,7 @@ fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
 /// `all` with the texts of what is not published, so with every line and column.
 fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
+    @memset(out, @splat(0));
     for (plan.units, plan.built, all, out, 0..) |unit, built, *key, *to, i| {
         var h = Blake3.init(.{});
         h.update("crate with its text 2");
@@ -316,18 +328,40 @@ pub fn keys(a: A, plan: *const session.Plan, at: At, team: Team) ![]const Key {
 }
 
 fn keysWith(a: A, plan: *const session.Plan, asked_keys: []const session.Key, at: At, team: Team) ![]const Key {
+    return keysBelow(a, plan, asked_keys, at, std.math.maxInt(usize), team);
+}
+
+fn keysBelow(
+    a: A,
+    plan: *const session.Plan,
+    asked_keys: []const session.Key,
+    at: At,
+    below: usize,
+    team: Team,
+) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
+    @memset(out, @splat(0));
     const Hashing = struct {
         built: []const ?*const Crate,
         contents: []const ?Key,
+        below: usize,
         out: []Key,
 
         fn one(s: @This(), _: usize, i: usize) void {
-            if (s.built[i]) |c| s.out[i] = (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
+            if (s.built[i]) |c| {
+                if (@backingInt(c.options.id) < s.below) {
+                    s.out[i] = (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
+                }
+            }
         }
     };
-    team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out }, Hashing.one);
+    team.each(
+        out.len,
+        Hashing{ .built = plan.built, .contents = at.contents, .below = below, .out = out },
+        Hashing.one,
+    );
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
+        if (built) |c| if (@backingInt(c.options.id) >= below) continue;
         var h = Blake3.init(.{});
         h.update("crate 4");
         h.update(&at.base);

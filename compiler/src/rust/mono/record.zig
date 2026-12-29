@@ -366,8 +366,12 @@ pub const Ahead = struct {
         const queue = h.queue;
         const own = queue.ts.global.own;
         for (h.threads, 0..) |*all, i| {
-            if (all[own] == null) {
-                all[own] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
+            // Any lower layer whose shared store is disabled (e.g., due to lang items or crate identity clashes)
+            // falls back to this program's own variant and `Kept` cache instead of serializing on the main thread.
+            for (0..own + 1) |layer| {
+                if (all[layer] == null) {
+                    all[layer] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
+                }
             }
         }
         var keys: ArrayList(T) = .empty;
@@ -396,7 +400,7 @@ pub const Ahead = struct {
             const key = w.keys[i];
             const source = &w.ahead.threads[worker.worker_id][ty.layerOf(key)].?;
             const queue = w.ahead.queue;
-            const kept = if (ty.layerOf(key) == queue.ts.global.own) queue.out.kept else null;
+            const kept = if (source.variant == &w.ahead.own) queue.out.kept else null;
             // The program meets the same reason when it makes this one.
             if (kept) |k| {
                 if (k.take(k.of, worker.worker_id, key) catch return) |x| {
