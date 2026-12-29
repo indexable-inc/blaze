@@ -244,7 +244,7 @@ fn each(head: S, case: Told, tail: S) !void {
     try t.expectEqualStrings(first.report, back.report);
 }
 
-// What a build script printed is in no key of the check. So each answer that follows from it has to be found again, and
+// What a build script printed is in no key of a body. So each answer that follows from it has to be found again, and
 // the others must not be asked again, here and in the crate above.
 test "rust.reuse what a build script prints costs the bodies that read it, and no wrong answer" {
     const t = testing;

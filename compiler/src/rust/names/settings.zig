@@ -1,7 +1,8 @@
 //! What a crate is given beside its text, in two parts. `Settings` is what the stages after its expansion read, and
 //! `reuse.zig` has all of it in the key of what it keeps. `Unkeyed` is what only the expansion reads, such as what a
-//! build script printed. All that it decided stands in the expanded crate, whose definitions are compared one by one:
-//! a script that prints another value changes what is made from that value, and nothing else.
+//! build script printed. All that it decided about one body stands in the expanded definitions, which are compared one
+//! by one: a script that prints another value changes what is made from that value, and nothing else. Not all of it is
+//! in a token, so the key of a verdict on a whole crate has `Unkeyed.hash` too.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
@@ -95,21 +96,8 @@ pub const Settings = struct {
         return s;
     }
 
-    /// By content, which is the same in the next run while no address is.
     pub fn hash(s: *const Settings, h: *std.crypto.hash.Blake3) void {
-        inline for (comptime meta.fieldNames(Settings)) |name| {
-            if (comptime !apart(name)) {
-                const x = @field(s, name);
-                // Where a limit is written only a report says.
-                std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
-            }
-        }
-    }
-
-    fn apart(comptime name: Str) bool {
-        @setEvalBranchQuota(10_000);
-        for (elsewhere) |x| if (mem.eql(u8, x, name)) return true;
-        return false;
+        hashed(s, h);
     }
 
     pub fn panics(s: *const Settings) error{InvalidCfg}!@import("../package/cfg.zig").Panic {
@@ -128,6 +116,16 @@ pub const Settings = struct {
 /// for the crates below the program. The test below names who may read it.
 pub const Unkeyed = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
+    /// Not in the key of a verdict either. A new field is in it until it has a reason to be here.
+    pub const elsewhere = .{
+        // What the expansion took from these is in its tokens, its faults or `Crate.unseen_digest`.
+        "source",   "env",       "outputs", "without",
+        // Only linking reads them, and no verdict is about that.
+        "links",    "link_dirs",
+        // They belong to this run.
+        "queue",   "unit",
+        "expander", "lane",
+    };
 
     source: Given("source"),
     queue: Given("queue") = null,
@@ -147,11 +145,37 @@ pub const Unkeyed = struct {
         inline for (comptime meta.fieldNames(Unkeyed)) |name| @field(u, name) = @field(o, name);
         return u;
     }
+
+    /// What decided about the expanded crate and stands in none of its tokens: `cfg` and `cfg_attr` leave the same ones
+    /// whatever they decide.
+    pub fn hash(u: *const Unkeyed, h: anytype) void {
+        hashed(u, h);
+    }
 };
 
+/// All of it but what is `elsewhere`, by content, which is the same in the next run while no address is.
+fn hashed(s: anytype, h: anytype) void {
+    const T = @TypeOf(s.*);
+    inline for (comptime meta.fieldNames(T)) |name| {
+        if (comptime !apart(T, name)) {
+            const x = @field(s, name);
+            // Where a limit is written only a report says.
+            std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
+        }
+    }
+}
+
+fn apart(comptime T: type, comptime name: Str) bool {
+    @setEvalBranchQuota(10_000);
+    for (T.elsewhere) |x| if (mem.eql(u8, x, name)) return true;
+    return false;
+}
+
 comptime {
+    for (.{ Settings, Unkeyed }) |T| for (T.elsewhere) |name| if (!@hasField(T, name))
+        @compileError("no such option: " ++ name);
     for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(Unkeyed, name))
-        @compileError("an option is in the key or it is not: " ++ name);
+        @compileError("an option is in the key of a body or it is not: " ++ name);
 }
 
 /// To read the crate again.
@@ -207,7 +231,7 @@ test "rust.names the key of the settings has their content and no address" {
     defer arena.deinit();
     var given: Settings = undefined;
     inline for (comptime meta.fieldNames(Settings)) |name| {
-        if (comptime !Settings.apart(name)) {
+        if (comptime !apart(Settings, name)) {
             @field(given, name) = switch (@FieldType(Settings, name)) {
                 bool => false,
                 u8 => 8,
@@ -223,7 +247,7 @@ test "rust.names the key of the settings has their content and no address" {
     }
     const digest = Other.digest(given);
     inline for (comptime meta.fieldNames(Settings)) |name| {
-        if (comptime !Settings.apart(name)) {
+        if (comptime !apart(Settings, name)) {
             errdefer std.debug.print("{s}\n", .{name});
             var next = given;
             @field(next, name) = try Other.copy(arena.allocator(), @field(given, name));

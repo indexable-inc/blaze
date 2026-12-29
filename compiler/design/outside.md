@@ -23,9 +23,10 @@ flag would have to be repeated by everybody who builds, and would be forgotten.
 
 ## Answers of build scripts
 
-A script's output reaches the code only through expansion: a `cfg` that keeps an item, the text of `env!`, an included
-file. After it, the text of each function says all. So a kept check depends on the expanded function and not on what the
-script printed. A script that prints another hash at each edit then costs the function that reads the hash, not the crate.
+A script's output reaches the code only through expansion: a `cfg` that keeps an item, the text of `env!`, an included file.
+After it, the text of each function says all that a check of that function needs. So a kept answer about one body depends on
+the expanded function and not on what the script printed. A script that prints another hash at each edit then costs the
+function that reads the hash, not the crate.
 
 There are three keys:
 
@@ -33,14 +34,15 @@ There are three keys:
 - The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked`, the crate after its macros, and the
   configuration, because `cfg` and `cfg_attr` leave the same tokens whatever they decide. It also names what is stored
   about the bodies of a crate below the program.
-- The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves that out.
-  `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it read is
-  equal.
+- The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script
+  printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
+  read is equal.
 
-The last is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the
-later stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest. A test names the few files that
-may read `unkeyed`: they expand, link, show the configuration to a person, or put it in the key of a verdict. A stage
-that needs one more value gets it in `Settings`, and then the key has it by itself.
+The last is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the later
+stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest, of which `Unkeyed.hash` gives the key of a
+verdict what no token shows. A test names the few files that may read `unkeyed`: they expand, link, show the configuration
+to a person, or put it in the key of a verdict. A stage that needs one more value gets it in `Settings`, and then the key
+has it by itself.
 
 What a macro decided and no token of the item says is in the facts as well: a symbol from `#[export_name = env!(..)]`,
 the text of `global_asm!`, and the attribute that a `cfg_attr` gave.

@@ -15,6 +15,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 const mem = std.mem;
+const Unit = @import("../rust/package/mod.zig").Unit;
 const debug = std.debug;
 const fs = std.fs;
 const heap = std.heap;
@@ -371,9 +372,6 @@ fn keysBelow(
         if (built) |c| {
             h.update(&asked_keys[i]);
             c.options.hash(&h);
-            // `cfg` and `cfg_attr` leave the same tokens whatever they decide. `plan.asked` leaves out what a script
-            // printed, for the bodies that do not read it.
-            std.hash.autoHashStrat(&h, c.unkeyed.cfg, .DeepRecursive);
             h.update(&.{ @intFromBool(c.quotes), @intFromBool(c.procedural) });
             const faults = c.faults();
             h.update(mem.asBytes(&@as(u64, faults.len)));
@@ -390,10 +388,12 @@ fn keysBelow(
     return out;
 }
 
-/// The crate after all macros, without its comments and spaces.
+/// The crate after all macros, without its comments and spaces, and what decided about it and stands in no token.
+/// `Plan.asked` leaves that out, for the bodies that do not read it.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
     h.put(&c.unseen_digest);
+    c.unkeyed.hash(&h);
     const has_inputs = c.builtins.inputs.count() != 0;
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
@@ -485,6 +485,9 @@ const Gathered = struct {
         g.len += bytes.len;
     }
 
+    /// As `std.hash` calls it.
+    pub const update = put;
+
     fn end(g: *Gathered) Key {
         g.h.update(g.held[0..g.len]);
         var out: Key = undefined;
@@ -545,8 +548,6 @@ test "rust.check a stored verdict is found again, and a damaged one is not" {
     }
 }
 
-const Unit = @import("../rust/package/mod.zig").Unit;
-
 /// For tests: a build script, and the library that is unit 1 of a plan where the script is unit 0.
 const script_unit: Unit = .{
     .package = .{ .dir = "dep", .name = "dep", .version = "1.0.0" },
@@ -570,6 +571,38 @@ const built_by_script: Unit = unit: {
     unit.root = "dep";
     unit.build_script = 0;
     break :unit unit;
+};
+
+/// For tests: what `judge` says of the crates that `plan` was made for.
+const Judged = struct {
+    keys: []const Key,
+    status: u8,
+    own: Own,
+    /// Bodies that no stored answer was found for.
+    checked: usize = 0,
+
+    fn of(a: A, at: At, plan: *session.Plan, read: anytype) !Judged {
+        const t = std.testing;
+        var front = try session.Session.init(a, &.{});
+        var roots: std.ArrayList(check.Root) = .empty;
+        while (try plan.next(&front, read)) |c| {
+            // An error of the expansion is in the key as it is, so it would hide what a test is about.
+            for (c.faults()) |f| debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
+            try t.expectEqual(0, c.faults().len);
+            try roots.append(a, .{ .crate = c });
+        }
+        var db = try front.queries(1);
+        const all = try keys(a, plan, at, .{});
+        var own: Own = .{};
+        const report = try judge(a, t.allocator, t.io, &db, roots.items, plan, at, &own, .{}, .flow, null, null);
+        var j: Judged = .{ .keys = all, .status = report.status(), .own = own };
+        if (own.past) |past| {
+            for (past.bodies) |d| {
+                if (db.crates.unkept[d.crate].column(d, .parent) != ids.Def.none) j.checked += 1;
+            }
+        }
+        return j;
+    }
 };
 
 test "rust.reuse a script that prints something else still finds what the last check left" {
@@ -618,40 +651,15 @@ test "rust.reuse a script that prints something else still finds what the last c
             .stdout = "",
             .stderr = "",
         }};
-        var front = try session.Session.init(a, &.{});
-        var roots: std.ArrayList(check.Root) = .empty;
-        while (try plan.next(&front, Fixture.read)) |c| try roots.append(a, .{ .crate = c });
-        var db = try front.queries(1);
         const plan_keys = try plan.keys(a);
-        var own: Own = .{};
-        const report = try judge(
-            a,
-            t.allocator,
-            t.io,
-            &db,
-            roots.items,
-            &plan,
-            at,
-            &own,
-            .{},
-            .flow,
-            null,
-            null,
-        );
-        try t.expectEqual(0, report.status());
-        var checked: usize = 0;
-        if (own.past) |past| {
-            for (past.bodies) |d| {
-                const c = db.crates.unkept[d.crate];
-                if (c.column(d, .parent) != ids.Def.none) checked += 1;
-            }
-        }
-        try t.expectEqual(case[1], checked);
+        const judged: Judged = try .of(a, at, &plan, Fixture.read);
+        try t.expectEqual(0, judged.status);
+        try t.expectEqual(case[1], judged.checked);
         if (last) |l| {
             try t.expectEqual(mem.eql(u8, case[0], "one") and n == 1, std.meta.eql(l.keys[1], plan_keys[1]));
-            try t.expectEqual(l.place, own.place.?);
+            try t.expectEqual(l.place, judged.own.place.?);
         }
-        last = .{ .keys = plan_keys, .place = own.place.? };
+        last = .{ .keys = plan_keys, .place = judged.own.place.? };
     }
 }
 
@@ -666,18 +674,13 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             return if (mem.endsWith(u8, file, "made.rs")) made else source;
         }
 
-        const Run = struct { key: Key, status: u8, known: bool };
-
         /// Checks the crate of `worktree` after its script printed `printed` and wrote `made`.
-        fn run(a: A, at: At, worktree: []const u8, printed: []const Directive) !Run {
-            const package: @FieldType(Unit, "package") = .{
-                .dir = worktree,
-                .workspace = worktree,
-                .name = "dep",
-                .version = "1.0.0",
-            };
+        fn run(a: A, at: At, worktree: []const u8, printed: []const Directive) !Judged {
             var units = [_]Unit{ script_unit, built_by_script };
-            for (&units) |*unit| unit.package = package;
+            for (&units) |*unit| {
+                unit.package.dir = worktree;
+                unit.package.workspace = worktree;
+            }
             units[1].root = try fs.path.join(a, &.{ worktree, "lib.rs" });
             var plan = try session.Plan.init(a, &units, &.{1});
             plan.printed = .{ .dir = worktree, .as = "" };
@@ -688,17 +691,7 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
                 .stdout = "",
                 .stderr = "",
             }};
-            var front = try session.Session.init(a, &.{});
-            const root: check.Root = .{ .crate = (try plan.next(&front, read)).? };
-            try t.expectEqual(null, try plan.next(&front, read));
-            // An error of the expansion is in the key as it is, so it would hide what this test is about.
-            for (root.crate.faults()) |f| debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
-            try t.expectEqual(0, root.crate.faults().len);
-            var db = try front.queries(1);
-            const all = try keys(a, &plan, at, .{});
-            var own: Own = .{};
-            const found = try judge(a, t.allocator, t.io, &db, &.{root}, &plan, at, &own, .{}, .flow, null, null);
-            return .{ .key = all[1], .status = found.status(), .known = own.past == null };
+            return .of(a, at, &plan, read);
         }
     };
     const head = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
@@ -772,11 +765,13 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             const worktree, const given, const status, const known = step;
             Fixture.made = given.made;
             const run = try Fixture.run(a, at, worktree, given.printed);
-            const same = mem.eql(u8, &run.key, &(first orelse run.key));
-            if (first == null) first = run.key;
-            if (run.status == status and run.known == known and same == (status == 0)) continue;
+            const key = run.keys[1];
+            const found = run.own.past == null;
+            const same = mem.eql(u8, &key, &(first orelse key));
+            if (first == null) first = key;
+            if (run.status == status and found == known and same == (status == 0)) continue;
             debug.print("{s}\nstep {d}: status {d}, known {}, the key of the first {}\n", .{
-                case.source, n, run.status, run.known, same,
+                case.source, n, run.status, found, same,
             });
             wrong += 1;
         }
@@ -820,7 +815,6 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     const Run = struct {
         fn go(
             alloc: A,
-            io: Io,
             store_at: At,
             worktree: []const u8,
             src: []const u8,
@@ -849,55 +843,29 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
             var plan = try session.Plan.init(alloc, &units, &.{0});
             plan.printed = .{ .dir = worktree, .as = "" };
             State.source = src;
-            var front = try session.Session.init(alloc, &.{});
-            var roots: std.ArrayList(check.Root) = .empty;
-            while (try plan.next(&front, State.read)) |c| try roots.append(alloc, .{ .crate = c });
-            var db = try front.queries(1);
-            const all_keys = try keys(alloc, &plan, store_at, .{});
-            var own: Own = .{};
-            const report = try judge(
-                alloc,
-                t.allocator,
-                io,
-                &db,
-                roots.items,
-                &plan,
-                store_at,
-                &own,
-                .{},
-                .flow,
-                null,
-                null,
-            );
-            try t.expectEqual(0, report.status());
-            var checked: usize = 0;
-            if (own.past) |past| {
-                for (past.bodies) |d| {
-                    const c = db.crates.unkept[d.crate];
-                    if (c.column(d, .parent) != ids.Def.none) checked += 1;
-                }
-            }
-            return .{ .checked = checked, .place = own.place.?, .key = all_keys[0] };
+            const judged: Judged = try .of(alloc, store_at, &plan, State.read);
+            try t.expectEqual(0, judged.status);
+            return .{ .checked = judged.checked, .place = judged.own.place.?, .key = judged.keys[0] };
         }
     };
 
     // Identical crate across two worktrees: WT-A checks 3 bodies, WT-B hits checked-crates-1 (0 bodies).
-    const wt_a = try Run.go(a, t.io, at, "/tmp/wt-a", common);
-    const wt_b = try Run.go(a, t.io, at, "/tmp/wt-b", common);
+    const wt_a = try Run.go(a, at, "/tmp/wt-a", common);
+    const wt_b = try Run.go(a, at, "/tmp/wt-b", common);
     try t.expectEqual(3, wt_a.checked);
     try t.expectEqual(0, wt_b.checked);
     try t.expectEqual(wt_a.place, wt_b.place);
     try t.expectEqual(wt_a.key, wt_b.key);
 
     // A 1-line edit in WT-B misses checked-crates-1 and reuses untouched bodies via WT-A's checked-bodies-1.
-    const wt_b_edit = try Run.go(a, t.io, at, "/tmp/wt-b", edited);
+    const wt_b_edit = try Run.go(a, at, "/tmp/wt-b", edited);
     try t.expectEqual(1, wt_b_edit.checked);
     try t.expectEqual(wt_a.place, wt_b_edit.place);
     try t.expect(!mem.eql(u8, &wt_a.key, &wt_b_edit.key));
 
     // Expanding env!("CARGO_MANIFEST_DIR") produces distinct keys across worktrees and re-checks only that body.
-    const dir_a = try Run.go(a, t.io, at, "/tmp/wt-a", with_dir);
-    const dir_b = try Run.go(a, t.io, at, "/tmp/wt-b", with_dir);
+    const dir_a = try Run.go(a, at, "/tmp/wt-a", with_dir);
+    const dir_b = try Run.go(a, at, "/tmp/wt-b", with_dir);
     try t.expectEqual(wt_a.place, dir_a.place);
     try t.expectEqual(dir_a.place, dir_b.place);
     try t.expect(!mem.eql(u8, &dir_a.key, &dir_b.key));

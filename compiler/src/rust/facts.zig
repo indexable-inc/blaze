@@ -929,7 +929,7 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
 }
 
 // The text is the same here, and only what a build script printed is not. All that an answer can read of that is in
-// these digests, because no key of a check has it.
+// these digests, because no key of a body has it.
 test "rust.facts another environment or configuration changes the parts that it made and nothing else" {
     const t = std.testing;
     const macros =

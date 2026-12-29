@@ -485,8 +485,7 @@ pub const Plan = struct {
     }
 
     /// By unit: its sources by their path, its configuration, what its script printed and the same of all that it
-    /// depends on. Equal keys build equal crates, so who keeps an expanded crate, or an answer about all of one, needs
-    /// these.
+    /// depends on. Equal keys build equal crates, so who keeps an expanded crate needs these.
     pub fn keys(p: *const Plan, a: A) ![]const Key {
         return p.digests(a, .exact);
     }
