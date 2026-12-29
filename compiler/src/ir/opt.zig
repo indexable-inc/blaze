@@ -54,7 +54,9 @@ pub const writeLoops = @import("opt/loop_text.zig").write;
 pub const inferEffects = @import("opt/effects.zig").infer;
 pub const mapModule = cpu_loops.mapModule;
 pub const BitCount = @import("opt/bit_count.zig");
+pub const Facts = @import("opt/rules.zig").Facts;
 pub const Rewrite = @import("opt/rewrite.zig");
+pub const vector_rules = @import("opt/vector_rules.zig");
 /// Which bits of a word anything reads.
 pub const wanted = @import("opt/wanted.zig");
 
