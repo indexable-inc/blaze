@@ -74,14 +74,17 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .refs = refs,
         .frame = made.frame,
         .text = made.text,
-        .touches = declared(&x),
+        .touches = if (x.declaredPure()) .declared_pure else .unknown,
     };
     try invoke(queue, r, block, machine, inputs, in, out, depth);
 }
 
-/// The code of a block in a definition, where nobody knows how large the operands are: what an instance has, without
-/// the moves around it. Null where the text needs a value or a target that nobody knows here.
-pub fn open(a: Allocator, q: anytype, ts: ty.Types, target: ssa.convention.Target, x: *const g.Asm) !?ssa.Machine {
+/// What the text of a block alone says: its code, and whether that names a function or a static.
+pub const Text = struct { code: []const u8, names: bool };
+
+/// The text of a block in a definition, where nobody knows how large the operands are. Null where it needs a value or
+/// a target that nobody knows here.
+pub fn open(a: Allocator, q: anytype, ts: ty.Types, target: ssa.convention.Target, x: *const g.Asm) !?Text {
     const operands = try a.alloc(maker.Operand, x.operands.len);
     for (x.operands, operands, 0..) |op, *to, i| to.* = switch (op) {
         .reg => |v| .{ .reg = .{
@@ -90,11 +93,7 @@ pub fn open(a: Allocator, q: anytype, ts: ty.Types, target: ssa.convention.Targe
             .written = v.written,
             .late = v.late,
         } },
-        .const_ => |k| if (k == .term and ts.tag(k.term) == .ct_int) known: {
-            const t = ts.get(k.term).ct_int.ty;
-            const n = try code.constants.bits(ts, null, .{ .ty = t, .value = .{ .term = k.term } });
-            break :known .{ .text = try digits(a, ts, t, n) };
-        } else return null,
+        .const_ => |k| .{ .text = try number(a, q, ts, k) orelse return null },
         .sym => .{ .symbol = @intCast(i) },
         .label => |n| .{ .label = n },
     };
@@ -106,20 +105,17 @@ pub fn open(a: Allocator, q: anytype, ts: ty.Types, target: ssa.convention.Targe
         .att = x.options.att_syntax,
         .exit = if (for (x.operands) |op| (if (op == .label) break true) else false) 0 else null,
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
-    const refs = try a.alloc(ssa.Machine.Ref, o.refs.items.len);
-    // Only how many there are says something here.
-    for (refs, o.refs.items) |*to, ref| to.* = .{ .at = ref.at, .register = 0, .kind = .{ .external = ref.symbol } };
-    return .{
-        .code = o.bytes.items,
-        .refs = refs,
-        .frame = made.frame,
-        .text = made.text,
-        .touches = declared(x),
-    };
+    return .{ .code = o.bytes.items[made.text[0]..made.text[1]], .names = o.refs.items.len != 0 };
 }
 
-fn declared(x: *const g.Asm) @FieldType(ssa.Machine, "touches") {
-    return if (x.declaredPure()) .declared_pure else .unknown;
+/// The digits of a `const` operand that names no parameter. Null for any other, which only an instance knows.
+fn number(a: Allocator, q: anytype, ts: ty.Types, k: @FieldType(g.Asm.Operand, "const_")) !?[]const u8 {
+    if (k == .term) return null;
+    const answer = @import("../types/solve/constant.zig").written(q, k.item.def) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    if (answer != .value or ts.tag(answer.value) != .ct_int) return null;
+    const value: g.Constant = .{ .ty = ts.get(answer.value).ct_int.ty, .value = .{ .term = answer.value } };
+    return try digits(a, ts, value.ty, try code.constants.bits(ts, null, value));
 }
 
 fn template(a: Allocator, q: anytype, x: *const g.Asm) ![]maker.Piece {

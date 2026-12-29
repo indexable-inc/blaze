@@ -37,10 +37,11 @@ The same list accepts `panic`, `alloc`, `block`, `diverge`, `io`, `suspend`,
 `positions`, `unbounded` and `state`. A broken limit reports its source
 and the shortest path to the operation.
 
-Inline assembly counts as anything, unless its instructions only ask the
-processor. Those have `state`. Where the instructions do not tell, the author
-can: with `options(pure, nomem)` the outputs come from the inputs alone, and
-the block has no effect. That word is not taken for a block that names a
+Inline assembly counts as anything, unless its instructions tell more. Those
+that only move registers have no effect, and those that ask the processor too
+have `state`. Where the instructions do not tell, the author can: with
+`options(pure, nomem)` the outputs come from the inputs alone, and the block
+has no effect. That word is not taken for a block that names a
 function or a static, in its text or as `sym`, nor for one that may unwind. A
 question about what a program may reach still names a block that has only the
 word of its author, since nobody checks it.

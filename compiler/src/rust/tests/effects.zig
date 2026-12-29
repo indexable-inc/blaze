@@ -568,7 +568,7 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
 }
 
 test "rust.ext_effects assembly does what its bytes say, then what its author says, and else anything" {
-    const Does = enum { asks, declared, anything };
+    const Does = enum { moves, asks, declared, anything };
     const outside = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} " ++
         "global_asm!(\".globl outside\", \"outside:\", \"syscall\", \"ret\"); #[unsafe(no_mangle)] extern \"C\" fn named()->u32 { unsafe {leaf()}; 3 } ";
     const cases = [_]struct { S, Does }{
@@ -581,6 +581,8 @@ test "rust.ext_effects assembly does what its bytes say, then what its author sa
         .{ "asm!(\"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
         .{ "asm!(\"cpuid\", \"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
         .{ "asm!(\"rdtsc\", out(\"eax\") x, out(\"edx\") _);", .anything },
+        .{ "asm!(\"shl {0:e}, 3\", inout(reg) 39u32 => x, options(pure, nomem, nostack));", .moves },
+        .{ "asm!(\"mov {0:e}, {1:e}\", out(reg) x, in(reg) 39u32);", .moves },
         // The bytes decide, not the words of the text.
         .{ "asm!(\".byte 0x0f, 0x01, 0xd0\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", .asks },
         .{ "asm!(\".byte 0x0f, 0x05\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
@@ -596,6 +598,20 @@ test "rust.ext_effects assembly does what its bytes say, then what its author sa
         },
         .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(nomem, nostack));", .anything },
         .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, readonly, nostack));", .anything },
+        // A number that names no parameter is known in the definition too.
+        .{ "asm!(\"add {0:e}, {1}\", inout(reg) 39u32 => x, const 4, options(pure, nomem, nostack));", .declared },
+        .{
+            "asm!(\"add {0:e}, {1}\", inout(reg) 39u32 => x, const LAST - 5, options(pure, nomem, nostack));",
+            .declared,
+        },
+        .{
+            "asm!(\".byte 0x0f, 0x01, {n}\", n = const LAST, out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);",
+            .asks,
+        },
+        .{
+            "asm!(\".byte 0x0f, {n}\", n = const 5u32, inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);",
+            .anything,
+        },
         // What it names can do more than its own text.
         .{ "asm!(\"call {g}\", g = sym named, out(\"eax\") x, options(pure, nomem));", .anything },
         .{ "asm!(\"call named\", out(\"eax\") x, options(pure, nomem));", .anything },
@@ -626,6 +642,8 @@ test "rust.ext_effects assembly does what its bytes say, then what its author sa
                     errdefer debug.print("{s} {s} {s}\n", .{ shape[0], case[0], out.fault orelse "" });
                     const result = rust.compile.single(a, try mem.concat(a, u8, &.{
                         closures,
+                        // The last byte of `xgetbv`.
+                        "const LAST: u32 = 208; ",
                         // An exported function is part of every program, and so is what it calls.
                         if (names) outside else "",
                         "#[blaze::limit(",
@@ -642,7 +660,7 @@ test "rust.ext_effects assembly does what its bytes say, then what its author sa
                     }), null, &out);
                     const refused = switch (case[1]) {
                         .asks => mem.eql(u8, effect, "state"),
-                        .declared => false,
+                        .moves, .declared => false,
                         .anything => true,
                     };
                     if (refused) {
@@ -665,25 +683,29 @@ test "rust.ext_effects assembly does what its bytes say, then what its author sa
 
 test "rust.ext_effects assembly with a number that only the instance knows counts as anything in the definition" {
     // `xgetbv`, and with another number `syscall`.
-    for ([_]S{ "", ", options(pure, nomem, nostack)" }) |options| {
-        for ([_]S{ "io", "state" }) |effect| {
-            var arena = heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-            var out: mono.Product = .{ .target = .sysv, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
-            const result = rust.compile.single(a, try mem.concat(a, u8, &.{
-                closures,
-                "#[blaze::limit(",
-                effect,
-                ")] fn f<G:Fn()->u32,const N:u32>(g:G)->u32 { let x: u32; unsafe { asm!(\".byte 0x0f, 0x01, {n}\", n = const N, out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _",
-                options,
-                "); } g() ^ x } ",
-                entry,
-                "{ f::<_,208>(|| unsafe {leaf()}) as i32 }",
-            }), null, &out);
-            try testing.expectError(error.EffectViolation, result);
-            const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", effect, " in f" });
-            try testing.expect(mem.startsWith(u8, out.fault.?, fault));
+    for ([_]S{ "N", "{ N + 1 - 1 }" }) |number| {
+        for ([_]S{ "", ", options(pure, nomem, nostack)" }) |options| {
+            for ([_]S{ "io", "state" }) |effect| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                var out: mono.Product = .{ .target = .sysv, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
+                const result = rust.compile.single(a, try mem.concat(a, u8, &.{
+                    closures,
+                    "#[blaze::limit(",
+                    effect,
+                    ")] fn f<G:Fn()->u32,const N:u32>(g:G)->u32 { let x: u32; unsafe { asm!(\".byte 0x0f, 0x01, {n}\", n = const ",
+                    number,
+                    ", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _",
+                    options,
+                    "); } g() ^ x } ",
+                    entry,
+                    "{ f::<_,208>(|| unsafe {leaf()}) as i32 }",
+                }), null, &out);
+                try testing.expectError(error.EffectViolation, result);
+                const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", effect, " in f" });
+                try testing.expect(mem.startsWith(u8, out.fault.?, fault));
+            }
         }
     }
 }

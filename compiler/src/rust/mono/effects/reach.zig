@@ -1002,12 +1002,10 @@ const One = struct {
         fn assembly(c: Calls, x: *const g.Asm) !void {
             const o = c.one;
             const target = o.e.target orelse return o.unknown();
-            const machine = try @import("../assembly.zig").open(o.a, o.e.q, o.e.ts, target, x) orelse
-                return o.unknown();
-            switch (mono.does(target, &machine)) {
-                .nothing, .unchecked => {},
-                .state => o.own.bits |= row.bit(.state),
-                .storage => o.own.bits |= row.bit(.state) | row.bit(.alloc),
+            const text = try @import("../assembly.zig").open(o.a, o.e.q, o.e.ts, target, x) orelse return o.unknown();
+            switch (mono.written(target, text, x.declaredPure())) {
+                .row => |bits| o.own.bits |= bits,
+                .unchecked => {},
                 .unknown => o.unknown(),
             }
         }

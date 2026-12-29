@@ -16,6 +16,7 @@ const dispatch = @import("../dispatch.zig");
 const ssa = @import("../../../ir/ssa/mod.zig");
 const Machine = ssa.Machine;
 const Target = ssa.convention.Target;
+const processor = @import("../../../codegen/x86_64/processor.zig");
 const ArrayList = std.ArrayList;
 const Sink = struct {
     q: @FieldType(Certain, "q"),
@@ -405,30 +406,31 @@ pub fn allocator(q: anytype, d: Def) bool {
         attrs.contains(.rustc_allocator_zeroed);
 }
 
-/// What a function of machine code does. `unchecked`: nothing, as its author says.
-pub const Does = enum { nothing, state, storage, unchecked, unknown };
+/// What machine code does. `unchecked`: nothing, as its author says.
+pub const Does = union(enum) { row: row.Row, unchecked, unknown };
 
-/// The code itself comes before the word of its author. What the processor says of itself is not in the arguments, but
-/// it is no io. A function that the code names has effects of its own.
-pub fn does(target: ?Target, machine: *const Machine) Does {
+fn does(target: ?Target, machine: *const Machine) Does {
     return switch (machine.touches) {
-        .registers => .nothing,
-        .state => .state,
-        .storage => .storage,
-        .unknown, .declared_pure => if (asksProcessor(target, machine))
-            .state
-        else if (machine.touches == .declared_pure and machine.refs.len == 0)
-            .unchecked
-        else
-            .unknown,
+        .registers => .{ .row = 0 },
+        .state => .{ .row = row.bit(.state) },
+        .storage => .{ .row = row.bit(.state) | row.bit(.alloc) },
+        // What the compiler puts around the text only moves the operands.
+        .unknown, .declared_pure => written(target, .{
+            .code = machine.code[machine.text[0]..machine.text[1]],
+            .names = machine.refs.len != 0,
+        }, machine.touches == .declared_pure),
     };
 }
 
-/// Whether the text of a block only reads the processor. What the compiler puts around it only moves the operands.
-fn asksProcessor(target: ?Target, machine: *const Machine) bool {
-    if (target != .sysv and target != .win64) return false;
-    return machine.refs.len == 0 and
-        @import("../../../codegen/x86_64/processor.zig").asks(machine.code[machine.text[0]..machine.text[1]]);
+/// What a block of assembly does. Its code comes before the word of its author. What the processor says of itself is
+/// not in the arguments, but it is no io. A function that the text names has effects of its own.
+pub fn written(target: ?Target, text: @import("../assembly.zig").Text, declared_pure: bool) Does {
+    if (text.names) return .unknown;
+    if (target == .sysv or target == .win64) if (processor.reads(text.code)) |what| return .{ .row = switch (what) {
+        .registers => 0,
+        .processor => row.bit(.state),
+    } };
+    return if (declared_pure) .unchecked else .unknown;
 }
 
 /// What the declaration of a function says, the same for each of its instances.
@@ -747,12 +749,7 @@ pub fn check(queue: anytype) !void {
             }
         } else if (made.machine) |machine| {
             switch (does(queue.out.target, machine)) {
-                .nothing => {},
-                .state => sink.seed(.state),
-                .storage => {
-                    sink.seed(.state);
-                    sink.seed(.alloc);
-                },
+                .row => |bits_| sink.bits |= bits_,
                 .unchecked => unchecked = true,
                 .unknown => sink.unknown(),
             }
