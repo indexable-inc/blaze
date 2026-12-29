@@ -144,6 +144,14 @@ fn run(
     // Cache small shift/constant hoisted ids for O(1) lookup.
     var small_const_ids: [64]ValueId = @splat(NONE);
 
+    const def_block = if (release) try scratch.alloc(BlockId, orig_n) else &[_]BlockId{};
+    if (release) {
+        @memset(def_block, NONE);
+        for (func.blocks.items, 0..) |blk, b| {
+            @memset(def_block[blk.inst_start..blk.inst_end], @intCast(b));
+        }
+    }
+
     var log: explain.Scalar = if (tracing) .{ .a = trace.arena.allocator() } else undefined;
     const scalar: Scalar(release, tracing) = .{
         .log = if (tracing) &log else {},
@@ -156,7 +164,14 @@ fn run(
         .uses = &uses,
         .stats = &stats,
         .gvn = if (release)
-            .{ .slots = gvn_slots, .undo = &undo_slots, .is_bool = is_bool, .small = &small_const_ids }
+            .{
+                .slots = gvn_slots,
+                .undo = &undo_slots,
+                .is_bool = is_bool,
+                .small = &small_const_ids,
+                .dom = dom,
+                .def_block = def_block,
+            }
         else {},
     };
     const canonical: []const ValueId = scalar.canonical;
