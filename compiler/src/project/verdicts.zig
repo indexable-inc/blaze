@@ -71,8 +71,9 @@ pub const Verdicts = struct {
 };
 
 /// Where the verdicts lie, and the key of the library that the crates were checked on.
-/// `contents` has, by unit, `publishedContent` of the crates which come from an image: hashing a crate costs as much as
-/// reading it. Without that, a published crate counts as one that can change.
+/// `contents` has, by unit, `publishedContent` of the published crates that `Dependencies` gave, whether or not their
+/// image could be written: hashing a crate costs as much as reading it. Without that, a published crate counts as one
+/// that can change.
 pub const At = struct {
     home: []const u8,
     base: Key,
@@ -278,27 +279,17 @@ fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
     return out;
 }
 
-/// `all` with the texts of what is not published, so with every line and column.
+/// `all`, and for what is not published the names and lines of its files, so every line and column.
 fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
     @memset(out, @splat(0));
     for (plan.units, plan.built, all, out, 0..) |unit, built, *key, *to, i| {
-        var h = Blake3.init(.{});
+        var h: Gathered = .{};
         h.update("crate with its text 3");
         h.update(key);
-        if (built) |c| {
-            if (!at.published(i)) {
-                for (c.sources(), 0..) |_, buffer| {
-                    const x = c.texts.getPtr(@fromBackingInt(@intCast(buffer))) orelse continue;
-                    const bytes = x.bytes orelse return error.CrateFromImage;
-                    names.Printed.hash(c.options.printed, x.file, &h);
-                    h.update(mem.asBytes(&@as(u64, bytes.len)));
-                    h.update(bytes);
-                }
-            }
-        }
+        if (built) |c| if (!at.published(i)) c.hashFiles(true, &h);
         for (unit.dependencies) |dep| h.update(&out[dep.unit]);
-        h.final(to);
+        to.* = h.end();
     }
     return out;
 }

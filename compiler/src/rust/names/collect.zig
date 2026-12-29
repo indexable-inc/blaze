@@ -1007,6 +1007,8 @@ const Walk = struct {
 
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
+        const next = c.buffers.items.len;
+        defer unused(c, next);
         const tag = c.ast(p.buffer).tag(p.node);
         const statement_call = w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
         if (ctx.macro_depth >= recursion.ofCrate(c)) {
@@ -1242,7 +1244,15 @@ pub fn expandBody(
         if (try c.macroPathRefused(p, n, d, false)) return;
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
+    const next = c.buffers.items.len;
+    defer unused(c, next);
     const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
         return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
+}
+
+/// `include!` gives its file to the buffer that its call is to make. If that was refused, the file is not the text of
+/// the call that makes buffer `next` later.
+fn unused(c: *Crate, next: usize) void {
+    if (c.buffers.items.len == next) _ = c.texts.remove(@fromBackingInt(@intCast(next)));
 }

@@ -52,6 +52,12 @@ const built_by_script: Unit = unit: {
     break :unit unit;
 };
 
+/// An error of the expansion is in the key as it is, so it would hide what a test is about.
+fn sound(c: *const names.Crate) !void {
+    for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+}
+
 /// What `judge` says of the crates that `plan` was made for.
 const Judged = struct {
     keys: []const Key,
@@ -65,9 +71,7 @@ const Judged = struct {
         var front = try session.Session.init(a, &.{});
         var roots: std.ArrayList(check.Root) = .empty;
         while (try plan.next(&front, read)) |c| {
-            // An error of the expansion is in the key as it is, so it would hide what a test is about.
-            for (c.faults()) |f| debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
-            try t.expectEqual(0, c.faults().len);
+            try sound(c);
             try roots.append(a, .{ .crate = c });
         }
         var db = try front.queries(1);
@@ -348,6 +352,62 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     try t.expectEqual(1, dir_b.checked);
 }
 
+test "rust.reuse a crate whose text has holes is judged again when a constant that reads its own line moves" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const State = struct {
+        threadlocal var source: []const u8 = "";
+        const below = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+            \\#[lang="copy"] pub trait Copy {} impl Copy for u32 {} impl Copy for &'static Location<'static> {}
+            \\#[lang="panic_location"] pub struct Location<'a> { filename: &'a str, line: u32, col: u32 }
+            \\#[rustc_intrinsic] pub const fn caller_location() -> &'static Location<'static>;
+            \\#[track_caller] pub const fn line() -> u32 { caller_location().line }
+            \\#[prelude_import] use crate::pre::rust_2024::*; pub mod pre { pub mod rust_2024 {} }
+            \\#[macro_export] #[rustc_diagnostic_item="format_macro"] macro_rules! format { ($($x:tt)*) => { 1 } }
+        ;
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            return if (mem.eql(u8, file, "app")) source else below;
+        }
+    };
+    // Right only on line 1.
+    const own = "pub const LINE: u32 = dep::line(); pub fn here() -> [u8; LINE as usize] { [0; 1] } " ++
+        "pub fn holes(n: u8) -> i32 { f\"a {n}\" }";
+    var app = library;
+    app.crate_name = "app";
+    app.root = "app";
+    app.edition = .blaze2027;
+    app.dependencies = &.{.{ .unit = 0, .extern_name = "dep" }};
+    // As a crate of the program, and as a published one, whose script can write other lines.
+    for ([_]bool{ false, true }, 1..) |published, base| {
+        for ([_]struct { []const u8, u8, bool }{
+            .{ own, 0, false },
+            .{ own, 0, true },
+            .{ "\n" ++ own, 1, false },
+            .{ own, 0, true },
+        }, 0..) |step, n| {
+            errdefer debug.print("published {} step {d}\n", .{ published, n });
+            State.source, const status, const known = step;
+            var at: At = .{ .home = home, .base = @splat(@intCast(base)) };
+            if (published) {
+                var front = try session.Session.init(a, &.{});
+                var plan = try session.Plan.init(a, &.{ library, app }, &.{1});
+                while (try plan.next(&front, State.read)) |_| {}
+                at.contents = try a.dupe(?Key, &.{ null, publishedContent(plan.built[1].?) });
+            }
+            var plan = try session.Plan.init(a, &.{ library, app }, &.{1});
+            const judged: Judged = try .of(a, at, &plan, State.read);
+            try t.expectEqual(status, judged.status);
+            try t.expectEqual(known, judged.own.past == null);
+        }
+    }
+}
+
 /// The crate of `worktree` after its macros.
 fn expanded(a: A, given: struct {
     read: @FieldType(names.Options, "read"),
@@ -370,8 +430,7 @@ fn expanded(a: A, given: struct {
             .{ .key = "MADE", .value = given.made },
         },
     });
-    for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
-    try std.testing.expectEqual(0, c.faults().len);
+    try sound(&c);
     return c;
 }
 
@@ -399,6 +458,44 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
     try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
 }
 
+test "rust.reuse verdict content has the text of a file that a builtin macro read" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        threadlocal var body: []const u8 = "";
+        threadlocal var text: []const u8 = "";
+
+        fn read(alloc: A, file: []const u8) ![]const u8 {
+            if (!mem.endsWith(u8, file, "lib.rs")) return text;
+            return mem.concat(alloc, u8, &.{
+                \\#![no_core]
+                \\#[rustc_builtin_macro] macro_rules! concat {()=>{}}
+                \\#[rustc_builtin_macro] macro_rules! include_str {()=>{}}
+                \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+                \\
+                ,
+                body,
+            });
+        }
+    };
+    for ([_][]const u8{
+        "pub fn f() { let _ = render!(include_str!(\"x\")); }",
+        "pub fn f() { let _ = concat!(include_str!(\"x\")); }",
+    }) |body| {
+        errdefer debug.print("{s}\n", .{body});
+        State.body = body;
+        var got: [2]Key = undefined;
+        for ([_][]const u8{ "one", "two" }, &got) |text, *out| {
+            State.text = text;
+            const c = try expanded(a, .{ .read = State.read });
+            out.* = content(&c);
+        }
+        try t.expect(!mem.eql(u8, &got[0], &got[1]));
+    }
+}
+
 test "rust.reuse the verdict of a published crate has the names and lines of the files that its script gave it" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -406,7 +503,7 @@ test "rust.reuse the verdict of a published crate has the names and lines of the
     const a = arena.allocator();
     const item = "pub fn f() {}";
     // All texts have as many bytes, lines and characters.
-    const Files = struct { made: []const u8 = "/*é */\n mod below;", below: []const u8 = "/*é */\n " ++ item };
+    const Files = struct { made: []const u8 = "/*é*/\n mod below; /*ab*/", below: []const u8 = "/*é */\n " ++ item };
     const State = struct {
         threadlocal var files: Files = .{};
 
@@ -434,9 +531,9 @@ test "rust.reuse the verdict of a published crate has the names and lines of the
         .{ .made = "/out/other.rs", .same = false },
         .{ .made = "/tmp/wt-a/src/other.rs", .same = false },
         // The line, the character of two bytes, or the first token starts at another byte.
-        .{ .files = .{ .made = "/*é */ \nmod below;" }, .same = false },
-        .{ .files = .{ .made = "/* é*/\n mod below;" }, .same = false },
-        .{ .files = .{ .made = "/*é */\nmod below; " }, .same = false },
+        .{ .files = .{ .made = "/*é*/ \nmod below; /*ab*/" }, .same = false },
+        .{ .files = .{ .made = "/*ab*/\n mod below; /*é*/" }, .same = false },
+        .{ .files = .{ .made = "/*é*/\nmod below;  /*ab*/" }, .same = false },
         .{ .files = .{ .below = "/*é */ \n" ++ item }, .same = false },
     }, 0..) |case, n| {
         errdefer debug.print("case {d}\n", .{n});

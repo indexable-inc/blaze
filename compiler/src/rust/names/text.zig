@@ -59,7 +59,7 @@ pub const Text = struct {
         };
     }
 
-    /// Hashes the line and column of each token, where `starts` has the first byte of each.
+    /// Hashes all that the line and column of each token are computed from. `starts` has the first byte of each.
     pub fn hashPlaces(t: *const Text, starts: *const Near, h: anytype) void {
         h.update(mem.asBytes(&[_]u64{ t.len, t.lines.len, t.rest.len, starts.len() }));
         h.update(mem.sliceAsBytes(t.lines));

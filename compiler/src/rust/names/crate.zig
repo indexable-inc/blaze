@@ -49,27 +49,34 @@ pub const Printed = struct {
     /// Empty leaves the path below `dir`.
     as: Str,
 
+    const Parts = struct {
+        as: Str = "",
+        path: Str,
+        /// `path` is below `dir`, and printed with `/` on every system. Any other path is printed as it is.
+        below: bool = false,
+    };
+
+    fn parts(printed: ?Printed, path: Str) Parts {
+        const p = printed orelse return .{ .path = path };
+        return .{ .as = p.as, .path = paths.below(p.dir, path) orelse return .{ .path = path }, .below = true };
+    }
+
     pub fn file(p: Printed, a: A, path: Str) !Str {
-        const below = paths.below(p.dir, path) orelse return path;
-        const rest = try paths.slashed(a, below);
-        if (p.as.len == 0) return rest;
+        const x = parts(p, path);
+        if (!x.below) return path;
+        const rest = try paths.slashed(a, x.path);
+        if (x.as.len == 0) return rest;
         defer a.free(rest);
-        return mem.concat(a, u8, &.{ p.as, "/", rest });
+        return mem.concat(a, u8, &.{ x.as, "/", rest });
     }
 
-    /// Hashes what `file` puts together, `as` and the path below `dir`, or the whole path where it does not lie there.
-    /// The separator is `/` on every system.
+    /// Hashes what `file` gives.
     pub fn hash(printed: ?Printed, path: Str, h: anytype) void {
-        const p = printed orelse return hashed(h, "", path);
-        const below = paths.below(p.dir, path) orelse return hashed(h, "", path);
-        hashed(h, p.as, below);
-    }
-
-    fn hashed(h: anytype, as: Str, path: Str) void {
-        h.update(mem.asBytes(&[_]u64{ as.len, path.len }));
-        h.update(as);
-        if (std.fs.path.sep == '/') return h.update(path);
-        for (path) |c| h.update(&.{if (c == std.fs.path.sep) '/' else c});
+        const x = parts(printed, path);
+        h.update(mem.asBytes(&[_]u64{ x.as.len, x.path.len }));
+        h.update(x.as);
+        if (!x.below or std.fs.path.sep == '/') return h.update(x.path);
+        for (x.path) |c| h.update(&.{if (c == std.fs.path.sep) '/' else c});
     }
 };
 
@@ -1995,6 +2002,47 @@ test "rust.names a path begins where the edition of the macro that wrote it says
                 return err;
             };
         }
+    }
+}
+
+test "rust.names a file that is included too deep is the text of no other call" {
+    const t = testing;
+    const fixture = struct {
+        threadlocal var after: Str = "";
+
+        fn read(a: A, file: Str) !Str {
+            if (!mem.eql(u8, file, "lib.rs")) return "include!(\"again.rs\");";
+            return mem.concat(a, u8, &.{
+                \\#![no_core] #![recursion_limit="4"]
+                \\#[rustc_builtin_macro] macro_rules! include {()=>{}}
+                \\macro_rules! item { () => { pub fn f() {} } }
+                \\include!("again.rs");
+                \\
+                ,
+                after,
+            });
+        }
+    };
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Str{ "", "item!();" }) |after| {
+        errdefer debug.print("after: {s}\n", .{after});
+        fixture.after = after;
+        const symbols = try a.create(Symbols);
+        try symbols.init(a);
+        const c = try build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "demo",
+            .file = "lib.rs",
+            .read = fixture.read,
+            .edition = .rust2024,
+        });
+        try t.expectEqual(1, c.faults().len);
+        try t.expectEqual(.recursion_limit, c.faults()[0].code);
+        var texts = c.texts.keyIterator();
+        while (texts.next()) |buffer| try t.expect(c.sources()[@backingInt(buffer.*)].tokens.starts != null);
     }
 }
 
