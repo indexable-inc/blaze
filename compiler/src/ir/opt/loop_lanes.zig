@@ -37,6 +37,7 @@ const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const assert = std.debug.assert;
 const math = std.math;
 const testing = std.testing;
+const mem = std.mem;
 const full = math.maxInt(u64);
 const sign = @as(u64, 1) << 63;
 
@@ -1035,7 +1036,7 @@ pub const Draft = struct {
             .cmp_eq => if (!e.stays) return try d.differs(l, r) else return keep(.exit),
             else => unreachable,
         };
-        if (!e.stays) std.mem.swap(Sum, &l, &r);
+        if (!e.stays) mem.swap(Sum, &l, &r);
         if (x.op == .cmp_lt or x.op == .cmp_le) {
             l.at +%= sign;
             r.at +%= sign;
@@ -1126,7 +1127,7 @@ pub const Draft = struct {
         if (d.down) {
             a = try d.immediate(.add, a, w.width);
             b = try d.immediate(.add, b, o.width);
-            std.mem.swap(Id, &a, &b);
+            mem.swap(Id, &a, &b);
         }
         const room_w = try d.divided(try d.binary(.sub, b, a), w.width);
         const room_o = try d.divided(try d.binary(.sub, a, b), o.width);
@@ -2189,3 +2190,87 @@ const Group = struct {
         return g.pairwise(.vand128, regs, try g.all(width, try d.every(0x7f, width)));
     }
 };
+
+test "loop_lanes vectorizes counted byte loop after diamond if-conversion and select folding" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { mask_fold, general_select };
+    for (std.enums.values(Mode)) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "diamond_vec_loop", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const join = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        const zero = try b.constU64(0);
+        try b.writeVar(0, entry, zero);
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const idx = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, idx, len), body, exit);
+        b.switchToBlock(body);
+        const byte = try b.load8(try b.gep(ptr, idx, 1), 0);
+        try b.branch(try b.cmp(.cmp_ult, byte, try b.constU64(128)), left, right);
+        b.switchToBlock(left);
+        try b.writeVar(2, left, try b.add(acc, byte));
+        try b.jump(join);
+        b.switchToBlock(right);
+        const alt = switch (mode) {
+            .mask_fold => try b.bitAnd(byte, try b.constU64(0x7f)),
+            .general_select => try b.bitXor(byte, try b.constU64(0x55)),
+        };
+        try b.writeVar(2, right, try b.add(acc, alt));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.writeVar(0, join, try b.add(idx, try b.constU64(1)));
+        try b.writeVar(1, join, try b.readVar(2, join));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        // Also verify full module optimization (settled post-inlining path) flattens and vectorizes the loop.
+        var mod_opt: ssa.Module = .{};
+        defer mod_opt.deinit(a);
+        const mod_fn_id = try mod_opt.addFunction(a, try m.functions.items[orig_id].clone(a));
+        _ = try @import("driver.zig").optimizeModule(a, &mod_opt);
+        const mod_f = &mod_opt.functions.items[mod_fn_id];
+        try ssa.validateFunc(a, mod_f, null);
+        for ([_]*const F{ f, mod_f }) |opt_f| {
+            const ops = opt_f.insts.items(.op);
+            try t.expect(mem.findScalar(ssa.Op, ops, .load128) != null);
+            try t.expect(mem.findScalar(ssa.Op, ops, .v128) != null);
+            if (mode == .mask_fold) {
+                try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, ops, .select));
+            }
+        }
+        var data: [100]u8 = undefined;
+        for (&data, 0..) |*slot, k| slot.* = @truncate(k * 37 + 13);
+        for ([_]usize{ 0, 1, 15, 16, 33, 64, 100 }) |n| {
+            var vm = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+            const ptr_val: ssa.Interp.Value = .{ .slot = try vm.allocate(@intCast(@max(n, 1)), 16) };
+            for (data[0..n], 0..) |bv, k| try vm.store(ptr_val, @intCast(k), 1, .{ .word = bv });
+            const args = [_]ssa.Interp.Value{ ptr_val, .{ .word = n } };
+            const want = try (try vm.call(orig_id, &args)).bits();
+            try t.expectEqual(want, try (try vm.call(opt_id, &args)).bits());
+            var vm_mod = ssa.Interp.init(a, &mod_opt, .{ .fuel = 100_000 });
+            const mod_ptr: ssa.Interp.Value = .{ .slot = try vm_mod.allocate(@intCast(@max(n, 1)), 16) };
+            for (data[0..n], 0..) |bv, k| try vm_mod.store(mod_ptr, @intCast(k), 1, .{ .word = bv });
+            try t.expectEqual(want, try (try vm_mod.call(mod_fn_id, &.{ mod_ptr, .{ .word = n } })).bits());
+        }
+    }
+}

@@ -1388,7 +1388,8 @@ pub fn compactAndDce(
         const id = worklist.pop().?;
         if (id >= orig_n) {
             const x = added[id - orig_n].inst;
-            if (x.op != .const_u64) for ([_]ValueId{ x.lhs, x.rhs }) |v| mark(live, &worklist, canonical, v);
+            var inputs = x.directOperands();
+            while (inputs.next()) |input| mark(live, &worklist, canonical, input.value);
             continue;
         }
         if (ops[id] == .load8 or
