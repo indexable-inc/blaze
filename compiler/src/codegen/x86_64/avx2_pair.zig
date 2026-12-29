@@ -2000,6 +2000,74 @@ fn foldQuadPicks(
     }
 }
 
+fn togetherScalar(f: *const Function, incoming: []const Id, before: []const Id, home: Id, p: Id) bool {
+    var shared = false;
+    for (before) |q| {
+        if (incoming[q] != home) continue;
+        for (f.phiArgsOf(q)) |x| {
+            for (f.phiArgsOf(p)) |y| {
+                if (x.block != y.block) continue;
+                if (x.value != y.value) return false;
+                shared = true;
+            }
+        }
+    }
+    return shared;
+}
+
+fn togetherPaired(an: *const Analyzer, wide_inc: []const Id, before: []const u32, home: Id, p_idx: u32) bool {
+    const p = an.pairs.items[p_idx];
+    var shared = false;
+    for (before) |q_idx| {
+        if (wide_inc[q_idx] != home) continue;
+        const q = an.pairs.items[q_idx];
+        for (an.f.phiArgsOf(q.lo), 0..) |x_lo, k| {
+            const y_lo = an.phiIncomingFor(p.lo, x_lo.block) orelse continue;
+            const y_hi = an.phiIncomingFor(p.hi, x_lo.block) orelse return false;
+            const x_hi = an.phiIncomingForHint(q.hi, x_lo.block, k) orelse return false;
+            if (an.peelCopy(x_lo.value) != an.peelCopy(y_lo) or
+                an.peelCopy(x_hi) != an.peelCopy(y_hi)) return false;
+            shared = true;
+        }
+    }
+    return shared;
+}
+
+fn togetherQuad(an: *const Analyzer, quad_inc: []const Id, before: []const u32, home: Id, q_idx: u32) bool {
+    const q = an.quads.items[q_idx];
+    const q_lo = an.pairs.items[q.lo];
+    const q_hi = an.pairs.items[q.hi];
+    var shared = false;
+    for (before) |r_idx| {
+        if (quad_inc[r_idx] != home) continue;
+        const r = an.quads.items[r_idx];
+        const r_lo = an.pairs.items[r.lo];
+        const r_hi = an.pairs.items[r.hi];
+        for (an.f.phiArgsOf(r_lo.lo), 0..) |x0, k| {
+            const y0 = an.phiIncomingFor(q_lo.lo, x0.block) orelse continue;
+            const y1 = an.phiIncomingFor(q_lo.hi, x0.block) orelse return false;
+            const y2 = an.phiIncomingFor(q_hi.lo, x0.block) orelse return false;
+            const y3 = an.phiIncomingFor(q_hi.hi, x0.block) orelse return false;
+            const x1 = an.phiIncomingForHint(r_lo.hi, x0.block, k) orelse return false;
+            const x2 = an.phiIncomingForHint(r_hi.lo, x0.block, k) orelse return false;
+            const x3 = an.phiIncomingForHint(r_hi.hi, x0.block, k) orelse return false;
+            if (an.peelCopy(x0.value) != an.peelCopy(y0) or
+                an.peelCopy(x1) != an.peelCopy(y1) or
+                an.peelCopy(x2) != an.peelCopy(y2) or
+                an.peelCopy(x3) != an.peelCopy(y3)) return false;
+            shared = true;
+        }
+    }
+    return shared;
+}
+
+fn edgeAlreadyWrote(out: *const Function, first: usize, dst: Id) bool {
+    for (out.insts.items(.op)[first..], out.insts.items(.lhs)[first..], out.insts.items(.rhs)[first..]) |op, l, r| {
+        if (op == .vector and r != 0 and out.call_args.items[l + r - 1] == dst) return true;
+    }
+    return false;
+}
+
 fn resolvePairIncoming256(b: *Builder, an: *const Analyzer, pair: Pair, pred: u32) !Id {
     const v_lo = an.phiIncomingFor(pair.lo, pred).?;
     const v_hi = an.phiIncomingFor(pair.hi, pred).?;
@@ -2099,7 +2167,6 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
     for (pairs, 0..) |p, idx| {
         if (!p.alive or an.isLiveQuadPair(@intCast(idx))) continue;
         if (p.kind != .store) b.wide_home[idx] = try b.reserve();
-        if (p.kind == .phi) b.wide_inc[idx] = try b.reserve();
         if (p.lhs.kind == .broadcast and b.bcast_home[p.lhs.ref] == NONE) {
             b.bcast_home[p.lhs.ref] = try b.reserve();
         }
@@ -2123,7 +2190,6 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
     for (quads, 0..) |q, idx| {
         if (!q.alive) continue;
         if (q.kind != .store) b.quad_home[idx] = try b.reserve();
-        if (q.kind == .phi) b.quad_inc[idx] = try b.reserve();
         try reserveQuadInput(&b, q.lhs);
         try reserveQuadInput(&b, q.rhs);
         if (q.kind == .phi) {
@@ -2237,17 +2303,30 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
 
             if (has_phis and at == body) {
                 if (n == 0) {
-                    for (unpaired_phis.items) |p| {
+                    for (unpaired_phis.items, 0..) |p, k| {
                         try b.bind(p, Builder.slot16);
-                        incoming16[p] = try b.fresh(Builder.slot16);
+                        const before = unpaired_phis.items[0..if (k < 256) k else 0];
+                        incoming16[p] = for (before[before.len -| 16..]) |q| {
+                            if (togetherScalar(source, incoming16, before, incoming16[q], p)) break incoming16[q];
+                        } else try b.fresh(Builder.slot16);
                     }
-                    for (paired_phis.items) |p_idx| {
+                    for (paired_phis.items, 0..) |p_idx, k| {
                         try b.bind(b.wide_home[p_idx], Builder.slot32);
-                        try b.bind(b.wide_inc[p_idx], Builder.slot32);
+                        const before = paired_phis.items[0..if (k < 256) k else 0];
+                        b.wide_inc[p_idx] = for (before[before.len -| 16..]) |q_idx| {
+                            if (togetherPaired(&an, b.wide_inc, before, b.wide_inc[q_idx], p_idx)) {
+                                break b.wide_inc[q_idx];
+                            }
+                        } else try b.fresh(Builder.slot32);
                     }
-                    for (quad_phis.items) |q_idx| {
+                    for (quad_phis.items, 0..) |q_idx, k| {
                         try b.bind(b.quad_home[q_idx], Builder.slot64);
-                        try b.bind(b.quad_inc[q_idx], Builder.slot64);
+                        const before = quad_phis.items[0..if (k < 256) k else 0];
+                        b.quad_inc[q_idx] = for (before[before.len -| 16..]) |r_idx| {
+                            if (togetherQuad(&an, b.quad_inc, before, b.quad_inc[r_idx], q_idx)) {
+                                break b.quad_inc[r_idx];
+                            }
+                        } else try b.fresh(Builder.slot64);
                     }
                 }
                 for (block.inst_start + 1..body) |p| {
@@ -2289,6 +2368,7 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                     },
                     else => .{ NONE, NONE },
                 };
+                const first = out.insts.len;
                 for (targets, 0..) |target, k| {
                     if (target == NONE or (k == 1 and target == targets[0])) continue;
                     var p = source.blocks.items[target].inst_start + 1;
@@ -2299,6 +2379,7 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                             if (b.isLiveQuadPair(sl.pair)) {
                                 const qs = qslot_of[sl.pair];
                                 if (sl.lane != 0 or qs.lane != 0) continue;
+                                if (edgeAlreadyWrote(out, first, b.quad_inc[qs.pair])) continue;
                                 const quad = quads[qs.pair];
                                 const in_lo = an.phiPairIncomingFor(quad.lo, @intCast(n), 0);
                                 const in_hi = an.phiPairIncomingFor(quad.hi, @intCast(n), 0);
@@ -2317,6 +2398,7 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                                 try b.vector(.vpair512, .void, &.{ h_lo, h_hi, b.quad_inc[qs.pair] });
                             } else {
                                 if (sl.lane != 0) continue;
+                                if (edgeAlreadyWrote(out, first, b.wide_inc[sl.pair])) continue;
                                 const pair = pairs[sl.pair];
                                 const v_lo = an.phiIncomingFor(pair.lo, @intCast(n)) orelse continue;
                                 const v_hi = an.phiIncomingFor(pair.hi, @intCast(n)) orelse continue;
@@ -2329,6 +2411,7 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                                 }
                             }
                         } else {
+                            if (edgeAlreadyWrote(out, first, incoming16[p])) continue;
                             for (source.phiArgsOf(p)) |inc| {
                                 if (inc.block != n) continue;
                                 const src_sl = slot_of[inc.value];
@@ -2654,6 +2737,7 @@ fn readExitWide(b: *Builder, n: ssa.BlockId, an: *const Analyzer, incoming16: []
     const loop = f.blocks.items[pred];
     const end = f.insts.get(loop.inst_end - 1);
     if (end.op != .branch or (end.rhs != pred and end.aux != pred)) return;
+    const first = b.out.insts.len;
     const ops = f.insts.items(.op);
     var p = loop.inst_start + 1;
     while (ops[p] == .phi) : (p += 1) {
@@ -2670,7 +2754,7 @@ fn readExitWide(b: *Builder, n: ssa.BlockId, an: *const Analyzer, incoming16: []
                 if (qm.kind != .quad) continue;
                 const back_quad = b.quads[qm.ref];
                 if (back_quad.kind == .phi or back_quad.block != pred) continue;
-                if (b.quad_home[qm.ref] != NONE) {
+                if (b.quad_home[qm.ref] != NONE and !edgeAlreadyWrote(&b.out, first, b.quad_home[qm.ref])) {
                     try b.vectorWide512(.vload128, .void, &.{ b.quad_inc[qs.pair], b.quad_home[qm.ref] });
                 }
             } else {
@@ -2682,7 +2766,7 @@ fn readExitWide(b: *Builder, n: ssa.BlockId, an: *const Analyzer, incoming16: []
                 if (m.kind != .pair or b.isLiveQuadPair(m.ref)) continue;
                 const back_pair = b.pairs[m.ref];
                 if (back_pair.kind == .phi or back_pair.block != pred) continue;
-                if (b.wide_home[m.ref] != NONE) {
+                if (b.wide_home[m.ref] != NONE and !edgeAlreadyWrote(&b.out, first, b.wide_home[m.ref])) {
                     try b.vectorWide(.vload128, .void, &.{ b.wide_inc[sl.pair], b.wide_home[m.ref] });
                 }
             }
@@ -2692,7 +2776,9 @@ fn readExitWide(b: *Builder, n: ssa.BlockId, an: *const Analyzer, incoming16: []
                 if (inc.value <= p or inc.value >= loop.inst_end or ops[inc.value] == .phi) continue;
                 const v_sl = b.slot_of[inc.value];
                 if (v_sl.pair != NONE and b.pairs[v_sl.pair].alive) continue;
-                try b.vector(.vload128, .void, &.{ incoming16[p], inc.value });
+                if (!edgeAlreadyWrote(&b.out, first, inc.value)) {
+                    try b.vector(.vload128, .void, &.{ incoming16[p], inc.value });
+                }
             }
         }
     }
@@ -5758,5 +5844,266 @@ test "x86 regalloc_check rejects corrupted 256-bit folded memory operands" {
         var img = try x86.compileModuleFor(a, &m_sb, .native, avx2_cpu);
         defer img.deinit(a);
         try testing.expect(sw.rejected_at_store);
+    }
+}
+
+test "x86 AVX2 and AVX-512 share incoming homes across skippable loop and exit phis without extra copies" {
+    const a = testing.allocator;
+    const host = @import("builtin");
+    const avx2_cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .fma = true };
+    const avx512_cpu: CpuFeatures = .{
+        .avx = true,
+        .avx2 = true,
+        .fma = true,
+        .avx512f = true,
+        .avx512bw = true,
+        .avx512dq = true,
+        .avx512vl = true,
+    };
+
+    // 1. Positive: skippable 2-lane AVX2/FMA (4x f32x4) loop where loop-header and exit phis share incoming values.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "skip_2lane_fma", &.{ .ptr, .ptr, .u64, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const n = try b.param(2);
+        const po = try b.param(3);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        for (1..5) |v| try b.declareVar(@intCast(v), .f32x4);
+        try b.writeVar(0, entry, try b.constU64(0));
+        for (1..5) |v| try b.writeVar(@intCast(v), entry, zero);
+        try b.branch(try b.cmp(.cmp_ult, try b.constU64(0), n), head, exit);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const base_a = try b.gep(pa, i, 64);
+        const base_b = try b.gep(pb, i, 64);
+        for (0..4) |k| {
+            const off: u32 = @intCast(k * 16);
+            const acc = try b.readVar(@intCast(k + 1), head);
+            const va = try b.load128(.f32x4, base_a, off);
+            const vb = try b.load128(.f32x4, base_b, off);
+            try b.writeVar(@intCast(k + 1), head, try b.vfma(.f32x4, va, vb, acc));
+        }
+        const next_i = try b.add(i, try b.constU64(1));
+        try b.writeVar(0, head, next_i);
+        try b.branch(try b.cmp(.cmp_ult, next_i, n), head, exit);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        for (0..4) |k| try b.store128(po, try b.readVar(@intCast(k + 1), exit), @intCast(k * 16));
+        try b.ret(NONE);
+        const id = try m.addFunction(a, try b.finish());
+
+        for ([_]struct { mode: x86.CodegenMode, cpu: CpuFeatures }{
+            .{ .mode = .native, .cpu = avx2_cpu },
+            .{ .mode = .native_windows, .cpu = avx2_cpu },
+            .{ .mode = .native, .cpu = avx512_cpu },
+        }) |cfg| {
+            var img = try x86.compileModuleFor(a, &m, cfg.mode, cfg.cpu);
+            defer img.deinit(a);
+            const code = img.functionBytes(id);
+            const stats = inspectAvx2(code);
+            try testing.expect(stats.vzeroupper_before_all_exits);
+            if (!cfg.cpu.avx512f) {
+                // Find the hot loop span (backward branch target..branch) and assert zero 256-bit `vmovdqa` copies
+                // inside it (without incoming-home sharing, each of the 2 YMM accumulators emits 2 copies/iter).
+                var loop_start: u32 = 0;
+                var loop_end: u32 = 0;
+                var pos: u32 = 0;
+                const isa = decode.Decoder{ .code = code };
+                while (pos < code.len) {
+                    const st = isa.decode(pos) orelse break;
+                    if ((st.kind == .cond or st.kind == .jump) and st.target >= 0 and st.target < pos) {
+                        loop_start = @intCast(st.target);
+                        loop_end = st.next;
+                        break;
+                    }
+                    pos = st.next;
+                }
+                try testing.expect(loop_end > loop_start);
+                var loop_ymm_copies: usize = 0;
+                pos = loop_start;
+                while (pos < loop_end) {
+                    const st = isa.decode(pos) orelse break;
+                    const ins = code[pos..st.next];
+                    if (ins.len >= 4 and ins[0] == 0xc5 and (ins[1] & 7) == 5 and
+                        (ins[2] == 0x6f or ins[2] == 0x7f) and ins[3] >= 0xc0)
+                    {
+                        loop_ymm_copies += 1;
+                    } else if (ins.len >= 5 and ins[0] == 0xc4 and (ins[1] & 0x1f) == 1 and
+                        (ins[2] & 7) == 5 and (ins[3] == 0x6f or ins[3] == 0x7f) and ins[4] >= 0xc0)
+                    {
+                        loop_ymm_copies += 1;
+                    }
+                    pos = st.next;
+                }
+                try testing.expectEqual(@as(usize, 0), loop_ymm_copies);
+            } else {
+                try testing.expect(stats.vex_l1_total + stats.evex_256_total >= 4);
+            }
+        }
+
+        if (comptime host.cpu.arch == .x86_64) {
+            const hcpu = CpuFeatures.native();
+            if (hcpu.avx2 and hcpu.fma) {
+                var img = try x86.compileModuleFor(a, &m, .native, avx2_cpu);
+                defer img.deinit(a);
+                var arena = try @import("../jit.zig").JitArena.load(a, &img);
+                defer arena.deinit();
+                const run_fn = try arena.getFn(
+                    *const fn ([*]const f32, [*]const f32, u64, [*]f32) callconv(.{ .x86_64_sysv = .{} }) void,
+                    id,
+                );
+                var va: [7 * 16]f32 = undefined;
+                var vb: [7 * 16]f32 = undefined;
+                for (0..va.len) |k| {
+                    va[k] = @as(f32, @floatFromInt(k + 1)) * 0.25;
+                    vb[k] = @as(f32, @floatFromInt(va.len - k)) * 0.125;
+                }
+                for ([_]u64{ 0, 1, 2, 7 }) |cnt| {
+                    var got: [16]f32 = @splat(-1.0);
+                    var want: [16]f32 = @splat(0.0);
+                    run_fn(&va, &vb, cnt, &got);
+                    for (0..cnt) |step| {
+                        for (0..16) |lane| {
+                            want[lane] = @mulAdd(f32, va[step * 16 + lane], vb[step * 16 + lane], want[lane]);
+                        }
+                    }
+                    for (0..16) |lane| try testing.expectEqual(want[lane], got[lane]);
+                }
+            }
+        }
+    }
+
+    // 1b. AVX-512 quad skippable loop (4x f32x4 vmul+vadd): shares quad_inc across loop & exit phis.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "skip_quad_dot", &.{ .ptr, .ptr, .u64, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const n = try b.param(2);
+        const po = try b.param(3);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        for (1..5) |v| try b.declareVar(@intCast(v), .f32x4);
+        try b.writeVar(0, entry, try b.constU64(0));
+        for (1..5) |v| try b.writeVar(@intCast(v), entry, zero);
+        try b.branch(try b.cmp(.cmp_ult, try b.constU64(0), n), head, exit);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const base_a = try b.gep(pa, i, 64);
+        const base_b = try b.gep(pb, i, 64);
+        for (0..4) |k| {
+            const off: u32 = @intCast(k * 16);
+            const acc = try b.readVar(@intCast(k + 1), head);
+            const va = try b.load128(.f32x4, base_a, off);
+            const vb = try b.load128(.f32x4, base_b, off);
+            const prod = try b.v128(.vmul_f32x4, va, vb);
+            try b.writeVar(@intCast(k + 1), head, try b.v128(.vadd_f32x4, acc, prod));
+        }
+        const next_i = try b.add(i, try b.constU64(1));
+        try b.writeVar(0, head, next_i);
+        try b.branch(try b.cmp(.cmp_ult, next_i, n), head, exit);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        for (0..4) |k| try b.store128(po, try b.readVar(@intCast(k + 1), exit), @intCast(k * 16));
+        try b.ret(NONE);
+        const id = try m.addFunction(a, try b.finish());
+        var img = try x86.compileModuleFor(a, &m, .native, avx512_cpu);
+        defer img.deinit(a);
+        const stats = inspectAvx2(img.functionBytes(id));
+        try testing.expect(stats.evex_512_total >= 4);
+        try testing.expect(stats.vzeroupper_before_all_exits);
+    }
+
+    // 2. Negative control: two paired phis disagreeing on a common predecessor must keep distinct incoming homes.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "disagree_paired_phis", &.{ .u64, .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const alt = try b.createBlock();
+        const join_a = try b.createBlock();
+        const join_b = try b.createBlock();
+        b.switchToBlock(entry);
+        const flag = try b.param(0);
+        const pa = try b.param(1);
+        const pb = try b.param(2);
+        const po = try b.param(3);
+        const a0 = try b.load128(.f32x4, pa, 0);
+        const a1 = try b.load128(.f32x4, pa, 16);
+        const b0 = try b.load128(.f32x4, pb, 0);
+        const b1 = try b.load128(.f32x4, pb, 16);
+        try b.declareVar(0, .f32x4);
+        try b.declareVar(1, .f32x4);
+        try b.declareVar(2, .f32x4);
+        try b.declareVar(3, .f32x4);
+        try b.writeVar(0, entry, a0);
+        try b.writeVar(1, entry, a1);
+        try b.writeVar(2, entry, b0);
+        try b.writeVar(3, entry, b1);
+        try b.branch(flag, join_a, alt);
+
+        b.switchToBlock(alt);
+        const s0 = try b.v128(.vadd_f32x4, a0, b0);
+        const s1 = try b.v128(.vadd_f32x4, a1, b1);
+        try b.writeVar(0, alt, s0);
+        try b.writeVar(1, alt, s1);
+        try b.writeVar(2, alt, s0);
+        try b.writeVar(3, alt, s1);
+        try b.branch(try b.cmp(.cmp_eq, flag, try b.constU64(0)), join_b, join_a);
+
+        b.switchToBlock(join_a);
+        try b.sealBlock(join_a);
+        try b.store128(po, try b.readVar(0, join_a), 0);
+        try b.store128(po, try b.readVar(1, join_a), 16);
+        try b.ret(NONE);
+
+        b.switchToBlock(join_b);
+        try b.sealBlock(join_b);
+        try b.store128(po, try b.readVar(2, join_b), 0);
+        try b.store128(po, try b.readVar(3, join_b), 16);
+        try b.ret(NONE);
+
+        const id = try m.addFunction(a, try b.finish());
+        var img = try x86.compileModuleFor(a, &m, .native, avx2_cpu);
+        defer img.deinit(a);
+        if (comptime host.cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2) {
+                var arena = try @import("../jit.zig").JitArena.load(a, &img);
+                defer arena.deinit();
+                const run_fn = try arena.getFn(
+                    *const fn (u64, [*]const f32, [*]const f32, [*]f32) callconv(.{ .x86_64_sysv = .{} }) void,
+                    id,
+                );
+                const va = [8]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+                const vb = [8]f32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+                var got: [8]f32 = @splat(0);
+                run_fn(1, &va, &vb, &got);
+                for (0..8) |k| try testing.expectEqual(va[k], got[k]);
+                run_fn(0, &va, &vb, &got);
+                for (0..8) |k| try testing.expectEqual(va[k] + vb[k], got[k]);
+            }
+        }
     }
 }
