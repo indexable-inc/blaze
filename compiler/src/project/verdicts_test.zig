@@ -346,36 +346,34 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     try t.expectEqual(1, dir_b.checked);
 }
 
-const Reader = *const fn (A, []const u8) anyerror![]const u8;
-
 /// The crate of `worktree` after its macros.
-fn expanded(a: A, worktree: []const u8, read: Reader) !names.Crate {
-    return expandedOn(a, null, worktree, read, .rust2024);
-}
-
-/// The same on a standard library, or without one.
-fn expandedOn(
-    a: A,
-    library_crate: ?*const names.Crate,
-    worktree: []const u8,
-    read: Reader,
-    edition: ids.Edition,
-) !names.Crate {
-    const symbols = if (library_crate) |lib| lib.options.symbols else made: {
+fn expanded(a: A, given: struct {
+    read: @FieldType(names.Options, "read"),
+    worktree: []const u8 = "/tmp/wt-a",
+    edition: ids.Edition = .rust2024,
+    /// The standard library that it is on, if any.
+    std: ?*const names.Crate = null,
+    /// `env!("MADE")`.
+    made: []const u8 = "",
+}) !names.Crate {
+    const symbols = if (given.std) |lib| lib.options.symbols else made: {
         const symbols = try a.create(names.Symbols);
         try symbols.init(a);
         break :made symbols;
     };
     const c = try names.build(a, .{
         .symbols = symbols,
-        .id = @fromBackingInt(@intFromBool(library_crate != null)),
-        .libraries = if (library_crate) |lib| &.{lib} else &.{},
+        .id = @fromBackingInt(@intFromBool(given.std != null)),
+        .libraries = if (given.std) |lib| &.{lib} else &.{},
         .name = "demo",
-        .file = try fs.path.join(a, &.{ worktree, "src", "lib.rs" }),
-        .printed = .{ .dir = worktree, .as = "" },
-        .read = read,
-        .edition = edition,
-        .env = &.{.{ .key = "CARGO_MANIFEST_DIR", .value = worktree }},
+        .file = try fs.path.join(a, &.{ given.worktree, "src", "lib.rs" }),
+        .printed = .{ .dir = given.worktree, .as = "" },
+        .read = given.read,
+        .edition = given.edition,
+        .env = &.{
+            .{ .key = "CARGO_MANIFEST_DIR", .value = given.worktree },
+            .{ .key = "MADE", .value = given.made },
+        },
     });
     for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
     try std.testing.expectEqual(0, c.faults().len);
@@ -399,45 +397,59 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
     };
     var digests: [2]Key = undefined;
     for ([_][]const u8{ "/tmp/wt-a", "/tmp/wt-b" }, &digests) |worktree, *out| {
-        const c = try expanded(a, worktree, State.read);
+        const c = try expanded(a, .{ .worktree = worktree, .read = State.read });
         try t.expectEqual(1, c.builtins.inputs.count());
         out.* = content(&c);
     }
     try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
 }
 
-test "rust.reuse verdict content has the lines of an included file, and none of a source file" {
+test "rust.reuse verdict content has the name and lines of a file that was made for the crate" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const item = "pub fn f() {}";
+    // All texts that a script can write have as many bytes.
+    const Files = struct {
+        root: []const u8 = "",
+        beside: []const u8 = "",
+        made: []const u8 = "/**/  mod below;",
+        below: []const u8 = "/**/  " ++ item,
+    };
     const State = struct {
-        threadlocal var before_source: []const u8 = "";
-        threadlocal var made: []const u8 = "";
+        threadlocal var files: Files = .{};
 
         fn read(alloc: A, file: []const u8) ![]const u8 {
-            if (mem.endsWith(u8, file, "made.rs")) return made;
-            return mem.concat(alloc, u8, &.{
-                before_source,
-                "#![no_core] #[rustc_builtin_macro] macro_rules! include {()=>{}} include!(\"made.rs\");",
+            if (mem.endsWith(u8, file, "lib.rs")) return mem.concat(alloc, u8, &.{
+                files.root,
+                \\#![no_core]
+                \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+                \\#[rustc_builtin_macro] macro_rules! include {()=>{}}
+                \\include!("beside.rs");
+                \\include!(env!("MADE"));
             });
+            if (mem.endsWith(u8, file, "beside.rs")) return files.beside;
+            if (mem.endsWith(u8, file, "made.rs")) return files.made;
+            if (mem.endsWith(u8, file, "below.rs")) return files.below;
+            return error.FileNotFound;
         }
     };
-    const item = "pub fn f() {}";
     var first: ?Key = null;
-    // All files that were made have as many bytes.
-    for ([_]struct { before_source: []const u8 = "", made: []const u8 = "/**/  " ++ item, same: bool }{
+    for ([_]struct { files: Files = .{}, made: []const u8 = "/out/made.rs", same: bool }{
         .{ .same = true },
-        .{ .before_source = "\n// Moved.\n", .same = true },
+        .{ .files = .{ .root = "\n// Moved.\n" }, .same = true },
+        .{ .files = .{ .beside = "\n// Moved.\n" }, .same = true },
+        .{ .made = "/other/made.rs", .same = false },
         // On another line, at another column by a character of two bytes, and one byte earlier.
-        .{ .made = "/**/ \n" ++ item, .same = false },
-        .{ .made = "/*é*/" ++ item, .same = false },
-        .{ .made = "/**/ " ++ item ++ " ", .same = false },
+        .{ .files = .{ .made = "/**/ \nmod below;" }, .same = false },
+        .{ .files = .{ .made = "/*é*/mod below;" }, .same = false },
+        .{ .files = .{ .made = "/**/ mod below; " }, .same = false },
+        .{ .files = .{ .below = "/**/ \n" ++ item }, .same = false },
     }, 0..) |case, n| {
         errdefer debug.print("case {d}\n", .{n});
-        State.before_source = case.before_source;
-        State.made = case.made;
-        const key = content(&try expanded(a, "/tmp/wt-a", State.read));
+        State.files = case.files;
+        const key = content(&try expanded(a, .{ .read = State.read, .made = case.made }));
         if (first == null) first = key;
         try t.expectEqual(case.same, mem.eql(u8, &first.?, &key));
     }
@@ -462,12 +474,12 @@ test "rust.reuse verdict content does not have the lines around a text with hole
         \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
         \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
     ;
-    const lib = try expanded(a, "/tmp/library", State.read);
+    const lib = try expanded(a, .{ .read = State.read });
     const item = "fn f(n: u8) { f\"{n}\"; }";
     var digests: [2]Key = undefined;
     for ([_][]const u8{ item, "// Moved.\n" ++ item ++ "\n// More.\n" }, &digests) |source, *out| {
         State.source = source;
-        const c = try expandedOn(a, &lib, "/tmp/wt-a", State.read, .blaze2027);
+        const c = try expanded(a, .{ .read = State.read, .edition = .blaze2027, .std = &lib });
         try t.expectEqual(1, c.builtins.inputs.count());
         out.* = content(&c);
     }
@@ -488,7 +500,7 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
             ;
         }
     };
-    const c = try expanded(a, "/tmp/wt-a", State.read);
+    const c = try expanded(a, .{ .read = State.read });
     // As a procedural macro gives the same text, but as a name of its caller, at another place, of an older edition or
     // with other spaces.
     var changed: usize = 0;

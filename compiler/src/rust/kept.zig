@@ -11,7 +11,7 @@ const reads = @import("types/reads.zig");
 const reuse = @import("reuse.zig");
 const record = @import("mono/record.zig");
 const defs = @import("names/defs.zig");
-const paths = @import("paths.zig");
+const Printed = @import("names/crate.zig").Printed;
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
 const LockedAllocator = @import("../fast/sync.zig").LockedAllocator;
@@ -532,31 +532,6 @@ pub const Kept = struct {
         return key;
     }
 
-    /// Hashes the filename as `locations.zig` prints it, without the worktree prefix.
-    fn hashPrinted(h: *crypto.hash.sha2.Sha256, printed: ?@import("names/crate.zig").Printed, file: S) void {
-        const add = ssa.digest.add;
-        if (printed) |p| {
-            if (paths.below(p.dir, file)) |rel| {
-                const sep_len: usize = @intFromBool(p.as.len != 0);
-                add(h, p.as.len + sep_len + rel.len);
-                if (p.as.len != 0) {
-                    h.update(p.as);
-                    h.update("/");
-                }
-                if (std.fs.path.sep == '/') {
-                    h.update(rel);
-                } else {
-                    for (rel) |c| {
-                        const ch: [1]u8 = .{if (c == std.fs.path.sep) '/' else c};
-                        h.update(&ch);
-                    }
-                }
-                return;
-            }
-        }
-        add(h, file);
-    }
-
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
     fn layoutKey(k: *const Kept, positions: bool) u128 {
@@ -569,7 +544,7 @@ pub const Kept = struct {
             for (c.sources(), 0..) |src, i| {
                 const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
                 add(&h, i);
-                hashPrinted(&h, c.options.printed, text.file);
+                Printed.hash(c.options.printed, text.file, &h);
                 if (positions) if (src.tokens.starts) |starts| text.hashPlaces(starts, &h);
             }
         }
@@ -782,11 +757,10 @@ pub const Kept = struct {
 
 test "rust.reuse kept layout path hashing strips worktree prefix and preserves relative identity" {
     const t = std.testing;
-    const Printed = @import("names/crate.zig").Printed;
     const hash = struct {
         fn run(printed: ?Printed, file: S) [32]u8 {
             var h = crypto.hash.sha2.Sha256.init(.{});
-            Kept.hashPrinted(&h, printed, file);
+            Printed.hash(printed, file, &h);
             return h.finalResult();
         }
     }.run;

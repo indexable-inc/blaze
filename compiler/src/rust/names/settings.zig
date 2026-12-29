@@ -118,8 +118,8 @@ pub const Unkeyed = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
     /// Not in the key of a verdict either. A new field is in it until it has a reason to be here.
     pub const elsewhere = .{
-        // What the expansion took from these is in its tokens, the inputs of its builtins, its faults or the names in
-        // `Attrs`.
+        // What the expansion took from these is in its tokens, the inputs of its builtins, its faults, the names in
+        // `Attrs` or the places in files that were made for the crate.
         "source", "env",       "outputs",
         // Only linking, and the list of what it lacks, read these, and no verdict is about that.
         "links",  "link_dirs", "without",

@@ -7,13 +7,17 @@ const check = @import("../rust/check.zig");
 const reuse = @import("../rust/reuse.zig");
 const publication = @import("../store/publication.zig");
 const sources = @import("sources");
-const Crate = @import("../rust/names/crate.zig").Crate;
+const names = @import("../rust/names/crate.zig");
+const Crate = names.Crate;
+const Printed = names.Printed;
+const paths = @import("../rust/paths.zig");
 const ids = @import("../rust/ids.zig");
 const format_mod = @import("../rust/names/format.zig");
 const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
+const fs = std.fs;
 const mem = std.mem;
 const debug = std.debug;
 const meta = std.meta;
@@ -386,11 +390,14 @@ fn keysBelow(
     return out;
 }
 
-/// The crate after all macros, without its comments and without the spaces of its source files, and what decided about
-/// it and stands in no token. A file that it includes counts with its lines: a script can write one for a published
-/// crate. `Plan.asked` leaves that out, for the bodies that do not read it.
+/// The crate after all macros, and what decided about it and stands in no token. Comments do not count, nor spaces but
+/// those in the arguments of a macro. `Plan.asked` leaves all this out, for the bodies that do not read it.
+///
+/// A file that does not lie beside the root of the crate counts with its name and its lines: a script can have written
+/// it, for a published crate too.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
+    const beside = fs.path.dirname(c.options.file) orelse "";
     c.unkeyed.hash(&h);
     for (c.metadata.items, 0..) |m, d| {
         for (m.names(), 0..) |name, i| {
@@ -408,9 +415,14 @@ pub fn content(c: *const Crate) Key {
         h.update(mem.sliceAsBytes(t.tags));
         // What a macro gave can have the same text and another meaning.
         t.origin.hash(&h);
-        // An included file. An `f"…"` has a text too, that of its file, and origins of its own.
-        if (source.from == .call and t.origin == .file) {
-            if (c.texts.getPtr(@fromBackingInt(@intCast(buf_idx)))) |text| text.hashPlaces(t.starts.?, &h);
+        // An `f"…"` has a text too, that of its file, and origins of its own.
+        if (t.origin == .file) {
+            if (c.texts.getPtr(@fromBackingInt(@intCast(buf_idx)))) |text| {
+                if (paths.below(beside, text.file) == null) {
+                    Printed.hash(c.options.printed, text.file, &h);
+                    text.hashPlaces(t.starts.?, &h);
+                }
+            }
         }
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);

@@ -56,6 +56,20 @@ pub const Printed = struct {
         defer a.free(rest);
         return mem.concat(a, u8, &.{ p.as, "/", rest });
     }
+
+    /// Hashes `path` as `file` gives it, or as it is without a `printed`.
+    pub fn hash(printed: ?Printed, path: Str, h: anytype) void {
+        const p = printed orelse return hashed(h, "", path);
+        const below = paths.below(p.dir, path) orelse return hashed(h, "", path);
+        hashed(h, p.as, below);
+    }
+
+    fn hashed(h: anytype, as: Str, path: Str) void {
+        h.update(mem.asBytes(&[_]u64{ as.len, path.len }));
+        h.update(as);
+        if (std.fs.path.sep == '/') return h.update(path);
+        for (path) |c| h.update(&.{if (c == std.fs.path.sep) '/' else c});
+    }
 };
 
 /// All that a crate is given beside its text. `settings.zig` splits it into what the later stages read, which is in the
