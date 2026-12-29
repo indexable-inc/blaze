@@ -24,8 +24,7 @@ pub const Settings = struct {
     /// of their own. `printed_file` holds the portable root path, and where `printed` counts for locations, `kept.zig`
     /// hashes each printed file name.
     pub const elsewhere = .{
-        "symbols", "file",    "id", "read", "deps", "prelude", "libraries", "again",
-        "shown",   "printed",
+        "symbols", "file", "id", "deps", "prelude", "libraries", "again", "shown", "printed",
     };
 
     symbols: Given("symbols"),
@@ -118,13 +117,13 @@ pub const Unkeyed = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
     /// Not in the key of a verdict either. A new field is in it until it has a reason to be here.
     pub const elsewhere = .{
-        // What the expansion took from these is in its tokens, its faults or `Crate.unseen_digest`.
-        "source",   "env",       "outputs", "without",
+        // What the expansion took from these is in its tokens, the inputs of its builtins, its faults or
+        // `Crate.attributes_digest`.
+        "source", "env",       "outputs", "without",
         // Only linking reads them, and no verdict is about that.
-        "links",    "link_dirs",
-        // They belong to this run.
-        "queue",   "unit",
-        "expander", "lane",
+        "links",  "link_dirs",
+        // It belongs to this run.
+        "unit",
     };
 
     source: Given("source"),
@@ -153,7 +152,7 @@ pub const Unkeyed = struct {
     }
 };
 
-/// All of it but what is `elsewhere`, by content, which is the same in the next run while no address is.
+/// All of it but what is `elsewhere` or `unsaved`, by content, which is the same in the next run while no address is.
 fn hashed(s: anytype, h: anytype) void {
     const T = @TypeOf(s.*);
     inline for (comptime meta.fieldNames(T)) |name| {
@@ -167,7 +166,8 @@ fn hashed(s: anytype, h: anytype) void {
 
 fn apart(comptime T: type, comptime name: Str) bool {
     @setEvalBranchQuota(10_000);
-    for (T.elsewhere) |x| if (mem.eql(u8, x, name)) return true;
+    // An image of a crate does not have what is `unsaved`, and has the same key.
+    for (T.elsewhere ++ T.unsaved) |x| if (mem.eql(u8, x, name)) return true;
     return false;
 }
 

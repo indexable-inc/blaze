@@ -392,26 +392,31 @@ fn keysBelow(
 /// `Plan.asked` leaves that out, for the bodies that do not read it.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
-    h.put(&c.unseen_digest);
+    h.update(&c.attributes_digest);
     c.unkeyed.hash(&h);
     const has_inputs = c.builtins.inputs.count() != 0;
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
-        h.put(mem.asBytes(&@as(u64, t.tags.len)));
-        h.put(mem.sliceAsBytes(t.tags));
+        h.update(mem.asBytes(&@as(u64, t.tags.len)));
+        h.update(mem.sliceAsBytes(t.tags));
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
             if (symbol != .empty) {
                 const text = c.symbols.get(symbol);
-                h.put(mem.asBytes(&@as(u64, text.len)));
-                h.put(text);
+                h.update(mem.asBytes(&@as(u64, text.len)));
+                h.update(text);
+                // What a macro gave can have the same text and another meaning.
+                if (t.origin != .file) {
+                    h.update(mem.asBytes(&t.context(@intCast(i))));
+                    h.update(mem.asBytes(&t.editionAt(@intCast(i))));
+                }
             }
             if (has_inputs) {
                 if (c.builtins.inputs.get(.{
                     .buffer = @fromBackingInt(@intCast(buf_idx)),
                     .token = @intCast(i),
                 })) |in| {
-                    h.put(&.{1});
+                    h.update(&.{1});
                     hashValue(&h, c, in);
                 }
             }
@@ -425,29 +430,29 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
     const V = @TypeOf(v);
     if (V == ids.Symbol) {
         const text = c.symbols.get(v);
-        h.put(mem.asBytes(&@as(u64, text.len)));
-        h.put(text);
+        h.update(mem.asBytes(&@as(u64, text.len)));
+        h.update(text);
         return;
     }
     if (V == @FieldType(format_mod.Input, "bindings")) return;
     switch (@typeInfo(V)) {
         .pointer => |x| {
             if (x.child == u8) {
-                h.put(mem.asBytes(&@as(u64, v.len)));
-                h.put(v);
+                h.update(mem.asBytes(&@as(u64, v.len)));
+                h.update(v);
                 return;
             }
-            h.put(mem.asBytes(&@as(u64, v.len)));
+            h.update(mem.asBytes(&@as(u64, v.len)));
             for (v) |one| hashValue(h, c, one);
         },
         .optional => {
-            h.put(&.{@intFromBool(v != null)});
+            h.update(&.{@intFromBool(v != null)});
             if (v) |one| hashValue(h, c, one);
         },
         .@"struct" => |x| {
             if (x.layout == .@"packed") {
                 const raw: x.backing_integer.? = @bitCast(v);
-                h.put(mem.asBytes(&raw));
+                h.update(mem.asBytes(&raw));
                 return;
             }
             inline for (comptime std.meta.fieldNames(V)) |name| {
@@ -456,14 +461,14 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
             }
         },
         .@"union" => {
-            h.put(mem.asBytes(&@as(u32, @backingInt(std.meta.activeTag(v)))));
+            h.update(mem.asBytes(&@as(u32, @backingInt(std.meta.activeTag(v)))));
             switch (v) {
                 inline else => |one| hashValue(h, c, one),
             }
         },
-        .@"enum" => h.put(mem.asBytes(&@as(u64, @backingInt(v)))),
-        .int => h.put(mem.asBytes(&v)),
-        .bool => h.put(&.{@intFromBool(v)}),
+        .@"enum" => h.update(mem.asBytes(&@as(u64, @backingInt(v)))),
+        .int => h.update(mem.asBytes(&v)),
+        .bool => h.update(&.{@intFromBool(v)}),
         .void => {},
         else => @compileError("no verdict digest for " ++ @typeName(V)),
     }
@@ -475,7 +480,7 @@ const Gathered = struct {
     held: [1 << 14]u8 = undefined,
     len: usize = 0,
 
-    fn put(g: *Gathered, bytes: []const u8) void {
+    pub fn update(g: *Gathered, bytes: []const u8) void {
         if (bytes.len > g.held.len - g.len) {
             g.h.update(g.held[0..g.len]);
             g.len = 0;
@@ -484,9 +489,6 @@ const Gathered = struct {
         @memcpy(g.held[g.len..][0..bytes.len], bytes);
         g.len += bytes.len;
     }
-
-    /// As `std.hash` calls it.
-    pub const update = put;
 
     fn end(g: *Gathered) Key {
         g.h.update(g.held[0..g.len]);
@@ -504,10 +506,10 @@ test "rust.check gathered bytes have the digest of the whole" {
     var g: Gathered = .{};
     var at: usize = 0;
     for ([_]usize{ 0, 1, 16_383, 1, 16_384, 0, 40_000, 7, 20_000 }) |n| {
-        g.put(all[at..][0..n]);
+        g.update(all[at..][0..n]);
         at += n;
     }
-    g.put(all[at..]);
+    g.update(all[at..]);
     var want: Key = undefined;
     Blake3.hash(all, &want, .{});
     try t.expectEqual(want, g.end());
@@ -702,7 +704,7 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
     ;
     const copy = "#[lang=\"copy\"] pub trait Copy {} ";
     const Given = struct { printed: []const Directive, made: []const u8 = "" };
-    var wrong: usize = 0;
+    var failed: usize = 0;
     for ([_]struct { source: []const u8, right: Given, wrong: Given }{
         .{
             .source = copy ++ "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn f() -> u8 { 256 }",
@@ -773,10 +775,10 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             debug.print("{s}\nstep {d}: status {d}, known {}, the key of the first {}\n", .{
                 case.source, n, run.status, found, same,
             });
-            wrong += 1;
+            failed += 1;
         }
     }
-    try t.expectEqual(0, wrong);
+    try t.expectEqual(0, failed);
 }
 
 test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while isolating CARGO_MANIFEST_DIR" {
@@ -818,34 +820,24 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
             store_at: At,
             worktree: []const u8,
             src: []const u8,
-        ) !struct { checked: usize, place: Own.Place, key: Key } {
-            const root_file = try fs.path.join(alloc, &.{ worktree, "src", "lib.rs" });
-            const manifest_path = try fs.path.join(alloc, &.{ worktree, "Cargo.toml" });
-            const units = [_]Unit{.{
-                .package = .{ .dir = worktree, .workspace = worktree, .name = "demo", .version = "1.0.0" },
-                .primary = true,
-                .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
-                .crate_name = "demo",
-                .root = root_file,
-                .edition = .rust2024,
-                .features = &.{},
-                .cfgs = &.{},
-                .env = &.{
-                    .{ .name = "CARGO_MANIFEST_DIR", .value = worktree },
-                    .{ .name = "CARGO_MANIFEST_PATH", .value = manifest_path },
-                },
-                .run_env = &.{},
-                .dependencies = &.{},
-                .build_script = null,
-                .host = false,
-                .harness = false,
-            }};
-            var plan = try session.Plan.init(alloc, &units, &.{0});
+        ) !Judged {
+            var unit = built_by_script;
+            unit.package.dir = worktree;
+            unit.package.workspace = worktree;
+            unit.primary = true;
+            unit.root = try fs.path.join(alloc, &.{ worktree, "lib.rs" });
+            unit.env = &.{
+                .{ .name = "CARGO_MANIFEST_DIR", .value = worktree },
+                .{ .name = "CARGO_MANIFEST_PATH", .value = try fs.path.join(alloc, &.{ worktree, "Cargo.toml" }) },
+            };
+            unit.build_script = null;
+            unit.host = false;
+            var plan = try session.Plan.init(alloc, &.{unit}, &.{0});
             plan.printed = .{ .dir = worktree, .as = "" };
             State.source = src;
             const judged: Judged = try .of(alloc, store_at, &plan, State.read);
             try t.expectEqual(0, judged.status);
-            return .{ .checked = judged.checked, .place = judged.own.place.?, .key = judged.keys[0] };
+            return judged;
         }
     };
 
@@ -854,21 +846,21 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     const wt_b = try Run.go(a, at, "/tmp/wt-b", common);
     try t.expectEqual(3, wt_a.checked);
     try t.expectEqual(0, wt_b.checked);
-    try t.expectEqual(wt_a.place, wt_b.place);
-    try t.expectEqual(wt_a.key, wt_b.key);
+    try t.expectEqual(wt_a.own.place.?, wt_b.own.place.?);
+    try t.expectEqual(wt_a.keys[0], wt_b.keys[0]);
 
     // A 1-line edit in WT-B misses checked-crates-1 and reuses untouched bodies via WT-A's checked-bodies-1.
     const wt_b_edit = try Run.go(a, at, "/tmp/wt-b", edited);
     try t.expectEqual(1, wt_b_edit.checked);
-    try t.expectEqual(wt_a.place, wt_b_edit.place);
-    try t.expect(!mem.eql(u8, &wt_a.key, &wt_b_edit.key));
+    try t.expectEqual(wt_a.own.place.?, wt_b_edit.own.place.?);
+    try t.expect(!mem.eql(u8, &wt_a.keys[0], &wt_b_edit.keys[0]));
 
     // Expanding env!("CARGO_MANIFEST_DIR") produces distinct keys across worktrees and re-checks only that body.
     const dir_a = try Run.go(a, at, "/tmp/wt-a", with_dir);
     const dir_b = try Run.go(a, at, "/tmp/wt-b", with_dir);
-    try t.expectEqual(wt_a.place, dir_a.place);
-    try t.expectEqual(dir_a.place, dir_b.place);
-    try t.expect(!mem.eql(u8, &dir_a.key, &dir_b.key));
+    try t.expectEqual(wt_a.own.place.?, dir_a.own.place.?);
+    try t.expectEqual(dir_a.own.place.?, dir_b.own.place.?);
+    try t.expect(!mem.eql(u8, &dir_a.keys[0], &dir_b.keys[0]));
     try t.expectEqual(1, dir_b.checked);
 }
 
@@ -906,4 +898,57 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
         out.* = content(&c);
     }
     try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
+}
+
+test "rust.reuse verdict content distinguishes names that only their macro tells apart" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const names = @import("../rust/names/crate.zig");
+    const Origin = @import("../rust/syntax/tokens.zig").Tokens.Origin;
+    const State = struct {
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return
+            \\#![no_core]
+            \\macro_rules! inner { ($x:ident) => { let x = 1; $x } }
+            \\pub fn f(x: bool) { inner!(x); }
+            ;
+        }
+    };
+    var symbols: names.Symbols = undefined;
+    try symbols.init(a);
+    const c = try names.build(a, .{
+        .symbols = &symbols,
+        .id = @fromBackingInt(0),
+        .name = "demo",
+        .file = "lib.rs",
+        .read = State.read,
+        .edition = .rust2024,
+    });
+    try t.expectEqual(0, c.faults().len);
+    const before = content(&c);
+    // As a procedural macro gives the same word, but as a name of its caller or of an older edition.
+    var changed: usize = 0;
+    for (c.buffers.items) |*source| {
+        if (source.tokens.origin == .file) continue;
+        const origins = try a.alloc(Origin, source.tokens.tags.len);
+        for (origins, 0..) |*o, i| o.* = source.tokens.origin.at(i);
+        const kept = source.tokens.origin;
+        defer source.tokens.origin = kept;
+        source.tokens.origin = .{ .loose = origins };
+        try t.expectEqual(before, content(&c));
+        for (origins, source.tokens.tags) |*o, tag| {
+            if (tag != .ident) continue;
+            const was = o.*;
+            o.context = if (was.context == .root) @fromBackingInt(1) else .root;
+            try t.expect(!mem.eql(u8, &before, &content(&c)));
+            o.* = was;
+            o.edition = .rust2018;
+            try t.expect(!mem.eql(u8, &before, &content(&c)));
+            o.* = was;
+            changed += 1;
+        }
+    }
+    try t.expect(changed != 0);
 }

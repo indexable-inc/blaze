@@ -511,7 +511,6 @@ fn eager(
             false,
         );
         try c.raw.append(c.a, included.file);
-        c.unseen(included.source);
         return included.source;
     }
     if (begin != stop) return error.UnsupportedEagerMacro;
