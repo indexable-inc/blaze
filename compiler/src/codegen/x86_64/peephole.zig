@@ -1734,6 +1734,29 @@ fn rspStoreForwardPass(
                                 it.dead = true;
                                 continue;
                             }
+                            // If the very next live load reads a tracked slot held in `dst`, emit
+                            // that move first so `dst <- src` does not clobber it and stall.
+                            const next = nextLive(items, i);
+                            if (next < items.len and
+                                incoming[next] == 0 and
+                                !items[next].pinned and
+                                isPlainRspLoad64(&items[next]))
+                            {
+                                const dst2: u4 = @intCast(items[next].step.rd);
+                                if (dst2 != dst and dst2 != src) {
+                                    const disp2 = items[next].step.disp;
+                                    if (table.lookup(disp2, live_step + 1)) |val2| {
+                                        if (val2 == .reg and val2.reg == dst) {
+                                            writeMov64(it, dst2, dst);
+                                            writeMov64(&items[next], dst, src);
+                                            table.killReg(dst2);
+                                            table.killReg(dst);
+                                            table.record(disp2, .{ .reg = dst2 }, live_step);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
                             writeMov64(it, dst, src);
                         },
                         .imm32 => |imm| writeMovImm32(it, dst, imm),
@@ -4516,7 +4539,8 @@ test "x86 peephole performs multi-slot RSP store-load forwarding with strict ali
         }
     }
 
-    // 2. Forwarding into `rax` MUST invalidate any other tracked slot whose `r_src` is `rax`!
+    // 2. Forwarding into `rax` MUST invalidate any other tracked slot whose `r_src` is `rax`
+    //    when an intervening use prevents reordering!
     {
         var code: ArrayListUnmanaged(u8) = .empty;
         defer code.deinit(a);
@@ -4524,11 +4548,60 @@ test "x86 peephole performs multi-slot RSP store-load forwarding with strict ali
         try code.appendSlice(a, &.{ 0x48, 0x89, 0x44, 0x24, 0x10 }); // mov [rsp+16], rax
         // mov rax, [rsp+8] -> mov rax, rdi (kills slot 16!)
         try code.appendSlice(a, &.{ 0x48, 0x8b, 0x44, 0x24, 0x08 });
+        try code.appendSlice(a, &.{ 0x48, 0x83, 0xc0, 0x01 }); // add rax, 1
         try code.appendSlice(a, &.{ 0x48, 0x8b, 0x54, 0x24, 0x10 }); // mov rdx, [rsp+16] (MUST stay load!)
         try code.appendSlice(a, &.{ 0x48, 0x01, 0xd0 }); // add rax, rdx
         try code.append(a, 0xc3);
         try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
         try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x48\x8b\x54\x24\x10"));
+    }
+
+    // 2b. Adjacent anti-dependent stack loads (`mov rdx, [rsp+0]; mov rsi, [rsp+8]` where [rsp+0]=rax, [rsp+8]=rdx)
+    //     swap to `mov rsi, rdx; mov rdx, rax` so neither stalls, while swap cycles (`dst2 == src1`) stay safe.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 16);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.movReg64(&code, a, .rdx, .rsi);
+        try x86.enc.storeRsp64(&code, a, .rax, 0);
+        try x86.enc.storeRsp64(&code, a, .rdx, 8);
+        try x86.enc.loadRsp64(&code, a, .rdx, 0); // would clobber rdx
+        try x86.enc.loadRsp64(&code, a, .rsi, 8); // needs rdx!
+        try x86.enc.loadRsp64(&code, a, .rcx, 8); // 3rd load from [rsp+8] must forward from rsi, NOT clobbered rdx!
+        try x86.enc.shlImm64(&code, a, .rdx, 8);
+        try x86.enc.addReg64(&code, a, .rdx, .rsi);
+        try x86.enc.addReg64(&code, a, .rdx, .rcx);
+        try x86.enc.movReg64(&code, a, .rax, .rdx);
+        try x86.enc.addImm64(&code, a, .rsp, 16);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x8b"));
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 16);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try testing.expectEqual(@as(u64, (0x12 << 8) + 0x34 + 0x34), run(0x12, 0x34));
+        }
+
+        // Negative control: swap cycle (`mov rdx, [rsp+0]; mov rax, [rsp+8]`) must NOT drop the second load.
+        var cyc: ArrayListUnmanaged(u8) = .empty;
+        defer cyc.deinit(a);
+        try x86.enc.storeRsp64(&cyc, a, .rax, 0);
+        try x86.enc.storeRsp64(&cyc, a, .rdx, 8);
+        try x86.enc.loadRsp64(&cyc, a, .rdx, 0);
+        try x86.enc.loadRsp64(&cyc, a, .rax, 8);
+        try x86.enc.subReg64(&cyc, a, .rax, .rdx);
+        try x86.enc.ret(&cyc, a);
+        try optimize(arena.allocator(), a, &cyc, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, cyc.items, "\x48\x8b\x44\x24\x08"));
     }
 
     // 3. Negative aliasing/invalidation guards: non-RSP store, overlapping `[rsp+d+4]` store,

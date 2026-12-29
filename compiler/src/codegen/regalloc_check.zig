@@ -287,6 +287,12 @@ pub fn halfRegister(ty: ssa.IrType, half: u2) u4 {
     };
 }
 
+/// Result register code for half `half` of a 2-part pair call under `shared` (Win64 packs `.pair64` in `xmm0`).
+fn pairHalfReg(ty: ssa.IrType, shared: bool, half: u2) u4 {
+    if (shared and ty == .pair64) return if (half == 0) 8 else 15;
+    return halfRegister(ty, half);
+}
+
 pub const Fault = struct {
     kind: enum {
         none,
@@ -477,6 +483,8 @@ const State = struct {
     upper_lost: u32 = 0,
     /// FP registers (`0..31`) whose upper 256 bits were cleared (`vzeroupper` or a `<64B` write) since block entry.
     upper256_lost: u32 = 0,
+    /// FP registers (`0..31`) still carrying the intact upper 64 bits of a `.res(8)` call result.
+    res_upper_ok: u32 = 0,
     /// True when the current `FLAGS` cell was produced by an instruction defining only CF/OF (`mul`/`imul`).
     flags_ovf_only: bool = false,
 };
@@ -573,6 +581,7 @@ pub fn For(comptime Isa: type) type {
         lane_scalar: ?u32 = null,
         stored: usize = 0,
         halves: u4 = 0,
+        called: bool = false,
         own_consts: bool = false,
         from_flags: bool = false,
         /// What the condition of the last member depends on.
@@ -841,13 +850,118 @@ pub fn For(comptime Isa: type) type {
 
         // ---- frame ----
 
+        /// Single linear scan computing which `.none` `stack_alloc` slots are used exclusively inside
+        /// contiguous, ABI-valid fused 2-part pair-call and pair-return groups (and not vector-promoted).
+        fn findElidedPairSlots(c: *const Self) error{OutOfMemory}![]bool {
+            const f = c.in.f;
+            const n = c.ops.len;
+            const eligible = try c.a.alloc(bool, n);
+            const used_by_pair = try c.a.alloc(bool, n);
+            const role = try c.a.alloc(u2, n); // 0 = other, 1 = call, 2 = ret_s0, 3 = member
+            @memset(eligible, false);
+            @memset(used_by_pair, false);
+            @memset(role, 0);
+
+            if (!c.in.abi.x86 or c.in.sfi) return eligible;
+            const tys = f.insts.items(.ty);
+            for (c.ops, 0..) |op, i| {
+                if (op == .stack_alloc and c.in.locs[i].tag == .none and
+                    (i >= c.in.vectors.len or c.in.vectors[i] == 0))
+                {
+                    eligible[i] = true;
+                }
+            }
+            const ret_ok = f.ret_type.isPair() and f.ret_type.parts() == 2 and
+                (!c.in.abi.shared or f.ret_type == .pair64);
+            for (f.blocks.items) |blk| {
+                var i: usize = blk.inst_start + 1;
+                while (i < blk.inst_end) : (i += 1) {
+                    const op = c.ops[i];
+                    if ((op == .call or op == .call_indirect) and tys[i].isPair() and tys[i].parts() == 2 and
+                        !f.unwinds(i) and !f.tailCall(i))
+                    {
+                        const all = f.callArgsOf(i);
+                        const shared = c.in.choice(f.callConvention(i)).shared;
+                        if (all.len != 0 and (!shared or tys[i] == .pair64)) {
+                            const slot_id = all[0];
+                            if (slot_id < n and eligible[slot_id] and f.pairSlot(slot_id, tys[i])) {
+                                role[i] = 1;
+                                used_by_pair[slot_id] = true;
+                                var loads: usize = 0;
+                                while (loads < 4 and i + 1 + loads < blk.inst_end) : (loads += 1) {
+                                    const j = i + 1 + loads;
+                                    const jop = c.ops[j];
+                                    switch (jop) {
+                                        .load8, .load16, .load32, .load64 => {},
+                                        else => break,
+                                    }
+                                    if (c.lhs[j] != slot_id or (c.rhs[j] != 0 and c.rhs[j] != 8)) break;
+                                    if ((jop == .load32 or jop == .load64) and tys[j] == .u16) break;
+                                    if (jop != .load64 and c.in.locs[j].tag == .reg and c.in.locs[j].val >= FP) break;
+                                    role[j] = 3;
+                                }
+                                i += loads;
+                                continue;
+                            }
+                        }
+                    } else if (ret_ok and op == .store64 and i + 2 == blk.inst_end - 1 and
+                        c.ops[i + 1] == .store64 and c.ops[i + 2] == .ret and c.rhs[i + 2] != ssa.TAIL)
+                    {
+                        const slot_id = c.lhs[i + 2];
+                        if (slot_id < n and eligible[slot_id] and f.pairSlot(slot_id, f.ret_type) and
+                            c.lhs[i] == slot_id and c.lhs[i + 1] == slot_id and
+                            ((c.aux[i] == 0 and c.aux[i + 1] == 8) or (c.aux[i] == 8 and c.aux[i + 1] == 0)) and
+                            c.rhs[i] != slot_id and c.rhs[i + 1] != slot_id and
+                            tys[c.rhs[i]] != .f32 and tys[c.rhs[i + 1]] != .f32)
+                        {
+                            role[i] = 2;
+                            role[i + 1] = 3;
+                            role[i + 2] = 3;
+                            used_by_pair[slot_id] = true;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            for (c.ops, 0..) |op, i| switch (role[i]) {
+                1 => {
+                    for (f.callArgsOf(i)[1..]) |v| {
+                        if (v < n) {
+                            eligible[v] = false;
+                        }
+                    }
+                    if (op == .call_indirect and c.aux[i] < n) eligible[c.aux[i]] = false;
+                },
+                2 => if (c.rhs[i] < n) {
+                    eligible[c.rhs[i]] = false;
+                },
+                3 => if (op == .store64 and c.rhs[i] < n) {
+                    eligible[c.rhs[i]] = false;
+                },
+                0 => {
+                    var it = f.operands(i);
+                    while (it.next()) |ref| {
+                        if (ref.value < n) {
+                            eligible[ref.value] = false;
+                        }
+                    }
+                },
+            };
+            for (eligible, used_by_pair) |*e, u| e.* = e.* and u;
+            return eligible;
+        }
+
         fn layout(c: *Self) Error!void {
+            const elided_pairs = try c.findElidedPairSlots();
             var objects: List([2]u32) = .empty;
             for (c.ops, 0..) |op, i| {
                 if (op == .stack_alloc) {
                     const loc = c.in.locs[i];
                     // One that is in a register all the time needs no place, and then no access to memory is one to it.
                     if (loc.tag == .none and i < c.in.vectors.len and c.in.vectors[i] != 0) continue;
+                    // A private pair-call/return slot fused directly in registers needs no stack storage.
+                    if (loc.tag == .none and elided_pairs[i]) continue;
                     if (loc.tag != .stack_obj) return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
                     const stop = math.add(u32, loc.val, @max(c.lhs[i], 1)) catch
                         return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
@@ -940,6 +1054,7 @@ pub fn For(comptime Isa: type) type {
             c.s.regs[r] = cell;
             c.s.written |= @as(u64, 1) << @intCast(r);
             c.overwritten |= @as(u64, 1) << @intCast(r);
+            if (r >= FP) c.s.res_upper_ok &= ~(@as(u32, 1) << @intCast(r - FP));
         }
 
         // ---- values ----
@@ -1772,7 +1887,10 @@ pub fn For(comptime Isa: type) type {
                         }
                         if (val.tag == .in) val = .{ .tag = .low, .val = val.val };
                     }
+                    const keep_upper = s.a >= FP and s.a < FLAGS and s.rd >= FP and s.rd < FLAGS and
+                        s.width >= 16 and (c.s.res_upper_ok & (@as(u32, 1) << @intCast(s.a - FP))) != 0;
                     c.write(s.rd, val);
+                    if (keep_upper) c.s.res_upper_ok |= @as(u32, 1) << @intCast(s.rd - FP);
                 },
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
@@ -1812,6 +1930,18 @@ pub fn For(comptime Isa: type) type {
                     const cell = try c.raw(s.a);
                     if (c.constBits(cell)) |bits| return c.write(s.rd, try c.constant(bits & s.keep));
                     if (c.block == NONE) return c.convertArgument(s);
+                    if (cell.tag == .res and cell.val >> 4 >= c.begin and cell.deps == FROM_CALL) {
+                        const mask_width: u28 = switch (s.keep) {
+                            0xff => 1,
+                            0xffff => 2,
+                            0xffff_ffff => 4,
+                            else => 0,
+                        };
+                        if (mask_width != 0) {
+                            c.seen |= FROM_CALL;
+                            return c.write(s.rd, .{ .tag = .res, .deps = FROM_CALL | mask_width, .val = cell.val });
+                        }
+                    }
                     c.write(s.rd, c.temp(try c.read(s.a), 0));
                 },
                 .add => {
@@ -1834,14 +1964,27 @@ pub fn For(comptime Isa: type) type {
                     }
                 },
                 .op => {
-                    if (s.upper) if (c.word(s.a, 1)) |cell| return c.write(s.rd, cell);
-                    if (s.joins and c.block != NONE) switch (c.ops[c.last - 1]) {
-                        .call, .call_indirect, .ret => return c.write(
-                            s.rd,
-                            try c.join(.{ try c.raw(s.a), try c.raw(s.b) }),
-                        ),
-                        else => {},
-                    };
+                    if (s.upper) {
+                        if (c.word(s.a, 1)) |cell| return c.write(s.rd, cell);
+                        const src_cell = try c.raw(s.a);
+                        if (s.a >= FP and s.a < FLAGS and
+                            (c.s.res_upper_ok & (@as(u32, 1) << @intCast(s.a - FP))) != 0 and
+                            src_cell.tag == .res and src_cell.val >> 4 >= c.begin and
+                            src_cell.deps == FROM_CALL and (src_cell.val & 15) == 8)
+                        {
+                            c.seen |= FROM_CALL;
+                            return c.write(s.rd, .{
+                                .tag = .res,
+                                .deps = FROM_CALL,
+                                .val = (src_cell.val & ~@as(u32, 15)) | 15,
+                            });
+                        }
+                    }
+                    if (s.joins and c.block != NONE and
+                        (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect or c.ops[c.last - 1] == .ret))
+                    {
+                        return c.write(s.rd, try c.join(.{ try c.raw(s.a), try c.raw(s.b) }));
+                    }
                     if (c.block == NONE) return c.fail(.wrong_value, s.a, NONE, .junk);
                     if (c.in.abi.x86 and s.a == NO and s.b == NO and s.c == NO and s.rd != NO and s.rd < FP) {
                         if (try c.consumeRipSymPatch(s.rd)) |sym| {
@@ -2662,7 +2805,7 @@ pub fn For(comptime Isa: type) type {
                     // A store through an argument area ends what its slot held.
                     if (!oob_stack) if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
-                        try c.storeHalf(o, r);
+                        try c.storeHalf(o, r, s.width);
                         continue;
                     }
                 } else {
@@ -2777,11 +2920,17 @@ pub fn For(comptime Isa: type) type {
                 try c.setSlot(c.slotOf(o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .junk);
             }
             if (c.in.f.unwinds(i)) try c.land(c.rhs[i + 1], s.next);
+            c.called = true;
             for (abi.result, 0..) |r, k| {
                 // Win64 returns nothing in RDX.
                 if (k == 1 and abi.shared) break;
                 if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
-                if (lost >> @intCast(FP + k) & 1 != 0) c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+                if (lost >> @intCast(FP + k) & 1 != 0) {
+                    c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+                    if (k == 0 and (tys[i] == .pair_quad or (abi.shared and tys[i] == .pair64))) {
+                        c.s.res_upper_ok |= 1;
+                    }
+                }
             }
             for (abi.result.len..@max(abi.result.len, tys[i].parts())) |k| {
                 if (lost >> @intCast(FP + k) & 1 != 0) c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
@@ -2837,23 +2986,24 @@ pub fn For(comptime Isa: type) type {
             c.s.kmask_width = @splat(0);
         }
 
-        fn storeHalf(c: *Self, offset: i64, r: u8) Error!void {
+        fn storeHalf(c: *Self, offset: i64, r: u8, width: u8) Error!void {
             const ty = c.in.f.insts.items(.ty)[c.first];
             const base: i64 = c.in.locs[c.in.f.callArgsOf(c.first)[0]].val;
-            const half = @divFloor(offset - base, 8);
+            if (width != 8 or offset < base or @mod(offset - base, 8) != 0) {
+                return c.fail(.wrong_argument, r, NONE, c.s.regs[r]);
+            }
+            const half = @divExact(offset - base, 8);
             const cell = c.s.regs[r];
+            const shared = c.in.choice(c.in.f.callConvention(c.first)).shared;
             if (half < 0 or
                 half >= ty.parts() or
-                (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
-                (cell.tag == .res and
-                    cell.val & 15 != if (c.in.choice(c.in.f.callConvention(c.first)).shared and half == 0)
-                        8
-                    else
-                        halfRegister(ty, @intCast(half))))
+                cell.tag != .res or
+                cell.val >> 4 < c.begin or
+                cell.deps != FROM_CALL or
+                (cell.val & 15) != pairHalfReg(ty, shared, @intCast(half)))
             {
                 return c.fail(.wrong_argument, r, NONE, cell);
             }
-            if (ty == .pair_quad and half == 0 and cell.tag != .res) return c.fail(.wrong_argument, r, NONE, cell);
             _ = try c.read(r);
             c.halves |= @as(u4, 1) << @intCast(half);
         }
@@ -2864,7 +3014,41 @@ pub fn For(comptime Isa: type) type {
             if (c.s.sp != c.in.entry_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
             const ty = c.in.f.ret_type;
             if (ty.isPair()) {
-                const base = c.in.locs[c.lhs[i]].val;
+                const slot_loc = c.in.locs[c.lhs[i]];
+                if (slot_loc.tag == .none) {
+                    if (!c.in.abi.x86 or c.in.sfi or ty.parts() != 2 or c.last != c.first + 3 or
+                        (c.in.abi.shared and ty != .pair64) or
+                        (c.lhs[i] < c.in.vectors.len and c.in.vectors[c.lhs[i]] != 0))
+                    {
+                        return c.fail(.wrong_return, NONE, i, .junk);
+                    }
+                    const s0 = c.first;
+                    const s1 = c.first + 1;
+                    if (c.ops[s0] != .store64 or c.ops[s1] != .store64 or
+                        c.lhs[s0] != c.lhs[i] or c.lhs[s1] != c.lhs[i] or
+                        !((c.aux[s0] == 0 and c.aux[s1] == 8) or (c.aux[s0] == 8 and c.aux[s1] == 0)))
+                    {
+                        return c.fail(.wrong_return, NONE, i, .junk);
+                    }
+                    const vals = [2]u32{
+                        if (c.aux[s0] == 0) c.rhs[s0] else c.rhs[s1],
+                        if (c.aux[s0] == 0) c.rhs[s1] else c.rhs[s0],
+                    };
+                    if (c.in.abi.shared or ty == .pair_quad) {
+                        for (0..2) |half| {
+                            const cell = c.word(FP, @intCast(half)) orelse
+                                return c.fail(.wrong_return, FP, vals[half], c.s.regs[FP]);
+                            try c.expectCell(FP, cell, id(vals[half]), .wrong_return);
+                        }
+                    } else for (0..2) |half| {
+                        const k = halfRegister(ty, @intCast(half));
+                        const r: u8 = if (k >= 8) FP + @as(u8, k) - 8 else c.in.abi.result[k];
+                        try c.expect(r, id(vals[half]), .wrong_return);
+                    }
+                    try c.restored();
+                    return;
+                }
+                const base = slot_loc.val;
                 // Win64 packs both words in one vector register, and so does every 128-bit float.
                 if (c.in.abi.shared or ty == .pair_quad) {
                     for (0..2) |half| {
@@ -2969,7 +3153,7 @@ pub fn For(comptime Isa: type) type {
             if (c.s.sp != other.sp) return c.fail(.stack_pointer, SP, NONE, .junk);
             const guard = c.s.guard | other.guard;
             for (&c.s.regs, other.regs, 0..) |*x, y, r| {
-                if (Cell.same(x.*, y)) {
+                if (Cell.same(x.*, y) and (x.tag != .res or x.deps == y.deps)) {
                     x.deps |= y.deps;
                     continue;
                 }
@@ -2983,7 +3167,7 @@ pub fn For(comptime Isa: type) type {
             }
             for (&c.s.kmask, other.kmask, &c.s.kmask_width, other.kmask_width) |*x, y, *xw, yw| {
                 xw.* = @min(xw.*, yw);
-                if (Cell.same(x.*, y)) {
+                if (Cell.same(x.*, y) and (x.tag != .res or x.deps == y.deps)) {
                     x.deps |= y.deps;
                     continue;
                 }
@@ -2999,6 +3183,7 @@ pub fn For(comptime Isa: type) type {
             c.s.wide512_fp &= other.wide512_fp;
             c.s.upper_lost |= other.upper_lost;
             c.s.upper256_lost |= other.upper256_lost;
+            c.s.res_upper_ok &= other.res_upper_ok;
             c.s.flags_ovf_only = (c.s.flags_ovf_only or other.flags_ovf_only) and c.s.regs[FLAGS].tag != .junk;
             c.s.written |= other.written;
             c.s.guard = guard;
@@ -3524,9 +3709,72 @@ pub fn For(comptime Isa: type) type {
             c.fma3 = null;
             c.stored = 0;
             c.halves = 0;
+            c.called = false;
             c.returned = false;
             c.s.guard = 0;
-            for (first..last) |i| try c.member(@intCast(i));
+            const pair_call = (op == .call or op == .call_indirect) and c.in.f.insts.items(.ty)[first].isPair();
+            const fused_pair_call = pair_call and c.in.abi.x86 and !c.in.sfi and
+                c.in.f.insts.items(.ty)[first].parts() == 2 and
+                c.in.f.callArgsOf(first).len != 0 and
+                c.in.locs[c.in.f.callArgsOf(first)[0]].tag == .none and
+                (c.in.f.callArgsOf(first)[0] >= c.in.vectors.len or c.in.vectors[c.in.f.callArgsOf(first)[0]] == 0);
+            const fused_pair_ret = !pair_call and c.in.abi.x86 and !c.in.sfi and
+                last == first + 3 and
+                c.ops[last - 1] == .ret and
+                c.rhs[last - 1] != ssa.TAIL and
+                c.in.f.ret_type.isPair() and
+                c.in.f.ret_type.parts() == 2 and
+                c.lhs[last - 1] < c.ops.len and
+                c.in.locs[c.lhs[last - 1]].tag == .none and
+                (c.lhs[last - 1] >= c.in.vectors.len or c.in.vectors[c.lhs[last - 1]] == 0);
+            if (fused_pair_call) {
+                const call_ty = c.in.f.insts.items(.ty)[first];
+                const shared = c.in.choice(c.in.f.callConvention(first)).shared;
+                const slot_id = c.in.f.callArgsOf(first)[0];
+                if ((shared and call_ty != .pair64) or c.in.f.unwinds(first) or c.in.f.tailCall(first) or
+                    !c.in.f.pairSlot(slot_id, call_ty))
+                {
+                    return c.fail(.unsupported, NONE, first, .junk);
+                }
+                for (c.in.f.physicalArgs(first)) |v| {
+                    if (v == slot_id) return c.fail(.unsupported, NONE, first, .junk);
+                }
+                const tys = c.in.f.insts.items(.ty);
+                for (first + 1..last) |idx| {
+                    const i: u32 = @intCast(idx);
+                    switch (c.ops[i]) {
+                        .load8, .load16, .load32, .load64 => {},
+                        else => return c.fail(.unsupported, NONE, i, .junk),
+                    }
+                    if (c.lhs[i] != slot_id or (c.rhs[i] != 0 and c.rhs[i] != 8)) {
+                        return c.fail(.unsupported, NONE, i, .junk);
+                    }
+                    if ((c.ops[i] == .load32 or c.ops[i] == .load64) and tys[i] == .u16) {
+                        return c.fail(.unsupported, NONE, i, .junk);
+                    }
+                    if (c.ops[i] != .load64 and c.in.locs[i].tag == .reg and c.in.locs[i].val >= FP) {
+                        return c.fail(.unsupported, NONE, i, .junk);
+                    }
+                }
+                try c.member(first);
+            } else if (fused_pair_ret) {
+                const slot_id = c.lhs[last - 1];
+                const tys = c.in.f.insts.items(.ty);
+                if ((c.in.abi.shared and c.in.f.ret_type != .pair64) or
+                    !c.in.f.pairSlot(slot_id, c.in.f.ret_type) or
+                    c.ops[first] != .store64 or c.ops[first + 1] != .store64 or
+                    c.lhs[first] != slot_id or c.lhs[first + 1] != slot_id or
+                    tys[c.rhs[first]] == .f32 or tys[c.rhs[first + 1]] == .f32 or
+                    !((c.aux[first] == 0 and c.aux[first + 1] == 8) or
+                        (c.aux[first] == 8 and c.aux[first + 1] == 0)))
+                {
+                    return c.fail(.unsupported, NONE, first, .junk);
+                }
+                _ = try c.operand(c.rhs[first]);
+                _ = try c.operand(c.rhs[first + 1]);
+            } else {
+                for (first..last) |i| try c.member(@intCast(i));
+            }
             c.extra = if (extra != NONE) try c.operand(extra) else 0;
             c.must |= c.extra;
             c.own_consts = extra != NONE or c.activeJumpTable() != null or switch (op) {
@@ -3553,8 +3801,10 @@ pub fn For(comptime Isa: type) type {
                 => c.in.abi.x86,
                 else => false,
             };
-            const pair_call = (op == .call or op == .call_indirect) and c.in.f.insts.items(.ty)[first].isPair();
-            if (pair_call) _ = try c.operand(c.in.f.callArgsOf(first)[0]);
+            if (pair_call and !fused_pair_call) {
+                if (last != first + 1) return c.fail(.unsupported, NONE, first, .junk);
+                _ = try c.operand(c.in.f.callArgsOf(first)[0]);
+            }
 
             const end_op = c.ops[last - 1];
             if (closes(end_op)) try c.closeBody();
@@ -3667,10 +3917,10 @@ pub fn For(comptime Isa: type) type {
                 c.unwind();
                 c.s = c.forks.pop().?.s;
             }
-            try c.commit(pair_call);
+            try c.commit(pair_call, fused_pair_call);
         }
 
-        fn commit(c: *Self, pair_call: bool) Error!void {
+        fn commit(c: *Self, pair_call: bool, fused_pair_call: bool) Error!void {
             if (c.lane_scalar) |v| return c.fail(.operand_not_read, NONE, v, .junk);
             const end = c.last - 1;
             const missing = c.must & ~c.const_leaves & ~c.seen;
@@ -3729,6 +3979,32 @@ pub fn For(comptime Isa: type) type {
             }
             const want_sp: i64 = if (c.inPrePrologue()) c.in.entry_sp else 0;
             if (!c.s.live or c.s.sp != want_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
+            if (fused_pair_call) {
+                if (!c.called) return c.fail(.unsupported, NONE, c.first, .junk);
+                const call_ty = c.in.f.insts.items(.ty)[c.first];
+                const shared = c.in.choice(c.in.f.callConvention(c.first)).shared;
+                for (c.first + 1..c.last) |idx| {
+                    const i: u32 = @intCast(idx);
+                    const loc = c.home(i) orelse continue;
+                    const cell = c.at(loc);
+                    const half: u2 = if (c.rhs[i] == 0) 0 else 1;
+                    const want_reg = pairHalfReg(call_ty, shared, half);
+                    const want_deps: u28 = FROM_CALL | switch (c.ops[i]) {
+                        .load8 => @as(u28, 1),
+                        .load16 => 2,
+                        .load32 => 4,
+                        .load64 => 0,
+                        else => unreachable,
+                    };
+                    if (cell.tag != .res or cell.val >> 4 < c.begin or
+                        (cell.val & 15) != want_reg or cell.deps != want_deps)
+                    {
+                        return c.fail(.result_not_in_home, loc, i, cell);
+                    }
+                    try c.put(loc, id(i));
+                }
+                return;
+            }
             if (pair_call) {
                 return if (@popCount(c.halves) != c.in.f.insts.items(.ty)[c.first].parts())
                     c.fail(.result_not_in_home, NONE, c.first, .junk);
