@@ -406,9 +406,14 @@ fn comparison(op: h.Op) bool {
     };
 }
 
-fn isPlace(c: anytype, e: E) bool {
+/// Whether `e` stands for memory that something else owns. Of all that a path can name, only a static does.
+pub fn isPlace(c: anytype, e: E) bool {
     return switch (c.b.exprs[@backingInt(e)]) {
-        .local, .field, .member, .index, .path => true,
+        .local, .field, .member, .index => true,
+        .path => |p| p.rest.len == 0 and
+            p.base == .res and
+            p.base.res == .def and
+            c.q.kind(p.base.res.def) == .static,
         .unary => |x| x.op == .deref,
         else => false,
     };
@@ -421,15 +426,8 @@ fn hasAddress(c: anytype, start: E) bool {
     while (true) {
         const i = @backingInt(e);
         switch (c.b.exprs[i]) {
-            .local => return true,
-            .path => return switch (c.resolution[i]) {
-                .local => true,
-                .item => |item| c.q.kind(item.def) == .static,
-                else => false,
-            },
-            .unary => |x| return x.op == .deref,
             .field, .member, .index => {},
-            else => return false,
+            else => return isPlace(c, e),
         }
         const base = operator.beneath(c, e).?;
         for (c.changes.items[c.spans[@backingInt(base)].to..c.spans[i].to]) |change| {

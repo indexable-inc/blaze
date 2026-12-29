@@ -320,7 +320,7 @@ pub const Code = enum(u16) {
     naked_body = 787,
     naked_attribute = 736,
     invalid_place = 70,
-    /// `&raw const` of a value that has no address once the expression ends.
+    /// `&raw const` or `&raw mut` of a value that has no address once the expression ends.
     invalid_raw_place = 745,
     /// The left side of `+=` is no place.
     invalid_changed_place = 67,

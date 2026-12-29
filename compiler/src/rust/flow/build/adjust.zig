@@ -69,12 +69,15 @@ pub fn static(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
     return if (r == .item and s.facts.statics.contains(r.item.def)) r.item.def else null;
 }
 
-/// The static whose address this borrow is, as one constant. Each thread has its own copy of some. The access check has
-/// to see a mutable borrow of one that cannot change.
+/// The static that `b` borrows, where its address is one constant that needs no check.
 pub fn shared(s: anytype, b: @FieldType(h.Node, "borrow")) ?@import("../../ids.zig").Def {
     const def = static(s, b.value) orelse return null;
     const info = s.facts.statics.get(def).?;
-    return if (info.thread or b.mutability == .mut and info.mutability != .mut) null else def;
+    // Each thread has a copy of its own, at another address.
+    if (info.thread) return null;
+    // The access check has to see and refuse a borrow that could change what cannot change.
+    if (b.mutability == .mut and info.mutability != .mut) return null;
+    return def;
 }
 
 pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
