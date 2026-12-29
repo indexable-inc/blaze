@@ -160,9 +160,13 @@ pub fn lowerLocated(
     if (direct == null) {
         for (body.locals, 0..) |local, i| if (floats.kind(local.ty)) |f| try b.declareVar(@intCast(i * stride), f);
     }
+    // The variable after those of the locals.
+    const exception: ssa.VarId = @intCast(body.locals.len * stride);
     var c: Context = .{
         .ts = ts,
         .body = body,
+        .exception = exception,
+        .next_var = exception + 1,
         .b = &b,
         .direct = direct,
         .checks = opts.checks,
@@ -446,6 +450,11 @@ pub const Context = struct {
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,
     never_block: ?ssa.BlockId = null,
+    /// The exception on its way to `resume`. Many landing pads jump to one cleanup block, so it is a variable. Only
+    /// `unwind.leave` writes it.
+    exception: ssa.VarId,
+    /// The first variable that nothing has yet. `newVars` gives it out.
+    next_var: ssa.VarId,
     /// The build looks for undefined behavior, so what is proved is tested too.
     watched: bool = false,
     ends: std.EnumArray(unwind.End, ?ssa.BlockId) = .initFill(null),
@@ -502,6 +511,13 @@ pub const Context = struct {
     pub fn end(c: *Context, why: unwind.End) !ssa.BlockId {
         if (c.ends.get(why) == null) c.ends.set(why, try c.b.createBlock());
         return c.ends.get(why).?;
+    }
+
+    /// The first of `count` variables that nothing else has, for an operation with blocks of its own.
+    pub fn newVars(c: *Context, count: u32) !ssa.VarId {
+        const first = c.next_var;
+        c.next_var = math.add(u32, first, count) catch return error.TooManyLocals;
+        return first;
     }
 
     pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {

@@ -248,8 +248,7 @@ fn remainder(c: *lower.Context, lhs: V, rhs: V) !V {
     const smaller = try b.cmp(.cmp_ult, x.magnitude, y.magnitude);
     const skip = try b.bitOr(invalid, smaller);
     const gap = try b.select(.u64, skip, z, try b.sub(x.exponent, y.exponent));
-    const base: u32 = @intCast(c.body.locals.len * lower.stride);
-    if (base == math.maxInt(u32)) return error.TooManyLocals;
+    const base = try c.newVars(2);
     const head = try b.createBlock();
     const exit = try b.createBlock();
     try b.writeVar(base, b.current_block, x.significand);

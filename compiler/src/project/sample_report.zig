@@ -454,6 +454,7 @@ fn formatCounts(
         // A body with no instructions cannot be sampled. Leave its count
         // unknown so applying the profile does not mark it cold.
         if (!present) {
+            assert(count == 0);
             try out.writer.print("{s}\n", .{row});
         } else {
             try out.writer.print("{d}{s}\n", .{ count, row[1..] });
@@ -682,5 +683,55 @@ test "sample_report elf v1 parses raw PCs with load-bias and rejects bad digests
     try t.expectError(
         error.Overflow,
         convert(a, test_elf_map, "18446744073709551615 0x401004\n1 0x401004\n"),
+    );
+}
+
+test "sample_report emits unknown dash for zero-length spans at all boundaries in elf-v1 and macho-v2" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Zero-length spans at start (0:0), middle sharing a live boundary (20:0), and end (40:0),
+    // alongside a sampled hot function (0:20) and an unsampled cold function with code (20:20).
+    const elf_map =
+        "blaze-elf-v1 0123456789abcdef0123456789abcdef 401000 1000 40 0:0 0:20 20:0 20:20 40:0\n" ++
+        "blaze-samples-v1 x86_64-unknown-linux-gnu 1\n" ++
+        "-\t1111111111111111\tinlined_start\n" ++
+        "-\t2222222222222222\thot_fn\n" ++
+        "-\t3333333333333333\tinlined_mid\n" ++
+        "-\t4444444444444444\tcold_fn\n" ++
+        "-\t5555555555555555\tinlined_end\n";
+    // Even if perf report mentions a zero-length symbol name, it cannot be credited and stays `-`.
+    const perf_report =
+        \\# Overhead       Samples  Command  Shared Object  Symbol
+        \\    80.00%           800  bench    bench          [.] hot_fn
+        \\    20.00%           200  bench    bench          [.] inlined_mid
+    ;
+    try t.expectEqualStrings(
+        "blaze-samples-v1 x86_64-unknown-linux-gnu 1\n" ++
+            "-\t1111111111111111\tinlined_start\n" ++
+            "800\t2222222222222222\thot_fn\n" ++
+            "-\t3333333333333333\tinlined_mid\n" ++
+            "0\t4444444444444444\tcold_fn\n" ++
+            "-\t5555555555555555\tinlined_end\n",
+        try convert(a, elf_map, perf_report),
+    );
+    const macho_map =
+        "blaze-macho-v2 abababababababababababababababab 4040 4000:0 4000:20 4020:0 4020:20 4040:0\n" ++
+        "blaze-samples-v1 arm 1\n" ++
+        "-\tinlined_start\n" ++
+        "-\thot_fn\n" ++
+        "-\tinlined_mid\n" ++
+        "-\tcold_fn\n" ++
+        "-\tinlined_end\n";
+    const macho_report =
+        \\Call graph:
+        \\  9 hot_fn [0x104000]
+        \\Binary Images:
+        \\  0x100000 - 0x110000 +app (0) <ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB> /app
+    ;
+    try t.expectEqualStrings(
+        "blaze-samples-v1 arm 1\n-\tinlined_start\n9\thot_fn\n-\tinlined_mid\n0\tcold_fn\n-\tinlined_end\n",
+        try convert(a, macho_map, macho_report),
     );
 }

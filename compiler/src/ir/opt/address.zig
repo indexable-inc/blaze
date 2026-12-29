@@ -37,15 +37,19 @@ pub fn known(f: *const F, id: Id) Place {
     // Chains of these are folded, so few are left in one.
     for (0..8) |_| {
         const x = f.insts.get(p.from);
-        const next, const by: Id, const scale: u32 = switch (x.op) {
-            .copy, .reinterpret => .{ x.lhs, ssa.NONE, 0 },
-            .gep => .{ x.lhs, x.rhs, x.aux },
-            .add => if (number(f, x.rhs)) .{ x.lhs, x.rhs, 1 } else .{ x.rhs, x.lhs, 1 },
+        const next, const by: Id, const scale: u32, const negate: bool = switch (x.op) {
+            .copy, .reinterpret => .{ x.lhs, ssa.NONE, 0, false },
+            .gep => .{ x.lhs, x.rhs, x.aux, false },
+            .add => if (number(f, x.rhs)) .{ x.lhs, x.rhs, 1, false } else .{ x.rhs, x.lhs, 1, false },
+            .sub => .{ x.lhs, x.rhs, 1, true },
             else => break,
         };
         // Fewer bits than an address has wrap earlier.
         if (by != ssa.NONE and !number(f, by) or !word(f, p.from) or !word(f, next)) break;
-        if (by != ssa.NONE) p.at +%= f.constValueAt(by) *% scale;
+        if (by != ssa.NONE) {
+            const delta = f.constValueAt(by) *% scale;
+            if (negate) p.at -%= delta else p.at +%= delta;
+        }
         p.from = next;
     }
     return p;

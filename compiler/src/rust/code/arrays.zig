@@ -304,7 +304,7 @@ fn runBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner, dow
     const b = c.b;
     const step = try b.constU64(unit);
     const head = try b.createBlock();
-    const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
+    const var_id = try c.newVars(1);
     try b.writeVar(var_id, b.current_block, try b.constU64(0));
     try b.jump(head);
     b.switchToBlock(head);
@@ -350,7 +350,7 @@ pub fn equalBytes(c: *C, x: V, y: V, size: u64) !V {
     const tail = try b.cmp(.cmp_eq, try unitAt(c, x, last, word), try unitAt(c, y, last, word));
     const head = try b.createBlock();
     const exit = try b.createBlock();
-    const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
+    const var_id = try c.newVars(1);
     try b.writeVar(var_id, b.current_block, try b.constU64(0));
     try b.jump(head);
     b.switchToBlock(head);

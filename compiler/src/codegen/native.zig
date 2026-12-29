@@ -128,8 +128,17 @@ fn generate(
     defer if (ex != null) for (source.traces.?) |*t| t.arena.deinit();
     try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
+    const defer_build_local = goal == .build and target != .wasm32 and ex == null;
     var timer = @import("../accel/platform.zig").Timer.start();
-    const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, target.vectors(), session);
+    const module = try optimizeCached(
+        scratch,
+        a,
+        if (ex != null) &source else input,
+        goal,
+        target.vectors(),
+        session,
+        defer_build_local,
+    );
     timer.lap("native optimize");
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s|
@@ -146,32 +155,39 @@ fn generate(
     const x86 = @import("x86_64.zig");
     const order_functions = goal == .speed;
     const image: Image = switch (target) {
-        .aarch64_macos => .{ .aarch64_macos = try arm.compileStoredWithLayout(
+        .aarch64_macos => .{ .aarch64_macos = try arm.compileStoredWithOptions(
             a,
             &module,
             .native,
             cpu,
             store,
-            order_functions,
+            .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
         ) },
-        .aarch64_linux => .{ .aarch64_linux = try arm.compileStoredWithLayout(
+        .aarch64_linux => .{ .aarch64_linux = try arm.compileStoredWithOptions(
             a,
             &module,
             .linux,
             cpu,
             store,
-            order_functions,
+            .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
         ) },
-        .x86_64_linux => .{ .x86_64_linux = try x86.compileStoredWithLayout(
+        .x86_64_linux => .{ .x86_64_linux = try x86.compileStoredWithOptions(
             a,
             &module,
             .native,
             cpu,
             store,
-            order_functions,
+            .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
         ) },
         .x86_64_windows => .{
-            .x86_64_windows = try x86.compileStoredWithLayout(a, &module, .native_windows, cpu, store, order_functions),
+            .x86_64_windows = try x86.compileStoredWithOptions(
+                a,
+                &module,
+                .native_windows,
+                cpu,
+                store,
+                .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
+            ),
         },
         .wasm32 => .{ .wasm32 = try @import("wasm.zig").compileModule(a, &module) },
     };
@@ -224,7 +240,8 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         .{ .hits = 1, .value = 8 },
         // A caller keeps its values elsewhere around a call that is rare, so it is made again as well.
         .{ .hits = 0, .cold = true },
-        .{ .hits = 0 },
+        // Returning to the non-cold variant hits the retained rows from earlier builds.
+        .{ .hits = 2 },
         // Once the caller itself is a leaf, changing just its callee
         // must invalidate both entries.
         .{ .hint = true, .value = 9, .hits = 0 },
@@ -352,7 +369,7 @@ pub const Goal = saved.Goal;
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
 pub fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
-    return optimizeCached(a, temp, input, goal, executable.host_vectors, null);
+    return optimizeCached(a, temp, input, goal, executable.host_vectors, null, false);
 }
 
 /// Capture the inliner decisions before the trace arenas disappear. Vector
@@ -385,38 +402,112 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 
 const Session = @import("optimized.zig").Session;
 
+/// Copies any surviving module buffers that may reside in a temporary optimization arena into `a`.
+fn copySurvivingModule(a: A, view: *ssa.Module, input: *const ssa.Module) !void {
+    const funcs = try view.functions.clone(a);
+    for (funcs.items) |*f| {
+        if (!f.absent()) f.* = try f.clone(a);
+        if (f.name.len != 0) f.name = try a.dupe(u8, f.name);
+    }
+    view.functions = funcs;
+    view.extern_sym_map = .empty;
+    // When `opt.reach(a, view, .all)` did not close data areas (skipped or fixed), re-home any
+    // module-level slices that optimization replaced in the temporary arena before mutating them.
+    if (!opt.passes.runs(.reach) or view.fixed.items.len != 0) {
+        if (view.rodata.items.len != 0 and view.rodata.items.ptr != input.rodata.items.ptr) {
+            view.rodata = try view.rodata.clone(a);
+        }
+        if (view.globals.items.len != 0 and view.globals.items.ptr != input.globals.items.ptr) {
+            view.globals = try view.globals.clone(a);
+        }
+        if (view.pieces.items.len != 0 and view.pieces.items.ptr != input.pieces.items.ptr) {
+            view.pieces = try view.pieces.clone(a);
+        }
+        if (view.data_pointers.items.len != 0 and view.data_pointers.items.ptr != input.data_pointers.items.ptr) {
+            view.data_pointers = try view.data_pointers.clone(a);
+        }
+        if (view.fixed.items.len != 0 and view.fixed.items.ptr != input.fixed.items.ptr) {
+            view.fixed = try view.fixed.clone(a);
+        }
+        if (view.vtable_entries.items.len != 0 and view.vtable_entries.items.ptr != input.vtable_entries.items.ptr) {
+            view.vtable_entries = try view.vtable_entries.clone(a);
+        }
+        view.devirt = .{};
+        if (view.definitions.items.len != 0 and view.definitions.items.ptr != input.definitions.items.ptr) {
+            view.definitions = try view.definitions.clone(a);
+        }
+        if (view.extern_syms.items.len != 0 and view.extern_syms.items.ptr != input.extern_syms.items.ptr) {
+            view.extern_syms = try view.extern_syms.clone(a);
+        }
+    }
+    if (view.extern_syms.items.ptr != input.extern_syms.items.ptr) {
+        for (view.extern_syms.items) |*sym| sym.* = try a.dupe(u8, sym.*);
+    }
+}
+
 /// `a` is an arena.
-fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
-    var view = switch (goal) {
-        .build, .speed => try prepareFor(a, temp, input, vectors),
-        // Substituting tiny marked leaves often removes a whole call sequence.
-        .size => try opt.inlineSingle(a, input),
-    };
+fn optimizeCached(
+    a: A,
+    temp: A,
+    input: *const ssa.Module,
+    goal: Goal,
+    vectors: bool,
+    reuse: ?*Session,
+    defer_build_local: bool,
+) !ssa.Module {
     if (goal == .build) {
+        var pruned = input.*;
+        pruned.functions = try input.functions.clone(a);
+        // Prune unreachable functions before inlining so dead code is never rewritten.
+        try opt.reach(a, &pruned, .functions);
+        var view = try opt.inlineSingle(a, &pruned);
+        try ssa.Devirt.clearTagsCow(a, &view, input);
+        view.devirt = .{};
         try opt.reach(a, &view, .all);
+        if (!defer_build_local) {
+            try opt.mapModule(a, temp, &view, vectors);
+            const lease = try ssa.jobs.lease(view.functions.items.len, 0);
+            defer if (lease) |owned| owned.release();
+            _ = try opt.stackColoring(a, &view, &.{}, true, if (lease) |owned| owned.pool else null);
+        } else if (vectors) {
+            try opt.mapModuleNonDeferrable(a, temp, &view);
+        }
         return view;
     }
-    try opt.reach(a, &view, .functions);
+    const isolated = goal == .speed and input.entries != null;
+    var opt_arena: ?heap.ArenaAllocator = if (isolated) heap.ArenaAllocator.init(heap.smp_allocator) else null;
+    defer if (opt_arena) |*oa| oa.deinit();
+    const work_a = if (opt_arena) |*oa| oa.allocator() else a;
+    var view = switch (goal) {
+        .build => unreachable,
+        .speed => try prepareFor(work_a, temp, input, vectors),
+        // Substituting tiny marked leaves often removes a whole call sequence.
+        .size => try opt.inlineSingle(work_a, input),
+    };
+    try opt.reach(work_a, &view, .functions);
     _ = try opt.settle(&view);
     try explain.Trace.capture(&view, "inline");
     const constants = view.rodata.items.len;
     const kept = if (reuse) |s| s.kept() else null;
     if (goal == .speed) {
-        _ = try opt.optimizeModuleWithOptions(a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
+        _ = try opt.optimizeModuleWithOptions(work_a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
     } else {
-        try opt.compactModule(a, &view, kept);
+        try ssa.Devirt.clearTagsCow(work_a, &view, input);
+        view.devirt = .{};
+        try opt.compactModule(work_a, &view, kept);
     }
     if (reuse) |s| try s.finish();
     // The tables that the optimizer made.
     const tables = mem.alignForward(usize, constants, 8);
     if (view.entries != null and view.rodata.items.len > tables)
-        try view.pieces.append(a, .{
+        try view.pieces.append(work_a, .{
             .at = @intCast(tables),
             .len = @intCast(view.rodata.items.len - tables),
             .alignment = 8,
             .global = false,
         });
     try opt.reach(a, &view, .all);
+    if (isolated) try copySurvivingModule(a, &view, input);
     try @import("forward.zig").run(a, &view);
     return view;
 }
@@ -539,7 +630,7 @@ test "rust.mono reuse optimized callers across private edits but track callee he
                 _ = try m.addFunction(a, try b.finish());
             }
             session.hits = 0;
-            const actual = try optimizeCached(a, t.allocator, &m, goal, executable.host_vectors, &session);
+            const actual = try optimizeCached(a, t.allocator, &m, goal, executable.host_vectors, &session, false);
             const expected = try optimized(a, t.allocator, &m, goal);
             try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
             for (expected.functions.items, actual.functions.items) |*x, *y| {
@@ -608,7 +699,7 @@ test "rust.mono parallel optimizer cache tracks callee profile count changes wit
             _ = try m.addFunction(a, try b.finish());
         }
         session.hits = 0;
-        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session);
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
         const expected = try optimized(a, t.allocator, &m, .speed);
         try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
         for (expected.functions.items, actual.functions.items) |*x, *y| {
@@ -727,7 +818,7 @@ test "rust.mono optimized cache survives ID shifts, caches final round, and inva
 
         m.entries = &.{worker_id};
         session.hits = 0;
-        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session);
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
         const expected = try optimized(a, t.allocator, &m, .speed);
         try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
         for (expected.functions.items, actual.functions.items) |*x, *y| {
@@ -1229,5 +1320,134 @@ test "codegen.native lowered loops and splits rebind str_ptr, global_addr, fn_pt
             if (shift != 0) try t.expectEqual(@as(usize, 2), hits);
             try t.expectEqualSlices(u8, try fresh.link(a, main_id, "m"), try cached.link(a, main_id, "m"));
         }
+    }
+}
+
+test "codegen.native build mode defers stack coloring behind native-1, tracks extern library changes, and converges across branches" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const buildModule = struct {
+        fn run(
+            al: A,
+            edited_val: u64,
+            ext_name: []const u8,
+            shift_externs: bool,
+        ) !struct { m: ssa.Module, entry: ssa.FnId } {
+            var m: ssa.Module = .{};
+            if (shift_externs) _ = try m.internExternSym(al, "pad_import");
+            const ext_sym = try m.internExternSym(al, ext_name);
+
+            // fn 0: sequential stack slots passed to an indirect extern call (`memset` vs unknown capture).
+            var stack_b = try ssa.SsaBuilder.init(al, "stack_user", &.{.u64}, .u64);
+            defer stack_b.deinit();
+            stack_b.switchToBlock(try stack_b.createBlock());
+            const seed = try stack_b.param(0);
+            const ext_fn = try stack_b.externAddr(ext_sym);
+            const s0 = try stack_b.stackAlloc(4096, 8);
+            _ = try stack_b.callIndirect(ext_fn, .ptr, &.{ s0, seed, try stack_b.constU64(4096) });
+            const v0 = try stack_b.load64(s0, 0);
+            const s1 = try stack_b.stackAlloc(4096, 8);
+            _ = try stack_b.callIndirect(ext_fn, .ptr, &.{ s1, v0, try stack_b.constU64(4096) });
+            const v1 = try stack_b.load64(s1, 0);
+            try stack_b.ret(try stack_b.add(v0, v1));
+            const stack_id = try m.addFunction(al, try stack_b.finish());
+
+            // fn 1: editable leaf function.
+            var leaf_b = try ssa.SsaBuilder.init(al, "editable", &.{.u64}, .u64);
+            defer leaf_b.deinit();
+            leaf_b.switchToBlock(try leaf_b.createBlock());
+            try leaf_b.ret(try leaf_b.add(try leaf_b.param(0), try leaf_b.constU64(edited_val)));
+            const leaf_id = try m.addFunction(al, try leaf_b.finish());
+
+            // fn 2..19: unchanged functions with sequential stack slots (colored lazily on miss only).
+            var last_id: ssa.FnId = leaf_id;
+            for (0..18) |k| {
+                var f_b = try ssa.SsaBuilder.init(al, "unchanged", &.{.u64}, .u64);
+                defer f_b.deinit();
+                f_b.switchToBlock(try f_b.createBlock());
+                const x = try f_b.param(0);
+                const a_slot = try f_b.stackAlloc(2048, 8);
+                try f_b.store64(a_slot, x, 0);
+                const a_val = try f_b.load64(a_slot, 0);
+                const b_slot = try f_b.stackAlloc(2048, 8);
+                try f_b.store64(b_slot, try f_b.add(a_val, try f_b.constU64(k + 1)), 0);
+                const b_val = try f_b.load64(b_slot, 0);
+                const prev = try f_b.call(last_id, .u64, &.{b_val});
+                try f_b.ret(try f_b.add(prev, b_val));
+                last_id = try m.addFunction(al, try f_b.finish());
+            }
+
+            // Entry calling both `stack_user` and the chain.
+            var main_b = try ssa.SsaBuilder.init(al, "main", &.{.u64}, .u64);
+            defer main_b.deinit();
+            main_b.switchToBlock(try main_b.createBlock());
+            const p = try main_b.param(0);
+            const r0 = try main_b.call(stack_id, .u64, &.{p});
+            const r1 = try main_b.call(last_id, .u64, &.{p});
+            try main_b.ret(try main_b.add(r0, r1));
+            const entry = try m.addFunction(al, try main_b.finish());
+            m.entries = try al.dupe(ssa.FnId, &.{entry});
+            return .{ .m = m, .entry = entry };
+        }
+    }.run;
+
+    for ([_]executable.Target{ .x86_64_linux, .aarch64_macos }) |target| {
+        const opts: saved.Options = .{ .name = @tagName(target), .goal = .build };
+        // Cold build with `memset` (C-library -> stack slots coalesce into ~4 KiB frame).
+        const m_a = try buildModule(a, 10, "memset", false);
+        var hits: usize = 0;
+        const img_a = try build(a, t.io, home, target, &m_a.m, &hits, opts);
+        try t.expectEqual(@as(usize, 0), hits);
+        const fresh_a = try emit(a, target, &m_a.m, .build);
+        try t.expectEqualSlices(u8, try fresh_a.link(a, m_a.entry, "m"), try img_a.link(a, m_a.entry, "m"));
+        const memset_frame = switch (img_a) {
+            .x86_64_linux => |x| x.fn_frame_sizes.items[0],
+            .aarch64_macos => |x| x.fn_frame_sizes.items[0],
+            else => unreachable,
+        };
+        try t.expect(memset_frame < 6144);
+
+        // Shifting extern_syms index while keeping `"memset"` must hit 100% of functions.
+        const m_shift = try buildModule(a, 10, "memset", true);
+        const img_shift = try build(a, t.io, home, target, &m_shift.m, &hits, opts);
+        try t.expectEqual(m_shift.m.functions.items.len, hits);
+        const fresh_shift = try emit(a, target, &m_shift.m, .build);
+        try t.expectEqualSlices(
+            u8,
+            try fresh_shift.link(a, m_shift.entry, "m"),
+            try img_shift.link(a, m_shift.entry, "m"),
+        );
+
+        // Changing `"memset"` -> `"custom_capture"` must invalidate `stack_user` (slots can no longer coalesce).
+        const m_cap = try buildModule(a, 10, "custom_capture", false);
+        const img_cap = try build(a, t.io, home, target, &m_cap.m, &hits, opts);
+        try t.expect(hits < m_cap.m.functions.items.len);
+        const fresh_cap = try emit(a, target, &m_cap.m, .build);
+        try t.expectEqualSlices(u8, try fresh_cap.link(a, m_cap.entry, "m"), try img_cap.link(a, m_cap.entry, "m"));
+        const capture_frame = switch (img_cap) {
+            .x86_64_linux => |x| x.fn_frame_sizes.items[0],
+            .aarch64_macos => |x| x.fn_frame_sizes.items[0],
+            else => unreachable,
+        };
+        try t.expect(capture_frame >= 8192);
+
+        // 1-function body edit invalidates only the edited function (and alternating branches converge to 100% hits).
+        const m_b = try buildModule(a, 20, "memset", false);
+        const img_b = try build(a, t.io, home, target, &m_b.m, &hits, opts);
+        try t.expectEqual(m_b.m.functions.items.len - 1, hits);
+        const fresh_b = try emit(a, target, &m_b.m, .build);
+        try t.expectEqualSlices(u8, try fresh_b.link(a, m_b.entry, "m"), try img_b.link(a, m_b.entry, "m"));
+
+        // Alternating back to Branch A and Branch B hits 100% on both (zero clobbering!).
+        _ = try build(a, t.io, home, target, &m_a.m, &hits, opts);
+        try t.expectEqual(m_a.m.functions.items.len, hits);
+        _ = try build(a, t.io, home, target, &m_b.m, &hits, opts);
+        try t.expectEqual(m_b.m.functions.items.len, hits);
     }
 }

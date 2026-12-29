@@ -3,6 +3,7 @@ const types = @import("types.zig");
 pub const Cond = types.Cond;
 const SFI_BASE_REG = types.SFI_BASE_REG;
 pub const andByteW = TwoRegisters(0x1200_1C00).encode;
+pub const andHalfW = TwoRegisters(0x1200_3C00).encode;
 pub const dup16B = TwoRegisters(0x4E01_0C00).encode;
 pub const umaxv16B = TwoRegisters(0x6E30_A800).encode;
 pub const umovW_B0 = TwoRegisters(0x0E01_3C00).encode;
@@ -15,6 +16,7 @@ pub inline fn rbitW(rd: u5, rn: u5) u32 {
 
 pub const rev = TwoRegisters(0xDAC0_0C00).encode;
 pub const revW = TwoRegisters(0x5AC0_0800).encode;
+pub const rev16W = TwoRegisters(0x5AC0_0400).encode;
 pub const clz = TwoRegisters(0xDAC0_1000).encode;
 
 pub inline fn clzW(rd: u5, rn: u5) u32 {

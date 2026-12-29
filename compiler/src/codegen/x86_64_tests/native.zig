@@ -1,6 +1,7 @@
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const x = @import("../x86_64.zig");
+const x_decode = @import("../x86_64/regalloc_decode.zig");
 const x_module = @import("../x86_64/module.zig");
 const a = std.testing.allocator;
 const expect = std.testing.expect;
@@ -13,6 +14,7 @@ const debug = std.debug;
 const mem = std.mem;
 const testing = std.testing;
 const lang = std.lang;
+const math = std.math;
 
 test "x86 native module covers every SSA opcode and rebases address patches" {
     var m: ssa.Module = .{};
@@ -24,11 +26,14 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const d = try b.constU64(3);
     _ = try b.argumentArea(.outgoing, 16, .system);
     const ptr = try b.stackAlloc(32, 16);
-    _ = try b.strPtr(try m.addRodata(a, "x"), 1);
-    _ = try b.globalAddr(24);
+    const str_p = try b.strPtr(try m.addRodata(a, "x"), 1);
+    _ = try b.load8(str_p, 0);
+    const glob_p = try b.globalAddr(24);
+    _ = try b.load64(glob_p, 0);
     _ = try b.threadAddr(2);
     const sym = try m.internExternSym(a, "symbol");
-    _ = try b.externAddr(sym);
+    const ext_p = try b.externAddr(sym);
+    _ = try b.load64(ext_p, 0);
     _ = try b.gep(ptr, d, 2);
     try b.store8(ptr, n, 0);
     try b.store16(ptr, n, 2);
@@ -47,6 +52,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.syscall(39, &.{});
     const packet = try b.load128(.u8x16, ptr, 0);
     try b.store128(ptr, try b.v128(.vxor128, packet, packet), 0);
+    const fpacket = try b.load128(.f32x4, ptr, 0);
+    try b.store128(ptr, try b.vfma(.f32x4, fpacket, fpacket, fpacket), 0);
     // Only the optimizer makes one, from an address and a distance as a load has them.
     const peeked = try b.load128(.u8x16, ptr, 0);
     b.insts.items(.op)[peeked] = .peek128;
@@ -70,7 +77,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.convertFloat(n, .f64, false);
     _ = try b.convertFloat(fp, .u64, true);
     _ = try b.convertFloat(fp, .u64, false);
-    _ = try b.memchr(ptr, n, d);
+    _ = try b.memchr(ptr, d, n);
     _ = try b.atomicLoad(.u64, ptr);
     try b.atomicStore(.u64, ptr, n);
     _ = try b.atomicRmwAdd(.u64, ptr, n);
@@ -233,7 +240,7 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
         try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
     }
     const loop_bytes = c.functionBytes(loop);
-    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = loop_bytes };
+    const decoder = x_decode.Decoder{ .code = loop_bytes };
     const no_reg = @import("../regalloc_check.zig").NO;
     var fused_cmps: usize = 0;
     var flag_setters: usize = 0;
@@ -414,7 +421,7 @@ test "x86 live SSE2 memchr vector boundaries scalar tail and miss" {
         try testing.expectEqual(@as(u64, i), try arena.call1(scan, @intFromPtr(&bytes)));
         bytes[i] = 0;
     }
-    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
+    try testing.expectEqual(@as(u64, math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
 }
 
 test "x86 live eight arguments recursive call and fused cmp jcc" {
@@ -471,7 +478,7 @@ test "x86 native frames exceed IXTV1 capacity" {
 }
 
 test "x86 native IPRA keeps live values in caller-saved regs across leaf calls on SysV and Win64" {
-    const decode = @import("../x86_64/regalloc_decode.zig");
+    const decode = x_decode;
     for ([_]bool{ false, true }) |with_args| {
         var m: ssa.Module = .{};
         defer m.deinit(a);
@@ -781,10 +788,10 @@ test "x86 native caller saves preserve live values across cold, indirect, recurs
 }
 
 test "x86 native caller saves survive unwinding landing pads and r15 respects sfi and calls" {
-    const decode = @import("../x86_64/regalloc_decode.zig");
+    const decode = x_decode;
     const regalloc_check = @import("../regalloc_check.zig");
-    // 1. Unwinding call with 6 live values (exceeds 4 non-leaf callee-saved regs) forces caller-save store
-    //    before the call and reload after the call and in the landing pad.
+    // 1. Unwinding call with 7 params (6 values live across the call, exceeding 5 non-leaf callee-saved regs)
+    //    forces caller-save store before the call and reload after the call and in the landing pad.
     {
         var m: ssa.Module = .{ .personality = 0 };
         defer m.deinit(a);
@@ -802,7 +809,7 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         cold_fn.attrs.cold = true;
         const cold_id = try m.addFunction(a, cold_fn);
 
-        var b = try Builder.init(a, "unwind_saves", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+        var b = try Builder.init(a, "unwind_saves", &.{ .u64, .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
         const loop = try b.createBlock();
@@ -810,7 +817,7 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         const normal = try b.createBlock();
         const pad = try b.createBlock();
         b.switchToBlock(entry);
-        var vals: [6]ssa.ValueId = undefined;
+        var vals: [7]ssa.ValueId = undefined;
         for (&vals, 0..) |*v, i| v.* = try b.param(@intCast(i));
         try b.writeVar(0, entry, vals[0]);
         try b.jump(loop);
@@ -818,7 +825,7 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         const i = try b.readVar(0, loop);
         const mix = try b.add(
             try b.add(vals[1], vals[2]),
-            try b.add(try b.add(vals[3], vals[4]), vals[5]),
+            try b.add(try b.add(vals[3], vals[4]), try b.add(vals[5], vals[6])),
         );
         const next_i = try b.sub(i, try b.constU64(1));
         try b.writeVar(0, loop, next_i);
@@ -829,13 +836,19 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         b.switchToBlock(normal);
         try b.ret(try b.add(
             res,
-            try b.add(try b.add(vals[1], vals[2]), try b.add(try b.add(vals[3], vals[4]), vals[5])),
+            try b.add(
+                try b.add(vals[1], vals[2]),
+                try b.add(try b.add(vals[3], vals[4]), try b.add(vals[5], vals[6])),
+            ),
         ));
         b.switchToBlock(pad);
         const exc = try b.reinterpret(try b.caught(.cleanup), .u64);
         try b.ret(try b.add(
             exc,
-            try b.add(try b.add(vals[1], vals[2]), try b.add(try b.add(vals[3], vals[4]), vals[5])),
+            try b.add(
+                try b.add(vals[1], vals[2]),
+                try b.add(try b.add(vals[3], vals[4]), try b.add(vals[5], vals[6])),
+            ),
         ));
         const id = try m.addFunction(a, try b.finish());
 
@@ -920,7 +933,7 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
 
 test "x86 encoded 128-bit SSE ops lower, verify under baseline/AVX2/AVX-512/spills, and execute" {
     const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
-    const x86_decode = @import("../x86_64/regalloc_decode.zig");
+    const x86_decode = x_decode;
     const regalloc_check = @import("../regalloc_check.zig");
     const builtin = @import("builtin");
 
@@ -1298,7 +1311,7 @@ const ShuffleCounts = struct {
 };
 
 fn scanShuffleWindowInsns(bytes: []const u8) !ShuffleCounts {
-    const x86_decode = @import("../x86_64/regalloc_decode.zig");
+    const x86_decode = x_decode;
     const FP = @import("../regalloc_check.zig").FP;
     const dec = x86_decode.Decoder{ .code = bytes };
     var out: ShuffleCounts = .{};
@@ -1469,7 +1482,7 @@ test "x86 vshuf_u32x4 and vwindow validate immediates and lower across SSE2/SSSE
 
 test "x86 vwindow palignr/vpalignr catches swapped lo/hi operands in regalloc_check" {
     const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
-    const x86_decode = @import("../x86_64/regalloc_decode.zig");
+    const x86_decode = x_decode;
     const regalloc_check = @import("../regalloc_check.zig");
 
     for ([_]CpuFeatures{ .{ .ssse3 = true }, .{ .ssse3 = true, .avx = true } }) |cpu| {
@@ -1594,7 +1607,7 @@ test "x86 vshuf_u32x4 and vwindow live JIT execution matches reference semantics
 }
 
 test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shifts, or div" {
-    const decode = @import("../x86_64/regalloc_decode.zig");
+    const decode = x_decode;
     const Kind = enum { leaf_full, var_shift, has_div };
     for (std.enums.values(Kind)) |kind| {
         var m: ssa.Module = .{};
@@ -1685,7 +1698,7 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
                 const arg0: u64 = 0x1234_5678;
                 const arg1: u64 = 3;
                 const s_val: u64 = switch (kind) {
-                    .leaf_full => std.math.rotr(u32, @truncate(arg0), 7),
+                    .leaf_full => math.rotr(u32, @truncate(arg0), 7),
                     .var_shift => arg0 << @intCast(arg1 & 63),
                     .has_div => arg0 / (arg1 | 1),
                 };
@@ -1712,5 +1725,709 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
         defer f.deinit(a);
         try testing.expectEqual(false, decode.canUseRcx(&f, false));
         try testing.expectEqual(false, decode.canUseRcx(&f, true));
+    }
+}
+
+test "x86 instruction folding does not defer an expired spilled operand across a clobbering call save" {
+    const regalloc = @import("../regalloc.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const callee = blk: {
+        var cb = try Builder.init(a, "callee", &.{.u64}, .void);
+        defer cb.deinit();
+        cb.switchToBlock(try cb.createBlock());
+        try cb.ret(ssa.NONE);
+        break :blk try m.addFunction(a, try cb.finish());
+    };
+    const id = blk: {
+        var b = try Builder.init(a, "fold_call_save", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const base = try b.param(0);
+        const idx = try b.param(1);
+        const seed = try b.param(2);
+        const target = try b.fnPtr(callee);
+        // Occupy both allocatable registers (`rcx`, `r8`) across `cmp` so `idx` must spill to a
+        // slot that expires at `cmp`. `cmp` (`readsFirst == false`) cannot reuse `idx`'s slot.
+        // Then `keep` claims `rcx` (freed after `cmp`) and call-saves into `idx`'s expired slot
+        // across `call_indirect` before `sel` consumes `cmp`.
+        const x0 = try b.add(seed, try b.constU64(1));
+        const x1 = try b.add(base, try b.constU64(2));
+        const cmp = try b.cmp(.cmp_ne, idx, try b.constU64(0));
+        const keep = try b.add(x0, x1);
+        _ = try b.callIndirect(target, .void, &.{base});
+        const sel = try b.select(.u64, cmp, base, try b.constU64(7));
+        const a0 = try b.add(sel, keep);
+        const a1 = try b.bitXor(a0, keep);
+        const a2 = try b.add(a1, keep);
+        const a3 = try b.bitXor(a2, keep);
+        try b.ret(try b.add(a3, keep));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    // Leave only caller-saved `rcx` (1) and `r8` (8) allocatable so `keep` takes one and
+    // call-saves into `idx`'s expired spill slot across `call_indirect`.
+    regalloc.withheld = ~((@as(u32, 1) << 1) | (@as(u32, 1) << 8));
+
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            var jit = try JitArena.load(a, &code);
+            defer jit.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const Fn = *const fn (u64, u64, u64) callconv(abi) u64;
+            const run = try jit.getFn(Fn, id);
+            const x0: u64 = 5 +% 1;
+            const x1: u64 = 99 +% 2;
+            const keep: u64 = x0 +% x1;
+            const want1 = ((((99 +% keep) ^ keep) +% keep) ^ keep) +% keep;
+            const want0 = ((((7 +% keep) ^ keep) +% keep) ^ keep) +% keep;
+            try testing.expectEqual(want1, run(99, 1, 5));
+            try testing.expectEqual(want0, run(99, 0, 5));
+        }
+    }
+}
+
+test "x86 native allows out-of-bounds stack_alloc accesses in dynamically unreachable branches" {
+    const regalloc = @import("../regalloc.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = blk: {
+        var b = try Builder.init(a, "oob_stack_branch", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const dead_blk = try b.createBlock();
+        const live_blk = try b.createBlock();
+        const merge = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const flag = try b.param(0);
+        const v0 = try b.param(1);
+        const v1 = try b.param(2);
+        const slot = try b.stackAlloc(24, 8);
+        const neighbor = try b.stackAlloc(8, 8);
+        const saved = try b.add(v0, v1);
+        try b.store64(neighbor, v1, 0);
+        try b.branch(try b.cmp(.cmp_ne, flag, try b.constU64(0)), dead_blk, live_blk);
+
+        b.switchToBlock(dead_blk);
+        try b.sealBlock(dead_blk);
+        try b.store64(slot, try b.constU64(0x1122_3344_5566_7788), 4);
+        try b.store64(slot, try b.constU64(0x2233_4455_6677_8899), 12);
+        // Unaligned out-of-bounds register store, immediate store, spill-aligned stores, and load.
+        try b.store64(slot, try b.constU64(0x3344_5566_7788_99aa), 20);
+        try b.store16(slot, try b.constU64(0xbeef), 28);
+        try b.store64(slot, v0, 32);
+        try b.store64(slot, v0, 56);
+        _ = try b.load64(slot, 20);
+        try b.jump(merge);
+
+        b.switchToBlock(live_blk);
+        try b.sealBlock(live_blk);
+        try b.store64(slot, v0, 0);
+        try b.jump(merge);
+
+        b.switchToBlock(merge);
+        try b.sealBlock(merge);
+        const a0 = try b.load64(slot, 0);
+        const a1 = try b.load64(neighbor, 0);
+        try b.ret(try b.add(try b.add(a0, a1), saved));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    // Force `saved` into spill slot at offset 32 (right past the 24 + 8 byte stack objects)
+    // to verify the out-of-bounds store at +32 neither triggers `frame_overlap` nor clobbers spill state.
+    regalloc.withheld = math.maxInt(u32);
+
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            var jit = try JitArena.load(a, &code);
+            defer jit.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const Fn = *const fn (u64, u64, u64) callconv(abi) u64;
+            const run = try jit.getFn(Fn, id);
+            try testing.expectEqual(@as(u64, 10 +% 25 +% (10 +% 25)), run(0, 10, 25));
+        }
+    }
+}
+
+test "x86 instruction folding does not defer an operand across a carry chain writing its register" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = blk: {
+        var b = try Builder.init(a, "fold_across_carry", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x_lo = try b.param(0);
+        const x_hi = try b.param(1);
+        const all_ones = try b.constU64(math.maxInt(u64));
+        // `not_lo` has a single user after the 128-bit borrow chain whose high result reuses
+        // `x_lo`'s register.
+        const not_lo = try b.bitXor(x_lo, all_ones);
+        const not_hi = try b.bitXor(x_hi, all_ones);
+        const one = try b.constU64(1);
+        const zero = try b.constU64(0);
+        const borrow = try b.cmp(.cmp_ult, x_lo, one);
+        const sub_lo = try b.sub(x_lo, one);
+        const sub_hi0 = try b.sub(x_hi, zero);
+        const sub_hi = try b.sub(sub_hi0, borrow);
+        const lo_bits = try b.bitAnd(not_lo, sub_lo);
+        const hi_bits = try b.bitAnd(not_hi, sub_hi);
+        try b.ret(try b.bitXor(lo_bits, hi_bits));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const bmi_cpu = @import("../../cpu_features.zig").CpuFeatures{ .bmi1 = true, .bmi2 = true };
+    const host_cpu = @import("../../cpu_features.zig").CpuFeatures.native();
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModuleFor(a, &m, mode, bmi_cpu);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            if (host_cpu.bmi1 and host_cpu.bmi2) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn (u64, u64) callconv(abi) u64, id);
+                for ([_][2]u64{
+                    .{ 0, 0 },
+                    .{ 0, 1 },
+                    .{ 1, 0 },
+                    .{ 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210 },
+                }) |pair| {
+                    const x128: u128 = @as(u128, pair[0]) | (@as(u128, pair[1]) << 64);
+                    const y128: u128 = (~x128) & (x128 -% 1);
+                    const want: u64 = @as(u64, @truncate(y128)) ^ @as(u64, @truncate(y128 >> 64));
+                    try testing.expectEqual(want, run(pair[0], pair[1]));
+                }
+            }
+        }
+    }
+}
+
+test "x86 lowers 64-bit 0-x to neg, folds negative disp and dual indexed mem ops, and fuses multi-select compares" {
+    // 1. 64-bit `0 - x` emits `neg` (`0xf7 /3`) without `xor; sub`.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const id = blk: {
+            var b = try Builder.init(a, "neg64_fn", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.ret(try b.sub(try b.constU64(0), try b.param(0)));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            const bytes = code.functionBytes(id);
+            const dec: x_decode.Decoder = .{ .code = bytes };
+            var pos: u32 = 0;
+            var has_neg = false;
+            while (pos < bytes.len) {
+                const step = dec.decode(pos) orelse return error.InvalidInstruction;
+                const insn = bytes[pos..step.next];
+                if (insn.len >= 3 and (insn[0] == 0x48 or insn[0] == 0x49) and
+                    insn[1] == 0xf7 and (insn[2] & 0xf8) == 0xd8)
+                {
+                    has_neg = true;
+                }
+                pos = step.next;
+            }
+            try testing.expectEqual(@as(u32, @intCast(bytes.len)), pos);
+            try testing.expect(has_neg);
+            if (comptime live_x86) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn (u64) callconv(abi) u64, id);
+                for ([_]u64{ 0, 1, 42, 0x8000_0000_0000_0000, math.maxInt(u64) }) |v| {
+                    try testing.expectEqual(@as(u64, 0) -% v, run(v));
+                }
+            }
+        }
+    }
+
+    // 2. Signed negative displacement `add(base, -8)` and 2-use indexed `base + idx*8` fold into load+store
+    //    without `lea` when base/index stay live past the second user, and keep `lea` when they die early.
+    for ([_]bool{ true, false }) |keep_live| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const id = blk: {
+            var b = try Builder.init(a, "dual_idx_neg_disp", &.{ .ptr, .ptr, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const right = try b.param(0);
+            const arr = try b.param(1);
+            const idx = try b.param(2);
+            const cur = try b.load64(right, 0);
+            const elem_ptr = try b.add(arr, try b.shl(idx, try b.constU64(3)));
+            const old = try b.load64(elem_ptr, 0);
+            const prev_ptr = try b.add(right, try b.constU64(@bitCast(@as(i64, -8))));
+            try b.store64(prev_ptr, old, 0);
+            try b.store64(elem_ptr, cur, 0);
+            if (keep_live) {
+                const head = try b.load64(arr, 0);
+                try b.ret(try b.add(try b.add(old, head), idx));
+            } else {
+                try b.ret(old);
+            }
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            const bytes = code.functionBytes(id);
+            if (keep_live) {
+                // Decode every instruction completely and verify zero `lea` (`[REX] 0x8d`) emitted.
+                const dec: x_decode.Decoder = .{ .code = bytes };
+                var pos: u32 = 0;
+                var lea_count: usize = 0;
+                while (pos < bytes.len) {
+                    const step = dec.decode(pos) orelse return error.InvalidInstruction;
+                    const insn = bytes[pos..step.next];
+                    const op_idx: usize = if (insn.len > 1 and (insn[0] & 0xf0) == 0x40) 1 else 0;
+                    if (op_idx < insn.len and insn[op_idx] == 0x8d) lea_count += 1;
+                    pos = step.next;
+                }
+                try testing.expectEqual(@as(u32, @intCast(bytes.len)), pos);
+                try testing.expectEqual(@as(usize, 0), lea_count);
+            }
+            if (comptime live_x86) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn ([*]u64, [*]u64, u64) callconv(abi) u64, id);
+                var right_buf = [_]u64{ 0x1111, 0x2222 };
+                var arr_buf = [_]u64{ 10, 20, 30, 40 };
+                const got = run(right_buf[1..].ptr, &arr_buf, 2);
+                const want: u64 = if (keep_live) 30 + 10 + 2 else 30;
+                try testing.expectEqual(want, got);
+                try testing.expectEqual(@as(u64, 30), right_buf[0]);
+                try testing.expectEqual(@as(u64, 0x2222), arr_buf[2]);
+            }
+        }
+    }
+
+    // 3. Multi-select integer compare fusion (both all-select and mixed select+boolean, signed & unsigned corners).
+    const CmpCase = struct { op: ssa.Op, extra_bool_use: bool };
+    const cmp_cases = [_]CmpCase{
+        .{ .op = .cmp_ult, .extra_bool_use = false },
+        .{ .op = .cmp_ult, .extra_bool_use = true },
+        .{ .op = .cmp_lt, .extra_bool_use = false },
+        .{ .op = .cmp_le, .extra_bool_use = true },
+    };
+    const corners = [_]u64{
+        0,
+        1,
+        0x7fff_ffff,
+        0x8000_0000,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000,
+        math.maxInt(u64),
+    };
+    for (cmp_cases) |tc| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const id = blk: {
+            var b = try Builder.init(a, "multi_sel_cmp", &.{ .u64, .u64, .ptr }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const lhs = try b.param(0);
+            const rhs = try b.param(1);
+            const out = try b.param(2);
+            const c = try b.cmp(tc.op, lhs, rhs);
+            const lo = try b.select(.u64, c, lhs, rhs);
+            const hi = try b.select(.u64, c, rhs, lhs);
+            try b.store64(out, lo, 0);
+            try b.store64(out, hi, 8);
+            const sum = try b.add(lo, hi);
+            try b.ret(if (tc.extra_bool_use) try b.add(sum, c) else sum);
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            const bytes = code.functionBytes(id);
+            const dec: x_decode.Decoder = .{ .code = bytes };
+            var pos: u32 = 0;
+            var cmov_count: usize = 0;
+            var setcc_count: usize = 0;
+            var test_count: usize = 0;
+            while (pos < bytes.len) {
+                const step = dec.decode(pos) orelse return error.InvalidInstruction;
+                const insn = bytes[pos..step.next];
+                const op_idx: usize = if (insn.len > 1 and (insn[0] & 0xf0) == 0x40) 1 else 0;
+                if (op_idx + 1 < insn.len and insn[op_idx] == 0x0f) {
+                    if ((insn[op_idx + 1] & 0xf0) == 0x40) cmov_count += 1;
+                    if ((insn[op_idx + 1] & 0xf0) == 0x90) setcc_count += 1;
+                } else if (op_idx < insn.len and insn[op_idx] == 0x85) {
+                    test_count += 1;
+                }
+                pos = step.next;
+            }
+            try testing.expectEqual(@as(u32, @intCast(bytes.len)), pos);
+            // Both selects consume RFLAGS directly via `cmovcc` without re-testing the materialized boolean.
+            try testing.expectEqual(@as(usize, 2), cmov_count);
+            try testing.expectEqual(@as(usize, 0), test_count);
+            try testing.expectEqual(@as(usize, if (tc.extra_bool_use) 1 else 0), setcc_count);
+            if (comptime live_x86) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn (u64, u64, *[2]u64) callconv(abi) u64, id);
+                for (corners) |vx| {
+                    for (corners) |vy| {
+                        var out_pair = [_]u64{ 0, 0 };
+                        const got = run(vx, vy, &out_pair);
+                        const pred: bool = switch (tc.op) {
+                            .cmp_ult => vx < vy,
+                            .cmp_lt => @as(i64, @bitCast(vx)) < @as(i64, @bitCast(vy)),
+                            .cmp_le => @as(i64, @bitCast(vx)) <= @as(i64, @bitCast(vy)),
+                            else => unreachable,
+                        };
+                        const want_lo = if (pred) vx else vy;
+                        const want_hi = if (pred) vy else vx;
+                        try testing.expectEqual(want_lo, out_pair[0]);
+                        try testing.expectEqual(want_hi, out_pair[1]);
+                        try testing.expectEqual(
+                            want_lo +% want_hi +% @as(u64, if (tc.extra_bool_use and pred) 1 else 0),
+                            got,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. `load64 -> cmp_ult -> select + bool` must pass `regalloc_check` without stale-scratch errors.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const id = blk: {
+            var b = try Builder.init(a, "load_cmp_select_and_bool", &.{ .ptr, .u64, .u64, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const v = try b.load64(try b.param(0), 0);
+            const c = try b.cmp(.cmp_ult, v, try b.param(1));
+            const s = try b.select(.u64, c, try b.param(2), try b.param(3));
+            try b.ret(try b.add(s, c));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            if (comptime live_x86) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn (*const u64, u64, u64, u64) callconv(abi) u64, id);
+                var val: u64 = 5;
+                try testing.expectEqual(@as(u64, 101), run(&val, 10, 100, 200));
+                try testing.expectEqual(@as(u64, 200), run(&val, 5, 100, 200));
+            }
+        }
+    }
+
+    // 5. Narrowing `load32.u16(base - 4) -> reinterpret.f32` must NOT skip 16-bit narrowing via direct XMM load.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const id = blk: {
+            var b = try Builder.init(a, "narrow_load32_u16_f32", &.{.ptr}, .f32);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const prev = try b.add(try b.param(0), try b.constU64(@bitCast(@as(i64, -4))));
+            const raw = try b.load32(prev, 0);
+            b.insts.items(.ty)[raw] = .u16;
+            try b.ret(try b.reinterpret(raw, .f32));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            if (comptime live_x86) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn ([*]const u32) callconv(abi) f32, id);
+                const buf = [_]u32{ 0x3f80_0000, 0 };
+                // Low 16 bits of 0x3f80_0000 are 0x0000 -> must return +0.0, NOT 1.0.
+                try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(run(buf[1..].ptr))));
+            }
+        }
+    }
+}
+
+test "x86 non-leaf r15 allocates across calls, tail calls, aligned frames, Win64, and respects SFI modules" {
+    const decode = x_decode;
+    const pe_coff = @import("../pe_coff.zig");
+
+    const buildHighPressure = struct {
+        fn make(
+            alloc: mem.Allocator,
+            m: *ssa.Module,
+            with_sfi_sibling: bool,
+            align_bytes: u32,
+            stack_bytes: u32,
+            tail_call: bool,
+        ) !ssa.FnId {
+            // Plain non-SFI helper callee that clobbers volatile registers.
+            var helper = try Builder.init(alloc, "helper", &.{.u64}, .u64);
+            defer helper.deinit();
+            helper.switchToBlock(try helper.createBlock());
+            const hx = try helper.param(0);
+            try helper.ret(try helper.add(try helper.mul(hx, try helper.constU64(3)), try helper.constU64(7)));
+            const helper_id = try m.addFunction(alloc, try helper.finish());
+
+            if (with_sfi_sibling) {
+                var sfi_sib = try Builder.init(alloc, "unrelated_sfi", &.{.u64}, .u64);
+                defer sfi_sib.deinit();
+                sfi_sib.switchToBlock(try sfi_sib.createBlock());
+                try sfi_sib.ret(try sfi_sib.sfiLoad64(try sfi_sib.param(0)));
+                _ = try m.addFunction(alloc, try sfi_sib.finish());
+            }
+
+            const pts = [6]ssa.IrType{ .u64, .u64, .u64, .u64, .u64, .u64 };
+            var b = try Builder.init(alloc, "nonleaf_r15", &pts, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            var ps: [6]ssa.ValueId = undefined;
+            for (&ps, 0..) |*p, k| p.* = try b.param(@intCast(k));
+            const buf_slot = if (stack_bytes != 0) try b.stackAlloc(stack_bytes, align_bytes) else null;
+            if (buf_slot) |slot| try b.store64(slot, 0, ps[0]);
+            // Derive 12 distinct values live across an indirect call (unknown clobbers) so all 5
+            // callee-saved GPRs (rbx, r12..r15) are occupied when r15 is allocatable.
+            const fp = try b.fnPtr(helper_id);
+            var live: [12]ssa.ValueId = undefined;
+            for (0..6) |k| {
+                live[k] = try b.add(ps[k], try b.constU64(k + 11));
+                live[k + 6] = try b.bitXor(ps[k], try b.constU64((k + 1) * 0x101));
+            }
+            const mid = try b.callIndirect(fp, .u64, &.{live[0]});
+            var acc = mid;
+            for (live) |v| acc = try b.add(acc, v);
+            for (live) |v| acc = try b.bitXor(acc, v);
+            if (buf_slot) |slot| acc = try b.add(acc, try b.load64(slot, 0));
+            if (tail_call) {
+                try b.tailRet(try b.call(helper_id, .u64, &.{acc}));
+            } else {
+                try b.ret(acc);
+            }
+            return try m.addFunction(alloc, try b.finish());
+        }
+
+        fn expected(ps: [6]u64, with_slot: bool, tail_call: bool) u64 {
+            var live: [12]u64 = undefined;
+            for (0..6) |k| {
+                live[k] = ps[k] +% (k + 11);
+                live[k + 6] = ps[k] ^ ((k + 1) * 0x101);
+            }
+            var acc: u64 = live[0] *% 3 +% 7;
+            for (live) |v| acc +%= v;
+            for (live) |v| acc ^= v;
+            if (with_slot) acc +%= ps[0];
+            return if (tail_call) acc *% 3 +% 7 else acc;
+        }
+    };
+
+    const inspectR15 = struct {
+        fn scan(code: []const u8) struct {
+            writes_r15: bool,
+            pushes_r15: bool,
+            pops_r15: bool,
+            rbp_stores_r15: bool,
+            rbp_loads_r15: bool,
+            last_pop_r15: u32,
+            last_jmp: u32,
+        } {
+            const dec = decode.Decoder{ .code = code };
+            var writes_r15 = false;
+            var pushes_r15 = false;
+            var pops_r15 = false;
+            var rbp_stores_r15 = false;
+            var rbp_loads_r15 = false;
+            var last_pop_r15: u32 = 0;
+            var last_jmp: u32 = 0;
+            var pos: u32 = 0;
+            while (pos < code.len) {
+                const s = dec.decode(pos).?;
+                if (s.rd == 15 or s.rd2 == 15) writes_r15 = true;
+                if (s.kind == .push and s.a == 15) pushes_r15 = true;
+                if (s.kind == .pop and s.rd == 15) {
+                    pops_r15 = true;
+                    last_pop_r15 = pos;
+                }
+                if (s.kind == .store and s.base == 5 and s.a == 15) rbp_stores_r15 = true;
+                if (s.kind == .load and s.base == 5 and s.rd == 15) rbp_loads_r15 = true;
+                if (s.kind == .jump) last_jmp = pos;
+                pos = s.next;
+            }
+            return .{
+                .writes_r15 = writes_r15,
+                .pushes_r15 = pushes_r15,
+                .pops_r15 = pops_r15,
+                .rbp_stores_r15 = rbp_stores_r15,
+                .rbp_loads_r15 = rbp_loads_r15,
+                .last_pop_r15 = last_pop_r15,
+                .last_jmp = last_jmp,
+            };
+        }
+    };
+
+    const callCheckR15 = struct {
+        fn sysvTramp() callconv(.naked) void {
+            if (comptime !live_x86) unreachable;
+            asm volatile (
+                \\pushq %%r15
+                \\pushq %%rbx
+                \\subq $8, %%rsp
+                \\movq %%rdx, %%rbx
+                \\movq %%rdi, %%rax
+                \\movq %%rsi, %%r10
+                \\movq %%rcx, %%r15
+                \\movq 0(%%r10), %%rdi
+                \\movq 8(%%r10), %%rsi
+                \\movq 16(%%r10), %%rdx
+                \\movq 24(%%r10), %%rcx
+                \\movq 32(%%r10), %%r8
+                \\movq 40(%%r10), %%r9
+                \\callq *%%rax
+                \\movq %%r15, (%%rbx)
+                \\addq $8, %%rsp
+                \\popq %%rbx
+                \\popq %%r15
+                \\retq
+            );
+        }
+
+        fn win64Tramp() callconv(.naked) void {
+            if (comptime !live_x86) unreachable;
+            asm volatile (
+                \\pushq %%r15
+                \\pushq %%rbx
+                \\subq $56, %%rsp
+                \\movq %%rdx, %%rbx
+                \\movq %%rdi, %%rax
+                \\movq %%rsi, %%r10
+                \\movq %%rcx, %%r15
+                \\movq 0(%%r10), %%rcx
+                \\movq 8(%%r10), %%rdx
+                \\movq 16(%%r10), %%r8
+                \\movq 24(%%r10), %%r9
+                \\movq 32(%%r10), %%r11
+                \\movq %%r11, 32(%%rsp)
+                \\movq 40(%%r10), %%r11
+                \\movq %%r11, 40(%%rsp)
+                \\callq *%%rax
+                \\movq %%r15, (%%rbx)
+                \\addq $56, %%rsp
+                \\popq %%rbx
+                \\popq %%r15
+                \\retq
+            );
+        }
+
+        fn run(comptime win: bool, fn_ptr: usize, args: *const [6]u64) struct { res: u64, r15_after: u64 } {
+            const TrampFn = *const fn (usize, *const [6]u64, *u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64;
+            const tramp: TrampFn = @ptrCast(if (win) &win64Tramp else &sysvTramp);
+            var after: u64 = 0;
+            const res = tramp(fn_ptr, args, &after, 0x51a5_cafe_babe_1515);
+            return .{ .res = res, .r15_after = after };
+        }
+    };
+
+    const args = [6]u64{ 3, 5, 7, 11, 13, 17 };
+
+    // 1. Non-SFI module: normal non-leaf (SysV + Win64), 32-byte aligned frame, and sibling tail-call all allocate r15.
+    const Cases = [_]struct { align_bytes: u32, stack_bytes: u32, tail_call: bool }{
+        .{ .align_bytes = 16, .stack_bytes = 0, .tail_call = false },
+        .{ .align_bytes = 32, .stack_bytes = 32, .tail_call = false },
+        .{ .align_bytes = 16, .stack_bytes = 0, .tail_call = true },
+        // Win64 stack probing (>= 4096 bytes) combined with non-leaf r15 push/pop.
+        .{ .align_bytes = 16, .stack_bytes = 4112, .tail_call = false },
+    };
+    for (Cases) |tc| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const fn_id = try buildHighPressure.make(a, &m, false, tc.align_bytes, tc.stack_bytes, tc.tail_call);
+        const want = buildHighPressure.expected(args, tc.stack_bytes != 0, tc.tail_call);
+
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            const info = inspectR15.scan(code.functionBytes(fn_id));
+            try expect(info.writes_r15);
+            if (tc.align_bytes > 16) {
+                try expect(info.rbp_stores_r15 and info.rbp_loads_r15);
+            } else {
+                try expect(info.pushes_r15 and info.pops_r15);
+                if (tc.tail_call) try expect(info.last_jmp > info.last_pop_r15);
+            }
+            if (mode == .native_windows) {
+                const pe = try pe_coff.emitExecutable(a, &code, fn_id);
+                defer a.free(pe);
+                try expect(pe.len > 512);
+            }
+            if (comptime live_x86) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const ptr = @intFromPtr(try jit.getFn(
+                    *const fn (u64, u64, u64, u64, u64, u64) callconv(abi) u64,
+                    fn_id,
+                ));
+                const got = callCheckR15.run(mode == .native_windows, ptr, &args);
+                try testing.expectEqual(want, got.res);
+                try testing.expectEqual(@as(u64, 0x51a5_cafe_babe_1515), got.r15_after);
+            }
+        }
+    }
+
+    // 2. Negative control: unrelated SFI sibling in the same module disables non-leaf r15 on both SysV and Win64.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const fn_id = try buildHighPressure.make(a, &m, true, 16, 0, false);
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            const info = inspectR15.scan(code.functionBytes(fn_id));
+            try expect(!info.writes_r15);
+            try expect(!info.pushes_r15);
+        }
     }
 }
