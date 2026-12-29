@@ -38,8 +38,8 @@ pub const Output = struct {
         return imports.items;
     }
 
-    pub fn available(a: A, m: *const ssa.Module) !bool {
-        return try @import("archives.zig").absent(a, try importsOf(a, m), &.{}) == null;
+    pub fn available(a: A, m: *const ssa.Module, libraries: []const S) !bool {
+        return try @import("archives.zig").absent(a, try importsOf(a, m), libraries) == null;
     }
 
     fn bind(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !void {
