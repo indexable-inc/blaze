@@ -11,7 +11,10 @@ those effects across all targets. An inner attribute adds limits to a
 module and its descendants. This includes private functions, methods and
 tests. Tests may still report results through inherited I/O limits.
 Foreign declarations describe code elsewhere. The generated test
-runner has its own effects.
+runner has its own effects. The derives of the compiler write `may` with every
+effect on the functions that they make, so the limit does not cover those. A
+function of the module that calls one still has to keep it. What a procedural
+derive or `macro_rules!` makes keeps the limit, unless it writes `may` too.
 
 ```rust
 #![blaze::limit(alloc, block)]
@@ -36,6 +39,15 @@ A checked promise also takes precedence over a trusted one, such as
 The same list accepts `panic`, `alloc`, `block`, `diverge`, `io`, `suspend`,
 `positions`, `unbounded` and `state`. A broken limit reports its source
 and the shortest path to the operation.
+
+Inline assembly counts as anything, unless its instructions tell more. On
+x86-64, those that only move registers have no effect, and those that ask the
+processor too have `state`. Where the instructions do not tell, the author can: with
+`options(pure, nomem)` the outputs come from the inputs alone, and the block
+has no effect. That word is not taken for a block that names a
+function or a static, in its text or as `sym`, nor for one that may unwind. A
+question about what a program may reach still names a block that has only the
+word of its author, since nobody checks it.
 
 Open: a generic function with a row passes a closure of its own to a function
 whose promise is trusted. If the closure breaks the row, only a caller with

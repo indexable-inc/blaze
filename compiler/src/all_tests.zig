@@ -355,6 +355,7 @@ comptime {
     _ = @import("rust/tests/body/passes/naked.zig");
     _ = @import("rust/tests/body/passes/patterns.zig");
     _ = @import("rust/tests/body/pattern.zig");
+    _ = @import("rust/tests/body/raw_address.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
     _ = @import("rust/tests/code_digest.zig");

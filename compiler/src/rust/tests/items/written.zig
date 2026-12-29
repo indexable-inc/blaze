@@ -140,6 +140,21 @@ test "rust.items a Copy impl needs every field to be Copy for its lifetimes" {
         .{ "struct B<'l,'m>(T2<'l,'m>); impl<'l,'m> Copy for B<'l,'m>{}", "E0204" },
         .{ "struct B<'l,'m>(T2<'l,'m>); impl<'l> Copy for B<'l,'l>{}", null },
         .{ "struct B<'l,'m>(T2<'l,'m>); impl<'l:'m,'m:'l> Copy for B<'l,'m>{}", null },
+        .{ "struct H<T>(T); impl<T:Copy+'static> Copy for H<T>{} struct B(H<fn(&u8)>); impl Copy for B{}", null },
+        .{
+            "struct H<T>(T); impl<T:Copy+'static> Copy for H<T>{} struct B<'l>(H<fn(&u8)>,H<&'l u8>); impl<'l> Copy for B<'l>{}",
+            "E0204",
+        },
+        // rustc accepts this one: it tries each of the two clauses about `U::A`.
+        .{
+            "trait Kind{type A;} struct W<'g,T>(&'g u8,T); impl<'g,T:Copy+'g> Copy for W<'g,T>{} struct B<'l,'m,U:Kind>(W<'l,(fn(u8),*const U::A)>,&'m u8); impl<'l,'m,U:Kind<A:Copy+'m>+Copy+'l> Copy for B<'l,'m,U>{}",
+            "GapTraitOpaque",
+        },
+        // It is E0204, but the parts of a function pointer do not refuse.
+        .{
+            "struct H<T>(T); impl<T:Copy+'static> Copy for H<T>{} struct B<'l>(H<fn(&'l u8)>); impl<'l> Copy for B<'l>{}",
+            "GapTraitOpaque",
+        },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
