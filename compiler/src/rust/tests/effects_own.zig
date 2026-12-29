@@ -238,15 +238,19 @@ test "rust.ext_effects a panic that constants rule out is none" {
             "const LOW:f64=-0.0; fn f()->i32 / {} { if LOW == 0.0 { booms() } else { 3 } } " ++ entry ++ "{ f() }",
             .{ .fault = "Forbidden effect panic in f -> booms -> boom" },
         },
-        // Those of an address and of a `u24` do not.
+        // Those of an address do not.
         .{
             "const P:*const u8=0 as *const u8; const Q:*const u8=8 as *const u8; fn f()->i32 / {} { if P == Q { booms() } else { 3 } } " ++
                 entry ++
                 "{ f() }",
             .{ .row = 0 },
         },
+        // A cast to or from a type of 24 bits keeps the number.
         .{ "fn f()->i32 / {} { if 1u24 as u32 > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
-        .{ "fn f()->i32 / {} { if 1u32 as u24 as u32 > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
+        .{
+            "fn f()->i32 / {} { if 1u32 as u24 as u32 > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }",
+            .{ .row = 0 },
+        },
         .{ "fn f()->i32 / {} { if -3i24 as i32 > 0 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
         // What is below zero is a target by its bits.
         .{

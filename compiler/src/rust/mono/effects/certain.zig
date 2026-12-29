@@ -33,8 +33,8 @@ pub const Certain = struct {
     const Wide = i130;
 
     /// How many steps `settled` goes back. A division of unsigned numbers by a constant that went through three names
-    /// takes nine: the comparison with zero, the divisor, two for each name, and the constant. Each step can ask for two
-    /// operands, so it is low.
+    /// takes nine: the comparison with zero, the divisor, two for each name, and the constant. Each step can ask for
+    /// two operands, so it is low.
     const steps_max = 9;
 
     /// What `x` is before statement `end` of block `n`.

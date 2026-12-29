@@ -1820,7 +1820,13 @@ test "rust.world a number has its sign, and all its digits, in a type of any siz
     var out: rust.mono.Product = .{};
     const c = try rust.compile.add(
         &s,
-        header ++ "const LOW: i24 = -3; fn low() -> i24 { LOW } const HIGH: u128 = 170141183460469231731687303715884105728; fn high() -> u128 { HIGH } fn run() -> i32 { -7 }",
+        header ++
+            \\const LOW: i24 = -3;
+            \\fn low() -> i24 { LOW }
+            \\const HIGH: u128 = 170141183460469231731687303715884105728;
+            \\fn high() -> u128 { HIGH }
+            \\fn run() -> i32 { -7 }
+        ,
         &out,
         .rust2024,
         &.{},
