@@ -210,7 +210,7 @@ pub const Certain = struct {
         return signed(c.ts, c.ts.get(t).ct_int) catch null;
     }
 
-    /// The number that a constant is.
+    /// The number that a constant is, unless it is a float.
     fn known(c: Certain, k: g.Constant) !?T {
         const t: T = switch (k.value) {
             .term => |y| y,
@@ -224,7 +224,8 @@ pub const Certain = struct {
             },
             else => return null,
         };
-        return if (c.ts.tag(t) == .ct_int) t else null;
+        // The bits of a float have another order than its numbers, and two zeros are equal.
+        return if (c.ts.tag(t) == .ct_int and !ty.floating(c.ts.get(t).ct_int.ty)) t else null;
     }
 
     fn width(c: Certain, x: g.Operand) ?u32 {
