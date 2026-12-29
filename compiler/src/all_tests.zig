@@ -22,6 +22,8 @@ comptime {
     _ = @import("cli/cell.zig");
     _ = @import("cli/cell_events.zig");
     _ = @import("cli/command_index.zig");
+    _ = @import("cli/daemon.zig");
+    _ = @import("cli/daemon_wire.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/effects.zig");
     _ = @import("cli/env_cmd.zig");
@@ -243,6 +245,7 @@ comptime {
     _ = @import("rust/items/lower.zig");
     _ = @import("rust/items/processor.zig");
     _ = @import("rust/items/tests.zig");
+    _ = @import("rust/kept.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
     _ = @import("rust/layout/shapes.zig");
@@ -358,6 +361,7 @@ comptime {
     _ = @import("rust/tests/code_facts.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
+    _ = @import("rust/tests/devirt.zig");
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/effects_own.zig");
     _ = @import("rust/tests/flow.zig");

@@ -28,6 +28,7 @@ pub const Emitted = struct {
     frame: u32,
     alignment: u32,
     framed: bool = true,
+    allow_nonleaf_r15: bool = false,
     landings: []const common.Landing = &.{},
     vectors: []const u5 = &.{},
     shrink_wrap: ?check.Input.ShrinkWrap = null,
@@ -87,11 +88,30 @@ fn convention(kind: Convention) check.Abi {
     return abi;
 }
 
-/// Whether a native function can safely allocate r15 as a callee-saved register.
-/// Restrict to leaf functions without SFI accesses so callers never overwrite a callee's sandbox base.
-pub fn canUseR15(f: *const ssa.Function) bool {
+/// Whether `f` contains any indexed sandbox (`sfi_*`) accesses, which read `r15` as the sandbox base.
+pub fn hasSfiOps(f: *const ssa.Function) bool {
     for (f.insts.items(.op)) |op| switch (op) {
-        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .call, .call_indirect => return false,
+        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Whether any function in `m` uses indexed sandbox (`sfi_*`) accesses.
+pub fn moduleHasSfi(m: *const ssa.Module) bool {
+    for (m.functions.items) |*f| {
+        if (hasSfiOps(f)) return true;
+    }
+    return false;
+}
+
+/// Whether a native function can safely allocate `r15` as a callee-saved register.
+/// When `allow_nonleaf` is false (standalone compilation or a module containing SFI ops),
+/// restrict to leaf functions so callers never overwrite a callee's sandbox base.
+pub fn canUseR15(f: *const ssa.Function, allow_nonleaf: bool) bool {
+    for (f.insts.items(.op)) |op| switch (op) {
+        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return false,
+        .call, .call_indirect => if (!allow_nonleaf) return false,
         else => {},
     };
     return true;
@@ -169,13 +189,14 @@ pub fn verify(
     kind: Convention,
     locs: []const common.Loc,
     masks: ?[]const u32,
+    fp_masks: ?[]const u16,
     refs: anytype,
     e: Emitted,
     trace: ?*@import("../../ir/explain.zig").Trace,
 ) check.Error!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const in = try input(arena.allocator(), f, kind, locs, masks, refs, e);
+    const in = try input(arena.allocator(), f, kind, locs, masks, fp_masks, refs, e);
     const isa = Decoder{ .code = e.code };
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
@@ -199,12 +220,25 @@ fn ripPatchPos(code: []const u8, word_idx: u32, rd: u5, expected_op: u8) u32 {
     return start;
 }
 
+/// Validates an x86-64 `extern_addr` patch: either RIP-relative `call/jmp [rip + disp32]`
+/// (`FF 15/25 disp32`, `rd == 0`) or `mov rd, [rip + disp32]` (`48/4c 8b /r disp32`).
+fn externPatchPos(code: []const u8, word_idx: u32, rd: u5) u32 {
+    if (word_idx >= 2 and word_idx <= code.len and code.len - word_idx >= 4) {
+        const start = word_idx - 2;
+        if (code[start] == 0xff and (code[start + 1] == 0x15 or code[start + 1] == 0x25)) {
+            return if (rd == 0) start else math.maxInt(u32);
+        }
+    }
+    return ripPatchPos(code, word_idx, rd, 0x8b);
+}
+
 pub fn input(
     a: mem.Allocator,
     f: *const ssa.Function,
     kind: Convention,
     locs: []const common.Loc,
     masks: ?[]const u32,
+    fp_masks: ?[]const u16,
     refs: anytype,
     e: Emitted,
 ) error{OutOfMemory}!check.Input {
@@ -212,7 +246,7 @@ pub fn input(
     const framed = e.framed and kind != .strict;
     var abi = named[@backingInt(f.convention)];
     if (!framed) abi.frame = NO;
-    if (kind != .strict and canUseR15(f)) abi.pinned = 0;
+    if (kind != .strict and canUseR15(f, e.allow_nonleaf_r15)) abi.pinned = 0;
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;
@@ -258,14 +292,14 @@ pub fn input(
             }),
         },
         .external => |p| try externs.append(a, .{
-            .pos = ripPatchPos(e.code, p.word_idx, p.rd, 0x8b),
+            .pos = externPatchPos(e.code, p.word_idx, p.rd),
             .rd = NO,
             .value = p.sym_id,
         }),
     };
-    // Validate every jump table's normalization, unsigned bounds guard, 4-instruction dispatch sequence
-    // (`sub idx, min_val`, `cmp idx, span`, `ja default`, `lea base, [rip+disp]`,
-    // `movsxd idx, dword [base + idx*4]`, `add base, idx`, `jmp base`), and every `i32` target offset
+    // Validate every jump table's normalization, optional unsigned bounds guard, 4-instruction dispatch
+    // sequence (`sub idx, min_val`, `cmp idx, span`, `ja default`, `lea base, [rip+disp]`,
+    // `movsxd off, dword [base + idx*4]`, `add base, off`, `jmp base`), and every `i32` target offset
     // against `e.code`. Any mismatch sets `table_pos = maxInt(u32)` so `regalloc_check` rejects the function.
     const checked_tables = try a.alloc(check.Input.JumpTable, e.jump_tables.len);
     const dec = Decoder{ .code = e.code[0..e.exit] };
@@ -273,7 +307,10 @@ pub fn input(
         out_jt.* = jt;
         const validated_idx: ?u8 = blk: {
             if (jt.targets.len == 0 or jt.targets.len > 256) break :blk null;
-            if (jt.norm_pos > jt.cmp_pos or jt.cmp_pos >= jt.lea_pos) break :blk null;
+            if (jt.exhaustive) {
+                if (jt.min_val != 0 or jt.norm_pos != jt.lea_pos or jt.cmp_pos != jt.lea_pos) break :blk null;
+            } else if (jt.norm_pos > jt.cmp_pos or jt.cmp_pos >= jt.lea_pos) break :blk null;
+
             if (jt.lea_pos + 7 > e.exit or jt.table_pos < e.exit or jt.table_pos % 4 != 0) break :blk null;
             const table_bytes = math.mul(usize, jt.targets.len, 4) catch break :blk null;
             if (jt.table_pos > e.code.len or e.code.len - jt.table_pos < table_bytes) break :blk null;
@@ -284,7 +321,7 @@ pub fn input(
             if (base_reg == 4) break :blk null;
             const disp = mem.readInt(i32, b[3..7], .little);
             if (@as(i64, jt.lea_pos) + 7 + disp != jt.table_pos) break :blk null;
-            // 2. `movsxd idx, dword [base + idx*4]` (opcode 0x63, REX.W=1, SIB scale=2 (x4), disp=0).
+            // 2. `movsxd off, dword [base + idx*4]` (opcode 0x63, REX.W=1, SIB scale=2 (x4), disp=0).
             const load_pos = jt.lea_pos + 7;
             const s_load = dec.decode(load_pos) orelse break :blk null;
             if (s_load.kind != .load or
@@ -293,7 +330,8 @@ pub fn input(
                 s_load.base != base_reg or
                 s_load.index == NO or
                 s_load.index == base_reg or
-                s_load.rd != s_load.index or
+                s_load.rd == NO or
+                s_load.rd == base_reg or
                 s_load.disp != 0) break :blk null;
             // Verify SIB scale bits == 0b10 (x4) directly on the encoded bytes (`REX 63 ModRM SIB`).
             const lb = e.code[load_pos..s_load.next];
@@ -301,7 +339,8 @@ pub fn input(
                 break :blk null;
             }
             const idx_reg = s_load.index;
-            // 3. `add base, idx` (`4x 01/03 ModRM`).
+            const off_reg = s_load.rd;
+            // 3. `add base, off` (`4x 01/03 ModRM`).
             const s_add = dec.decode(s_load.next) orelse break :blk null;
             const ab = e.code[s_load.next..s_add.next];
             if (s_add.kind != .op or
@@ -309,7 +348,7 @@ pub fn input(
                 (ab[0] & 0xf8) != 0x48 or
                 (ab[1] != 0x01 and ab[1] != 0x03) or
                 s_add.rd != base_reg or
-                !((s_add.a == base_reg and s_add.b == idx_reg) or (s_add.a == idx_reg and s_add.b == base_reg)))
+                !((s_add.a == base_reg and s_add.b == off_reg) or (s_add.a == off_reg and s_add.b == base_reg)))
             {
                 break :blk null;
             }
@@ -343,24 +382,28 @@ pub fn input(
                 const sub_dst: u8 = ((sb[0] & 1) << 3) | (sb[2] & 7);
                 if (sub_src != tmp_reg or sub_dst != idx_reg) break :blk null;
             }
-            // 6. Unsigned bounds check (`cmp idx_reg, span; ja out_of_range`) immediately before `jt.lea_pos`.
-            const s_cmp = dec.decode(jt.cmp_pos) orelse break :blk null;
-            const cb = e.code[jt.cmp_pos..s_cmp.next];
-            if (cb.len < 4 or (cb[0] & 0xfe) != 0x48 or (cb[2] & 0xf8) != 0xf8) break :blk null;
-            if ((((cb[0] & 1) << 3) | (cb[2] & 7)) != idx_reg) break :blk null;
-            const span: i32 = @intCast(jt.targets.len - 1);
-            if (cb[1] == 0x83) {
-                if (cb.len != 4 or @as(i32, @as(i8, @bitCast(cb[3]))) != span) break :blk null;
-            } else if (cb[1] == 0x81) {
-                if (cb.len != 7 or mem.readInt(i32, cb[3..7], .little) != span) break :blk null;
-            } else {
-                break :blk null;
+            // 6. Unsigned bounds check (`cmp idx_reg, span; ja out_of_range`) immediately before `jt.lea_pos`
+            //    for non-exhaustive tables. Exhaustive tables prove `0 <= scrutinee < targets.len` in
+            //    `regalloc_check.validateJumpTables`.
+            if (!jt.exhaustive) {
+                const s_cmp = dec.decode(jt.cmp_pos) orelse break :blk null;
+                const cb = e.code[jt.cmp_pos..s_cmp.next];
+                if (cb.len < 4 or (cb[0] & 0xfe) != 0x48 or (cb[2] & 0xf8) != 0xf8) break :blk null;
+                if ((((cb[0] & 1) << 3) | (cb[2] & 7)) != idx_reg) break :blk null;
+                const span: i32 = @intCast(jt.targets.len - 1);
+                if (cb[1] == 0x83) {
+                    if (cb.len != 4 or @as(i32, @as(i8, @bitCast(cb[3]))) != span) break :blk null;
+                } else if (cb[1] == 0x81) {
+                    if (cb.len != 7 or mem.readInt(i32, cb[3..7], .little) != span) break :blk null;
+                } else {
+                    break :blk null;
+                }
+                const ja_pos = s_cmp.next;
+                if (ja_pos + 6 != jt.lea_pos) break :blk null;
+                if (e.code[ja_pos] != 0x0f or e.code[ja_pos + 1] != 0x87) break :blk null;
+                const ja_disp = mem.readInt(i32, e.code[ja_pos + 2 ..][0..4], .little);
+                if (@as(i64, jt.lea_pos) + ja_disp != s_jmp.next) break :blk null;
             }
-            const ja_pos = s_cmp.next;
-            if (ja_pos + 6 != jt.lea_pos) break :blk null;
-            if (e.code[ja_pos] != 0x0f or e.code[ja_pos + 1] != 0x87) break :blk null;
-            const ja_disp = mem.readInt(i32, e.code[ja_pos + 2 ..][0..4], .little);
-            if (@as(i64, jt.lea_pos) + ja_disp != s_jmp.next) break :blk null;
             // 7. Every `i32` table entry equals `starts[target] - jt.table_pos`.
             for (jt.targets, 0..) |target, k| {
                 if (target >= starts.len) break :blk null;
@@ -390,6 +433,7 @@ pub fn input(
         .jumps = jumps.items,
         .landings = e.landings,
         .masks = masks,
+        .fp_masks = fp_masks,
         .patches = .{
             .call = calls.items,
             .fn_ptr = functions.items,
@@ -427,11 +471,42 @@ pub const Decoder = struct {
         return s;
     }
 
-    /// The x86-64 128-bit SSE (or VEX-128 for `66 0F 38` / `66 0F`) instruction `code` with any XMM0..15 registers,
-    /// or null if the bytes do not match.
+    /// The x86-64 128-bit SSE (or VEX-128 for `66 0F 38` / `66 0F`) or 256-bit VEX (`vex256_*`) instruction `code`
+    /// with any XMM/YMM0..15 registers, or null if the bytes do not match.
     pub fn given(self: Decoder, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
         if (words) return null;
         const x86 = ssa.Encoded.X86.decode(code) orelse return null;
+        if (x86.isWide256()) {
+            if (x86.onto or sources != 2) return null;
+            var r = Reader{ .code = self.code, .at = pos };
+            const first = r.byte();
+            if (first != 0xc4 and first != 0xc5) return null;
+            const want_map: u8 = if (x86.kind == .vex256_66_0f) 1 else 2;
+            const want_w: u1 = if (x86.kind == .vex256_66_0f38_w1) 1 else 0;
+            const v = readVex(&r, first);
+            if (v.map != want_map or v.pp != 1 or v.w != want_w or !v.wide_vec) return null;
+            if (v.op != x86.opcode) return null;
+            r.rex = (@as(u8, v.r) << 2) | (@as(u8, v.x) << 1) | v.b;
+            const m = modrm(&r) orelse return null;
+            if (r.short or r.at - pos > 15) return null;
+            if (m.index == NO and v.x != 0) return null;
+            if (m.rm == NO) {
+                var s = m.load(vec(m.reg), 32) orelse return null;
+                s.next = r.at;
+                s.c = vec(v.vvvv);
+                s.mem_arith = .ordered;
+                return s;
+            }
+            return .{
+                .kind = .op,
+                .next = r.at,
+                .rd = vec(m.reg),
+                .a = vec(v.vvvv),
+                .b = vec(m.rm),
+                .order = .arith,
+                .width = 32,
+            };
+        }
         const want_sources: u8 = if (x86.kind == .op_0f38_xmm0) 2 else 1;
         if (sources != want_sources) return null;
         var r = Reader{ .code = self.code, .at = pos };
@@ -440,7 +515,7 @@ pub const Decoder = struct {
             const want_map: u8 = switch (x86.kind) {
                 .op_66_0f38 => 2,
                 .op_66_0f => 1,
-                .op_0f38, .op_0f38_xmm0 => return null,
+                .op_0f38, .op_0f38_xmm0, .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => return null,
             };
             const v = readVex(&r, first);
             if (v.map != want_map or v.pp != 1 or v.w != 0 or v.wide_vec or v.x != 0) return null;
@@ -464,6 +539,7 @@ pub const Decoder = struct {
                 b = r.byte();
             },
             .op_0f38, .op_0f38_xmm0 => {},
+            .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => unreachable,
         }
         if ((b & 0xf0) == 0x40) {
             if ((b & 0x0a) != 0) return null;
@@ -474,6 +550,7 @@ pub const Decoder = struct {
         switch (x86.kind) {
             .op_0f38, .op_0f38_xmm0, .op_66_0f38 => if (r.byte() != 0x38) return null,
             .op_66_0f => {},
+            .vex256_66_0f, .vex256_66_0f38, .vex256_66_0f38_w1 => unreachable,
         }
         if (r.byte() != x86.opcode) return null;
         const modrm_byte = r.byte();
@@ -493,38 +570,61 @@ pub const Decoder = struct {
     }
 };
 
-/// Decodes every GPR written by `code`, matching each direct `call rel32` against `refs` (in code order).
-/// Indirect calls/jumps, syscalls, unmatched calls, or undecodable bytes saturate to `full_mask`.
-pub fn clobberMask(code: []const u8, refs: anytype, full_mask: u32) u32 {
-    if (code.len == 0) return full_mask;
+pub const ClobberMasks = struct {
+    gp: u32,
+    fp: u16,
+};
+
+/// Decodes every GPR (0..15) and XMM (0..15) register written by `code`, matching each direct `call rel32` against
+/// `refs` (in code order). Indirect calls/jumps, syscalls, unmatched calls, or undecodable bytes saturate to
+/// `{ full_gp, full_fp }`. `vzeroupper` preserves bits 0..127 of XMM0..15 (upper YMM/ZMM lanes are invalidated at
+/// calls separately).
+pub fn clobberMasks(code: []const u8, refs: anytype, full_gp: u32, full_fp: u16) ClobberMasks {
+    const full: ClobberMasks = .{ .gp = full_gp, .fp = full_fp };
+    if (code.len == 0) return full;
     const decoder = Decoder{ .code = code };
-    var mask: u32 = 0;
+    var gp: u32 = 0;
+    var fp: u16 = 0;
     var returns = false;
     var ref_idx: usize = 0;
     var pos: u32 = 0;
     while (pos < code.len) {
-        const s = decoder.decode(pos) orelse return full_mask;
+        const s = decoder.decode(pos) orelse return full;
         std.debug.assert(s.next > pos);
         switch (s.kind) {
-            .call_reg, .jump_reg, .syscall => return full_mask,
+            .call_reg, .jump_reg, .syscall => return full,
             .call => {
                 const disp = pos + 1;
                 while (ref_idx < refs.len and (refs[ref_idx] != .call or refs[ref_idx].call.word_idx < disp)) {
                     ref_idx += 1;
                 }
-                if (ref_idx >= refs.len or refs[ref_idx].call.word_idx != disp) return full_mask;
+                if (ref_idx >= refs.len or refs[ref_idx].call.word_idx != disp) return full;
                 ref_idx += 1;
             },
             .ret => returns = true,
             else => {},
         }
-        if (s.rd < 16) mask |= @as(u32, 1) << @intCast(s.rd);
-        if (s.rd2 < 16) mask |= @as(u32, 1) << @intCast(s.rd2);
+        inline for (.{ s.rd, s.rd2 }) |dst| {
+            if (dst < 16) {
+                gp |= @as(u32, 1) << @intCast(dst);
+            } else if (dst >= FP and dst < FP + 16) {
+                fp |= @as(u16, 1) << @intCast(dst - FP);
+            }
+        }
         pos = s.next;
     }
-    // A caller takes its result from rax (and rdx on SysV), even from a function that never returns.
-    if (!returns) mask |= (1 << RAX) | (1 << RDX);
-    return mask & full_mask;
+    // A caller takes its result from rax/rdx or xmm0/xmm1, even from a function that never returns.
+    if (!returns) {
+        gp |= (1 << RAX) | (1 << RDX);
+        fp |= 0x0003;
+    }
+    return .{ .gp = gp & full_gp, .fp = fp & full_fp };
+}
+
+/// Decodes every GPR written by `code`, matching each direct `call rel32` against `refs` (in code order).
+/// Indirect calls/jumps, syscalls, unmatched calls, or undecodable bytes saturate to `full_mask`.
+pub fn clobberMask(code: []const u8, refs: anytype, full_mask: u32) u32 {
+    return clobberMasks(code, refs, full_mask, 0xffff).gp;
 }
 
 const Reader = struct {
@@ -580,6 +680,7 @@ const Operands = struct {
             .rd = rd,
             .base = m.base,
             .index = m.index,
+            .scale = m.scale,
             .disp = m.disp,
             .width = width,
             .order = if (m.scale != 0) .arith else .none,
@@ -593,6 +694,7 @@ const Operands = struct {
             .a = a,
             .base = m.base,
             .index = m.index,
+            .scale = m.scale,
             .disp = m.disp,
             .width = width,
             .order = if (m.scale != 0) .arith else .none,
@@ -691,7 +793,7 @@ fn instruction(r: *Reader) ?Step {
         0xe9 => return if (prefix == .none and r.rex == null) .{ .kind = .jump, .target = r.branch(i32) } else null,
         0xe8 => return if (prefix == .none and r.rex == null) .{ .kind = .call, .target = r.branch(i32) } else null,
         0x70...0x7f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i8) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i8) }
         else
             null,
         0x62 => return if (prefix != .none or r.rex != null) null else decodeEvex(r),
@@ -727,6 +829,8 @@ fn instruction(r: *Reader) ?Step {
         0x83,
         0xc1,
         0xc6,
+        0x28,
+        0x80,
         0xc7,
         0xd3,
         0xf7,
@@ -777,6 +881,8 @@ fn instruction(r: *Reader) ?Step {
                     .rd = reg,
                     .a = m.base,
                     .b = m.index,
+                    .scale = m.scale,
+                    .disp = m.disp,
                     .order = if (m.scale != 0) .arith else .none,
                 };
             }
@@ -784,8 +890,8 @@ fn instruction(r: *Reader) ?Step {
             return .{ .kind = .add, .rd = reg, .a = m.base, .disp = m.disp };
         },
         0x03, 0x0b, 0x23, 0x2b, 0x33 => {
-            if (!r.wide or rm != NO) return null;
-            var s = m.load(reg, 8) orelse return null;
+            if (prefix != .none or rm != NO) return null;
+            var s = m.load(reg, width) orelse return null;
             s.c = reg;
             s.mem_arith = if (op == 0x2b) .ordered else .any;
             s.flags_out = true;
@@ -837,6 +943,16 @@ fn instruction(r: *Reader) ?Step {
             s.rd = reg;
             return s;
         },
+        0xff => {
+            if (prefix != .none) return null;
+            if (rm == NO and (!m.rip or r.rex != null)) return null;
+            if (rm == SP) return null;
+            return switch (m.reg & 7) {
+                2 => .{ .kind = .call_reg, .a = rm },
+                4 => .{ .kind = .jump_reg, .a = rm },
+                else => null,
+            };
+        },
         else => {},
     }
     if (rm == NO) return null;
@@ -869,6 +985,11 @@ fn instruction(r: *Reader) ?Step {
             .flags_in = true,
             .flags_out = true,
         },
+        0x28 => {
+            if (prefix != .none or r.wide or reg == SP) return null;
+            if (r.rex == null and (m.rm >= 4 or m.reg >= 4)) return null;
+            return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .order = .arith, .flags_out = true };
+        },
         0x29 => return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .order = .arith, .flags_out = true },
         0x31 => {
             if (rm == reg and width >= 4) return .{ .kind = .imm, .rd = rm, .imm = 0, .flags_out = true };
@@ -884,6 +1005,12 @@ fn instruction(r: *Reader) ?Step {
             if (prefix != .none or reg == SP) return null;
             _ = if (op == 0x6b) @as(i64, r.int(i8)) else r.int(i32);
             return .{ .kind = .op, .rd = reg, .b = rm, .order = .arith, .flags_clobber = true };
+        },
+        0x80 => {
+            if (prefix != .none or r.wide or (m.reg & 7) != 3) return null;
+            if (r.rex == null and m.rm >= 4) return null;
+            _ = r.byte();
+            return .{ .kind = .op, .rd = rm, .a = rm, .flags_in = true, .flags_out = true };
         },
         0x81, 0x83 => {
             if (prefix != .none) return null;
@@ -904,6 +1031,10 @@ fn instruction(r: *Reader) ?Step {
             };
         },
         0xc1, 0xd3 => {
+            if (op == 0xc1 and prefix == .op16 and !r.wide and m.reg == 1) {
+                const eff = r.byte() & 31;
+                return .{ .kind = .op, .rd = rm, .a = rm, .flags_clobber = eff != 0 };
+            }
             if (prefix != .none) return null;
             const kind = m.reg & 7;
             if (kind != 1 and kind != 4 and kind != 5 and kind != 7) return null;
@@ -929,7 +1060,15 @@ fn instruction(r: *Reader) ?Step {
             if (m.reg == 3) return .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true };
             if (!r.wide) return null;
             return switch (m.reg & 7) {
-                4, 5 => .{ .kind = .op, .rd = RAX, .rd2 = RDX, .a = RAX, .b = rm, .flags_clobber = true },
+                4, 5 => .{
+                    .kind = .op,
+                    .rd = RAX,
+                    .rd2 = RDX,
+                    .a = RAX,
+                    .b = rm,
+                    .flags_out = true,
+                    .flags_ovf_only = true,
+                },
                 6, 7 => .{
                     .kind = .op,
                     .rd = RAX,
@@ -942,11 +1081,6 @@ fn instruction(r: *Reader) ?Step {
                 },
                 else => null,
             };
-        },
-        0xff => return switch (m.reg & 7) {
-            2 => .{ .kind = .call_reg, .a = rm },
-            4 => .{ .kind = .jump_reg, .a = rm },
-            else => null,
         },
         else => return null,
     }
@@ -1008,7 +1142,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             else => null,
         } else null,
         0x80...0x8f => return if (prefix == .none and r.rex == null)
-            .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) }
+            .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i32) }
         else
             null,
         // BSWAP r32 / r64 for all GPRs except RSP.
@@ -1050,17 +1184,32 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x40...0x4f => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .b = gpr(m.reg), .order = .choose, .flags_in = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.rm),
+                .b = gpr(m.reg),
+                .order = .choose,
+                .flags_in = true,
+                .flags_need_all = (op & 0x0f) > 3,
+            },
         0x90...0x9f => {
             if (m.rm == NO) return null;
             const to = low8(r, m.rm);
             if (to == 4) return null;
-            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true };
+            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true, .flags_need_all = (op & 0x0f) > 3 };
         },
         0xaf => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_clobber = true },
+            .{
+                .kind = .op,
+                .rd = gpr(m.reg),
+                .a = gpr(m.reg),
+                .b = gpr(m.rm),
+                .flags_out = true,
+                .flags_ovf_only = true,
+            },
         0xb6, 0xb7 => {
             const byte = op == 0xb6;
             if (m.rm == NO) return m.load(gpr(m.reg), if (byte) 1 else 2);
@@ -1106,7 +1255,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x11 => return m.store(vec(m.reg), 16),
         0x28 => return if (m.rm == NO) null else .{ .kind = .move, .rd = vec(m.reg), .a = vec(m.rm) },
         0x2e => return comparison(m),
-        0x57, 0x58, 0x59, 0x5c, 0x5e, 0xc6 => {},
+        0x57, 0x58, 0x59, 0x5a, 0x5c, 0x5e, 0xc6 => {},
         else => return null,
     };
     const d = vec(m.reg);
@@ -1149,6 +1298,11 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x58, 0x59 => {
             var s = two;
             s.width = fp_width;
+            return s;
+        },
+        0x5a => if (prefix == .none) {
+            var s = one;
+            s.width = 16;
             return s;
         },
         0x5c, 0x5e => {
@@ -1297,33 +1451,124 @@ fn decodeVexBody(
     const m = modrm(r) orelse return null;
     if (m.index == NO and x_bit != 0) return null;
     if (m.rm == NO) {
-        if (map != 1 or w != 0) return null;
-        if (vvvv == 0) switch (op) {
-            0x10 => return switch (pp) {
-                0 => m.load(vec(m.reg), vec_width), // vmovups
-                2 => if (!wide_vec) m.load(vec(m.reg), 4) else null, // vmovss
-                3 => if (!wide_vec) m.load(vec(m.reg), 8) else null, // vmovsd
-                else => null,
-            },
-            0x11 => return switch (pp) {
-                0 => m.store(vec(m.reg), vec_width), // vmovups
-                2 => if (!wide_vec) m.store(vec(m.reg), 4) else null, // vmovss
-                3 => if (!wide_vec) m.store(vec(m.reg), 8) else null, // vmovsd
-                else => null,
-            },
-            0x6f => return if (pp == 2) m.load(vec(m.reg), vec_width) else null, // vmovdqu
-            0x7f => return if (pp == 2) m.store(vec(m.reg), vec_width) else null, // vmovdqu
-            else => {},
-        };
-        if (!wide_vec and (pp == 2 or pp == 3)) switch (op) {
-            0x58, 0x59, 0x5c, 0x5e => {
-                var s = m.load(vec(m.reg), if (pp == 2) 4 else 8) orelse return null;
+        if (map == 1 and w == 0) {
+            if (vvvv == 0) switch (op) {
+                0x10 => return switch (pp) {
+                    0 => m.load(vec(m.reg), vec_width), // vmovups
+                    2 => if (!wide_vec) m.load(vec(m.reg), 4) else null, // vmovss
+                    3 => if (!wide_vec) m.load(vec(m.reg), 8) else null, // vmovsd
+                    else => null,
+                },
+                0x11 => return switch (pp) {
+                    0 => m.store(vec(m.reg), vec_width), // vmovups
+                    2 => if (!wide_vec) m.store(vec(m.reg), 4) else null, // vmovss
+                    3 => if (!wide_vec) m.store(vec(m.reg), 8) else null, // vmovsd
+                    else => null,
+                },
+                0x6f => return if (pp == 2) m.load(vec(m.reg), vec_width) else null, // vmovdqu
+                0x7f => return if (pp == 2) m.store(vec(m.reg), vec_width) else null, // vmovdqu
+                0x5a => if (wide_vec and pp == 0) {
+                    var s = m.load(vec(m.reg), 32) orelse return null;
+                    s.mem_arith = .widen_f32_f64;
+                    return s;
+                },
+                else => {},
+            };
+            if (!wide_vec and (pp == 2 or pp == 3)) switch (op) {
+                0x58, 0x59, 0x5c, 0x5e => {
+                    var s = m.load(vec(m.reg), if (pp == 2) 4 else 8) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                    return s;
+                },
+                else => {},
+            };
+            if (wide_vec) {
+                if (pp == 0 or pp == 1) switch (op) {
+                    0x58, 0x59, 0x5c, 0x5e => {
+                        var s = m.load(vec(m.reg), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                        return s;
+                    },
+                    else => {},
+                };
+                if (pp == 1) switch (op) {
+                    0x74...0x76,
+                    0xd4,
+                    0xd5,
+                    0xdb,
+                    0xdc,
+                    0xdd,
+                    0xeb,
+                    0xec,
+                    0xed,
+                    0xef,
+                    0xfc...0xfe,
+                    => {
+                        var s = m.load(vec(m.reg), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = .any;
+                        return s;
+                    },
+                    0x60...0x6d, 0xd8, 0xd9, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9, 0xf5, 0xf6, 0xf8...0xfb => {
+                        var s = m.load(vec(m.reg), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = .ordered;
+                        return s;
+                    },
+                    else => {},
+                };
+            }
+            return null;
+        }
+        if (wide_vec and map == 2 and pp == 1) {
+            if (op == 0xb8) {
+                var s = m.load(vec(m.reg), 32) orelse return null;
+                s.a = vec(m.reg);
                 s.c = vec(vvvv);
-                s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                s.mem_arith = if (w == 1) .fma3_f64 else .fma3_f32;
                 return s;
-            },
-            else => {},
-        };
+            }
+            if (op == 0x40 and w == 0) {
+                var s = m.load(vec(m.reg), 32) orelse return null;
+                s.c = vec(vvvv);
+                s.mem_arith = .any;
+                return s;
+            }
+            switch (op) {
+                0x00,
+                0x04,
+                0x08,
+                0x09,
+                0x0a,
+                0x0b,
+                0x0c,
+                0x0d,
+                0x16,
+                0x2b,
+                0x36,
+                0x46,
+                0xcf,
+                0xdc,
+                0xdd,
+                0xde,
+                0xdf,
+                => if (w == 0) {
+                    var s = m.load(vec(m.reg), 32) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = .ordered;
+                    return s;
+                },
+                0x45, 0x47 => {
+                    var s = m.load(vec(m.reg), 32) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = .ordered;
+                    return s;
+                },
+                else => {},
+            }
+        }
         return null;
     }
     // BMI1 `andn` (`0F38 F2`), `blsr`/`blsmsk`/`blsi` (`0F38 F3 /1..3`),
@@ -1377,11 +1622,11 @@ fn decodeVexBody(
             return .{ .kind = .op, .rd = reg_x, .a = rm_x, .b = vvvv_x, .width = vec_width, .order = .arith };
         }
         if (wide_vec) {
-            if (op == 0x38) {
+            if (op == 0x38 or op == 0x18) {
                 _ = r.byte();
                 return .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = 32, .order = .arith };
             }
-            if (op == 0x39 and vvvv == 0) {
+            if ((op == 0x39 or op == 0x19) and vvvv == 0) {
                 _ = r.byte();
                 return .{ .kind = .op, .rd = rm_x, .a = reg_x, .width = 16 };
             }
@@ -1389,8 +1634,27 @@ fn decodeVexBody(
         return null;
     }
     if (map == 2 and pp == 1) {
-        if (op == 0xa8 or op == 0xb8) {
-            return .{ .kind = .op, .rd = reg_x, .a = reg_x, .b = vvvv_x, .c = rm_x, .width = vec_width };
+        if (op == 0xb8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = reg_x,
+                .b = vvvv_x,
+                .c = rm_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
+        }
+        if (op == 0xa8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = rm_x,
+                .b = reg_x,
+                .c = vvvv_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
         }
         if (w == 0 and vvvv == 0) switch (op) {
             0x18, 0x58, 0x59, 0x78, 0x79 => return .{ .kind = .op, .rd = reg_x, .a = rm_x, .width = vec_width },
@@ -1401,16 +1665,29 @@ fn decodeVexBody(
                 .{ .kind = .op, .rd = reg_x, .a = reg_x, .b = vvvv_x, .c = rm_x }
             else
                 null,
-            0x00 => if (w == 0)
+            0x00,
+            0x04,
+            0x08,
+            0x09,
+            0x0a,
+            0x0b,
+            0x0c,
+            0x0d,
+            0x16,
+            0x2b,
+            0x36,
+            0x46,
+            0xcf,
+            0xdc,
+            0xdd,
+            0xde,
+            0xdf,
+            => if (w == 0)
                 .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width, .order = .arith }
             else
                 null,
             0x40 => if (w == 0) .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width } else null,
             0x45, 0x47 => .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width, .order = .arith },
-            0x46 => if (w == 0)
-                .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = vec_width, .order = .arith }
-            else
-                null,
             else => null,
         };
     }
@@ -1457,7 +1734,12 @@ fn decodeVexBody(
             .b = if (vvvv == m.rm) NO else vvvv_x,
             .width = fp_width,
         },
-        0x5a => if (!wide_vec and (pp == 2 or pp == 3)) return .{
+        0x5a => if (pp == 0 and vvvv == 0) return .{
+            .kind = .op,
+            .rd = reg_x,
+            .a = rm_x,
+            .width = vec_width,
+        } else if (!wide_vec and (pp == 2 or pp == 3)) return .{
             .kind = .op,
             .rd = reg_x,
             .a = rm_x,
@@ -1511,14 +1793,33 @@ fn decodeVexBody(
             .b = rm_x,
             .width = vec_width,
         },
-        0x74...0x76, 0xd4, 0xd5, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => .{
+        0x74...0x76,
+        0xd4,
+        0xd5,
+        0xda,
+        0xdb,
+        0xdc,
+        0xdd,
+        0xde,
+        0xe0,
+        0xe3,
+        0xe4,
+        0xe5,
+        0xeb,
+        0xec,
+        0xed,
+        0xf4,
+        0xf5,
+        0xf6,
+        0xfc...0xfe,
+        => .{
             .kind = .op,
             .rd = reg_x,
             .a = vvvv_x,
             .b = rm_x,
             .width = vec_width,
         },
-        0x60...0x62, 0x64...0x6b, 0x6c, 0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => .{
+        0x60...0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => .{
             .kind = .op,
             .rd = reg_x,
             .a = vvvv_x,
@@ -1570,28 +1871,85 @@ fn decodeEvex(r: *Reader) ?Step {
     const reg5: u8 = m.reg | (r4 << 4);
     if (m.rm == NO) {
         if (m.index == NO and x_bit != 0) return null;
-        if (map != 1 or vvvv != 0) return null;
-        const mem_info: struct { is_store: bool, width: u8 } = switch (op) {
-            0x6f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = false, .width = vec_width } else return null,
-            0x7f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = true, .width = vec_width } else return null,
-            0x10 => switch (pp) {
-                0 => if (w == 0) .{ .is_store = false, .width = vec_width } else return null,
-                1 => if (w == 1) .{ .is_store = false, .width = vec_width } else return null,
-                2 => if (w == 0 and ll == 0) .{ .is_store = false, .width = 4 } else return null,
-                3 => if (w == 1 and ll == 0) .{ .is_store = false, .width = 8 } else return null,
-                else => return null,
-            },
-            0x11 => switch (pp) {
-                0 => if (w == 0) .{ .is_store = true, .width = vec_width } else return null,
-                1 => if (w == 1) .{ .is_store = true, .width = vec_width } else return null,
-                2 => if (w == 0 and ll == 0) .{ .is_store = true, .width = 4 } else return null,
-                3 => if (w == 1 and ll == 0) .{ .is_store = true, .width = 8 } else return null,
-                else => return null,
-            },
-            else => return null,
-        };
-        if (mod_is_disp8) m.disp *= mem_info.width;
-        return if (mem_info.is_store) m.store(vec(reg5), mem_info.width) else m.load(vec(reg5), mem_info.width);
+        if (map == 1 and vvvv == 0) {
+            const mem_info: ?struct { is_store: bool, width: u8 } = switch (op) {
+                0x6f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = false, .width = vec_width } else null,
+                0x7f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = true, .width = vec_width } else null,
+                0x10 => switch (pp) {
+                    0 => if (w == 0) .{ .is_store = false, .width = vec_width } else null,
+                    1 => if (w == 1) .{ .is_store = false, .width = vec_width } else null,
+                    2 => if (w == 0 and ll == 0) .{ .is_store = false, .width = 4 } else null,
+                    3 => if (w == 1 and ll == 0) .{ .is_store = false, .width = 8 } else null,
+                    else => null,
+                },
+                0x11 => switch (pp) {
+                    0 => if (w == 0) .{ .is_store = true, .width = vec_width } else null,
+                    1 => if (w == 1) .{ .is_store = true, .width = vec_width } else null,
+                    2 => if (w == 0 and ll == 0) .{ .is_store = true, .width = 4 } else null,
+                    3 => if (w == 1 and ll == 0) .{ .is_store = true, .width = 8 } else null,
+                    else => null,
+                },
+                else => null,
+            };
+            if (mem_info) |info| {
+                if (mod_is_disp8) m.disp *= info.width;
+                return if (info.is_store) m.store(vec(reg5), info.width) else m.load(vec(reg5), info.width);
+            }
+            if (pp == 0 and w == 0 and op == 0x5a and ll == 1) {
+                if (mod_is_disp8) m.disp *= 16;
+                var s = m.load(vec(reg5), 32) orelse return null;
+                s.mem_arith = .widen_f32_f64;
+                return s;
+            }
+        }
+        if (ll == 1) {
+            if (mod_is_disp8) m.disp *= 32;
+            if (map == 2 and pp == 1) {
+                if (op == 0xb8) {
+                    var s = m.load(vec(reg5), 32) orelse return null;
+                    s.a = vec(reg5);
+                    s.c = vec(vvvv);
+                    s.mem_arith = if (w == 1) .fma3_f64 else .fma3_f32;
+                    return s;
+                }
+                if (op == 0x40 and w == 0) {
+                    var s = m.load(vec(reg5), 32) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = .any;
+                    return s;
+                }
+                return null;
+            }
+            if (map == 1) {
+                switch (op) {
+                    0x58, 0x59, 0x5c, 0x5e => if ((pp == 0 and w == 0) or (pp == 1 and w == 1)) {
+                        var s = m.load(vec(reg5), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                        return s;
+                    },
+                    else => {},
+                }
+                if (pp == 1) {
+                    const kind: ?@FieldType(Step, "mem_arith") = if (w == 1) switch (op) {
+                        0xd4, 0xdb, 0xeb, 0xef => .any,
+                        0x6c, 0x6d, 0xfb => .ordered,
+                        else => null,
+                    } else switch (op) {
+                        0xd5, 0xdc, 0xdd, 0xec, 0xed, 0xfc...0xfe => .any,
+                        0x60, 0x61, 0x62, 0x68, 0x69, 0x6a, 0xd8, 0xd9, 0xe8, 0xe9, 0xf8...0xfa => .ordered,
+                        else => null,
+                    };
+                    if (kind) |ma| {
+                        var s = m.load(vec(reg5), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = ma;
+                        return s;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     const rm5: u8 = m.rm | (x_bit << 4);
@@ -1652,8 +2010,27 @@ fn decodeEvex(r: *Reader) ?Step {
     }
 
     if (map == 2 and pp == 1) {
-        if (op == 0xa8 or op == 0xb8) {
-            return .{ .kind = .op, .rd = reg_x, .a = reg_x, .b = vvvv_x, .c = rm_x, .width = vec_width };
+        if (op == 0xb8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = reg_x,
+                .b = vvvv_x,
+                .c = rm_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
+        }
+        if (op == 0xa8) {
+            return .{
+                .kind = .op,
+                .rd = reg_x,
+                .a = rm_x,
+                .b = reg_x,
+                .c = vvvv_x,
+                .width = vec_width,
+                .order = .fma3,
+            };
         }
         if (vvvv == 0) switch (op) {
             0x54 => return if (w == 0) .{ .kind = .op, .rd = reg_x, .a = rm_x, .width = vec_width } else null,
@@ -1708,6 +2085,9 @@ fn decodeEvex(r: *Reader) ?Step {
     if (map != 1) return null;
     if (pp == 0 and w == 0 and vvvv == 0 and op == 0x28) {
         return .{ .kind = .move, .rd = reg_x, .a = rm_x, .width = vec_width };
+    }
+    if (pp == 0 and w == 0 and vvvv == 0 and op == 0x5a) {
+        return .{ .kind = .op, .rd = reg_x, .a = rm_x, .width = vec_width };
     }
     if (pp == 1 and vvvv == 0) switch (op) {
         0x6f => return .{ .kind = .move, .rd = reg_x, .a = rm_x, .width = vec_width },
@@ -2015,6 +2395,19 @@ test "x86_64 decoder handles test imm, direct bit counts, bswap, immediate store
         const bs15 = (Decoder{ .code = "\x49\x0f\xcf" }).decode(0).?;
         try t.expectEqual(@as(u8, 15), bs15.rd);
         try t.expectEqual(@as(u8, 15), bs15.a);
+        // 16-bit ror imm8: ror ax, 8 (`66 C1 C8 08`), ror r12w, 8 (`66 41 C1 CC 08`), ror si, 0 (`66 C1 CE 00`).
+        const r16_ax = (Decoder{ .code = "\x66\xc1\xc8\x08" }).decode(0).?;
+        try t.expectEqual(.op, r16_ax.kind);
+        try t.expectEqual(@as(u8, 0), r16_ax.rd);
+        try t.expectEqual(@as(u8, 0), r16_ax.a);
+        try t.expect(r16_ax.flags_clobber);
+        const r16_r12 = (Decoder{ .code = "\x66\x41\xc1\xcc\x08" }).decode(0).?;
+        try t.expectEqual(@as(u8, 12), r16_r12.rd);
+        try t.expectEqual(@as(u8, 12), r16_r12.a);
+        try t.expect(r16_r12.flags_clobber);
+        const r16_zero = (Decoder{ .code = "\x66\xc1\xce\x00" }).decode(0).?;
+        try t.expectEqual(@as(u8, 6), r16_zero.rd);
+        try t.expect(!r16_zero.flags_clobber);
     }
     // Direct immediate stores: 8/16/32/64-bit with unsigned vs sign-extended 0x80000000.
     {
@@ -2079,6 +2472,12 @@ test "x86_64 decoder handles test imm, direct bit counts, bswap, immediate store
         "\x0f\xcc", // bswap esp
         "\x48\x0f\xcc", // bswap rsp
         "\x66\x0f\xc8", // 16-bit bswap (undefined)
+        "\x66\x48\xc1\xc8\x08", // 66 + REX.W ror
+        "\x66\x44\xc1\xc8\x08", // spurious REX.R on 16-bit ror
+        "\x66\xc1\xcc\x08", // 16-bit ror sp
+        "\x66\xc1\x08\x08", // 16-bit memory ror [rax]
+        "\x66\xc1\xe0\x08", // 16-bit shl (unsupported /4)
+        "\x66\xd3\xc8", // 16-bit variable ror cl
         "\xc6\xc0\x01", // reg-reg c6
         "\xc6\x4f\x00\x01", // c6 /1 (not /0)
         "\x48\xc6\x07\x01", // REX.W c6
@@ -2872,8 +3271,28 @@ test "x86 decode handles BMI1 blsr/blsmsk/blsi, BMI2 bzhi, and adc/sbb while rej
     );
     const s_sbb0 = (Decoder{ .code = "\x49\x83\xdc\x00" }).decode(0).?;
     try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 12, .a = 12, .flags_in = true, .flags_out = true }, s_sbb0);
+    // `sbb al, 0`, `sbb dil, 0`, `sbb r11b, 0`, `sub al, cl`, `sub dil, r11b`
+    const s_sbb8_al = (Decoder{ .code = "\x80\xd8\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 3, .rd = 0, .a = 0, .flags_in = true, .flags_out = true }, s_sbb8_al);
+    const s_sbb8_dil = (Decoder{ .code = "\x40\x80\xdf\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 7, .a = 7, .flags_in = true, .flags_out = true }, s_sbb8_dil);
+    const s_sbb8_r11 = (Decoder{ .code = "\x41\x80\xdb\x00" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 4, .rd = 11, .a = 11, .flags_in = true, .flags_out = true },
+        s_sbb8_r11,
+    );
+    const s_sub8_ac = (Decoder{ .code = "\x28\xc8" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 2, .rd = 0, .a = 0, .b = 1, .order = .arith, .flags_out = true },
+        s_sub8_ac,
+    );
+    const s_sub8_dr11 = (Decoder{ .code = "\x44\x28\xdf" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 3, .rd = 7, .a = 7, .b = 11, .order = .arith, .flags_out = true },
+        s_sub8_dr11,
+    );
     // Reject invalid BMI encodings: R'=0 (r_bit=1) on F3, bad ext /0 or /4 on F3, L=1, dst=rsp, and 66-prefixed
-    // adc/sbb.
+    // adc/sbb or invalid 8-bit sub/sbb encodings.
     for ([_][]const u8{
         "\xc4\x62\xf8\xf3\xcf", // blsr with R=1
         "\xc4\xe2\xf8\xf3\xc7", // F3 /0
@@ -2884,5 +3303,383 @@ test "x86 decode handles BMI1 blsr/blsmsk/blsi, BMI2 bzhi, and adc/sbb while rej
         "\xc4\xe2\xf0\xf5\xe3", // bzhi rsp, rbx, rcx
         "\x66\x11\xc8", // 16-bit adc
         "\x66\x19\xc8", // 16-bit sbb
+        "\x80\xdc\x00", // sbb ah, 0 (no REX)
+        "\x40\x80\xdc\x00", // sbb spl, 0
+        "\x48\x80\xd8\x00", // REX.W sbb al, 0
+        "\x80\xc0\x00", // add al, 0 (not /3)
+        "\x28\xe0", // sub al, ah (no REX)
+        "\x40\x28\xe0", // sub al, spl
+        "\x48\x28\xc8", // REX.W sub al, cl
     }) |bad| try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
+}
+
+test "x86_64 clobberMasks tracks legacy SSE, VEX, and EVEX XMM writes and fails closed on unknown ops" {
+    const t = std.testing;
+    const full_gp: u32 = 0x0fc7;
+    const full_fp: u16 = 0xffff;
+    const no_refs = [_]struct { call: struct { word_idx: u32 } }{};
+
+    // Pure integer function (`lea rax, [rdi + rsi]; ret`): gp = {RAX}, fp = 0.
+    try t.expectEqual(
+        ClobberMasks{ .gp = 1 << RAX, .fp = 0 },
+        clobberMasks("\x48\x8d\x04\x37\xc3", &no_refs, full_gp, full_fp),
+    );
+    // Legacy SSE writes xmm3 (`addsd xmm3, xmm2`), store (`movsd [rdi], xmm5` -> no write),
+    // `ucomisd xmm6, xmm7` (flags only -> no write), `movq rax, xmm5` (GPR only), `movq xmm11, rsi` (xmm11), `ret`.
+    const sse_seq = "\xf2\x0f\x58\xda" ++ // addsd xmm3, xmm2
+        "\xf2\x0f\x11\x2f" ++ // movsd [rdi], xmm5
+        "\x66\x0f\x2e\xf7" ++ // ucomisd xmm6, xmm7
+        "\x66\x48\x0f\x7e\xe8" ++ // movq rax, xmm5
+        "\x66\x4c\x0f\x6e\xde" ++ // movq xmm11, rsi
+        "\xc3";
+    try t.expectEqual(
+        ClobberMasks{ .gp = 1 << RAX, .fp = (1 << 3) | (1 << 11) },
+        clobberMasks(sse_seq, &no_refs, full_gp, full_fp),
+    );
+    // VEX 2-byte (`vmulsd xmm9, xmm10, xmm3`) + 3-byte (`vpaddd ymm6, ymm4, ymm5`) + `vzeroupper` + `ret`:
+    // `vzeroupper` preserves bits 0..127 of XMM0..15, so only xmm6 and xmm9 are marked clobbered.
+    const vex_seq = "\xc5\x2b\x59\xcb" ++ // vmulsd xmm9, xmm10, xmm3
+        "\xc4\xe1\x5d\xfe\xf5" ++ // vpaddd ymm6, ymm4, ymm5
+        "\xc5\xf8\x77" ++ // vzeroupper
+        "\xc3";
+    try t.expectEqual(
+        ClobberMasks{ .gp = 0, .fp = (1 << 6) | (1 << 9) },
+        clobberMasks(vex_seq, &no_refs, full_gp, full_fp),
+    );
+    // EVEX: `vprold xmm16, xmm17, 7` (xmm16 >= 16 -> not in u16 mask), `vpcmpeqb k1, zmm1, zmm0` (k-mask -> not XMM),
+    // `vpmullq ymm12, ymm21, ymm22` (xmm12 -> bit 12), `ret`.
+    const evex_seq = "\x62\xb1\x7d\x00\x72\xc9\x07" ++ // vprold xmm16, xmm17, 7
+        "\x62\xf1\x75\x48\x74\xc8" ++ // vpcmpeqb k1, zmm1, zmm0
+        "\x62\x32\xd5\x20\x40\xe6" ++ // vpmullq ymm12, ymm21, ymm22 (R=0, R'=1 -> reg5=12)
+        "\xc3";
+    try t.expectEqual(
+        ClobberMasks{ .gp = 0, .fp = 1 << 12 },
+        clobberMasks(evex_seq, &no_refs, full_gp, full_fp),
+    );
+    // Win64 full_fp mask (`0x003f`) strips callee-saved xmm6..xmm15 while keeping xmm0..xmm5.
+    try t.expectEqual(
+        ClobberMasks{ .gp = 1 << RAX, .fp = 1 << 3 },
+        clobberMasks(sse_seq, &no_refs, full_gp, 0x003f),
+    );
+    // Fail-closed: undecodable byte, indirect call (`call r11`), syscall (`0f 05`), and empty code saturate both masks.
+    for ([_][]const u8{ "", "\x0f\x05\xc3", "\x41\xff\xd3\xc3", "\x06\xc3" }) |opaque_seq| {
+        try t.expectEqual(
+            ClobberMasks{ .gp = full_gp, .fp = full_fp },
+            clobberMasks(opaque_seq, &no_refs, full_gp, full_fp),
+        );
+    }
+    // Non-returning function (`ud2`) conservatively marks rax/rdx and xmm0/xmm1.
+    try t.expectEqual(
+        ClobberMasks{ .gp = (1 << RAX) | (1 << RDX), .fp = 0x0003 },
+        clobberMasks("\x0f\x0b", &no_refs, full_gp, full_fp),
+    );
+}
+
+test "x86 decode 256-bit VEX and EVEX memory-operand ALU, FMA3, and given vcode2" {
+    const t = std.testing;
+    // 1. C5 VEX 256-bit `vaddps ymm4, ymm5, [rdi + 32]` (`C5 D4 58 67 20`).
+    {
+        const s = (Decoder{ .code = "\xc5\xd4\x58\x67\x20" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 5,
+            .rd = FP + 4,
+            .c = FP + 5,
+            .base = 7,
+            .disp = 32,
+            .width = 32,
+            .mem_arith = .any,
+        }, s);
+    }
+    // 2. C5 VEX 256-bit SIB `vsubps ymm4, ymm5, [rdi + rcx*4 + 32]` (`C5 D4 5C 64 8F 20`).
+    {
+        const s = (Decoder{ .code = "\xc5\xd4\x5c\x64\x8f\x20" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 6,
+            .rd = FP + 4,
+            .c = FP + 5,
+            .base = 7,
+            .index = 1,
+            .scale = 2,
+            .disp = 32,
+            .width = 32,
+            .order = .arith,
+            .mem_arith = .ordered,
+        }, s);
+    }
+    // 3. C4 VEX 256-bit FMA3 `vfmadd231ps ymm6, ymm4, [r8 + r12*8]` (`C4 82 5D B8 34 E0`).
+    {
+        const s = (Decoder{ .code = "\xc4\x82\x5d\xb8\x34\xe0" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 6,
+            .rd = FP + 6,
+            .a = FP + 6,
+            .c = FP + 4,
+            .base = 8,
+            .index = 12,
+            .scale = 3,
+            .disp = 0,
+            .width = 32,
+            .order = .arith,
+            .mem_arith = .fma3_f32,
+        }, s);
+    }
+    // 4. C4 VEX 256-bit FMA3 W=1 `vfmadd231pd ymm11, ymm12, [r13 + 256]` (`C4 42 9D B8 9D 00 01 00 00`).
+    {
+        const s = (Decoder{ .code = "\xc4\x42\x9d\xb8\x9d\x00\x01\x00\x00" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 9,
+            .rd = FP + 11,
+            .a = FP + 11,
+            .c = FP + 12,
+            .base = 13,
+            .disp = 256,
+            .width = 32,
+            .mem_arith = .fma3_f64,
+        }, s);
+    }
+    // 5. C4 VEX 256-bit `vpshufb ymm4, ymm5, [r8 + 64]` (`C4 C2 55 00 60 40`) via both `decode` and `given`.
+    {
+        const code = "\xc4\xc2\x55\x00\x60\x40";
+        const vpshufb = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+        const want = Step{
+            .kind = .load,
+            .next = 6,
+            .rd = FP + 4,
+            .c = FP + 5,
+            .base = 8,
+            .disp = 64,
+            .width = 32,
+            .mem_arith = .ordered,
+        };
+        try t.expectEqual(want, (Decoder{ .code = code }).decode(0).?);
+        try t.expectEqual(want, (Decoder{ .code = code }).given(0, vpshufb, 2, false).?);
+    }
+    // 6. EVEX 256-bit `vaddps ymm20, ymm21, [rdi + 32]` (`62 E1 54 20 58 67 01`) and
+    //    `vfmadd231pd ymm22, ymm23, [r13 + r12*8 - 32]` (`62 82 C5 20 B8 74 E5 FF`).
+    {
+        const s_add = (Decoder{ .code = "\x62\xe1\x54\x20\x58\x67\x01" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 7,
+            .rd = FP + 20,
+            .c = FP + 21,
+            .base = 7,
+            .disp = 32,
+            .width = 32,
+            .mem_arith = .any,
+        }, s_add);
+        const s_fma = (Decoder{ .code = "\x62\x82\xc5\x20\xb8\x74\xe5\xff" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 8,
+            .rd = FP + 22,
+            .a = FP + 22,
+            .c = FP + 23,
+            .base = 13,
+            .index = 12,
+            .scale = 3,
+            .disp = -32,
+            .width = 32,
+            .order = .arith,
+            .mem_arith = .fma3_f64,
+        }, s_fma);
+    }
+    // 7. Reject malformed encodings: X=1 without SIB index, W=1 on W0-only ops, L=0 on 256-bit `given`, EVEX mask/b.
+    const vpshufb = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+    for ([_][]const u8{
+        "\xc4\x82\x55\x00\x60\x40", // VEX.X=1 without SIB index
+        "\xc4\xc2\xd5\x00\x60\x40", // W=1 on vpshufb
+        "\xc4\xe1\xd4\x58\x67\x20", // W=1 on VEX vaddps
+        "\xc4\xc2\xd5\x40\x60\x40", // W=1 on VEX vpmulld
+        "\x62\xe1\x54\x21\x58\x67\x01", // EVEX k=1 mask
+        "\x62\xe1\x54\x30\x58\x67\x01", // EVEX broadcast b=1
+        "\x62\xe1\x54\x60\x58\x67\x01", // EVEX L'L=3
+    }) |bad| {
+        try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
+    }
+    // L=0
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xc2\x51\x00\x60\x40" }).given(0, vpshufb, 2, false));
+    // X=1
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\x82\x55\x00\x60\x40" }).given(0, vpshufb, 2, false));
+}
+
+test "x86 canUseR15, hasSfiOps, moduleHasSfi, and input pinned mask" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Plain leaf.
+    const leaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.constU64(1)));
+        break :blk try b.finish();
+    };
+    try t.expect(!hasSfiOps(&leaf_fn));
+    try t.expect(canUseR15(&leaf_fn, false));
+    try t.expect(canUseR15(&leaf_fn, true));
+
+    // 2. Non-leaf without SFI ops.
+    const nonleaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "nonleaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.call(0, .u64, &.{try b.param(0)}));
+        break :blk try b.finish();
+    };
+    try t.expect(!hasSfiOps(&nonleaf_fn));
+    try t.expect(!canUseR15(&nonleaf_fn, false));
+    try t.expect(canUseR15(&nonleaf_fn, true));
+
+    // 3. Leaf with SFI ops and non-leaf with SFI ops.
+    const sfi_leaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sfi_leaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.sfiLoad64(try b.param(0)));
+        break :blk try b.finish();
+    };
+    const sfi_nonleaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sfi_nonleaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const v = try b.sfiLoad8(try b.param(0));
+        try b.ret(try b.call(0, .u64, &.{v}));
+        break :blk try b.finish();
+    };
+    try t.expect(hasSfiOps(&sfi_leaf_fn));
+    try t.expect(hasSfiOps(&sfi_nonleaf_fn));
+    try t.expect(!canUseR15(&sfi_leaf_fn, false));
+    try t.expect(!canUseR15(&sfi_leaf_fn, true));
+    try t.expect(!canUseR15(&sfi_nonleaf_fn, false));
+    try t.expect(!canUseR15(&sfi_nonleaf_fn, true));
+
+    // 4. moduleHasSfi distinguishes clean modules from modules with any SFI function.
+    var clean_mod: ssa.Module = .{};
+    _ = try clean_mod.addFunction(a, leaf_fn);
+    _ = try clean_mod.addFunction(a, nonleaf_fn);
+    try t.expect(!moduleHasSfi(&clean_mod));
+
+    var sfi_mod: ssa.Module = .{};
+    _ = try sfi_mod.addFunction(a, leaf_fn);
+    _ = try sfi_mod.addFunction(a, sfi_leaf_fn);
+    try t.expect(moduleHasSfi(&sfi_mod));
+
+    // 5. `input` clears `abi.pinned` for non-leaf only when `allow_nonleaf_r15` is true and not `.strict`.
+    const empty_refs = [_]@import("module.zig").Relocation{};
+    const starts = [_]usize{0};
+    const locs = try a.alloc(common.Loc, nonleaf_fn.insts.len);
+    @memset(locs, .{});
+    const in_blocked = try input(a, &nonleaf_fn, .sysv, locs, null, null, &empty_refs, .{
+        .code = "\xc3",
+        .marks = &.{},
+        .starts = &starts,
+        .edges = &.{},
+        .exit = 1,
+        .frame = 0,
+        .alignment = 16,
+        .allow_nonleaf_r15 = false,
+    });
+    try t.expectEqual(regs(&.{15}), in_blocked.abi.pinned);
+
+    const in_allowed = try input(a, &nonleaf_fn, .sysv, locs, null, null, &empty_refs, .{
+        .code = "\xc3",
+        .marks = &.{},
+        .starts = &starts,
+        .edges = &.{},
+        .exit = 1,
+        .frame = 0,
+        .alignment = 16,
+        .allow_nonleaf_r15 = true,
+    });
+    try t.expectEqual(@as(u64, 0), in_allowed.abi.pinned);
+
+    const in_strict = try input(a, &nonleaf_fn, .strict, locs, null, null, &empty_refs, .{
+        .code = "\xc3",
+        .marks = &.{},
+        .starts = &starts,
+        .edges = &.{},
+        .exit = 1,
+        .frame = 0,
+        .alignment = 16,
+        .allow_nonleaf_r15 = true,
+    });
+    try t.expectEqual(regs(&.{ 14, 15 }), in_strict.abi.pinned);
+}
+
+test "x86_64 decoder handles 32-bit mem-ALU, RSP SIB scale/disp on store and lea, and rejects 16-bit mem-ALU" {
+    const t = std.testing;
+    const enc = @import("enc.zig");
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(t.allocator);
+
+    // 1. 32-bit base and RSP-indexed memory-operand ALU ops (`0x03`/`0x2b`/`0x23`/`0x0b`/`0x33`).
+    const p_add = buf.items.len;
+    try enc.addIndexed32(&buf, t.allocator, .r12, .rsp, .rdx, .x4, -60);
+    const p_sub = buf.items.len;
+    try enc.subBase32(&buf, t.allocator, .rcx, .rdi, 12);
+    const p_and = buf.items.len;
+    try enc.andBase32(&buf, t.allocator, .rax, .rsp, 32);
+    const p_or = buf.items.len;
+    try enc.orIndexed32(&buf, t.allocator, .rsi, .r13, .rdi, .x4, 0);
+    const p_xor = buf.items.len;
+    try enc.xorIndexed32(&buf, t.allocator, .r8, .r9, .rcx, .x4, 16);
+    const p_st = buf.items.len;
+    try enc.storeIndexed32(&buf, t.allocator, .rsi, .rsp, .rdx, .x4, 64);
+    const p_lea = buf.items.len;
+    try enc.leaIndexed64(&buf, t.allocator, .rdx, .rsp, .rdi, .x4, 0x400);
+
+    const dec = Decoder{ .code = buf.items };
+    const s_add = dec.decode(@intCast(p_add)).?;
+    try t.expectEqual(@as(@FieldType(Step, "kind"), .load), s_add.kind);
+    try t.expectEqual(@as(u8, 4), s_add.width);
+    try t.expectEqual(@as(u8, 12), s_add.rd);
+    try t.expectEqual(@as(u8, 12), s_add.c);
+    try t.expectEqual(SP, s_add.base);
+    try t.expectEqual(@as(u8, RDX), s_add.index);
+    try t.expectEqual(@as(u2, 2), s_add.scale);
+    try t.expectEqual(@as(i64, -60), s_add.disp);
+    try t.expectEqual(@FieldType(Step, "mem_arith").any, s_add.mem_arith);
+    try t.expect(s_add.flags_out);
+
+    const s_sub = dec.decode(@intCast(p_sub)).?;
+    try t.expectEqual(@as(u8, 4), s_sub.width);
+    try t.expectEqual(@FieldType(Step, "mem_arith").ordered, s_sub.mem_arith);
+    try t.expectEqual(@as(i64, 12), s_sub.disp);
+
+    const s_and = dec.decode(@intCast(p_and)).?;
+    try t.expectEqual(@as(u8, 4), s_and.width);
+    try t.expectEqual(SP, s_and.base);
+    try t.expectEqual(@as(i64, 32), s_and.disp);
+
+    const s_or = dec.decode(@intCast(p_or)).?;
+    try t.expectEqual(@as(u8, 4), s_or.width);
+    try t.expectEqual(@as(u8, 13), s_or.base);
+    try t.expectEqual(@as(u2, 2), s_or.scale);
+
+    const s_xor = dec.decode(@intCast(p_xor)).?;
+    try t.expectEqual(@as(u8, 4), s_xor.width);
+    try t.expectEqual(@as(u8, 8), s_xor.rd);
+    try t.expectEqual(@as(i64, 16), s_xor.disp);
+
+    const s_st = dec.decode(@intCast(p_st)).?;
+    try t.expectEqual(@as(@FieldType(Step, "kind"), .store), s_st.kind);
+    try t.expectEqual(SP, s_st.base);
+    try t.expectEqual(@as(u2, 2), s_st.scale);
+    try t.expectEqual(@as(i64, 64), s_st.disp);
+
+    const s_lea = dec.decode(@intCast(p_lea)).?;
+    try t.expectEqual(@as(@FieldType(Step, "kind"), .op), s_lea.kind);
+    try t.expectEqual(SP, s_lea.a);
+    try t.expectEqual(@as(u8, RDI), s_lea.b);
+    try t.expectEqual(@as(u2, 2), s_lea.scale);
+    try t.expectEqual(@as(i64, 0x400), s_lea.disp);
+
+    // 2. Reject 16-bit prefixed (`0x66`) memory-operand ALU ops.
+    for ([_]u8{ 0x03, 0x0b, 0x23, 0x2b, 0x33 }) |op| {
+        const bad = [_]u8{ 0x66, op, 0x07 };
+        try t.expectEqual(@as(?Step, null), (Decoder{ .code = &bad }).decode(0));
+    }
 }

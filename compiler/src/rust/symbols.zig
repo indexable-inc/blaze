@@ -105,6 +105,7 @@ const words = blk: {
         "rustc_nounwind",
         "rustc_deprecated_safe_2024",
         "rustc_paren_sugar",
+        "rustc_preserve_ub_checks",
         "rustc_promotable",
         "rustc_reallocator",
         "rustc_scalable_vector",

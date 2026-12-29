@@ -172,6 +172,14 @@ fn constant(f: *const Facts, id: Id, depth: u8) ?u64 {
     const r = f.rhs[id];
     switch (op) {
         .vsplat64 => return if (f.is_const.get(l)) f.values[l] else null,
+        .vsplat32 => return if (f.is_const.get(l))
+            @as(u64, @as(u32, @truncate(f.values[l]))) * 0x0000_0001_0000_0001
+        else
+            null,
+        .splat => return if (f.is_const.get(l))
+            @as(u64, @as(u8, @truncate(f.values[l]))) * 0x0101_0101_0101_0101
+        else
+            null,
         .vwords => return if (f.is_const.get(l) and f.is_const.get(r) and f.values[l] == f.values[r])
             f.values[l]
         else
@@ -185,6 +193,86 @@ fn constant(f: *const Facts, id: Id, depth: u8) ?u64 {
     const y = constant(f, r, depth - 1) orelse return null;
     const both = ssa.meaning.packet(f.aux[id], @splat(x), @splat(y)) orelse return null;
     return if (both[0] == both[1]) both[0] else null;
+}
+
+/// Both 64-bit halves of a known 128-bit constant vector (including distinct halves from `vwords`).
+fn constant128(f: *const Facts, id: Id, depth: u8) ?[2]u64 {
+    if (constant(f, id, depth)) |word| return .{ word, word };
+    if (operation(f, id) == .vwords) {
+        const l = f.lhs[id];
+        const r = f.rhs[id];
+        if (f.is_const.get(l) and f.is_const.get(r)) return .{ f.values[l], f.values[r] };
+    }
+    return null;
+}
+
+const byte_sign_bits: u64 = 0x8080_8080_8080_8080;
+
+/// Strips bytewise sign-bit-preserving vector operations to the underlying vector whose bit 7 in every lane
+/// equals bit 7 of `id` for all 256 byte values.
+pub fn signBitSource(f: *const Facts, id: Id) Id {
+    var cur = id;
+    for (0..mask_reach) |_| {
+        if (cur >= f.ops.len) break;
+        if (f.ops[cur] == .copy) {
+            cur = f.lhs[cur];
+            continue;
+        }
+        const op = operation(f, cur) orelse break;
+        const l = f.lhs[cur];
+        const r = f.rhs[cur];
+        switch (op) {
+            // `0 > signed(x)` <=> `signed(x) < 0` <=> bit 7 of every byte of `x`.
+            .vgt_i8x16 => if (constant(f, l, reach) == 0) {
+                cur = r;
+                continue;
+            },
+            // Bitwise AND with bit 7 set in every byte preserves every byte's sign bit.
+            .vand128 => {
+                if (constant128(f, r, reach)) |w| {
+                    if ((w[0] & w[1] & byte_sign_bits) == byte_sign_bits) {
+                        cur = l;
+                        continue;
+                    }
+                }
+                if (constant128(f, l, reach)) |w| {
+                    if ((w[0] & w[1] & byte_sign_bits) == byte_sign_bits) {
+                        cur = r;
+                        continue;
+                    }
+                }
+            },
+            // Bitwise OR / XOR with bit 7 clear in every byte preserves every byte's sign bit.
+            .vor128, .vxor128 => {
+                if (constant128(f, r, reach)) |w| {
+                    if (((w[0] | w[1]) & byte_sign_bits) == 0) {
+                        cur = l;
+                        continue;
+                    }
+                }
+                if (constant128(f, l, reach)) |w| {
+                    if (((w[0] | w[1]) & byte_sign_bits) == 0) {
+                        cur = r;
+                        continue;
+                    }
+                }
+            },
+            // Arithmetic right shift of i8 lanes always preserves bit 7.
+            .vsari => if (VectorOp.turn(f.aux[cur])) |t| {
+                if (t.width == 8) {
+                    cur = l;
+                    continue;
+                }
+            },
+            .vshr_i8x16 => {
+                cur = l;
+                continue;
+            },
+            else => {},
+        }
+        break;
+    }
+    return cur;
 }
 
 /// Two operands, and each half of the result comes from the same half of both.
@@ -451,9 +539,22 @@ pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
     switch (op) {
         // That is how zeros and ones are spelled.
         .vxor128, .veq_u8x16, .veq_u16x8, .veq_u32x4 => if (x == y) return null,
-        .max, .min, .vmask_u8x16, .vword0, .vword1 => if (constant(f, x, reach)) |word| {
+        .max, .min, .vword0, .vword1 => if (constant(f, x, reach)) |word| {
             return .{ .word = (ssa.meaning.packet(aux, @splat(word), @splat(0)) orelse return null)[0] };
         } else return null,
+        .vmask_u8x16 => {
+            if (constant128(f, x, reach)) |both| {
+                return .{ .word = (ssa.meaning.packet(aux, both, @splat(0)) orelse return null)[0] };
+            }
+            const src = signBitSource(f, x);
+            if (src != x) {
+                if (constant128(f, src, reach)) |both| {
+                    return .{ .word = (ssa.meaning.packet(aux, both, @splat(0)) orelse return null)[0] };
+                }
+                return .{ .joined = .{ .op = .vmask_u8x16, .x = src, .y = src } };
+            }
+            return null;
+        },
         .vand128, .vor128, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4 => {},
         .vadd_u8x16 => return pairs(f, x, y, .veven_u8x16, .vodd_u8x16, .vpairs_u8x16),
         .vadd_u16x8 => return pairs(f, x, y, .veven_u16x8, .vodd_u16x8, .vpairs_u16x8),
@@ -890,5 +991,98 @@ test "outer shifts drop dead shifted-in operands across or, xor, and left rotati
             );
         }
         try testing.expectEqual(null, rewrite(&s.facts(), lt_aux, 1, 1));
+    }
+}
+
+test "vmask_u8x16 strips bytewise sign-bit-preserving wrappers on all 256 byte values and refuses unsound ops" {
+    const mask_aux = VectorOp.vmask_u8x16.encode();
+    const full_80: u64 = 0x8080_8080_8080_8080;
+    const full_7f: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+    // 1. Exhaustive 256-byte mathematical equivalence check on all sound wrappers.
+    for (0..16) |chunk| {
+        var bytes: [16]u8 = undefined;
+        for (&bytes, 0..) |*b, lane| b.* = @intCast(chunk * 16 + lane);
+        const x_val: [2]u64 = @bitCast(bytes);
+        const want = ssa.meaning.packet(mask_aux, x_val, x_val).?;
+
+        // vgt_i8x16(0, x)
+        const gt0 = ssa.meaning.packet(VectorOp.vgt_i8x16.encode(), .{ 0, 0 }, x_val).?;
+        try testing.expectEqual(want, ssa.meaning.packet(mask_aux, gt0, gt0).?);
+        // vand128(x, 0x80..80)
+        const and80 = ssa.meaning.packet(VectorOp.vand128.encode(), x_val, .{ full_80, full_80 }).?;
+        try testing.expectEqual(want, ssa.meaning.packet(mask_aux, and80, and80).?);
+        // vor128(x, 0x7f..7f) and vxor128(x, 0x7f..7f)
+        const or7f = ssa.meaning.packet(VectorOp.vor128.encode(), x_val, .{ full_7f, full_7f }).?;
+        try testing.expectEqual(want, ssa.meaning.packet(mask_aux, or7f, or7f).?);
+        const xor7f = ssa.meaning.packet(VectorOp.vxor128.encode(), x_val, .{ full_7f, full_7f }).?;
+        try testing.expectEqual(want, ssa.meaning.packet(mask_aux, xor7f, xor7f).?);
+        // vsari(x, width=8, by=1..7) and vshr_i8x16(x, shift)
+        for (1..8) |by| {
+            const sari = ssa.meaning.packet(
+                (VectorOp.Turn{ .width = 8, .by = @intCast(by) }).encode(.vsari),
+                x_val,
+                x_val,
+            ).?;
+            try testing.expectEqual(want, ssa.meaning.packet(mask_aux, sari, sari).?);
+            const shr = ssa.meaning.packet(
+                VectorOp.vshr_i8x16.encode(),
+                x_val,
+                @splat(@as(u64, by) * 0x0101_0101_0101_0101),
+            ).?;
+            try testing.expectEqual(want, ssa.meaning.packet(mask_aux, shr, shr).?);
+        }
+    }
+
+    // 2. Positive IR rewrites (including .splat(0), self-xor zero, and stacked chains).
+    {
+        var s: Sheet = .{};
+        s.leaf(); // 0: x
+        s.leaf(); // 1: shift
+        s.word(0); // 2: const 0, 3: vsplat64(0)
+        s.word(full_80); // 4: const 0x80..80, 5: vsplat64(0x80..80)
+        s.word(full_7f); // 6: const 0x7f..7f, 7: vsplat64(0x7f..7f)
+        s.push(.splat, 2, 2); // 8: splat(0)
+        s.push(.vxor128, 0, 0); // 9: x ^ x == 0
+        s.push(.vgt_i8x16, 3, 0); // 10: 0 > x (vsplat64)
+        s.push(.vgt_i8x16, 8, 0); // 11: 0 > x (splat)
+        s.push(.vgt_i8x16, 9, 0); // 12: 0 > x (vxor128 self)
+        s.push(.vand128, 0, 5); // 13: x & 0x80..80
+        s.push(.vand128, 5, 0); // 14: 0x80..80 & x
+        s.push(.vor128, 0, 7); // 15: x | 0x7f..7f
+        s.push(.vxor128, 7, 0); // 16: 0x7f..7f ^ x
+        s.encoded((VectorOp.Turn{ .width = 8, .by = 7 }).encode(.vsari), 0, 0); // 17: vsari(x, 8, 7)
+        s.push(.vshr_i8x16, 0, 1); // 18: vshr_i8x16(x, shift)
+        s.push(.vgt_i8x16, 3, 17); // 19: stacked 0 > vsari(x, 8, 7)
+        const want_joined = Found{ .joined = .{ .op = .vmask_u8x16, .x = 0, .y = 0 } };
+        for ([_]Id{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 }) |id| {
+            try testing.expectEqual(want_joined, rewrite(&s.facts(), mask_aux, id, id).?);
+        }
+    }
+
+    // 3. Negative controls: unsound patterns must NOT fold.
+    {
+        var s: Sheet = .{};
+        s.leaf(); // 0: x
+        s.word(0); // 1: c0, 2: vsplat64(0)
+        s.word(0x0101_0101_0101_0101); // 3: c1, 4: vsplat64(1)
+        s.word(full); // 5: cff, 6: vsplat64(0xff)
+        s.word(full_7f); // 7: c7f, 8: vsplat64(0x7f)
+        s.word(full_80); // 9: c80, 10: vsplat64(0x80)
+        s.word(0x8080_8080_8080_0080); // 11: c_partial, 12: vsplat64(partial)
+        s.push(.vwords, 9, 11); // 13: vwords(0x80..80, partial)
+        s.push(.vgt_i8x16, 0, 2); // 14: x > 0 (wrong operand order)
+        s.push(.vgt_i8x16, 4, 0); // 15: 1 > x (non-zero lhs)
+        s.push(.vgt_i8x16, 6, 0); // 16: -1 > x (non-zero lhs)
+        s.push(.vgt_i16x8, 2, 0); // 17: 16-bit signed compare
+        s.push(.vgt_i32x4, 2, 0); // 18: 32-bit signed compare
+        s.push(.vand128, 0, 8); // 19: x & 0x7f..7f
+        s.push(.vand128, 0, 13); // 20: x & partial-high-bit mask
+        s.push(.vor128, 0, 10); // 21: x | 0x80..80
+        s.push(.vxor128, 0, 10); // 22: x ^ 0x80..80
+        s.encoded((VectorOp.Turn{ .width = 16, .by = 1 }).encode(.vsari), 0, 0); // 23: 16-bit sar
+        for ([_]Id{ 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 }) |id| {
+            try testing.expectEqual(@as(?Found, null), rewrite(&s.facts(), mask_aux, id, id));
+        }
     }
 }

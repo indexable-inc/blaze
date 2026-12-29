@@ -13,17 +13,52 @@ pub const Mask = u64;
 pub const Fate = struct { kept: Mask = 0, written: Mask = 0 };
 
 /// Functions of the C library that only touch the objects they are given.
-pub const Library = enum { memcpy, memmove, memset, memcmp };
+pub const Library = enum {
+    memcpy,
+    memmove,
+    memset,
+    memcmp,
+    bcmp,
+    strlen,
+
+    pub fn isReadOnly(self: Library) bool {
+        return switch (self) {
+            .memcmp, .bcmp, .strlen => true,
+            .memcpy, .memmove, .memset => false,
+        };
+    }
+
+    pub fn returnsDst(self: Library) bool {
+        return !self.isReadOnly();
+    }
+
+    pub fn readsSrc(self: Library) bool {
+        return switch (self) {
+            .memcpy, .memmove, .memcmp, .bcmp => true,
+            .memset, .strlen => false,
+        };
+    }
+
+    pub fn writesDst(self: Library) bool {
+        return !self.isReadOnly();
+    }
+};
 
 pub fn library(module: ?*const ssa.Module, f: *const ssa.Function, i: usize) ?Library {
     const m = module orelse return null;
-    if (f.insts.items(.op)[i] != .call_indirect) return null;
+    if (f.insts.items(.op)[i] != .call_indirect or f.insts.items(.ty)[i].isPair()) return null;
     const callee = f.insts.items(.aux)[i];
     if (callee >= f.insts.len or f.insts.items(.op)[callee] != .extern_addr) return null;
-    const kind = std.meta.stringToEnum(Library, m.extern_syms.items[f.insts.items(.lhs)[callee]]) orelse return null;
+    const sym_idx = f.insts.items(.lhs)[callee];
+    if (sym_idx >= m.extern_syms.items.len) return null;
+    const kind = std.meta.stringToEnum(Library, m.extern_syms.items[sym_idx]) orelse return null;
     const args = f.callArgsOf(i).len;
     // `short_copies.zig` says what the fourth is.
-    return if (args == 3 or args == 4 and kind == .memcpy) kind else null;
+    return switch (kind) {
+        .memcpy => if (args == 3 or args == 4) kind else null,
+        .memmove, .memset, .memcmp, .bcmp => if (args == 3) kind else null,
+        .strlen => if (args == 1) kind else null,
+    };
 }
 
 /// Whether the result of `op` may be an address if an operand is, and nothing else happens to that.
@@ -84,7 +119,7 @@ pub fn spread(f: *const ssa.Function, module: ?*const ssa.Module, from: []Mask) 
             } else if (op == .call_indirect) {
                 if (library(module, f, i)) |kind| {
                     // The others give back the first address.
-                    if (kind != .memcmp) mask |= from[f.callArgsOf(i)[0]];
+                    if (kind.returnsDst()) mask |= from[f.callArgsOf(i)[0]];
                 }
             }
             changed = changed or mask != from[i];
@@ -105,7 +140,7 @@ pub fn fate(f: *const ssa.Function, module: ?*const ssa.Module, facts: ssa.Calle
             continue;
         }
         if (library(module, f, i)) |kind| {
-            if (kind != .memcmp) out.written |= from[f.callArgsOf(i)[0]];
+            if (kind.writesDst()) out.written |= from[f.callArgsOf(i)[0]];
             continue;
         }
         var inputs = f.operands(i);

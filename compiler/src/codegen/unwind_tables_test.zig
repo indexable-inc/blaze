@@ -5,6 +5,7 @@ const macho = @import("macho_unwind.zig");
 const elf64 = @import("elf64.zig");
 const t = std.testing;
 const mem = std.mem;
+const heap = std.heap;
 
 const Reader = struct {
     b: []const u8,
@@ -138,7 +139,7 @@ fn indexed(info: []const u8, at: u32) ?u32 {
 }
 
 test "rust.code unwind tables lead every address of a call to its frame and its pad" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const code = 0x1000;
@@ -289,7 +290,7 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
 test "rust.code unwind tables of x86-64 say where its prologue keeps each register" {
     const ssa = @import("../ir/ssa/mod.zig");
     const x86 = @import("x86_64.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]u32{ 8, 64 }) |alignment| {
@@ -302,6 +303,7 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
         const y = try b.mul(x, x);
         const z = try b.mul(y, x);
         const w = try b.add(z, x);
+        const u = try b.add(w, y);
         const got = try b.call(1, .u64, &.{ try b.reinterpret(own, .u64), y, z });
         const normal = try b.createBlock();
         const pad = try b.createBlock();
@@ -310,7 +312,7 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
             try b.sealBlock(block);
             b.switchToBlock(block);
             const first = if (block == pad) try b.reinterpret(try b.caught(.cleanup), .u64) else got;
-            try b.ret(try b.add(try b.add(first, x), try b.add(try b.add(y, z), w)));
+            try b.ret(try b.add(try b.add(first, x), try b.add(try b.add(y, z), try b.add(w, u))));
         }
         _ = try m.addFunction(a, try b.finish());
         var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);
@@ -358,7 +360,7 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
             pos = s.next;
         }
         var kept: usize = 0;
-        for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 } }) |r| {
+        for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 }, .{ 15, 15 } }) |r| {
             const below = found.saved[r[0]] orelse continue;
             const actual = saved_below[r[1]] orelse return error.NotKeptThere;
             try t.expectEqual(below, actual);
@@ -378,7 +380,7 @@ test "rust.code unwind tables stay exact for shrink-wrapped x86-64 functions wit
     const x86 = @import("x86_64.zig");
     const decode = @import("x86_64/regalloc_decode.zig");
     const check = @import("regalloc_check.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
@@ -464,7 +466,7 @@ test "rust.code unwind tables stay exact for shrink-wrapped x86-64 functions wit
     }
     if (!has_rbp) return error.NoRbp;
     var kept: usize = 0;
-    for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 } }) |r| {
+    for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 }, .{ 15, 15 } }) |r| {
         const below = found.saved[r[0]] orelse continue;
         const actual = saved_below[r[1]] orelse return error.NotKeptThere;
         try t.expectEqual(below, actual);
@@ -475,4 +477,308 @@ test "rust.code unwind tables stay exact for shrink-wrapped x86-64 functions wit
     try t.expect(try lookup(c.asBytes(), found.lsda.?, returns - 1) == .cleanup);
     try t.expectEqual(Answer.pass, try lookup(c.asBytes(), found.lsda.?, returns));
     _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
+}
+
+test "rust.code unwind tables emit raw asm CFI FDEs alongside compiler frames with sorted PC order" {
+    const asmr = @import("assembler.zig");
+    const ssa = @import("../ir/ssa/mod.zig");
+    const x86 = @import("x86_64.zig");
+    const x86_asm = @import("x86_64/asm.zig");
+    const arm = @import("aarch64.zig");
+    const arm_asm = @import("aarch64/asm.zig");
+    const macho_bin = @import("macho.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Direct `tables.write` with raw CFA FDEs (normal + simple), multi-proc gaps, and no personality.
+    {
+        const raw_cfa_a = [_]u8{ asmr.CfaOp.def_cfa, 7, 8, asmr.CfaOp.advance_loc | 1, asmr.CfaOp.def_cfa_offset, 16 };
+        const raw_cfa_b = [_]u8{ asmr.CfaOp.def_cfa, 7, 0 };
+        var compiler_frame: tables.Frame = .{ .base = 6, .size = 16 };
+        compiler_frame.save(6, 0);
+
+        var list: std.ArrayList(tables.Function) = .empty;
+        // Machine function at [0, 48) containing two CFI procs [4, 20) and [24, 40) with gaps around them.
+        try tables.appendRaw(a, &list, 0, 48, &.{
+            .{ .start = 4, .end = 20, .simple = false, .cfa = &raw_cfa_a },
+            .{ .start = 24, .end = 40, .simple = true, .cfa = &raw_cfa_b },
+        });
+        try list.append(a, .{ .start = 48, .end = 64, .frame = &compiler_frame });
+
+        // Expect 5 entries: bare [0,4), raw [4,20), bare [20,24), raw [24,40), bare [40,48), compiler [48,64) = 6.
+        try t.expectEqual(6, list.items.len);
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        const made = try tables.write(a, &bytes, 64, .x86_64, null, list.items);
+        try t.expect(!made.pads);
+        try t.expectEqual(6, made.entries.len);
+        try t.expectEqual(null, made.entries[0].at);
+        try t.expect(made.entries[1].at != null);
+        try t.expectEqual(null, made.entries[2].at);
+        try t.expect(made.entries[3].at != null);
+        try t.expectEqual(null, made.entries[4].at);
+        try t.expect(made.entries[5].at != null);
+
+        // Build flat image and verify raw FDEs + CIE initial rules (plain vs simple).
+        const image = try a.alloc(u8, 64 + bytes.items.len);
+        @memset(image[0..64], 0x90);
+        @memcpy(image[64..], bytes.items);
+
+        // Verify simple FDE points to a CIE with empty initial instructions, while plain FDE points to `0x90, 0x01`.
+        for ([_]struct { entry: usize, start: usize, end: usize, simple: bool, want: []const u8 }{
+            .{ .entry = 1, .start = 4, .end = 20, .simple = false, .want = &raw_cfa_a },
+            .{ .entry = 3, .start = 24, .end = 40, .simple = true, .want = &raw_cfa_b },
+        }) |case| {
+            var r: Reader = .{ .b = image, .at = made.frames + made.entries[case.entry].at.? };
+            const stop = r.word() + r.at;
+            const back = r.at;
+            var cie: Reader = .{ .b = image, .at = back - r.word() };
+            const cie_stop = cie.word() + cie.at;
+            try t.expectEqual(0, cie.word());
+            try t.expectEqual(1, cie.byte());
+            const aug = mem.sliceTo(image[cie.at..], 0);
+            try t.expectEqualStrings("zR", aug);
+            cie.at += aug.len + 1;
+            try t.expectEqual(1, cie.uleb());
+            try t.expectEqual(0x78, cie.byte());
+            try t.expectEqual(16, cie.byte());
+            const aug_len = cie.uleb();
+            cie.at += aug_len;
+            const init_bytes = mem.trimEnd(u8, image[cie.at..cie_stop], "\x00");
+            if (case.simple) {
+                try t.expectEqual(0, init_bytes.len);
+            } else {
+                try t.expectEqualSlices(u8, &.{ 0x80 | 16, 1 }, init_bytes);
+            }
+            try t.expectEqual(case.start, r.relative());
+            try t.expectEqual(case.end - case.start, r.word());
+            try t.expectEqual(0, r.uleb());
+            try t.expectEqualSlices(u8, case.want, image[r.at .. r.at + case.want.len]);
+            for (image[r.at + case.want.len .. stop]) |pad_b| try t.expectEqual(0, pad_b);
+        }
+
+        // Verify ELF `.eh_frame_hdr` lists the 3 FDEs in strict PC order and Mach-O `__unwind_info` maps gaps to null.
+        const program = try elf64.emitLinkedElf(a, .x86_64, .{
+            .code = image[0..64],
+            .rodata = image[64..],
+            .unwind = made,
+        });
+        const top = mem.bytesToValue(std.elf.Elf64_Ehdr, program[0..64]);
+        const phdrs = mem.bytesAsSlice(
+            std.elf.Elf64.Phdr,
+            program[@intCast(top.e_phoff)..][0 .. @as(usize, top.e_phnum) * 56],
+        );
+        const eh_hdr = for (phdrs) |h| {
+            if (h.type == std.elf.PT.GNU_EH_FRAME) break h;
+        } else return error.NoUnwindHeader;
+        var h: Reader = .{ .b = program, .at = @intCast(eh_hdr.offset) };
+        h.at += 8; // version/encodings + eh_frame_ptr
+        try t.expectEqual(3, h.word());
+        var prev_pc: i32 = std.math.minInt(i32);
+        for (0..3) |_| {
+            const pc: i32 = @bitCast(h.word());
+            _ = h.word();
+            try t.expect(pc > prev_pc);
+            prev_pc = pc;
+        }
+
+        const info = try a.alloc(u8, @intCast(macho.size(&made)));
+        macho.write(&made, info, 0x1000, 0x1040);
+        try t.expectEqual(null, indexed(info, 0x1000));
+        try t.expectEqual(made.entries[1].at, indexed(info, 0x1004));
+        try t.expectEqual(made.entries[1].at, indexed(info, 0x1013));
+        try t.expectEqual(null, indexed(info, 0x1014));
+        try t.expectEqual(made.entries[3].at, indexed(info, 0x1018));
+        try t.expectEqual(null, indexed(info, 0x1028));
+        try t.expectEqual(made.entries[5].at, indexed(info, 0x1030));
+
+        // Reversed and empty CFI ranges are rejected cleanly.
+        var bad_list: std.ArrayList(tables.Function) = .empty;
+        try t.expectError(
+            error.InvalidLanding,
+            tables.appendRaw(a, &bad_list, 0, 16, &.{.{ .start = 4, .end = 4, .cfa = &raw_cfa_b }}),
+        );
+        try t.expectError(
+            error.InvalidLanding,
+            tables.appendRaw(a, &bad_list, 0, 16, &.{.{ .start = 8, .end = 4, .cfa = &raw_cfa_b }}),
+        );
+    }
+
+    // 2. Compiled `ssa.Module` with multi-proc asm CFI and `personality == null` on both x86-64 and AArch64.
+    {
+        var xt: x86_asm.Target = .{};
+        var xo: asmr.Output = .{ .a = a };
+        try asmr.assemble(
+            &xo,
+            \\.cfi_startproc
+            \\push rbp
+            \\.cfi_def_cfa_offset 16
+            \\.cfi_offset rbp, -16
+            \\pop rbp
+            \\.cfi_def_cfa_offset 8
+            \\ret
+            \\.cfi_endproc
+            \\.cfi_startproc
+            \\ret
+            \\.cfi_endproc
+        ,
+            x86_asm.Target.comments,
+            &xt,
+        );
+        try xo.finish();
+        const xcfi = try a.alloc(ssa.Machine.Cfi, xo.cfi.items.len);
+        for (xo.cfi.items, xcfi) |p, *dst| {
+            dst.* = .{ .start = p.start, .end = p.end, .simple = p.simple, .cfa = p.cfa };
+        }
+        const xm = try a.create(ssa.Machine);
+        xm.* = .{ .code = xo.bytes.items, .refs = &.{}, .cfi = xcfi, .frame = 0 };
+        var mod: ssa.Module = .{};
+        _ = try mod.addFunction(a, .{ .name = "asm_x64", .machine = xm });
+        try ssa.validateModule(a, &mod);
+        const compiled = try x86.compileModule(a, &mod, .native);
+        try t.expect(compiled.unwind.len > 0 and !compiled.unwind.pads);
+        try t.expectEqual(2, compiled.unwind.entries.len);
+        try t.expect(compiled.unwind.entries[0].at != null and compiled.unwind.entries[1].at != null);
+        _ = try elf64.emitExecutable(a, .{ .x86_64 = &compiled }, 0);
+        const X86Oom = struct {
+            fn run(alloc: mem.Allocator, m: *const ssa.Module) !void {
+                var c = try x86.compileModule(alloc, m, .native);
+                defer c.deinit(alloc);
+                try t.expect(c.unwind.len > 0);
+            }
+        };
+        try t.checkAllAllocationFailures(t.allocator, X86Oom.run, .{&mod});
+    }
+    {
+        var at: arm_asm.Target = .{};
+        var ao: asmr.Output = .{ .a = a };
+        try asmr.assemble(
+            &ao,
+            \\.cfi_startproc
+            \\stp x29, x30, [sp, #-16]!
+            \\.cfi_def_cfa_offset 16
+            \\.cfi_offset x29, -16
+            \\.cfi_offset x30, -8
+            \\ldp x29, x30, [sp], #16
+            \\.cfi_def_cfa_offset 0
+            \\ret
+            \\.cfi_endproc
+        ,
+            arm_asm.Target.comments,
+            &at,
+        );
+        try ao.finish();
+        const acfi = try a.alloc(ssa.Machine.Cfi, ao.cfi.items.len);
+        for (ao.cfi.items, acfi) |p, *dst| {
+            dst.* = .{ .start = p.start, .end = p.end, .simple = p.simple, .cfa = p.cfa };
+        }
+        const am = try a.create(ssa.Machine);
+        am.* = .{ .code = ao.bytes.items, .refs = &.{}, .cfi = acfi, .frame = 0 };
+        const aligned = try a.create(ssa.Machine);
+        aligned.* = .{ .code = ao.bytes.items[ao.bytes.items.len - 4 ..], .alignment = 16, .refs = &.{}, .frame = 0 };
+        var mod: ssa.Module = .{};
+        _ = try mod.addFunction(a, .{ .name = "asm_arm", .machine = am });
+        _ = try mod.addFunction(a, .{ .name = "aligned_next", .machine = aligned });
+        try ssa.validateModule(a, &mod);
+        const compiled = try arm.compileModule(a, &mod, .native, .{});
+        try t.expect(compiled.unwind.len > 0 and !compiled.unwind.pads);
+        // Alignment NOP padding between the 12-byte proc and the 16-byte-aligned next function maps to null on Mach-O.
+        const info = try a.alloc(u8, @intCast(macho.size(&compiled.unwind)));
+        macho.write(&compiled.unwind, info, 0x1000, 0x1000 + compiled.code_words * 4);
+        try t.expect(indexed(info, 0x1000) != null);
+        try t.expectEqual(null, indexed(info, 0x1000 + @as(u32, @intCast(ao.bytes.items.len))));
+        _ = try elf64.emitExecutable(a, .{ .aarch64 = &compiled }, 0);
+        _ = try macho_bin.emitExecutable(a, &compiled, 0, "asm_arm");
+
+        // Allocation-failure safety for multi-FDE raw asm CFI compilation on both backends.
+        const Oom = struct {
+            fn armRun(alloc: mem.Allocator, m: *const ssa.Module) !void {
+                var c = try arm.compileModule(alloc, m, .native, .{});
+                defer c.deinit(alloc);
+                try t.expect(c.unwind.len > 0);
+            }
+        };
+        try t.checkAllAllocationFailures(t.allocator, Oom.armRun, .{&mod});
+    }
+}
+
+test "rust.code unwind tables record DWARF r15 for high-pressure non-leaf x86-64 frames (push and rbp-saved)" {
+    const ssa = @import("../ir/ssa/mod.zig");
+    const x86 = @import("x86_64.zig");
+    const decode = @import("x86_64/regalloc_decode.zig");
+    const check = @import("regalloc_check.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]u32{ 16, 32 }) |alignment| {
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "r15_unwind", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const own = try b.stackAlloc(64, alignment);
+        var ps: [6]ssa.ValueId = undefined;
+        for (&ps, 0..) |*p, k| p.* = try b.param(@intCast(k));
+        var live: [10]ssa.ValueId = undefined;
+        for (0..5) |k| {
+            live[k] = try b.add(ps[k], try b.constU64(k + 3));
+            live[k + 5] = try b.bitXor(ps[k + 1], try b.constU64((k + 1) * 19));
+        }
+        const got = try b.call(1, .u64, &.{ try b.reinterpret(own, .u64), live[0], live[1] });
+        const normal = try b.createBlock();
+        const pad = try b.createBlock();
+        try b.unwind(normal, pad);
+        for ([_]u32{ normal, pad }) |block| {
+            try b.sealBlock(block);
+            b.switchToBlock(block);
+            var acc = if (block == pad) try b.reinterpret(try b.caught(.cleanup), .u64) else got;
+            for (live) |v| acc = try b.add(acc, v);
+            for (live) |v| acc = try b.bitXor(acc, v);
+            try b.ret(acc);
+        }
+        _ = try m.addFunction(a, try b.finish());
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.sealBlock(0);
+        try leaf.ret(try leaf.param(0));
+        m.personality = try m.addFunction(a, try leaf.finish());
+
+        const c = try x86.compileModule(a, &m, .native);
+        try t.expect(c.unwind.pads);
+        const code = c.functionBytes(0);
+        const found = try frame(c.asBytes(), .x86_64, c.unwind.frames + c.unwind.entries[0].at.?, 0, code.len);
+        const call_pos = for (0..code.len - 5) |i| {
+            if (code[i] == 0xe8 and
+                mem.readInt(i32, code[i + 1 ..][0..4], .little) + @as(i64, @intCast(i + 5)) == found.personality.?)
+            {
+                break i;
+            }
+        } else return error.NoCall;
+        const dec = decode.Decoder{ .code = code };
+        var saved_below: [16]?u64 = @splat(null);
+        var sp_below_rbp: i64 = 0;
+        var has_rbp = false;
+        var pos: u32 = 0;
+        while (pos < call_pos) {
+            const s = dec.decode(pos).?;
+            if (!has_rbp) {
+                if (s.kind == .move and s.rd == 5 and s.a == check.SP) has_rbp = true;
+            } else switch (s.kind) {
+                .push => {
+                    sp_below_rbp += 8;
+                    if (s.a < 16) saved_below[s.a] = @intCast(16 + sp_below_rbp);
+                },
+                .store => if (s.base == 5 and s.a < 16 and s.width == 8) {
+                    saved_below[s.a] = @intCast(16 - s.disp);
+                },
+                else => {},
+            }
+            pos = s.next;
+        }
+        // DWARF register 15 (r15) MUST be recorded and match the prologue save offset.
+        const r15_dwarf = found.saved[15] orelse return error.MissingR15Cfi;
+        const r15_actual = saved_below[15] orelse return error.MissingR15PrologueSave;
+        try t.expectEqual(r15_actual, r15_dwarf);
+        _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
+    }
 }

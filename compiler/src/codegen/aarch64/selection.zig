@@ -328,6 +328,10 @@ fn survive(
         if (loc.tag != .reg and loc.tag != .spill) return false;
         if (loc.tag == .reg and loc.val >= 31) return false;
         for (i + 1..u) |g| {
+            for (a.savesAt(@intCast(g))) |save| {
+                if (save.store and save.place.tag == loc.tag and save.place.val == loc.val) return false;
+                if (save.load and loc.tag == .reg and loc.val == save.register) return false;
+            }
             const gap = a.locs[g];
             if (gap.tag == loc.tag and
                 gap.val == loc.val and
@@ -356,6 +360,9 @@ fn survive(
                 => return false,
                 else => {},
             };
+        }
+        for (a.savesAt(u)) |save| {
+            if (save.store and save.place.tag == loc.tag and save.place.val == loc.val) return false;
         }
     }
     return true;

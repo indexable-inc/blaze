@@ -298,6 +298,9 @@ pub const Frame = struct {
     states: u32,
     /// Which function of the coroutine the body is.
     entry: enum { resume_, drop },
+    /// Packed upper-triangular conflict matrix over saved locals (`fields[2..]`, up to
+    /// `layout.max_overlap_locals`). Empty means every saved local conflicts with every other.
+    conflicts: []const u8 = &.{},
 };
 
 /// Bindings (and storage borrowed for their lifetime), then their drop flags.

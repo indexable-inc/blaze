@@ -11,8 +11,10 @@ const reads = @import("types/reads.zig");
 const reuse = @import("reuse.zig");
 const record = @import("mono/record.zig");
 const defs = @import("names/defs.zig");
+const paths = @import("paths.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
+const LockedAllocator = @import("../fast/sync.zig").LockedAllocator;
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
@@ -22,6 +24,9 @@ const T = ty.Term;
 const A = std.mem.Allocator;
 const S = []const u8;
 const mem = std.mem;
+const crypto = std.crypto;
+const assert = std.debug.assert;
+const ArrayList = std.ArrayList;
 
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 const Wanted = union(enum) {
@@ -31,6 +36,8 @@ const Wanted = union(enum) {
     bounds,
     machine: struct { code: S, alignment: u32, frame: u32, text: [2]u32, signature: ty.FnShape },
     table: @FieldType(Need, "table"),
+    recast: @FieldType(Need, "recast"),
+    virtual_site: @FieldType(Need, "virtual_site"),
     routine: @FieldType(Need, "routine"),
     static: @FieldType(Need, "static"),
     personality,
@@ -74,6 +81,7 @@ const Written = struct {
 
 pub const Kept = struct {
     a: A,
+    locked: LockedAllocator,
     backing: A,
     db: *DB,
     team: Team,
@@ -88,7 +96,7 @@ pub const Kept = struct {
     /// By name, the old answers that hold.
     rows: IdMap(u128, u32) = .empty,
     /// Those that this build used.
-    used: std.ArrayList(Used) = .empty,
+    used: ArrayList(Used) = .empty,
     summaries: record.Summaries = .empty,
     /// Instances that could not be kept when the file was written.
     lost: u32,
@@ -123,6 +131,10 @@ pub const Kept = struct {
         worker: DB.Worker,
         walk: digest.Walk(digest.Quick, Names),
         arena: std.heap.ArenaAllocator,
+        /// Per-worker arena backed by `Kept.locked` (`Kept.a`) so parallel decoding never contends on `k.a`. Not
+        /// deinited in `close`: decoded function names and constant bytes stay owned by `Kept.a` until the caller's
+        /// arena ends.
+        decode: std.heap.ArenaAllocator,
         nodes: IdMap(Def, []const defs.Place) = .empty,
 
         fn name(s: *Side, key: T) A.Error!?u128 {
@@ -133,11 +145,10 @@ pub const Kept = struct {
         }
 
         fn nodesOf(s: *Side, facts: *const Facts, item: Def) A.Error![]const defs.Place {
-            const slot = try s.nodes.getOrPut(s.arena.allocator(), item);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = try facts.nodes(s.arena.allocator(), s.arena.allocator(), item);
-            }
-            return slot.value_ptr.*;
+            if (s.nodes.get(item)) |known| return known;
+            const found = try facts.nodes(s.arena.allocator(), s.arena.allocator(), item);
+            try s.nodes.put(s.arena.allocator(), item, found);
+            return found;
         }
     };
     const Names = struct {
@@ -166,7 +177,7 @@ pub const Kept = struct {
         k.main = fresh(a, db);
         // A check that found every verdict in its file asked nothing, not even for the index.
         if (!db.indexed) {
-            var q = db.worker(a, 0);
+            var q = db.worker(db.a, 0);
             q.reads = &k.main;
             try q.buildIndex();
         }
@@ -175,9 +186,10 @@ pub const Kept = struct {
         for (sides, workers, 0..) |*s, *w, i| {
             s.* = .{
                 .reads = fresh(a, db),
-                .worker = db.worker(a, @intCast(i)),
+                .worker = db.worker(db.a, @intCast(i)),
                 .walk = undefined,
                 .arena = .init(backing),
+                .decode = undefined,
             };
             s.worker.reads = &s.reads;
             s.worker.query_scratch = backing;
@@ -194,6 +206,7 @@ pub const Kept = struct {
         const graph: []align(16) const u8 = if (whole) @alignCast(bytes[start..][0..@intCast(head.?.graph)]) else &.{};
         k.* = .{
             .a = a,
+            .locked = .{ .child = a },
             .backing = backing,
             .db = db,
             .team = team,
@@ -205,9 +218,11 @@ pub const Kept = struct {
             .file = null,
             .lost = if (whole) head.?.lost else 0,
         };
+        const locked_a = k.locked.allocator();
         for (sides) |*s| {
+            s.decode = .init(locked_a);
             s.walk = .{
-                .a = a,
+                .a = s.arena.allocator(),
                 .ts = .{ .global = db.types.global },
                 .text = db.symbols,
                 .names = .{ .facts = &k.reuse.facts },
@@ -216,6 +231,10 @@ pub const Kept = struct {
         if (whole and k.reuse.old.units.len != 0) {
             const n = k.reuse.old.units.len - @as(usize, @intFromBool(head.?.program == 1));
             try k.read(@alignCast(bytes[start + graph.len + pad(graph.len) ..]), n);
+            if (k.rows.count() != 0) {
+                try k.used.ensureTotalCapacity(a, k.rows.count());
+                try k.summaries.ensureTotalCapacity(a, @intCast(k.rows.count()));
+            }
             if (head.?.program == 1 and k.lost == 0 and k.file != null and k.rows.count() == n) {
                 if (k.reuse.heldBeside(n)) |layout| {
                     if (layout == k.layoutKey(layout & 1 != 0)) {
@@ -312,9 +331,10 @@ pub const Kept = struct {
         // code, retaining this program's own validated reads.
         if (shared) |x| return .{ .record = x.record, .from = .{ .held = i } };
         const row = file.find(i, .instance) orelse return null;
-        const x = file.one(k.a, Written, row.rest) catch |err|
+        const alloc = side.decode.allocator();
+        const x = file.one(alloc, Written, row.rest) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        const needs = try k.a.alloc(Need, x.needs.len);
+        const needs = try alloc.alloc(Need, x.needs.len);
         for (x.needs, needs) |from, *to| to.* = switch (from) {
             .machine => |m| .{ .machine = .{
                 .code = .{ .code = m.code, .alignment = m.alignment, .frame = m.frame, .text = m.text, .refs = &.{} },
@@ -331,7 +351,16 @@ pub const Kept = struct {
                     .called = s.called,
                 } };
             },
-            inline .function, .demanded, .address, .table, .routine, .static, .end => |v, tag| @unionInit(
+            inline .function,
+            .demanded,
+            .address,
+            .table,
+            .recast,
+            .virtual_site,
+            .routine,
+            .static,
+            .end,
+            => |v, tag| @unionInit(
                 Need,
                 @tagName(tag),
                 v,
@@ -349,7 +378,7 @@ pub const Kept = struct {
             .convention = b.convention,
         };
         @memcpy(f.param_types[0..b.params.len], b.params);
-        try f.insts.resize(k.a, b.op.len);
+        try f.insts.resize(alloc, b.op.len);
         inline for (.{ "op", "ty", "lhs", "rhs", "aux" }, .{ .op, .ty, .lhs, .rhs, .aux }) |name, field| {
             if (@field(b, name).len != b.op.len) return null;
             @memcpy(f.insts.items(field), @field(b, name));
@@ -358,7 +387,7 @@ pub const Kept = struct {
         f.block_preds = .fromOwnedSlice(@constCast(b.preds));
         f.phi_incomings = .fromOwnedSlice(@constCast(b.phis));
         f.call_args = .fromOwnedSlice(@constCast(b.args));
-        const out = try k.a.create(Record);
+        const out = try alloc.create(Record);
         out.* = .{
             .needs = needs,
             .deepest = @intCast(x.deepest),
@@ -382,8 +411,10 @@ pub const Kept = struct {
     /// Who makes an instance reads the item that its caller locations are nodes of.
     fn begin(of: *anyopaque, lane: usize, key: T) void {
         const k: *const Kept = @ptrCast(@alignCast(of));
+        const def = k.db.types.get(key).fn_def.def;
+        if (def.crate < k.reuse.facts.crates) return;
         const r = &k.sides[lane].reads;
-        const item = k.reuse.facts.home(k.db.types.get(key).fn_def.def);
+        const item = k.reuse.facts.home(def);
         r.fact(item, .shell);
         r.fact(item, .body);
     }
@@ -393,8 +424,12 @@ pub const Kept = struct {
         const k: *Kept = @ptrCast(@alignCast(of));
         if (r.result != .code or r.result.code == null) return;
         try k.summaries.put(k.a, key, null);
+        const name = switch (from) {
+            .held => |idx| k.reuse.old.names[k.reuse.old.units[idx].what / 4],
+            .made => try k.sides[0].name(key) orelse return,
+        };
         try k.used.append(k.a, .{
-            .name = try k.sides[0].name(key) orelse return,
+            .name = name,
             .key = key,
             .record = r,
             .from = from,
@@ -434,7 +469,16 @@ pub const Kept = struct {
                 } else return false;
                 break :blk .{ .own_site = .{ .item = item_of, .node = @intCast(node), .called = s.called } };
             },
-            inline .function, .demanded, .address, .table, .routine, .static, .end => |v, tag| @unionInit(
+            inline .function,
+            .demanded,
+            .address,
+            .table,
+            .recast,
+            .virtual_site,
+            .routine,
+            .static,
+            .end,
+            => |v, tag| @unionInit(
                 Wanted,
                 @tagName(tag),
                 v,
@@ -484,22 +528,48 @@ pub const Kept = struct {
 
     fn graphKey(graph: S) reuse.Key {
         var key: reuse.Key = undefined;
-        std.crypto.hash.sha2.Sha256.hash(graph, &key, .{});
+        crypto.hash.sha2.Sha256.hash(graph, &key, .{});
         return key;
+    }
+
+    /// Hashes the filename as `locations.zig` prints it, without the worktree prefix.
+    fn hashPrinted(h: *crypto.hash.sha2.Sha256, printed: ?@import("names/crate.zig").Printed, file: S) void {
+        const add = ssa.digest.add;
+        if (printed) |p| {
+            if (paths.below(p.dir, file)) |rel| {
+                const sep_len: usize = @intFromBool(p.as.len != 0);
+                add(h, p.as.len + sep_len + rel.len);
+                if (p.as.len != 0) {
+                    h.update(p.as);
+                    h.update("/");
+                }
+                if (std.fs.path.sep == '/') {
+                    h.update(rel);
+                } else {
+                    for (rel) |c| {
+                        const ch: [1]u8 = .{if (c == std.fs.path.sep) '/' else c};
+                        h.update(&ch);
+                    }
+                }
+                return;
+            }
+        }
+        add(h, file);
     }
 
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
     fn layoutKey(k: *const Kept, positions: bool) u128 {
         const add = ssa.digest.add;
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        var h = crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
         add(&h, .{ f.names, positions });
         for (k.db.crates.unkept[f.crates..]) |c| {
-            add(&h, .{ c.options.printed, c.sources().len });
+            add(&h, c.sources().len);
             for (c.sources(), 0..) |src, i| {
                 const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
-                add(&h, .{ i, text.file });
+                add(&h, i);
+                hashPrinted(&h, c.options.printed, text.file);
                 if (!positions) continue;
                 add(&h, .{ text.lines, text.rest, text.len });
                 if (src.tokens.starts) |starts| {
@@ -543,13 +613,8 @@ pub const Kept = struct {
         k.program = r.close();
     }
 
-    /// Every lane has ended. Those whose answers the next program of this database finds.
-    pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
-        if (k.shared) |s| {
-            for (k.used.items) |x| {
-                if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
-            }
-        }
+    /// Finishes this program's read lanes without writing scratch-owned pointers into `k.shared`.
+    pub fn finishLocal(k: *Kept, a: A) ![]const *const reads.Reads {
         const lanes = try a.alloc(*const reads.Reads, k.checked.len + k.sides.len + 1);
         @memcpy(lanes[0..k.checked.len], k.checked);
         for (lanes[k.checked.len..][0..k.sides.len], k.sides) |*to, *s| {
@@ -561,6 +626,70 @@ pub const Kept = struct {
         lanes[lanes.len - 1] = &k.main;
         k.lanes = lanes;
         return lanes;
+    }
+
+    /// Every lane has ended. Those whose answers the next program of this database finds.
+    pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
+        if (k.shared) |s| {
+            for (k.used.items) |x| {
+                if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
+            }
+        }
+        return k.finishLocal(a);
+    }
+
+    /// Promotes shareable records and only the read lanes they depend on into `a`,
+    /// so the caller can release the per-program arena `k.a` before the next target.
+    pub fn publish(
+        k: *const Kept,
+        shared: *Shared,
+        past: *reuse.Past,
+        lanes: *ArrayList(*const reads.Reads),
+        a: A,
+        private_crate: ?u32,
+    ) A.Error!void {
+        assert(k.lanes != null);
+        assert(k.checked.len == past.lanes.len);
+        assert(lanes.items.len == past.lanes.len);
+        const Staged = struct { key: T, found: record.Keeper.Found };
+        const local_count = k.sides.len;
+        const remapped = try k.a.alloc(?usize, local_count);
+        @memset(remapped, null);
+        var extra_lanes: ArrayList(*const reads.Reads) = .empty;
+        var staged: ArrayList(Staged) = .empty;
+        for (k.used.items) |x| {
+            if (x.key.isLocal()) continue;
+            if (private_crate) |crate| {
+                if (k.db.types.get(x.key).fn_def.def.crate == crate) continue;
+            }
+            const existing = shared.entries.get(x.key);
+            if (existing) |old| {
+                if (old.from == .made or x.from == .held) continue;
+            }
+            const copied = if (existing) |old| old.record else try x.record.clone(a);
+            const from: From = switch (x.from) {
+                .held => |old| .{ .held = old },
+                .made => |m| blk: {
+                    if (m.lane < k.checked.len) break :blk .{ .made = m };
+                    const side_index = m.lane - k.checked.len;
+                    assert(side_index < local_count);
+                    const lane_index = remapped[side_index] orelse new_lane: {
+                        const cloned = try k.sides[side_index].reads.clone(a);
+                        const index = past.lanes.len + extra_lanes.items.len;
+                        try extra_lanes.append(k.a, cloned);
+                        remapped[side_index] = index;
+                        break :new_lane index;
+                    };
+                    break :blk .{ .made = .{ .lane = lane_index, .ref = m.ref } };
+                },
+            };
+            try staged.append(k.a, .{ .key = x.key, .found = .{ .record = copied, .from = from } });
+        }
+        try shared.entries.ensureUnusedCapacity(a, @intCast(staged.items.len));
+        try lanes.ensureUnusedCapacity(a, extra_lanes.items.len);
+        lanes.appendSliceAssumeCapacity(extra_lanes.items);
+        past.lanes = lanes.items;
+        for (staged.items) |entry| shared.entries.putAssumeCapacity(entry.key, entry.found);
     }
 
     /// The parts of the next file, or null where the old one is as good: what it lacks costs less than to write it.
@@ -583,7 +712,10 @@ pub const Kept = struct {
                 k.lost,
             });
         }
-        if (made <= k.lost + k.rows.count() / 8 and k.file != null and (k.program == null or k.proof != null)) {
+        if (made <= k.lost + k.rows.count() / 8 and
+            k.file != null and
+            (k.program == null or k.proof != null or k.lost != 0))
+        {
             return null;
         }
         k.proof = null;
@@ -626,7 +758,7 @@ pub const Kept = struct {
                 n += 1;
             }
         }
-        std.debug.assert(row == w.rows.items.len);
+        assert(row == w.rows.items.len);
         w.rows.shrinkRetainingCapacity(n);
         try w.row(0, .names, &.{ "", mem.sliceAsBytes(w.own_names.items) });
         var lost: u32 = 0;
@@ -652,3 +784,22 @@ pub const Kept = struct {
         }
     }
 };
+
+test "rust.reuse kept layout path hashing strips worktree prefix and preserves relative identity" {
+    const t = std.testing;
+    const Printed = @import("names/crate.zig").Printed;
+    const hash = struct {
+        fn run(printed: ?Printed, file: S) [32]u8 {
+            var h = crypto.hash.sha2.Sha256.init(.{});
+            Kept.hashPrinted(&h, printed, file);
+            return h.finalResult();
+        }
+    }.run;
+    const wt_a = hash(.{ .dir = "/tmp/wt-a", .as = "" }, "/tmp/wt-a/src/lib.rs");
+    const wt_b = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/lib.rs");
+    const other_file = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/main.rs");
+    const prefixed = hash(.{ .dir = "/lib", .as = "/rustc/abc/library" }, "/lib/src/lib.rs");
+    try t.expectEqual(wt_a, wt_b);
+    try t.expect(!mem.eql(u8, &wt_a, &other_file));
+    try t.expect(!mem.eql(u8, &wt_a, &prefixed));
+}

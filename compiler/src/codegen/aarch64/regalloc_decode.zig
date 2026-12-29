@@ -531,7 +531,7 @@ fn lanes(w: u32) ?Step {
     // EXT.
     if (w & 0xBFE08400 == 0x2E000000) return joined;
     if (w & 0x9F200400 == 0x0E200400) return switch (w & 0xFFE0FC00) {
-        0x4EA09400, 0x4E60CC00 => accumulate,
+        0x4EA09400, 0x4E60CC00, 0x4E20CC00 => accumulate,
         // BSL, BIT and BIF.
         0x6E601C00, 0x6EA01C00, 0x6EE01C00 => .{ .kind = .op, .rd = d, .a = n, .b = m, .c = d, .order = .arith },
         else => switch (w >> 11 & 31) {

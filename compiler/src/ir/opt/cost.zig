@@ -21,10 +21,30 @@ pub const sink_steps = 8;
 /// Whether a computation is as cheap to keep possible below the branch on `condition` as its result is to hold.
 /// What reads the condition gets simpler there.
 pub fn sinks(f: *const ssa.Function, x: ssa.Inst, condition: ssa.ValueId) bool {
+    const asked = f.original(condition);
+    if (asked < f.insts.len) {
+        const c = f.insts.get(asked);
+        // Keep `sub(a, b)` beside its borrow check so codegen reuses `sub`'s carry flag instead of emitting `cmp`.
+        if (x.op == .sub and x.ty == .u64) {
+            if ((c.op == .cmp_ult or c.op == .subs_b) and c.lhs == x.lhs and c.rhs == x.rhs) return false;
+            if (c.op == .cmp_ule and c.lhs == x.rhs and c.rhs == x.lhs) return false;
+        }
+        // Keep `mul(a, b)` beside `umulh(a, b) != 0` so x86-64 can fuse both into a single `mul` + `jo`.
+        if (x.op == .mul and x.ty == .u64 and (c.op == .cmp_ne or c.op == .cmp_eq)) {
+            for ([_][2]ssa.ValueId{ .{ c.lhs, c.rhs }, .{ c.rhs, c.lhs } }) |pair| {
+                if (pair[0] < f.insts.len and pair[1] < f.insts.len and
+                    f.insts.items(.op)[pair[1]] == .const_u64 and f.constValueAt(pair[1]) == 0 and
+                    f.insts.items(.op)[pair[0]] == .umulh)
+                {
+                    const hi = f.insts.get(pair[0]);
+                    if ((hi.lhs == x.lhs and hi.rhs == x.rhs) or (hi.lhs == x.rhs and hi.rhs == x.lhs)) return false;
+                }
+            }
+        }
+    }
     var held: usize = 0;
     var inputs = x.directOperands();
     var last: ssa.ValueId = ssa.NONE;
-    const asked = f.original(condition);
     while (inputs.next()) |input| {
         if (input.value < f.insts.len and f.original(input.value) == asked) return true;
         if (input.value == last or input.value >= f.insts.len or f.insts.items(.op)[input.value] == .const_u64) {

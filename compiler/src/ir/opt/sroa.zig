@@ -179,8 +179,129 @@ fn narrowMaskedLoads(f: *Function, tracked: Bits, scratch: Allocator) !bool {
     return changed;
 }
 
+/// Extracts the repeated 64-bit word from a constant uniform 128-bit splat (`splat`, `vsplat32`, `vsplat64`).
+fn uniformSplatWord(f: *const Function, v: Id) ?u64 {
+    const ops = f.insts.items(.op);
+    var cur = v;
+    for (0..8) |_| {
+        if (cur >= ops.len or ops[cur] != .copy) break;
+        cur = f.insts.items(.lhs)[cur];
+    }
+    if (cur >= ops.len or ops[cur] != .v128) return null;
+    const x = f.insts.get(cur);
+    const vop = ssa.VectorOp.decode(x.aux) orelse return null;
+    if (x.lhs >= ops.len or ops[x.lhs] != .const_u64) return null;
+    const c = f.constValueAt(x.lhs);
+    return switch (vop) {
+        .splat => (c & 0xff) *% 0x0101_0101_0101_0101,
+        .vsplat32 => blk: {
+            const w32 = c & 0xffff_ffff;
+            break :blk w32 | (w32 << 32);
+        },
+        .vsplat64 => c,
+        else => null,
+    };
+}
+
+/// Splits constant uniform `store128` fills (such as array zero-initialization) on tracked local stack slots
+/// whose other accesses are all aligned same-width 4- or 8-byte scalar ops, enabling per-element `mem2reg`.
+fn splitUniformVectorStores(a: Allocator, f: *Function, tracked: Bits, scratch: Allocator) !bool {
+    const n = f.insts.len;
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    const rhss = f.insts.items(.rhs);
+    const auxs = f.insts.items(.aux);
+
+    var any_store128 = false;
+    for (ops, lhss, rhss) |op, ptr, val| {
+        if (op == .store128 and ptr < n and tracked.get(ptr) and ops[ptr] == .stack_alloc and
+            uniformSplatWord(f, val) != null)
+        {
+            any_store128 = true;
+            break;
+        }
+    }
+    if (!any_store128) return false;
+
+    // Track per-slot required scalar width: 0 = unseen, 4 or 8 = uniform aligned scalar width, 0xff = disqualified.
+    const width_of = try scratch.alloc(u8, n);
+    defer scratch.free(width_of);
+    @memset(width_of, 0);
+    const has_splat = try scratch.alloc(bool, n);
+    defer scratch.free(has_splat);
+    @memset(has_splat, false);
+
+    for (ops, 0..) |op, i| {
+        const w = accessWidth(op);
+        if (w == 0) continue;
+        const ptr = lhss[i];
+        if (ptr >= n or !tracked.get(ptr) or ops[ptr] != .stack_alloc) continue;
+        const off = if (isStore(op)) auxs[i] else rhss[i];
+        if (op == .store128) {
+            if (uniformSplatWord(f, rhss[i]) != null and off & 3 == 0) {
+                has_splat[ptr] = true;
+            } else {
+                width_of[ptr] = 0xff;
+            }
+            continue;
+        }
+        if ((w != 4 and w != 8) or (off & (w - 1) != 0)) {
+            width_of[ptr] = 0xff;
+            continue;
+        }
+        if (width_of[ptr] == 0) {
+            width_of[ptr] = w;
+        } else if (width_of[ptr] != w) {
+            width_of[ptr] = 0xff;
+        }
+    }
+
+    var plan: Plan = .{ .a = scratch, .base = n };
+    defer plan.deinit();
+    for (ops, 0..) |op, i| {
+        if (op != .store128) continue;
+        const ptr = lhss[i];
+        if (ptr >= n or !has_splat[ptr]) continue;
+        const w = width_of[ptr];
+        if (w != 4 and w != 8) continue;
+        const off = auxs[i];
+        if (off & (w - 1) != 0) continue;
+        const word = uniformSplatWord(f, rhss[i]) orelse continue;
+        if (w == 4 and (word & 0xffff_ffff) != (word >> 32)) continue;
+        const c_val = try plan.emit(Inst.makeConst(.u64, if (w == 4) (word & 0xffff_ffff) else word));
+        const store_op: ssa.Op = if (w == 4) .store32 else .store64;
+        const count: u32 = 16 / w;
+        for (0..count) |k| {
+            _ = try plan.emit(.{
+                .op = store_op,
+                .ty = .void,
+                .lhs = ptr,
+                .rhs = c_val,
+                .aux = off + @as(u32, @intCast(k)) * w,
+            });
+        }
+        try plan.stage(@intCast(i), .replace);
+    }
+    if (plan.edits.items.len == 0) return false;
+    _ = try plan.commit(a, f);
+    return true;
+}
+
 pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var any = false;
+    // A second round promotes fields unblocked after Memory forwarding/DSE removes dead narrow stores.
+    for (0..2) |_| {
+        const res = try forwardSlotsRound(a, f, scratch, trace);
+        any = any or res.changed;
+        if (!res.retry) break;
+    }
+    return any;
+}
+
+const RoundResult = struct { changed: bool, retry: bool };
+
+fn forwardSlotsRound(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !RoundResult {
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
     const widened = runs(.halves) and try halves.widen(a, f, tracked, scratch);
@@ -189,7 +310,13 @@ pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Tra
         tracked.deinit(scratch);
         tracked = fresh;
     }
-    const narrowed = try narrowMaskedLoads(f, tracked, scratch) or widened;
+    const split_vecs = try splitUniformVectorStores(a, f, tracked, scratch);
+    if (split_vecs) {
+        const fresh = try directSlots(scratch, f);
+        tracked.deinit(scratch);
+        tracked = fresh;
+    }
+    const narrowed = try narrowMaskedLoads(f, tracked, scratch) or widened or split_vecs;
     const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch) or narrowed;
     if (trace) |t| try t.record(f, "mem2reg");
     if (promoted) {
@@ -200,7 +327,7 @@ pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Tra
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs)) |op, ptr| {
         if (op.accessWidth() != 0 and !op.isStore() and tracked.get(ptr)) break;
-    } else return Memory.sweep(f, tracked, null) or promoted;
+    } else return .{ .changed = Memory.sweep(f, tracked, null) or promoted, .retry = false };
     var memory = try Memory.init(scratch, f, tracked);
     defer memory.deinit();
     var bytes = try byteFacts(scratch, f);
@@ -231,12 +358,15 @@ pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Tra
             try plan.stage(i, .replace);
         }
     }
-    if (plan.edits.items.len == 0) return memory.discard() or promoted;
+    if (plan.edits.items.len == 0) {
+        const swept = memory.discard();
+        return .{ .changed = swept or promoted, .retry = swept };
+    }
     const prepared = try plan.prepare(a, f);
     defer prepared.deinit();
     _ = memory.discard();
     _ = prepared.apply();
-    return true;
+    return .{ .changed = true, .retry = true };
 }
 
 /// The eight bytes at `offset`, as their writers left them, or null when they are not one word of a value.
@@ -633,5 +763,170 @@ test "sroa gives up on a vector of which only half is known and leaves nothing b
         try t.expectEqual(1, mem.countScalar(ssa.Op, ops, .load128));
         // The low half was taken for zero, which nothing needs. The mask of the byte is another number.
         for (f.insts.items(.op), 0..) |op, i| if (op == .const_u64) try t.expect(f.insts.get(i).constVal() != 0);
+    }
+}
+
+test "sroa splits uniform constant store128 fills on scalar stack slots and skips disqualified slots" {
+    const t = std.testing;
+    const a = t.allocator;
+    // 1. Positive: 32-byte zero-initialized stack array updated by 8 f32 scalar ops in a loop promotes completely.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "vec_zero_scalar_f32", &.{ .u64, .f32 }, .f32);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const inc = try b.param(1);
+        const slot = try b.stackAlloc(32, 16);
+        const zero_v = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.store128(slot, zero_v, 0);
+        try b.store128(slot, zero_v, 16);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        for (0..8) |k| {
+            const off: u32 = @intCast(k * 4);
+            const cur = try b.reinterpret(try b.load32(slot, off), .f32);
+            try b.store32(slot, try b.fadd(cur, inc), off);
+        }
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        var sum = try b.reinterpret(try b.load32(slot, 0), .f32);
+        for (1..8) |k| sum = try b.fadd(sum, try b.reinterpret(try b.load32(slot, @intCast(k * 4)), .f32));
+        try b.ret(sum);
+        const before = try m.addFunction(a, try b.finish());
+        var cloned = try m.functions.items[before].clone(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &cloned);
+        try ssa.validateFunc(a, &cloned, null);
+        const ops = cloned.insts.items(.op);
+        try t.expect(mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
+        try t.expect(mem.findScalar(ssa.Op, ops, .store128) == null);
+        try t.expect(mem.findScalar(ssa.Op, ops, .load32) == null);
+        const after = try m.addFunction(a, cloned);
+        var run: ssa.Interp = .init(a, &m, .{});
+        const inc_bits: u64 = @as(u32, @bitCast(@as(f32, 0.5)));
+        for ([_]u64{ 0, 1, 4 }) |cnt| {
+            const args = [_]ssa.Interp.Value{ .{ .word = cnt }, .{ .word = inc_bits } };
+            try t.expectEqual((try run.call(before, &args)).word, (try run.call(after, &args)).word);
+        }
+    }
+
+    // 2. Negative controls: vector-read slot, non-uniform 64-bit splat on width-4 slot, and escaped slot stay unsplit.
+    for (std.enums.values(enum { has_load128, non_uniform_w4, escaped })) |case| {
+        var b = try ssa.SsaBuilder.init(a, "no_split_vec", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const out = try b.param(0);
+        const x = try b.param(1);
+        const slot = try b.stackAlloc(16, 16);
+        const c = try b.constU64(if (case == .non_uniform_w4) 0x1111_1111_2222_2222 else 0);
+        const v = try b.v128(.vsplat64, c, NONE);
+        try b.store128(slot, v, 0);
+        try b.store32(slot, x, 0);
+        if (case == .has_load128) {
+            try b.store128(out, try b.load128(.u8x16, slot, 0), 0);
+            try b.ret(try b.load32(slot, 4));
+        } else if (case == .escaped) {
+            _ = try b.call(0, .void, &.{slot});
+            try b.ret(try b.load32(slot, 4));
+        } else {
+            try b.ret(try b.load32(slot, 4));
+        }
+        var f = try b.finish();
+        defer f.deinit(a);
+        var tracked = try directSlots(a, &f);
+        defer tracked.deinit(a);
+        try t.expect(!try splitUniformVectorStores(a, &f, tracked, a));
+        const want_stores: usize = if (case == .has_load128) 2 else 1;
+        try t.expectEqual(want_stores, mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
+    }
+}
+
+test "sroa sweeps dead narrow stores and retries widening and mem2reg for vector accumulators" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "vec_acc_dead_narrow", &.{ .ptr, .u64 }, .f32);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const src = try b.param(0);
+    const n = try b.param(1);
+    const slot = try b.stackAlloc(32, 16);
+    const zero_v = try b.v128(.vsplat64, try b.constU64(0), NONE);
+    try b.store128(slot, zero_v, 0);
+    try b.store128(slot, zero_v, 16);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const p = try b.gep(src, i, 32);
+    const v0 = try b.v128(.vadd_f32x4, try b.load128(.u32x4, slot, 0), try b.load128(.u32x4, p, 0));
+    const v1 = try b.v128(.vadd_f32x4, try b.load128(.u32x4, slot, 16), try b.load128(.u32x4, p, 16));
+    try b.store128(slot, v0, 0);
+    try b.store128(slot, v1, 16);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    var sums: [4]Id = undefined;
+    for (0..4) |k| {
+        const lo = try b.reinterpret(try b.load32(slot, @intCast(k * 4)), .f32);
+        const hi = try b.reinterpret(try b.load32(slot, @intCast((k + 4) * 4)), .f32);
+        sums[k] = try b.fadd(lo, hi);
+        // Dead narrow stores left behind by an unrolled in-place tree reduction.
+        try b.store32(slot, sums[k], @intCast(k * 4));
+    }
+    try b.ret(try b.fadd(try b.fadd(sums[0], sums[1]), try b.fadd(sums[2], sums[3])));
+
+    const before = try m.addFunction(a, try b.finish());
+    var opt_f = try m.functions.items[before].clone(a);
+    try t.expect(try runSroa(a, &opt_f));
+    try ssa.validateFunc(a, &opt_f, null);
+    const ops = opt_f.insts.items(.op);
+    try t.expect(mem.findScalar(ssa.Op, ops, .store32) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .store128) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .load32) == null);
+    var vec_phis: usize = 0;
+    for (ops, opt_f.insts.items(.ty)) |op, ty| {
+        if (op == .phi and ty.isVector()) vec_phis += 1;
+    }
+    try t.expectEqual(@as(usize, 2), vec_phis);
+
+    const after = try m.addFunction(a, opt_f);
+    var run: ssa.Interp = .init(a, &m, .{});
+    const buf = try run.allocate(3 * 32, 16);
+    for (0..24) |idx| {
+        const val: u32 = @bitCast(@as(f32, @floatFromInt(idx + 1)) * 0.25);
+        try run.store(.{ .slot = buf }, @intCast(idx * 4), 4, .{ .word = val });
+    }
+    for ([_]u64{ 0, 1, 3 }) |cnt| {
+        const args = [_]ssa.Interp.Value{ .{ .slot = buf }, .{ .word = cnt } };
+        try t.expectEqual((try run.call(before, &args)).word, (try run.call(after, &args)).word);
     }
 }

@@ -39,9 +39,35 @@ pub fn run(
 
 pub const Profile = struct {
     often: []u32,
+    /// Estimated execution weight of each outgoing CFG edge in `f.terminator(b).edges()` order.
+    edge_often: []const [2]u32,
     depth: []const u32,
+    loop_head: []const u32,
+    loop_parent: []const u32,
+    max_depth: u32,
     cold: []const bool,
 };
+
+/// Estimated execution count of CFG edge `from -> to`, bounded by `min(often[from], often[to])`.
+pub fn edgeWeight(
+    f: *const Function,
+    often: []const u32,
+    edge_often: []const [2]u32,
+    from: u32,
+    to: u32,
+) u32 {
+    assert(from < often.len);
+    assert(to < often.len);
+    assert(edge_often.len == often.len);
+    const cap = @min(often[from], often[to]);
+    const edges = f.terminator(from).edges();
+    assert(edges[0] == to or edges[1] == to);
+    var w: u64 = 0;
+    if (edges[0] == to) w += edge_often[from][0];
+    if (edges[1] == to) w += edge_often[from][1];
+    if (w == 0) return cap;
+    return @intCast(@min(w, cap));
+}
 
 /// A loop in a seldom chosen branch can still repeat its work on each visit, except blocks
 /// semantically classified as cold (traps, unwind pads, rare callees, blocks only reachable
@@ -61,7 +87,9 @@ pub fn profile(
     const number = try scratch.alloc(u32, n);
     const len = try ssa.computeRpo(scratch, f, order, number);
     const depth = try scratch.alloc(u32, n);
-    try ssa.loopDepths(scratch, f, try scratch.alloc(u32, n), depth);
+    const loop_head = try scratch.alloc(u32, n);
+    const loop_parent = try scratch.alloc(u32, n);
+    const max_depth = try ssa.loopForest(scratch, f, try scratch.alloc(u32, n), depth, loop_head, loop_parent);
     const cold = try scratch.alloc(bool, n);
     @memset(cold, false);
     const has_call = try scratch.alloc(bool, n);
@@ -74,6 +102,8 @@ pub fn profile(
 
     const into = try scratch.alloc(u64, n);
     @memset(into, 0);
+    const edge_often = try scratch.alloc([2]u32, n);
+    @memset(edge_often, .{ 0, 0 });
     if (n != 0) into[0] = once;
     for (order[0..len]) |b| {
         const loops = for (f.predsOf(b)) |p| {
@@ -88,19 +118,50 @@ pub fn profile(
         if (to[0] == NONE) continue;
         if (to[1] == NONE) {
             into[to[0]] += here;
+            edge_often[b][0] = @intCast(here);
             continue;
         }
         const first = share(
             kindOf(cold, has_call, to[0]),
             kindOf(cold, has_call, to[1]),
-            depth[b] > depth[to[0]],
-            depth[b] > depth[to[1]],
+            leavesLoop(depth, loop_head, loop_parent, b, to[0]),
+            leavesLoop(depth, loop_head, loop_parent, b, to[1]),
         );
         const part = (here * first) >> 10;
+        const other = here - part;
         into[to[0]] += part;
-        into[to[1]] += here - part;
+        into[to[1]] += other;
+        edge_often[b][0] = @intCast(@max(@as(u64, cold_weight), part));
+        edge_often[b][1] = @intCast(@max(@as(u64, cold_weight), other));
     }
-    return .{ .often = often, .depth = depth, .cold = cold };
+    return .{
+        .often = often,
+        .edge_often = edge_often,
+        .depth = depth,
+        .loop_head = loop_head,
+        .loop_parent = loop_parent,
+        .max_depth = max_depth,
+        .cold = cold,
+    };
+}
+
+/// Whether CFG edge `b -> target` leaves `b`'s innermost natural loop (including exits directly
+/// into a sibling or sequential loop header at the same nesting depth).
+fn leavesLoop(
+    depth: []const u32,
+    loop_head: []const u32,
+    loop_parent: []const u32,
+    b: u32,
+    target: u32,
+) bool {
+    const db = depth[b];
+    if (db == 0) return false;
+    if (depth[target] < db) return true;
+    const hb = loop_head[b];
+    assert(hb != NONE);
+    var ht = loop_head[target];
+    while (ht != NONE and depth[ht] > db) ht = loop_parent[ht];
+    return ht != hb;
 }
 
 const Kind = enum { plain, calls, rare };
@@ -228,7 +289,7 @@ fn propagateColdPreds(
 
 /// How much of 1024 goes the first way.
 fn share(a: Kind, b: Kind, a_leaves: bool, b_leaves: bool) u64 {
-    if ((a == .rare) != (b == .rare)) return if (a == .rare) 1 else 1023;
+    if ((a == .rare) != (b == .rare)) return if (a == .rare) 0 else 1024;
     if (a_leaves != b_leaves) return if (a_leaves) 1024 / turns else 1024 - 1024 / turns;
     if ((a == .calls) != (b == .calls)) return if (a == .calls) 256 else 768;
     return 512;
@@ -336,4 +397,35 @@ test "nested loop traps, acyclic trap guards, and cold-callee loops stay discoun
     try t.expectEqual(once * turns, lprof.often[l_loop]);
     try t.expect(lprof.cold[l_trap]);
     try t.expectEqual(cold_weight, lprof.often[l_trap]);
+}
+
+test "sequential loops exiting directly into the next loop header keep equal loop and exit edge weights" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "seq_loops", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop1 = try b.createBlock();
+    const loop2 = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(loop1);
+    b.switchToBlock(loop1);
+    try b.branch(x, loop1, loop2);
+    b.switchToBlock(loop2);
+    try b.branch(x, loop2, exit);
+    b.switchToBlock(exit);
+    try b.ret(x);
+    const f = try b.finish();
+    const prof = try profile(a, &f, u32, &.{}, marked);
+    try t.expectEqual(once, prof.often[entry]);
+    try t.expectEqual(once * turns, prof.often[loop1]);
+    try t.expectEqual(once * turns, prof.often[loop2]);
+    try t.expectEqual(once, prof.often[exit]);
+    try t.expectEqual(once, edgeWeight(&f, prof.often, prof.edge_often, loop1, loop2));
+    try t.expectEqual(once * (turns - 1), edgeWeight(&f, prof.often, prof.edge_often, loop1, loop1));
+    try t.expectEqual(once, edgeWeight(&f, prof.often, prof.edge_often, loop2, exit));
 }

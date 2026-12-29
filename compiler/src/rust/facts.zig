@@ -436,6 +436,7 @@ const Shared = struct {
         if (d == Def.none) return;
         const c = s.f.db.crates.unkept[d.crate];
         const own = s.digests[i * parts ..][0..parts];
+        @memset(own, 0);
         if (c.children(d).len != 0) own[@backingInt(Part.children)] = s.f.children(d);
         if (c.traits.get(d)) |list| {
             var out: Sink = .{};

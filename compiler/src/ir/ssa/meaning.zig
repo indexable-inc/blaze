@@ -286,6 +286,20 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vsum_f64x2 => .{ binary(.fadd, x[0], x[1]).?, 0 },
         .vsum_u8x16 => .{ @reduce(.Add, @as(@Vector(16, u64), split(u8, x))), 0 },
         .vsum_u32x4 => .{ @reduce(.Add, @as(@Vector(4, u64), split(u32, x))), 0 },
+        .vf32_to_f64_lo => blk: {
+            const v: [4]u32 = @bitCast(x);
+            break :blk .{
+                unary(.float_resize, .f32, .f64, v[0]).?,
+                unary(.float_resize, .f32, .f64, v[1]).?,
+            };
+        },
+        .vf32_to_f64_hi => blk: {
+            const v: [4]u32 = @bitCast(x);
+            break :blk .{
+                unary(.float_resize, .f32, .f64, v[2]).?,
+                unary(.float_resize, .f32, .f64, v[3]).?,
+            };
+        },
         else => null,
     };
 }
