@@ -187,8 +187,7 @@ test "rust.ext_effects a panic that constants rule out is none" {
     // As `u64::from(u32)` does in a build with assertions.
     const bounds = "const SMALL:u32=4294967295; const LARGE:u64=18446744073709551615; const LEAST:i8=-128; ";
     const zero = "#[lang=\"panic_const_div_by_zero\"] fn zero()->! { loop {} } ";
-    const over =
-        "#[lang=\"panic_const_div_overflow\"] fn over()->! { loop {} } ";
+    const over = "#[lang=\"panic_const_div_overflow\"] fn over()->! { loop {} } ";
     const choose = "fn f<const N:usize>()->i32 { match N { 8 => 8, 16 => 16, 24 => booms(), 32 => 32, _ => 0 } } ";
     try all(&.{
         .{ choose ++ entry ++ "/ {} { f::<16>() }", .{ .row = 0 } },
