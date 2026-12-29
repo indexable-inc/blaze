@@ -19,6 +19,7 @@ const abi = @import("abi.zig");
 const Shape = @import("../types/select.zig").Shape;
 const A = std.mem.Allocator;
 const testing = std.testing;
+const ArrayList = std.ArrayList;
 pub const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct {
     interface: ty.Ty,
@@ -33,7 +34,7 @@ pub const Method = struct {
 };
 pub const size_at = 0;
 pub const alignment_at = 8;
-const entries_at = 12;
+pub const entries_at = 12;
 /// About the object behind the pointer.
 pub const Info = struct { size: u64, alignment: u32 };
 /// `before` is the bytes of supertraits' tables in front of `offset`.
@@ -83,7 +84,7 @@ pub const Interface = struct {
             const mine = try a.alloc(u32, shared + shape.methods.len);
             for (mine[0..shared], 0..) |*to, i| to.* = @intCast(i);
             for (shape.methods, mine[shared..]) |m, *to| to.* = position[m];
-            var supers: std.ArrayList(Super) = .empty;
+            var supers: ArrayList(Super) = .empty;
             var before: u32 = 0;
             for (shape.supers) |id| {
                 const super = placed[id];
@@ -126,7 +127,7 @@ fn find(supers: []const Super, trait: ty.Ty, before: ?u32) ?Super {
     } else null;
 }
 
-fn size(slots: usize) u32 {
+pub fn size(slots: usize) u32 {
     return @intCast(entries_at + slots * 4);
 }
 
@@ -134,11 +135,31 @@ pub const Registry = struct {
     methods: IdMap(ty.Ty, Method) = .empty,
     interfaces: IdMap(ty.Ty, Interface) = .empty,
     tables: IdMap(Key, Table) = .empty,
+    /// Distinct virtual method items called in this program (`site_id`, stored in `load32.aux`).
+    sites: IdMap(ty.Ty, u32) = .empty,
+    site_methods: ArrayList(ty.Ty) = .empty,
 
     pub fn deinit(self: *Registry, a: A) void {
         self.methods.deinit(a);
         self.interfaces.deinit(a);
         self.tables.deinit(a);
+        self.sites.deinit(a);
+        self.site_methods.deinit(a);
+    }
+
+    pub fn siteOf(self: *const Registry, item: ty.Ty) ?u32 {
+        return self.sites.get(item);
+    }
+
+    pub fn registerSite(self: *Registry, a: A, item: ty.Ty) !u32 {
+        const entry = try self.sites.getOrPut(a, item);
+        if (!entry.found_existing) {
+            const id: u32 = @intCast(self.site_methods.items.len);
+            errdefer _ = self.sites.remove(item);
+            try self.site_methods.append(a, item);
+            entry.value_ptr.* = id;
+        }
+        return entry.value_ptr.*;
     }
 
     /// How far before a table of `from` its table of `to` is. Zero for a list that differs only in auto
@@ -291,11 +312,16 @@ pub fn method(reg: ?*const Registry, item: ty.Ty) !?Method {
     return m;
 }
 
-pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueId {
+pub fn target(c: *lower.Context, item: ty.Ty, m: Method, args: []const g.Operand) !ssa.ValueId {
     if (args.len == 0 or m.index > std.math.maxInt(u29)) return error.InvalidVtableSlot;
     const b = c.b;
     const entry = try b.add((try receiver(c, m, args[0])).hi, try b.constU64(entries_at + m.index * 4));
     const offset = try b.load32(entry, 0);
+    if (c.vtables) |reg| {
+        if (reg.siteOf(item)) |site| {
+            b.insts.items(.aux)[offset] = site;
+        }
+    }
     const delta = try (lower.Integer{ .bits = 32, .signed = true }).extend(b, offset);
     return b.add(entry, delta);
 }
@@ -593,8 +619,8 @@ test "rust.code virtual every supertrait's table is whole at the distance its su
             s.methods = methods;
         }
         // Those that it does not inherit are absent from a real one.
-        var kept: std.ArrayList(Shape) = .empty;
-        var names: std.ArrayList(ty.Ty) = .empty;
+        var kept: ArrayList(Shape) = .empty;
+        var names: ArrayList(ty.Ty) = .empty;
         var ids: [shapes.len]u32 = undefined;
         for (alone, 0..) |s, k| {
             if (std.mem.indexOfScalar(u32, s.methods, @intCast(shapes[i].methods.len)) != null) continue;

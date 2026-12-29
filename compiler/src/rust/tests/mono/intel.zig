@@ -8,6 +8,7 @@ const Value = @import("../../names/cfg.zig").Value;
 const fmt = std.fmt;
 const heap = std.heap;
 const testing = std.testing;
+const mem = std.mem;
 
 const intel = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;
 const sysv: std.lang.CallingConvention = .{ .x86_64_sysv = .{} };
@@ -48,10 +49,10 @@ const prelude =
     \\
 ;
 
-fn compile(a: std.mem.Allocator, source: []const u8, product: *mono.Product) !void {
+fn compile(a: mem.Allocator, source: []const u8, product: *mono.Product) !void {
     product.* = .{ .target = .sysv, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
     errdefer std.debug.print("fault {?s}\n", .{product.fault});
-    const whole = try std.mem.concat(
+    const whole = try mem.concat(
         a,
         u8,
         &.{
@@ -72,8 +73,8 @@ fn expect(source: []const u8, expected: i32) !void {
     var product: mono.Product = undefined;
     try compile(a, source, &product);
     for (product.module.extern_syms.items) |*name| {
-        if (std.mem.eql(u8, name.*, "__extendhfsf2")) name.* = try a.dupe(u8, "blaze_test_extend_half");
-        if (std.mem.eql(u8, name.*, "__truncsfhf2")) name.* = try a.dupe(u8, "blaze_test_truncate_half");
+        if (mem.eql(u8, name.*, "__extendhfsf2")) name.* = try a.dupe(u8, "blaze_test_extend_half");
+        if (mem.eql(u8, name.*, "__truncsfhf2")) name.* = try a.dupe(u8, "blaze_test_truncate_half");
     }
     var code = try native.publishAbi(a, &product.module, .sysv);
     defer code.deinit();
@@ -81,7 +82,7 @@ fn expect(source: []const u8, expected: i32) !void {
 }
 
 /// The bits of `values`, as the elements of an array.
-fn bits(a: std.mem.Allocator, comptime Word: type, values: anytype) ![]const u8 {
+fn bits(a: mem.Allocator, comptime Word: type, values: anytype) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(a);
     for (values) |v| try text.writer.print("{d},", .{@as(Word, @bitCast(v))});
     return text.written();
@@ -166,7 +167,7 @@ test "rust.code x86-64 assembly gets and gives all of a ymm register" {
 
 // Compare the search mask and the eight-byte sums used by Adler-32 independently.
 // A high byte on both sides of each lane boundary catches sign extension and swapped halves.
-fn byteBlocks(a: std.mem.Allocator, comptime width: usize) ![]const u8 {
+fn byteBlocks(a: mem.Allocator, comptime width: usize) ![]const u8 {
     comptime std.debug.assert(width == 16 or width == 32);
     var data: [width]u8 = undefined;
     var sums: [width / 8]u64 = @splat(0);
@@ -219,6 +220,104 @@ fn checkBlock(comptime width: usize) !void {
 test "rust.code x86-64 search mask and checksum lanes on baseline SSE2" {
     if (!intel) return error.SkipZigTest;
     try checkBlock(16);
+}
+
+test "rust.code x86-64 fused sums of floats round once, as Zig's do" {
+    try need(.fma);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(32);
+    const rng = prng.random();
+    var in: [3][n]f32 = undefined;
+    var out: [n]f32 = undefined;
+    var twice: usize = 0;
+    for (0..n) |i| {
+        for (0..4096) |_| {
+            for (&in) |*v| v[i] = @bitCast(rng.int(u32));
+            if (i & 1 != 0) {
+                in[0][i] = 1 + rng.float(f32);
+                in[1][i] = 1 + rng.float(f32);
+                in[2][i] = -(in[0][i] * in[1][i]);
+            }
+            out[i] = @mulAdd(f32, in[0][i], in[1][i], in[2][i]);
+            if (out[i] != out[i]) continue;
+            twice += @intFromBool(in[0][i] * in[1][i] + in[2][i] != out[i]);
+            break;
+        } else unreachable;
+    }
+    try testing.expect(twice > n / 4);
+    try expect(try fmt.allocPrint(a,
+        \\#[repr(simd)] struct S([f32;{0d}]); impl Duplicable for S {{}}
+        \\#[target_feature(enable="fma")] unsafe fn g(x:S,y:S,z:S)->S{{unsafe{{simd_fma(x,y,z)}}}}
+        \\fn f()->i32{{unsafe{{let x=transmute::<[u32;{0d}],S>([{1s}]); let y=transmute::<[u32;{0d}],S>([{2s}]); let z=transmute::<[u32;{0d}],S>([{3s}]); let w:[u32;{0d}]=[{4s}];
+        \\  let v=transmute::<S,[u32;{0d}]>(g(x,y,z)); let mut k=0; let mut i=0; while i<{0d} {{if v[i]==w[i] {{k+=1}} i+=1;}} k}}}}
+    , .{ n, try bits(a, u32, in[0]), try bits(a, u32, in[1]), try bits(a, u32, in[2]), try bits(a, u32, out) }), n);
+}
+
+test "rust.code x86-64 256-bit VEX vendor intrinsics inline and match Zig" {
+    try need(.avx2);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src_b: [32]u8 = undefined;
+    var mask_b: [32]u8 = undefined;
+    var want_b: [32]u8 = undefined;
+    for (0..32) |i| {
+        src_b[i] = @intCast((i * 11 + 3) & 0xff);
+        mask_b[i] = if (i % 7 == 0) 0x80 else @intCast(15 - (i % 16));
+    }
+    for (0..32) |i| {
+        const base = i & ~@as(usize, 15);
+        want_b[i] = if (mask_b[i] & 0x80 != 0) 0 else src_b[base + (mask_b[i] & 15)];
+    }
+    const vals_w = [8]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    const idx_w = [8]u32{ 7, 0, 5, 2, 6, 1, 4, 3 };
+    var want_w: [8]u32 = undefined;
+    for (0..8) |i| want_w[i] = vals_w[idx_w[i] & 7];
+    const source = try fmt.allocPrint(a,
+        \\#[repr(simd)] struct B([u8;32]); impl Duplicable for B {{}}
+        \\#[repr(simd)] struct W([u32;8]); impl Duplicable for W {{}}
+        \\unsafe extern "llvm-intrinsic" {{
+        \\  #[link_name="llvm.x86.avx2.pshuf.b"] fn pshufb(a:B,b:B)->B;
+        \\  #[link_name="llvm.x86.avx2.permd"] fn permd(a:W,idx:W)->W;
+        \\}}
+        \\#[target_feature(enable="avx2")] unsafe fn check(a:B,m:B,v:W,idx:W)->i32 {{ unsafe {{
+        \\  let gb:[u8;32] = transmute(pshufb(a,m));
+        \\  let wb:[u8;32] = [{0s}];
+        \\  let mut i=0; while i<32 {{ if gb[i] != wb[i] {{ return 1; }} i+=1; }}
+        \\  let gw:[u32;8] = transmute(permd(v,idx));
+        \\  let ww:[u32;8] = [{1s}];
+        \\  i=0; while i<8 {{ if gw[i] != ww[i] {{ return 2; }} i+=1; }}
+        \\  37
+        \\}} }}
+        \\fn f()->i32 {{ unsafe {{ check(B([{2s}]),B([{3s}]),W([{4s}]),W([{5s}])) }} }}
+    , .{
+        try bits(a, u8, want_b),
+        try bits(a, u32, want_w),
+        try bits(a, u8, src_b),
+        try bits(a, u8, mask_b),
+        try bits(a, u32, vals_w),
+        try bits(a, u32, idx_w),
+    });
+    // Both 256-bit intrinsics lower to SSA `.encoded` without out-of-line raw-machine helpers or calls after opt.
+    var product: mono.Product = undefined;
+    try compile(a, source, &product);
+    for (product.module.functions.items) |*func| {
+        try testing.expect(func.machine == null);
+    }
+    _ = try @import("../../../ir/opt.zig").optimizeModule(a, &product.module);
+    var saw_encoded = false;
+    for (product.module.functions.items) |*func| {
+        if (func.absent()) continue;
+        const ops = func.insts.items(.op);
+        if (mem.findScalar(@import("../../../ir/ssa/mod.zig").Op, ops, .encoded) != null) {
+            saw_encoded = true;
+            try testing.expectEqual(@as(usize, 0), mem.countScalar(@import("../../../ir/ssa/mod.zig").Op, ops, .call));
+        }
+    }
+    try testing.expect(saw_encoded);
+    try expect(source, 37);
 }
 
 test "rust.code x86-64 search mask and checksum lanes on AVX2" {

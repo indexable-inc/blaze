@@ -25,6 +25,7 @@ const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
 const assert = std.debug.assert;
+const opt = @import("../ir/opt.zig");
 
 const fp_pool = [_]u5{ 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
 const all_fp = fp_pool ++ [_]u5{ 8, 9, 10, 11, 12, 13, 14, 15 };
@@ -381,13 +382,21 @@ pub fn For(comptime Config: type) type {
                     }
                 }
                 a.locals_base += alignUp(@popCount(a.saved_vectors) * @as(u32, 8), 16);
+                for (ops, a.locs, 0..) |op, *loc, i| {
+                    if (op == .stack_alloc and register.len != 0 and register[i] != 0) loc.* = .{};
+                }
+                try a.compactStackObjects(func);
+            }
+
+            /// Re-packs remaining `stack_alloc` objects (skipping any already cleared to `.none`),
+            /// shifts spill slots accordingly, and shrinks `frame_size`. Assumes `locals_base` is
+            /// already finalized for the active calling convention.
+            pub fn compactStackObjects(a: *@This(), func: *const Function) CodegenError!void {
+                const ops = func.insts.items(.op);
                 var bytes: u32 = 0;
                 for (ops, a.locs, 0..) |op, *loc, i| {
                     if (op == .stack_alloc) {
-                        if (register.len != 0 and register[i] != 0) {
-                            loc.* = .{};
-                            continue;
-                        }
+                        if (loc.tag == .none) continue;
                         loc.* = try stackObject(&bytes, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]);
                         loc.val += a.locals_base;
                     }
@@ -411,6 +420,8 @@ pub fn For(comptime Config: type) type {
                 a.spills_base = spills;
                 a.frame_size = alignUp(end, 16);
                 if (a.frame_size > Config.MAX_FRAME) return error.FrameTooLarge;
+                assert(a.locals_base <= a.spills_base);
+                assert(a.spills_base <= a.frame_size);
                 for (ops, func.insts.items(.aux), a.locs) |op, aux, *loc| {
                     if (op == .argument_area and aux == @backingInt(ssa.Area.incoming)) loc.val = a.frame_size;
                 }
@@ -471,12 +482,28 @@ pub fn For(comptime Config: type) type {
             return result;
         }
 
+        pub fn isRemat(func: *const Function, mode: CodegenMode, v: ValueId) bool {
+            if (!Config.REMAT_CONSTANTS or mode.isSfi()) return false;
+            if (@hasDecl(Config, "canRemat")) return Config.canRemat(func, v);
+            return func.insts.items(.op)[v] == .const_u64;
+        }
+
+        fn rematCost(func: *const Function, v: ValueId) u32 {
+            if (@hasDecl(Config, "rematCost")) return Config.rematCost(func, v);
+            return Config.constMaterializeCost(func.constValueAt(v));
+        }
+
         /// Where each value goes, before the frame has its layout.
         pub const Plan = struct {
             func: *const Function,
             often: []const u32,
+            edge_often: []const [2]u32,
             depth: []const u32,
+            loop_head: []const u32,
+            loop_parent: []const u32,
+            max_depth: u32,
             cold: []const bool,
+            folded: []const bool,
             alive: *const Alive,
             loose: []const bool,
             worth: []const u64,
@@ -511,26 +538,36 @@ pub fn For(comptime Config: type) type {
                     frequency.marked,
                 );
                 const often = profile.often;
+                const edge_often = profile.edge_often;
                 const alive = try scratch.create(Alive);
                 alive.* = if (two_address) try Alive.initTwoAddress(scratch, func) else try Alive.init(scratch, func);
+                const folded = try computeFolded(scratch, func, mode, alive);
                 const loose = try scratch.alloc(bool, func.insts.len);
-                const worth = try worths(scratch, func, mode, alive, often, loose);
+                const worth = try worths(scratch, func, mode, alive, often, edge_often, folded, loose);
                 const alone = try scratch.alloc(bool, func.insts.len);
-                for (alone, func.insts.items(.op)) |*x, op| {
-                    x.* = Config.REMAT_CONSTANTS and mode == .native and op == .const_u64;
+                for (alone, 0..) |*x, i| {
+                    x.* = isRemat(func, mode, @intCast(i));
                 }
                 var wishes: ArrayListUnmanaged(webs_.Wish) = .empty;
-                const webs = try webs_.build(scratch, func, alive, often, alone, given, &wishes);
+                const webs = try webs_.build(scratch, func, alive, often, edge_often, alone, given, &wishes);
+                if (!mode.isSfi()) try fixedPlaces(scratch, func, mode, alive, often, &wishes);
+                if (two_address and !mode.isSfi()) {
+                    try coalesceTwoAddress(scratch, func, alive, alone, loose, folded, given, wishes.items, webs);
+                }
                 for (worth, loose, 0..) |w, l, v| {
                     if (!l) webs.web[webs.find(@intCast(v))].worth += w;
                 }
-                inside(func, alive, often, webs);
-                if (mode == .native) try fixedPlaces(scratch, func, mode, alive, often, &wishes);
+                inside(func, alive, often, edge_often, webs);
                 var self: Plan = .{
                     .func = func,
                     .often = often,
+                    .edge_often = edge_often,
                     .depth = profile.depth,
+                    .loop_head = profile.loop_head,
+                    .loop_parent = profile.loop_parent,
+                    .max_depth = profile.max_depth,
                     .cold = profile.cold,
+                    .folded = folded,
                     .alive = alive,
                     .loose = loose,
                     .worth = worth,
@@ -541,7 +578,9 @@ pub fn For(comptime Config: type) type {
                         mode,
                         alive,
                         often,
+                        profile.depth,
                         profile.cold,
+                        folded,
                         webs,
                         wishes.items,
                         callee_clobbers,
@@ -551,24 +590,25 @@ pub fn For(comptime Config: type) type {
                 };
                 const order = try self.placing.byWorth(loose);
                 try self.applyOrder(order, given);
-                if (given.len == 0 and mode == .native and self.placing.slots.items.len != 0 and
-                    func.insts.len <= max_retry_insts)
+                if (given.len == 0 and !mode.isSfi() and func.insts.len <= max_retry_insts and
+                    (self.placing.slots.items.len != 0 or self.saves.len != 0))
                 {
-                    var seed_order = order;
-                    const alt_order = try self.placing.byWorthWith(loose, true);
-                    const base_cost = self.cost();
-                    self.placing.reset();
-                    try self.applyOrder(alt_order, &.{});
-                    if (self.cost() < base_cost) {
-                        seed_order = alt_order;
-                    } else {
-                        self.placing.reset();
-                        try self.applyOrder(order, &.{});
-                    }
+                    var best_order = order;
                     if (self.placing.slots.items.len != 0) {
-                        const best_order = try self.promoteSpills(seed_order);
-                        if (self.placing.slots.items.len != 0) try self.evictForSpills(best_order);
+                        const alt_order = try self.placing.byWorthWith(loose, true);
+                        const base_cost = self.cost();
+                        self.placing.reset();
+                        try self.applyOrder(alt_order, &.{});
+                        if (self.cost() < base_cost) {
+                            best_order = alt_order;
+                        } else {
+                            self.placing.reset();
+                            try self.applyOrder(order, &.{});
+                        }
+                        if (self.placing.slots.items.len != 0) best_order = try self.promoteSpills(best_order);
                     }
+                    try self.amortizeKept(best_order);
+                    if (self.placing.slots.items.len != 0) try self.evictForSpills(best_order);
                 }
                 return self;
             }
@@ -708,7 +748,11 @@ pub fn For(comptime Config: type) type {
                                     feasible = false;
                                     break;
                                 }
-                                const vw2: i64 = @intCast(@min(2 *| p.webs.web[v].worth, Placing.never - 1));
+                                const v_worth = p.webs.web[v].worth;
+                                const vw2: i64 = @intCast(@min(
+                                    if (p.isRematWeb(v)) v_worth else 2 *| v_worth,
+                                    Placing.never - 1,
+                                ));
                                 const budget = @min(vw2, best_cost - total);
                                 if (self.findRelocation(v, r, budget)) |reloc| {
                                     total = total +| reloc.cost;
@@ -735,6 +779,108 @@ pub fn For(comptime Config: type) type {
                 return best_pick;
             }
 
+            /// Opens unused callee-saved registers when a non-overlapping group of spilled or
+            /// call-saving webs collectively beats the one-time prologue/epilogue save cost.
+            /// Single-web greedy placement cannot see this amortization when branch-decayed
+            /// frequencies leave each individual web below `kept_price`.
+            fn amortizeKept(self: *Plan, order: []const u32) CodegenError!void {
+                const p = &self.placing;
+                const a = p.a;
+                var has_unused = false;
+                for (p.kept) |r| {
+                    if (p.allowed(r) and (p.used >> r) & 1 == 0) {
+                        has_unused = true;
+                        break;
+                    }
+                }
+                if (!has_unused) return;
+
+                const Cand = struct {
+                    web: u32,
+                    gain: i64,
+
+                    fn before(_: void, x: @This(), y: @This()) bool {
+                        return if (x.gain != y.gain) x.gain > y.gain else x.web < y.web;
+                    }
+                };
+                var pool_mask: u32 = 0;
+                for (p.pool) |r| pool_mask |= @as(u32, 1) << r;
+                const tys = self.func.insts.items(.ty);
+                var best_cost = self.cost();
+                const saved_where = try a.dupe(Loc, p.where);
+                var cands: ArrayListUnmanaged(Cand) = .empty;
+                var chosen: ArrayListUnmanaged(u32) = .empty;
+
+                for (p.kept) |r| {
+                    if (!p.allowed(r) or (p.used >> r) & 1 != 0) continue;
+                    if (p.slots.items.len == 0 and self.saves.len == 0) break;
+                    cands.items.len = 0;
+                    for (order) |w| {
+                        if (has_fp_bank and tys[w].isFloat()) continue;
+                        if (p.isRematWeb(w) or self.folded[w]) continue;
+                        const loc = p.where[w];
+                        if (loc.tag == .spill) {
+                            const w2: i64 = @intCast(@min(2 *| p.webs.web[w].worth, Placing.never - 1));
+                            const gain = w2 -| self.fixedWishPenalty(w, r);
+                            if (gain > 0) try cands.append(a, .{ .web = w, .gain = gain });
+                        } else if (loc.tag == .reg and loc.val < Config.MAX_REGS and
+                            (pool_mask >> @intCast(loc.val)) & 1 != 0)
+                        {
+                            const cur_r: u5 = @intCast(loc.val);
+                            const spans = p.webs.web[w].spans;
+                            var save_cost: i64 = 0;
+                            var calls = p.crossed(w);
+                            while (calls.next()) |c| {
+                                if (c.lost >> @intCast(cur_r) & 1 != 0) {
+                                    save_cost = @min(Placing.never, save_cost + p.savePrice(w, spans, c));
+                                }
+                            }
+                            if (save_cost > 0) {
+                                const gain = (2 *| save_cost) +| self.fixedWishPenalty(w, cur_r) -|
+                                    self.fixedWishPenalty(w, r);
+                                if (gain > 0) try cands.append(a, .{ .web = w, .gain = gain });
+                            }
+                        }
+                    }
+                    if (cands.items.len == 0) continue;
+                    mem.sort(Cand, cands.items, {}, Cand.before);
+                    chosen.items.len = 0;
+                    var total_gain: i64 = 0;
+                    const r_row = p.taken[@as(usize, r) * p.chunks ..][0..p.chunks];
+                    for (cands.items) |cand| {
+                        const spans = p.webs.web[cand.web].spans;
+                        const overlaps = for (spans) |s| {
+                            if (r_row[s.chunk] & s.bits != 0) break true;
+                        } else false;
+                        if (overlaps) continue;
+                        for (spans) |s| r_row[s.chunk] |= s.bits;
+                        try chosen.append(a, cand.web);
+                        total_gain = total_gain +| cand.gain;
+                    }
+                    if (total_gain <= 2 * @as(i64, kept_price)) {
+                        @memset(r_row, 0);
+                        continue;
+                    }
+                    for (chosen.items) |w| {
+                        const old = p.where[w];
+                        if (old.tag == .reg and old.val < Config.MAX_REGS) {
+                            const old_row = p.taken[@as(usize, old.val) * p.chunks ..][0..p.chunks];
+                            for (p.webs.web[w].spans) |s| old_row[s.chunk] &= ~s.bits;
+                        }
+                        p.where[w] = .{ .tag = .reg, .val = r };
+                    }
+                    try self.rebuildSpills(order);
+                    const now_cost = self.cost();
+                    if (now_cost < best_cost) {
+                        best_cost = now_cost;
+                        @memcpy(saved_where, p.where);
+                    } else {
+                        try self.restoreWhere(order, saved_where);
+                        assert(self.cost() == best_cost);
+                    }
+                }
+            }
+
             /// Recoloring-aware greedy eviction for spilled webs in straight-line and loop code.
             /// Relocates conflicting webs to free alternative registers (zero spill cost) or evicts
             /// strictly lower-worth webs, keeping each pass only when exact `Plan.cost()` strictly decreases.
@@ -745,9 +891,9 @@ pub fn For(comptime Config: type) type {
                 const saved_where = try a.dupe(Loc, p.where);
                 var owners: [Config.MAX_REGS]ArrayListUnmanaged(Owner) = @splat(.empty);
                 var spilled: ArrayListUnmanaged(u32) = .empty;
-                // Allow normal-path webs (worth >= 1.25 * once, e.g. entry def + normal-branch use = 2047)
-                // to evict lower-worth cold-only-read webs (entry def + cold-arm use = 1025).
-                const min_evict_worth: u64 = @as(u64, frequency.once) + @as(u64, frequency.once) / 4;
+                // Exclude cold-only temporaries (`worth <= 2 * cold_weight`) while allowing branch-decayed
+                // normal-path webs to relocate victims or claim newly opened callee-saved registers.
+                const min_evict_worth: u64 = 2 * @as(u64, frequency.cold_weight) + 1;
                 const tys = self.func.insts.items(.ty);
                 const evicted_times = try a.alloc(u8, self.func.insts.len);
                 const step_limit = @min(max_eviction_steps, order.len);
@@ -924,20 +1070,33 @@ pub fn For(comptime Config: type) type {
                 return best_order;
             }
 
+            /// Estimated execution count of CFG edge `from -> to`.
+            pub fn edgeOften(self: *const Plan, from: u32, to: u32) u32 {
+                return frequency.edgeWeight(self.func, self.often, self.edge_often, from, to);
+            }
+
             /// A phi was counted as a store, and what comes to it as a load. In one web that is no move, wherever it
             /// is.
-            fn inside(func: *const Function, alive: *const Alive, often: []const u32, webs: webs_.Webs) void {
+            fn inside(
+                func: *const Function,
+                alive: *const Alive,
+                often: []const u32,
+                edge_often: []const [2]u32,
+                webs: webs_.Webs,
+            ) void {
                 for (func.insts.items(.op), 0..) |op, i| {
                     if (op != .phi or alive.of(i).len == 0) continue;
                     const web = webs.find(@intCast(i));
-                    const here = often[alive.home[i]];
+                    const block = alive.home[i];
+                    const here = often[block];
                     var stored: u64 = 0;
                     var loaded: u64 = 0;
                     for (func.phiArgsOf(i)) |inc| {
+                        const edge = frequency.edgeWeight(func, often, edge_often, inc.block, block);
                         if (webs.find(inc.value) == web) {
-                            loaded += often[inc.block];
+                            loaded += edge;
                         } else {
-                            stored += @min(here, often[inc.block]);
+                            stored += edge;
                         }
                     }
                     webs.web[web].worth = webs.web[web].worth - loaded - here + @min(here, stored);
@@ -972,7 +1131,7 @@ pub fn For(comptime Config: type) type {
                             .phi => {
                                 if (lives) {
                                     for (f.phiArgsOf(i)) |inc| {
-                                        sum[0] += self.move(v, inc.value) * @min(self.often[inc.block], here);
+                                        sum[0] += self.move(v, inc.value) * self.edgeOften(inc.block, @intCast(b));
                                     }
                                 }
                                 continue;
@@ -981,17 +1140,21 @@ pub fn For(comptime Config: type) type {
                                 if (lives) sum[1] += self.move(v, f.insts.items(.lhs)[i]) * here;
                                 continue;
                             },
-                            .const_u64 => if (lives and self.at(v).tag == .remat) {
+                            else => if (lives and self.at(v).tag == .remat) {
                                 sum[2] += self.worth[i];
                                 continue;
                             },
-                            else => {},
                         }
-                        if (lives and self.at(v).tag == .spill) sum[3] += here;
+                        if (lives and self.at(v).tag == .spill) {
+                            sum[3] += if (self.folded[v]) frequency.cold_weight else here;
+                        }
                         var inputs = f.operands(i);
                         while (inputs.next()) |x| {
                             if (self.alive.of(x.value).len != 0 and self.at(x.value).tag == .spill) {
-                                sum[4] += self.often[x.block orelse b];
+                                sum[4] += if (self.folded[x.value])
+                                    frequency.cold_weight
+                                else
+                                    self.often[x.block orelse b];
                             }
                         }
                     }
@@ -1076,6 +1239,89 @@ pub fn For(comptime Config: type) type {
             }
         };
 
+        fn isScalarMem(op: Op) bool {
+            return switch (op) {
+                .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => true,
+                else => false,
+            };
+        }
+
+        /// Conservatively marks single-use, same-block, immediately-adjacent definitions that native instruction
+        /// selection folds into flags or indexed memory operands with zero destination register write.
+        /// They still receive valid register or spill homes for soundness, but rank after real webs and do not
+        /// distort spill cost models.
+        fn computeFolded(
+            scratch: Allocator,
+            func: *const Function,
+            mode: CodegenMode,
+            alive: *const Alive,
+        ) ![]const bool {
+            const n = func.insts.len;
+            const folded = try scratch.alloc(bool, n);
+            @memset(folded, false);
+            if (mode.isSfi()) return folded;
+            const ops = func.insts.items(.op);
+            const lhs = func.insts.items(.lhs);
+            const rhs = func.insts.items(.rhs);
+            const aux = func.insts.items(.aux);
+            const tys = func.insts.items(.ty);
+            for (0..n) |i| {
+                if (alive.of(i).len == 0 or alive.count[i] != 1) continue;
+                const u = alive.user[i];
+                if (u != i + 1 or u >= n or alive.home[u] != alive.home[i]) continue;
+                switch (ops[i]) {
+                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
+                        folded[i] = (ops[u] == .branch and lhs[u] == i) or
+                            (ops[u] == .select and lhs[u] == i and rhs[u] != i and aux[u] != i and
+                                tys[u].isIntOrPtr() and tys[u] != .u16);
+                    },
+                    .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
+                        folded[i] = ops[u] == .branch and lhs[u] == i;
+                    },
+                    .add => {
+                        if (tys[i].byteWidth() != 8 or !isScalarMem(ops[u]) or lhs[u] != i) continue;
+                        if (ops[u].isStore() and rhs[u] == i) continue;
+                        const off = if (ops[u].isStore()) aux[u] else rhs[u];
+                        if (off != 0) continue;
+                        const lo = ops[lhs[i]];
+                        const ro = ops[rhs[i]];
+                        if (lo == .const_u64 or ro == .const_u64 or
+                            lo == .stack_alloc or ro == .stack_alloc or
+                            lo == .argument_area or ro == .argument_area) continue;
+                        if (!two_address and (lo == .shl or ro == .shl or
+                            lo == .lsr or ro == .lsr or lo == .asr or ro == .asr)) continue;
+                        folded[i] = true;
+                    },
+                    .gep => {
+                        if (!two_address or tys[i].byteWidth() != 8 or !isScalarMem(ops[u]) or lhs[u] != i) continue;
+                        if (ops[u].isStore() and rhs[u] == i) continue;
+                        if (aux[i] != 1 and aux[i] != 2 and aux[i] != 4 and aux[i] != 8) continue;
+                        const off = if (ops[u].isStore()) aux[u] else rhs[u];
+                        if (off != 0) continue;
+                        const ro = ops[rhs[i]];
+                        if (ro == .stack_alloc or ro == .argument_area) continue;
+                        folded[i] = true;
+                    },
+                    .umulh => {
+                        if (!two_address or tys[i] != .u64 or i == 0 or u + 1 >= n) continue;
+                        if (alive.home[i - 1] != alive.home[i]) continue;
+                        if (ops[i - 1] != .mul or lhs[i - 1] != lhs[i] or rhs[i - 1] != rhs[i]) continue;
+                        const lo = ops[lhs[i]];
+                        const ro = ops[rhs[i]];
+                        if (lo == .stack_alloc or ro == .stack_alloc or
+                            lo == .argument_area or ro == .argument_area or
+                            (lo == .const_u64 and ro == .const_u64)) continue;
+                        if (ops[u] != .cmp_ne or alive.count[u] != 1 or alive.user[u] != u + 1) continue;
+                        if (alive.home[u + 1] != alive.home[i] or ops[u + 1] != .branch or lhs[u + 1] != u) continue;
+                        const other = if (lhs[u] == i) rhs[u] else if (rhs[u] == i) lhs[u] else continue;
+                        if (ops[other] == .const_u64 and func.constValueAt(other) == 0) folded[i] = true;
+                    },
+                    else => {},
+                }
+            }
+            return folded;
+        }
+
         /// What each value costs in memory: a store where it is made, a load for each read. A constant costs what it
         /// takes to make it at each read that cannot have it in the instruction, less what it takes to make it once.
         /// Where that is nothing it is loose, and needs no place.
@@ -1085,13 +1331,18 @@ pub fn For(comptime Config: type) type {
             mode: CodegenMode,
             alive: *const Alive,
             often: []const u32,
+            edge_often: []const [2]u32,
+            folded: []const bool,
             loose: []bool,
         ) ![]u64 {
             const n = func.insts.len;
             const ops = func.insts.items(.op);
             const worth = try scratch.alloc(u64, n);
             @memset(worth, 0);
-            const constants = Config.REMAT_CONSTANTS and mode == .native;
+            const constants = Config.REMAT_CONSTANTS and !mode.isSfi();
+            const fold_extern_call = @hasDecl(Config, "FOLD_EXTERN_CALL") and
+                Config.FOLD_EXTERN_CALL and
+                !mode.isSfi();
             @memset(loose, false);
             for (func.blocks.items, 0..) |block, b| {
                 for (block.inst_start..block.inst_end) |i| {
@@ -1105,7 +1356,17 @@ pub fn For(comptime Config: type) type {
                                     loose[x.value] = true;
                                 continue;
                             }
-                            worth[x.value] += often[x.block orelse b];
+                            if (fold_extern_call and
+                                ops[i] == .call_indirect and
+                                x.kind == .aux and
+                                ops[x.value] == .extern_addr)
+                            {
+                                continue;
+                            }
+                            worth[x.value] += if (x.block) |from|
+                                frequency.edgeWeight(func, often, edge_often, from, @intCast(b))
+                            else
+                                often[b];
                         }
                     }
                 }
@@ -1115,14 +1376,18 @@ pub fn For(comptime Config: type) type {
                 loose[i] = false;
                 if (alive.of(i).len == 0) continue;
                 const here = often[if (op == .param) 0 else alive.home[i]];
-                if (!constants or op != .const_u64) {
-                    worth[i] += here;
+                if (!isRemat(func, mode, @intCast(i))) {
+                    worth[i] = if (folded[i]) frequency.cold_weight else worth[i] + here;
                     continue;
                 }
-                const value = func.constValueAt(@intCast(i));
-                worth[i] = if (value == 0) 0 else (worth[i] -| here) * Config.constMaterializeCost(value);
-                // An optional fold should not pay for a save or spill.
-                if (optional and value != 0 and worth[i] == 0) worth[i] = 1;
+                if (op == .const_u64) {
+                    const value = func.constValueAt(@intCast(i));
+                    worth[i] = if (value == 0) 0 else (worth[i] -| here) * Config.constMaterializeCost(value);
+                    // An optional fold should not pay for a save or spill.
+                    if (optional and value != 0 and worth[i] == 0) worth[i] = 1;
+                } else {
+                    worth[i] = (worth[i] -| here) * rematCost(func, @intCast(i));
+                }
                 loose[i] = worth[i] == 0;
             }
             return worth;
@@ -1164,7 +1429,7 @@ pub fn For(comptime Config: type) type {
             often: []const u32,
             wishes: *ArrayListUnmanaged(webs_.Wish),
         ) !void {
-            if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return;
+            if (!opt.passes.runs(.register_wishes)) return;
             const tys = func.insts.items(.ty);
             var allocatable: u32 = 0;
             const caller_regs = if (@hasDecl(Config, "callerRegs"))
@@ -1176,9 +1441,17 @@ pub fn For(comptime Config: type) type {
             const result = webs_.Wish.fixed;
             const result_reg: u5 = Config.RESULT_REGS[0];
             const result_alloc = allocatable >> result_reg & 1 != 0;
+            const has_pair_gp = two_address and Config.RESULT_REGS.len >= 2 and
+                (!@hasDecl(Config, "row") or Config.row.wide_result == .gp);
+            const result1_reg: u5 = if (Config.RESULT_REGS.len >= 2) Config.RESULT_REGS[1] else 0;
+            const result1_alloc = has_pair_gp and (allocatable >> result1_reg & 1 != 0);
+            const ops = func.insts.items(.op);
+            const lhss = func.insts.items(.lhs);
+            const rhss = func.insts.items(.rhs);
+            const auxs = func.insts.items(.aux);
             var next: usize = 0;
             var wide = false;
-            for (func.insts.items(.op), 0..) |op, i| {
+            for (ops, 0..) |op, i| {
                 const v: u32 = @intCast(i);
                 const home = alive.home[i];
                 const here = often[home];
@@ -1191,7 +1464,7 @@ pub fn For(comptime Config: type) type {
                         .other_at = home,
                     }),
                     .ret => {
-                        const x = func.insts.items(.lhs)[i];
+                        const x = lhss[i];
                         if (result_alloc and x < tys.len and tys[x].isIntOrPtr()) {
                             try wishes.append(scratch, .{
                                 .value = x,
@@ -1200,10 +1473,44 @@ pub fn For(comptime Config: type) type {
                                 .at = home,
                                 .other_at = home,
                             });
+                        } else if (has_pair_gp and
+                            (result_alloc or result1_alloc) and
+                            func.ret_type == .pair64 and
+                            rhss[i] != ssa.TAIL and
+                            i >= 2 and
+                            alive.home[i - 2] == home and
+                            ops[i - 2] == .store64 and
+                            ops[i - 1] == .store64 and
+                            func.pairSlot(x, .pair64) and
+                            lhss[i - 2] == x and
+                            lhss[i - 1] == x and
+                            ((auxs[i - 2] == 0 and auxs[i - 1] == 8) or (auxs[i - 2] == 8 and auxs[i - 1] == 0)))
+                        {
+                            const v0 = if (auxs[i - 2] == 0) rhss[i - 2] else rhss[i - 1];
+                            const v1 = if (auxs[i - 2] == 0) rhss[i - 1] else rhss[i - 2];
+                            if (result_alloc and v0 < tys.len and tys[v0].isIntOrPtr()) {
+                                try wishes.append(scratch, .{
+                                    .value = v0,
+                                    .other = result + result_reg,
+                                    .often = here,
+                                    .at = home,
+                                    .other_at = home,
+                                });
+                            }
+                            if (result1_alloc and v1 < tys.len and tys[v1].isIntOrPtr()) {
+                                try wishes.append(scratch, .{
+                                    .value = v1,
+                                    .other = result + result1_reg,
+                                    .often = here,
+                                    .at = home,
+                                    .other_at = home,
+                                });
+                            }
                         }
                     },
                     .call, .call_indirect => {
-                        const args = func.callArgsOf(i)[@intFromBool(tys[i].isPair())..];
+                        const all = func.callArgsOf(i);
+                        const args = all[@intFromBool(tys[i].isPair())..];
                         for (args, 0..) |arg, k| {
                             if (k == arg_regs.len or !tys[arg].isIntOrPtr()) break;
                             if (allocatable >> arg_regs[k] & 1 != 0) {
@@ -1248,6 +1555,58 @@ pub fn For(comptime Config: type) type {
                                 .at = home,
                                 .other_at = home,
                             });
+                        } else if (has_pair_gp and
+                            (result_alloc or result1_alloc) and
+                            tys[i] == .pair64 and
+                            all.len != 0 and
+                            !func.tailCall(i) and
+                            !func.unwinds(i) and
+                            func.pairSlot(all[0], .pair64))
+                        {
+                            const call_wide_gp = if (@hasDecl(Config, "row"))
+                                ssa.convention.of(func.callConvention(i).target(
+                                    if (Config.row.positional) .win64 else .sysv,
+                                )).wide_result == .gp
+                            else
+                                true;
+                            if (call_wide_gp) {
+                                const slot = all[0];
+                                const blk_end = func.blocks.items[home].inst_end;
+                                var j = i + 1;
+                                var cnt: u8 = 0;
+                                while (j < blk_end and cnt < 4) : ({
+                                    j += 1;
+                                    cnt += 1;
+                                }) {
+                                    switch (ops[j]) {
+                                        .load8, .load16, .load32, .load64 => {},
+                                        else => break,
+                                    }
+                                    if (lhss[j] != slot or (rhss[j] != 0 and rhss[j] != 8)) break;
+                                    if (!tys[j].isIntOrPtr() or
+                                        ((ops[j] == .load32 or ops[j] == .load64) and tys[j] == .u16))
+                                    {
+                                        continue;
+                                    }
+                                    if (rhss[j] == 0 and result_alloc) {
+                                        try wishes.append(scratch, .{
+                                            .value = @intCast(j),
+                                            .other = result + result_reg,
+                                            .often = here,
+                                            .at = home,
+                                            .other_at = home,
+                                        });
+                                    } else if (rhss[j] == 8 and result1_alloc) {
+                                        try wishes.append(scratch, .{
+                                            .value = @intCast(j),
+                                            .other = result + result1_reg,
+                                            .often = here,
+                                            .at = home,
+                                            .other_at = home,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     },
                     .param => {
@@ -1292,15 +1651,127 @@ pub fn For(comptime Config: type) type {
             }
         }
 
+        fn isZeroExtendMaskOp(func: *const Function, lhs: u32, rhs: u32) bool {
+            const ops = func.insts.items(.op);
+            for ([_][2]u32{ .{ lhs, rhs }, .{ rhs, lhs } }) |pair| {
+                if (pair[1] >= ops.len or ops[pair[1]] != .const_u64) continue;
+                const mask = func.constValueAt(pair[1]);
+                if (mask == 0xff or mask == 0xffff or mask == 0xffff_ffff) return true;
+            }
+            return false;
+        }
+
+        /// Zero-pressure local coalescing for destructive two-address integer ops: merges a single-use,
+        /// same-block, wish-free temporary `src` into its immediately consuming two-address op `u`
+        /// whenever no live value or call intervenes (preserving chromatic number for unique-dying
+        /// commutative ops and avoiding two-move `aliases_rhs` detours on `sub`).
+        fn coalesceTwoAddress(
+            scratch: Allocator,
+            func: *const Function,
+            alive: *const Alive,
+            alone: []const bool,
+            loose: []const bool,
+            folded: []const bool,
+            given: []const webs_.Given,
+            wishes: []const webs_.Wish,
+            webs: webs_.Webs,
+        ) !void {
+            if (!opt.passes.runs(.register_wishes)) return;
+            const ops = func.insts.items(.op);
+            const tys = func.insts.items(.ty);
+            const lhss = func.insts.items(.lhs);
+            const rhss = func.insts.items(.rhs);
+            const has_fixed = try scratch.alloc(bool, ops.len);
+            @memset(has_fixed, false);
+            for (wishes) |x| {
+                if (x.other >= webs_.Wish.fixed and x.value < ops.len) {
+                    has_fixed[webs.find(x.value)] = true;
+                }
+            }
+            for (ops, 0..) |op, i| {
+                const u: u32 = @intCast(i);
+                if (alive.of(u).len == 0 or alone[u] or loose[u] or folded[u]) continue;
+                if (!tys[u].isIntOrPtr() or tys[u] == .u16) continue;
+                const lhs = lhss[i];
+                const rhs = rhss[i];
+                const src: u32 = switch (op) {
+                    .sub => blk: {
+                        if (lhs < ops.len and ops[lhs] == .const_u64 and func.constValueAt(lhs) == 0) {
+                            break :blk rhs;
+                        }
+                        if (rhs < ops.len and (rhs == lhs or Placing.isImm32Const(func, rhs))) continue;
+                        break :blk lhs;
+                    },
+                    .shl, .lsr, .asr => if (rhs < ops.len and ops[rhs] == .const_u64) lhs else continue,
+                    .bit_xor, .bit_or, .bit_and, .mul => blk: {
+                        if (lhs == rhs) continue;
+                        if (op == .mul and (Placing.isImm32Const(func, lhs) or Placing.isImm32Const(func, rhs))) {
+                            continue;
+                        }
+                        if (op == .bit_and and isZeroExtendMaskOp(func, lhs, rhs)) continue;
+                        var dying: u32 = NONE;
+                        var dying_count: u8 = 0;
+                        for ([_]u32{ lhs, rhs }) |opnd| {
+                            if (opnd >= ops.len or ops[opnd] == .const_u64 or alone[opnd] or loose[opnd]) continue;
+                            if (alive.of(opnd).len == 0) continue;
+                            if (!alive_.holds(webs.web[webs.find(opnd)].spans, 2 * u + 1)) {
+                                dying = opnd;
+                                dying_count += 1;
+                            }
+                        }
+                        if (dying_count != 1) continue;
+                        break :blk dying;
+                    },
+                    else => continue,
+                };
+                if (src >= u or alone[src] or loose[src] or folded[src] or alive.of(src).len == 0) continue;
+                if (alive.count[src] != 1 or alive.home[src] != alive.home[u]) continue;
+                if (!tys[src].isIntOrPtr() or tys[src] == .u16) continue;
+                switch (ops[src]) {
+                    .param, .phi, .call, .call_indirect, .const_u64 => continue,
+                    else => {},
+                }
+                // Require zero intervening live definitions or calls so `src` adds no unrelated interference.
+                var clean_gap = true;
+                for (src + 1..u) |k| {
+                    const kop = ops[k];
+                    if (kop == .call or kop == .call_indirect or kop == .thread_addr or losesRegisters(kop) or
+                        (alive.of(k).len != 0 and !alone[k] and !loose[k] and !folded[k]))
+                    {
+                        clean_gap = false;
+                        break;
+                    }
+                }
+                if (!clean_gap) continue;
+                const dst_web = webs.find(u);
+                const src_web = webs.find(src);
+                if (src_web == dst_web or has_fixed[src_web]) continue;
+                if (given.len != 0 and !std.meta.eql(given[u], given[src])) continue;
+                const src_spans = webs.web[src_web].spans;
+                const dst_spans = webs.web[dst_web].spans;
+                if (alive_.holds(src_spans, 2 * u + 1) or alive_.meet(dst_spans, src_spans)) continue;
+                assert(src_web != dst_web);
+                assert(webs.find(src_web) == src_web);
+                assert(webs.find(dst_web) == dst_web);
+                const root = @min(dst_web, src_web);
+                const other = @max(dst_web, src_web);
+                webs.web[root].spans = try alive_.join(scratch, dst_spans, src_spans);
+                webs.of[other] = root;
+                has_fixed[root] = has_fixed[dst_web] or has_fixed[src_web];
+            }
+        }
+
         const Call = struct { at: u32, often: u32, lost: u16, fp_lost: u16 = 0, pad: u32 };
-        const Hint = struct { other: u32, bonus: u32 };
+        const Hint = struct { other: u32, bonus: i32 };
 
         pub const Placing = struct {
             a: Allocator,
             func: *const Function,
             alive: *const Alive,
             often: []const u32,
+            depth: []const u32,
             cold: []const bool,
+            folded: []const bool,
             webs: webs_.Webs,
             /// Sorted by web, both ways for two values.
             wishes: []const webs_.Wish,
@@ -1315,6 +1786,9 @@ pub fn For(comptime Config: type) type {
             chunks: usize,
             /// For each register the moments at which something is in it.
             taken: []u64,
+            /// Moments where an unplaced/overlapping web has a fixed ABI wish for each GP register.
+            reserved: []u64 = &.{},
+            reserved_mask: u32 = 0,
             fp_taken: []u64 = &.{},
             slots: ArrayListUnmanaged([]u64) = .empty,
             slot_pool: ArrayListUnmanaged([]u64) = .empty,
@@ -1335,7 +1809,9 @@ pub fn For(comptime Config: type) type {
                 mode: CodegenMode,
                 alive: *const Alive,
                 often: []const u32,
+                depth: []const u32,
                 cold: []const bool,
+                folded: []const bool,
                 webs: webs_.Webs,
                 moves: []const webs_.Wish,
                 masks: ?[]const u32,
@@ -1350,7 +1826,9 @@ pub fn For(comptime Config: type) type {
                     .func = func,
                     .alive = alive,
                     .often = often,
+                    .depth = depth,
                     .cold = cold,
+                    .folded = folded,
                     .webs = webs,
                     .wishes = &.{},
                     .first_wish = &.{},
@@ -1358,20 +1836,20 @@ pub fn For(comptime Config: type) type {
                     .first_call = &.{},
                     .chunks = chunks,
                     .taken = try a.alloc(u64, chunks * Config.MAX_REGS),
-                    .fp_taken = if (has_fp_bank and mode == .native) try a.alloc(u64, chunks * 16) else &.{},
+                    .fp_taken = if (has_fp_bank and !mode.isSfi()) try a.alloc(u64, chunks * 16) else &.{},
                     .where = try a.alloc(Loc, n),
                     .slot_of = try a.alloc(u32, n),
                     .pool = if (@hasDecl(Config, "callerRegs"))
                         Config.callerRegs(func, mode)
-                    else if (mode == .native)
+                    else if (!mode.isSfi())
                         Config.NATIVE_CALLER_REGS
                     else
                         Config.CALLER_REGS,
                     .kept = kept,
-                    .fp_pool = if (has_fp_bank and mode == .native) Config.FP_CALLER_REGS else &.{},
-                    .fp_kept = if (has_fp_bank and mode == .native) Config.FP_CALLEE_REGS_NATIVE else &.{},
+                    .fp_pool = if (has_fp_bank and !mode.isSfi()) Config.FP_CALLER_REGS else &.{},
+                    .fp_kept = if (has_fp_bank and !mode.isSfi()) Config.FP_CALLEE_REGS_NATIVE else &.{},
                     .has_stack_alloc = two_address and mem.findScalar(Op, func.insts.items(.op), .stack_alloc) != null,
-                    .native = mode == .native,
+                    .native = !mode.isSfi(),
                 };
                 @memset(self.taken, 0);
                 if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
@@ -1379,8 +1857,69 @@ pub fn For(comptime Config: type) type {
                 @memset(self.slot_of, NONE);
                 try self.readCalls(masks, fp_masks);
                 try self.readWishes(moves);
-                if (two_address and mode == .native) try self.readHints();
+                if (two_address and self.native and moves.len != 0) try self.readReserved(moves);
+                if (two_address and !mode.isSfi()) try self.readHints();
                 return self;
+            }
+
+            fn readReserved(self: *Placing, moves: []const webs_.Wish) !void {
+                var has_fixed = false;
+                for (moves) |m| {
+                    if (m.other >= webs_.Wish.fixed and m.other - webs_.Wish.fixed < Config.MAX_REGS) {
+                        has_fixed = true;
+                        break;
+                    }
+                }
+                if (!has_fixed) return;
+                const reserved = try self.a.alloc(u64, self.chunks * Config.MAX_REGS);
+                @memset(reserved, 0);
+                var mask: u32 = 0;
+                const home = self.alive.home;
+                for (moves) |m| {
+                    if (m.other < webs_.Wish.fixed or m.other - webs_.Wish.fixed >= Config.MAX_REGS) continue;
+                    const web = self.webs.find(m.value);
+                    if (self.isRematWeb(web)) continue;
+                    const r: u5 = @intCast(m.other - webs_.Wish.fixed);
+                    assert(r < Config.MAX_REGS);
+                    assert(m.at < self.depth.len);
+                    const spans = self.webs.web[web].spans;
+                    if (self.prices(web, spans)[r] != 0) continue;
+                    // Never let an outer/entry ABI wish reserve a register inside a deeper or hotter loop.
+                    const wish_depth = self.depth[m.at];
+                    const row = reserved[@as(usize, r) * self.chunks ..][0..self.chunks];
+                    for (spans) |s| {
+                        const first = 32 * @as(usize, s.chunk);
+                        const last = @min(first + 31, home.len - 1);
+                        if (home[@min(first, last)] == home[last]) {
+                            const b = home[last];
+                            if (self.depth[b] <= wish_depth and self.often[b] <= m.often) {
+                                row[s.chunk] |= s.bits;
+                                mask |= @as(u32, 1) << r;
+                            }
+                            continue;
+                        }
+                        var bits = s.bits;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const bit_idx = @ctz(bits);
+                            const idx = @min(first + bit_idx / 2, last);
+                            const b = home[idx];
+                            if (self.depth[b] <= wish_depth and self.often[b] <= m.often) {
+                                row[s.chunk] |= @as(u64, 1) << @intCast(bit_idx);
+                                mask |= @as(u32, 1) << r;
+                            }
+                        }
+                    }
+                }
+                if (mask == 0) return;
+                self.reserved = reserved;
+                self.reserved_mask = mask;
+            }
+
+            fn isReserved(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
+                if ((self.reserved_mask >> r) & 1 == 0) return false;
+                const row = self.reserved[@as(usize, r) * self.chunks ..][0..self.chunks];
+                for (spans) |s| if (row[s.chunk] & s.bits != 0) return true;
+                return false;
             }
 
             fn readCalls(self: *Placing, masks: ?[]const u32, fp_masks: ?[]const u16) !void {
@@ -1464,7 +2003,7 @@ pub fn For(comptime Config: type) type {
             }
 
             const HintSpec = struct { commutative: bool, is_fp: bool, bonus: u32 };
-            const HintPair = struct { a: u32, b: u32, bonus: u32 };
+            const HintPair = struct { a: u32, b: u32, bonus: i32 };
 
             fn hintSpec(func: *const Function, i: usize, here: u32) ?HintSpec {
                 const op = func.insts.items(.op)[i];
@@ -1523,8 +2062,12 @@ pub fn For(comptime Config: type) type {
                     const spec = hintSpec(func, i, self.often[self.alive.home[i]]) orelse continue;
                     const dst_web = self.webs.find(v);
                     const dst_spans = self.webs.web[dst_web].spans;
+                    const neg_sub = ops[i] == .sub and lhss[i] < ops.len and ops[lhss[i]] == .const_u64 and
+                        func.constValueAt(lhss[i]) == 0;
                     const candidates = if (spec.commutative and rhss[i] != lhss[i])
                         [2]u32{ lhss[i], rhss[i] }
+                    else if (neg_sub)
+                        [2]u32{ rhss[i], NONE }
                     else
                         [2]u32{ lhss[i], NONE };
                     for (candidates) |opnd| {
@@ -1536,7 +2079,24 @@ pub fn For(comptime Config: type) type {
                         // Fast O(log chunks) rejection for operands still alive at `v`'s write moment.
                         if (alive_.holds(src_spans, 2 * v + 1)) continue;
                         if (alive_.meet(dst_spans, src_spans)) continue;
-                        try pairs.append(self.a, .{ .a = dst_web, .b = src_web, .bonus = spec.bonus });
+                        const pos_bonus: i32 = @intCast(@min(spec.bonus, @as(u32, math.maxInt(i32))));
+                        try pairs.append(self.a, .{ .a = dst_web, .b = src_web, .bonus = pos_bonus });
+                    }
+                    // Discourage placing non-commutative `sub` destination into a dying `rhs` register,
+                    // which forces a two-move scratch detour (`mov rax, lhs; sub rax, rhs; mov dst, rax`).
+                    if (ops[i] == .sub and !neg_sub and !spec.is_fp and rhss[i] != lhss[i] and
+                        rhss[i] < ops.len and !isImm32Const(func, rhss[i]) and
+                        ops[rhss[i]] != .const_u64 and self.alive.of(rhss[i]).len != 0 and
+                        !tys[rhss[i]].isFloat())
+                    {
+                        const rhs_web = self.webs.find(rhss[i]);
+                        if (rhs_web != dst_web) {
+                            const rhs_spans = self.webs.web[rhs_web].spans;
+                            if (!alive_.holds(rhs_spans, 2 * v + 1) and !alive_.meet(dst_spans, rhs_spans)) {
+                                const pen: i32 = @intCast(@min(spec.bonus, @as(u32, math.maxInt(i32))));
+                                try pairs.append(self.a, .{ .a = dst_web, .b = rhs_web, .bonus = -pen });
+                            }
+                        }
                     }
                 }
                 return pairs.items;
@@ -1545,7 +2105,7 @@ pub fn For(comptime Config: type) type {
             /// Collects bidirectional register-preference hints between destructive two-address results
             /// and their dying operands (and commutative rhs) so x86-64 avoids redundant reg-reg moves.
             fn readHints(self: *Placing) !void {
-                if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return;
+                if (!opt.passes.runs(.register_wishes)) return;
                 const pairs = try self.collectHints();
                 if (pairs.len == 0) return;
                 var idx = try WebIndex(Hint).init(self.a, self.func.insts.len);
@@ -1638,7 +2198,7 @@ pub fn For(comptime Config: type) type {
                     try next.append(self.a, .{
                         .web = @intCast(v),
                         .rate = rate,
-                        .cold = metrics.cold_only,
+                        .cold = metrics.cold_only or self.folded[v],
                     });
                 }
                 mem.sort(Next, next.items, {}, Next.before);
@@ -1684,13 +2244,15 @@ pub fn For(comptime Config: type) type {
 
             pub const never = math.maxInt(i64) / 2;
 
+            pub fn isRematWeb(self: *const Placing, web: u32) bool {
+                return self.native and isRemat(self.func, .native, web);
+            }
+
             /// Memory operations emitted by `saves()` when `web` crosses `c` in a caller-saved register:
-            /// the pre-call store (omitted for rematerializable constants), the normal-return reload
+            /// the pre-call store (omitted for rematerializable values), the normal-return reload
             /// (when live on normal return), and the landing-pad reload (when live at the pad entry).
             pub fn savePrice(self: *const Placing, web: u32, spans: []const alive_.Span, c: *const Call) i64 {
-                const remat = Config.REMAT_CONSTANTS and
-                    self.native and
-                    self.func.insts.items(.op)[web] == .const_u64;
+                const remat = self.isRematWeb(web);
                 var total: i64 = if (remat) 0 else c.often;
                 if (c.pad == NONE or self.returns(web, c.at)) total += c.often;
                 if (c.pad != NONE) {
@@ -1795,21 +2357,39 @@ pub fn For(comptime Config: type) type {
                     if (r >= Config.MAX_REGS) continue;
                     cost[r] -= x.often;
                 }
+                const spill_limit: i64 = @intCast(@min(w.worth, never - 1));
                 if (two_address and self.first_hint.len != 0) {
                     for (self.hints[self.first_hint[web]..self.first_hint[web + 1]]) |h| {
                         const loc = self.where[h.other];
                         if (loc.tag != .reg or loc.val >= Config.MAX_REGS) continue;
-                        // Never trade a call-save or a new callee-save push/pop for a reg-reg move.
-                        if (preserve_cost[loc.val] == 0) cost[loc.val] -= h.bonus;
+                        // Never trade a call-save or a new callee-save push/pop for a reg-reg move,
+                        // and never let an anti-hint force a spill.
+                        if (preserve_cost[loc.val] == 0) {
+                            if (h.bonus >= 0) {
+                                cost[loc.val] -= h.bonus;
+                            } else if (cost[loc.val] < spill_limit) {
+                                cost[loc.val] = @min(cost[loc.val] - h.bonus, spill_limit - 1);
+                            }
+                        }
                     }
                 }
+                const is_remat = self.isRematWeb(web);
                 var best: ?u5 = null;
-                var least: i64 = @intCast(@min(w.worth, never - 1));
+                var best_reserved = false;
+                var least: i64 = spill_limit;
                 for ([_][]const u5{ self.pool, self.kept }) |pool| {
                     for (pool) |r| {
-                        if (cost[r] >= least or !self.free(r, w.spans)) continue;
+                        // A rematerializable value pays zero fixed-wish move penalty when rematerialized,
+                        // so never keep it in a register whose call-save/callee-save cost meets or beats remat.
+                        if (is_remat and preserve_cost[r] >= spill_limit) continue;
+                        const r_cost = cost[r];
+                        if (r_cost > least) continue;
+                        const r_res = self.isReserved(r, w.spans);
+                        if (r_cost == least and (best == null or !best_reserved or r_res)) continue;
+                        if (!self.free(r, w.spans)) continue;
                         best = r;
-                        least = cost[r];
+                        least = r_cost;
+                        best_reserved = r_res;
                     }
                 }
                 if (best) |r| self.take(web, r) else self.where[web] = try self.memory(web);
@@ -1834,17 +2414,16 @@ pub fn For(comptime Config: type) type {
                     return true;
                 }
                 const r: u5 = @intCast(wanted);
-                if (!self.free(r, self.webs.web[web].spans)) return false;
+                const in_bank = mem.findScalar(u5, self.pool, r) != null or
+                    mem.findScalar(u5, self.kept, r) != null;
+                if (!in_bank or !self.free(r, self.webs.web[web].spans)) return false;
                 self.take(web, r);
                 return true;
             }
 
-            /// Where a value is while no register has it. A constant is made again.
+            /// Where a value is while no register has it. A rematerializable value is made again.
             fn memory(self: *Placing, web: u32) !Loc {
-                const constant = Config.REMAT_CONSTANTS and
-                    self.native and
-                    self.func.insts.items(.op)[web] == .const_u64;
-                return if (constant)
+                return if (self.isRematWeb(web))
                     .{ .tag = .remat, .val = web }
                 else
                     .{ .tag = .spill, .val = 8 * try self.slot(web) };
@@ -3232,4 +3811,538 @@ test "regalloc recoloring eviction relocates conflicting web to free register fo
     // Every value fits with strictly bounded eviction cost and zero corruption.
     const alloc = try arm.allocate(a, &f, .native, null);
     try t.expect(alloc.locs.len == f.insts.len);
+}
+
+test "regalloc amortizes callee-saved register cost across disjoint branch-decayed webs" {
+    const t = testing;
+    const arm = @import("aarch64/regalloc.zig");
+    const prev = withheld;
+    defer withheld = prev;
+    // Leave 3 caller-saved regs (x9, x10, x11) for non-call-crossing values, plus 1 callee-saved reg (x19).
+    withheld = ~((@as(u32, 1) << 9) | (@as(u32, 1) << 10) | (@as(u32, 1) << 11) | (@as(u32, 1) << 19));
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 4 disjoint branch arms (frequencies 256..108, each containing 4 calls), each defining a local value live
+    // across all 4 calls. Every individual arm web has `worth < kept_price` (2047) and caller-save cost
+    // `8 * often > worth`, so single-web greedy allocation leaves x19 unused and spills all 4, while
+    // `amortizeKept` opens x19 once and houses all 4 disjoint arm webs with strictly lower `Plan.cost()`.
+    var b = try ssa.SsaBuilder.init(a, "amortize_kept", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const join = try b.createBlock();
+    var arms: [4]BlockId = undefined;
+    var checks: [3]BlockId = undefined;
+    for (&arms) |*blk| blk.* = try b.createBlock();
+    for (&checks) |*blk| blk.* = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const tag = try b.param(0);
+    const seed = try b.param(1);
+    try b.declareVar(0, .u64);
+    try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(0)), arms[0], checks[0]);
+
+    for (0..4) |k| {
+        if (k > 0 and k < 3) {
+            b.switchToBlock(checks[k - 1]);
+            try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(k)), arms[k], checks[k]);
+        } else if (k == 3) {
+            b.switchToBlock(checks[2]);
+            try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(3)), arms[3], join);
+        }
+        b.switchToBlock(arms[k]);
+        const v = try b.add(seed, try b.constU64(10 + k));
+        var c = try b.call(0, .u64, &.{v});
+        c = try b.call(0, .u64, &.{c});
+        c = try b.call(0, .u64, &.{c});
+        c = try b.call(0, .u64, &.{c});
+        // 4 reads after the 4 calls give `worth = 6 * often < kept_price (2047)` per arm while
+        // the 4 disjoint arms combined (~4200) strictly exceed `kept_price`.
+        var acc = try b.add(c, v);
+        acc = try b.bitXor(acc, v);
+        acc = try b.add(acc, v);
+        try b.writeVar(0, arms[k], try b.bitXor(acc, v));
+        try b.jump(join);
+    }
+    b.switchToBlock(join);
+    try b.writeVar(0, checks[2], seed);
+    try b.ret(try b.readVar(0, join));
+    const f = try b.finish();
+
+    var greedy = try arm.Splits.Plan.init(a, &f, .native, null, &.{});
+    const full_cost = greedy.cost();
+    const full_used_x19 = (greedy.placing.used >> 19) & 1 != 0;
+    const full_slots = greedy.placing.slots.items.len;
+    // Compare against raw single-pass greedy order (without amortizeKept).
+    const base_order = try greedy.placing.byWorth(greedy.loose);
+    greedy.placing.reset();
+    try greedy.applyOrder(base_order, &.{});
+    try t.expectEqual(@as(u32, 0), (greedy.placing.used >> 19) & 1);
+    try t.expect(greedy.placing.slots.items.len > 0);
+    try t.expect(full_used_x19);
+    try t.expect(full_slots < greedy.placing.slots.items.len);
+    try t.expect(full_cost < greedy.cost());
+
+    // Negative control: a single half-frequency arm (`worth < kept_price`) must NOT open x19.
+    var nb = try ssa.SsaBuilder.init(a, "no_amortize_single", &.{ .u64, .u64 }, .u64);
+    defer nb.deinit();
+    const n_entry = try nb.createBlock();
+    const n_arm = try nb.createBlock();
+    const n_join = try nb.createBlock();
+    nb.switchToBlock(n_entry);
+    const nc = try nb.param(0);
+    const ns = try nb.param(1);
+    try nb.declareVar(0, .u64);
+    try nb.writeVar(0, n_entry, ns);
+    try nb.branch(nc, n_arm, n_join);
+    nb.switchToBlock(n_arm);
+    const nv = try nb.add(ns, try nb.constU64(7));
+    const nr = try nb.call(0, .u64, &.{nv});
+    try nb.writeVar(0, n_arm, try nb.add(nr, nv));
+    try nb.jump(n_join);
+    nb.switchToBlock(n_join);
+    try nb.ret(try nb.readVar(0, n_join));
+    const nf = try nb.finish();
+    const nplan = try arm.Splits.Plan.init(a, &nf, .native, null, &.{});
+    try t.expectEqual(@as(u32, 0), (nplan.placing.used >> 19) & 1);
+}
+
+test "regalloc folds cmp and indexed add in bounds-checked hot loop without spilling invariants" {
+    const t = testing;
+    const x86 = @import("x86_64.zig");
+    const aarch64 = @import("aarch64.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Bounds- and overflow-checked strided byte transform:
+    //   for i in 0..n { idx = i * stride (overflow -> trap); if idx >= src_len { trap };
+    //                   v = src[idx] ^ prev; dst[i] = v; prev = v; acc += v; }
+    var b = try ssa.SsaBuilder.init(a, "bounds_loop_folded", &.{ .ptr, .u64, .ptr, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const checked = try b.createBlock();
+    const trap_ovf = try b.createBlock();
+    const trap_oob = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const dst_ptr = try b.param(0);
+    const n = try b.param(1);
+    const src_ptr = try b.param(2);
+    const src_len = try b.param(3);
+    const stride = try b.param(4);
+    const init_prev = try b.param(5);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.declareVar(2, .u64);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, init_prev);
+    try b.writeVar(2, entry, zero);
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const prev = try b.readVar(1, head);
+    const acc = try b.readVar(2, head);
+    const keep = try b.cmp(.cmp_ult, i, n);
+    try b.branch(keep, body, exit);
+
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const idx = try b.mul(i, stride);
+    const hi = try b.umulh(i, stride);
+    const ovf = try b.cmp(.cmp_ne, hi, zero);
+    try b.branch(ovf, trap_ovf, checked);
+
+    b.switchToBlock(checked);
+    try b.sealBlock(checked);
+    const body_ok = try b.createBlock();
+    const in_bounds = try b.cmp(.cmp_ult, idx, src_len);
+    try b.branch(in_bounds, body_ok, trap_oob);
+
+    b.switchToBlock(body_ok);
+    try b.sealBlock(body_ok);
+    const src_addr = try b.add(src_ptr, idx);
+    const byte = try b.load8(src_addr, 0);
+    const v = try b.bitXor(byte, prev);
+    const dst_addr = try b.add(dst_ptr, i);
+    try b.store8(dst_addr, v, 0);
+    const acc_next = try b.add(acc, v);
+    const i_next = try b.add(i, one);
+    try b.writeVar(0, body_ok, i_next);
+    try b.writeVar(1, body_ok, v);
+    try b.writeVar(2, body_ok, acc_next);
+    try b.jump(head);
+    try b.sealBlock(head);
+
+    b.switchToBlock(trap_ovf);
+    try b.sealBlock(trap_ovf);
+    try b.trap();
+
+    b.switchToBlock(trap_oob);
+    try b.sealBlock(trap_oob);
+    try b.trap();
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(acc);
+
+    const f = try b.finish();
+    const X64LoopArch = For(struct {
+        pub const CodegenMode = x86.CodegenMode;
+        pub const CodegenError = x86.CodegenError;
+        pub const MAX_PARAMS = 16;
+        pub const row = ssa.convention.of(.sysv);
+        pub const LINK_REGISTER = false;
+        pub const THREAD_LOST: ?u16 = null;
+        pub const REMAT_CONSTANTS = true;
+        pub const SAVES = true;
+        pub const TWO_ADDRESS = true;
+        pub const MAX_REGS = 16;
+        pub const ARG_REGS: []const u5 = row.gp;
+        pub const RESULT_REGS: []const u5 = row.result_gp;
+        pub const CALLER_REGS: []const u5 = &.{ 7, 6, 2, 1, 8, 9 };
+        pub const NATIVE_CALLER_REGS = CALLER_REGS;
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+        pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3 };
+        pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+        pub const MAX_FRAME = math.maxInt(u24);
+
+        pub fn guardedFrame(_: CodegenMode) bool {
+            return false;
+        }
+
+        pub fn validAlignment(_: u32) bool {
+            return true;
+        }
+
+        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+            return true;
+        }
+
+        pub fn savedVector(_: u5) bool {
+            return false;
+        }
+
+        pub fn canFoldConst(_: *const Function, _: ValueId, _: u32, _: bool) bool {
+            return false;
+        }
+
+        pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+            return false;
+        }
+
+        pub fn constMaterializeCost(_: u64) u32 {
+            return 1;
+        }
+
+        pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+            return false;
+        }
+
+        pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+            return CALLEE_REGS_NATIVE;
+        }
+
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
+            return 0;
+        }
+    });
+    const plan = try X64LoopArch.Plan.init(a, &f, .native, null, &.{});
+    var folded_cmps: usize = 0;
+    var folded_adds: usize = 0;
+    var folded_umulh: usize = 0;
+    for (f.insts.items(.op), 0..) |op, v_idx| {
+        if (!plan.folded[v_idx]) continue;
+        switch (op) {
+            .cmp_ult, .cmp_ne => folded_cmps += 1,
+            .add => folded_adds += 1,
+            .umulh => folded_umulh += 1,
+            else => {},
+        }
+    }
+    try t.expectEqual(@as(usize, 3), folded_cmps);
+    try t.expectEqual(@as(usize, 2), folded_adds);
+    try t.expectEqual(@as(usize, 1), folded_umulh);
+    // Every live non-folded, non-remat value fits in x86-64 GPRs with zero spills once folded ops
+    // stop stealing registers (folded ops themselves may receive unused spill homes at zero cost).
+    for (0..f.insts.len) |v_idx| {
+        const vid: ValueId = @intCast(v_idx);
+        if (plan.alive.of(v_idx).len == 0 or plan.folded[v_idx] or plan.placing.isRematWeb(vid)) continue;
+        try t.expect(plan.at(vid).tag == .reg);
+    }
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var sysv = try x86.compileModule(a, &m, .native);
+    defer sysv.deinit(a);
+    var win64 = try x86.compileModule(a, &m, .native_windows);
+    defer win64.deinit(a);
+    var arm64 = try aarch64.compileModule(a, &m, .native, .{});
+    defer arm64.deinit(a);
+
+    // On AArch64 (`!two_address`), `load8(base + (idx << 2))` must NOT be marked folded because
+    // selection can fold `shl` into `add` and then reject indexed-memory fusion for mismatched scale.
+    {
+        const arm = @import("aarch64/regalloc.zig");
+        var ab = try ssa.SsaBuilder.init(a, "arm_shift_add_unfolded", &.{ .ptr, .u64 }, .u64);
+        defer ab.deinit();
+        ab.switchToBlock(try ab.createBlock());
+        const base = try ab.param(0);
+        const ix = try ab.param(1);
+        const sh = try ab.shl(ix, try ab.constU64(2));
+        const addr = try ab.add(base, sh);
+        const loaded = try ab.load8(addr, 0);
+        try ab.ret(loaded);
+        const af = try ab.finish();
+        const aplan = try arm.Splits.Plan.init(a, &af, .native, null, &.{});
+        for (af.insts.items(.op), 0..) |op, v_idx| {
+            if (op == .add) try t.expect(!aplan.folded[v_idx]);
+        }
+    }
+
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &sysv);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn ([*]u8, u64, [*]const u8, u64, u64, u64) callconv(.c) u64, 0);
+        var src: [32]u8 = undefined;
+        var dst: [8]u8 = @splat(0);
+        for (&src, 0..) |*s, k| s.* = @intCast((k * 17 + 5) & 0xff);
+        const got = run(&dst, dst.len, &src, src.len, 3, 0x5a);
+        var exp_prev: u8 = 0x5a;
+        var exp_acc: u64 = 0;
+        for (0..dst.len) |k| {
+            const ev = src[k * 3] ^ exp_prev;
+            try t.expectEqual(ev, dst[k]);
+            exp_prev = ev;
+            exp_acc +%= ev;
+        }
+        try t.expectEqual(exp_acc, got);
+    }
+}
+
+test "regalloc two-address coalescing, sub anti-hint, pair wishes, and remat call-cost guard" {
+    const t = testing;
+    const x86 = @import("x86_64.zig");
+    const builtin = @import("builtin");
+    const JitArena = @import("jit.zig").JitArena;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. FNV-1a loop (`load8 -> xor -> imul`): `xor` and `imul` coalesce with the loop-carried hash phi,
+    //    eliminating reg-reg moves inside the serial `xor -> imul` chain.
+    {
+        var b = try ssa.SsaBuilder.init(a, "fnv_loop", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        const seed = try b.constU64(0xcbf29ce484222325);
+        const prime = try b.constU64(0x100000001b3);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, seed);
+        try b.branch(len, loop, exit);
+        b.switchToBlock(loop);
+        const idx = try b.readVar(0, loop);
+        const h = try b.readVar(1, loop);
+        const byte = try b.load8(try b.add(ptr, idx), 0);
+        const x = try b.bitXor(h, byte);
+        const h_next = try b.mul(x, prime);
+        const idx_next = try b.add(idx, try b.constU64(1));
+        try b.writeVar(0, loop, idx_next);
+        try b.writeVar(1, loop, h_next);
+        try b.branch(try b.cmp(.cmp_ult, idx_next, len), loop, exit);
+        try b.sealBlock(loop);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.readVar(1, exit));
+        const f = try b.finish();
+
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        var img = try x86.compileModule(a, &m, .native);
+        defer img.deinit(a);
+        const bytes = img.functionBytes(0);
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var loop_start: u32 = 0;
+        var loop_end: u32 = 0;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            if ((s.kind == .cond or s.kind == .jump) and s.target >= 0 and s.target < pos) {
+                loop_start = @intCast(s.target);
+                loop_end = pos;
+                break;
+            }
+            pos = s.next;
+        }
+        try t.expect(loop_end > loop_start);
+        var loop_movs: u32 = 0;
+        pos = loop_start;
+        while (pos < loop_end) {
+            const s = dec.decode(pos).?;
+            if (s.kind == .move and s.rd < 16 and s.a < 16) loop_movs += 1;
+            pos = s.next;
+        }
+        try t.expectEqual(@as(u32, 0), loop_movs);
+
+        if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+            var jit = try JitArena.load(a, &img);
+            defer jit.deinit();
+            const run = try jit.getFn(*const fn ([*]const u8, u64) callconv(.c) u64, 0);
+            const data = "blaze-two-address-fnv";
+            var want: u64 = 0xcbf29ce484222325;
+            for (data) |c| want = (want ^ c) *% 0x100000001b3;
+            try t.expectEqual(want, run(data.ptr, data.len));
+        }
+    }
+
+    // 2. Shift-sub `(b << 5) - b` followed by another load: `sub` coalesces with `shl` (never `rhs`),
+    //    avoiding the 2-move `mov rax, lhs; sub rax, rhs; mov dst, rax` bounce.
+    {
+        var b = try ssa.SsaBuilder.init(a, "shift_sub", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.branch(len, loop, exit);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const acc = try b.readVar(1, loop);
+        const base = try b.add(ptr, i);
+        const b0 = try b.load8(base, 0);
+        const sh = try b.shl(b0, try b.constU64(5));
+        const mul31 = try b.sub(sh, b0);
+        const b1 = try b.load8(base, 1);
+        const acc_next = try b.add(acc, try b.add(mul31, b1));
+        const i_next = try b.add(i, try b.constU64(2));
+        try b.writeVar(0, loop, i_next);
+        try b.writeVar(1, loop, acc_next);
+        try b.branch(try b.cmp(.cmp_ult, i_next, len), loop, exit);
+        try b.sealBlock(loop);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.readVar(1, exit));
+        const f = try b.finish();
+
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        var img = try x86.compileModule(a, &m, .native);
+        defer img.deinit(a);
+        const bytes = img.functionBytes(0);
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var loop_start: u32 = 0;
+        var loop_end: u32 = 0;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            if ((s.kind == .cond or s.kind == .jump) and s.target >= 0 and s.target < pos) {
+                loop_start = @intCast(s.target);
+                loop_end = pos;
+                break;
+            }
+            pos = s.next;
+        }
+        try t.expect(loop_end > loop_start);
+        var loop_movs: u32 = 0;
+        var rax_writes: u32 = 0;
+        pos = loop_start;
+        while (pos < loop_end) {
+            const s = dec.decode(pos).?;
+            if (s.kind == .move and s.rd < 16 and s.a < 16) loop_movs += 1;
+            if (s.rd == 0) rax_writes += 1;
+            pos = s.next;
+        }
+        // Only the unavoidable pre-shift copy (`b0` stays live for `sub`) remains; zero `rax` bounce.
+        try t.expect(loop_movs <= 1);
+        try t.expectEqual(@as(u32, 0), rax_writes);
+
+        if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+            var jit = try JitArena.load(a, &img);
+            defer jit.deinit();
+            const run = try jit.getFn(*const fn ([*]const u8, u64) callconv(.c) u64, 0);
+            const data = [_]u8{ 3, 7, 11, 2, 255, 1, 19, 4 };
+            var want: u64 = 0;
+            var k: usize = 0;
+            while (k < data.len) : (k += 2) want +%= (@as(u64, data[k]) * 31) +% data[k + 1];
+            try t.expectEqual(want, run(&data, data.len));
+        }
+    }
+
+    // 3. Remat constant passed to loop indirect calls must stay `.remat` rather than paying multi-call reloads
+    //    in a caller-saved register due to a fixed argument wish.
+    {
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "remat_loop_arg", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const mid = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const fptr = try b.param(0);
+        const n = try b.param(1);
+        const k1 = try b.constU64(1);
+        const k2 = try b.constU64(2);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.writeVar(0, entry, n);
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.branch(n, loop, exit);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const acc = try b.readVar(1, loop);
+        const r1 = try b.callIndirect(fptr, .u64, &.{ acc, k1 });
+        try b.branch(r1, mid, exit);
+        b.switchToBlock(mid);
+        try b.sealBlock(mid);
+        const r2 = try b.callIndirect(fptr, .u64, &.{ r1, k2 });
+        const i_next = try b.sub(i, try b.constU64(1));
+        try b.writeVar(0, mid, i_next);
+        try b.writeVar(1, mid, r2);
+        try b.branch(i_next, loop, exit);
+        try b.sealBlock(loop);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.readVar(1, exit));
+        const f = try b.finish();
+        _ = try m.addFunction(a, f);
+        var img = try x86.compileModule(a, &m, .native);
+        defer img.deinit(a);
+        const bytes = img.functionBytes(0);
+        // `k1` (`mov esi, 1`) should materialize once (not be reloaded into `esi` after both calls).
+        var imm1_count: u32 = 0;
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            if (s.kind == .imm and s.rd == 6 and s.imm == 1) imm1_count += 1;
+            pos = s.next;
+        }
+        try t.expectEqual(@as(u32, 1), imm1_count);
+    }
 }

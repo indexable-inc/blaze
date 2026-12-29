@@ -21,6 +21,8 @@ const assert = std.debug.assert;
 pub const CompiledModule = struct {
     bytes: ArrayListUnmanaged(u8) = .empty,
     code_len: u32 = 0,
+    /// Start of split cold tails inside `bytes[0..code_len]`, or `0` when no functions were split.
+    cold_code_offset: u32 = 0,
     fn_byte_offsets: ArrayListUnmanaged(u32) = .empty,
     fn_byte_lens: ArrayListUnmanaged(u32) = .empty,
     fn_frame_sizes: ArrayListUnmanaged(u32) = .empty,
@@ -105,10 +107,19 @@ pub fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
     mem.writeInt(i32, b.items[end - 4 ..][0..4], rel, .little);
 }
 
+/// Cross-split intra-function `rel32` branch crossing `cold_split_offset` in an unsplit
+/// `FunctionCode.bytes` stream. Patched during module layout once hot and cold regions are placed.
+pub const SplitBranch = struct {
+    disp_off: u32,
+    target_off: u32,
+};
+
 pub const FunctionCode = struct {
     bytes: Bytes = .empty,
     refs: ArrayListUnmanaged(Relocation) = .empty,
     landings: ArrayListUnmanaged(common.Landing) = .empty,
+    split_branches: ArrayListUnmanaged(SplitBranch) = .empty,
+    cold_split_offset: u32 = 0,
     frame: CodegenError!u32 = undefined,
     unwinding: ?tables.Frame = null,
     is_leaf: bool = true,
@@ -119,12 +130,23 @@ pub const FunctionCode = struct {
         bytes: []u8,
         refs: []Relocation,
         landings: []common.Landing,
+        split_branches: []SplitBranch,
+        cold_split_offset: u32,
         frame: u32,
         unwinding: ?saved.Frame,
         mask: u32,
         fp_mask: u16,
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
+            if (x.cold_split_offset != 0) {
+                if (x.cold_split_offset >= x.bytes.len) return false;
+                for (x.split_branches) |br| {
+                    if (@as(u64, br.disp_off) + 4 > x.bytes.len or br.target_off >= x.bytes.len) return false;
+                    if ((br.disp_off < x.cold_split_offset) == (br.target_off < x.cold_split_offset)) return false;
+                }
+            } else if (x.split_branches.len != 0) {
+                return false;
+            }
             for (x.refs) |*ref| {
                 const ok = switch (ref.*) {
                     inline else => |*p| p.rebind(f),
@@ -136,10 +158,17 @@ pub const FunctionCode = struct {
     };
 
     pub fn save(r: *const FunctionCode, size: u32) Saved {
+        if (r.cold_split_offset != 0) {
+            assert(r.cold_split_offset < r.bytes.items.len);
+        } else {
+            assert(r.split_branches.items.len == 0);
+        }
         return .{
             .bytes = r.bytes.items,
             .refs = r.refs.items,
             .landings = r.landings.items,
+            .split_branches = r.split_branches.items,
+            .cold_split_offset = r.cold_split_offset,
             .frame = size,
             .unwinding = saved.Frame.of(&r.unwinding),
             .mask = r.clobber_mask,
@@ -153,6 +182,8 @@ pub const FunctionCode = struct {
             .bytes = .fromOwnedSlice(x.bytes),
             .refs = .fromOwnedSlice(x.refs),
             .landings = .fromOwnedSlice(x.landings),
+            .split_branches = .fromOwnedSlice(x.split_branches),
+            .cold_split_offset = x.cold_split_offset,
             .frame = x.frame,
             .unwinding = if (x.unwinding) |u| u.unpack() else null,
             .is_leaf = is_leaf,
@@ -196,6 +227,18 @@ pub const FunctionCode = struct {
 
 const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
 
+pub const CompileOpts = struct {
+    split_cold: bool = false,
+    allow_nonleaf_r15: bool = false,
+    build_local_opt: bool = false,
+    module: ?*const ssa.Module = null,
+};
+
+pub const BuildOptions = struct {
+    order_functions: bool = false,
+    build_local_opt: bool = false,
+};
+
 const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
@@ -203,6 +246,7 @@ const CompileFn = *const fn (
     CpuFeatures,
     ?[]const u32,
     ?[]const u16,
+    CompileOpts,
     *FunctionCode,
     ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32;
@@ -210,6 +254,9 @@ const Batch = struct {
     module: *const ssa.Module,
     mode: CodegenMode,
     cpu: CpuFeatures,
+    split_cold: bool,
+    allow_nonleaf_r15: bool,
+    build_local_opt: bool,
     full_abi: u32,
     full_fp_abi: u16,
     masks: ?[]const u32,
@@ -248,7 +295,10 @@ const Batch = struct {
             return;
         }
         if (self.store) |store| {
-            const found = store.take(a, i, f, self.masks, self.fp_masks, result) catch |err| {
+            const flags: u8 = (if (self.split_cold) saved.KeyFlags.split_cold else 0) |
+                (if (self.allow_nonleaf_r15) saved.KeyFlags.allow_nonleaf_r15 else 0) |
+                (if (self.build_local_opt) saved.KeyFlags.build_local_opt else 0);
+            const found = store.takeWithFlags(a, i, f, self.masks, self.fp_masks, flags, result) catch |err| {
                 result.frame = err;
                 return;
             };
@@ -261,6 +311,12 @@ const Batch = struct {
             self.cpu,
             self.masks,
             self.fp_masks,
+            .{
+                .split_cold = self.split_cold,
+                .allow_nonleaf_r15 = self.allow_nonleaf_r15,
+                .build_local_opt = self.build_local_opt,
+                .module = self.module,
+            },
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
@@ -369,7 +425,7 @@ const Batch = struct {
 };
 
 /// Makes the references to what the module itself defines direct: `mov rd, [rip + slot]` becomes a `lea`, and
-/// `call [rip + slot]` a call with a prefix that means nothing to it.
+/// `call/jmp [rip + slot]` a direct call/jmp with a prefix that preserves the 6-byte instruction length.
 fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenError!void {
     var kept: usize = 0;
     for (out.extern_patches.items) |p| {
@@ -380,13 +436,17 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
             kept += 1;
             continue;
         }
-        if (p.word_idx < 3) return error.UnsupportedOp;
-        const before = out.bytes.items[p.word_idx - 3 ..][0..3];
-        const called = before[1] == 0xFF and before[2] == 0x15;
-        if (called and place == .code) {
-            before[1..3].* = .{ 0x67, 0xE8 };
-        } else if (!called and (before[0] & 0xfb) == 0x48 and before[1] == 0x8b and (before[2] & 0xc7) == 0x05) {
-            before[1] = 0x8D;
+        if (p.word_idx < 2 or p.word_idx + 4 > out.bytes.items.len) return error.UnsupportedOp;
+        const tail = out.bytes.items[p.word_idx - 2 ..][0..2];
+        const called = tail[0] == 0xFF and tail[1] == 0x15;
+        const jumped = tail[0] == 0xFF and tail[1] == 0x25;
+        if (called or jumped) {
+            tail.* = .{ 0x67, if (called) 0xE8 else 0xE9 };
+        } else if (p.word_idx >= 3 and
+            (out.bytes.items[p.word_idx - 3] & 0xfb) == 0x48 and
+            tail[0] == 0x8b and (tail[1] & 0xc7) == 0x05)
+        {
+            tail[0] = 0x8D;
         } else return error.UnsupportedOp;
         switch (place) {
             .import => unreachable,
@@ -409,7 +469,7 @@ pub fn compile(
     lower: CompileFn,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
-    return compileImpl(true, a, m, mode, cpu, lower, store, false);
+    return compileImpl(true, a, m, mode, cpu, lower, store, .{});
 }
 
 pub fn compileWithLayout(
@@ -421,7 +481,19 @@ pub fn compileWithLayout(
     store: ?*saved.Store,
     order_functions: bool,
 ) CodegenError!CompiledModule {
-    return compileImpl(true, a, m, mode, cpu, lower, store, order_functions);
+    return compileImpl(true, a, m, mode, cpu, lower, store, .{ .order_functions = order_functions });
+}
+
+pub fn compileWithOptions(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    cpu: CpuFeatures,
+    lower: CompileFn,
+    store: ?*saved.Store,
+    options: BuildOptions,
+) CodegenError!CompiledModule {
+    return compileImpl(true, a, m, mode, cpu, lower, store, options);
 }
 
 pub fn compileFullAbi(
@@ -430,7 +502,7 @@ pub fn compileFullAbi(
     mode: CodegenMode,
     lower: CompileFn,
 ) CodegenError!CompiledModule {
-    return compileImpl(false, a, m, mode, .{}, lower, null, false);
+    return compileImpl(false, a, m, mode, .{}, lower, null, .{});
 }
 
 fn compileImpl(
@@ -441,8 +513,10 @@ fn compileImpl(
     cpu: CpuFeatures,
     lower: CompileFn,
     store: ?*saved.Store,
-    order_functions: bool,
+    options: BuildOptions,
 ) CodegenError!CompiledModule {
+    const order_functions = options.order_functions;
+    const build_local_opt = options.build_local_opt and !mode.isSfi();
     var out: CompiledModule = .{};
     errdefer out.deinit(a);
     out.owned_globals = try a.dupe(u8, m.globals.items);
@@ -465,7 +539,10 @@ fn compileImpl(
         result.bytes.deinit(backing);
         result.refs.deinit(backing);
         result.landings.deinit(backing);
+        result.split_branches.deinit(backing);
     };
+    const split_cold = order_functions and !mode.isSfi();
+    const allow_nonleaf_r15 = !mode.isSfi() and !decode.moduleHasSfi(m);
     const full_abi = fullCallerSaved(mode);
     const full_fp_abi = fullFpCallerSaved(mode);
     const masks = if (ipra and !mode.isSfi() and count != 0) try a.alloc(u32, count) else null;
@@ -491,6 +568,9 @@ fn compileImpl(
         .module = m,
         .mode = mode,
         .cpu = cpu,
+        .split_cold = split_cold,
+        .allow_nonleaf_r15 = allow_nonleaf_r15,
+        .build_local_opt = build_local_opt,
         .full_abi = full_abi,
         .full_fp_abi = full_fp_abi,
         .masks = masks,
@@ -513,38 +593,67 @@ fn compileImpl(
     // Worker completion order cannot change layout or error precedence.
     for (results) |result| {
         out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
-        const len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
-        out.fn_byte_lens.appendAssumeCapacity(len);
+        const full_len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
+        if (split_cold and result.cold_split_offset != 0) {
+            assert(result.cold_split_offset < full_len);
+            out.fn_byte_lens.appendAssumeCapacity(result.cold_split_offset);
+        } else {
+            assert(result.cold_split_offset == 0);
+            out.fn_byte_lens.appendAssumeCapacity(full_len);
+        }
     }
     var layout_arena = heap.ArenaAllocator.init(a);
     defer layout_arena.deinit();
+    const layout_alloc = layout_arena.allocator();
     const layout_order = if (order_functions and !mode.isSfi() and count > 2)
-        try fn_layout.order(layout_arena.allocator(), m, out.fn_byte_lens.items)
+        try fn_layout.order(layout_alloc, m, out.fn_byte_lens.items)
     else blk: {
-        const seq = try layout_arena.allocator().alloc(u32, count);
+        const seq = try layout_alloc.alloc(u32, count);
         for (seq, 0..) |*slot, i| slot.* = @intCast(i);
         break :blk seq;
     };
     out.fn_byte_offsets.items.len = count;
     var total: u32 = 0;
     for (layout_order) |id| {
-        const result = results[id];
+        const hot_len = out.fn_byte_lens.items[id];
         const f = &m.functions.items[id];
         if (f.machine) |x| {
             total = math.cast(u32, mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
-        } else if (!mode.isSfi() and result.bytes.items.len != 0) {
+        } else if (!mode.isSfi() and hot_len != 0) {
             total = math.cast(u32, mem.alignForward(u64, total, 16)) orelse return error.BranchOutOfRange;
         }
         out.fn_byte_offsets.items[id] = total;
-        total = math.add(u32, total, out.fn_byte_lens.items[id]) catch return error.BranchOutOfRange;
+        total = math.add(u32, total, hot_len) catch return error.BranchOutOfRange;
+    }
+    const cold_offsets = try layout_alloc.alloc(u32, count);
+    @memset(cold_offsets, 0);
+    var cold_split_count: usize = 0;
+    if (split_cold) {
+        for (layout_order) |id| {
+            const result = results[id];
+            if (result.cold_split_offset == 0) continue;
+            const full_len: u32 = @intCast(result.bytes.items.len);
+            assert(result.cold_split_offset < full_len);
+            const cold_len = full_len - result.cold_split_offset;
+            if (cold_split_count == 0) {
+                total = math.cast(u32, mem.alignForward(u64, total, 16)) orelse return error.BranchOutOfRange;
+                out.cold_code_offset = total;
+            }
+            cold_offsets[id] = total;
+            total = math.add(u32, total, cold_len) catch return error.BranchOutOfRange;
+            cold_split_count += 1;
+        }
     }
     if (store) |s| try s.capture(results);
     try out.bytes.ensureTotalCapacity(a, total);
     for (layout_order) |id| {
         const result = results[id];
         const base = out.fn_byte_offsets.items[id];
+        const hot_len = out.fn_byte_lens.items[id];
+        const split = result.cold_split_offset;
         const f = m.functions.items[id];
         if (f.machine) |machine| {
+            assert(split == 0);
             for (machine.fields) |field| {
                 var p = field;
                 if (!p.data) p.at = math.add(u32, base, p.at) catch return error.RipOutOfRange;
@@ -556,10 +665,45 @@ fn compileImpl(
             }
         }
         while (out.bytes.items.len < base) out.bytes.appendAssumeCapacity(0x90);
-        out.bytes.appendSliceAssumeCapacity(result.bytes.items);
+        out.bytes.appendSliceAssumeCapacity(result.bytes.items[0..hot_len]);
         for (result.refs.items) |*ref| switch (ref.*) {
-            inline else => |*p| p.word_idx += base,
+            inline else => |*p| {
+                if (split != 0 and p.word_idx >= split) {
+                    p.word_idx = cold_offsets[id] + (p.word_idx - split);
+                } else {
+                    p.word_idx += base;
+                }
+            },
         };
+    }
+    if (cold_split_count != 0) {
+        while (out.bytes.items.len < out.cold_code_offset) out.bytes.appendAssumeCapacity(0x90);
+        for (layout_order) |id| {
+            const result = results[id];
+            const split = result.cold_split_offset;
+            if (split == 0) continue;
+            assert(out.bytes.items.len == cold_offsets[id]);
+            out.bytes.appendSliceAssumeCapacity(result.bytes.items[split..]);
+        }
+        for (layout_order) |id| {
+            const result = results[id];
+            const split = result.cold_split_offset;
+            if (split == 0) continue;
+            const hot_base = out.fn_byte_offsets.items[id];
+            const cold_base = cold_offsets[id];
+            for (result.split_branches.items) |br| {
+                assert((br.disp_off < split) != (br.target_off < split));
+                const final_disp = if (br.disp_off < split)
+                    hot_base + br.disp_off
+                else
+                    cold_base + (br.disp_off - split);
+                const final_target = if (br.target_off < split)
+                    hot_base + br.target_off
+                else
+                    cold_base + (br.target_off - split);
+                try patch(&out.bytes, @as(usize, final_disp) + 4, final_target);
+            }
+        }
     }
     const data_start = mem.alignForward(usize, out.bytes.items.len, m.rodata_alignment);
     while (out.bytes.items.len < data_start) try out.bytes.append(a, 0x90); // NOP
@@ -626,23 +770,91 @@ fn compileImpl(
             .little,
         );
     }
-    if (m.personality) |id| {
-        if (mode == .native and count != 0) {
+    var has_asm_cfi = false;
+    for (m.functions.items) |f| {
+        if (f.machine) |machine| {
+            if (machine.cfi.len != 0) {
+                has_asm_cfi = true;
+                break;
+            }
+        }
+    }
+    if ((m.personality != null or has_asm_cfi) and mode == .native and count != 0) {
+        const personality_off: ?u32 = if (m.personality) |id| blk: {
             if (id >= count) return error.UnsupportedOp;
-            var list: std.ArrayList(tables.Function) = try .initCapacity(a, count);
-            defer list.deinit(a);
+            break :blk out.fn_byte_offsets.items[id];
+        } else null;
+        var list: std.ArrayList(tables.Function) = try .initCapacity(a, count + cold_split_count);
+        defer list.deinit(a);
+        for (layout_order) |fn_id| {
+            const start = out.fn_byte_offsets.items[fn_id];
+            const len = out.fn_byte_lens.items[fn_id];
+            if (len == 0) continue;
+            if (m.functions.items[fn_id].machine) |machine| {
+                if (machine.cfi.len != 0) {
+                    tables.appendRaw(a, &list, start, len, machine.cfi) catch |err| return switch (err) {
+                        error.InvalidLanding => error.WrongAllocation,
+                        else => |e| e,
+                    };
+                    continue;
+                }
+            }
+            const split = results[fn_id].cold_split_offset;
+            const all_landings = results[fn_id].landings.items;
+            var hot_landings = all_landings;
+            if (split != 0) {
+                var hot_n: usize = 0;
+                while (hot_n < all_landings.len and all_landings[hot_n].returns <= split) : (hot_n += 1) {
+                    assert(all_landings[hot_n].pad < split);
+                }
+                hot_landings = all_landings[0..hot_n];
+            }
+            try list.append(a, .{
+                .start = start,
+                .end = start + len,
+                .frame = if (results[fn_id].unwinding) |*frame| frame else null,
+                .landings = hot_landings,
+            });
+        }
+        if (cold_split_count != 0) {
             for (layout_order) |fn_id| {
-                const start = out.fn_byte_offsets.items[fn_id];
-                const len = out.fn_byte_lens.items[fn_id];
-                if (len != 0) list.appendAssumeCapacity(.{
-                    .start = start,
-                    .end = start + len,
-                    .frame = if (results[fn_id].unwinding) |*frame| frame else null,
-                    .landings = results[fn_id].landings.items,
+                const split = results[fn_id].cold_split_offset;
+                if (split == 0) continue;
+                const frame = if (results[fn_id].unwinding) |*f| f else {
+                    assert(results[fn_id].landings.items.len == 0);
+                    continue;
+                };
+                const cold_start = cold_offsets[fn_id];
+                const cold_len = @as(u32, @intCast(results[fn_id].bytes.items.len)) - split;
+                const all_landings = results[fn_id].landings.items;
+                var first_cold: usize = 0;
+                while (first_cold < all_landings.len and
+                    all_landings[first_cold].returns <= split) : (first_cold += 1)
+                {}
+                var cold_landings: []const common.Landing = &.{};
+                if (first_cold < all_landings.len) {
+                    const shifted = try layout_alloc.alloc(common.Landing, all_landings.len - first_cold);
+                    for (all_landings[first_cold..], shifted) |l, *dst| {
+                        assert(l.returns > split);
+                        assert(l.pad > split);
+                        dst.* = .{ .returns = l.returns - split, .pad = l.pad - split, .catches = l.catches };
+                    }
+                    cold_landings = shifted;
+                }
+                try list.append(a, .{
+                    .start = cold_start,
+                    .end = cold_start + cold_len,
+                    .frame = frame,
+                    .landings = cold_landings,
                 });
             }
-            const functions = list.items;
-            out.unwind = tables.write(a, &out.bytes, 0, .x86_64, out.fn_byte_offsets.items[id], functions) catch |err|
+        }
+        for (1..list.items.len) |k| {
+            assert(list.items[k].start >= list.items[k - 1].end);
+            assert(list.items[k].end > list.items[k].start);
+        }
+        if (list.items.len != 0) {
+            out.unwind = tables.write(a, &out.bytes, 0, .x86_64, personality_off, list.items) catch |err|
                 return switch (err) {
                     error.InvalidLanding => error.WrongAllocation,
                     else => |e| e,
@@ -857,5 +1069,185 @@ test "x86 native store invalidates callers when leaf FP clobbers expand (serial 
         try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
         // When leaf is pure integer, parallel transitive IPRA gives client 0 zero XMM stack frame!
         if (!case.touch_xmm) try t.expectEqual(@as(u32, 0), actual.fn_frame_sizes.items[0]);
+    }
+}
+
+test "x86 cold-tail splitting executes hot/cold paths, caches deterministically, and preserves sorted FDEs" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m: ssa.Module = .{};
+    // 0: personality / cold helper
+    var p_b = try ssa.SsaBuilder.init(a, "cold_helper", &.{.u64}, .u64);
+    defer p_b.deinit();
+    p_b.switchToBlock(try p_b.createBlock());
+    try p_b.ret(try p_b.add(try p_b.param(0), try p_b.constU64(100)));
+    var cold_fn = try p_b.finish();
+    cold_fn.attrs.cold = true;
+    const cold_id = try m.addFunction(a, cold_fn);
+    m.personality = cold_id;
+
+    // 1..16: 16 hot callers (>= 16 exercises parallel batch + store!) each with a cold slow/rejoin path
+    //        that calls `cold_helper`, reads rodata, and rejoins the hot return block.
+    const msg_off = try m.addRodata(a, "cold-tail-msg\x00");
+    for (0..16) |k| {
+        var b = try ssa.SsaBuilder.init(a, "hot_with_cold_tail", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const hot_ret = try b.createBlock();
+        const cold_err = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.writeVar(0, entry, try b.add(x, try b.constU64(k + 1)));
+        try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(10)), hot_ret, cold_err);
+        b.switchToBlock(hot_ret);
+        try b.ret(try b.readVar(0, hot_ret));
+        b.switchToBlock(cold_err);
+        const ptr = try b.strPtr(msg_off, 14);
+        const ch = try b.load8(ptr, 0);
+        const res = try b.call(cold_id, .u64, &.{try b.add(x, ch)});
+        try b.writeVar(0, cold_err, res);
+        try b.jump(hot_ret);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    try ssa.validateModule(a, &m);
+
+    // Compare unsplit (`order_functions = false`) vs split (`order_functions = true`) + warm store reuse.
+    const unsplit = try x86.compileStoredWithLayout(a, &m, .native, .{}, null, false);
+    const split_fresh = try x86.compileStoredWithLayout(a, &m, .native, .{}, null, true);
+    try t.expectEqual(@as(u32, 0), unsplit.cold_code_offset);
+    try t.expect(split_fresh.cold_code_offset > 0);
+    try t.expect(split_fresh.cold_code_offset < split_fresh.code_len);
+    // Every hot function's hot prefix shrunk below its unsplit size!
+    for (1..17) |id| {
+        try t.expect(split_fresh.fn_byte_lens.items[id] < unsplit.fn_byte_lens.items[id]);
+    }
+    // `.eh_frame` entries stay strictly sorted by PC and include cold-tail FDEs past `cold_code_offset`.
+    var cold_fdes: usize = 0;
+    for (split_fresh.unwind.entries, 0..) |entry, idx| {
+        if (idx > 0) try t.expect(entry.function >= split_fresh.unwind.entries[idx - 1].function);
+        if (entry.at != null and entry.function >= split_fresh.cold_code_offset) cold_fdes += 1;
+    }
+    try t.expectEqual(@as(usize, 16), cold_fdes);
+
+    // Same `Store` reused across unsplit and split builds must stay isolated and hit on repeat.
+    for ([_]struct { order: bool, hits: usize }{
+        .{ .order = false, .hits = 0 },
+        .{ .order = false, .hits = 17 },
+        .{ .order = true, .hits = 0 },
+        .{ .order = true, .hits = 17 },
+    }) |tc| {
+        var cache = try saved.Store.open(a, t.io, root, .{ .name = "x86-cold-split-store" }, .x86_64_linux, .{}, &m);
+        const got = try x86.compileStoredWithLayout(a, &m, .native, .{}, &cache, tc.order);
+        try t.expectEqual(tc.hits, cache.pack.hits);
+        const want = if (tc.order) split_fresh else unsplit;
+        try t.expectEqualSlices(u8, want.bytes.items, got.bytes.items);
+        try t.expectEqualSlices(u32, want.fn_byte_offsets.items, got.fn_byte_offsets.items);
+        try t.expectEqualSlices(u32, want.fn_byte_lens.items, got.fn_byte_lens.items);
+        try t.expectEqual(want.cold_code_offset, got.cold_code_offset);
+        try t.expectEqualDeep(want.unwind, got.unwind);
+    }
+
+    // Execute both hot fast path and split cold->hot rejoin path via JIT on x86-64 hosts.
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        const jit = @import("../jit.zig");
+        var loaded = try jit.JitArena.load(a, &split_fresh);
+        defer loaded.deinit();
+        const run_f1 = try loaded.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, 1);
+        const run_f16 = try loaded.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, 16);
+        // Hot path (x < 10): returns x + (k + 1)
+        try t.expectEqual(@as(u64, 6), run_f1(5));
+        try t.expectEqual(@as(u64, 21), run_f16(5));
+        // Split cold path (x >= 10): loads 'c' (99) from rodata, calls cold_helper(x + 99) -> x + 199, rejoins hot_ret!
+        try t.expectEqual(@as(u64, 211), run_f1(12));
+        try t.expectEqual(@as(u64, 214), run_f16(15));
+    }
+}
+
+test "x86 native store isolates non-leaf r15 codegen between SFI-free and SFI-bearing modules" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    const build = struct {
+        fn make(a: Allocator, with_sfi: bool) !struct { m: ssa.Module, caller_id: ssa.FnId } {
+            var m: ssa.Module = .{};
+            var helper = try ssa.SsaBuilder.init(a, "helper", &.{.u64}, .u64);
+            defer helper.deinit();
+            helper.switchToBlock(try helper.createBlock());
+            try helper.ret(try helper.add(try helper.param(0), try helper.constU64(1)));
+            const helper_id = try m.addFunction(a, try helper.finish());
+
+            const pts = [6]ssa.IrType{ .u64, .u64, .u64, .u64, .u64, .u64 };
+            var b = try ssa.SsaBuilder.init(a, "caller", &pts, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            var ps: [6]ssa.ValueId = undefined;
+            for (&ps, 0..) |*p, k| p.* = try b.param(@intCast(k));
+            const fp = try b.fnPtr(helper_id);
+            var live: [10]ssa.ValueId = undefined;
+            for (0..5) |k| {
+                live[k] = try b.add(ps[k], try b.constU64(k + 5));
+                live[k + 5] = try b.bitXor(ps[k + 1], try b.constU64((k + 1) * 17));
+            }
+            var acc = try b.callIndirect(fp, .u64, &.{live[0]});
+            for (live) |v| acc = try b.add(acc, v);
+            for (live) |v| acc = try b.bitXor(acc, v);
+            try b.ret(acc);
+            const caller_id = try m.addFunction(a, try b.finish());
+
+            if (with_sfi) {
+                var sib = try ssa.SsaBuilder.init(a, "sfi_sib", &.{.u64}, .u64);
+                defer sib.deinit();
+                sib.switchToBlock(try sib.createBlock());
+                try sib.ret(try sib.sfiLoad64(try sib.param(0)));
+                _ = try m.addFunction(a, try sib.finish());
+            }
+            return .{ .m = m, .caller_id = caller_id };
+        }
+
+        fn writesR15(bytes: []const u8) bool {
+            const dec = decode.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                if (s.rd == 15 or s.rd2 == 15) return true;
+                pos = s.next;
+            }
+            return false;
+        }
+    };
+
+    for ([_]struct { with_sfi: bool, hits: usize, want_r15: bool }{
+        .{ .with_sfi = false, .hits = 0, .want_r15 = true },
+        .{ .with_sfi = false, .hits = 2, .want_r15 = true },
+        .{ .with_sfi = true, .hits = 0, .want_r15 = false },
+        .{ .with_sfi = true, .hits = 3, .want_r15 = false },
+    }) |tc| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const built = try build.make(a, tc.with_sfi);
+        var cache = try saved.Store.open(
+            a,
+            t.io,
+            root,
+            .{ .name = "x86-r15-sfi-isolation" },
+            .x86_64_linux,
+            .{},
+            &built.m,
+        );
+        const got = try x86.compileStored(a, &built.m, .native, .{}, &cache);
+        try t.expectEqual(tc.hits, cache.pack.hits);
+        try t.expectEqual(tc.want_r15, build.writesR15(got.functionBytes(built.caller_id)));
     }
 }

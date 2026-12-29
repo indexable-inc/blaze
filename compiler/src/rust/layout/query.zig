@@ -21,7 +21,7 @@ pub fn length(types: ty.Types, term: ty.Const) !u64 {
 }
 
 /// What the fields of a coroutine are; see `flow/graph.zig`. The first is its state.
-pub const Frame = struct { fields: []const ty.Ty, states: u32 };
+pub const Frame = struct { fields: []const ty.Ty, states: u32, conflicts: []const u8 = &.{} };
 pub const Normalizer = struct {
     context: *anyopaque,
     run: *const fn (*anyopaque, ty.Term) anyerror!ty.Term,
@@ -165,7 +165,10 @@ pub fn Cache(comptime Q: type) type {
                             field.uninhabited = false;
                         }
                     }
-                    var out = try layout.record(scratch, fields, .{});
+                    var out = if (kind == .coroutine)
+                        try layout.coroutine(scratch, fields, frame_info.conflicts)
+                    else
+                        try layout.record(scratch, fields, .{});
                     if (kind == .coroutine) {
                         out.niche = .{
                             .offset = out.offsets[0],

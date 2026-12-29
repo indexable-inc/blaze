@@ -134,7 +134,10 @@ pub const Program = struct {
         const db = root.db;
         const lower = front.base.?;
         const own = db.crates.unkept[lower.crates.unkept.len..];
-        if (root.files.len != compared.files.count()) return error.NotSpliced;
+        var input_files: usize = 0;
+        var compared_it = compared.files.valueIterator();
+        while (compared_it.next()) |row| input_files += @intFromBool(!row.kind.isOutput());
+        if (root.files.len != input_files) return error.NotSpliced;
         var texts: std.StringHashMapUnmanaged(S) = .empty;
         var witness: files.Witness = .{ .a = a, .io = reader.io };
         var again = reader;
@@ -294,8 +297,10 @@ pub const Program = struct {
         const fresh = try a.create(session.Database);
         fresh.* = try front.queries(@intCast(lanes));
         fresh.index = db.index;
-        // They come from terms.
-        for (fresh.index.shapes) |*shape| shape.store(0, .monotonic);
+        // They come from terms. Allocate a fresh array so the live database's cached shapes stay intact.
+        const shapes = try a.alloc(@TypeOf(db.index.shapes[0]), db.index.shapes.len);
+        @memset(shapes, .init(0));
+        fresh.index.shapes = shapes;
         fresh.indexed = true;
         // So that a new method does not copy all.
         fresh.index.ranges = try db.index.ranges.clone(a);
@@ -1539,4 +1544,120 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes
     // ten to twenty times the instructions of a release, where it is 40,000, and the most beside other work.
     try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
+}
+
+test "rust.reuse built settled record splices via ProgramImage and matches fresh Facts for Kept" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const lib_v1 = "pub fn a(x: i32) -> i32 { let f = |y: i32| y + 1; f(x) }\npub fn b(x: i32) -> i32 { x + 2 }";
+    // Remove closure from `a` (creates `gone` def) and add a closure in `b` (creates `added` def).
+    const lib_v2 = "pub fn a(x: i32) -> i32 { x + 3 }\npub fn b(x: i32) -> i32 { let g = |y: i32| y + 4; g(x) }";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib_v1 });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() { let _ = app::a(1) + app::b(2); }",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/out_bin", .data = "bin" });
+    const out_bin = try fs.path.join(a, &.{ rig.root, "app", "out_bin" });
+
+    const BuiltRun = struct {
+        fn checkFacts(m: A, r: Rig, db: *session.Database, own: *const verdicts.Own) !void {
+            try t.expect(own.past != null);
+            try t.expect(own.past.?.facts != null);
+            const fresh = try @import("../rust/facts.zig").Facts.read(m, t.allocator, db, .{ .pool = r.pool });
+            const edited_facts = own.past.?.facts.?;
+            try t.expectEqualSlices(u128, fresh.names, edited_facts.names);
+            try t.expectEqualSlices(u128, fresh.digests, edited_facts.digests);
+            try t.expectEqual(r.lanes, own.past.?.lanes.len);
+        }
+
+        fn go(r: Rig, bin_path: S, verify_facts: bool) !?usize {
+            var held = heap.ArenaAllocator.init(t.allocator);
+            defer held.deinit();
+            const m = held.allocator();
+            const dir = try fs.path.join(m, &.{ r.root, "core" });
+            const place: Place = try .of(m, t.io, try fs.path.join(m, &.{ r.root, "home" }), dir, .own, "");
+            var l: Library = try .on(m, m, place, Rig.Maker{ .dir = dir }, r.lanes);
+            defer l.close();
+            var cache: Rig.graph.Cache = .{
+                .until = null,
+                .a = m,
+                .io = t.io,
+                .src_dir = try fs.path.join(m, &.{ r.root, "src" }),
+                .index_dir = r.root,
+            };
+            const app = try fs.path.join(m, &.{ r.root, "app" });
+            var options: Rig.project.Options = .{
+                .dir = app,
+                .goal = .targets,
+                .backing = t.allocator,
+                .pool = r.pool,
+                .kept = .{ .library = &l, .published = cache.src_dir },
+            };
+            const ready: Rig.project.Ready = try .of(m, &cache, null, options);
+            var witness: files.Witness = .{ .a = m, .io = t.io };
+            var record: Settled = .of(t.io, r.root, @splat(0), @splat(0), &ready, app, null, "build-test");
+            const compared: ?Settled.Compared = switch (try record.holds(m, r.root, ready.reader(t.io), .{
+                .pool = r.pool,
+            })) {
+                .no, .yes => null,
+                .edited => |x| x,
+            };
+            var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
+            defer program.close();
+            options.program = &program;
+            var p = try ready.open(m, &l, t.io, options, &witness);
+            defer p.release();
+            const db = program.db orelse blk: {
+                const db = try m.create(session.Database);
+                db.* = try p.front.queries(r.lanes);
+                break :blk db;
+            };
+            const at: verdicts.At = .{
+                .home = r.root,
+                .base = place.key,
+                .contents = if (l.dependencies) |d| d.contents else &.{},
+            };
+            const report = try verdicts.judge(
+                m,
+                t.allocator,
+                t.io,
+                db,
+                try p.crates(m),
+                &p.plan,
+                at,
+                &program.own,
+                .{ .pool = r.pool },
+                .graph,
+                null,
+                null,
+            );
+            try t.expectEqual(0, report.status());
+            try t.expect(program.own.place != null);
+            if (verify_facts) try checkFacts(m, r, db, &program.own);
+            var front = p.front;
+            try program.keep(m, t.allocator, &l, &front, db, &report, r.lanes);
+            try record.keep(m, l.uses, &witness, try p.made(m), .{ .made = &.{bin_path} });
+            _ = try l.keep(t.allocator);
+            return if (program.own.edit) |e| e.edited.len else null;
+        }
+    };
+
+    // Run 1 warms Library image, Run 2 (distinct source) writes ProgramImage + built Settled record,
+    // Run 3 splices the edit removing a closure from `a` and adding a closure in `b`.
+    try t.expectEqual(@as(?usize, null), try BuiltRun.go(rig, out_bin, false));
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/lib.rs",
+        .data = "pub fn a(x: i32) -> i32 { let f = |y: i32| y + 10; f(x) }\npub fn b(x: i32) -> i32 { x + 2 }",
+    });
+    try t.expectEqual(@as(?usize, null), try BuiltRun.go(rig, out_bin, false));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib_v2 });
+    try t.expectEqual(@as(?usize, 2), try BuiltRun.go(rig, out_bin, true));
 }

@@ -944,14 +944,14 @@ fn analyze(f: *const ssa.Function, module: *const ssa.Module, facts: ssa.CalleeF
                 // Division can trap even though it neither unwinds nor touches memory.
                 .udiv, .sdiv, .urem => out.removable = false,
                 // Removable would let a call of it run before the test that the processor has the instruction.
-                .encoded => out.removable = false,
+                .encoded, .vfma => out.removable = false,
                 .call_indirect => {
                     if (f.unwinds(idx)) return unknown;
                     // Blaze guarantees canonical C-library semantics for `derived.library` (see `derived.zig` & `cfg.zig`).
                     const kind = derived.library(module, f, idx) orelse return unknown;
                     out.pure = false;
                     out.removable = false;
-                    if (kind == .memcmp) continue;
+                    if (kind.isReadOnly()) continue;
                     const cargs = f.callArgsOf(idx);
                     const place: Origin = if (cargs.len >= 1) ptrOrigin(f, cargs[0]) else .{ .of = .other };
                     switch (place.of) {
@@ -1207,6 +1207,7 @@ const Graph = struct {
             .sdiv,
             .urem,
             .encoded,
+            .vfma,
             .memchr,
             .peek128,
             .sfi_load8,
@@ -1321,6 +1322,8 @@ test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/me
     const a = arena.allocator();
     var m: ssa.Module = .{};
     const s_memcmp = try m.internExternSym(a, "memcmp");
+    const s_bcmp = try m.internExternSym(a, "bcmp");
+    const s_strlen = try m.internExternSym(a, "strlen");
     const s_memcpy = try m.internExternSym(a, "memcpy");
     const s_memset = try m.internExternSym(a, "memset");
     const s_unknown = try m.internExternSym(a, "custom_fn");
@@ -1329,7 +1332,9 @@ test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/me
     // 2: memcpy into arg0 + 8 (len 16) -> !readonly + nounwind + writes_only_arg0 + [8, 24)
     // 3: memset into arg1 -> !readonly + nounwind + !writes_only_arg0
     // 4: unknown extern call_indirect -> unknown
-    for (0..5) |k| {
+    // 5: bcmp -> readonly + nounwind + writes_only_arg0
+    // 6: strlen -> readonly + nounwind + writes_only_arg0
+    for (0..7) |k| {
         var b = try ssa.SsaBuilder.init(a, "lib", &.{ .ptr, .ptr, .u64 }, .u64);
         b.switchToBlock(try b.createBlock());
         const p0 = try b.param(0);
@@ -1345,7 +1350,9 @@ test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/me
                 &.{ try b.add(p0, try b.constU64(8)), p1, try b.constU64(16) },
             ),
             3 => try b.callIndirect(try b.externAddr(s_memset), .u64, &.{ p1, try b.constU64(0), try b.constU64(16) }),
-            else => try b.callIndirect(try b.externAddr(s_unknown), .u64, &.{ p0, p1, n }),
+            4 => try b.callIndirect(try b.externAddr(s_unknown), .u64, &.{ p0, p1, n }),
+            5 => try b.callIndirect(try b.externAddr(s_bcmp), .u64, &.{ p0, p1, n }),
+            else => try b.callIndirect(try b.externAddr(s_strlen), .u64, &.{p0}),
         };
         try b.ret(res);
         try m.functions.append(a, try b.finish());
@@ -1357,6 +1364,8 @@ test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/me
     try t.expectEqual([2]u8{ 8, 24 }, [2]u8{ facts[2].written_first, facts[2].written_end });
     try t.expect(!facts[3].readonly and facts[3].nounwind and !facts[3].writes_only_arg0);
     try t.expect(!facts[4].readonly and !facts[4].nounwind and !facts[4].writes_only_arg0);
+    try t.expect(facts[5].readonly and facts[5].nounwind and facts[5].writes_only_arg0);
+    try t.expect(facts[6].readonly and facts[6].nounwind and facts[6].writes_only_arg0);
 
     // Boundary lengths on C-library arg0 writes: 0, 247 (8+247=255), 248 (overflows 255), maxInt(u64) (no u64
     // overflow).
