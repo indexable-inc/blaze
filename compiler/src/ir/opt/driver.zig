@@ -484,13 +484,12 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
             ) != null;
             if (forgot or trusted or gathered or divides or pipeline.hasBorrows(f)) self.changes[i] = true;
-            if (self.vectors and
-                !self.changes[i] and
-                !self.short_copy_cand[i] and
+            const has_wide = self.vectors and
                 (@import("loop_lanes.zig").candidate(f) or
                     @import("loop_unroll.zig").candidate(f) or
-                    @import("slp.zig").candidate(f)))
-            {
+                    @import("slp.zig").candidate(f));
+            const has_diamond = runs(.diamonds) and @import("fast_math.zig").hasCheapDiamond(f);
+            if (!self.changes[i] and !self.short_copy_cand[i] and (has_wide or has_diamond)) {
                 self.changes[i] = true;
                 self.settled[i] = true;
             }

@@ -729,6 +729,185 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             };
         }
 
+        fn requiredBits(upper_bound: u64) u64 {
+            return if (upper_bound == 0) 0 else @as(u64, math.maxInt(u64)) >> @intCast(@clz(upper_bound));
+        }
+
+        fn isWordType(self: *const Self, id: ValueId) bool {
+            const ty = self.at(id).ty;
+            return ty == .u64 or ty == .i1;
+        }
+
+        fn condImpliesMaskedEqual(self: *const Self, cmp: Inst, x: ValueId, mask: u64, want_true: bool) bool {
+            if (!cmp.op.isCompare()) return false;
+            if (cmp.lhs >= self.canonical.len or cmp.rhs >= self.canonical.len) return false;
+            const cl = self.canonical[cmp.lhs];
+            const cr = self.canonical[cmp.rhs];
+            if (self.at(cl).ty != .u64 or self.at(cr).ty != .u64) return false;
+            switch (cmp.op) {
+                .cmp_ult => {
+                    if (want_true and cl == x and self.is_const.get(cr)) {
+                        const c = self.const_val[cr];
+                        if (c == 0) return true;
+                        const req = requiredBits(c - 1);
+                        return (mask & req) == req;
+                    }
+                    if (!want_true and cr == x and self.is_const.get(cl)) {
+                        const req = requiredBits(self.const_val[cl]);
+                        return (mask & req) == req;
+                    }
+                    return false;
+                },
+                .cmp_ule => {
+                    if (want_true and cl == x and self.is_const.get(cr)) {
+                        const req = requiredBits(self.const_val[cr]);
+                        return (mask & req) == req;
+                    }
+                    if (!want_true and cr == x and self.is_const.get(cl)) {
+                        const c = self.const_val[cl];
+                        if (c == 0) return true;
+                        const req = requiredBits(c - 1);
+                        return (mask & req) == req;
+                    }
+                    return false;
+                },
+                .cmp_eq, .cmp_ne => {
+                    if ((cmp.op == .cmp_eq) != want_true) return false;
+                    if (cl == x and self.is_const.get(cr)) {
+                        const c = self.const_val[cr];
+                        return (c & mask) == c;
+                    }
+                    if (cr == x and self.is_const.get(cl)) {
+                        const c = self.const_val[cl];
+                        return (c & mask) == c;
+                    }
+                    const tested = if (self.is_const.get(cr) and self.const_val[cr] == 0)
+                        cl
+                    else if (self.is_const.get(cl) and self.const_val[cl] == 0)
+                        cr
+                    else
+                        return false;
+                    const t_inst = self.at(tested);
+                    if (t_inst.op != .bit_and or t_inst.ty != .u64) return false;
+                    const tl = self.canonical[t_inst.lhs];
+                    const tr = self.canonical[t_inst.rhs];
+                    const test_mask: u64 = if (tl == x and self.is_const.get(tr))
+                        self.const_val[tr]
+                    else if (tr == x and self.is_const.get(tl))
+                        self.const_val[tl]
+                    else
+                        return false;
+                    return (mask | test_mask) == math.maxInt(u64);
+                },
+                else => return false,
+            }
+        }
+
+        /// Folds `select(cond, x, x & mask)` (and swapped arms) to `x & mask` whenever taking the
+        /// unmasked `x` arm implies every bit cleared by `mask` is already zero in `x`.
+        fn foldSelectMask(self: *const Self, cond: ValueId, yes: ValueId, no: ValueId) ?ValueId {
+            const c_id = self.canonical[cond];
+            const cmp = self.at(c_id);
+            if (!cmp.op.isCompare()) return null;
+            for ([_]struct { unmasked: ValueId, masked: ValueId, want_true: bool }{
+                .{ .unmasked = yes, .masked = no, .want_true = true },
+                .{ .unmasked = no, .masked = yes, .want_true = false },
+            }) |pair| {
+                const m_inst = self.at(pair.masked);
+                if (m_inst.op != .bit_and or m_inst.ty != .u64) continue;
+                const x = self.canonical[pair.unmasked];
+                if (self.at(x).ty != .u64) continue;
+                const ml = self.canonical[m_inst.lhs];
+                const mr = self.canonical[m_inst.rhs];
+                const mask: u64 = if (ml == x and self.is_const.get(mr))
+                    self.const_val[mr]
+                else if (mr == x and self.is_const.get(ml))
+                    self.const_val[ml]
+                else
+                    continue;
+                if (self.condImpliesMaskedEqual(cmp, x, mask, pair.want_true)) return pair.masked;
+            }
+            return null;
+        }
+
+        const FactoredSelect = struct {
+            op: Op,
+            common: ValueId,
+            other_yes: ValueId,
+            other_no: ValueId,
+            common_on_lhs: bool,
+        };
+
+        /// Recognizes `select(c, op(x, a), op(x, b))` for pure total integer binary ops so `op` can be
+        /// factored outside the select, reducing instruction count and exposing mask folds / reductions.
+        fn selectCommonOp(self: *const Self, yes: ValueId, no: ValueId) ?FactoredSelect {
+            const y_inst = self.at(yes);
+            const n_inst = self.at(no);
+            if (y_inst.op != n_inst.op or y_inst.ty != .u64 or n_inst.ty != .u64) return null;
+            switch (y_inst.op) {
+                .add, .sub, .bit_and, .bit_or, .bit_xor => {},
+                else => return null,
+            }
+            const yl = self.canonical[y_inst.lhs];
+            const yr = self.canonical[y_inst.rhs];
+            const nl = self.canonical[n_inst.lhs];
+            const nr = self.canonical[n_inst.rhs];
+            if (!self.isWordType(yl) or !self.isWordType(yr) or !self.isWordType(nl) or !self.isWordType(nr)) {
+                return null;
+            }
+            if (y_inst.op == .sub) {
+                if (yl == nl) {
+                    return .{ .op = .sub, .common = yl, .other_yes = yr, .other_no = nr, .common_on_lhs = true };
+                }
+                if (yr == nr) {
+                    return .{ .op = .sub, .common = yr, .other_yes = yl, .other_no = nl, .common_on_lhs = false };
+                }
+                return null;
+            }
+            if (yl == nl) {
+                return .{ .op = y_inst.op, .common = yl, .other_yes = yr, .other_no = nr, .common_on_lhs = true };
+            }
+            if (yl == nr) {
+                return .{ .op = y_inst.op, .common = yl, .other_yes = yr, .other_no = nl, .common_on_lhs = true };
+            }
+            if (yr == nl) {
+                return .{ .op = y_inst.op, .common = yr, .other_yes = yl, .other_no = nr, .common_on_lhs = true };
+            }
+            if (yr == nr) {
+                return .{ .op = y_inst.op, .common = yr, .other_yes = yl, .other_no = nl, .common_on_lhs = true };
+            }
+            return null;
+        }
+
+        fn beforeSelect(
+            self: *const Self,
+            i: ValueId,
+            ty: IrType,
+            cond: ValueId,
+            yes: ValueId,
+            no: ValueId,
+        ) Allocator.Error!?ValueId {
+            const key: GvnKey = .{
+                .op = @backingInt(Op.select),
+                .ty = @backingInt(ty),
+                .lhs = cond,
+                .rhs = yes,
+                .aux = no,
+            };
+            const existing = gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, key);
+            if (existing != NONE) return existing;
+            if (self.added.items.len >= self.gvn.slots.len / 2) return null;
+            const id = self.room() orelse return null;
+            try self.added.append(self.scratch, .{
+                .inst = .{ .op = .select, .ty = ty, .lhs = cond, .rhs = yes, .aux = no },
+                .before = i,
+            });
+            try gvnInsert(self.gvn.slots, self.gvn.slots.len - 1, self.gvn.undo, self.scratch, key, id);
+            const known = self.facts();
+            if (rules.isBool(&known, .select, yes, no)) self.gvn.is_bool.set(id);
+            return id;
+        }
+
         /// Select and gep: three operands, of which gep's last is its scale.
         pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) Allocator.Error!void {
             const insts = &self.func.insts;
@@ -809,6 +988,40 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 }
             }
             if (!release) return;
+            if (op == .select and ty == .u64) {
+                if (self.foldSelectMask(a, b, c)) |masked| {
+                    self.stats.folded += 1;
+                    return self.alias(i, masked);
+                }
+                if (self.selectCommonOp(b, c)) |factored| {
+                    const folded_inner: ?ValueId = if (factored.other_yes == factored.other_no)
+                        factored.other_yes
+                    else if (self.foldSelectMask(a, factored.other_yes, factored.other_no)) |masked|
+                        masked
+                    else if (rules.rewrite(&known, .{ .op = .select }, .{
+                        a,
+                        factored.other_yes,
+                        factored.other_no,
+                    })) |r|
+                        switch (r) {
+                            .value => |v| v,
+                            else => null,
+                        }
+                    else
+                        null;
+                    const inner_opt: ?ValueId = folded_inner orelse blk: {
+                        if (try self.useCount(b) > 1 and try self.useCount(c) > 1) break :blk null;
+                        break :blk try self.beforeSelect(i, ty, a, factored.other_yes, factored.other_no);
+                    };
+                    if (inner_opt) |inner| {
+                        const lhs = if (factored.common_on_lhs) factored.common else inner;
+                        const rhs = if (factored.common_on_lhs) inner else factored.common;
+                        insts.set(i, .{ .op = factored.op, .ty = ty, .lhs = lhs, .rhs = rhs });
+                        self.stats.folded += 1;
+                        return self.binary(i, factored.op, ty);
+                    }
+                }
+            }
             if (op != .gep and rules.isBool(&known, op, b, c)) self.gvn.is_bool.set(i);
             if (op == .gep) {
                 try self.internDistributive(i, op, ty, a, b, c);
@@ -3153,5 +3366,179 @@ test "gvn phi distributive negative controls reject unsound matches" {
         try ssa.validateFunc(a, &f, null);
         // Must NOT equate `add(x, ptr(8))` with `add(a, u64(8))`, so `dup ^ pz` stays live.
         try testing.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .bit_xor));
+    }
+}
+
+test "scalar folds redundant masked selects and factors common pure ops out of select" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pass = @import("pass.zig");
+    const corners = [_]u64{ 0, 1, 2, 8, 9, 10, 15, 16, 64, 127, 128, 129, 255, math.maxInt(u64) };
+
+    // 1. Redundant mask select folding: valid bounds fold, tight non-power-of-two counterexamples stay.
+    const MaskCase = struct {
+        cmp_op: Op,
+        c: u64,
+        mask: u64,
+        const_lhs: bool,
+        swap_arms: bool,
+        expect_fold: bool,
+    };
+    const mask_cases = [_]MaskCase{
+        .{ .cmp_op = .cmp_ult, .c = 128, .mask = 0x7f, .const_lhs = false, .swap_arms = false, .expect_fold = true },
+        .{ .cmp_op = .cmp_ult, .c = 128, .mask = 0xff, .const_lhs = false, .swap_arms = false, .expect_fold = true },
+        .{ .cmp_op = .cmp_ult, .c = 128, .mask = 0x3f, .const_lhs = false, .swap_arms = false, .expect_fold = false },
+        .{ .cmp_op = .cmp_ule, .c = 127, .mask = 0x7f, .const_lhs = false, .swap_arms = false, .expect_fold = true },
+        .{ .cmp_op = .cmp_ule, .c = 128, .mask = 0x7f, .const_lhs = false, .swap_arms = false, .expect_fold = false },
+        .{ .cmp_op = .cmp_ult, .c = 10, .mask = 15, .const_lhs = false, .swap_arms = false, .expect_fold = true },
+        .{ .cmp_op = .cmp_ult, .c = 10, .mask = 9, .const_lhs = false, .swap_arms = false, .expect_fold = false },
+        .{ .cmp_op = .cmp_ult, .c = 1, .mask = 0x55, .const_lhs = false, .swap_arms = false, .expect_fold = true },
+        .{ .cmp_op = .cmp_ult, .c = 0, .mask = 0x7f, .const_lhs = false, .swap_arms = false, .expect_fold = true },
+        .{ .cmp_op = .cmp_ule, .c = 128, .mask = 0x7f, .const_lhs = true, .swap_arms = true, .expect_fold = true },
+        .{ .cmp_op = .cmp_ult, .c = 127, .mask = 0x7f, .const_lhs = true, .swap_arms = true, .expect_fold = true },
+        .{ .cmp_op = .cmp_ult, .c = 128, .mask = 0x7f, .const_lhs = false, .swap_arms = true, .expect_fold = false },
+        .{ .cmp_op = .cmp_eq, .c = 10, .mask = 0b1010, .const_lhs = false, .swap_arms = false, .expect_fold = true },
+        .{ .cmp_op = .cmp_eq, .c = 10, .mask = 0b1000, .const_lhs = false, .swap_arms = false, .expect_fold = false },
+    };
+    for (mask_cases) |tc| {
+        var b = try ssa.SsaBuilder.init(a, "sel_mask", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const cv = try b.constU64(tc.c);
+        const cmp = if (tc.const_lhs) try b.cmp(tc.cmp_op, cv, x) else try b.cmp(tc.cmp_op, x, cv);
+        const masked = try b.bitAnd(x, try b.constU64(tc.mask));
+        const res = if (tc.swap_arms)
+            try b.select(.u64, cmp, masked, x)
+        else
+            try b.select(.u64, cmp, x, masked);
+        try b.ret(res);
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try pass.optimizePass(.release, a, f, a, &.{}, false, null);
+        try ssa.validateFunc(a, f, null);
+        errdefer std.debug.print("mask case failed: {any} ops={any}\n", .{ tc, f.insts.items(.op) });
+        try testing.expectEqual(tc.expect_fold, mem.countScalar(Op, f.insts.items(.op), .select) == 0);
+        for (corners) |vx| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            try testing.expectEqual(
+                try (try vm.call(orig_id, &.{.{ .word = vx }})).bits(),
+                try (try vm.call(opt_id, &.{.{ .word = vx }})).bits(),
+            );
+        }
+    }
+
+    // 2. Common-op factoring: `select(c, op(x, a), op(x, b)) -> op(x, select(c, a, b))` and sub operand order.
+    const ops_to_test = [_]Op{ .add, .sub, .bit_and, .bit_or, .bit_xor };
+    for (ops_to_test) |op| {
+        for ([_]bool{ false, true }) |extra_uses| {
+            var b = try ssa.SsaBuilder.init(a, "factor_sel", &.{ .u64, .u64, .u64, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const cond = try b.param(0);
+            const common = try b.param(1);
+            const lhs_v = try b.param(2);
+            const rhs_v = try b.param(3);
+            const left_op = try b.binop(op, .u64, common, lhs_v);
+            const right_op = if (op == .sub)
+                try b.binop(op, .u64, common, rhs_v)
+            else
+                try b.binop(op, .u64, rhs_v, common);
+            const sel = try b.select(.u64, cond, left_op, right_op);
+            try b.ret(if (extra_uses) try b.mul(sel, try b.mul(left_op, right_op)) else sel);
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            const orig_id = try m.addFunction(a, try b.finish());
+            const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+            const f = &m.functions.items[opt_id];
+            _ = try pass.optimizePass(.release, a, f, a, &.{}, false, null);
+            try ssa.validateFunc(a, f, null);
+            // Single-use arms factor to 1 `op`; both arms live elsewhere must stay at 2 `op`s.
+            try testing.expectEqual(@as(usize, if (extra_uses) 2 else 1), mem.countScalar(Op, f.insts.items(.op), op));
+            for ([_][4]u64{ .{ 0, 100, 7, 19 }, .{ 1, 100, 7, 19 }, .{ 1, 0, 1, 2 } }) |args_w| {
+                var vm = ssa.Interp.init(a, &m, .{});
+                const args = [_]ssa.Interp.Value{
+                    .{ .word = args_w[0] },
+                    .{ .word = args_w[1] },
+                    .{ .word = args_w[2] },
+                    .{ .word = args_w[3] },
+                };
+                try testing.expectEqual(
+                    try (try vm.call(orig_id, &args)).bits(),
+                    try (try vm.call(opt_id, &args)).bits(),
+                );
+            }
+        }
+    }
+
+    // 3. Non-commutative `sub(x, a)` vs `sub(b, x)` must NOT factor, while `sub(a, x)` vs `sub(b, x)` DOES.
+    for ([_]bool{ false, true }) |matching_rhs| {
+        var b = try ssa.SsaBuilder.init(a, "sub_order", &.{ .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const cond = try b.param(0);
+        const x = try b.param(1);
+        const av = try b.param(2);
+        const bv = try b.param(3);
+        const l = if (matching_rhs) try b.sub(av, x) else try b.sub(x, av);
+        const r = try b.sub(bv, x);
+        try b.ret(try b.select(.u64, cond, l, r));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try pass.optimizePass(.release, a, f, a, &.{}, false, null);
+        try ssa.validateFunc(a, f, null);
+        try testing.expectEqual(@as(usize, if (matching_rhs) 1 else 2), mem.countScalar(Op, f.insts.items(.op), .sub));
+        for ([_][4]u64{ .{ 0, 10, 30, 5 }, .{ 1, 10, 30, 5 } }) |args_w| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const args = [_]ssa.Interp.Value{
+                .{ .word = args_w[0] },
+                .{ .word = args_w[1] },
+                .{ .word = args_w[2] },
+                .{ .word = args_w[3] },
+            };
+            try testing.expectEqual(
+                try (try vm.call(orig_id, &args)).bits(),
+                try (try vm.call(opt_id, &args)).bits(),
+            );
+        }
+    }
+
+    // 4. Combined factoring + mask fold: `select(b < 128, acc + b, acc + (b & 0x7f))` -> `acc + (b & 0x7f)`.
+    {
+        var b = try ssa.SsaBuilder.init(a, "combined_mask", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const acc = try b.param(0);
+        const x = try b.param(1);
+        const cmp = try b.cmp(.cmp_ult, x, try b.constU64(128));
+        const l = try b.add(acc, x);
+        const masked = try b.bitAnd(x, try b.constU64(0x7f));
+        const r = try b.add(acc, masked);
+        try b.ret(try b.select(.u64, cmp, l, r));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try pass.optimizePass(.release, a, f, a, &.{}, false, null);
+        try ssa.validateFunc(a, f, null);
+        try testing.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .select));
+        try testing.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .add));
+        try testing.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .bit_and));
+        for (corners) |vx| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const args = [_]ssa.Interp.Value{ .{ .word = 42 }, .{ .word = vx } };
+            try testing.expectEqual(
+                try (try vm.call(orig_id, &args)).bits(),
+                try (try vm.call(opt_id, &args)).bits(),
+            );
+        }
     }
 }

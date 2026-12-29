@@ -372,6 +372,7 @@ const Walk = struct {
         const x = f.insts.get(id);
         if (x.op == .select) {
             if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
+            if (try w.maskedSelect(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
             if (try w.nested(id, x)) return;
         }
         if (x.op == .const_u64 or x.op == .phi or !x.op.isPureValue() or x.ty != .u64 and x.ty != .i1) return;
@@ -533,6 +534,31 @@ const Walk = struct {
         return null;
     }
 
+    /// `cond ? v : (v & mask)` (and swapped) is `v & mask` whenever `cond` taking the `v` arm
+    /// implies every bit cleared by `mask` is already zero in `v`.
+    fn maskedSelect(w: *Walk, x: ssa.Inst) !?Id {
+        if (x.ty != .u64) return null;
+        const f = w.f;
+        for ([_]bool{ true, false }) |truth| {
+            const unmasked_raw = if (truth) x.rhs else x.aux;
+            const masked_raw = if (truth) x.aux else x.rhs;
+            if (unmasked_raw >= f.insts.len or masked_raw >= f.insts.len) continue;
+            const m_inst = f.insts.get(masked_raw);
+            if (m_inst.op != .bit_and or m_inst.ty != .u64) continue;
+            const v = w.arm(unmasked_raw);
+            if (v >= f.insts.len or f.insts.items(.ty)[v] != .u64) continue;
+            const ml = w.arm(m_inst.lhs);
+            const mr = w.arm(m_inst.rhs);
+            const mask_id = if (ml == v) mr else if (mr == v) ml else continue;
+            if (mask_id >= f.insts.len or f.insts.items(.ty)[mask_id] != .u64) continue;
+            const case = w.s.suppose();
+            defer w.s.forget(case);
+            try w.s.assume(x.lhs, truth, .operation);
+            if (w.s.of(v).zeros | w.s.of(mask_id).ones == full) return masked_raw;
+        }
+        return null;
+    }
+
     /// An arm counts only where its condition says so, and that may decide a `select` inside it: in `c ? 0 : f(c ? 9 :
     /// p)` the second arm is `f(p)`. `f` is up to three operations with constants, which are written again without it.
     fn nested(w: *Walk, id: Id, x: ssa.Inst) !bool {
@@ -547,6 +573,9 @@ const Walk = struct {
                 if (step.op.operands() != .pair or
                     !step.op.isPureValue() or
                     step.op == .v128 or
+                    step.op == .udiv or
+                    step.op == .sdiv or
+                    step.op == .urem or
                     step.rhs >= ops.len or
                     ops[step.rhs] != .const_u64)
                 {
@@ -650,3 +679,74 @@ const Walk = struct {
         w.edges = true;
     }
 };
+
+test "flow maskedSelect folds byte-width high-bit test and rejects incomplete mask" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { test_mask: u64, expect_fold: bool }{
+        .{ .test_mask = 0x80, .expect_fold = true },
+        .{ .test_mask = 0x40, .expect_fold = false },
+    }) |tc| {
+        var b = try ssa.SsaBuilder.init(a, "byte_mask_sel", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const byte = try b.load8(try b.param(0), 0);
+        const zero = try b.constU64(0);
+        const cond = try b.cmp(.cmp_eq, try b.bitAnd(byte, try b.constU64(tc.test_mask)), zero);
+        const masked = try b.bitAnd(byte, try b.constU64(0x7f));
+        try b.ret(try b.select(.u64, cond, byte, masked));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try run(a, f, a, false);
+        _ = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(tc.expect_fold, std.mem.countScalar(ssa.Op, f.insts.items(.op), .select) == 0);
+        for ([_]u8{ 0, 1, 0x3f, 0x40, 0x7f, 0x80, 0xc0, 0xff }) |bv| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const ptr_val: ssa.Interp.Value = .{ .slot = try vm.allocate(1, 8) };
+            try vm.store(ptr_val, 0, 1, .{ .word = bv });
+            try t.expectEqual(
+                try (try vm.call(orig_id, &.{ptr_val})).bits(),
+                try (try vm.call(opt_id, &.{ptr_val})).bits(),
+            );
+        }
+    }
+}
+
+test "flow nested does not speculatively replay trapping sdiv after select factoring" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "guarded_sdiv", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const base = try b.param(1);
+    const alt = try b.param(2);
+    const int_min: u64 = @as(u64, 1) << 63;
+    const safe = try b.cmp(.cmp_ne, x, try b.constU64(int_min));
+    const safe_x = try b.select(.u64, safe, x, try b.constU64(0));
+    const q = try b.sdiv(safe_x, try b.constU64(full));
+    try b.ret(try b.select(.u64, safe, try b.add(base, q), try b.add(base, alt)));
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const orig_id = try m.addFunction(a, try b.finish());
+    const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+    const f = &m.functions.items[opt_id];
+    _ = try @import("pipeline.zig").optimizeFunc(a, f);
+    try ssa.validateFunc(a, f, null);
+    for ([_]u64{ int_min, 0, 1, 42, full }) |vx| {
+        var vm = ssa.Interp.init(a, &m, .{});
+        const args = [_]ssa.Interp.Value{ .{ .word = vx }, .{ .word = 10 }, .{ .word = 7 } };
+        try t.expectEqual(
+            try (try vm.call(orig_id, &args)).bits(),
+            try (try vm.call(opt_id, &args)).bits(),
+        );
+    }
+}
