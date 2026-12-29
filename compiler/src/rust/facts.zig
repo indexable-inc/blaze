@@ -234,7 +234,7 @@ pub const Facts = struct {
         }
         for (f.db.crates.unkept[d.crate].metadata.items[d.index].names(), 1..) |named, i| {
             if (named) |s| {
-                out.word(@intCast(i));
+                out.word(i);
                 out.bytes(f.db.symbols.get(s));
             }
         }

@@ -173,7 +173,7 @@ fn apart(comptime T: type, comptime name: Str) bool {
 }
 
 comptime {
-    for (.{ Settings, Unkeyed }) |T| for (T.elsewhere) |name| if (!@hasField(T, name))
+    for (.{ Settings, Unkeyed }) |T| for (T.elsewhere ++ T.unsaved) |name| if (!@hasField(T, name))
         @compileError("no such option: " ++ name);
     for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(Unkeyed, name))
         @compileError("an option is in the key of a body or it is not: " ++ name);

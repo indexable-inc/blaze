@@ -1,0 +1,479 @@
+//! What a stored verdict depends on: whole crates, checked after a script, a macro or an edit gave them something else.
+const std = @import("std");
+const session = @import("../rust/session.zig");
+const check = @import("../rust/check.zig");
+const names = @import("../rust/names/crate.zig");
+const ids = @import("../rust/ids.zig");
+const Tokens = @import("../rust/syntax/tokens.zig").Tokens;
+const Unit = @import("../rust/package/mod.zig").Unit;
+const verdicts = @import("verdicts.zig");
+const At = verdicts.At;
+const Key = verdicts.Key;
+const Own = verdicts.Own;
+const content = verdicts.content;
+const A = std.mem.Allocator;
+const Blake3 = std.crypto.hash.Blake3;
+const debug = std.debug;
+const fs = std.fs;
+const heap = std.heap;
+const mem = std.mem;
+const meta = std.meta;
+
+/// A library, a build script, and the library as unit 1 of a plan where that script is unit 0.
+const library: Unit = .{
+    .package = .{ .dir = "dep", .name = "dep", .version = "1.0.0" },
+    .target = .{ .kind = .lib, .name = "dep", .path = "lib.rs" },
+    .crate_name = "dep",
+    .root = "dep",
+    .edition = .rust2021,
+    .features = &.{},
+    .cfgs = &.{},
+    .env = &.{},
+    .run_env = &.{},
+    .dependencies = &.{},
+    .build_script = null,
+    .host = false,
+    .harness = false,
+};
+const script_unit: Unit = unit: {
+    var unit = library;
+    unit.target = .{ .kind = .build, .name = "build", .path = "build.rs" };
+    unit.crate_name = "build";
+    unit.root = "build";
+    unit.host = true;
+    break :unit unit;
+};
+const built_by_script: Unit = unit: {
+    var unit = library;
+    unit.build_script = 0;
+    break :unit unit;
+};
+
+/// What `judge` says of the crates that `plan` was made for.
+const Judged = struct {
+    keys: []const Key,
+    status: u8,
+    own: Own,
+    /// Bodies that no stored answer was found for.
+    checked: usize = 0,
+
+    fn of(a: A, at: At, plan: *session.Plan, read: anytype) !Judged {
+        const t = std.testing;
+        var front = try session.Session.init(a, &.{});
+        var roots: std.ArrayList(check.Root) = .empty;
+        while (try plan.next(&front, read)) |c| {
+            // An error of the expansion is in the key as it is, so it would hide what a test is about.
+            for (c.faults()) |f| debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
+            try t.expectEqual(0, c.faults().len);
+            try roots.append(a, .{ .crate = c });
+        }
+        var db = try front.queries(1);
+        const all = try verdicts.keys(a, plan, at, .{});
+        var own: Own = .{};
+        const report = try verdicts.judge(
+            a,
+            t.allocator,
+            t.io,
+            &db,
+            roots.items,
+            plan,
+            at,
+            &own,
+            .{},
+            .flow,
+            null,
+            null,
+        );
+        var j: Judged = .{ .keys = all, .status = report.status(), .own = own };
+        if (own.past) |past| {
+            for (past.bodies) |d| {
+                if (db.crates.unkept[d.crate].column(d, .parent) != ids.Def.none) j.checked += 1;
+            }
+        }
+        return j;
+    }
+};
+
+test "rust.reuse a script that prints something else still finds what the last check left" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        const below = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+            \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+            \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+            \\pub fn hash() -> &'static str { env!("HASH") } pub fn uses() -> &'static str { hash() } pub fn apart() -> i32 { 1 }
+        ;
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            return if (mem.eql(u8, file, "app")) "pub fn above() -> &'static str { dep::uses() }" else below;
+        }
+    };
+    var app = library;
+    app.crate_name = "app";
+    app.root = "app";
+    app.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
+    const units = [_]Unit{ script_unit, built_by_script, app };
+    const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
+    var last: ?struct { keys: []const session.Key, place: Own.Place } = null;
+    // How many bodies are checked after the script printed this. None the second time: each crate has its verdict.
+    for ([_]struct { []const u8, usize }{
+        .{ "one", 4 },
+        .{ "one", 0 },
+        .{ "two", 1 },
+        .{ "three", 1 },
+        .{ "one", 0 },
+    }, 0..) |case, n| {
+        errdefer debug.print("step {d}\n", .{n});
+        var plan = try session.Plan.init(a, &units, &.{2});
+        var digest: Key = undefined;
+        Blake3.hash(case[0], &digest, .{});
+        plan.scripts = &.{.{
+            .digest = digest,
+            .out_dir = "/out",
+            .ordered = &.{.{ .env = .{ .name = "HASH", .value = case[0] } }},
+            .stdout = "",
+            .stderr = "",
+        }};
+        const plan_keys = try plan.keys(a);
+        const judged: Judged = try .of(a, at, &plan, Fixture.read);
+        try t.expectEqual(0, judged.status);
+        try t.expectEqual(case[1], judged.checked);
+        if (last) |l| {
+            try t.expectEqual(mem.eql(u8, case[0], "one") and n == 1, meta.eql(l.keys[1], plan_keys[1]));
+            try t.expectEqual(l.place, judged.own.place.?);
+        }
+        last = .{ .keys = plan_keys, .place = judged.own.place.? };
+    }
+}
+
+test "rust.reuse a verdict counts only while the build script gives the crate the same" {
+    const t = std.testing;
+    const Directive = @import("../rust/host/directives.zig").Directive;
+    const Given = struct { printed: []const Directive, made: []const u8 = "" };
+    const Fixture = struct {
+        threadlocal var source: []const u8 = "";
+        threadlocal var made: []const u8 = "";
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            return if (mem.endsWith(u8, file, "made.rs")) made else source;
+        }
+
+        /// Checks the crate of `worktree` after its script gave it this.
+        fn run(a: A, at: At, worktree: []const u8, given: Given) !Judged {
+            made = given.made;
+            var units = [_]Unit{ script_unit, built_by_script };
+            for (&units) |*unit| {
+                unit.package.dir = worktree;
+                unit.package.workspace = worktree;
+            }
+            units[1].root = try fs.path.join(a, &.{ worktree, "lib.rs" });
+            var plan = try session.Plan.init(a, &units, &.{1});
+            plan.printed = .{ .dir = worktree, .as = "" };
+            plan.scripts = &.{.{
+                .digest = @splat(0),
+                .out_dir = try fs.path.join(a, &.{ worktree, "out" }),
+                .ordered = given.printed,
+                .stdout = "",
+                .stderr = "",
+            }};
+            return .of(a, at, &plan, read);
+        }
+    };
+    const head = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+        \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! concat {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! include {()=>{}}
+        \\
+    ;
+    const copy = "#[lang=\"copy\"] pub trait Copy {} ";
+    var failed: usize = 0;
+    for ([_]struct { source: []const u8, right: Given, wrong: Given }{
+        .{
+            .source = copy ++ "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn f() -> u8 { 256 }",
+            .right = .{ .printed = &.{.{ .cfg = "relaxed" }} },
+            .wrong = .{ .printed = &.{.{ .cfg = "strict" }} },
+        },
+        .{
+            .source = copy ++ "#[cfg(strict)] pub fn f() -> u8 { true }",
+            .right = .{ .printed = &.{.{ .cfg = "relaxed" }} },
+            .wrong = .{ .printed = &.{.{ .cfg = "strict" }} },
+        },
+        .{
+            .source = copy ++ "#[cfg(level=\"2\")] pub fn f() -> u8 { true }",
+            .right = .{ .printed = &.{.{ .cfg = "level=\"1\"" }} },
+            .wrong = .{ .printed = &.{.{ .cfg = "level=\"2\"" }} },
+        },
+        .{
+            .source = "#[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } " ++
+                "#[lang=env!(\"ONE\")] pub trait One {} #[lang=env!(\"TWO\")] pub trait Two {} " ++
+                "pub struct S; impl One for S {} " ++
+                "pub fn f(x: S) -> (S, S) { (x, x) }",
+            .right = .{ .printed = &.{
+                .{ .env = .{ .name = "ONE", .value = "copy" } },
+                .{ .env = .{ .name = "TWO", .value = "freeze" } },
+            } },
+            .wrong = .{ .printed = &.{
+                .{ .env = .{ .name = "ONE", .value = "freeze" } },
+                .{ .env = .{ .name = "TWO", .value = "copy" } },
+            } },
+        },
+        .{
+            .source = copy ++ "pub fn f() -> u8 { include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")) }",
+            .right = .{ .printed = &.{.{ .cfg = "same" }}, .made = "1" },
+            .wrong = .{ .printed = &.{.{ .cfg = "same" }}, .made = "true" },
+        },
+        .{
+            .source = copy ++ "pub fn f() -> u8 { include!(env!(\"MADE\")) }",
+            .right = .{ .printed = &.{.{ .env = .{ .name = "MADE", .value = "/one/made.rs" } }}, .made = "1" },
+            .wrong = .{ .printed = &.{.{ .env = .{ .name = "MADE", .value = "/two/made.rs" } }}, .made = "true" },
+        },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer debug.print("{s}\n", .{case.source});
+        const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
+        Fixture.source = try mem.concat(a, u8, &.{ head, case.source });
+        var first: ?Key = null;
+        // Another worktree and an unchanged script find the verdict. The other output is judged each time it comes.
+        for ([_]struct { []const u8, Given, u8, bool }{
+            .{ "/tmp/wt-a", case.right, 0, false },
+            .{ "/tmp/wt-a", case.right, 0, true },
+            .{ "/tmp/wt-b", case.right, 0, true },
+            .{ "/tmp/wt-b", case.wrong, 1, false },
+            .{ "/tmp/wt-a", case.wrong, 1, false },
+            .{ "/tmp/wt-b", case.right, 0, true },
+        }, 0..) |step, n| {
+            const worktree, const given, const status, const known = step;
+            const run = try Fixture.run(a, at, worktree, given);
+            const key = run.keys[1];
+            const found = run.own.past == null;
+            const same = mem.eql(u8, &key, &(first orelse key));
+            if (first == null) first = key;
+            if (run.status == status and found == known and same == (status == 0)) continue;
+            debug.print("{s}\nstep {d}: status {d}, known {}, the key of the first {}\n", .{
+                case.source, n, run.status, found, same,
+            });
+            failed += 1;
+        }
+    }
+    try t.expectEqual(0, failed);
+}
+
+test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while isolating CARGO_MANIFEST_DIR" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        threadlocal var source: []const u8 = "";
+
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return source;
+        }
+    };
+    const common = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! file {()=>{}}
+        \\pub fn alpha() -> i32 { 1 }
+        \\pub fn beta() -> i32 { 2 }
+        \\pub fn where_from() -> &'static str { file!() }
+    ;
+    const edited = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! file {()=>{}}
+        \\pub fn alpha() -> i32 { 1 }
+        \\pub fn beta() -> i32 { 3 }
+        \\pub fn where_from() -> &'static str { file!() }
+    ;
+    const with_dir = common ++ "\npub fn manifest() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }";
+    const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(2) };
+
+    const Run = struct {
+        fn go(
+            alloc: A,
+            store_at: At,
+            worktree: []const u8,
+            src: []const u8,
+        ) !Judged {
+            var unit = library;
+            unit.package.dir = worktree;
+            unit.package.workspace = worktree;
+            unit.primary = true;
+            unit.edition = .rust2024;
+            unit.target.path = "src/lib.rs";
+            unit.root = try fs.path.join(alloc, &.{ worktree, "src", "lib.rs" });
+            unit.env = &.{
+                .{ .name = "CARGO_MANIFEST_DIR", .value = worktree },
+                .{ .name = "CARGO_MANIFEST_PATH", .value = try fs.path.join(alloc, &.{ worktree, "Cargo.toml" }) },
+            };
+            var plan = try session.Plan.init(alloc, &.{unit}, &.{0});
+            plan.printed = .{ .dir = worktree, .as = "" };
+            State.source = src;
+            const judged: Judged = try .of(alloc, store_at, &plan, State.read);
+            try t.expectEqual(0, judged.status);
+            return judged;
+        }
+    };
+
+    // Identical crate across two worktrees: WT-A checks 3 bodies, WT-B hits checked-crates-1 (0 bodies).
+    const wt_a = try Run.go(a, at, "/tmp/wt-a", common);
+    const wt_b = try Run.go(a, at, "/tmp/wt-b", common);
+    try t.expectEqual(3, wt_a.checked);
+    try t.expectEqual(0, wt_b.checked);
+    try t.expectEqual(wt_a.own.place.?, wt_b.own.place.?);
+    try t.expectEqual(wt_a.keys[0], wt_b.keys[0]);
+
+    // A 1-line edit in WT-B misses checked-crates-1 and reuses untouched bodies via WT-A's checked-bodies-1.
+    const wt_b_edit = try Run.go(a, at, "/tmp/wt-b", edited);
+    try t.expectEqual(1, wt_b_edit.checked);
+    try t.expectEqual(wt_a.own.place.?, wt_b_edit.own.place.?);
+    try t.expect(!mem.eql(u8, &wt_a.keys[0], &wt_b_edit.keys[0]));
+
+    // Expanding env!("CARGO_MANIFEST_DIR") produces distinct keys across worktrees and re-checks only that body.
+    const dir_a = try Run.go(a, at, "/tmp/wt-a", with_dir);
+    const dir_b = try Run.go(a, at, "/tmp/wt-b", with_dir);
+    try t.expectEqual(wt_a.own.place.?, dir_a.own.place.?);
+    try t.expectEqual(dir_a.own.place.?, dir_b.own.place.?);
+    try t.expect(!mem.eql(u8, &dir_a.keys[0], &dir_b.keys[0]));
+    try t.expectEqual(1, dir_b.checked);
+}
+
+/// The crate of `worktree` after its macros.
+fn expanded(a: A, worktree: []const u8, read: *const fn (A, []const u8) anyerror![]const u8) !names.Crate {
+    const symbols = try a.create(names.Symbols);
+    try symbols.init(a);
+    const c = try names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "demo",
+        .file = try fs.path.join(a, &.{ worktree, "src", "lib.rs" }),
+        .printed = .{ .dir = worktree, .as = "" },
+        .read = read,
+        .edition = .rust2024,
+        .env = &.{.{ .key = "CARGO_MANIFEST_DIR", .value = worktree }},
+    });
+    for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    return c;
+}
+
+test "rust.reuse verdict content distinguishes decoded format_args builtin inputs across worktrees" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return
+            \\#![no_core]
+            \\#[rustc_builtin_macro(env)] macro_rules! env {()=>{}}
+            \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+            \\pub fn msg() { let _ = render!(env!("CARGO_MANIFEST_DIR")); }
+            ;
+        }
+    };
+    var digests: [2]Key = undefined;
+    for ([_][]const u8{ "/tmp/wt-a", "/tmp/wt-b" }, &digests) |worktree, *out| {
+        const c = try expanded(a, worktree, State.read);
+        try t.expectEqual(1, c.builtins.inputs.count());
+        out.* = content(&c);
+    }
+    try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
+}
+
+test "rust.reuse verdict content has the lines of an included file, and none of a source file" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        threadlocal var before_source: []const u8 = "";
+        threadlocal var made: []const u8 = "";
+
+        fn read(alloc: A, file: []const u8) ![]const u8 {
+            if (mem.endsWith(u8, file, "made.rs")) return made;
+            return mem.concat(alloc, u8, &.{
+                before_source,
+                "#![no_core] #[rustc_builtin_macro] macro_rules! include {()=>{}} include!(\"made.rs\");",
+            });
+        }
+    };
+    const item = "pub fn f() {}";
+    var first: ?Key = null;
+    for ([_]struct { before_source: []const u8, made: []const u8, same: bool }{
+        .{ .before_source = "", .made = "/**/ " ++ item, .same = true },
+        .{ .before_source = "\n// Moved.\n", .made = "/**/ " ++ item, .same = true },
+        .{ .before_source = "", .made = "\n" ++ item, .same = false },
+        // The same line in another column, by a comment of as many bytes.
+        .{ .before_source = "", .made = "/**/" ++ item ++ " ", .same = false },
+        .{ .before_source = "", .made = "/*é*/" ++ item, .same = false },
+    }, 0..) |case, n| {
+        errdefer debug.print("case {d}\n", .{n});
+        State.before_source = case.before_source;
+        State.made = case.made;
+        const key = content(&try expanded(a, "/tmp/wt-a", State.read));
+        if (first == null) first = key;
+        try t.expectEqual(case.same, mem.eql(u8, &first.?, &key));
+    }
+}
+
+test "rust.reuse verdict content distinguishes tokens that only their macro tells apart" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return
+            \\#![no_core]
+            \\macro_rules! inner { ($x:ident) => { let x = (1); $x } }
+            \\pub fn f(x: bool) { inner!(x); }
+            ;
+        }
+    };
+    const c = try expanded(a, "/tmp/wt-a", State.read);
+    const before = content(&c);
+    // As a procedural macro gives the same text, but as a name of its caller, at another place, of an older edition or
+    // with other spaces.
+    var changed: usize = 0;
+    for (c.buffers.items) |*source| {
+        if (source.tokens.origin == .file) continue;
+        const origins = try a.alloc(Tokens.Origin, source.tokens.tags.len);
+        for (origins, 0..) |*o, i| o.* = source.tokens.origin.at(i);
+        const kept = source.tokens.origin;
+        defer source.tokens.origin = kept;
+        source.tokens.origin = .{ .loose = origins };
+        try t.expectEqual(before, content(&c));
+        for (origins) |*o| {
+            const was = o.*;
+            defer o.* = was;
+            inline for (comptime meta.fieldNames(Tokens.Origin)) |name| {
+                const field = &@field(o, name);
+                field.* = switch (@TypeOf(field.*)) {
+                    bool => !field.*,
+                    ids.Context => if (field.* == .root) @fromBackingInt(1) else .root,
+                    ids.Edition => if (field.* == .rust2018) .rust2021 else .rust2018,
+                    Tokens.Spacing => if (field.* == .alone) .joined else .alone,
+                    Tokens.Wrap => if (field.* == .syntax) .bare else .syntax,
+                    ids.Span => .{ .buffer = field.buffer, .token = field.token + 1 },
+                    else => @compileError("no other value for " ++ name),
+                };
+                try t.expect(!mem.eql(u8, &before, &content(&c)));
+                field.* = @field(was, name);
+            }
+            changed += 1;
+        }
+    }
+    try t.expect(changed != 0);
+}

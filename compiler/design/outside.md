@@ -31,11 +31,12 @@ function that reads the hash, not the crate.
 There are three keys:
 
 - A crate that is read from an image needs equal *input*. `Plan.keys` has all of it, what the script printed too.
-- The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked` and the crate after its macros. Three things
-  that decide about the crate are no text of a token, so the key names them too: the configuration, because `cfg` and
-  `cfg_attr` leave the same tokens whatever they decide, the names that attributes give, as in
-  `#[lang = env!("NAME")]`, and what a macro says of its tokens beside their text, such as whose name one is and its
-  edition. The key also names what is stored about the bodies of a crate below the program.
+- The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked` and the crate after its macros. What
+  decides about the crate and is no text of a token is in the key too: the configuration, because `cfg` and `cfg_attr`
+  leave the same tokens whatever they decide, the names that attributes give, as in `#[lang = env!("NAME")]`, what a
+  macro says of its tokens beside their text, such as whose name one is, its place and its edition, the decoded inputs
+  of builtin macros such as `format_args!`, the lines of an included file, and the errors of the expansion. The key also
+  names what is stored about the bodies of a crate below the program.
 - The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script
   printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
   read is equal.
