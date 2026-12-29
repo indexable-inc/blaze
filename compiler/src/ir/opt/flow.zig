@@ -17,7 +17,8 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
-const full = std.math.maxInt(u64);
+const math = std.math;
+const full = math.maxInt(u64);
 
 /// Whether anything changed. The function has no dead edge afterwards. The `last` round also takes divisions apart.
 pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
@@ -249,7 +250,7 @@ const Walk = struct {
 
     fn lockstepDelta(f: *const F, p: LoopPhi, q: LoopPhi) ?u64 {
         const d = constOffset(f, p.entry_val, q.entry_val) orelse return null;
-        if (std.math.cast(i32, @as(i64, @bitCast(d))) == null) return null;
+        if (math.cast(i32, @as(i64, @bitCast(d))) == null) return null;
         const direct_lag = if (constOffset(f, p.latch_val, q.latch_val)) |dl| dl == d else false;
         const parallel = blk: {
             const sp = constOffset(f, p.latch_val, p.id) orelse break :blk false;
@@ -387,7 +388,7 @@ const Walk = struct {
                 if (w.s.of(pair[0]).zeros | w.s.of(pair[1]).ones == full) {
                     break .{ .op = .copy, .ty = x.ty, .lhs = pair[0] };
                 }
-            } else return,
+            } else return w.elideTrailingSentinel(id, x),
             .cmp_eq, .cmp_ne => return w.asked(id, x),
             // Without a negative operand the sign says nothing.
             .sdiv, .cmp_lt, .cmp_le => if (w.s.of(x.lhs).smin < 0 or w.s.of(x.rhs).smin < 0) return else signless: {
@@ -403,6 +404,119 @@ const Walk = struct {
             else => return,
         };
         w.set(id, new);
+    }
+
+    const DecKind = enum { sub1, add_u64_max, add_u32_max };
+    const TrailingSentinel = struct { v: Id, inv_mask: u64, dec_kind: DecKind, masked32: bool };
+
+    fn rangeThroughCopies(w: *const Walk, raw: Id, resolved: Id) facts.Range {
+        const f = w.f;
+        var r = w.s.of(raw).meet(w.s.of(resolved));
+        var cur = resolved;
+        for (0..8) |_| {
+            if (cur >= f.insts.len or f.insts.items(.op)[cur] != .copy) break;
+            const next = f.insts.items(.lhs)[cur];
+            if (next >= f.insts.len or f.insts.items(.ty)[next] != .u64) break;
+            r = r.meet(w.s.of(next));
+            cur = next;
+        }
+        return r;
+    }
+
+    fn matchDecOf(w: *const Walk, diff_id: Id, target: Id) ?struct { kind: DecKind, masked32: bool } {
+        const f = w.f;
+        const u32_max = math.maxInt(u32);
+        if (diff_id >= f.insts.len) return null;
+        var dec_id = diff_id;
+        var masked32 = false;
+        const diff = f.insts.get(diff_id);
+        if (diff.op == .bit_and and diff.ty == .u64) {
+            if (w.s.of(diff.rhs).single() == u32_max) {
+                dec_id = diff.lhs;
+                masked32 = true;
+            } else if (w.s.of(diff.lhs).single() == u32_max) {
+                dec_id = diff.rhs;
+                masked32 = true;
+            }
+        }
+        if (dec_id >= f.insts.len) return null;
+        const dec = f.insts.get(dec_id);
+        if (dec.ty != .u64) return null;
+        if (dec.op == .sub and w.arm(dec.lhs) == target and w.s.of(dec.rhs).single() == 1) {
+            return .{ .kind = .sub1, .masked32 = masked32 };
+        }
+        if (dec.op == .add) {
+            for ([_][2]Id{ .{ dec.lhs, dec.rhs }, .{ dec.rhs, dec.lhs } }) |p| {
+                if (w.arm(p[0]) != target) continue;
+                const c = w.s.of(p[1]).single() orelse continue;
+                if (c == full) return .{ .kind = .add_u64_max, .masked32 = masked32 };
+                if (c == u32_max) return .{ .kind = .add_u32_max, .masked32 = masked32 };
+            }
+        }
+        return null;
+    }
+
+    fn matchTrailingSentinel(w: *const Walk, x: ssa.Inst) ?TrailingSentinel {
+        const f = w.f;
+        const u32_max = math.maxInt(u32);
+        if (x.ty != .u64) return null;
+        for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
+            if (pair[0] >= f.insts.len or pair[1] >= f.insts.len) continue;
+            const inv = f.insts.get(pair[0]);
+            if (inv.op != .bit_xor or inv.ty != .u64) continue;
+            const stopped_raw, const inv_mask = blk: {
+                if (w.s.of(inv.rhs).single()) |m| {
+                    if (m == full or m == u32_max) break :blk .{ inv.lhs, m };
+                }
+                if (w.s.of(inv.lhs).single()) |m| {
+                    if (m == full or m == u32_max) break :blk .{ inv.rhs, m };
+                }
+                continue;
+            };
+            const stopped_id = w.arm(stopped_raw);
+            if (stopped_id >= f.insts.len) continue;
+            const stopped = f.insts.get(stopped_id);
+            if (stopped.op != .bit_or or stopped.ty != .u64) continue;
+            const dec = w.matchDecOf(pair[1], stopped_id) orelse continue;
+            const is_32 = inv_mask == u32_max or dec.masked32 or dec.kind == .add_u32_max;
+            for ([_][2]Id{ .{ stopped.lhs, stopped.rhs }, .{ stopped.rhs, stopped.lhs } }) |or_pair| {
+                const sentinel = w.s.of(or_pair[1]).single() orelse continue;
+                if (sentinel == 0 or (is_32 and sentinel > u32_max)) continue;
+                const low_bit = sentinel & (0 -% sentinel);
+                if (low_bit <= 1) continue;
+                const v_id = w.arm(or_pair[0]);
+                if (v_id >= f.insts.len or f.insts.items(.ty)[v_id] != .u64) continue;
+                const vr = w.rangeThroughCopies(or_pair[0], v_id);
+                if (vr.umin == 0 or vr.umax >= low_bit) continue;
+                std.debug.assert(vr.umin >= 1);
+                std.debug.assert(vr.umax < low_bit);
+                return .{ .v = v_id, .inv_mask = inv_mask, .dec_kind = dec.kind, .masked32 = dec.masked32 };
+            }
+        }
+        return null;
+    }
+
+    /// Rewrites `~(v | S) & ((v | S) - 1)` to `~v & (v - 1)` when `1 <= v < low_bit(S)`,
+    /// eliding the narrow-width `trailing_zeros` sentinel (`| 0x100` / `| 0x10000`) when `v` is
+    /// proven nonzero and strictly below the sentinel bit.
+    fn elideTrailingSentinel(w: *Walk, id: Id, x: ssa.Inst) !void {
+        const m = w.matchTrailingSentinel(x) orelse return;
+        const u32_max = math.maxInt(u32);
+        const inv_c = try w.constWord(m.inv_mask);
+        const dec_c = try w.constWord(switch (m.dec_kind) {
+            .sub1 => 1,
+            .add_u64_max => full,
+            .add_u32_max => u32_max,
+        });
+        const mask32_c = if (m.masked32) try w.constWord(u32_max) else NONE;
+
+        const new_inv = try w.plan.binary(.bit_xor, m.v, inv_c);
+        const dec_op: ssa.Op = if (m.dec_kind == .sub1) .sub else .add;
+        var new_diff = try w.plan.binary(dec_op, m.v, dec_c);
+        if (m.masked32) new_diff = try w.plan.binary(.bit_and, new_diff, mask32_c);
+        _ = try w.plan.binary(.bit_and, new_inv, new_diff);
+        try w.plan.stage(id, .replace);
+        w.changed = true;
     }
 
     /// One arm, if it is the constant of the other one wherever that one is taken: `p != 0 ? p : 0` is `p`.
@@ -503,7 +617,7 @@ const Walk = struct {
         if (up.lhs >= f.insts.len or f.insts.items(.ty)[up.lhs] != x.ty) return null;
         const r = w.s.of(up.lhs);
         if (x.op == .lsr) return if (r.zeros | @as(u64, full) >> @intCast(by) == full) up.lhs else null;
-        const most = @as(i64, std.math.maxInt(i64)) >> @intCast(by);
+        const most = @as(i64, math.maxInt(i64)) >> @intCast(by);
         return if (r.smin >= -most - 1 and r.smax <= most) up.lhs else null;
     }
 

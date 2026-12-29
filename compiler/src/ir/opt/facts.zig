@@ -1687,29 +1687,55 @@ fn minimum(s: *const Store, v: ssa.Inst) bool {
     return c.lhs == v.rhs and c.rhs == v.aux;
 }
 
-/// The range of an instruction from the ranges of its operands.
-pub fn transfer(s: *const Store, id: Id) Range {
-    const x = s.f.insts.get(id);
-    switch (x.op) {
-        .const_u64 => return .exact(x.constVal()),
-        .param => return s.written(id).meet(.upTo(s.elements(x))),
-        .copy => return s.of(x.lhs).meet(s.written(id)),
-        .load8 => return .upTo(0xff),
-        .load16 => return .upTo(0xffff),
-        .load32 => return .upTo(0xffffffff),
+/// Operand-independent range guaranteed by the instruction opcode itself.
+pub fn opRange(f: *const F, id: Id) Range {
+    if (id >= f.insts.len) return .top;
+    const x = f.insts.get(id);
+    if (x.ty != .u64 and x.ty != .ptr and x.ty != .i1) return .top;
+    return switch (x.op) {
+        .const_u64 => .exact(x.constVal()),
+        .load8 => .upTo(0xff),
+        .load16 => .upTo(0xffff),
+        .load32 => .upTo(0xffffffff),
         // Numbers that are made from 16 bytes.
-        .v128, .vector => return switch (ssa.VectorOp.decode(x.aux) orelse return .top) {
+        .v128, .vector => switch (ssa.VectorOp.decode(x.aux) orelse return .top) {
             .max, .min => .upTo(0xff),
             .vmask_u8x16 => .upTo(0xffff),
             .vpopcnt128 => .upTo(128),
             else => .top,
         },
+        .cmp_eq,
+        .cmp_ne,
+        .cmp_lt,
+        .cmp_le,
+        .cmp_ult,
+        .cmp_ule,
+        .adds_c,
+        .subs_b,
+        .fcmp_eq,
+        .fcmp_ne,
+        .fcmp_lt,
+        .fcmp_le,
+        => .upTo(1),
+        else => .top,
+    };
+}
+
+/// The range of an instruction from the ranges of its operands.
+pub fn transfer(s: *const Store, id: Id) Range {
+    const x = s.f.insts.get(id);
+    switch (x.op) {
+        .const_u64, .load8, .load16, .load32, .v128, .vector, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => return opRange(
+            s.f,
+            id,
+        ),
+        .param => return s.written(id).meet(.upTo(s.elements(x))),
+        .copy => return s.of(x.lhs).meet(s.written(id)),
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .adds_c, .subs_b => {
             if (s.decide(x.op, x.lhs, x.rhs)) |v| return .exact(@intFromBool(v));
             if (s.overflowTest(x)) |test_| if (s.overflows(test_)) |v| return .exact(@intFromBool(v == test_.truth));
             return .upTo(1);
         },
-        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => return .upTo(1),
         .select => return s.choice(x),
         .reinterpret => return if (x.ty == .u64 and s.f.insts.items(.ty)[x.lhs] == .f32)
             .upTo(0xffffffff)

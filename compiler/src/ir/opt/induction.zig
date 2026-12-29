@@ -8,6 +8,7 @@ const Op = ssa.Op;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const assert = std.debug.assert;
 const full = std.math.maxInt(u64);
 
 /// A loop that adds a constant step to a counter on every way back, and goes on only while the counter is below a
@@ -41,7 +42,7 @@ pub fn prove(s: *facts.Store, h: Block) !void {
 }
 
 fn proveCounted(s: *facts.Store, h: Block, l: Counted, because: facts.Because) !bool {
-    std.debug.assert(l.step >= 1);
+    assert(l.step >= 1);
     const from = s.of(l.from);
     const bound_est = s.estimate(l.bound, 3);
     const overshoot = (l.step - 1) +| @intFromBool(l.inclusive);
@@ -76,7 +77,7 @@ fn proveCounted(s: *facts.Store, h: Block, l: Counted, because: facts.Because) !
     const fixed = l.bound < s.home.len and !s.tree.dominates(h, s.home[l.bound]);
     if (fixed and s.bounded(l.from, l.bound, gap)) try s.precede(l.phi, l.bound, gap, because);
     try s.settle(l.phi, .{ .umin = from.umin, .umax = past }, because);
-    std.debug.assert(past >= from.umin);
+    assert(past >= from.umin);
     const turns = @as(u128, (past - from.umin) / l.step);
     const b = s.f.blocks.items[h];
     const ops = s.f.insts.items(.op);
@@ -408,6 +409,7 @@ fn proveBoundedPhis(s: *facts.Store, h: Block, counted_phi: Id, because: facts.B
         const ty = f.insts.items(.ty)[phi];
         if (ty == .u64) {
             try proveBoundedPhi(s, h, phi, because);
+            try proveShrinkingPhi(s, h, phi, because);
         } else if (ty == .ptr) {
             try proveBoundedPtrPhi(s, h, phi, because);
         }
@@ -524,6 +526,156 @@ fn proveBoundedPhi(s: *facts.Store, h: Block, phi: Id, because: facts.Because) !
         }
         return;
     }
+}
+
+const ShrinkProp = struct {
+    /// `val <= phi` unconditionally over unsigned 64-bit words.
+    le_phi: bool = false,
+    /// `val <= max(phi, entry_umax)` under the induction hypothesis `phi <= entry_umax`.
+    le_entry: bool = false,
+    /// `val & entry_zeros == 0` under the induction hypothesis `phi & entry_zeros == 0`.
+    keeps_zeros: bool = false,
+
+    fn allTrue() ShrinkProp {
+        return .{ .le_phi = true, .le_entry = true, .keeps_zeros = true };
+    }
+
+    fn both(a: ShrinkProp, b: ShrinkProp) ShrinkProp {
+        return .{
+            .le_phi = a.le_phi and b.le_phi,
+            .le_entry = a.le_entry and b.le_entry,
+            .keeps_zeros = a.keeps_zeros and b.keeps_zeros,
+        };
+    }
+
+    fn either(a: ShrinkProp, b: ShrinkProp) ShrinkProp {
+        return .{
+            .le_phi = a.le_phi or b.le_phi,
+            .le_entry = a.le_entry or b.le_entry,
+            .keeps_zeros = a.keeps_zeros or b.keeps_zeros,
+        };
+    }
+
+    fn any(p: ShrinkProp) bool {
+        return p.le_phi or p.le_entry or p.keeps_zeros;
+    }
+};
+
+/// Proves loop-invariant upper bounds and known-zero bit masks for header phis whose backedges
+/// only clear bits or shrink unsigned values (`phi & _`, `phi >> _`, `phi / _`, `phi % _`).
+fn proveShrinkingPhi(s: *facts.Store, h: Block, phi: Id, because: facts.Because) !void {
+    const f = s.f;
+    const phi_inst = f.insts.get(phi);
+    assert(phi_inst.op == .phi);
+    assert(phi_inst.ty == .u64);
+
+    var entry_count: usize = 0;
+    var back_count: usize = 0;
+    var single_entry: Id = NONE;
+    var entry_umax: u64 = 0;
+    var entry_zeros: u64 = full;
+
+    for (f.phiArgsOf(phi), 0..) |arg, idx| {
+        if (s.tree.rpo_num[arg.block] == NONE) return;
+        if (s.tree.dominates(h, arg.block)) {
+            back_count += 1;
+            continue;
+        }
+        entry_count += 1;
+        single_entry = arg.value;
+        const entry_r = s.incoming[phi_inst.lhs + idx] orelse
+            if (arg.value < s.home.len and s.home[arg.value] != h and s.tree.dominates(s.home[arg.value], h))
+                s.of(arg.value)
+            else
+                facts.opRange(f, arg.value);
+        entry_umax = @max(entry_umax, entry_r.umax);
+        entry_zeros &= entry_r.zeros;
+    }
+    if (entry_count == 0 or back_count == 0) return;
+    if (entry_umax == full and entry_zeros == 0 and entry_count != 1) return;
+
+    var all = ShrinkProp.allTrue();
+    for (f.phiArgsOf(phi)) |arg| {
+        if (!s.tree.dominates(h, arg.block)) continue;
+        var fuel: u8 = 32;
+        all = all.both(shrinkStep(s, h, phi, arg.value, entry_umax, entry_zeros, 8, &fuel));
+        if (!all.any()) return;
+    }
+
+    if (all.le_phi and entry_count == 1 and single_entry < s.home.len and
+        s.home[single_entry] != h and s.tree.dominates(s.home[single_entry], h))
+    {
+        try s.precede(phi, single_entry, 0, because);
+    }
+    var r: Range = .{};
+    if (all.le_entry and entry_umax < full) r.umax = entry_umax;
+    if (all.keeps_zeros and entry_zeros != 0) r.zeros = entry_zeros;
+    r.tighten();
+    if (!r.eql(.top)) try s.settle(phi, r, because);
+}
+
+fn shrinkStep(
+    s: *const facts.Store,
+    h: Block,
+    phi: Id,
+    raw_val: Id,
+    entry_umax: u64,
+    entry_zeros: u64,
+    left: u8,
+    fuel: *u8,
+) ShrinkProp {
+    const f = s.f;
+    const val = unwrapCopy(f, raw_val);
+    if (val == phi) return ShrinkProp.allTrue();
+    if (val >= f.insts.len or f.insts.items(.ty)[val] != .u64) return .{};
+
+    const leaf_r = if (s.home[val] != h and s.tree.dominates(s.home[val], h))
+        s.of(val)
+    else
+        facts.opRange(f, val);
+    const prop: ShrinkProp = .{
+        .le_phi = leaf_r.umax == 0,
+        .le_entry = leaf_r.umax <= entry_umax,
+        .keeps_zeros = (leaf_r.zeros & entry_zeros) == entry_zeros,
+    };
+    if ((prop.le_phi and prop.le_entry and prop.keeps_zeros) or left == 0 or fuel.* == 0) return prop;
+    fuel.* -= 1;
+
+    const x = f.insts.get(val);
+    return switch (x.op) {
+        .bit_and => blk: {
+            const a = prop.either(shrinkStep(s, h, phi, x.lhs, entry_umax, entry_zeros, left - 1, fuel));
+            if (a.le_phi and a.le_entry and a.keeps_zeros) break :blk a;
+            break :blk a.either(shrinkStep(s, h, phi, x.rhs, entry_umax, entry_zeros, left - 1, fuel));
+        },
+        .lsr, .udiv, .urem => blk: {
+            const a = shrinkStep(s, h, phi, x.lhs, entry_umax, entry_zeros, left - 1, fuel);
+            var le_entry = prop.le_entry or a.le_entry;
+            if (x.op == .urem) {
+                if (s.of(x.rhs).single()) |c| {
+                    if (c > 0 and c - 1 <= entry_umax) le_entry = true;
+                }
+            }
+            break :blk .{ .le_phi = prop.le_phi or a.le_phi, .le_entry = le_entry, .keeps_zeros = prop.keeps_zeros };
+        },
+        .select => blk: {
+            const t = shrinkStep(s, h, phi, x.rhs, entry_umax, entry_zeros, left - 1, fuel);
+            const e = shrinkStep(s, h, phi, x.aux, entry_umax, entry_zeros, left - 1, fuel);
+            break :blk prop.either(t.both(e));
+        },
+        .phi => blk: {
+            const inner_blk = s.home[val];
+            if (inner_blk == h or !s.tree.dominates(h, inner_blk) or x.rhs == 0 or x.rhs > 8) break :blk prop;
+            var merged = ShrinkProp.allTrue();
+            for (f.phiArgsOf(val)) |inc| {
+                if (s.tree.rpo_num[inc.block] == NONE or s.tree.dominates(inner_blk, inc.block)) break :blk prop;
+                merged = merged.both(shrinkStep(s, h, phi, inc.value, entry_umax, entry_zeros, left - 1, fuel));
+                if (!merged.any()) break :blk prop;
+            }
+            break :blk prop.either(merged);
+        },
+        else => prop,
+    };
 }
 
 /// Unwraps copies and at most one loop-internal merge phi to record constant add/sub steps on `phi`.
