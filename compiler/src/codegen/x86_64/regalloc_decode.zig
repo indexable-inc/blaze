@@ -28,6 +28,7 @@ pub const Emitted = struct {
     frame: u32,
     alignment: u32,
     framed: bool = true,
+    allow_nonleaf_r15: bool = false,
     landings: []const common.Landing = &.{},
     vectors: []const u5 = &.{},
     shrink_wrap: ?check.Input.ShrinkWrap = null,
@@ -87,11 +88,30 @@ fn convention(kind: Convention) check.Abi {
     return abi;
 }
 
-/// Whether a native function can safely allocate r15 as a callee-saved register.
-/// Restrict to leaf functions without SFI accesses so callers never overwrite a callee's sandbox base.
-pub fn canUseR15(f: *const ssa.Function) bool {
+/// Whether `f` contains any indexed sandbox (`sfi_*`) accesses, which read `r15` as the sandbox base.
+pub fn hasSfiOps(f: *const ssa.Function) bool {
     for (f.insts.items(.op)) |op| switch (op) {
-        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .call, .call_indirect => return false,
+        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Whether any function in `m` uses indexed sandbox (`sfi_*`) accesses.
+pub fn moduleHasSfi(m: *const ssa.Module) bool {
+    for (m.functions.items) |*f| {
+        if (hasSfiOps(f)) return true;
+    }
+    return false;
+}
+
+/// Whether a native function can safely allocate `r15` as a callee-saved register.
+/// When `allow_nonleaf` is false (standalone compilation or a module containing SFI ops),
+/// restrict to leaf functions so callers never overwrite a callee's sandbox base.
+pub fn canUseR15(f: *const ssa.Function, allow_nonleaf: bool) bool {
+    for (f.insts.items(.op)) |op| switch (op) {
+        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return false,
+        .call, .call_indirect => if (!allow_nonleaf) return false,
         else => {},
     };
     return true;
@@ -226,7 +246,7 @@ pub fn input(
     const framed = e.framed and kind != .strict;
     var abi = named[@backingInt(f.convention)];
     if (!framed) abi.frame = NO;
-    if (kind != .strict and canUseR15(f)) abi.pinned = 0;
+    if (kind != .strict and canUseR15(f, e.allow_nonleaf_r15)) abi.pinned = 0;
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;
@@ -3482,4 +3502,106 @@ test "x86 decode 256-bit VEX and EVEX memory-operand ALU, FMA3, and given vcode2
     try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xc2\x51\x00\x60\x40" }).given(0, vpshufb, 2, false));
     // X=1
     try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\x82\x55\x00\x60\x40" }).given(0, vpshufb, 2, false));
+}
+
+test "x86 canUseR15, hasSfiOps, moduleHasSfi, and input pinned mask" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Plain leaf.
+    const leaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.constU64(1)));
+        break :blk try b.finish();
+    };
+    try t.expect(!hasSfiOps(&leaf_fn));
+    try t.expect(canUseR15(&leaf_fn, false));
+    try t.expect(canUseR15(&leaf_fn, true));
+
+    // 2. Non-leaf without SFI ops.
+    const nonleaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "nonleaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.call(0, .u64, &.{try b.param(0)}));
+        break :blk try b.finish();
+    };
+    try t.expect(!hasSfiOps(&nonleaf_fn));
+    try t.expect(!canUseR15(&nonleaf_fn, false));
+    try t.expect(canUseR15(&nonleaf_fn, true));
+
+    // 3. Leaf with SFI ops and non-leaf with SFI ops.
+    const sfi_leaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sfi_leaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.sfiLoad64(try b.param(0)));
+        break :blk try b.finish();
+    };
+    const sfi_nonleaf_fn = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sfi_nonleaf", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const v = try b.sfiLoad8(try b.param(0));
+        try b.ret(try b.call(0, .u64, &.{v}));
+        break :blk try b.finish();
+    };
+    try t.expect(hasSfiOps(&sfi_leaf_fn));
+    try t.expect(hasSfiOps(&sfi_nonleaf_fn));
+    try t.expect(!canUseR15(&sfi_leaf_fn, false));
+    try t.expect(!canUseR15(&sfi_leaf_fn, true));
+    try t.expect(!canUseR15(&sfi_nonleaf_fn, false));
+    try t.expect(!canUseR15(&sfi_nonleaf_fn, true));
+
+    // 4. moduleHasSfi distinguishes clean modules from modules with any SFI function.
+    var clean_mod: ssa.Module = .{};
+    _ = try clean_mod.addFunction(a, leaf_fn);
+    _ = try clean_mod.addFunction(a, nonleaf_fn);
+    try t.expect(!moduleHasSfi(&clean_mod));
+
+    var sfi_mod: ssa.Module = .{};
+    _ = try sfi_mod.addFunction(a, leaf_fn);
+    _ = try sfi_mod.addFunction(a, sfi_leaf_fn);
+    try t.expect(moduleHasSfi(&sfi_mod));
+
+    // 5. `input` clears `abi.pinned` for non-leaf only when `allow_nonleaf_r15` is true and not `.strict`.
+    const empty_refs = [_]@import("module.zig").Relocation{};
+    const starts = [_]usize{0};
+    const locs = try a.alloc(common.Loc, nonleaf_fn.insts.len);
+    @memset(locs, .{});
+    const in_blocked = try input(a, &nonleaf_fn, .sysv, locs, null, null, &empty_refs, .{
+        .code = "\xc3",
+        .marks = &.{},
+        .starts = &starts,
+        .edges = &.{},
+        .exit = 1,
+        .frame = 0,
+        .alignment = 16,
+        .allow_nonleaf_r15 = false,
+    });
+    try t.expectEqual(regs(&.{15}), in_blocked.abi.pinned);
+
+    const in_allowed = try input(a, &nonleaf_fn, .sysv, locs, null, null, &empty_refs, .{
+        .code = "\xc3",
+        .marks = &.{},
+        .starts = &starts,
+        .edges = &.{},
+        .exit = 1,
+        .frame = 0,
+        .alignment = 16,
+        .allow_nonleaf_r15 = true,
+    });
+    try t.expectEqual(@as(u64, 0), in_allowed.abi.pinned);
+
+    const in_strict = try input(a, &nonleaf_fn, .strict, locs, null, null, &empty_refs, .{
+        .code = "\xc3",
+        .marks = &.{},
+        .starts = &starts,
+        .edges = &.{},
+        .exit = 1,
+        .frame = 0,
+        .alignment = 16,
+        .allow_nonleaf_r15 = true,
+    });
+    try t.expectEqual(regs(&.{ 14, 15 }), in_strict.abi.pinned);
 }

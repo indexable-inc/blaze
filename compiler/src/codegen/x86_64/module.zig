@@ -227,6 +227,11 @@ pub const FunctionCode = struct {
 
 const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
 
+pub const CompileOpts = struct {
+    split_cold: bool = false,
+    allow_nonleaf_r15: bool = false,
+};
+
 const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
@@ -234,7 +239,7 @@ const CompileFn = *const fn (
     CpuFeatures,
     ?[]const u32,
     ?[]const u16,
-    bool,
+    CompileOpts,
     *FunctionCode,
     ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32;
@@ -243,6 +248,7 @@ const Batch = struct {
     mode: CodegenMode,
     cpu: CpuFeatures,
     split_cold: bool,
+    allow_nonleaf_r15: bool,
     full_abi: u32,
     full_fp_abi: u16,
     masks: ?[]const u32,
@@ -281,7 +287,8 @@ const Batch = struct {
             return;
         }
         if (self.store) |store| {
-            const flags: u8 = @intFromBool(self.split_cold);
+            const flags: u8 = @as(u8, @intFromBool(self.split_cold)) |
+                (@as(u8, @intFromBool(self.allow_nonleaf_r15)) << 1);
             const found = store.takeWithFlags(a, i, f, self.masks, self.fp_masks, flags, result) catch |err| {
                 result.frame = err;
                 return;
@@ -295,7 +302,10 @@ const Batch = struct {
             self.cpu,
             self.masks,
             self.fp_masks,
-            self.split_cold,
+            .{
+                .split_cold = self.split_cold,
+                .allow_nonleaf_r15 = self.allow_nonleaf_r15,
+            },
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
@@ -507,6 +517,7 @@ fn compileImpl(
         result.split_branches.deinit(backing);
     };
     const split_cold = order_functions and !mode.isSfi();
+    const allow_nonleaf_r15 = !mode.isSfi() and !decode.moduleHasSfi(m);
     const full_abi = fullCallerSaved(mode);
     const full_fp_abi = fullFpCallerSaved(mode);
     const masks = if (ipra and !mode.isSfi() and count != 0) try a.alloc(u32, count) else null;
@@ -533,6 +544,7 @@ fn compileImpl(
         .mode = mode,
         .cpu = cpu,
         .split_cold = split_cold,
+        .allow_nonleaf_r15 = allow_nonleaf_r15,
         .full_abi = full_abi,
         .full_fp_abi = full_fp_abi,
         .masks = masks,
@@ -1130,5 +1142,86 @@ test "x86 cold-tail splitting executes hot/cold paths, caches deterministically,
         // Split cold path (x >= 10): loads 'c' (99) from rodata, calls cold_helper(x + 99) -> x + 199, rejoins hot_ret!
         try t.expectEqual(@as(u64, 211), run_f1(12));
         try t.expectEqual(@as(u64, 214), run_f16(15));
+    }
+}
+
+test "x86 native store isolates non-leaf r15 codegen between SFI-free and SFI-bearing modules" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    const build = struct {
+        fn make(a: Allocator, with_sfi: bool) !struct { m: ssa.Module, caller_id: ssa.FnId } {
+            var m: ssa.Module = .{};
+            var helper = try ssa.SsaBuilder.init(a, "helper", &.{.u64}, .u64);
+            defer helper.deinit();
+            helper.switchToBlock(try helper.createBlock());
+            try helper.ret(try helper.add(try helper.param(0), try helper.constU64(1)));
+            const helper_id = try m.addFunction(a, try helper.finish());
+
+            const pts = [6]ssa.IrType{ .u64, .u64, .u64, .u64, .u64, .u64 };
+            var b = try ssa.SsaBuilder.init(a, "caller", &pts, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            var ps: [6]ssa.ValueId = undefined;
+            for (&ps, 0..) |*p, k| p.* = try b.param(@intCast(k));
+            const fp = try b.fnPtr(helper_id);
+            var live: [10]ssa.ValueId = undefined;
+            for (0..5) |k| {
+                live[k] = try b.add(ps[k], try b.constU64(k + 5));
+                live[k + 5] = try b.bitXor(ps[k + 1], try b.constU64((k + 1) * 17));
+            }
+            var acc = try b.callIndirect(fp, .u64, &.{live[0]});
+            for (live) |v| acc = try b.add(acc, v);
+            for (live) |v| acc = try b.bitXor(acc, v);
+            try b.ret(acc);
+            const caller_id = try m.addFunction(a, try b.finish());
+
+            if (with_sfi) {
+                var sib = try ssa.SsaBuilder.init(a, "sfi_sib", &.{.u64}, .u64);
+                defer sib.deinit();
+                sib.switchToBlock(try sib.createBlock());
+                try sib.ret(try sib.sfiLoad64(try sib.param(0)));
+                _ = try m.addFunction(a, try sib.finish());
+            }
+            return .{ .m = m, .caller_id = caller_id };
+        }
+
+        fn writesR15(bytes: []const u8) bool {
+            const dec = decode.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                if (s.rd == 15 or s.rd2 == 15) return true;
+                pos = s.next;
+            }
+            return false;
+        }
+    };
+
+    for ([_]struct { with_sfi: bool, hits: usize, want_r15: bool }{
+        .{ .with_sfi = false, .hits = 0, .want_r15 = true },
+        .{ .with_sfi = false, .hits = 2, .want_r15 = true },
+        .{ .with_sfi = true, .hits = 0, .want_r15 = false },
+        .{ .with_sfi = true, .hits = 3, .want_r15 = false },
+    }) |tc| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const built = try build.make(a, tc.with_sfi);
+        var cache = try saved.Store.open(
+            a,
+            t.io,
+            root,
+            .{ .name = "x86-r15-sfi-isolation" },
+            .x86_64_linux,
+            .{},
+            &built.m,
+        );
+        const got = try x86.compileStored(a, &built.m, .native, .{}, &cache);
+        try t.expectEqual(tc.hits, cache.pack.hits);
+        try t.expectEqual(tc.want_r15, build.writesR15(got.functionBytes(built.caller_id)));
     }
 }

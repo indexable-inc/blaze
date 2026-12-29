@@ -360,7 +360,7 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
             pos = s.next;
         }
         var kept: usize = 0;
-        for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 } }) |r| {
+        for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 }, .{ 15, 15 } }) |r| {
             const below = found.saved[r[0]] orelse continue;
             const actual = saved_below[r[1]] orelse return error.NotKeptThere;
             try t.expectEqual(below, actual);
@@ -466,7 +466,7 @@ test "rust.code unwind tables stay exact for shrink-wrapped x86-64 functions wit
     }
     if (!has_rbp) return error.NoRbp;
     var kept: usize = 0;
-    for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 } }) |r| {
+    for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 }, .{ 15, 15 } }) |r| {
         const below = found.saved[r[0]] orelse continue;
         const actual = saved_below[r[1]] orelse return error.NotKeptThere;
         try t.expectEqual(below, actual);
@@ -699,5 +699,86 @@ test "rust.code unwind tables emit raw asm CFI FDEs alongside compiler frames wi
             }
         };
         try t.checkAllAllocationFailures(t.allocator, Oom.armRun, .{&mod});
+    }
+}
+
+test "rust.code unwind tables record DWARF r15 for high-pressure non-leaf x86-64 frames (push and rbp-saved)" {
+    const ssa = @import("../ir/ssa/mod.zig");
+    const x86 = @import("x86_64.zig");
+    const decode = @import("x86_64/regalloc_decode.zig");
+    const check = @import("regalloc_check.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]u32{ 16, 32 }) |alignment| {
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "r15_unwind", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const own = try b.stackAlloc(64, alignment);
+        var ps: [6]ssa.ValueId = undefined;
+        for (&ps, 0..) |*p, k| p.* = try b.param(@intCast(k));
+        var live: [10]ssa.ValueId = undefined;
+        for (0..5) |k| {
+            live[k] = try b.add(ps[k], try b.constU64(k + 3));
+            live[k + 5] = try b.bitXor(ps[k + 1], try b.constU64((k + 1) * 19));
+        }
+        const got = try b.call(1, .u64, &.{ try b.reinterpret(own, .u64), live[0], live[1] });
+        const normal = try b.createBlock();
+        const pad = try b.createBlock();
+        try b.unwind(normal, pad);
+        for ([_]u32{ normal, pad }) |block| {
+            try b.sealBlock(block);
+            b.switchToBlock(block);
+            var acc = if (block == pad) try b.reinterpret(try b.caught(.cleanup), .u64) else got;
+            for (live) |v| acc = try b.add(acc, v);
+            for (live) |v| acc = try b.bitXor(acc, v);
+            try b.ret(acc);
+        }
+        _ = try m.addFunction(a, try b.finish());
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.sealBlock(0);
+        try leaf.ret(try leaf.param(0));
+        m.personality = try m.addFunction(a, try leaf.finish());
+
+        const c = try x86.compileModule(a, &m, .native);
+        try t.expect(c.unwind.pads);
+        const code = c.functionBytes(0);
+        const found = try frame(c.asBytes(), .x86_64, c.unwind.frames + c.unwind.entries[0].at.?, 0, code.len);
+        const call_pos = for (0..code.len - 5) |i| {
+            if (code[i] == 0xe8 and
+                mem.readInt(i32, code[i + 1 ..][0..4], .little) + @as(i64, @intCast(i + 5)) == found.personality.?)
+            {
+                break i;
+            }
+        } else return error.NoCall;
+        const dec = decode.Decoder{ .code = code };
+        var saved_below: [16]?u64 = @splat(null);
+        var sp_below_rbp: i64 = 0;
+        var has_rbp = false;
+        var pos: u32 = 0;
+        while (pos < call_pos) {
+            const s = dec.decode(pos).?;
+            if (!has_rbp) {
+                if (s.kind == .move and s.rd == 5 and s.a == check.SP) has_rbp = true;
+            } else switch (s.kind) {
+                .push => {
+                    sp_below_rbp += 8;
+                    if (s.a < 16) saved_below[s.a] = @intCast(16 + sp_below_rbp);
+                },
+                .store => if (s.base == 5 and s.a < 16 and s.width == 8) {
+                    saved_below[s.a] = @intCast(16 - s.disp);
+                },
+                else => {},
+            }
+            pos = s.next;
+        }
+        // DWARF register 15 (r15) MUST be recorded and match the prologue save offset.
+        const r15_dwarf = found.saved[15] orelse return error.MissingR15Cfi;
+        const r15_actual = saved_below[15] orelse return error.MissingR15PrologueSave;
+        try t.expectEqual(r15_actual, r15_dwarf);
+        _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
     }
 }

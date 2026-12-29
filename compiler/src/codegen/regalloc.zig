@@ -482,7 +482,7 @@ pub fn For(comptime Config: type) type {
         }
 
         pub fn isRemat(func: *const Function, mode: CodegenMode, v: ValueId) bool {
-            if (!Config.REMAT_CONSTANTS or mode != .native) return false;
+            if (!Config.REMAT_CONSTANTS or mode.isSfi()) return false;
             if (@hasDecl(Config, "canRemat")) return Config.canRemat(func, v);
             return func.insts.items(.op)[v] == .const_u64;
         }
@@ -551,7 +551,7 @@ pub fn For(comptime Config: type) type {
                     if (!l) webs.web[webs.find(@intCast(v))].worth += w;
                 }
                 inside(func, alive, often, webs);
-                if (mode == .native) try fixedPlaces(scratch, func, mode, alive, often, &wishes);
+                if (!mode.isSfi()) try fixedPlaces(scratch, func, mode, alive, often, &wishes);
                 var self: Plan = .{
                     .func = func,
                     .often = often,
@@ -582,7 +582,7 @@ pub fn For(comptime Config: type) type {
                 };
                 const order = try self.placing.byWorth(loose);
                 try self.applyOrder(order, given);
-                if (given.len == 0 and mode == .native and func.insts.len <= max_retry_insts and
+                if (given.len == 0 and !mode.isSfi() and func.insts.len <= max_retry_insts and
                     (self.placing.slots.items.len != 0 or self.saves.len != 0))
                 {
                     var best_order = order;
@@ -1238,7 +1238,7 @@ pub fn For(comptime Config: type) type {
             const n = func.insts.len;
             const folded = try scratch.alloc(bool, n);
             @memset(folded, false);
-            if (mode != .native) return folded;
+            if (mode.isSfi()) return folded;
             const ops = func.insts.items(.op);
             const lhs = func.insts.items(.lhs);
             const rhs = func.insts.items(.rhs);
@@ -1317,10 +1317,10 @@ pub fn For(comptime Config: type) type {
             const ops = func.insts.items(.op);
             const worth = try scratch.alloc(u64, n);
             @memset(worth, 0);
-            const constants = Config.REMAT_CONSTANTS and mode == .native;
+            const constants = Config.REMAT_CONSTANTS and !mode.isSfi();
             const fold_extern_call = @hasDecl(Config, "FOLD_EXTERN_CALL") and
                 Config.FOLD_EXTERN_CALL and
-                mode == .native;
+                !mode.isSfi();
             @memset(loose, false);
             for (func.blocks.items, 0..) |block, b| {
                 for (block.inst_start..block.inst_end) |i| {
@@ -1601,20 +1601,20 @@ pub fn For(comptime Config: type) type {
                     .first_call = &.{},
                     .chunks = chunks,
                     .taken = try a.alloc(u64, chunks * Config.MAX_REGS),
-                    .fp_taken = if (has_fp_bank and mode == .native) try a.alloc(u64, chunks * 16) else &.{},
+                    .fp_taken = if (has_fp_bank and !mode.isSfi()) try a.alloc(u64, chunks * 16) else &.{},
                     .where = try a.alloc(Loc, n),
                     .slot_of = try a.alloc(u32, n),
                     .pool = if (@hasDecl(Config, "callerRegs"))
                         Config.callerRegs(func, mode)
-                    else if (mode == .native)
+                    else if (!mode.isSfi())
                         Config.NATIVE_CALLER_REGS
                     else
                         Config.CALLER_REGS,
                     .kept = kept,
-                    .fp_pool = if (has_fp_bank and mode == .native) Config.FP_CALLER_REGS else &.{},
-                    .fp_kept = if (has_fp_bank and mode == .native) Config.FP_CALLEE_REGS_NATIVE else &.{},
+                    .fp_pool = if (has_fp_bank and !mode.isSfi()) Config.FP_CALLER_REGS else &.{},
+                    .fp_kept = if (has_fp_bank and !mode.isSfi()) Config.FP_CALLEE_REGS_NATIVE else &.{},
                     .has_stack_alloc = two_address and mem.findScalar(Op, func.insts.items(.op), .stack_alloc) != null,
-                    .native = mode == .native,
+                    .native = !mode.isSfi(),
                 };
                 @memset(self.taken, 0);
                 if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
@@ -1622,7 +1622,7 @@ pub fn For(comptime Config: type) type {
                 @memset(self.slot_of, NONE);
                 try self.readCalls(masks, fp_masks);
                 try self.readWishes(moves);
-                if (two_address and mode == .native) try self.readHints();
+                if (two_address and !mode.isSfi()) try self.readHints();
                 return self;
             }
 
