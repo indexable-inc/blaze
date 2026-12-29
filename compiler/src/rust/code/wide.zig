@@ -70,9 +70,8 @@ fn divide(c: *Context, x: Pair, y: Pair, signed: bool, rem: bool) !Pair {
     const word = try b.createBlock();
     const head = try b.createBlock();
     const exit = try b.createBlock();
-    const base: u32 = @intCast(c.body.locals.len * lower.stride);
-    if (base > std.math.maxInt(u32) - 4) return error.TooManyLocals;
     const init = [_]V{ dividend.lo, dividend.hi, z, z, try b.constU64(128) };
+    const base = try c.newVars(init.len);
     for (init, 0..) |v, i| try b.writeVar(base + @as(u32, @intCast(i)), b.current_block, v);
     // Widening a word for intermediate arithmetic need not cost 128
     // rounds when both magnitudes still fit. Leave zero on the old path.
