@@ -56,18 +56,15 @@ fn memoryInfo(io: Io, name: []const u8) !?u64 {
 pub fn available(io: Io) !u64 {
     if (try memoryInfo(io, "MemAvailable:")) |free_bytes| return free_bytes;
     const all = try memory(io);
-    switch (@import("builtin").os.tag) {
-        .macos => {
-            var percent: c_int = 0;
-            var size: usize = @sizeOf(c_int);
-            if (std.c.sysctlbyname("kern.memorystatus_level", &percent, &size, null, 0) == 0 and
-                percent >= 0 and
-                percent <= 100)
-            {
-                return all / 100 * @as(u64, @intCast(percent));
-            }
-        },
-        else => {},
+    if (@import("builtin").os.tag == .macos) {
+        var percent: c_int = 0;
+        var size: usize = @sizeOf(c_int);
+        if (std.c.sysctlbyname("kern.memorystatus_level", &percent, &size, null, 0) == 0 and
+            percent >= 0 and
+            percent <= 100)
+        {
+            return all / 100 * @as(u64, @intCast(percent));
+        }
     }
     return all / 2;
 }
