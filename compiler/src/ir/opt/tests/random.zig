@@ -198,12 +198,24 @@ test "questions asked together keep what random programs do" {
             const usual = limits.joined;
             defer limits.joined = usual;
             limits.joined = 8;
-            joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch));
+            joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch, .conditional_compare));
             _ = try @import("../pipeline.zig").optimizeFunc(a, f);
-            joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch));
+            joined += @intFromBool(try @import("../joined_branches.zig").run(a, f, scratch, .conditional_compare));
+        }
+    };
+    const Collapsed = struct {
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            const limits = &@import("../choices.zig").limits;
+            const usual = limits.joined;
+            defer limits.joined = usual;
+            limits.joined = 8;
+            _ = try @import("../joined_branches.zig").run(a, f, scratch, .collapsed_only);
+            _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+            _ = try @import("../joined_branches.zig").run(a, f, scratch, .collapsed_only);
         }
     };
     // Few of them ask two such questions.
     try check(testing.allocator, 1000, each(Pass.pass));
     try testing.expect(Pass.joined > 10);
+    try check(testing.allocator, 400, each(Collapsed.pass));
 }
