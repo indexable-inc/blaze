@@ -7,8 +7,7 @@ const check = @import("../rust/check.zig");
 const reuse = @import("../rust/reuse.zig");
 const publication = @import("../store/publication.zig");
 const sources = @import("sources");
-const names = @import("../rust/names/crate.zig");
-const Crate = names.Crate;
+const Crate = @import("../rust/names/crate.zig").Crate;
 const ids = @import("../rust/ids.zig");
 const format_mod = @import("../rust/names/format.zig");
 const Team = @import("../fast/team.zig").Team;
@@ -285,7 +284,7 @@ fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key
     @memset(out, @splat(0));
     for (plan.units, plan.built, all, out, 0..) |unit, built, *key, *to, i| {
         var h: Gathered = .{};
-        h.update("crate with its text 3");
+        h.update("crate with its lines 1");
         h.update(key);
         if (built) |c| if (!at.published(i)) c.hashFiles(true, &h);
         for (unit.dependencies) |dep| h.update(&out[dep.unit]);

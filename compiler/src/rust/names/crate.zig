@@ -536,7 +536,12 @@ pub const Crate = struct {
             const file = c.texts.getPtr(@fromBackingInt(@intCast(i))) orelse continue;
             h.update(mem.asBytes(&@as(u64, i)));
             Printed.hash(c.options.printed, file.file, h);
-            if (places) file.hashPlaces(s.tokens.starts.?, h);
+            if (!places) continue;
+            // An `f"…"` has the text of the file that it stands in, and that file has the lines already.
+            if (s.tokens.origin == .file) file.hashLines(h);
+            const starts = s.tokens.starts.?;
+            h.update(mem.asBytes(&@as(u64, starts.len())));
+            for (0..starts.len()) |t| h.update(mem.asBytes(&starts.at(t)));
         }
     }
 

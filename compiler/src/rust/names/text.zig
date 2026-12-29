@@ -1,7 +1,6 @@
 //! What stays of a source file's text: enough for the line and column of each byte. The bytes themselves are read again
 //! by the few that show them.
 const std = @import("std");
-const Near = @import("../../store/near.zig").Near;
 const A = std.mem.Allocator;
 const Str = []const u8;
 const mem = std.mem;
@@ -59,12 +58,11 @@ pub const Text = struct {
         };
     }
 
-    /// Hashes all that the line and column of each token are computed from. `starts` has the first byte of each.
-    pub fn hashPlaces(t: *const Text, starts: *const Near, h: anytype) void {
-        h.update(mem.asBytes(&[_]u64{ t.len, t.lines.len, t.rest.len, starts.len() }));
+    /// Hashes all that the line and column of a byte are computed from.
+    pub fn hashLines(t: *const Text, h: anytype) void {
+        h.update(mem.asBytes(&[_]u64{ t.len, t.lines.len, t.rest.len }));
         h.update(mem.sliceAsBytes(t.lines));
         h.update(mem.sliceAsBytes(t.rest));
-        for (0..starts.len()) |i| h.update(mem.asBytes(&starts.at(i)));
     }
 
     /// How many of `list`, which rises, are at most `at`.

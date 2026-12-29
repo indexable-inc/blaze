@@ -222,6 +222,57 @@ test "rust.names text holes preserve expressions and leave escapes for format_ar
     , call.bytes);
 }
 
+test "rust.names the hash of the places in a file takes its lines once, however many texts have holes" {
+    const fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return
+            \\#![no_core] pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;
+            \\#[macro_export] #[rustc_diagnostic_item="format_macro"] macro_rules! format { ($($x:tt)*) => { 1 } }
+            ;
+        }
+    };
+    const Count = struct {
+        bytes: usize = 0,
+
+        pub fn update(n: *@This(), bytes: Str) void {
+            n.bytes += bytes.len;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    const front = @import("crate.zig");
+    const lib = try front.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "std",
+        .file = "lib",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
+    var counts: [2]Count = @splat(.{});
+    for (&counts, [_]usize{ 100, 200 }) |*count, lines| {
+        var source: std.ArrayList(u8) = .empty;
+        for (0..lines) |i| try source.print(a, "fn f{d}(n: u8) {{ f\"{{n}}\"; }}\n", .{i});
+        const c = try front.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(1),
+            .name = "client",
+            .file = "client",
+            .source = source.items,
+            .read = fixture.read,
+            .edition = .blaze2027,
+            .libraries = &.{&lib},
+        });
+        try t.expectEqual(0, c.faults().len);
+        c.hashFiles(true, count);
+    }
+    try t.expect(counts[1].bytes < 3 * counts[0].bytes);
+}
+
 test "rust.names text expands at the literal through the library macro and builtin" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {

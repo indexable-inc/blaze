@@ -21,8 +21,8 @@ fn Given(comptime name: Str) type {
 pub const Settings = struct {
     pub const unsaved = .{"read"};
     /// Not in the key: numbers, raw disk paths and stores of this run, and the crates around this one, which have keys
-    /// of their own. `printed_file` holds the portable root path, and where `printed` counts for locations, `kept.zig`
-    /// hashes each printed file name.
+    /// of their own. `printed_file` holds the portable root path, and where `printed` counts for locations,
+    /// `Crate.hashFiles` hashes each printed file name.
     pub const elsewhere = .{
         "symbols", "file", "id", "deps", "prelude", "libraries", "again", "shown", "printed",
     };
