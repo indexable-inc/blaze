@@ -196,11 +196,82 @@ pub const Input = struct {
         lea_pos: u32,
         jmp_pos: u32,
         table_pos: u32,
+        exhaustive: bool = false,
         idx_reg: u8 = NO,
         absorbed: []const u32,
         targets: []const u32,
         default_target: u32,
     };
+
+    /// Sound unsigned upper bound for a 64-bit SSA integer value derived strictly from its local
+    /// defining instructions. Does not follow `.copy` because x86-64 lowering rewrites bit-count
+    /// and byte-swap instructions into `.copy` placeholders in the lowered function.
+    pub fn scrutineeMax(f: *const ssa.Function, value: u32) ?u64 {
+        return scrutineeMaxAt(f, value, 6);
+    }
+
+    fn scrutineeMaxAt(f: *const ssa.Function, value: u32, fuel: u8) ?u64 {
+        const ops = f.insts.items(.op);
+        if (value >= ops.len) return null;
+        const ty = f.insts.items(.ty)[value];
+        if (ty == .u16 or ty.isFloat() or ty.isPair() or ty.isVector()) return null;
+        const x = f.insts.get(value);
+        return switch (x.op) {
+            .const_u64 => f.constValueAt(value),
+            .load8, .sfi_load8 => 0xff,
+            .load16 => 0xffff,
+            .load32, .ror32 => 0xffff_ffff,
+            .cmp_eq,
+            .cmp_ne,
+            .cmp_lt,
+            .cmp_le,
+            .cmp_ult,
+            .cmp_ule,
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
+            .adds_c,
+            .subs_b,
+            => 1,
+            .bit_and => blk: {
+                if (fuel == 0) break :blk null;
+                const lm = scrutineeMaxAt(f, x.lhs, fuel - 1);
+                const rm = scrutineeMaxAt(f, x.rhs, fuel - 1);
+                if (lm != null and rm != null) break :blk @min(lm.?, rm.?);
+                break :blk lm orelse rm;
+            },
+            .lsr => blk: {
+                if (fuel == 0 or x.rhs >= ops.len or ops[x.rhs] != .const_u64) break :blk null;
+                const shift: u6 = @truncate(f.constValueAt(x.rhs));
+                const lm = scrutineeMaxAt(f, x.lhs, fuel - 1);
+                if (shift == 0) break :blk lm;
+                break :blk (lm orelse math.maxInt(u64)) >> shift;
+            },
+            .urem => blk: {
+                if (fuel == 0 or x.rhs >= ops.len or ops[x.rhs] != .const_u64) break :blk null;
+                const d = f.constValueAt(x.rhs);
+                if (d == 0) break :blk null;
+                const lm = scrutineeMaxAt(f, x.lhs, fuel - 1);
+                break :blk if (lm) |m| @min(m, d - 1) else d - 1;
+            },
+            .udiv => blk: {
+                if (fuel == 0 or x.rhs >= ops.len or ops[x.rhs] != .const_u64) break :blk null;
+                const d = f.constValueAt(x.rhs);
+                if (d == 0) break :blk null;
+                const lm = scrutineeMaxAt(f, x.lhs, fuel - 1);
+                if (d == 1) break :blk lm;
+                break :blk (lm orelse math.maxInt(u64)) / d;
+            },
+            .select => blk: {
+                if (fuel == 0) break :blk null;
+                const tm = scrutineeMaxAt(f, x.rhs, fuel - 1) orelse break :blk null;
+                const fm = scrutineeMaxAt(f, x.aux, fuel - 1) orelse break :blk null;
+                break :blk @max(tm, fm);
+            },
+            else => null,
+        };
+    }
 
     fn choice(in: *const Input, c: ssa.convention.Choice) *const Abi {
         return if (in.named.len == 0) &in.abi else &in.named[@backingInt(c)];
@@ -754,6 +825,16 @@ pub fn For(comptime Isa: type) type {
                     jt.idx_reg >= FP)
                 {
                     return c.fail(.wrong_patch, NONE, jt.head, .junk);
+                }
+                if (jt.exhaustive) {
+                    if (jt.min_val != 0 or jt.norm_pos != jt.lea_pos or jt.cmp_pos != jt.lea_pos) {
+                        return c.fail(.wrong_patch, NONE, jt.head, .junk);
+                    }
+                    const max_bound = Input.scrutineeMax(c.in.f, jt.scrutinee) orelse
+                        return c.fail(.wrong_edge, NONE, jt.scrutinee, .junk);
+                    if (max_bound >= jt.targets.len) {
+                        return c.fail(.wrong_edge, NONE, jt.scrutinee, .junk);
+                    }
                 }
                 var expected: [256]u32 = undefined;
                 var assigned: [256]bool = @splat(false);
@@ -3414,7 +3495,7 @@ pub fn For(comptime Isa: type) type {
             if (c.s.sp != want_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
             // Only the unwinder enters a landing pad.
             const succ = if (c.activeJumpTable()) |jt|
-                target == jt.default_target
+                !jt.exhaustive and target == jt.default_target
             else
                 c.aux[i] == target or (c.ops[i] == .branch and c.rhs[i] == target);
             if (!succ) return c.fail(.wrong_edge, NONE, target, .junk);
@@ -3975,9 +4056,11 @@ pub fn For(comptime Isa: type) type {
                                     if (e.target == target) break;
                                 } else return c.fail(.wrong_edge, NONE, target, .junk);
                             }
-                            for (block_exits) |e| {
-                                if (e.target == jt.default_target) break;
-                            } else return c.fail(.wrong_edge, NONE, jt.default_target, .junk);
+                            if (!jt.exhaustive) {
+                                for (block_exits) |e| {
+                                    if (e.target == jt.default_target) break;
+                                } else return c.fail(.wrong_edge, NONE, jt.default_target, .junk);
+                            }
                             if (missing != 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing)], .junk);
                             return;
                         }

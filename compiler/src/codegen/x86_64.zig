@@ -4274,6 +4274,7 @@ const JumpTablePlan = struct {
     min_val: u64,
     span: u32,
     default_target: u32,
+    exhaustive: bool = false,
     absorbed: []const u32,
     targets: []const u32,
     norm_pos: u32 = 0,
@@ -5243,15 +5244,30 @@ const Lower = struct {
                 s_min = @min(s_min, sv);
                 s_max = @max(s_max, sv);
             }
-            const u_span: u128 = @as(u128, u_max) - @as(u128, u_min);
-            const s_span: u128 = @intCast(@as(i128, s_max) - @as(i128, s_min));
-            const use_signed = s_span < u_span;
-            const span128 = if (use_signed) s_span else u_span;
-            if (span128 > max_span) continue;
-            const span: u32 = @intCast(span128);
+            var min_val: u64 = undefined;
+            var span: u32 = undefined;
+            var exhaustive = false;
+            if (c.counts.len == 0 or c.counts[first.scrutinee] == .ordinary) {
+                if (regalloc_check.Input.scrutineeMax(c.f, first.scrutinee)) |max_bound| {
+                    const exh_span = @max(u_max, max_bound);
+                    if (exh_span <= max_span and unique_len * 2 >= @as(usize, @intCast(exh_span)) + 1) {
+                        min_val = 0;
+                        span = @intCast(exh_span);
+                        exhaustive = true;
+                    }
+                }
+            }
+            if (!exhaustive) {
+                const u_span: u128 = @as(u128, u_max) - @as(u128, u_min);
+                const s_span: u128 = @intCast(@as(i128, s_max) - @as(i128, s_min));
+                const use_signed = s_span < u_span;
+                const span128 = if (use_signed) s_span else u_span;
+                if (span128 > max_span) continue;
+                span = @intCast(span128);
+                if (unique_len * 2 < @as(usize, span) + 1) continue;
+                min_val = if (use_signed) @bitCast(s_min) else u_min;
+            }
             const table_len: usize = @as(usize, span) + 1;
-            if (unique_len * 2 < table_len) continue;
-            const min_val: u64 = if (use_signed) @bitCast(s_min) else u_min;
 
             const targets = try c.tmp.alloc(u32, table_len);
             @memset(targets, default_target);
@@ -5275,6 +5291,7 @@ const Lower = struct {
                 .min_val = min_val,
                 .span = span,
                 .default_target = default_target,
+                .exhaustive = exhaustive,
                 .absorbed = absorbed,
                 .targets = targets,
             });
@@ -5875,6 +5892,7 @@ const Lower = struct {
                     .lea_pos = jt.lea_pos,
                     .jmp_pos = jt.jmp_pos,
                     .table_pos = jt.table_pos,
+                    .exhaustive = jt.exhaustive,
                     .absorbed = jt.absorbed,
                     .targets = jt.targets,
                     .default_target = jt.default_target,
@@ -6352,9 +6370,15 @@ const Lower = struct {
                 if (!lowering.cpu.avx) try lowering.emitVzeroupperIfDirty();
                 if (lowering.jt_by_head.len != 0 and lowering.jt_by_head[block_id] != ssa.NONE) {
                     const jt = &lowering.jump_tables[lowering.jt_by_head[block_id]];
-                    try lowering.read(jt.scrutinee, .rax);
+                    const idx_reg: Reg = if (jt.min_val == 0) try lowering.regOr(jt.scrutinee, .rax) else blk: {
+                        try lowering.read(jt.scrutinee, .rax);
+                        break :blk .rax;
+                    };
+                    assert(idx_reg != .rsp);
+                    assert(idx_reg != .r10);
                     jt.norm_pos = math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange;
                     if (jt.min_val != 0) {
+                        assert(!jt.exhaustive);
                         if (math.cast(i32, @as(i64, @bitCast(jt.min_val)))) |imm_min| {
                             try enc.subImm64(machine_code, a, .rax, imm_min);
                         } else {
@@ -6363,17 +6387,22 @@ const Lower = struct {
                         }
                     }
                     jt.cmp_pos = math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange;
-                    try enc.cmpImm64(machine_code, a, .rax, @intCast(jt.span));
-                    try enc.jccRel32(machine_code, a, .a, 0);
-                    const out_of_range = machine_code.items.len;
+                    var out_of_range: usize = 0;
+                    if (!jt.exhaustive) {
+                        try enc.cmpImm64(machine_code, a, idx_reg, @intCast(jt.span));
+                        try enc.jccRel32(machine_code, a, .a, 0);
+                        out_of_range = machine_code.items.len;
+                    }
                     jt.lea_pos = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
                     try enc.leaRipRel32(machine_code, a, .r10, 0);
-                    try enc.loadSextIndexed32(machine_code, a, .rax, .r10, .rax, .x4, 0);
+                    try enc.loadSextIndexed32(machine_code, a, .rax, .r10, idx_reg, .x4, 0);
                     try enc.addReg64(machine_code, a, .r10, .rax);
                     jt.jmp_pos = math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange;
                     try enc.jmpReg64(machine_code, a, .r10);
-                    try patch(machine_code, out_of_range, machine_code.items.len);
-                    try lowering.hop(jt.default_target);
+                    if (!jt.exhaustive) {
+                        try patch(machine_code, out_of_range, machine_code.items.len);
+                        try lowering.hop(jt.default_target);
+                    }
                     fused.* = null;
                     return;
                 }
@@ -16901,6 +16930,20 @@ test "x86 dense switch chains lower to PC-relative jump tables with bounds check
                 assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
                 self.refused_cases += 1;
             }
+            // 5b. Corrupted `movsxd` destination (`rax` -> `rcx`) while `add` still reads `rax`.
+            {
+                const bad = tmp.dupe(u8, isa.code) catch unreachable;
+                bad[jt.lea_pos + 9] ^= 0x08;
+                assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
+                self.refused_cases += 1;
+            }
+            // 5c. Corrupted `add r10, rax` source (`rax` -> `rcx`) while `movsxd` writes `rax`.
+            {
+                const bad = tmp.dupe(u8, isa.code) catch unreachable;
+                bad[jt.lea_pos + 13] ^= 0x08;
+                assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
+                self.refused_cases += 1;
+            }
             // 6. Corrupted `jmp r10` (`jmp r10` -> `jmp rax`).
             {
                 const bad = tmp.dupe(u8, isa.code) catch unreachable;
@@ -16923,38 +16966,68 @@ test "x86 dense switch chains lower to PC-relative jump tables with bounds check
                 assert(runCase(tmp, in, starts_usize, edges, bad, bad_jts) == .wrong_edge);
                 self.refused_cases += 1;
             }
-            // 8. Bounds check compares wrong register (`cmp rax, span` -> `cmp rdi, span`) while load indexes `rax`.
-            {
-                const bad = tmp.dupe(u8, isa.code) catch unreachable;
-                assert(bad[jt.cmp_pos + 2] == 0xf8);
-                bad[jt.cmp_pos + 2] = 0xff;
-                assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
-                self.refused_cases += 1;
+            if (!jt.exhaustive) {
+                // 8. Bounds check compares wrong register while load indexes `jt.idx_reg`.
+                {
+                    const bad = tmp.dupe(u8, isa.code) catch unreachable;
+                    assert((bad[jt.cmp_pos + 2] & 0xf8) == 0xf8);
+                    bad[jt.cmp_pos + 2] ^= 1;
+                    assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
+                    self.refused_cases += 1;
+                }
+                // 9. Signed branch (`jg`) instead of unsigned (`ja`) for the bounds guard.
+                {
+                    const bad = tmp.dupe(u8, isa.code) catch unreachable;
+                    assert(bad[jt.lea_pos - 5] == 0x87);
+                    bad[jt.lea_pos - 5] = 0x8f;
+                    assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
+                    self.refused_cases += 1;
+                }
+                // 10. Normalization immediate mismatch (when `min_val != 0`, corrupt the subtracted constant).
+                if (jt.min_val != 0) {
+                    const bad = tmp.dupe(u8, isa.code) catch unreachable;
+                    bad[jt.norm_pos + 3] ^= 1;
+                    assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
+                    self.refused_cases += 1;
+                }
+                // 12. Setting `exhaustive = true` while `cmp + ja` is present (`cmp_pos != lea_pos`).
+                {
+                    const bad_jts = tmp.dupe(regalloc_check.Input.JumpTable, in.jump_tables) catch unreachable;
+                    bad_jts[0].exhaustive = true;
+                    assert(runCase(tmp, in, starts_usize, edges, isa.code, bad_jts) == .wrong_patch);
+                    self.refused_cases += 1;
+                }
+            } else {
+                assert(jt.min_val == 0);
+                assert(jt.norm_pos == jt.lea_pos);
+                assert(jt.cmp_pos == jt.lea_pos);
+                // 8b. Clearing `exhaustive` on an exhaustive table (no `cmp + ja`) must be rejected.
+                {
+                    const bad_jts = tmp.dupe(regalloc_check.Input.JumpTable, in.jump_tables) catch unreachable;
+                    bad_jts[0].exhaustive = false;
+                    assert(runCase(tmp, in, starts_usize, edges, isa.code, bad_jts) == .wrong_patch);
+                    self.refused_cases += 1;
+                }
+                // 9b. Non-zero `min_val` on an exhaustive table must be rejected.
+                {
+                    const bad_jts = tmp.dupe(regalloc_check.Input.JumpTable, in.jump_tables) catch unreachable;
+                    bad_jts[0].min_val = 1;
+                    assert(runCase(tmp, in, starts_usize, edges, isa.code, bad_jts) == .wrong_patch);
+                    self.refused_cases += 1;
+                }
             }
-            // 9. Signed branch (`jg`) instead of unsigned (`ja`) for the bounds guard.
-            {
-                const bad = tmp.dupe(u8, isa.code) catch unreachable;
-                assert(bad[jt.lea_pos - 5] == 0x87);
-                bad[jt.lea_pos - 5] = 0x8f;
-                assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
-                self.refused_cases += 1;
-            }
-            // 10. Normalization immediate mismatch (when `min_val != 0`, corrupt the subtracted constant).
-            if (jt.min_val != 0) {
-                const bad = tmp.dupe(u8, isa.code) catch unreachable;
-                bad[jt.norm_pos + 3] ^= 1;
-                assert(runCase(tmp, in, starts_usize, edges, bad, in.jump_tables) == .wrong_patch);
-                self.refused_cases += 1;
-            }
-            // 11. Internal branch jumping over the bounds check straight to `jt.lea_pos` must be rejected.
+            // 11. Internal branch jumping into the dispatch sequence must be rejected.
             if (jt.head == 0) {
                 const ins_len: u32 = 8;
                 const cut = jt.norm_pos;
                 const bad = tmp.alloc(u8, isa.code.len + ins_len) catch unreachable;
                 @memcpy(bad[0..cut], isa.code[0..cut]);
-                // 3x `nop; test rax, rax; jz rel8 -> (jt.lea_pos + ins_len)` (8 bytes preserves table alignment).
-                const disp: i8 = @intCast(@as(i64, jt.lea_pos) - @as(i64, cut));
-                bad[cut..][0..8].* = .{ 0x90, 0x90, 0x90, 0x48, 0x85, 0xc0, 0x74, @bitCast(disp) };
+                // 3x `nop; test idx_reg, idx_reg; jz rel8 -> (target + ins_len)` (8 bytes preserves table alignment).
+                assert(jt.idx_reg < 8);
+                const test_modrm: u8 = 0xc0 | (jt.idx_reg << 3) | jt.idx_reg;
+                const jump_dest = if (jt.exhaustive) jt.lea_pos + 7 else jt.lea_pos;
+                const disp: i8 = @intCast(@as(i64, jump_dest) - @as(i64, cut));
+                bad[cut..][0..8].* = .{ 0x90, 0x90, 0x90, 0x48, 0x85, test_modrm, 0x74, @bitCast(disp) };
                 @memcpy(bad[cut + ins_len ..], isa.code[cut..]);
                 const sh_starts = tmp.dupe(usize, starts_usize) catch unreachable;
                 for (sh_starts[1..]) |*s| s.* += ins_len;
@@ -16990,7 +17063,441 @@ test "x86 dense switch chains lower to PC-relative jump tables with bounds check
     var checked = try compileModule(a, &m, .native);
     defer checked.deinit(a);
     try t.expectEqual(@as(u32, 4), witness.checked_fns);
-    try t.expectEqual(@as(u32, 4 * 9 + 2 + 3), witness.refused_cases);
+    try t.expectEqual(@as(u32, 3 * 12 + 11 + 2 + 3), witness.refused_cases);
+}
+
+test "x86 exhaustive jump tables omit bounds checks for provably bounded scrutinees and reject spoofing" {
+    const t = testing;
+    const a = t.allocator;
+
+    const ScrutKind = enum {
+        and15,
+        lsr60,
+        load8_shr5,
+        urem12,
+        load8_udiv16,
+        select_masked,
+        noncontig_mask,
+        unbounded,
+        and31,
+        lsr64,
+        copy_and15,
+    };
+
+    const buildBoundedSwitch = struct {
+        fn build(
+            alloc: Allocator,
+            name: []const u8,
+            kind: ScrutKind,
+            keys: []const u64,
+            vals: []const u64,
+            default_val: u64,
+        ) !ssa.Function {
+            const is_ptr = kind == .load8_shr5 or kind == .load8_udiv16;
+            const p_ty: ssa.IrType = if (is_ptr) .ptr else .u64;
+            var b = try ssa.SsaBuilder.init(alloc, name, &.{p_ty}, .u64);
+            defer b.deinit();
+            var chain: [32]ssa.BlockId = undefined;
+            var arms: [32]ssa.BlockId = undefined;
+            for (0..keys.len) |k| {
+                chain[k] = try b.createBlock();
+                arms[k] = try b.createBlock();
+            }
+            const def_blk = try b.createBlock();
+            b.switchToBlock(chain[0]);
+            const x = try b.param(0);
+            const scrut: ssa.ValueId = switch (kind) {
+                .and15 => try b.bitAnd(x, try b.constU64(0xf)),
+                .lsr60 => try b.lsr(x, try b.constU64(60)),
+                .load8_shr5 => try b.lsr(try b.load8(x, 0), try b.constU64(5)),
+                .urem12 => try b.urem(x, try b.constU64(12)),
+                .load8_udiv16 => try b.udiv(try b.load8(x, 0), try b.constU64(16)),
+                .select_masked => blk: {
+                    const cond = try b.bitAnd(x, try b.constU64(16));
+                    const lo = try b.bitAnd(x, try b.constU64(7));
+                    const hi = try b.bitAnd(x, try b.constU64(15));
+                    break :blk try b.select(.u64, cond, hi, lo);
+                },
+                .noncontig_mask => try b.bitAnd(x, try b.constU64(0x17)),
+                .unbounded => x,
+                .and31 => try b.bitAnd(x, try b.constU64(0x1f)),
+                .lsr64 => try b.lsr(x, try b.constU64(64)),
+                .copy_and15 => try b.know(try b.bitAnd(x, try b.constU64(0xf)), .{ .below = 16 }),
+            };
+            for (keys, 0..) |key, k| {
+                b.switchToBlock(chain[k]);
+                const next = if (k + 1 < keys.len) chain[k + 1] else def_blk;
+                const cmp = try b.cmp(.cmp_eq, scrut, try b.constU64(key));
+                try b.branch(cmp, arms[k], next);
+            }
+            for (vals, 0..) |v, k| {
+                b.switchToBlock(arms[k]);
+                try b.ret(try b.constU64(v));
+            }
+            b.switchToBlock(def_blk);
+            try b.ret(try b.constU64(default_val));
+            return b.finish();
+        }
+    }.build;
+
+    // Direct unit checks of `regalloc_check.Input.scrutineeMax` boundaries and rejections.
+    {
+        const BoundCase = enum {
+            param,
+            and15,
+            copy_and15,
+            load8,
+            load16,
+            load32,
+            sh0,
+            sh64,
+            sh60,
+            load8_sh5,
+            rem0,
+            rem12,
+            div0,
+            div1,
+            load8_div16,
+            sel_ok,
+            sel_bad,
+            both_and,
+            u16_and,
+        };
+        const cases = [_]struct { kind: BoundCase, want: ?u64 }{
+            .{ .kind = .param, .want = null },
+            .{ .kind = .and15, .want = 15 },
+            .{ .kind = .copy_and15, .want = null },
+            .{ .kind = .load8, .want = 255 },
+            .{ .kind = .load16, .want = 0xffff },
+            .{ .kind = .load32, .want = 0xffff_ffff },
+            .{ .kind = .sh0, .want = null },
+            .{ .kind = .sh64, .want = null },
+            .{ .kind = .sh60, .want = 15 },
+            .{ .kind = .load8_sh5, .want = 7 },
+            .{ .kind = .rem0, .want = null },
+            .{ .kind = .rem12, .want = 11 },
+            .{ .kind = .div0, .want = null },
+            .{ .kind = .div1, .want = null },
+            .{ .kind = .load8_div16, .want = 15 },
+            .{ .kind = .sel_ok, .want = 15 },
+            .{ .kind = .sel_bad, .want = null },
+            .{ .kind = .both_and, .want = 31 },
+            .{ .kind = .u16_and, .want = null },
+        };
+        for (cases) |tc| {
+            var b = try ssa.SsaBuilder.init(a, "bounds_unit", &.{ .u64, .ptr }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            const p = try b.param(1);
+            const val: ssa.ValueId = switch (tc.kind) {
+                .param => x,
+                .and15 => try b.bitAnd(x, try b.constU64(15)),
+                .copy_and15 => try b.know(try b.bitAnd(x, try b.constU64(15)), .{ .below = 16 }),
+                .load8 => try b.load8(p, 0),
+                .load16 => try b.load16(p, 0),
+                .load32 => try b.load32(p, 0),
+                .sh0 => try b.lsr(x, try b.constU64(0)),
+                .sh64 => try b.lsr(x, try b.constU64(64)),
+                .sh60 => try b.lsr(x, try b.constU64(60)),
+                .load8_sh5 => try b.lsr(try b.load8(p, 0), try b.constU64(5)),
+                .rem0 => try b.urem(x, try b.constU64(0)),
+                .rem12 => try b.urem(x, try b.constU64(12)),
+                .div0 => try b.udiv(x, try b.constU64(0)),
+                .div1 => try b.udiv(x, try b.constU64(1)),
+                .load8_div16 => try b.udiv(try b.load8(p, 0), try b.constU64(16)),
+                .sel_ok => try b.select(
+                    .u64,
+                    x,
+                    try b.bitAnd(x, try b.constU64(15)),
+                    try b.lsr(try b.load8(p, 0), try b.constU64(5)),
+                ),
+                .sel_bad => try b.select(.u64, x, try b.bitAnd(x, try b.constU64(15)), x),
+                .both_and => try b.bitAnd(try b.load8(p, 0), try b.constU64(31)),
+                .u16_and => try b.bitAnd(x, try b.constU64(15)),
+            };
+            try b.ret(val);
+            var f = try b.finish();
+            defer f.deinit(a);
+            const ret_val = f.insts.items(.lhs)[f.blocks.items[0].inst_end - 1];
+            if (tc.kind == .u16_and) f.insts.items(.ty)[ret_val] = .u16;
+            try t.expectEqual(tc.want, regalloc_check.Input.scrutineeMax(&f, ret_val));
+        }
+    }
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const k0_14 = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+    const v0_14 = [_]u64{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 };
+    const k1_15 = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const k0_15 = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const v0_15 = [_]u64{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160 };
+    const k0_6 = [_]u64{ 0, 1, 2, 3, 4, 5, 6 };
+    const v0_6 = [_]u64{ 11, 22, 33, 44, 55, 66, 77 };
+    const k0_10 = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const v0_10 = [_]u64{ 5, 15, 25, 35, 45, 55, 65, 75, 85, 95, 105 };
+    const k0_7 = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const v0_7 = [_]u64{ 3, 6, 9, 12, 15, 18, 21, 24 };
+    const k_noncontig = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19 };
+    const v_noncontig = [_]u64{ 100, 101, 102, 103, 104, 105, 106, 107, 116, 117, 118, 119 };
+
+    // Positive exhaustive cases (0..8).
+    const and15_hi_id = try m.addFunction(a, try buildBoundedSwitch(a, "and15_hi", .and15, &k0_14, &v0_14, 999));
+    const and15_lo_id = try m.addFunction(a, try buildBoundedSwitch(a, "and15_lo", .and15, &k1_15, &v0_14, 998));
+    const and15_full_id = try m.addFunction(a, try buildBoundedSwitch(a, "and15_full", .and15, &k0_15, &v0_15, 997));
+    const lsr60_id = try m.addFunction(a, try buildBoundedSwitch(a, "lsr60", .lsr60, &k0_14, &v0_14, 996));
+    const load8_shr5_id = try m.addFunction(a, try buildBoundedSwitch(a, "load8_shr5", .load8_shr5, &k0_6, &v0_6, 995));
+    const urem12_id = try m.addFunction(a, try buildBoundedSwitch(a, "urem12", .urem12, &k0_10, &v0_10, 994));
+    const load8_udiv16_id = try m.addFunction(
+        a,
+        try buildBoundedSwitch(a, "load8_udiv16", .load8_udiv16, &k0_14, &v0_14, 993),
+    );
+    const select_id = try m.addFunction(
+        a,
+        try buildBoundedSwitch(a, "select_masked", .select_masked, &k0_14, &v0_14, 992),
+    );
+    const noncontig_id = try m.addFunction(
+        a,
+        try buildBoundedSwitch(a, "noncontig_mask", .noncontig_mask, &k_noncontig, &v_noncontig, 991),
+    );
+
+    // Negative controls (9..12): MUST NOT be exhaustive (must emit `cmp + ja`).
+    const unbounded_id = try m.addFunction(a, try buildBoundedSwitch(a, "unbounded", .unbounded, &k0_14, &v0_14, 888));
+    const and31_id = try m.addFunction(a, try buildBoundedSwitch(a, "and31_sparse8", .and31, &k0_7, &v0_7, 887));
+    const lsr64_id = try m.addFunction(a, try buildBoundedSwitch(a, "lsr64_wraps", .lsr64, &k0_14, &v0_14, 886));
+    const copy_id = try m.addFunction(a, try buildBoundedSwitch(a, "copy_and15", .copy_and15, &k0_14, &v0_14, 885));
+
+    // Witness verifies exact `exhaustive` classification and proves `regalloc_check` rejects
+    // stripping `cmp + ja` + spoofing `exhaustive = true` on every non-exhaustive control.
+    const ExhWitness = struct {
+        witness: check.Witness = .{ .see = see },
+        exhaustive_seen: u32 = 0,
+        guarded_seen: u32 = 0,
+        spoof_rejected: u32 = 0,
+
+        fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            assert(in.jump_tables.len == 1);
+            const jt = in.jump_tables[0];
+            const name = in.f.name;
+            const want_exh = !mem.eql(u8, name, "unbounded") and
+                !mem.eql(u8, name, "and31_sparse8") and
+                !mem.eql(u8, name, "lsr64_wraps") and
+                !mem.eql(u8, name, "copy_and15");
+            assert(jt.exhaustive == want_exh);
+            if (jt.exhaustive) {
+                assert(jt.min_val == 0);
+                assert(jt.norm_pos == jt.lea_pos);
+                assert(jt.cmp_pos == jt.lea_pos);
+                self.exhaustive_seen += 1;
+                return;
+            }
+            self.guarded_seen += 1;
+            // Strip `cmp + ja` (between `cmp_pos` and `lea_pos`) and trailing `hop(default)` after `jmp_pos`,
+            // then spoof `exhaustive = true` with consistent table offsets and marks: `regalloc_check`
+            // MUST reject every unbounded / under-spanned scrutinee with `.wrong_edge`.
+            var arena = heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const tmp = arena.allocator();
+            const guard_len = jt.lea_pos - jt.cmp_pos;
+            const disp_end = jt.jmp_pos + 3;
+            const blk0_end = in.starts[1];
+            const tail_len = blk0_end - disp_end;
+            const cut_total = guard_len + tail_len;
+            const new_body_end = in.body_end - cut_total;
+            const new_table_pos = (new_body_end + 3) & ~@as(u32, 3);
+            const pad_len = new_table_pos - new_body_end;
+            const tbl_bytes = jt.targets.len * 4;
+            const bad = tmp.alloc(u8, new_table_pos + tbl_bytes) catch unreachable;
+            @memcpy(bad[0..jt.cmp_pos], isa.code[0..jt.cmp_pos]);
+            const new_lea_pos = jt.cmp_pos;
+            const new_jmp_pos = jt.jmp_pos - guard_len;
+            @memcpy(bad[new_lea_pos .. new_jmp_pos + 3], isa.code[jt.lea_pos..disp_end]);
+            @memcpy(bad[new_jmp_pos + 3 .. new_body_end], isa.code[blk0_end..in.body_end]);
+            @memset(bad[new_body_end..new_table_pos], 0xcc);
+            const lea_disp: i32 = @intCast(@as(i64, new_table_pos) - @as(i64, new_lea_pos + 7));
+            mem.writeInt(i32, bad[new_lea_pos + 3 ..][0..4], lea_disp, .little);
+
+            const sh_starts = tmp.alloc(usize, in.starts.len) catch unreachable;
+            sh_starts[0] = in.starts[0];
+            for (in.starts[1..], sh_starts[1..]) |s, *d| d.* = s - cut_total;
+            for (jt.targets, 0..) |target, k| {
+                const delta: i32 = @intCast(@as(i64, @intCast(sh_starts[target])) - @as(i64, new_table_pos));
+                mem.writeInt(i32, bad[new_table_pos + k * 4 ..][0..4], delta, .little);
+            }
+            const sh_marks = tmp.dupe(check.Mark, in.marks) catch unreachable;
+            for (sh_marks) |*mk| {
+                if (mk.pos >= blk0_end) mk.pos -= cut_total;
+            }
+            var sh_edges: ArrayListUnmanaged(check.Emitted.Edge) = .empty;
+            for (in.jumps) |j| {
+                if (j.pos >= disp_end and j.pos < blk0_end) continue;
+                const pos = if (j.pos >= blk0_end) j.pos - cut_total else j.pos;
+                sh_edges.append(tmp, .{ .end = pos + 5, .block = j.target }) catch unreachable;
+            }
+            _ = pad_len;
+            const bad_jts = tmp.dupe(regalloc_check.Input.JumpTable, in.jump_tables) catch unreachable;
+            bad_jts[0].exhaustive = true;
+            bad_jts[0].norm_pos = new_lea_pos;
+            bad_jts[0].cmp_pos = new_lea_pos;
+            bad_jts[0].lea_pos = new_lea_pos;
+            bad_jts[0].jmp_pos = new_jmp_pos;
+            bad_jts[0].table_pos = new_table_pos;
+
+            const empty_refs = [_]Relocation{};
+            const built = check.input(tmp, in.f, .sysv, in.locs, in.masks, in.fp_masks, empty_refs, .{
+                .code = bad,
+                .marks = sh_marks,
+                .starts = sh_starts,
+                .edges = sh_edges.items,
+                .exit = new_body_end,
+                .frame = @intCast(in.frame - in.gap),
+                .alignment = if (in.gap != 0) 32 else 16,
+                .framed = in.abi.frame != regalloc_check.NO,
+                .landings = in.landings,
+                .vectors = in.vectors,
+                .shrink_wrap = in.shrink_wrap,
+                .jump_tables = bad_jts,
+            }) catch unreachable;
+            var fault: regalloc_check.Fault = .{};
+            const res = regalloc_check.For(check.Decoder).run(tmp, built, .{ .code = bad }, &fault);
+            assert(res == error.WrongAllocation);
+            assert(fault.kind == .wrong_edge);
+            self.spoof_rejected += 1;
+        }
+    };
+
+    var w = ExhWitness{};
+    check.witness = &w.witness;
+    defer check.witness = null;
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        if (mode == .native_windows) check.witness = null;
+        var c = try compileModule(a, &m, mode);
+        defer c.deinit(a);
+        // Every function emits a jump table (`jmp r10` = `41 ff e2`).
+        for ([_]ssa.FnId{
+            and15_hi_id,
+            and15_lo_id,
+            and15_full_id,
+            lsr60_id,
+            load8_shr5_id,
+            urem12_id,
+            load8_udiv16_id,
+            select_id,
+            noncontig_id,
+            unbounded_id,
+            and31_id,
+            lsr64_id,
+            copy_id,
+        }) |id| {
+            try t.expect(mem.find(u8, c.functionBytes(id), "\x41\xff\xe2") != null);
+        }
+        // Exhaustive tables have no `ja rel32` (`0f 87`) or `ja rel8` (`77`) bounds branch.
+        for ([_]ssa.FnId{ and15_hi_id, and15_lo_id, and15_full_id, lsr60_id, load8_shr5_id, urem12_id }) |id| {
+            try t.expect(mem.find(u8, c.functionBytes(id), "\x0f\x87") == null);
+            try t.expect(mem.findScalar(u8, c.functionBytes(id), 0x77) == null);
+        }
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &c);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const f_hi = try arena.getFn(*const fn (u64) callconv(abi) u64, and15_hi_id);
+            const f_lo = try arena.getFn(*const fn (u64) callconv(abi) u64, and15_lo_id);
+            const f_full = try arena.getFn(*const fn (u64) callconv(abi) u64, and15_full_id);
+            const f_lsr = try arena.getFn(*const fn (u64) callconv(abi) u64, lsr60_id);
+            const f_b8sh5 = try arena.getFn(*const fn (*const u8) callconv(abi) u64, load8_shr5_id);
+            const f_rem = try arena.getFn(*const fn (u64) callconv(abi) u64, urem12_id);
+            const f_div = try arena.getFn(*const fn (*const u8) callconv(abi) u64, load8_udiv16_id);
+            const f_sel = try arena.getFn(*const fn (u64) callconv(abi) u64, select_id);
+            const f_nc = try arena.getFn(*const fn (u64) callconv(abi) u64, noncontig_id);
+            const f_unb = try arena.getFn(*const fn (u64) callconv(abi) u64, unbounded_id);
+            const f_a31 = try arena.getFn(*const fn (u64) callconv(abi) u64, and31_id);
+            const f_sh64 = try arena.getFn(*const fn (u64) callconv(abi) u64, lsr64_id);
+            const f_cp = try arena.getFn(*const fn (u64) callconv(abi) u64, copy_id);
+
+            for (0..32) |i| {
+                const u: u64 = @intCast(i);
+                const nib = u & 15;
+                try t.expectEqual(if (nib < 15) v0_14[nib] else 999, f_hi(u));
+                try t.expectEqual(if (nib >= 1) v0_14[nib - 1] else 998, f_lo(u));
+                try t.expectEqual(v0_15[nib], f_full(u));
+                try t.expectEqual(if (nib < 15) v0_14[nib] else 996, f_lsr((nib << 60) | 0x1234));
+                const r12 = u % 12;
+                try t.expectEqual(if (r12 < 11) v0_10[r12] else 994, f_rem(u));
+                const sel_k = if ((u & 16) != 0) (u & 15) else (u & 7);
+                try t.expectEqual(if (sel_k < 15) v0_14[sel_k] else 992, f_sel(u));
+                const nc_k = u & 0x17;
+                const want_nc: u64 = if (nc_k <= 7)
+                    v_noncontig[nc_k]
+                else if (nc_k >= 16 and nc_k <= 19)
+                    v_noncontig[nc_k - 8]
+                else
+                    991;
+                try t.expectEqual(want_nc, f_nc(u));
+                try t.expectEqual(if (u < 15) v0_14[u] else 888, f_unb(u));
+                try t.expectEqual(if ((u & 31) < 8) v0_7[u & 31] else 887, f_a31(u));
+                try t.expectEqual(if (u < 15) v0_14[u] else 886, f_sh64(u));
+                try t.expectEqual(if (nib < 15) v0_14[nib] else 885, f_cp(u));
+            }
+            for (0..256) |b_i| {
+                const byte: u8 = @intCast(b_i);
+                const major = byte >> 5;
+                try t.expectEqual(if (major < 7) v0_6[major] else 995, f_b8sh5(&byte));
+                const q = byte / 16;
+                try t.expectEqual(if (q < 15) v0_14[q] else 993, f_div(&byte));
+            }
+            try t.expectEqual(@as(u64, 888), f_unb(math.maxInt(u64)));
+            try t.expectEqual(@as(u64, 886), f_sh64(math.maxInt(u64)));
+        }
+    }
+    try t.expectEqual(@as(u32, 9), w.exhaustive_seen);
+    try t.expectEqual(@as(u32, 4), w.guarded_seen);
+    try t.expectEqual(@as(u32, 4), w.spoof_rejected);
+
+    // High-register (`r8`, `r12`) SIB index coverage (REX.X=1, including SIB index field 4 = `r12`)
+    // for both exhaustive (`and15_hi`) and guarded `min_val == 0` (`unbounded`) jump tables.
+    const HighRegWitness = struct {
+        witness: check.Witness = .{ .see = see },
+        want_reg: u8,
+        seen: u32 = 0,
+
+        fn see(wt: *check.Witness, in: regalloc_check.Input, _: check.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", wt);
+            assert(in.jump_tables.len == 1);
+            assert(in.jump_tables[0].idx_reg == self.want_reg);
+            self.seen += 1;
+        }
+    };
+    for ([_]u8{ 8, 12 }) |hi_reg| {
+        var hm: ssa.Module = .{};
+        defer hm.deinit(a);
+        const h_exh = try hm.addFunction(a, try buildBoundedSwitch(a, "hi_exh", .and15, &k0_14, &v0_14, 999));
+        const h_grd = try hm.addFunction(a, try buildBoundedSwitch(a, "hi_grd", .unbounded, &k0_14, &v0_14, 888));
+        const prev = regalloc.withheld;
+        regalloc.withheld = ~(@as(u32, 1) << @intCast(hi_reg));
+        defer regalloc.withheld = prev;
+        var hw = HighRegWitness{ .want_reg = hi_reg };
+        check.witness = &hw.witness;
+        defer check.witness = null;
+        var hc = try compileModule(a, &hm, .native);
+        defer hc.deinit(a);
+        try t.expectEqual(@as(u32, 2), hw.seen);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &hc);
+            defer arena.deinit();
+            const f_exh = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, h_exh);
+            const f_grd = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, h_grd);
+            for (0..20) |i| {
+                const u: u64 = @intCast(i);
+                try t.expectEqual(if ((u & 15) < 15) v0_14[u & 15] else 999, f_exh(u));
+                try t.expectEqual(if (u < 15) v0_14[u] else 888, f_grd(u));
+            }
+        }
+    }
 }
 
 test "x86 BMI1 blsr/blsi/blsmsk, BMI2 bzhi, and adc/sbb carry chains with JIT and regalloc_check" {
