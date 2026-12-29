@@ -13,6 +13,8 @@ const mem = std.mem;
 
 const skip = enc.forward;
 const bind = enc.bind;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const math = std.math;
 
 pub fn xmmHome(loc: common.Loc) ?u4 {
     return if (loc.tag == .reg and loc.val >= FP) @intCast(loc.val - FP) else null;
@@ -101,12 +103,13 @@ fn vexMem(
     return vexMemW(b, a, map, pp, wide, false, op, r, vvvv, base, d);
 }
 
-fn vexIndexed(
+fn vexIndexedW(
     b: anytype,
     a: Allocator,
     map: u5,
     pp: u2,
-    wide: bool,
+    wide_w: bool,
+    wide_vec: bool,
     op: u8,
     r: u4,
     vvvv: u4,
@@ -123,7 +126,7 @@ fn vexIndexed(
     const fits8 = d >= -128 and d <= 127;
     const mode: u8 = if (d == 0 and low_base != 5) 0 else if (fits8) 1 else 2;
     const sib: u8 = (@as(u8, @backingInt(scale)) << 6) | (@as(u8, xm & 7) << 3) | low_base;
-    try vexPrefix(b, a, map, pp, wide, false, @truncate(r >> 3), @truncate(xm >> 3), @truncate(bm >> 3), vvvv);
+    try vexPrefix(b, a, map, pp, wide_w, wide_vec, @truncate(r >> 3), @truncate(xm >> 3), @truncate(bm >> 3), vvvv);
     try b.appendSlice(a, &.{ op, (mode << 6) | (@as(u8, r & 7) << 3) | 4, sib });
     if (mode == 1) {
         try b.append(a, @bitCast(@as(i8, @intCast(d))));
@@ -132,6 +135,23 @@ fn vexIndexed(
         mem.writeInt(i32, &bytes, d, .little);
         try b.appendSlice(a, &bytes);
     }
+}
+
+fn vexIndexed(
+    b: anytype,
+    a: Allocator,
+    map: u5,
+    pp: u2,
+    wide: bool,
+    op: u8,
+    r: u4,
+    vvvv: u4,
+    base: enc.Reg,
+    index: enc.Reg,
+    scale: enc.Scale,
+    d: i32,
+) !void {
+    return vexIndexedW(b, a, map, pp, wide, false, op, r, vvvv, base, index, scale, d);
 }
 
 pub fn movaps(c: anytype, dst: u4, src: u4) !void {
@@ -1616,6 +1636,111 @@ fn lookupTable(c: anytype) !void {
     }
 }
 
+/// Folded addressing mode (`[base + disp]` or `[base + index*scale + disp]`) for vector loads/stores and
+/// 256-bit memory-operand VEX/EVEX ALU/FMA/shuffle ops.
+pub const VecMemAddr = struct {
+    base: u32,
+    index: u32 = ssa.NONE,
+    scale: enc.Scale = .x1,
+    disp: i32 = 0,
+};
+
+/// Single-use 256-bit `vload128` folded directly into operand `arg_idx` (`0` = lhs, `1` = rhs) of a consuming op.
+pub const VecMemFold = struct {
+    arg_idx: u8,
+    addr: VecMemAddr,
+};
+
+const ResolvedMem = struct {
+    base: enc.Reg,
+    index: ?enc.Reg = null,
+    scale: enc.Scale = .x1,
+    disp: i32 = 0,
+};
+
+fn resolveVecMem(c: anytype, addr: VecMemAddr, width_bytes: u32) !ResolvedMem {
+    if (addr.index == ssa.NONE) {
+        const loc = c.loc[addr.base];
+        if (loc.tag == .stack_obj and
+            addr.disp >= 0 and
+            @as(i64, loc.val) + addr.disp <= math.maxInt(i32) and
+            @as(u64, @intCast(addr.disp)) + width_bytes <= c.f.insts.items(.lhs)[addr.base])
+        {
+            return .{ .base = .rsp, .disp = @intCast(@as(i64, loc.val) + addr.disp) };
+        }
+        return .{ .base = try c.regOr(addr.base, .r10), .disp = addr.disp };
+    }
+    const base = try c.regOr(addr.base, .r10);
+    const index = try c.regOr(addr.index, .r11);
+    assert(index != .rsp);
+    return .{ .base = base, .index = index, .scale = addr.scale, .disp = addr.disp };
+}
+
+fn emitVex256Mem(c: anytype, map: u5, pp: u2, wide_w: bool, opcode: u8, r: u4, vvvv: u4, rm: ResolvedMem) !void {
+    if (rm.index) |idx| {
+        return vexIndexedW(c.b, c.a, map, pp, wide_w, true, opcode, r, vvvv, rm.base, idx, rm.scale, rm.disp);
+    }
+    return vexMemW(c.b, c.a, map, pp, wide_w, true, opcode, r, vvvv, rm.base, rm.disp);
+}
+
+fn emitEvex256Mem(c: anytype, map: u2, pp: u2, wide_w: bool, opcode: u8, r: u5, vvvv: u5, rm: ResolvedMem) !void {
+    if (rm.index) |idx| {
+        return evex.memIndexed(c.b, c.a, map, pp, wide_w, .v256, opcode, r, vvvv, rm.base, idx, rm.scale, rm.disp, 32);
+    }
+    return evex.memDisp(c.b, c.a, map, pp, wide_w, .v256, opcode, r, vvvv, rm.base, rm.disp, 32);
+}
+
+fn vecLoadMemAddr(c: anytype, dst: u5, rm: ResolvedMem, vl: evex.VL) !void {
+    const idx = rm.index orelse return vecLoadMem(c, dst, rm.base, rm.disp, vl);
+    if (vl == .v512 or dst >= 16) {
+        assert(c.cpu.avx512f);
+        if (vl != .v512) assert(c.cpu.avx512vl);
+        return evex.vmovdqu64LoadIndexed(c.b, c.a, vl, dst, rm.base, idx, rm.scale, rm.disp);
+    }
+    assert(c.cpu.avx);
+    return vexIndexedW(c.b, c.a, 1, 2, false, vl == .v256, 0x6f, @intCast(dst), 0, rm.base, idx, rm.scale, rm.disp);
+}
+
+fn vecStoreMemAddr(c: anytype, rm: ResolvedMem, src: u5, vl: evex.VL) !void {
+    const idx = rm.index orelse return vecStoreMem(c, rm.base, rm.disp, src, vl);
+    if (vl == .v512 or src >= 16) {
+        assert(c.cpu.avx512f);
+        if (vl != .v512) assert(c.cpu.avx512vl);
+        return evex.vmovdqu64StoreIndexed(c.b, c.a, vl, rm.base, idx, rm.scale, rm.disp, src);
+    }
+    assert(c.cpu.avx);
+    return vexIndexedW(c.b, c.a, 1, 2, false, vl == .v256, 0x7f, @intCast(src), 0, rm.base, idx, rm.scale, rm.disp);
+}
+
+fn emitVecTwoOpMem(c: anytype, op: ssa.VectorOp, sse: BinarySse, out: u5, lhs: u5, rm: ResolvedMem) !void {
+    const pp: u2 = if (sse.prefix == 0x66) 1 else 0;
+    if (out < 16 and lhs < 16) {
+        return emitVex256Mem(c, 1, pp, false, sse.opcode, @intCast(out), @intCast(lhs), rm);
+    }
+    assert(c.cpu.avx512f and c.cpu.avx512vl);
+    if (evexBinary(c.cpu, op)) |e| {
+        return emitEvex256Mem(c, 1, e.pp, e.wide_w, e.opcode, out, lhs, rm);
+    }
+    const l_lo: u4 = if (lhs >= 16) blk: {
+        try ymmMov(c, 0, lhs);
+        break :blk 0;
+    } else @intCast(lhs);
+    const d_lo: u4 = if (out >= 16) 0 else @intCast(out);
+    try emitVex256Mem(c, 1, pp, false, sse.opcode, d_lo, l_lo, rm);
+    if (out >= 16) try ymmMov(c, out, 0);
+}
+
+/// Whether 256-bit `op` supports folding a single-use `vload128` directly into its ModRM memory operand.
+pub fn supportsWideMemFold(cpu: anytype, op: ssa.VectorOp) bool {
+    if (!cpu.avx) return false;
+    return switch (op) {
+        .vcode2 => true,
+        .vmla_f32x4, .vmla_f64x2 => cpu.avx2 and cpu.fma,
+        .vmul_u32x4 => cpu.avx2,
+        else => cpu.avx2 and twoOp(op) != null,
+    };
+}
+
 /// 256-bit AVX2/AVX-512 YMM and 512-bit AVX-512 ZMM vector operations over promoted homes (`4..15`, or `4..31`
 /// with AVX-512VL) or 32/64-byte memory slots. Scratch `0..3` are volatile on both SysV and Win64.
 /// Explicit 256-bit vendor lowering (`vpair256`/`vcode2`/`vlo128`/`vhi128`) is allowed even when the baseline
@@ -1633,8 +1758,8 @@ fn vectorWide(
     op: ssa.VectorOp,
     aux: u32,
     args: []const u32,
-    mem_base: ?u32,
-    mem_disp: i32,
+    mem_addr: ?VecMemAddr,
+    mem_fold: ?VecMemFold,
 ) !void {
     const is_512 = ssa.VectorOp.isWide512(aux);
     const vl: evex.VL = if (is_512) .v512 else .v256;
@@ -1728,25 +1853,44 @@ fn vectorWide(
             return;
         },
         .vload128, .load, .vstore128 => {
+            const width_bytes: u32 = @intCast(vl.bytes());
             const src_reg = c.vecReg(args[0]);
             const dst_reg = c.vecReg(args[1]);
             if (src_reg) |sr| {
                 if (dst_reg) |dr| return vecMov(c, vl, dr, sr);
-                const base = try c.regOr(mem_base orelse args[1], .rax);
-                return vecStoreMem(c, base, mem_disp, sr, vl);
+                const rm = try resolveVecMem(c, mem_addr orelse .{ .base = args[1] }, width_bytes);
+                return vecStoreMemAddr(c, rm, sr, vl);
             }
             if (dst_reg) |dr| {
-                const base = try c.regOr(mem_base orelse args[0], .rax);
-                return vecLoadMem(c, dr, base, mem_disp, vl);
+                const rm = try resolveVecMem(c, mem_addr orelse .{ .base = args[0] }, width_bytes);
+                return vecLoadMemAddr(c, dr, rm, vl);
             }
-            const src_base = try c.regOr(if (op != .vstore128) mem_base orelse args[0] else args[0], .rax);
-            try vecLoadMem(c, 0, src_base, if (op != .vstore128) mem_disp else 0, vl);
-            const dst_base = try c.regOr(if (op == .vstore128) mem_base orelse args[1] else args[1], .rax);
-            return vecStoreMem(c, dst_base, if (op == .vstore128) mem_disp else 0, 0, vl);
+            const src_rm = try resolveVecMem(
+                c,
+                if (op != .vstore128) mem_addr orelse .{ .base = args[0] } else .{ .base = args[0] },
+                width_bytes,
+            );
+            try vecLoadMemAddr(c, 0, src_rm, vl);
+            const dst_rm = try resolveVecMem(
+                c,
+                if (op == .vstore128) mem_addr orelse .{ .base = args[1] } else .{ .base = args[1] },
+                width_bytes,
+            );
+            return vecStoreMemAddr(c, dst_rm, 0, vl);
         },
         else => {},
     }
     if (twoOp(op)) |sse| {
+        if (mem_fold) |mf| {
+            assert(vl == .v256);
+            assert(mf.arg_idx == 1 or !op.ordered());
+            const lhs = try operandVec(c, .v256, args[1 - mf.arg_idx], 0);
+            const rm = try resolveVecMem(c, mf.addr, 32);
+            const out: u5 = c.vecReg(args[2]) orelse 0;
+            try emitVecTwoOpMem(c, op, sse, out, lhs, rm);
+            if (c.vecReg(args[2]) == null) try storeVec(c, .v256, args[2], 0);
+            return;
+        }
         const lhs = try operandVec(c, vl, args[0], 0);
         var rhs = try operandVec(c, vl, args[1], 1);
         if (op == .vxor128 and lhs == rhs) {
@@ -1787,6 +1931,19 @@ fn vectorWide(
             return;
         },
         .vmul_u32x4 => {
+            if (mem_fold) |mf| {
+                assert(vl == .v256);
+                const lhs = try operandVec(c, .v256, args[1 - mf.arg_idx], 0);
+                const rm = try resolveVecMem(c, mf.addr, 32);
+                const out: u5 = c.vecReg(args[2]) orelse 0;
+                if (out < 16 and lhs < 16) {
+                    try emitVex256Mem(c, 2, 1, false, 0x40, @intCast(out), @intCast(lhs), rm);
+                } else {
+                    try emitEvex256Mem(c, 2, 1, false, 0x40, out, lhs, rm);
+                }
+                if (c.vecReg(args[2]) == null) try storeVec(c, .v256, args[2], 0);
+                return;
+            }
             const lhs = try operandVec(c, vl, args[0], 0);
             const rhs = try operandVec(c, vl, args[1], 1);
             const out: u5 = c.vecReg(args[2]) orelse 0;
@@ -1807,6 +1964,25 @@ fn vectorWide(
         .vmla_f32x4, .vmla_f64x2 => {
             if (vl != .v512 and !c.cpu.fma) return error.UnsupportedOp;
             const wide_w = op == .vmla_f64x2;
+            if (mem_fold) |mf| {
+                assert(vl == .v256);
+                const lhs = try operandVec(c, .v256, args[1 - mf.arg_idx], 0);
+                if (c.vecReg(args[2])) |out| {
+                    const rm = try resolveVecMem(c, mf.addr, 32);
+                    if (out < 16 and lhs < 16) {
+                        return emitVex256Mem(c, 2, 1, wide_w, 0xb8, @intCast(out), @intCast(lhs), rm);
+                    }
+                    return emitEvex256Mem(c, 2, 1, wide_w, 0xb8, out, lhs, rm);
+                }
+                try readVec(c, .v256, args[2], 3);
+                const rm = try resolveVecMem(c, mf.addr, 32);
+                if (lhs < 16) {
+                    try emitVex256Mem(c, 2, 1, wide_w, 0xb8, 3, @intCast(lhs), rm);
+                } else {
+                    try emitEvex256Mem(c, 2, 1, wide_w, 0xb8, 3, lhs, rm);
+                }
+                return storeVec(c, .v256, args[2], 3);
+            }
             const lhs = try operandVec(c, vl, args[0], 0);
             const rhs = try operandVec(c, vl, args[1], 1);
             if (c.vecReg(args[2])) |out| {
@@ -1833,26 +2009,37 @@ fn vectorWide(
             if (vl != .v256) return error.UnsupportedOp;
             const word_id = args[2];
             if (c.f.insts.items(.op)[word_id] != .const_u64) return error.UnsupportedOp;
-            const raw = std.math.cast(u32, c.f.constValueAt(word_id)) orelse return error.UnsupportedOp;
+            const raw = math.cast(u32, c.f.constValueAt(word_id)) orelse return error.UnsupportedOp;
             const x86 = ssa.Encoded.X86.decode(@bitCast(raw)) orelse return error.UnsupportedOp;
             if (!x86.isWide256() or x86.onto) return error.UnsupportedOp;
             const map: u5 = if (x86.kind == .vex256_66_0f) 1 else 2;
             const wide_w = x86.kind == .vex256_66_0f38_w1;
             const lhs_v = try operandVec(c, .v256, args[0], 0);
-            const rhs_v = try operandVec(c, .v256, args[1], 1);
-            assert(lhs_v != 1);
-            assert(rhs_v != 0);
             const dst_home = c.vecReg(args[3]);
-            // VEX encodes ymm0..ymm15; stage ymm0..ymm2 if AVX-512 allocated ymm16..ymm31 or spilled.
             const l_lo: u4 = if (lhs_v >= 16) blk: {
                 try ymmMov(c, 0, lhs_v);
                 break :blk 0;
             } else @intCast(lhs_v);
+            const d_lo: u4 = if (dst_home) |dr| (if (dr >= 16) 2 else @intCast(dr)) else 2;
+            if (mem_fold) |mf| {
+                assert(mf.arg_idx == 1);
+                const rm = try resolveVecMem(c, mf.addr, 32);
+                try emitVex256Mem(c, map, 1, wide_w, x86.opcode, d_lo, l_lo, rm);
+                if (dst_home) |dr| {
+                    if (dr >= 16) try ymmMov(c, dr, d_lo);
+                } else {
+                    try storeVec(c, .v256, args[3], d_lo);
+                }
+                return;
+            }
+            const rhs_v = try operandVec(c, .v256, args[1], 1);
+            assert(lhs_v != 1);
+            assert(rhs_v != 0);
+            // VEX encodes ymm0..ymm15; stage ymm0..ymm2 if AVX-512 allocated ymm16..ymm31 or spilled.
             const r_lo: u4 = if (rhs_v >= 16) blk: {
                 try ymmMov(c, 1, rhs_v);
                 break :blk 1;
             } else @intCast(rhs_v);
-            const d_lo: u4 = if (dst_home) |dr| (if (dr >= 16) 2 else @intCast(dr)) else 2;
             try vexRRW(c, map, 1, wide_w, true, x86.opcode, d_lo, l_lo, r_lo);
             if (dst_home) |dr| {
                 if (dr >= 16) try ymmMov(c, dr, d_lo);
@@ -2107,8 +2294,8 @@ pub fn vector(
     op: ssa.VectorOp,
     aux: u32,
     args: []const u32,
-    mem_base: ?u32,
-    mem_disp: i32,
+    mem_addr: ?VecMemAddr,
+    mem_fold: ?VecMemFold,
     dst: common.Loc,
 ) !void {
     const a = c.a;
@@ -2118,8 +2305,9 @@ pub fn vector(
     if (ssa.VectorOp.isWideAny(aux) or op == .vpair256 or op == .vlo128 or op == .vhi128 or
         op == .vpair512 or op == .vlo256 or op == .vhi256)
     {
-        return vectorWide(c, op, aux, args, mem_base, mem_disp);
+        return vectorWide(c, op, aux, args, mem_addr, mem_fold);
     }
+    assert(mem_fold == null);
     if (op == .cas128) {
         // RBX may hold a value of the function, and either address may be in it.
         try c.read(args[0], .r11);
@@ -2149,17 +2337,25 @@ pub fn vector(
         const dst_reg = c.vecReg(args[1]);
         if (src_reg) |sr| {
             if (dst_reg) |dr| return xmmMov(c, dr, sr);
-            const base = try c.regOr(mem_base orelse args[1], .rax);
-            return vecStoreMem(c, base, mem_disp, sr, .v128);
+            const rm = try resolveVecMem(c, mem_addr orelse .{ .base = args[1] }, 16);
+            return vecStoreMemAddr(c, rm, sr, .v128);
         }
         if (dst_reg) |dr| {
-            const base = try c.regOr(mem_base orelse args[0], .rax);
-            return vecLoadMem(c, dr, base, mem_disp, .v128);
+            const rm = try resolveVecMem(c, mem_addr orelse .{ .base = args[0] }, 16);
+            return vecLoadMemAddr(c, dr, rm, .v128);
         }
-        const src_base = try c.regOr(if (op != .vstore128) mem_base orelse args[0] else args[0], .rax);
-        try vecLoadMem(c, 0, src_base, if (op != .vstore128) mem_disp else 0, .v128);
-        const dst_base = try c.regOr(if (op == .vstore128) mem_base orelse args[1] else args[1], .rax);
-        return vecStoreMem(c, dst_base, if (op == .vstore128) mem_disp else 0, 0, .v128);
+        const src_rm = try resolveVecMem(
+            c,
+            if (op != .vstore128) mem_addr orelse .{ .base = args[0] } else .{ .base = args[0] },
+            16,
+        );
+        try vecLoadMemAddr(c, 0, src_rm, .v128);
+        const dst_rm = try resolveVecMem(
+            c,
+            if (op == .vstore128) mem_addr orelse .{ .base = args[1] } else .{ .base = args[1] },
+            16,
+        );
+        return vecStoreMemAddr(c, dst_rm, 0, .v128);
     }
     if (twoOp(op)) |sse| return emitTwoOp(c, op, sse, args);
     const dst_reg: enc.Reg = gpHome(dst) orelse .rax;
@@ -2515,7 +2711,7 @@ pub fn vector(
         },
         .vshuf_u32x4 => {
             if (c.f.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
-            const imm8 = std.math.cast(u8, c.f.constValueAt(args[1])) orelse return error.UnsupportedOp;
+            const imm8 = math.cast(u8, c.f.constValueAt(args[1])) orelse return error.UnsupportedOp;
             const src = try operandXmm(c, args[0], 0);
             const out: u5 = c.vecReg(args[2]) orelse 0;
             if (out >= 16 or src >= 16) {
@@ -2660,7 +2856,7 @@ pub fn vector(
             const n_src = op.sources().?;
             const word_id = args[n_src];
             if (c.f.insts.items(.op)[word_id] != .const_u64) return error.UnsupportedOp;
-            const raw = std.math.cast(u32, c.f.constValueAt(word_id)) orelse return error.UnsupportedOp;
+            const raw = math.cast(u32, c.f.constValueAt(word_id)) orelse return error.UnsupportedOp;
             const x86 = ssa.Encoded.X86.decode(@bitCast(raw)) orelse return error.UnsupportedOp;
             if (x86.isWide256()) return error.UnsupportedOp;
             const want_sources: u8 = if (x86.kind == .op_0f38_xmm0) 2 else 1;
@@ -2706,18 +2902,18 @@ test "x86 enc_sse 2-byte VEX compaction boundaries" {
     const t = std.testing;
     const a = t.allocator;
     const Mock = struct {
-        b: *std.ArrayListUnmanaged(u8),
+        b: *ArrayListUnmanaged(u8),
         a: Allocator,
         cpu: struct { avx: bool = true, avx2: bool = true } = .{},
     };
     const checkBytes = struct {
-        fn expect(buf: *std.ArrayListUnmanaged(u8), want: []const u8) !void {
+        fn expect(buf: *ArrayListUnmanaged(u8), want: []const u8) !void {
             try t.expectEqualSlices(u8, want, buf.items);
             buf.clearRetainingCapacity();
         }
     }.expect;
 
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf: ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(a);
     const c: Mock = .{ .b = &buf, .a = a };
 
@@ -2768,4 +2964,71 @@ test "x86 enc_sse 2-byte VEX compaction boundaries" {
     try checkBytes(&buf, &.{ 0xc5, 0xad, 0x72, 0xf2, 0x05 });
     try vexShiftImmW(c, 0x72, 6, true, 10, 10, 5);
     try checkBytes(&buf, &.{ 0xc4, 0xc1, 0x2d, 0x72, 0xf2, 0x05 });
+}
+
+test "x86 enc_sse 256-bit VEX and EVEX memory-operand encodings" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mock = struct {
+        b: *ArrayListUnmanaged(u8),
+        a: Allocator,
+        cpu: struct {
+            avx: bool = true,
+            avx2: bool = true,
+            fma: bool = true,
+            avx512f: bool = true,
+            avx512vl: bool = true,
+        } = .{},
+    };
+    const checkBytes = struct {
+        fn expect(buf: *ArrayListUnmanaged(u8), want: []const u8) !void {
+            try t.expectEqualSlices(u8, want, buf.items);
+            buf.clearRetainingCapacity();
+        }
+    }.expect;
+
+    var buf: ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    const c: Mock = .{ .b = &buf, .a = a };
+
+    // 2-byte C5 VEX 256-bit `[base + disp]`: vaddps ymm4, ymm5, [rdi + 32]; vpaddd ymm6, ymm4, [rbp]; vpxor ymm9,
+    // ymm10, [rsp + 128].
+    try emitVex256Mem(c, 1, 0, false, 0x58, 4, 5, .{ .base = .rdi, .disp = 32 });
+    try checkBytes(&buf, &.{ 0xc5, 0xd4, 0x58, 0x67, 0x20 });
+    try emitVex256Mem(c, 1, 1, false, 0xfe, 6, 4, .{ .base = .rbp, .disp = 0 });
+    try checkBytes(&buf, &.{ 0xc5, 0xdd, 0xfe, 0x75, 0x00 });
+    try emitVex256Mem(c, 1, 1, false, 0xef, 9, 10, .{ .base = .rsp, .disp = 128 });
+    try checkBytes(&buf, &.{ 0xc5, 0x2d, 0xef, 0x8c, 0x24, 0x80, 0x00, 0x00, 0x00 });
+
+    // 3-byte C4 VEX 256-bit `[base + disp]`: r13/r12 bases, FMA3 ps/pd, vpshufb, vpmulld, vpsllvq (W=1).
+    try emitVex256Mem(c, 1, 0, false, 0x58, 4, 5, .{ .base = .r13, .disp = 0 });
+    try checkBytes(&buf, &.{ 0xc4, 0xc1, 0x54, 0x58, 0x65, 0x00 });
+    try emitVex256Mem(c, 1, 0, false, 0x58, 4, 5, .{ .base = .r12, .disp = 32 });
+    try checkBytes(&buf, &.{ 0xc4, 0xc1, 0x54, 0x58, 0x64, 0x24, 0x20 });
+    try emitVex256Mem(c, 2, 1, false, 0xb8, 6, 4, .{ .base = .rsi, .disp = -128 });
+    try checkBytes(&buf, &.{ 0xc4, 0xe2, 0x5d, 0xb8, 0x76, 0x80 });
+    try emitVex256Mem(c, 2, 1, true, 0xb8, 11, 12, .{ .base = .r13, .disp = 256 });
+    try checkBytes(&buf, &.{ 0xc4, 0x42, 0x9d, 0xb8, 0x9d, 0x00, 0x01, 0x00, 0x00 });
+    try emitVex256Mem(c, 2, 1, false, 0x00, 4, 5, .{ .base = .r8, .disp = 64 });
+    try checkBytes(&buf, &.{ 0xc4, 0xc2, 0x55, 0x00, 0x60, 0x40 });
+    try emitVex256Mem(c, 2, 1, true, 0x47, 4, 5, .{ .base = .rcx, .disp = 0 });
+    try checkBytes(&buf, &.{ 0xc4, 0xe2, 0xd5, 0x47, 0x21 });
+
+    // SIB indexed 256-bit VEX: C5 low base+index, C4 high base, C4 high index r12, rbp/r13 base with disp==0.
+    try emitVex256Mem(c, 1, 0, false, 0x58, 4, 5, .{ .base = .rdi, .index = .rcx, .scale = .x4, .disp = 32 });
+    try checkBytes(&buf, &.{ 0xc5, 0xd4, 0x58, 0x64, 0x8f, 0x20 });
+    try emitVex256Mem(c, 2, 1, false, 0xb8, 6, 4, .{ .base = .r8, .index = .r12, .scale = .x8, .disp = 0 });
+    try checkBytes(&buf, &.{ 0xc4, 0x82, 0x5d, 0xb8, 0x34, 0xe0 });
+    try emitVex256Mem(c, 1, 1, false, 0xfe, 4, 5, .{ .base = .r13, .index = .rax, .scale = .x4, .disp = 0 });
+    try checkBytes(&buf, &.{ 0xc4, 0xc1, 0x55, 0xfe, 0x64, 0x85, 0x00 });
+    try emitVex256Mem(c, 1, 1, false, 0xfe, 4, 5, .{ .base = .rsp, .index = .rdx, .scale = .x2, .disp = -129 });
+    try checkBytes(&buf, &.{ 0xc5, 0xd5, 0xfe, 0xa4, 0x54, 0x7f, 0xff, 0xff, 0xff });
+
+    // EVEX 256-bit high-register (`ymm16..31`) memory ops with compressed disp8*32 and non-multiple disp32.
+    try emitEvex256Mem(c, 1, 0, false, 0x58, 20, 21, .{ .base = .rdi, .disp = 32 });
+    try checkBytes(&buf, &.{ 0x62, 0xe1, 0x54, 0x20, 0x58, 0x67, 0x01 });
+    try emitEvex256Mem(c, 1, 0, false, 0x58, 20, 21, .{ .base = .rdi, .disp = 16 });
+    try checkBytes(&buf, &.{ 0x62, 0xe1, 0x54, 0x20, 0x58, 0xa7, 0x10, 0x00, 0x00, 0x00 });
+    try emitEvex256Mem(c, 2, 1, true, 0xb8, 22, 23, .{ .base = .r13, .index = .r12, .scale = .x8, .disp = -32 });
+    try checkBytes(&buf, &.{ 0x62, 0x82, 0xc5, 0x20, 0xb8, 0x74, 0xe5, 0xff });
 }

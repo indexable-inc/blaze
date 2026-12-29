@@ -652,7 +652,6 @@ fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32)
                 .syscall,
                 .memchr,
                 .thread_addr,
-                .vector,
                 .v128,
                 .encoded,
                 .caught,
@@ -664,6 +663,14 @@ fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32)
                 .atomic_rmw_xor,
                 .atomic_cas,
                 => return false,
+                .vector => {
+                    const aux_g = c.f.insts.items(.aux)[g];
+                    const vop_g = ssa.VectorOp.decode(aux_g);
+                    const preserves_gpr = ssa.VectorOp.isWideAny(aux_g) or
+                        vop_g == .vpair256 or vop_g == .vlo128 or vop_g == .vhi128 or
+                        vop_g == .vpair512 or vop_g == .vlo256 or vop_g == .vhi256;
+                    if (!preserves_gpr) return false;
+                },
                 else => {},
             };
         }
@@ -698,10 +705,17 @@ const Selected = struct {
         a: u32 = ssa.NONE,
         b: u32 = ssa.NONE,
     };
+    const VecMemEntry = struct {
+        load_inst: u32 = ssa.NONE,
+        arg_idx: u8 = 0,
+        addr: floats.VecMemAddr = .{ .base = ssa.NONE },
+    };
 
     m: mir.MFunc = .{},
     /// Signed displacement for folded 3-operand LEA (`add`) and indexed memory (`ldr_index`/`str_index`).
     disp: []?i32 = &.{},
+    /// Folded single-use 256-bit `vload128` memory operand attached to a consuming vector ALU/FMA/shuffle op.
+    vec_mem: []VecMemEntry = &.{},
     /// Folded `bit_and` instruction index for `cmp_eq`/`cmp_ne` against zero (`ssa.NONE` when absent).
     test_and: []u32 = &.{},
     /// Folded `load8`/`load16`/`load32` instruction index for a sign-extending load `.sbfx` (`ssa.NONE` when absent).
@@ -833,6 +847,20 @@ const Selected = struct {
             @memset(self.overflow, .{});
         }
         self.overflow[i] = plan;
+    }
+
+    fn vecMemAt(self: *const Selected, i: usize) ?VecMemEntry {
+        if (i >= self.vec_mem.len) return null;
+        const e = self.vec_mem[i];
+        return if (e.load_inst == ssa.NONE) null else e;
+    }
+
+    fn setVecMem(self: *Selected, a: Allocator, i: usize, entry: VecMemEntry) !void {
+        if (self.vec_mem.len == 0) {
+            self.vec_mem = try a.alloc(VecMemEntry, self.m.rows.len);
+            @memset(self.vec_mem, .{});
+        }
+        self.vec_mem[i] = entry;
     }
 
     fn memDisp(self: *const Selected, i: usize, off: u32) i32 {
@@ -2100,6 +2128,125 @@ fn selectOverflow(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
     }
 }
 
+/// Folds single-use 256-bit `vload128` instructions directly into the ModRM memory operand of same-block
+/// VEX/EVEX 256-bit ALU, FMA3, or `vcode2` consumers, eliminating redundant `vmovdqu` loads and YMM pressure.
+fn selectWideVecMemFold(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
+    if (c.strict or !c.cpu.avx) return;
+    const f = c.f;
+    const inst_ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const aux = f.insts.items(.aux);
+    const start = block.inst_start + 1;
+    if (block.inst_end <= start) return;
+
+    const max_in_flight: u8 = 8;
+    const window_max: usize = 32;
+    // Track consumer indices of folded loads so concurrent in-flight deferred loads stay within `regalloc_check`'s cap.
+    var active_users: [max_in_flight]u32 = undefined;
+    var active_len: usize = 0;
+
+    var u = start;
+    while (u < block.inst_end) : (u += 1) {
+        if (inst_ops[u] != .vector or sel.m.op(u) != .expand) continue;
+        if (c.counts.len != 0 and c.counts[u] != .ordinary) continue;
+        if (!ssa.VectorOp.isWide(aux[u])) continue;
+        const vop = ssa.VectorOp.decode(aux[u]) orelse continue;
+        if (!floats.supportsWideMemFold(c.cpu, vop)) continue;
+        if (regalloc.Save.atInst(c.call_saves, u).len != 0) continue;
+        const args = f.callArgsOf(u);
+        if (args.len < 3) continue;
+        if (vop == .vcode2) {
+            if (args.len != 4 or inst_ops[args[2]] != .const_u64) continue;
+            const raw = math.cast(u32, f.constValueAt(args[2])) orelse continue;
+            const x86 = ssa.Encoded.X86.decode(@bitCast(raw)) orelse continue;
+            if (!x86.isWide256() or x86.onto) continue;
+        }
+        const commutative = vop == .vmla_f32x4 or vop == .vmla_f64x2 or !vop.ordered();
+        const cand_indices: []const u8 = if (commutative) &.{ 1, 0 } else &.{1};
+
+        // Prune completed folded intervals whose user is strictly before the earliest candidate load.
+        for (cand_indices) |arg_idx| {
+            const slot = args[arg_idx];
+            if (slot >= inst_ops.len or inst_ops[slot] != .stack_alloc or lhs[slot] != 32) continue;
+            if (c.use_count[slot] != 2) continue;
+
+            const floor = if (u > start + window_max) u - @as(u32, @intCast(window_max)) else start;
+            var k = u;
+            while (k > floor) {
+                k -= 1;
+                if (inst_ops[k] == .vector and ssa.VectorOp.isWide(aux[k])) {
+                    if (ssa.VectorOp.decode(aux[k])) |vop_k| {
+                        const k_args = f.callArgsOf(k);
+                        if ((vop_k == .vload128 or vop_k == .load) and
+                            k_args.len == 2 and
+                            k_args[1] == slot)
+                        {
+                            const k_op = sel.m.op(k);
+                            if (k_op != .expand and k_op != .neon) break;
+                            if (c.counts.len != 0 and c.counts[k] != .ordinary) break;
+                            if (regalloc.Save.atInst(c.call_saves, k).len != 0) break;
+                            if (c.vecReg(k_args[0]) != null) break;
+
+                            // Count overlapping in-flight folded loads in `[k, u]`.
+                            var overlap: usize = 0;
+                            for (0..active_len) |idx| {
+                                if (active_users[idx] > k) overlap += 1;
+                            }
+                            if (overlap >= max_in_flight) break;
+
+                            const addr: floats.VecMemAddr = if (k_op == .neon) blk: {
+                                const row = sel.m.get(k);
+                                break :blk .{
+                                    .base = row.lhs.id(),
+                                    .index = if (row.rhs == .zero) ssa.NONE else row.rhs.id(),
+                                    .scale = @fromBackingInt(@intCast(row.shift.amount)),
+                                    .disp = sel.dispAt(k) orelse 0,
+                                };
+                            } else .{ .base = k_args[0] };
+
+                            const surv_vals: [2]u32 = .{
+                                addr.base,
+                                if (addr.index == ssa.NONE) addr.base else addr.index,
+                            };
+                            if (!survive(c, &sel.m, surv_vals, k, u)) break;
+
+                            sel.m.set(k, .{ .op = .folded });
+                            try sel.setVecMem(c.tmp, u, .{
+                                .load_inst = k,
+                                .arg_idx = arg_idx,
+                                .addr = addr,
+                            });
+                            // Compact finished intervals before appending `u`.
+                            var write_idx: usize = 0;
+                            for (0..active_len) |idx| {
+                                if (active_users[idx] > k) {
+                                    active_users[write_idx] = active_users[idx];
+                                    write_idx += 1;
+                                }
+                            }
+                            active_users[write_idx] = u;
+                            active_len = write_idx + 1;
+                            break;
+                        }
+                    }
+                }
+                if (sel.m.op(k) == .folded) continue;
+                if (inst_ops[k] == .vector) {
+                    const vop_k = ssa.VectorOp.decode(aux[k]) orelse break;
+                    if (vop_k == .vstore128 or vop_k == .cas128) break;
+                    if (vop_k.vectorResult()) {
+                        const k_args = f.callArgsOf(k);
+                        if (c.vecReg(k_args[k_args.len - 1]) == null) break;
+                    }
+                    continue;
+                }
+                if (inst_ops[k].isSideEffecting()) break;
+            }
+            if (sel.vecMemAt(u) != null) break;
+        }
+    }
+}
+
 fn selectScalar(c: *const Lower) !Selected {
     const f = c.f;
     var sel: Selected = .{ .m = try mir.MFunc.init(c.tmp, f.blocks.items) };
@@ -2255,34 +2402,50 @@ fn selectScalar(c: *const Lower) !Selected {
                 continue;
             }
             if (inst_ops[u] == .vector and
-                inst_ops[i] == .add and
                 tys[i].byteWidth() == 8 and
-                sel.m.op(i) == .add and
-                sel.m.get(i).shift.amount == 0 and
-                sel.dispAt(i) == null and
-                sel.narrow32At(i) == null)
+                c.loc[i].tag != .remat and
+                sel.m.op(u) == .expand)
             {
                 if (ssa.VectorOp.decode(aux[u])) |vop| {
                     if (vop == .vload128 or vop == .load or vop == .vstore128) {
                         const vargs = f.callArgsOf(u);
                         const addr_idx: usize = if (vop == .vstore128) 1 else 0;
                         if (vargs.len == 2 and vargs[addr_idx] == i and c.vecReg(i) == null) {
-                            const bp: ?[2]u32 = if (imm32(f, rhs[i]) != null)
-                                .{ lhs[i], rhs[i] }
-                            else if (imm32(f, lhs[i]) != null)
-                                .{ rhs[i], lhs[i] }
-                            else
-                                null;
-                            if (bp) |pair| {
-                                const base = pair[0];
-                                if (inst_ops[base] != .const_u64 and
-                                    sel.m.op(base) != .folded and
-                                    c.loc[base].tag != .remat and
-                                    c.loc[base].tag != .stack_obj and
-                                    survive(c, &sel.m, .{ base, base }, i, u))
-                                {
-                                    sel.m.set(i, .{ .op = .folded });
-                                    sel.m.set(u, .{ .op = .neon, .lhs = .of(base), .rhs = .of(pair[1]) });
+                            if (c.cpu.avx) {
+                                if (extractAddr(c, &sel, i)) |addr| {
+                                    if (c.loc[addr.base].tag != .remat and
+                                        c.loc[addr.idx].tag != .remat and
+                                        survive(c, &sel.m, .{ addr.base, addr.idx }, i, u))
+                                    {
+                                        sel.m.set(i, .{ .op = .folded });
+                                        sel.m.set(u, .{
+                                            .op = .neon,
+                                            .lhs = .of(addr.base),
+                                            .rhs = .of(addr.idx),
+                                            .shift = addr.shift,
+                                        });
+                                        if (addr.has_disp) try sel.setDisp(c.tmp, u, addr.disp);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if (inst_ops[i] == .add and
+                                sel.m.op(i) == .add and
+                                sel.m.get(i).shift.amount == 0 and
+                                sel.dispAt(i) == null and
+                                sel.narrow32At(i) == null)
+                            {
+                                if (addImmParts(f, i)) |parts| {
+                                    const base = parts.base;
+                                    if (sel.m.op(base) != .folded and
+                                        c.loc[base].tag != .remat and
+                                        c.loc[base].tag != .stack_obj and
+                                        survive(c, &sel.m, .{ base, base }, i, u))
+                                    {
+                                        sel.m.set(i, .{ .op = .folded });
+                                        sel.m.set(u, .{ .op = .neon, .lhs = .of(base), .rhs = .zero });
+                                        try sel.setDisp(c.tmp, u, parts.disp);
+                                    }
                                 }
                             }
                         }
@@ -2294,6 +2457,7 @@ fn selectScalar(c: *const Lower) !Selected {
             _ = try tryFoldNarrow32(c, &sel, i, u);
         }
         try foldDualMemAddr(c, &sel, block);
+        try selectWideVecMemFold(c, &sel, block);
         try selectThreeWay(c, &sel, block);
         try selectFlagCarry(c, &sel, block);
         try selectMultiCmpSelect(c, &sel, block);
@@ -6005,8 +6169,13 @@ const Lower = struct {
                 ssa_inst.aux,
             );
         } else if (selected.op == .neon) {
-            const mem_disp = imm32(lowering.f, selected.rhs.id()).?;
-            if (!try lowering.emitCall(inst_index, ssa_inst, selected.lhs.id(), mem_disp)) return;
+            const mem_addr: floats.VecMemAddr = .{
+                .base = selected.lhs.id(),
+                .index = if (selected.rhs == .zero) ssa.NONE else selected.rhs.id(),
+                .scale = @fromBackingInt(@intCast(selected.shift.amount)),
+                .disp = machine.dispAt(inst_index) orelse 0,
+            };
+            if (!try lowering.emitCall(inst_index, ssa_inst, mem_addr, null)) return;
         } else if (selected.op != .expand) {
             result = try emitAlu(
                 lowering,
@@ -6120,7 +6289,11 @@ const Lower = struct {
             },
             .v128, .vfma, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
             .call, .call_indirect, .syscall, .vector => {
-                if (!try lowering.emitCall(inst_index, ssa_inst, null, 0)) return;
+                const mem_fold: ?floats.VecMemFold = if (ssa_inst.op == .vector)
+                    if (machine.vecMemAt(inst_index)) |vm| .{ .arg_idx = vm.arg_idx, .addr = vm.addr } else null
+                else
+                    null;
+                if (!try lowering.emitCall(inst_index, ssa_inst, null, mem_fold)) return;
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (!lowering.strict) {
                 const cc = try emitCompare(lowering, machine, inst_index, ssa_inst);
@@ -6297,8 +6470,8 @@ const Lower = struct {
         lowering: *Lower,
         inst_index: usize,
         ssa_inst: ssa.Inst,
-        mem_base: ?u32,
-        mem_disp: i32,
+        mem_addr: ?floats.VecMemAddr,
+        mem_fold: ?floats.VecMemFold,
     ) CodegenError!bool {
         const machine_code = lowering.b;
         const a = lowering.a;
@@ -6330,7 +6503,7 @@ const Lower = struct {
                     return error.UnsupportedOp;
                 }
                 assert(ssa_inst.ty != .u16);
-                try floats.vector(lowering, op, ssa_inst.aux, args, mem_base, mem_disp, lowering.loc[inst_index]);
+                try floats.vector(lowering, op, ssa_inst.aux, args, mem_addr, mem_fold, lowering.loc[inst_index]);
                 if (lowering.dirtiesUpper(inst_index)) lowering.ymm_dirty = true;
                 return false;
             }
@@ -14529,7 +14702,7 @@ test "x86 direct spill-operand folding handles GP ALU, both CMP orders, scalar f
                             },
                             .cmp_reg_mem => cmp_rm += 1,
                             .cmp_mem_reg => cmp_mr += 1,
-                            .none => {},
+                            .none, .fma3_f32, .fma3_f64 => {},
                         }
                     }
                     pos = s.next;

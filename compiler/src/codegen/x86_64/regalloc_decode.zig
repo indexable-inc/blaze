@@ -443,18 +443,25 @@ pub const Decoder = struct {
             const want_map: u8 = if (x86.kind == .vex256_66_0f) 1 else 2;
             const want_w: u1 = if (x86.kind == .vex256_66_0f38_w1) 1 else 0;
             const v = readVex(&r, first);
-            if (v.map != want_map or v.pp != 1 or v.w != want_w or !v.wide_vec or v.x != 0) return null;
+            if (v.map != want_map or v.pp != 1 or v.w != want_w or !v.wide_vec) return null;
             if (v.op != x86.opcode) return null;
-            const modrm_byte = r.byte();
-            if (r.short or (modrm_byte & 0xc0) != 0xc0 or r.at - pos > 15) return null;
-            const rd = vec(((modrm_byte >> 3) & 7) | (v.r << 3));
-            const rm = vec((modrm_byte & 7) | (v.b << 3));
+            r.rex = (@as(u8, v.r) << 2) | (@as(u8, v.x) << 1) | v.b;
+            const m = modrm(&r) orelse return null;
+            if (r.short or r.at - pos > 15) return null;
+            if (m.index == NO and v.x != 0) return null;
+            if (m.rm == NO) {
+                var s = m.load(vec(m.reg), 32) orelse return null;
+                s.next = r.at;
+                s.c = vec(v.vvvv);
+                s.mem_arith = .ordered;
+                return s;
+            }
             return .{
                 .kind = .op,
                 .next = r.at,
-                .rd = rd,
+                .rd = vec(m.reg),
                 .a = vec(v.vvvv),
-                .b = rm,
+                .b = vec(m.rm),
                 .order = .arith,
                 .width = 32,
             };
@@ -632,6 +639,7 @@ const Operands = struct {
             .rd = rd,
             .base = m.base,
             .index = m.index,
+            .scale = m.scale,
             .disp = m.disp,
             .width = width,
             .order = if (m.scale != 0) .arith else .none,
@@ -1385,33 +1393,119 @@ fn decodeVexBody(
     const m = modrm(r) orelse return null;
     if (m.index == NO and x_bit != 0) return null;
     if (m.rm == NO) {
-        if (map != 1 or w != 0) return null;
-        if (vvvv == 0) switch (op) {
-            0x10 => return switch (pp) {
-                0 => m.load(vec(m.reg), vec_width), // vmovups
-                2 => if (!wide_vec) m.load(vec(m.reg), 4) else null, // vmovss
-                3 => if (!wide_vec) m.load(vec(m.reg), 8) else null, // vmovsd
-                else => null,
-            },
-            0x11 => return switch (pp) {
-                0 => m.store(vec(m.reg), vec_width), // vmovups
-                2 => if (!wide_vec) m.store(vec(m.reg), 4) else null, // vmovss
-                3 => if (!wide_vec) m.store(vec(m.reg), 8) else null, // vmovsd
-                else => null,
-            },
-            0x6f => return if (pp == 2) m.load(vec(m.reg), vec_width) else null, // vmovdqu
-            0x7f => return if (pp == 2) m.store(vec(m.reg), vec_width) else null, // vmovdqu
-            else => {},
-        };
-        if (!wide_vec and (pp == 2 or pp == 3)) switch (op) {
-            0x58, 0x59, 0x5c, 0x5e => {
-                var s = m.load(vec(m.reg), if (pp == 2) 4 else 8) orelse return null;
+        if (map == 1 and w == 0) {
+            if (vvvv == 0) switch (op) {
+                0x10 => return switch (pp) {
+                    0 => m.load(vec(m.reg), vec_width), // vmovups
+                    2 => if (!wide_vec) m.load(vec(m.reg), 4) else null, // vmovss
+                    3 => if (!wide_vec) m.load(vec(m.reg), 8) else null, // vmovsd
+                    else => null,
+                },
+                0x11 => return switch (pp) {
+                    0 => m.store(vec(m.reg), vec_width), // vmovups
+                    2 => if (!wide_vec) m.store(vec(m.reg), 4) else null, // vmovss
+                    3 => if (!wide_vec) m.store(vec(m.reg), 8) else null, // vmovsd
+                    else => null,
+                },
+                0x6f => return if (pp == 2) m.load(vec(m.reg), vec_width) else null, // vmovdqu
+                0x7f => return if (pp == 2) m.store(vec(m.reg), vec_width) else null, // vmovdqu
+                else => {},
+            };
+            if (!wide_vec and (pp == 2 or pp == 3)) switch (op) {
+                0x58, 0x59, 0x5c, 0x5e => {
+                    var s = m.load(vec(m.reg), if (pp == 2) 4 else 8) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                    return s;
+                },
+                else => {},
+            };
+            if (wide_vec) {
+                if (pp == 0 or pp == 1) switch (op) {
+                    0x58, 0x59, 0x5c, 0x5e => {
+                        var s = m.load(vec(m.reg), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                        return s;
+                    },
+                    else => {},
+                };
+                if (pp == 1) switch (op) {
+                    0x74...0x76,
+                    0xd4,
+                    0xd5,
+                    0xdb,
+                    0xdc,
+                    0xdd,
+                    0xeb,
+                    0xec,
+                    0xed,
+                    0xef,
+                    0xfc...0xfe,
+                    => {
+                        var s = m.load(vec(m.reg), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = .any;
+                        return s;
+                    },
+                    0x60...0x6d, 0xd8, 0xd9, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9, 0xf5, 0xf6, 0xf8...0xfb => {
+                        var s = m.load(vec(m.reg), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = .ordered;
+                        return s;
+                    },
+                    else => {},
+                };
+            }
+            return null;
+        }
+        if (wide_vec and map == 2 and pp == 1) {
+            if (op == 0xb8) {
+                var s = m.load(vec(m.reg), 32) orelse return null;
+                s.a = vec(m.reg);
                 s.c = vec(vvvv);
-                s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                s.mem_arith = if (w == 1) .fma3_f64 else .fma3_f32;
                 return s;
-            },
-            else => {},
-        };
+            }
+            if (op == 0x40 and w == 0) {
+                var s = m.load(vec(m.reg), 32) orelse return null;
+                s.c = vec(vvvv);
+                s.mem_arith = .any;
+                return s;
+            }
+            switch (op) {
+                0x00,
+                0x04,
+                0x08,
+                0x09,
+                0x0a,
+                0x0b,
+                0x0c,
+                0x0d,
+                0x16,
+                0x2b,
+                0x36,
+                0x46,
+                0xcf,
+                0xdc,
+                0xdd,
+                0xde,
+                0xdf,
+                => if (w == 0) {
+                    var s = m.load(vec(m.reg), 32) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = .ordered;
+                    return s;
+                },
+                0x45, 0x47 => {
+                    var s = m.load(vec(m.reg), 32) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = .ordered;
+                    return s;
+                },
+                else => {},
+            }
+        }
         return null;
     }
     // BMI1 `andn` (`0F38 F2`), `blsr`/`blsmsk`/`blsi` (`0F38 F3 /1..3`),
@@ -1709,28 +1803,79 @@ fn decodeEvex(r: *Reader) ?Step {
     const reg5: u8 = m.reg | (r4 << 4);
     if (m.rm == NO) {
         if (m.index == NO and x_bit != 0) return null;
-        if (map != 1 or vvvv != 0) return null;
-        const mem_info: struct { is_store: bool, width: u8 } = switch (op) {
-            0x6f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = false, .width = vec_width } else return null,
-            0x7f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = true, .width = vec_width } else return null,
-            0x10 => switch (pp) {
-                0 => if (w == 0) .{ .is_store = false, .width = vec_width } else return null,
-                1 => if (w == 1) .{ .is_store = false, .width = vec_width } else return null,
-                2 => if (w == 0 and ll == 0) .{ .is_store = false, .width = 4 } else return null,
-                3 => if (w == 1 and ll == 0) .{ .is_store = false, .width = 8 } else return null,
-                else => return null,
-            },
-            0x11 => switch (pp) {
-                0 => if (w == 0) .{ .is_store = true, .width = vec_width } else return null,
-                1 => if (w == 1) .{ .is_store = true, .width = vec_width } else return null,
-                2 => if (w == 0 and ll == 0) .{ .is_store = true, .width = 4 } else return null,
-                3 => if (w == 1 and ll == 0) .{ .is_store = true, .width = 8 } else return null,
-                else => return null,
-            },
-            else => return null,
-        };
-        if (mod_is_disp8) m.disp *= mem_info.width;
-        return if (mem_info.is_store) m.store(vec(reg5), mem_info.width) else m.load(vec(reg5), mem_info.width);
+        if (map == 1 and vvvv == 0) {
+            const mem_info: ?struct { is_store: bool, width: u8 } = switch (op) {
+                0x6f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = false, .width = vec_width } else null,
+                0x7f => if (pp == 1 or pp == 2 or pp == 3) .{ .is_store = true, .width = vec_width } else null,
+                0x10 => switch (pp) {
+                    0 => if (w == 0) .{ .is_store = false, .width = vec_width } else null,
+                    1 => if (w == 1) .{ .is_store = false, .width = vec_width } else null,
+                    2 => if (w == 0 and ll == 0) .{ .is_store = false, .width = 4 } else null,
+                    3 => if (w == 1 and ll == 0) .{ .is_store = false, .width = 8 } else null,
+                    else => null,
+                },
+                0x11 => switch (pp) {
+                    0 => if (w == 0) .{ .is_store = true, .width = vec_width } else null,
+                    1 => if (w == 1) .{ .is_store = true, .width = vec_width } else null,
+                    2 => if (w == 0 and ll == 0) .{ .is_store = true, .width = 4 } else null,
+                    3 => if (w == 1 and ll == 0) .{ .is_store = true, .width = 8 } else null,
+                    else => null,
+                },
+                else => null,
+            };
+            if (mem_info) |info| {
+                if (mod_is_disp8) m.disp *= info.width;
+                return if (info.is_store) m.store(vec(reg5), info.width) else m.load(vec(reg5), info.width);
+            }
+        }
+        if (ll == 1) {
+            if (mod_is_disp8) m.disp *= 32;
+            if (map == 2 and pp == 1) {
+                if (op == 0xb8) {
+                    var s = m.load(vec(reg5), 32) orelse return null;
+                    s.a = vec(reg5);
+                    s.c = vec(vvvv);
+                    s.mem_arith = if (w == 1) .fma3_f64 else .fma3_f32;
+                    return s;
+                }
+                if (op == 0x40 and w == 0) {
+                    var s = m.load(vec(reg5), 32) orelse return null;
+                    s.c = vec(vvvv);
+                    s.mem_arith = .any;
+                    return s;
+                }
+                return null;
+            }
+            if (map == 1) {
+                switch (op) {
+                    0x58, 0x59, 0x5c, 0x5e => if ((pp == 0 and w == 0) or (pp == 1 and w == 1)) {
+                        var s = m.load(vec(reg5), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = if (op == 0x5c or op == 0x5e) .ordered else .any;
+                        return s;
+                    },
+                    else => {},
+                }
+                if (pp == 1) {
+                    const kind: ?@FieldType(Step, "mem_arith") = if (w == 1) switch (op) {
+                        0xd4, 0xdb, 0xeb, 0xef => .any,
+                        0x6c, 0x6d, 0xfb => .ordered,
+                        else => null,
+                    } else switch (op) {
+                        0xd5, 0xdc, 0xdd, 0xec, 0xed, 0xfc...0xfe => .any,
+                        0x60, 0x61, 0x62, 0x68, 0x69, 0x6a, 0xd8, 0xd9, 0xe8, 0xe9, 0xf8...0xfa => .ordered,
+                        else => null,
+                    };
+                    if (kind) |ma| {
+                        var s = m.load(vec(reg5), 32) orelse return null;
+                        s.c = vec(vvvv);
+                        s.mem_arith = ma;
+                        return s;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     const rm5: u8 = m.rm | (x_bit << 4);
@@ -3132,4 +3277,136 @@ test "x86_64 clobberMasks tracks legacy SSE, VEX, and EVEX XMM writes and fails 
         ClobberMasks{ .gp = (1 << RAX) | (1 << RDX), .fp = 0x0003 },
         clobberMasks("\x0f\x0b", &no_refs, full_gp, full_fp),
     );
+}
+
+test "x86 decode 256-bit VEX and EVEX memory-operand ALU, FMA3, and given vcode2" {
+    const t = std.testing;
+    // 1. C5 VEX 256-bit `vaddps ymm4, ymm5, [rdi + 32]` (`C5 D4 58 67 20`).
+    {
+        const s = (Decoder{ .code = "\xc5\xd4\x58\x67\x20" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 5,
+            .rd = FP + 4,
+            .c = FP + 5,
+            .base = 7,
+            .disp = 32,
+            .width = 32,
+            .mem_arith = .any,
+        }, s);
+    }
+    // 2. C5 VEX 256-bit SIB `vsubps ymm4, ymm5, [rdi + rcx*4 + 32]` (`C5 D4 5C 64 8F 20`).
+    {
+        const s = (Decoder{ .code = "\xc5\xd4\x5c\x64\x8f\x20" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 6,
+            .rd = FP + 4,
+            .c = FP + 5,
+            .base = 7,
+            .index = 1,
+            .scale = 2,
+            .disp = 32,
+            .width = 32,
+            .order = .arith,
+            .mem_arith = .ordered,
+        }, s);
+    }
+    // 3. C4 VEX 256-bit FMA3 `vfmadd231ps ymm6, ymm4, [r8 + r12*8]` (`C4 82 5D B8 34 E0`).
+    {
+        const s = (Decoder{ .code = "\xc4\x82\x5d\xb8\x34\xe0" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 6,
+            .rd = FP + 6,
+            .a = FP + 6,
+            .c = FP + 4,
+            .base = 8,
+            .index = 12,
+            .scale = 3,
+            .disp = 0,
+            .width = 32,
+            .order = .arith,
+            .mem_arith = .fma3_f32,
+        }, s);
+    }
+    // 4. C4 VEX 256-bit FMA3 W=1 `vfmadd231pd ymm11, ymm12, [r13 + 256]` (`C4 42 9D B8 9D 00 01 00 00`).
+    {
+        const s = (Decoder{ .code = "\xc4\x42\x9d\xb8\x9d\x00\x01\x00\x00" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 9,
+            .rd = FP + 11,
+            .a = FP + 11,
+            .c = FP + 12,
+            .base = 13,
+            .disp = 256,
+            .width = 32,
+            .mem_arith = .fma3_f64,
+        }, s);
+    }
+    // 5. C4 VEX 256-bit `vpshufb ymm4, ymm5, [r8 + 64]` (`C4 C2 55 00 60 40`) via both `decode` and `given`.
+    {
+        const code = "\xc4\xc2\x55\x00\x60\x40";
+        const vpshufb = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+        const want = Step{
+            .kind = .load,
+            .next = 6,
+            .rd = FP + 4,
+            .c = FP + 5,
+            .base = 8,
+            .disp = 64,
+            .width = 32,
+            .mem_arith = .ordered,
+        };
+        try t.expectEqual(want, (Decoder{ .code = code }).decode(0).?);
+        try t.expectEqual(want, (Decoder{ .code = code }).given(0, vpshufb, 2, false).?);
+    }
+    // 6. EVEX 256-bit `vaddps ymm20, ymm21, [rdi + 32]` (`62 E1 54 20 58 67 01`) and
+    //    `vfmadd231pd ymm22, ymm23, [r13 + r12*8 - 32]` (`62 82 C5 20 B8 74 E5 FF`).
+    {
+        const s_add = (Decoder{ .code = "\x62\xe1\x54\x20\x58\x67\x01" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 7,
+            .rd = FP + 20,
+            .c = FP + 21,
+            .base = 7,
+            .disp = 32,
+            .width = 32,
+            .mem_arith = .any,
+        }, s_add);
+        const s_fma = (Decoder{ .code = "\x62\x82\xc5\x20\xb8\x74\xe5\xff" }).decode(0).?;
+        try t.expectEqual(Step{
+            .kind = .load,
+            .next = 8,
+            .rd = FP + 22,
+            .a = FP + 22,
+            .c = FP + 23,
+            .base = 13,
+            .index = 12,
+            .scale = 3,
+            .disp = -32,
+            .width = 32,
+            .order = .arith,
+            .mem_arith = .fma3_f64,
+        }, s_fma);
+    }
+    // 7. Reject malformed encodings: X=1 without SIB index, W=1 on W0-only ops, L=0 on 256-bit `given`, EVEX mask/b.
+    const vpshufb = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+    for ([_][]const u8{
+        "\xc4\x82\x55\x00\x60\x40", // VEX.X=1 without SIB index
+        "\xc4\xc2\xd5\x00\x60\x40", // W=1 on vpshufb
+        "\xc4\xe1\xd4\x58\x67\x20", // W=1 on VEX vaddps
+        "\xc4\xc2\xd5\x40\x60\x40", // W=1 on VEX vpmulld
+        "\x62\xe1\x54\x21\x58\x67\x01", // EVEX k=1 mask
+        "\x62\xe1\x54\x30\x58\x67\x01", // EVEX broadcast b=1
+        "\x62\xe1\x54\x60\x58\x67\x01", // EVEX L'L=3
+    }) |bad| {
+        try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
+    }
+    // L=0
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xc2\x51\x00\x60\x40" }).given(0, vpshufb, 2, false));
+    // X=1
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\x82\x55\x00\x60\x40" }).given(0, vpshufb, 2, false));
 }
