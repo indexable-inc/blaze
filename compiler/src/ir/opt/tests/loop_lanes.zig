@@ -11,6 +11,7 @@ const Random = std.Random;
 const debug = std.debug;
 const math = std.math;
 const testing = std.testing;
+const heap = std.heap;
 
 test "loop lanes give a whole local copy one home only for disjoint lives" {
     const Case = enum {
@@ -34,7 +35,7 @@ test "loop lanes give a whole local copy one home only for disjoint lives" {
         identity,
     };
     for (std.enums.values(Case)) |case| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "move", &.{.u64}, .u64);
@@ -113,7 +114,7 @@ fn movedResult(a: A, m: *ssa.Module) !void {
 
 test "loop lanes move through a join only when the other arm cannot see the source" {
     for ([_]bool{ false, true }) |shared| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var m: ssa.Module = .{};
@@ -192,7 +193,7 @@ test "loop lanes pair independent double fields without reordering a horizontal 
 }
 
 fn pairedFields(broadcast: bool) !void {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "steps", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
@@ -1377,6 +1378,255 @@ test "constant single-group inner loop vectorizes straight-line and promotes out
     }
     for ([_]u64{ 0, 1, 3 }) |chunks| {
         const args = [_]ssa.Interp.Value{ .{ .slot = mem_a }, .{ .slot = mem_b }, .{ .word = chunks } };
+        run.fuel = 200_000;
+        const want = (try run.call(before, &args)).word;
+        run.fuel = 200_000;
+        try testing.expectEqual(want, (try run.call(after, &args)).word);
+    }
+}
+
+test "non-escaping stack accumulator with memory-loaded pointers and tree-reduction promotes cleanly" {
+    const a = testing.allocator;
+    const pipeline = @import("../pipeline.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    // `ptrs` holds two pointers (`pa`, `pb`) loaded from memory so their origins are `.unknown`.
+    var b = try ssa.SsaBuilder.init(a, "batched_tree_dot", &.{ .ptr, .u64, .u64 }, .f32);
+    defer b.deinit();
+    try b.declareVar(0, .u64); // outer row index
+    try b.declareVar(1, .f32); // outer running total
+    try b.declareVar(2, .u64); // chunk index
+    try b.declareVar(3, .u64); // inner 0..16 index
+    try b.declareVar(4, .u64); // reduction loop index
+    const entry = try b.createBlock();
+    const row_head = try b.createBlock();
+    const row_body = try b.createBlock();
+    const chunk_head = try b.createBlock();
+    const inner_head = try b.createBlock();
+    const inner_body = try b.createBlock();
+    const chunk_latch = try b.createBlock();
+    const red8_head = try b.createBlock();
+    const red8_body = try b.createBlock();
+    const red4_head = try b.createBlock();
+    const red4_body = try b.createBlock();
+    const red2_head = try b.createBlock();
+    const red2_body = try b.createBlock();
+    const row_latch = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const ptrs = try b.param(0);
+    const rows = try b.param(1);
+    const chunks = try b.param(2);
+    const zero_u64 = try b.constU64(0);
+    const one_u64 = try b.constU64(1);
+    const zero_f32 = try b.constTyped(.f32, 0);
+    try b.writeVar(0, entry, zero_u64);
+    try b.writeVar(1, entry, zero_f32);
+    try b.jump(row_head);
+
+    b.switchToBlock(row_head);
+    const r = try b.readVar(0, row_head);
+    const total = try b.readVar(1, row_head);
+    try b.branch(try b.cmp(.cmp_ult, r, rows), row_body, exit);
+
+    b.switchToBlock(row_body);
+    try b.sealBlock(row_body);
+    const pa = try b.load64(ptrs, 0);
+    const pb = try b.load64(ptrs, 8);
+    // Stack accumulator allocated inside the outer loop (non-entry block).
+    const acc = try b.stackAlloc(64, 4);
+    for (0..16) |lane| try b.store32(acc, zero_u64, @intCast(lane * 4));
+    try b.writeVar(2, row_body, zero_u64);
+    try b.jump(chunk_head);
+
+    b.switchToBlock(chunk_head);
+    const c = try b.readVar(2, chunk_head);
+    try b.writeVar(3, chunk_head, zero_u64);
+    try b.branch(try b.cmp(.cmp_ult, c, chunks), inner_head, red8_head);
+
+    b.switchToBlock(inner_head);
+    const k = try b.readVar(3, inner_head);
+    try b.branch(try b.cmp(.cmp_ult, k, try b.constU64(16)), inner_body, chunk_latch);
+
+    b.switchToBlock(inner_body);
+    try b.sealBlock(inner_body);
+    const chunk_off = try b.shl(c, try b.constU64(6));
+    const lane_off = try b.shl(k, try b.constU64(2));
+    const ca = try b.add(try b.add(pa, chunk_off), lane_off);
+    const cb = try b.add(try b.add(pb, chunk_off), lane_off);
+    const xa = try b.reinterpret(try b.load32(ca, 0), .f32);
+    const xb = try b.reinterpret(try b.load32(cb, 0), .f32);
+    const slot_p = try b.add(acc, lane_off);
+    const cur = try b.reinterpret(try b.load32(slot_p, 0), .f32);
+    try b.store32(slot_p, try b.fadd(cur, try b.fmul(xa, xb)), 0);
+    try b.writeVar(3, inner_body, try b.add(k, one_u64));
+    try b.jump(inner_head);
+    try b.sealBlock(inner_head);
+
+    b.switchToBlock(chunk_latch);
+    try b.sealBlock(chunk_latch);
+    try b.writeVar(2, chunk_latch, try b.add(c, one_u64));
+    try b.jump(chunk_head);
+    try b.sealBlock(chunk_head);
+
+    // Tree-reduction loops: 0..8, 0..4, 0..2.
+    inline for (.{
+        .{ red8_head, red8_body, red4_head, 8 },
+        .{ red4_head, red4_body, red2_head, 4 },
+        .{ red2_head, red2_body, row_latch, 2 },
+    }) |stage| {
+        const hd = stage[0];
+        const bd = stage[1];
+        const nxt = stage[2];
+        const half: u64 = stage[3];
+        b.switchToBlock(hd);
+        if (hd == red8_head) {
+            try b.writeVar(4, chunk_head, zero_u64);
+        }
+        const idx = try b.readVar(4, hd);
+        try b.branch(try b.cmp(.cmp_ult, idx, try b.constU64(half)), bd, nxt);
+        b.switchToBlock(bd);
+        try b.sealBlock(bd);
+        const lo_p = try b.gep(acc, idx, 4);
+        const hi_p = try b.gep(acc, try b.add(idx, try b.constU64(half)), 4);
+        const lv = try b.reinterpret(try b.load32(lo_p, 0), .f32);
+        const hv = try b.reinterpret(try b.load32(hi_p, 0), .f32);
+        try b.store32(lo_p, try b.fadd(lv, hv), 0);
+        try b.writeVar(4, bd, try b.add(idx, one_u64));
+        try b.jump(hd);
+        try b.sealBlock(hd);
+        if (nxt != row_latch) try b.writeVar(4, hd, zero_u64);
+    }
+
+    b.switchToBlock(row_latch);
+    try b.sealBlock(row_latch);
+    const s0 = try b.reinterpret(try b.load32(acc, 0), .f32);
+    const s1 = try b.reinterpret(try b.load32(acc, 4), .f32);
+    try b.writeVar(1, row_latch, try b.fadd(total, try b.fadd(s0, s1)));
+    try b.writeVar(0, row_latch, try b.add(r, one_u64));
+    try b.jump(row_head);
+    try b.sealBlock(row_head);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(total);
+
+    const before = try m.addFunction(a, try b.finish());
+    var opt_f = try m.functions.items[before].clone(a);
+    _ = try pipeline.optimizeFunc(a, &opt_f);
+    try ssa.validateFunc(a, &opt_f, null);
+    const ops = opt_f.insts.items(.op);
+    try testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+    try testing.expect(std.mem.findScalar(Op, ops, .store128) == null);
+    try testing.expect(std.mem.findScalar(Op, ops, .store32) == null);
+    try testing.expect(std.mem.countScalar(Op, ops, .load128) >= 8);
+    var vec_phis: usize = 0;
+    for (ops, opt_f.insts.items(.ty)) |op, ty| {
+        if (op == .phi and ty.isVector()) vec_phis += 1;
+    }
+    try testing.expect(vec_phis >= 4);
+
+    const after = try m.addFunction(a, opt_f);
+    var run: ssa.Interp = .init(a, &m, .{});
+    const mem_a = try run.allocate(3 * 64, 16);
+    const mem_b = try run.allocate(3 * 64, 16);
+    const tbl = try run.allocate(16, 8);
+    try run.store(.{ .slot = tbl }, 0, 8, .{ .slot = mem_a });
+    try run.store(.{ .slot = tbl }, 8, 8, .{ .slot = mem_b });
+    for (0..3 * 16) |idx| {
+        const va: u32 = @bitCast(@as(f32, @floatFromInt(idx + 1)) * 0.125);
+        const vb: u32 = @bitCast(@as(f32, @floatFromInt(48 - idx)) * 0.25);
+        try run.store(.{ .slot = mem_a }, @intCast(idx * 4), 4, .{ .word = va });
+        try run.store(.{ .slot = mem_b }, @intCast(idx * 4), 4, .{ .word = vb });
+    }
+    for ([_][2]u64{ .{ 0, 3 }, .{ 2, 0 }, .{ 2, 1 }, .{ 3, 3 } }) |cfg| {
+        const args = [_]ssa.Interp.Value{ .{ .slot = tbl }, .{ .word = cfg[0] }, .{ .word = cfg[1] } };
+        run.fuel = 400_000;
+        const want = (try run.call(before, &args)).word;
+        run.fuel = 400_000;
+        try testing.expectEqual(want, (try run.call(after, &args)).word);
+    }
+}
+
+test "escaping stack accumulator keeps alias check against memory-loaded pointer" {
+    const a = testing.allocator;
+    const loop_form = @import("../loop_form.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    // `table` receives the escaped address of `acc`, and `chosen_slot` loads either `acc + 4` (overlapping!)
+    // or `acc + 64` (disjoint) through memory so its origin is `.unknown`.
+    var b = try ssa.SsaBuilder.init(a, "escaped_acc_alias", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const table = try b.param(0);
+    const alias_self = try b.param(1);
+    const acc = try b.stackAlloc(128, 8);
+    // Escape `acc` by storing its address into caller-visible `table`.
+    try b.store64(table, acc, 0);
+    for (0..32) |k| try b.store32(acc, try b.constU64(k + 1), @intCast(k * 4));
+    const alias_ptr = try b.gep(acc, try b.constU64(4), 1);
+    const disjoint_ptr = try b.gep(acc, try b.constU64(64), 1);
+    const chosen_slot = try b.stackAlloc(8, 8);
+    try b.store64(
+        chosen_slot,
+        try b.select(.ptr, try b.cmp(.cmp_ne, alias_self, try b.constU64(0)), alias_ptr, disjoint_ptr),
+        0,
+    );
+    const src = try b.load64(chosen_slot, 0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, try b.constU64(16)), body, exit);
+
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const off = try b.shl(i, try b.constU64(2));
+    const dst_p = try b.add(acc, off);
+    const src_p = try b.add(src, off);
+    const v = try b.add(try b.load32(dst_p, 0), try b.load32(src_p, 0));
+    try b.store32(dst_p, v, 0);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    var total = try b.constU64(0);
+    for (0..16) |k| total = try b.add(total, try b.load32(acc, @intCast(k * 4)));
+    try b.ret(total);
+
+    const before = try m.addFunction(a, try b.finish());
+    // Negative control: `loop_form` must NOT classify `dst_p` vs `src_p` as `.apart` when `acc` escaped.
+    {
+        var arena: heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const r = (try loop_form.Reader.init(arena.allocator(), &m.functions.items[before], &.{})).?;
+        const form = try r.form(head);
+        var saw_non_apart = false;
+        for (form.pairs) |p| {
+            if (p.write != p.other and p.how != .apart) saw_non_apart = true;
+        }
+        try testing.expect(saw_non_apart);
+    }
+
+    var opt_f = try m.functions.items[before].clone(a);
+    _ = try loop_lanes.run(a, &opt_f, a);
+    try ssa.validateFunc(a, &opt_f, null);
+    const after = try m.addFunction(a, opt_f);
+
+    var run: ssa.Interp = .init(a, &m, .{});
+    const table_mem = try run.allocate(8, 8);
+    for ([_]u64{ 0, 1 }) |do_alias| {
+        const args = [_]ssa.Interp.Value{ .{ .slot = table_mem }, .{ .word = do_alias } };
         run.fuel = 200_000;
         const want = (try run.call(before, &args)).word;
         run.fuel = 200_000;

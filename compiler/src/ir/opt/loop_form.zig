@@ -318,6 +318,7 @@ pub const Reader = struct {
     tree: ssa.DomInfo,
     nodes: []const loop_tree.Node,
     store: facts.Store,
+    private: memory.Private = .{},
 
     /// Null when no block of the function is a loop, or when it is too long to ask.
     pub fn init(a: A, f: *const F, callees: ssa.CalleeFacts) !?*Reader {
@@ -347,6 +348,7 @@ pub const Reader = struct {
     pub fn know(r: *Reader) !*Reader {
         r.store = try facts.init(r.a, r.f, &r.tree);
         try learn(&r.store);
+        r.private = try memory.Private.init(r.a, r.f, r.callees);
         return r;
     }
 
@@ -1160,6 +1162,15 @@ const Build = struct {
                 return p;
             }
         }
+        const wx = b.accessOf(w);
+        const ox = b.accessOf(o);
+        if (!memory.Private.sameRoot(b.f, wx.origin.from, ox.origin.from) and
+            ((wx.base != .unknown and b.r.private.alone(b.f, wx)) or
+                (ox.base != .unknown and b.r.private.alone(b.f, ox))))
+        {
+            p.how = .apart;
+            return p;
+        }
         if (w.object != NONE and o.object != NONE and w.object != o.object) {
             const x = memory.Access.init(b.f, w.object, 0, 1);
             const y = memory.Access.init(b.f, o.object, 0, 1);
@@ -1173,6 +1184,12 @@ const Build = struct {
         // Without an object it is still a stretch of memory with two ends.
         if (bounded(w) and bounded(o)) p.how = .ask;
         return p;
+    }
+
+    fn accessOf(b: *const Build, acc: *const Access) memory.Access {
+        const x = b.f.insts.get(acc.inst);
+        const off = if (acc.write) x.aux else x.rhs;
+        return memory.Access.init(b.f, x.lhs, off, acc.width);
     }
 
     /// The bytes that the whole loop touches lie between two ends that are known before it.

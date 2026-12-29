@@ -547,6 +547,16 @@ pub fn registers(scratch: Allocator, f: *const Function, counts: []const u32, of
     return registersFor(arm.bank, scratch, f, counts, often);
 }
 
+pub const Occupied = struct {
+    /// Exact half-instruction live spans (`2*i` read, `2*i+1` write) of scalar values occupying `reg`.
+    spans: []const Live = &.{},
+    /// Single-instruction indices whose `[2*i, 2*i+1]` moments occupy `reg` (e.g. phi edge copies).
+    insts: []const Inst = &.{},
+
+    pub const Live = struct { reg: u5, spans: []const @import("alive.zig").Span };
+    pub const Inst = struct { reg: u5, inst: u32 };
+};
+
 pub fn registersFor(
     bank: Bank,
     scratch: Allocator,
@@ -554,8 +564,19 @@ pub fn registersFor(
     counts: []const u32,
     often: []const u32,
 ) !Given {
+    return registersForWithOccupied(bank, scratch, f, counts, often, .{});
+}
+
+pub fn registersForWithOccupied(
+    bank: Bank,
+    scratch: Allocator,
+    f: *const Function,
+    counts: []const u32,
+    often: []const u32,
+    occupied: Occupied,
+) !Given {
     var v = try survey(scratch, f, counts) orelse return .{};
-    return v.assign(bank, often);
+    return v.assign(bank, often, occupied);
 }
 
 /// The homes that may be registers, and where each is needed.
@@ -570,8 +591,8 @@ const Survey = struct {
     /// Whether there are any such bits.
     across: bool,
 
-    fn assign(v: *Survey, bank: Bank, often: []const u32) !Given {
-        return give(bank, &v.s, v.index, v.bit, v.across, v.live_out, often);
+    fn assign(v: *Survey, bank: Bank, often: []const u32, occupied: Occupied) !Given {
+        return give(bank, &v.s, v.index, v.bit, v.across, v.live_out, often, occupied);
     }
 };
 
@@ -665,6 +686,7 @@ fn give(
     across: bool,
     live_out: []const Bits,
     often: []const u32,
+    occupied: Occupied,
 ) !Given {
     const scratch = s.a;
     const f = s.f;
@@ -683,6 +705,18 @@ fn give(
         .words = words,
     };
     @memset(given.lines, 0);
+    comptime debug.assert(@bitSizeOf(usize) == 64);
+    for (occupied.spans) |item| {
+        const line = given.line(item.reg);
+        for (item.spans) |sp| {
+            debug.assert(sp.chunk < words);
+            line[sp.chunk] |= sp.bits;
+        }
+    }
+    for (occupied.insts) |item| {
+        debug.assert(item.inst < ops.len);
+        fill(given.line(item.reg), 2 * item.inst, 2 * item.inst + 1);
+    }
     // The position up to which a home is needed, while a block is read from its end.
     const until = try scratch.alloc(u32, homes.len);
     @memset(until, NONE);
@@ -1029,7 +1063,7 @@ pub fn splitFor(bank: Bank, a: Allocator, scratch: Allocator, f: *const Function
     const counts = try useCounts(scratch, f);
     var v = try survey(scratch, f, counts) orelse return null;
     const often = try ssa.frequency.run(scratch, f, u32, masks, ssa.frequency.marked);
-    const given = (try v.assign(bank, often)).registers;
+    const given = (try v.assign(bank, often, .{})).registers;
     const splits = try Splits.look(scratch, &v, given, often) orelse return null;
     // One that finds no free register would only add moves. Without it others may find one.
     for (0..4) |_| {
@@ -2083,5 +2117,144 @@ test "x86_64 vector homes use xmm4..xmm15 on both ABIs and verify with regalloc_
         }
         // Bit 0 is memory; xmm0..xmm3 are scratch; xmm4..xmm15 are allocatable.
         try t.expectEqual(@as(u32, 0xfff1), seen);
+    }
+}
+
+test "x86_64 shares xmm4..xmm15 between vector loops and disjoint high-pressure scalar fp epilogues" {
+    const t = testing;
+    const a = t.allocator;
+    const x86 = @import("x86_64.zig");
+    const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
+    const avx2_cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .ssse3 = true, .sse4_1 = true };
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "vec_loop_then_fp_tree", &.{ .ptr, .ptr, .u64, .f32 }, .f32);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u8x16);
+    try b.declareVar(2, .u8x16);
+    try b.declareVar(3, .u8x16);
+    try b.declareVar(4, .u8x16);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const pa = try b.param(0);
+    const pb = try b.param(1);
+    const n = try b.param(2);
+    // Scalar float live ACROSS the vector loop: must never be clobbered by any YMM home.
+    const bias = try b.param(3);
+    const zero_v = try b.v128(.vsplat64, try b.constU64(0), NONE);
+    try b.writeVar(0, entry, try b.constU64(0));
+    inline for (1..5) |v| try b.writeVar(v, entry, zero_v);
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const acc0 = try b.readVar(1, head);
+    const acc1 = try b.readVar(2, head);
+    const acc2 = try b.readVar(3, head);
+    const acc3 = try b.readVar(4, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const ca = try b.gep(pa, i, 64);
+    const cb = try b.gep(pb, i, 64);
+    const m0 = try b.v128(.vmul_f32x4, try b.load128(.u32x4, ca, 0), try b.load128(.u32x4, cb, 0));
+    const m1 = try b.v128(.vmul_f32x4, try b.load128(.u32x4, ca, 16), try b.load128(.u32x4, cb, 16));
+    const m2 = try b.v128(.vmul_f32x4, try b.load128(.u32x4, ca, 32), try b.load128(.u32x4, cb, 32));
+    const m3 = try b.v128(.vmul_f32x4, try b.load128(.u32x4, ca, 48), try b.load128(.u32x4, cb, 48));
+    try b.writeVar(1, body, try b.v128(.vadd_f32x4, acc0, m0));
+    try b.writeVar(2, body, try b.v128(.vadd_f32x4, acc1, m1));
+    try b.writeVar(3, body, try b.v128(.vadd_f32x4, acc2, m2));
+    try b.writeVar(4, body, try b.v128(.vadd_f32x4, acc3, m3));
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+
+    // Epilogue creates 8 simultaneously-live scalar f32 sums (occupying xmm4..xmm11 after the loop).
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    const mask32 = try b.constU64(0xffff_ffff);
+    const sh32 = try b.constU64(32);
+    const vecs = [4]Id{ acc0, acc1, acc2, acc3 };
+    var lanes: [16]Id = undefined;
+    for (vecs, 0..) |v, k| {
+        const w0 = try b.v128(.vword0, v, NONE);
+        const w1 = try b.v128(.vword1, v, NONE);
+        lanes[4 * k + 0] = try b.reinterpret(try b.bitAnd(w0, mask32), .f32);
+        lanes[4 * k + 1] = try b.reinterpret(try b.lsr(w0, sh32), .f32);
+        lanes[4 * k + 2] = try b.reinterpret(try b.bitAnd(w1, mask32), .f32);
+        lanes[4 * k + 3] = try b.reinterpret(try b.lsr(w1, sh32), .f32);
+    }
+    var pair_sums: [8]Id = undefined;
+    for (0..8) |k| pair_sums[k] = try b.fadd(lanes[k], lanes[k + 8]);
+    var quad_sums: [4]Id = undefined;
+    for (0..4) |k| quad_sums[k] = try b.fadd(pair_sums[k], pair_sums[k + 4]);
+    const final_sum = try b.fadd(
+        bias,
+        try b.fadd(try b.fadd(quad_sums[0], quad_sums[2]), try b.fadd(quad_sums[1], quad_sums[3])),
+    );
+    try b.ret(final_sum);
+
+    const fid = try m.addFunction(a, try b.finish());
+    const host = CpuFeatures.native();
+    inline for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+        // compileModuleFor runs full regalloc_check translation validation automatically.
+        var code = try x86.compileModuleFor(a, &m, mode, avx2_cpu);
+        defer code.deinit(a);
+        const bytes = code.functionBytes(fid);
+        // Zero YMM stack spills inside the compiled loop: confirm 256-bit vaddps/vmulps are emitted
+        // and regalloc_check passed with live-across `bias` + 8-wide scalar epilogue.
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var pos: u32 = 0;
+        var ymm_ops: usize = 0;
+        var ymm_spills: usize = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            const is_ymm = (bytes[pos] == 0xc5 and (bytes[pos + 1] & 4) != 0) or
+                (bytes[pos] == 0xc4 and (bytes[pos + 2] & 4) != 0);
+            if (is_ymm) {
+                ymm_ops += 1;
+                if ((s.kind == .load or s.kind == .store) and s.base == 4) ymm_spills += 1;
+            }
+            pos = s.next;
+        }
+        try t.expect(ymm_ops >= 6);
+        try t.expectEqual(@as(usize, 0), ymm_spills);
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            if (host.avx and host.avx2) {
+                var arena = try @import("jit.zig").JitArena.load(a, &code);
+                defer arena.deinit();
+                const abi: std.lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const runFn = try arena.getFn(
+                    *const fn ([*]const f32, [*]const f32, u64, f32) callconv(abi) f32,
+                    fid,
+                );
+                var va: [32]f32 = undefined;
+                var vb: [32]f32 = undefined;
+                for (0..32) |k| {
+                    va[k] = @as(f32, @floatFromInt(k + 1)) * 0.25;
+                    vb[k] = @as(f32, @floatFromInt(32 - k)) * 0.5;
+                }
+                var exp_acc: [16]f32 = @splat(0.0);
+                for (0..2) |c| {
+                    for (0..16) |k| exp_acc[k] += va[c * 16 + k] * vb[c * 16 + k];
+                }
+                for (0..8) |k| exp_acc[k] += exp_acc[k + 8];
+                for (0..4) |k| exp_acc[k] += exp_acc[k + 4];
+                const expected: f32 = 13.5 + ((exp_acc[0] + exp_acc[2]) + (exp_acc[1] + exp_acc[3]));
+                const got = runFn(&va, &vb, 2, 13.5);
+                try t.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
+            }
+        }
     }
 }
