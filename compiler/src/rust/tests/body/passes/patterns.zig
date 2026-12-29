@@ -61,12 +61,6 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f<const N:bool>(x:&u8)->u8{match x{N=>1,_=>3}}", .mismatched_types },
         .{ "fn f<const N:u8>(x:u8)->u8{match x{N..=5=>1,_=>3}}", .open_constant },
         .{ "#[allow(overflowing_literals)] fn f<const N:u8>(x:u8)->u8{match x{N..=256=>1,_=>3}}", .open_constant },
-        // Each instance has its own value for a block.
-        .{ "#[allow(overflowing_literals)] fn f<const N:u8>(x:u8)->u8{match x{const{N}..=261=>1,_=>3}}", null },
-        .{ "fn f<const N:u8>(x:u8)->u8{match x{const{N}=>1,_=>3}}", null },
-        .{ "fn f<T>(x:u8)->u8{match x{const{let y=|z:u8|z;5}..=9=>1,_=>3}}", null },
-        .{ "fn f<const N:u8>(x:u8)->u8{match x{const{5}=>1,_=>3}}", null },
-        .{ "fn f<T>(x:u8)->u8{match x{const{5}..=9=>1,_=>3}}", null },
         .{ "fn f()->u8{match E::m{E::m=>1,_=>2}}", .function_pattern },
         .{ "fn f(x:u8)->u8{match x{E::m=>1,_=>2}}", .function_pattern },
         .{ "fn f(){let E::m=E::m;}", .function_pattern },

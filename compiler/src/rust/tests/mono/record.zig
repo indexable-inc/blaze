@@ -538,3 +538,90 @@ test "rust.mono unsigned range next lowers from a cached library instance" {
     }
     return error.MissingIterator;
 }
+
+test "rust.mono shared library honors program overflow and ub check options" {
+    const library =
+        \\#![rustc_preserve_ub_checks]
+        \\#[lang="sized"] pub trait Sized {}
+        \\#[lang="copy"] pub trait Duplicable {}
+        \\impl Duplicable for u8 {}
+        \\impl Duplicable for bool {}
+        \\impl Duplicable for i32 {}
+        \\#[lang="drop"] pub trait Dispose {}
+        \\#[lang="drop_glue"] fn drop_glue<T:?Sized>(_: &mut T) {}
+        \\#[lang="panic_const_add_overflow"] fn add_overflow() -> ! { loop {} }
+        \\#[lang="panic_const_shl_overflow"] fn shl_overflow() -> ! { loop {} }
+        \\#[rustc_intrinsic] const fn overflow_checks() -> bool;
+        \\#[rustc_intrinsic] const fn ub_checks() -> bool;
+        \\#[rustc_inherit_overflow_checks]
+        \\#[inline(never)]
+        \\pub fn add(a: u8, b: u8) -> u8 { a + b }
+        \\#[rustc_inherit_overflow_checks]
+        \\#[inline(never)]
+        \\pub fn lib_overflow() -> bool { ((|| overflow_checks()) as fn() -> bool)() }
+        \\#[rustc_inherit_overflow_checks]
+        \\#[inline(never)]
+        \\pub fn lib_const_closure_overflow() -> bool { (const { (|| overflow_checks()) as fn() -> bool })() }
+        \\#[inline(never)]
+        \\pub fn plain_overflow() -> bool { overflow_checks() }
+        \\#[inline(never)]
+        \\pub fn lib_ub() -> bool { ub_checks() }
+    ;
+    var l: Library = undefined;
+    try l.init(library, 4);
+    defer l.deinit();
+    const cases = [_]struct {
+        edition: @import("../../ids.zig").Edition,
+        flags: []const S,
+        want: i32,
+        want_panic_call: bool,
+    }{
+        .{ .edition = .rust2024, .flags = &.{"overflow_checks"}, .want = 1 | (30 << 4), .want_panic_call = true },
+        .{ .edition = .rust2024, .flags = &.{}, .want = 4 << 4, .want_panic_call = false },
+        .{ .edition = .rust2024, .flags = &.{"ub_checks"}, .want = 4 | (4 << 4), .want_panic_call = false },
+        .{ .edition = .blaze2027, .flags = &.{}, .want = 1 | (30 << 4), .want_panic_call = true },
+    };
+    const body =
+        \\fn f() -> i32 {
+        \\    let ov = lib_overflow();
+        \\    let cov = lib_const_closure_overflow();
+        \\    if ov != cov { return -1; }
+        \\    let plain = plain_overflow();
+        \\    let ub = lib_ub();
+        \\    let sum = if ov { add(10, 20) } else { add(250, 10) };
+        \\    (ov as i32) | ((plain as i32) << 1) | ((ub as i32) << 2) | ((sum as i32) << 4)
+        \\}
+    ;
+    for (cases) |c| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const lib_crate = l.front.crates.items[0];
+        var front: session.Session = try .init(a, &.{lib_crate});
+        front.base = &l.db;
+        var product: mono.Product = .{ .compare = true, .cfg_flags = c.flags };
+        const text = try mem.concat(
+            a,
+            u8,
+            &.{ "#![no_main] use entry::*; ", body, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" },
+        );
+        const root = try compile.add(&front, text, &product, c.edition, &.{.{ .name = "entry", .crate = lib_crate }});
+        var db = try front.queries(1);
+        var q = db.worker(a, 0);
+        defer bodies.stored.release(&q);
+        try q.buildIndex();
+        try mono.fromDatabase(a, &db, root, null, &product, null);
+        var has_panic_call = false;
+        for (product.module.functions.items) |*f| {
+            if (f.param_count != 2) continue;
+            for (f.insts.items(.op)) |op| {
+                if (op == .call) has_panic_call = true;
+            }
+        }
+        try t.expectEqual(c.want_panic_call, has_panic_call);
+        var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
+        try t.expectEqual(c.want, run());
+    }
+}

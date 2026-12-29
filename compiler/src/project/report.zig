@@ -886,6 +886,9 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     "this cannot be assigned: what it is reached through gives only shared access",
                 ),
                 .invalid_place, .invalid_changed_place => return w.writeAll("this cannot be assigned to"),
+                .invalid_raw_place => return w.writeAll(
+                    "this value has no address to take: give it a name with `let` first",
+                ),
                 .named_destructor => return w.writeAll(
                     "a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`",
                 ),
@@ -1791,6 +1794,7 @@ const examples = [_]Example{
     typed(.naked_body, "#[unsafe(naked)] extern \"C\" fn f() {}"),
     typed(.naked_attribute, "Marking a naked function #[inline(always)]."),
     typed(.invalid_place, "1 = 2;"),
+    typed(.invalid_raw_place, "let p = &raw const 1;"),
     typed(.invalid_changed_place, "1 += 2;"),
     typed(.needs_unsafe, "fn read(p: *const u8) -> u8 { *p }"),
     typed(.named_destructor, "fn f<T: Drop>(mut x: T) { x.drop(); }"),

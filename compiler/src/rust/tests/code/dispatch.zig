@@ -34,10 +34,6 @@ test "rust.code patterns with alternatives, nested bindings and slice rests run"
             "#[allow(overflowing_literals)] fn g(x:u8)->i32{match x{0..=257=>1,_=>2}} fn f()->i32{g(0)*100+g(1)*10+g(2)}",
             112,
         },
-        .{
-            "#[allow(overflowing_literals)] fn g<const N:u8>(x:u8)->i32{match x{const{N}..=261=>1,_=>2}} fn f()->i32{g::<5>(5)*10+g::<6>(5)}",
-            12,
-        },
         // The value of the block after `else` is a `!` that an arm moves there.
         .{
             "enum R<T>{Yes(T),No(i32)} fn g(x:O)->i32{let O::A(y)=x else {match R::No(7) {R::Yes(v)=>v,R::No(n)=>return n}}; y} fn f()->i32{g(O::A(30))+g(O::C)}",

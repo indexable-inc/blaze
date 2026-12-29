@@ -9,6 +9,10 @@ const std = @import("std");
 const g = @import("../graph.zig");
 const validate = @import("../validate.zig").validate;
 const ty = @import("../../types/ty.zig");
+const layout = @import("../../layout/mod.zig");
+const Order = @import("../order.zig").Order;
+const Work = @import("../order.zig").Work;
+const Next = @import("../order.zig").Next;
 const Origin = @import("../../body/hir.zig").Origin;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
@@ -453,7 +457,13 @@ pub fn machine(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: Answer, ow
     var fields: List(ty.Arg) = .empty;
     try fields.appendSlice(a, &.{ .of(.ty, stateType(states)), .of(.ty, b.locals[captured].ty) });
     for (b.locals, 0..) |info, i| if (i != captured and kept.isSet(i)) try fields.append(a, .of(.ty, info.ty));
-    const shape: g.Frame = .{ .fields = try ts.list(fields.items), .states = states, .entry = .resume_ };
+    const conflict_matrix = try frameConflicts(a, b, &kept);
+    const shape: g.Frame = .{
+        .fields = try ts.list(fields.items),
+        .states = states,
+        .entry = .resume_,
+        .conflicts = conflict_matrix,
+    };
     return .{
         .resume_body = try lower(a, ts, b, self, answer, shape, &kept, owned),
         .drop_body = try lower(
@@ -462,12 +472,600 @@ pub fn machine(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: Answer, ow
             b,
             self,
             null,
-            .{ .fields = shape.fields, .states = states, .entry = .drop },
+            .{ .fields = shape.fields, .states = states, .entry = .drop, .conflicts = conflict_matrix },
             &kept,
             owned,
         ),
     };
 }
+
+/// Computes the packed upper-triangular conflict matrix over saved coroutine locals (`fields[2..]`).
+/// Returns empty when fewer than two locals are tracked, work exceeds the bound, or every pair conflicts.
+fn frameConflicts(a: A, b: *const g.Body, kept: *const std.DynamicBitSetUnmanaged) ![]const u8 {
+    const none = math.maxInt(u32);
+    const local_to_saved = try a.alloc(u32, b.locals.len);
+    @memset(local_to_saved, none);
+    var saved_total: usize = 0;
+    for (0..b.locals.len) |i| {
+        if (i == captured or !kept.isSet(i)) continue;
+        std.debug.assert(i == 0 or i > b.args);
+        if (saved_total < layout.max_overlap_locals) local_to_saved[i] = @intCast(saved_total);
+        saved_total += 1;
+    }
+    const tracked = @min(saved_total, @as(usize, layout.max_overlap_locals));
+    if (tracked < 2) return &.{};
+    const words = (tracked + 63) / 64;
+    if (words > (1 << 19) / @max(b.blocks.len, 1)) return &.{};
+
+    var analyzer = try ConflictAnalyzer.init(a, b, local_to_saved, tracked, words);
+    try analyzer.solveForward();
+    try analyzer.solveBackward();
+    return analyzer.collect();
+}
+
+const ConflictAnalyzer = struct {
+    const none = math.maxInt(u32);
+    const Facts = struct { held: u64 = 0, loaned: u64 = 0, raw: u64 = 0 };
+    const LogEntry = struct { word: u32, old: Facts };
+
+    a: A,
+    b: *const g.Body,
+    order: Order,
+    local_to_saved: []const u32,
+    tracked: usize,
+    words: usize,
+    before: []Facts,
+    live_in: []u64,
+
+    fn init(a: A, b: *const g.Body, local_to_saved: []const u32, tracked: usize, words: usize) !ConflictAnalyzer {
+        const total = b.blocks.len * words;
+        const before = try a.alloc(Facts, total);
+        @memset(before, .{});
+        const live_in = try a.alloc(u64, total);
+        @memset(live_in, 0);
+        return .{
+            .a = a,
+            .b = b,
+            .order = try .init(a, b),
+            .local_to_saved = local_to_saved,
+            .tracked = tracked,
+            .words = words,
+            .before = before,
+            .live_in = live_in,
+        };
+    }
+
+    fn savedOf(s: *const ConflictAnalyzer, local: g.Local) ?u32 {
+        const idx = s.local_to_saved[@backingInt(local)];
+        return if (idx == none) null else idx;
+    }
+
+    fn leaves(s: *const ConflictAnalyzer, p: g.Place) bool {
+        for (s.b.projection(p)) |step| if (step == .deref) return true;
+        return false;
+    }
+
+    fn rowFacts(s: *ConflictAnalyzer, block: usize) []Facts {
+        return s.before[block * s.words ..][0..s.words];
+    }
+
+    fn rowLive(s: *ConflictAnalyzer, block: usize) []u64 {
+        return s.live_in[block * s.words ..][0..s.words];
+    }
+
+    fn mutate(log: ?*List(LogEntry), a: A, row: []Facts, word: usize) !*Facts {
+        if (log) |entries| try entries.append(a, .{ .word = @intCast(word), .old = row[word] });
+        return &row[word];
+    }
+
+    fn forwardPlace(s: *const ConflictAnalyzer, row: []Facts, log: ?*List(LogEntry), p: g.Place, kind: enum {
+        write,
+        borrow,
+        raw,
+        consume,
+    }) !void {
+        const idx = s.savedOf(p.local) orelse return;
+        if (s.leaves(p)) return;
+        const bit = @as(u64, 1) << @intCast(idx & 63);
+        const slot = try mutate(log, s.a, row, idx >> 6);
+        switch (kind) {
+            .write => slot.held |= bit,
+            .borrow => slot.loaned |= bit,
+            .raw => slot.raw |= bit,
+            .consume => if (p.path.len == 0) {
+                slot.held &= ~bit;
+                slot.loaned &= ~bit;
+            },
+        }
+    }
+
+    fn forwardOperand(s: *const ConflictAnalyzer, row: []Facts, log: ?*List(LogEntry), op: g.Operand) !void {
+        if (op == .move) try s.forwardPlace(row, log, op.move, .consume);
+    }
+
+    fn forwardValue(s: *const ConflictAnalyzer, row: []Facts, log: ?*List(LogEntry), v: g.Rvalue) !void {
+        switch (v) {
+            .use => |op| try s.forwardOperand(row, log, op),
+            inline .repeat, .cast, .unary => |x| try s.forwardOperand(row, log, x.value),
+            inline .binary, .checked, .unchecked => |x| {
+                try s.forwardOperand(row, log, x.lhs);
+                try s.forwardOperand(row, log, x.rhs);
+            },
+            .aggregate => |x| for (s.b.operands[x.fields.start..][0..x.fields.len]) |op| {
+                try s.forwardOperand(row, log, op);
+            },
+            .ref => |x| if (x.kind != .fake) try s.forwardPlace(row, log, x.place, .borrow),
+            .raw_ref => |x| try s.forwardPlace(row, log, x.place, .raw),
+            .discriminant, .thread_local, .size_of, .align_of, .runtime_check => {},
+        }
+    }
+
+    fn forwardStmt(s: *const ConflictAnalyzer, row: []Facts, log: ?*List(LogEntry), st: g.Statement) !void {
+        switch (st) {
+            .assign => |x| {
+                try s.forwardValue(row, log, x.value);
+                try s.forwardPlace(row, log, x.place, .write);
+            },
+            .set_discriminant => |x| try s.forwardPlace(row, log, x.place, .write),
+            .storage_live, .storage_dead => |l| if (s.savedOf(l)) |idx| {
+                const bit = @as(u64, 1) << @intCast(idx & 63);
+                const slot = try mutate(log, s.a, row, idx >> 6);
+                slot.held &= ~bit;
+                slot.loaned &= ~bit;
+                slot.raw &= ~bit;
+            },
+            .assume => |op| try s.forwardOperand(row, log, op),
+            .copy_nonoverlapping => |x| {
+                try s.forwardOperand(row, log, x.from);
+                try s.forwardOperand(row, log, x.to);
+                try s.forwardOperand(row, log, x.count);
+            },
+            .fake_read, .ascribe, .mention => {},
+        }
+    }
+
+    fn forwardTerm(s: *const ConflictAnalyzer, row: []Facts, t: g.Terminator) !void {
+        switch (t) {
+            .call => |x| {
+                try s.forwardOperand(row, null, x.callee);
+                for (s.b.operands[x.args.start..][0..x.args.len]) |op| try s.forwardOperand(row, null, op);
+            },
+            .yield => |y| try s.forwardOperand(row, null, y.value),
+            .switch_int => |x| try s.forwardOperand(row, null, x.value),
+            .drop => |x| {
+                if (x.with) |w| if (w == .call) try s.forwardPlace(row, null, w.call.context, .raw);
+                try s.forwardPlace(row, null, x.place, .consume);
+            },
+            .assert => |x| {
+                try s.forwardOperand(row, null, x.cond);
+                switch (x.message) {
+                    .bounds => |m| {
+                        try s.forwardOperand(row, null, m.len);
+                        try s.forwardOperand(row, null, m.index);
+                    },
+                    .misaligned => |m| {
+                        try s.forwardOperand(row, null, m.required);
+                        try s.forwardOperand(row, null, m.found);
+                    },
+                    .invalid_enum => |op| try s.forwardOperand(row, null, op),
+                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn solveForward(s: *ConflictAnalyzer) !void {
+        const n = s.order.blocks.len;
+        const seen = try s.a.alloc(bool, n);
+        @memset(seen, false);
+        seen[0] = true;
+        const cur = try s.a.alloc(Facts, s.words);
+        var work: Work = try .init(s.a, n, .forward);
+        work.put(0);
+        while (work.pop()) |at| {
+            const id = s.order.blocks[at];
+            const i = @backingInt(id);
+            @memcpy(cur, s.rowFacts(i));
+            const r = s.b.blocks[i].statements;
+            for (s.b.statements[r.start..][0..r.len]) |st| try s.forwardStmt(cur, null, st);
+            const term = s.b.blocks[i].terminator;
+            try s.forwardTerm(cur, term);
+            var next: Next = .of(s.b, id);
+            while (next.next()) |to| {
+                const j = s.order.at[@backingInt(to)];
+                const dst = s.rowFacts(@backingInt(to));
+                var changed = false;
+                for (dst, cur) |*d, c| {
+                    const merged: Facts = .{
+                        .held = d.held | c.held,
+                        .loaned = d.loaned | c.loaned,
+                        .raw = d.raw | c.raw,
+                    };
+                    if (!std.meta.eql(merged, d.*)) {
+                        d.* = merged;
+                        changed = true;
+                    }
+                }
+                const edge_write: ?g.Place = switch (term) {
+                    .call => |x| if (x.target == to) x.dest else null,
+                    .yield => |y| if (y.resume_at == to) y.resume_arg else null,
+                    else => null,
+                };
+                if (edge_write) |p| {
+                    if (!s.leaves(p)) {
+                        if (s.savedOf(p.local)) |idx| {
+                            const bit = @as(u64, 1) << @intCast(idx & 63);
+                            if (dst[idx >> 6].held & bit == 0) {
+                                dst[idx >> 6].held |= bit;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if (changed or !seen[j]) work.put(j);
+                seen[j] = true;
+            }
+        }
+    }
+
+    fn setBit(row: []u64, idx: u32) void {
+        row[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+    }
+
+    fn clearBit(row: []u64, idx: u32) void {
+        row[idx >> 6] &= ~(@as(u64, 1) << @intCast(idx & 63));
+    }
+
+    fn addPlaceRead(s: *const ConflictAnalyzer, live: []u64, p: g.Place, is_write: bool) void {
+        if (!is_write or s.leaves(p)) {
+            if (s.savedOf(p.local)) |idx| setBit(live, idx);
+        }
+        for (s.b.projection(p)) |step| {
+            if (step == .index) if (s.savedOf(step.index)) |idx| setBit(live, idx);
+        }
+    }
+
+    fn addOperandRead(s: *const ConflictAnalyzer, live: []u64, op: g.Operand) void {
+        switch (op) {
+            .copy => |p| s.addPlaceRead(live, p, false),
+            .move => |p| s.addPlaceRead(live, p, false),
+            .constant => {},
+        }
+    }
+
+    fn addValueReads(s: *const ConflictAnalyzer, live: []u64, v: g.Rvalue) void {
+        switch (v) {
+            .use => |op| s.addOperandRead(live, op),
+            inline .repeat, .cast, .unary => |x| s.addOperandRead(live, x.value),
+            inline .binary, .checked, .unchecked => |x| {
+                s.addOperandRead(live, x.lhs);
+                s.addOperandRead(live, x.rhs);
+            },
+            .aggregate => |x| for (s.b.operands[x.fields.start..][0..x.fields.len]) |op| s.addOperandRead(live, op),
+            .ref => |x| if (x.kind != .fake) s.addPlaceRead(live, x.place, false),
+            .raw_ref => |x| s.addPlaceRead(live, x.place, false),
+            .discriminant => |p| s.addPlaceRead(live, p, false),
+            .thread_local, .size_of, .align_of, .runtime_check => {},
+        }
+    }
+
+    fn unionLive(dst: []u64, src: []const u64) void {
+        for (dst, src) |*d, x| d.* |= x;
+    }
+
+    fn liveBeforeTerm(s: *ConflictAnalyzer, id: g.Block, out: []u64) void {
+        @memset(out, 0);
+        const term = s.b.blocks[@backingInt(id)].terminator;
+        switch (term) {
+            .call => |x| {
+                if (x.target) |to| {
+                    unionLive(out, s.rowLive(@backingInt(to)));
+                    if (x.dest.path.len == 0) if (s.savedOf(x.dest.local)) |idx| clearBit(out, idx);
+                }
+                if (x.unwind == .cleanup) unionLive(out, s.rowLive(@backingInt(x.unwind.cleanup)));
+                s.addPlaceRead(out, x.dest, true);
+                s.addOperandRead(out, x.callee);
+                for (s.b.operands[x.args.start..][0..x.args.len]) |op| s.addOperandRead(out, op);
+            },
+            .yield => |y| {
+                unionLive(out, s.rowLive(@backingInt(y.resume_at)));
+                if (y.resume_arg.path.len == 0) if (s.savedOf(y.resume_arg.local)) |idx| clearBit(out, idx);
+                if (y.on_drop) |to| unionLive(out, s.rowLive(@backingInt(to)));
+                s.addPlaceRead(out, y.resume_arg, true);
+                s.addOperandRead(out, y.value);
+            },
+            .return_ => if (s.savedOf(.ret)) |idx| setBit(out, idx),
+            .drop => |x| {
+                unionLive(out, s.rowLive(@backingInt(x.target)));
+                if (x.unwind == .cleanup) unionLive(out, s.rowLive(@backingInt(x.unwind.cleanup)));
+                s.addPlaceRead(out, x.place, false);
+                if (x.with) |w| if (w == .call) s.addPlaceRead(out, w.call.context, false);
+            },
+            .switch_int => |x| {
+                var next: Next = .of(s.b, id);
+                while (next.next()) |to| unionLive(out, s.rowLive(@backingInt(to)));
+                s.addOperandRead(out, x.value);
+            },
+            .assert => |x| {
+                unionLive(out, s.rowLive(@backingInt(x.target)));
+                if (x.unwind == .cleanup) unionLive(out, s.rowLive(@backingInt(x.unwind.cleanup)));
+                s.addOperandRead(out, x.cond);
+                switch (x.message) {
+                    .bounds => |m| {
+                        s.addOperandRead(out, m.len);
+                        s.addOperandRead(out, m.index);
+                    },
+                    .misaligned => |m| {
+                        s.addOperandRead(out, m.required);
+                        s.addOperandRead(out, m.found);
+                    },
+                    .invalid_enum => |op| s.addOperandRead(out, op),
+                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
+                }
+            },
+            .goto => |to| unionLive(out, s.rowLive(@backingInt(to))),
+            .canceled, .unwind_resume, .unwind_terminate, .unreachable_ => {},
+            .tail_call, .false_edge, .false_unwind => unreachable,
+        }
+    }
+
+    fn backwardStmt(s: *const ConflictAnalyzer, live: []u64, st: g.Statement) void {
+        switch (st) {
+            .assign => |x| {
+                if (x.place.path.len == 0) if (s.savedOf(x.place.local)) |idx| clearBit(live, idx);
+                s.addPlaceRead(live, x.place, true);
+                s.addValueReads(live, x.value);
+            },
+            .storage_live, .storage_dead => |l| if (s.savedOf(l)) |idx| clearBit(live, idx),
+            .set_discriminant => |x| s.addPlaceRead(live, x.place, true),
+            .assume => |op| s.addOperandRead(live, op),
+            .copy_nonoverlapping => |x| {
+                s.addOperandRead(live, x.from);
+                s.addOperandRead(live, x.to);
+                s.addOperandRead(live, x.count);
+            },
+            .fake_read, .ascribe, .mention => {},
+        }
+    }
+
+    fn solveBackward(s: *ConflictAnalyzer) !void {
+        const n = s.order.blocks.len;
+        const cur = try s.a.alloc(u64, s.words);
+        var work: Work = try .init(s.a, n, .backward);
+        for (0..n) |at| work.put(at);
+        while (work.pop()) |at| {
+            const id = s.order.blocks[at];
+            const i = @backingInt(id);
+            s.liveBeforeTerm(id, cur);
+            const r = s.b.blocks[i].statements;
+            var k = r.len;
+            while (k != 0) {
+                k -= 1;
+                s.backwardStmt(cur, s.b.statements[r.start + k]);
+            }
+            const dst = s.rowLive(i);
+            var new_bits: u64 = 0;
+            for (dst, cur) |*d, c| {
+                new_bits |= c & ~d.*;
+                d.* |= c;
+            }
+            if (new_bits != 0) for (s.order.before(at)) |from| work.put(from);
+        }
+    }
+
+    fn addEdge(matrix: []u8, u: u32, v: u32) void {
+        if (u == v) return;
+        const pos = layout.conflictBit(u, v);
+        matrix[pos.byte] |= pos.mask;
+    }
+
+    fn addMask(matrix: []u8, u: u32, mask: []const u64) void {
+        for (mask, 0..) |word_bits, w| {
+            var bits = word_bits;
+            while (bits != 0) : (bits &= bits - 1) {
+                const v: u32 = @intCast(w * 64 + @ctz(bits));
+                addEdge(matrix, u, v);
+            }
+        }
+    }
+
+    fn addClique(matrix: []u8, mask: []const u64) void {
+        for (mask, 0..) |word_bits, w| {
+            var bits = word_bits;
+            while (bits != 0) : (bits &= bits - 1) {
+                const u: u32 = @intCast(w * 64 + @ctz(bits));
+                addMask(matrix, u, mask);
+            }
+        }
+    }
+
+    fn computeOccupied(out: []u64, facts: []const Facts, live: []const u64) void {
+        for (out, facts, live) |*o, f, l| o.* = (f.held & l) | f.loaned | f.raw;
+    }
+
+    fn collectTermConflicts(
+        s: *ConflictAnalyzer,
+        matrix: []u8,
+        id: g.Block,
+        facts: []const Facts,
+        scratch_facts: []Facts,
+        scratch_live: []u64,
+        scratch_occ: []u64,
+        reads_buf: []u64,
+    ) !void {
+        const term = s.b.blocks[@backingInt(id)].terminator;
+        switch (term) {
+            .yield => |y| {
+                @memcpy(scratch_facts, facts);
+                try s.forwardOperand(scratch_facts, null, y.value);
+                @memcpy(scratch_live, s.rowLive(@backingInt(y.resume_at)));
+                if (y.resume_arg.path.len == 0) if (s.savedOf(y.resume_arg.local)) |idx| clearBit(scratch_live, idx);
+                if (y.on_drop) |to| unionLive(scratch_live, s.rowLive(@backingInt(to)));
+                computeOccupied(scratch_occ, scratch_facts, scratch_live);
+                addClique(matrix, scratch_occ);
+                if (!s.leaves(y.resume_arg)) {
+                    if (s.savedOf(y.resume_arg.local)) |w| {
+                        addMask(matrix, w, scratch_occ);
+                        @memset(reads_buf, 0);
+                        s.addOperandRead(reads_buf, y.value);
+                        s.addPlaceRead(reads_buf, y.resume_arg, true);
+                        addMask(matrix, w, reads_buf);
+                        scratch_facts[w >> 6].held |= @as(u64, 1) << @intCast(w & 63);
+                        computeOccupied(scratch_occ, scratch_facts, s.rowLive(@backingInt(y.resume_at)));
+                        addMask(matrix, w, scratch_occ);
+                    }
+                }
+            },
+            .call => |x| {
+                if (s.leaves(x.dest)) return;
+                const w = s.savedOf(x.dest.local) orelse return;
+                @memcpy(scratch_facts, facts);
+                try s.forwardOperand(scratch_facts, null, x.callee);
+                for (s.b.operands[x.args.start..][0..x.args.len]) |op| try s.forwardOperand(scratch_facts, null, op);
+                @memset(reads_buf, 0);
+                s.addOperandRead(reads_buf, x.callee);
+                for (s.b.operands[x.args.start..][0..x.args.len]) |op| s.addOperandRead(reads_buf, op);
+                s.addPlaceRead(reads_buf, x.dest, true);
+                addMask(matrix, w, reads_buf);
+                for (scratch_occ, scratch_facts) |*o, f| o.* = f.loaned | f.raw;
+                addMask(matrix, w, scratch_occ);
+                if (x.unwind == .cleanup) {
+                    computeOccupied(scratch_occ, scratch_facts, s.rowLive(@backingInt(x.unwind.cleanup)));
+                    addMask(matrix, w, scratch_occ);
+                }
+                if (x.target) |to| {
+                    scratch_facts[w >> 6].held |= @as(u64, 1) << @intCast(w & 63);
+                    computeOccupied(scratch_occ, scratch_facts, s.rowLive(@backingInt(to)));
+                    addMask(matrix, w, scratch_occ);
+                }
+            },
+            .drop => |x| {
+                @memcpy(scratch_facts, facts);
+                try s.forwardTerm(scratch_facts, term);
+                @memcpy(scratch_live, s.rowLive(@backingInt(x.target)));
+                if (x.unwind == .cleanup) unionLive(scratch_live, s.rowLive(@backingInt(x.unwind.cleanup)));
+                computeOccupied(scratch_occ, scratch_facts, scratch_live);
+                @memset(reads_buf, 0);
+                s.addPlaceRead(reads_buf, x.place, false);
+                if (x.with) |w| if (w == .call) s.addPlaceRead(reads_buf, w.call.context, false);
+                if (!s.leaves(x.place)) {
+                    if (s.savedOf(x.place.local)) |u| {
+                        addMask(matrix, u, scratch_occ);
+                        addMask(matrix, u, reads_buf);
+                    }
+                }
+                if (x.with) |w| {
+                    if (w == .call and !s.leaves(w.call.context)) {
+                        if (s.savedOf(w.call.context.local)) |u| {
+                            addMask(matrix, u, scratch_occ);
+                            addMask(matrix, u, reads_buf);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn collectStmtConflicts(
+        s: *const ConflictAnalyzer,
+        matrix: []u8,
+        st: g.Statement,
+        occ: []const u64,
+        reads_buf: []u64,
+    ) void {
+        var writes: [2]u32 = undefined;
+        var write_len: usize = 0;
+        @memset(reads_buf, 0);
+        switch (st) {
+            .assign => |x| {
+                if (!s.leaves(x.place)) {
+                    if (s.savedOf(x.place.local)) |w| {
+                        writes[write_len] = w;
+                        write_len += 1;
+                    }
+                }
+                switch (x.value) {
+                    .ref => |r| if (r.kind != .fake and !s.leaves(r.place)) {
+                        if (s.savedOf(r.place.local)) |w| {
+                            writes[write_len] = w;
+                            write_len += 1;
+                        }
+                    },
+                    .raw_ref => |r| if (!s.leaves(r.place)) {
+                        if (s.savedOf(r.place.local)) |w| {
+                            writes[write_len] = w;
+                            write_len += 1;
+                        }
+                    },
+                    else => {},
+                }
+                if (write_len == 0) return;
+                s.addPlaceRead(reads_buf, x.place, true);
+                s.addValueReads(reads_buf, x.value);
+            },
+            .set_discriminant => |x| {
+                if (s.leaves(x.place)) return;
+                const w = s.savedOf(x.place.local) orelse return;
+                writes[0] = w;
+                write_len = 1;
+                s.addPlaceRead(reads_buf, x.place, true);
+            },
+            .storage_live, .storage_dead, .assume, .copy_nonoverlapping, .fake_read, .ascribe, .mention => return,
+        }
+        for (writes[0..write_len]) |w| {
+            addMask(matrix, w, occ);
+            addMask(matrix, w, reads_buf);
+            for (writes[0..write_len]) |w2| addEdge(matrix, w, w2);
+        }
+    }
+
+    fn collect(s: *ConflictAnalyzer) ![]const u8 {
+        const matrix = try s.a.alloc(u8, layout.conflictBytes(s.tracked));
+        @memset(matrix, 0);
+        const facts = try s.a.alloc(Facts, s.words);
+        const scratch_facts = try s.a.alloc(Facts, s.words);
+        const live = try s.a.alloc(u64, s.words);
+        const scratch_live = try s.a.alloc(u64, s.words);
+        const occ = try s.a.alloc(u64, s.words);
+        const reads_buf = try s.a.alloc(u64, s.words);
+        var log: List(LogEntry) = .empty;
+        var marks: List(u32) = .empty;
+
+        for (s.order.blocks) |id| {
+            const i = @backingInt(id);
+            @memcpy(facts, s.rowFacts(i));
+            log.clearRetainingCapacity();
+            marks.clearRetainingCapacity();
+            const r = s.b.blocks[i].statements;
+            for (s.b.statements[r.start..][0..r.len]) |st| {
+                try marks.append(s.a, @intCast(log.items.len));
+                try s.forwardStmt(facts, &log, st);
+            }
+            try s.collectTermConflicts(matrix, id, facts, scratch_facts, scratch_live, occ, reads_buf);
+            s.liveBeforeTerm(id, live);
+            var k = r.len;
+            while (k != 0) {
+                k -= 1;
+                const st = s.b.statements[r.start + k];
+                computeOccupied(occ, facts, live);
+                s.collectStmtConflicts(matrix, st, occ, reads_buf);
+                s.backwardStmt(live, st);
+                const mark = marks.pop().?;
+                while (log.items.len > mark) {
+                    const entry = log.pop().?;
+                    facts[entry.word] = entry.old;
+                }
+            }
+        }
+        const total_pairs = s.tracked * (s.tracked - 1) / 2;
+        var set_bits: usize = 0;
+        for (matrix) |byte| set_bits += @popCount(byte);
+        std.debug.assert(set_bits <= total_pairs);
+        return if (set_bits == total_pairs) &.{} else matrix;
+    }
+};
 
 fn lower(
     a: A,

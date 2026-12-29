@@ -200,7 +200,7 @@ pub const Bodies = struct {
         if (request == null) try @import("associated.zig").all(&q, uses);
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
-            _ = scratch.reset(.retain_capacity);
+            _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             if (request) |r| {
                 if (r.kind != null and r.machine()) break;
                 if (!hasBody(c, d, kind)) continue;

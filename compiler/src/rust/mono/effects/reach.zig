@@ -201,6 +201,8 @@ pub const Effects = struct {
     /// Bodies that traits give, asked about themselves.
     bodies: Map(Node, void) = .empty,
     filter: ?flow.Filter = null,
+    /// What a block of assembly in a definition is for. Null where nobody asked for code.
+    target: ?@import("../../../ir/ssa/mod.zig").convention.Target = null,
     /// Of those that no other run can name, or all where nothing is kept.
     numbers: Map(Key, Node) = .empty,
     named: Map(u128, Node) = .empty,
@@ -479,7 +481,7 @@ pub const Effects = struct {
         if (e.starts.items.len == 0) try e.starts.append(e.a, 0);
         while (e.owns.items.len < e.keys.items.len) {
             const i = e.owns.items.len;
-            _ = arena.reset(.retain_capacity);
+            _ = arena.reset(.{ .retain_with_limit = @import("../../../fast/arena.zig").scratch_kept });
             var own: Own = .{};
             const name = if (i < limit) e.names.items[i] else null;
             if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {
@@ -992,15 +994,28 @@ const One = struct {
 
         fn callWith(c: Calls, op: g.Operand, choice_: Choice) !void {
             const o = c.one;
-            const callee = direct(o.e.ts, op) orelse
-                return if (op == .constant and op.constant.value == .assembly) o.unknown() else o.pointed();
+            const callee = direct(o.e.ts, op) orelse return o.pointed();
             try o.e.edges.append(o.e.a, @backingInt(try o.e.nodeFor(try o.instance(callee, c.args), o.env, choice_)));
+        }
+
+        /// The program has a function for the block in each instance. A definition has only the text.
+        fn assembly(c: Calls, x: *const g.Asm) !void {
+            const o = c.one;
+            const target = o.e.target orelse return o.unknown();
+            const text = try @import("../assembly.zig").open(o.a, o.e.q, o.e.ts, target, x) orelse return o.unknown();
+            switch (mono.textDoes(target, text, x.declaredPure())) {
+                .row => |bits| o.own.bits |= bits,
+                .unchecked => {},
+                .unknown => o.unknown(),
+            }
         }
 
         /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
         pub fn invoke(c: Calls, body: *const g.Body, invocation: anytype) !void {
             const op = invocation.callee;
             const all_types = c.ts();
+            if (op == .constant and op.constant.value == .assembly)
+                return c.assembly(&body.asms[op.constant.value.assembly]);
             const t = try g.operandType(all_types, body.locals, body.projections, op);
             if (comptime @hasField(@TypeOf(invocation), "dest")) {
                 if (c.one.e.describe == body.owner and
@@ -1018,9 +1033,7 @@ const One = struct {
                 for (passes.items) |p| choice_.at[p.to] = c.one.passed.with(p).at[p.to];
             }
             // The type alone says which function runs, so the value may come from anywhere.
-            if (c.one.e.question != .world and
-                all_types.tag(t) == .fn_def and
-                !(op == .constant and op.constant.value == .assembly))
+            if (c.one.e.question != .world and all_types.tag(t) == .fn_def)
                 return c.callWith(.{ .constant = .{ .ty = t, .value = .zero_sized } }, choice_);
             try c.callWith(op, choice_);
         }

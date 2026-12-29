@@ -206,6 +206,11 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
             "fn run(p:*mut i32){let mut x=D(p,1); x=D(p,2); let c=[1,2]; let i=pick(); let y=c[i]; log(p,y);} fn pick()->usize{5}",
             1000012,
         },
+        // A value that takes a loop to copy comes in on the way out too, and the same exception goes on.
+        .{
+            "struct Once(*mut i32,i32); impl Dispose for Once{fn drop(&mut self){log(self.0,self.1); if self.1==1 {raise()}}} fn run(p:*mut i32){let mut x=(Once(p,1),[0;64]); x=(Once(p,2),[0;64]);}",
+            1000012,
+        },
         // The callee returns its result only if it returns.
         .{
             "fn make(p:*mut i32)->D{let d=D(p,4); raise(); d} fn run(p:*mut i32){let a=D(p,1); let b=make(p);}",

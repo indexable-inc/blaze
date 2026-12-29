@@ -184,19 +184,19 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
         "move_size_limit",
     }) |n| out = out ++ .{.{ n, Shape{ .text = .{} } }};
     for (.{
-        "cold",                       "track_caller",               "non_exhaustive",
-        "no_mangle",                  "thread_local",               "naked",
-        "automatically_derived",      "fundamental",                "marker",
-        "allow_internal_unsafe",      "ffi_pure",                   "ffi_const",
-        "no_link",                    "no_implicit_prelude",        "no_std",
-        "no_core",                    "no_main",                    "no_builtins",
-        "may_dangle",                 "needs_allocator",            "panic_runtime",
-        "needs_panic_runtime",        "compiler_builtins",          "default_lib_allocator",
-        "coroutine",                  "proc_macro",                 "rustc_splat",
-        "rustc_paren_sugar",          "rustc_specialization_trait", "rustc_inherit_overflow_checks",
-        "rustc_no_implicit_autorefs", "rustc_pass_by_value",        "rustc_nounwind",
-        "rustc_intrinsic",            "rustc_coherence_is_core",    "rustc_allocator",
-        "rustc_std_internal_symbol",  "rustc_main",
+        "cold",                     "track_caller",               "non_exhaustive",
+        "no_mangle",                "thread_local",               "naked",
+        "automatically_derived",    "fundamental",                "marker",
+        "allow_internal_unsafe",    "ffi_pure",                   "ffi_const",
+        "no_link",                  "no_implicit_prelude",        "no_std",
+        "no_core",                  "no_main",                    "no_builtins",
+        "may_dangle",               "needs_allocator",            "panic_runtime",
+        "needs_panic_runtime",      "compiler_builtins",          "default_lib_allocator",
+        "coroutine",                "proc_macro",                 "rustc_splat",
+        "rustc_paren_sugar",        "rustc_specialization_trait", "rustc_inherit_overflow_checks",
+        "rustc_preserve_ub_checks", "rustc_no_implicit_autorefs", "rustc_pass_by_value",
+        "rustc_nounwind",           "rustc_intrinsic",            "rustc_coherence_is_core",
+        "rustc_allocator",          "rustc_std_internal_symbol",  "rustc_main",
     }) |n| out = out ++ .{.{ n, Shape.word }};
     break :blk out[0..out.len].*;
 });

@@ -258,7 +258,7 @@ fn Compare(comptime Q: type) type {
                 if (outlives.is(table.ts, pred)) {
                     const said = try outlives.read(table.ts, pred);
                     if (said.binder) return error.GapQuantifiedOutlives;
-                    try Parts.outlive(&solver, &relation, granted, said);
+                    try Parts.outlive(&solver, &relation, granted, said, .outside);
                     continue;
                 }
                 switch ((try solver.prove(pred)).status) {
@@ -268,7 +268,7 @@ fn Compare(comptime Q: type) type {
                     .ambiguous, .overflow => return error.GapTraitOpaque,
                 }
             }
-            for (0..table.owed.items.len) |i| try pays(q, &solver, &relation, granted, table.owed.items[i]);
+            for (0..table.owed.items.len) |i| try pays(q, &solver, &relation, granted, table.owed.items[i], .outside);
             return if (try refused(&table, &relation, solver.env, granted) != null) stricter else null;
         }
 
@@ -296,17 +296,32 @@ fn Compare(comptime Q: type) type {
             try one.find(a, try knownEdges(&table, written, granted));
             for (granted) |*b| b.* = .{ .subject = try one.visit(b.subject), .bound = try one.visit(b.bound) };
             var solver = types.solve.Solver(Q).init(q, &table, &cache, try one.visit(written));
-            var relation: subtype.Relation(Q) = .{ .table = &table, .q = q, .cache = &cache };
-            defer relation.deinit();
             for (preds) |pred| switch ((try solver.prove(try one.visit(pred))).status) {
                 .yes => {},
                 .no => return if (table.ts.tag(pred) == .is_projection) "E0271" else "E0308",
                 .ambiguous, .overflow => return error.GapTraitOpaque,
             };
-            for (0..table.owed.items.len) |k| try pays(q, &solver, &relation, granted, table.owed.items[k]);
-            const code = try refused(&table, &relation, solver.env, granted) orelse return null;
+            // All that a type names can prove, as in rustc, but not refuse: which lifetimes those types say outlive
+            // others is not in `granted`. Where one is too deep, or a bound holds for lifetimes of its own, nothing is
+            // proved.
+            const proved = if (settled(q, &solver, granted, .whole)) |missing| missing == null else |e| switch (e) {
+                error.FoldOverflow, error.GapQuantifiedOutlives => false,
+                else => return e,
+            };
+            if (proved) return null;
+            const code = try settled(q, &solver, granted, .outside) orelse return null;
             // Of a type parameter it says which bound is missing.
             return if (std.mem.eql(u8, code, "E0309") or std.mem.eql(u8, code, "E0310")) code else "E0308";
+        }
+
+        /// Null when `granted` and the clauses say all that the debts of `solver` ask, read as far as `reach`.
+        fn settled(q: Q, solver: *types.solve.Solver(Q), granted: []const outlives.Bound, reach: Reach) !?[]const u8 {
+            var relation: subtype.Relation(Q) = .{ .table = solver.table, .q = q, .cache = solver.cache };
+            defer relation.deinit();
+            for (0..solver.table.owed.items.len) |i| {
+                try pays(q, solver, &relation, granted, solver.table.owed.items[i], reach);
+            }
+            return refused(solver.table, &relation, solver.env, granted);
         }
 
         /// Gives each lifetime the name of the first one, or `'static`, that it outlives and that outlives it.
@@ -407,7 +422,7 @@ fn Compare(comptime Q: type) type {
                 &.{}
             else
                 try wellFormed(c.q, c.projections.owner, table, solver.env, formed);
-            for (0..debts) |i| try pays(c.q, solver, &relation, granted, table.owed.items[i]);
+            for (0..debts) |i| try pays(c.q, solver, &relation, granted, table.owed.items[i], .outside);
             if (try values.bounds(solver, &relation, granted)) |code| return code;
             if (relation.edges.count() == 0 or try relation.refusal(&.{}) == null) return null;
             return refused(
@@ -425,6 +440,7 @@ fn Compare(comptime Q: type) type {
             relation: *subtype.Relation(Q),
             granted: []const outlives.Bound,
             debt: outlives.Owed,
+            reach: Reach,
         ) !void {
             const ts = solver.ts;
             const said: outlives.Said = switch (debt.need) {
@@ -434,7 +450,7 @@ fn Compare(comptime Q: type) type {
                 .goal, .result => return error.MethodOutlives,
             };
             if (said.binder) return error.GapQuantifiedOutlives;
-            return Parts.outlive(solver, relation, granted, said);
+            return Parts.outlive(solver, relation, granted, said, reach);
         }
 
         /// What the caller proved to name the trait's signature and the header of the impl, and what `env` says of the
@@ -521,7 +537,7 @@ fn Compare(comptime Q: type) type {
                         if (outlives.is(ts, pred)) {
                             const said = try outlives.read(ts, pred);
                             if (said.binder) return error.GapQuantifiedOutlives;
-                            try Parts.outlive(solver, relation, granted, said);
+                            try Parts.outlive(solver, relation, granted, said, .outside);
                             continue;
                         }
                         var goal = ts.get(pred);
@@ -553,12 +569,24 @@ fn Compare(comptime Q: type) type {
             }
         };
 
+        const Reach = enum {
+            /// Reads what function pointers and objects name too.
+            whole,
+            /// A function pointer is a gap: an open lifetime of a method in one would be chosen to fit. An object
+            /// counts by its own lifetime alone.
+            outside,
+        };
+
         /// Each part of a type that can hold a loan outlives `bound`.
         const Parts = struct {
             solver: *types.solve.Solver(Q),
             relation: *subtype.Relation(Q),
             granted: []const outlives.Bound,
             bound: ty.Term,
+            reach: Reach,
+            /// Has a limit for `.whole` alone, which may give up: `.outside` is asked then.
+            depth: u32 = 0,
+            seen: IdMap(ty.Term, void) = .empty,
 
             /// Tells `relation` what `said` asks of lifetimes and type parameters.
             fn outlive(
@@ -566,9 +594,17 @@ fn Compare(comptime Q: type) type {
                 relation: *subtype.Relation(Q),
                 granted: []const outlives.Bound,
                 said: outlives.Said,
+                reach: Reach,
             ) !void {
                 const bound = try solver.table.resolve(said.bound);
-                var parts: Parts = .{ .solver = solver, .relation = relation, .granted = granted, .bound = bound };
+                var parts: Parts = .{
+                    .solver = solver,
+                    .relation = relation,
+                    .granted = granted,
+                    .bound = bound,
+                    .reach = reach,
+                };
+                defer parts.seen.deinit(solver.table.a);
                 _ = try parts.visit(try solver.table.resolve(said.subject));
             }
 
@@ -599,6 +635,15 @@ fn Compare(comptime Q: type) type {
 
             pub fn visit(p: *Parts, t: ty.Term) anyerror!ty.Term {
                 const ts = p.solver.ts;
+                const f = ts.flags(t);
+                // `.outside` has to find each function pointer, also one that names nothing.
+                if (p.reach == .whole and !(f.has_region or f.has_param or f.has_alias or f.has_hidden)) return t;
+                // Lifetimes that a pointer or an object binds itself constrain nothing.
+                if (ts.tag(t) == .re_bound) return t;
+                if ((try p.seen.getOrPut(p.solver.table.a, t)).found_existing) return t;
+                if (p.reach == .whole and p.depth == ty.nesting_limit) return error.FoldOverflow;
+                p.depth += 1;
+                defer p.depth -= 1;
                 // A parameter that nothing is known of outlives an open lifetime that nothing else holds.
                 if (ty.isRegion(ts.tag(t)) or ts.tag(t) == .param) {
                     try p.relation.longer(t, p.bound);
@@ -626,9 +671,8 @@ fn Compare(comptime Q: type) type {
                         }
                         if (try p.valued(t)) |value| return p.visit(value);
                     },
-                    // Lifetimes that it binds itself constrain nothing.
-                    .fn_ptr => return error.GapTraitOpaque,
-                    .dynamic => return p.visit(ts.field(t, .dynamic, .region)),
+                    .fn_ptr => if (p.reach == .outside) return error.GapTraitOpaque,
+                    .dynamic => if (p.reach == .outside) return p.visit(ts.field(t, .dynamic, .region)),
                     else => {},
                 }
                 return types.fold.mapChildren(ts, t, p);

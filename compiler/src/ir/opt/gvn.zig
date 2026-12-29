@@ -33,13 +33,15 @@ pub const GvnSlot = struct {
 };
 
 pub inline fn gvnLookup(slots: []const GvnSlot, mask: usize, key: GvnKey) ValueId {
+    std.debug.assert(slots.len > 0 and (slots.len & mask) == 0);
     var idx: usize = @intCast(key.hash() & mask);
-    while (true) {
+    for (0..slots.len) |_| {
         const s = slots[idx];
         if (s.val == NONE) return NONE;
         if (GvnKey.eql(s.key, key)) return s.val;
         idx = (idx + 1) & mask;
     }
+    return NONE;
 }
 
 pub inline fn gvnInsert(
@@ -50,11 +52,16 @@ pub inline fn gvnInsert(
     key: GvnKey,
     val: ValueId,
 ) !void {
+    std.debug.assert(slots.len > 0 and (slots.len & mask) == 0);
     var idx: usize = @intCast(key.hash() & mask);
-    while (slots[idx].val != NONE) {
+    for (0..slots.len) |_| {
+        if (slots[idx].val == NONE) {
+            slots[idx] = .{ .key = key, .val = val };
+            try undo.append(alloc, @intCast(idx));
+            return;
+        }
         if (GvnKey.eql(slots[idx].key, key)) return;
         idx = (idx + 1) & mask;
     }
-    slots[idx] = .{ .key = key, .val = val };
-    try undo.append(alloc, @intCast(idx));
+    unreachable;
 }

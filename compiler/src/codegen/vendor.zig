@@ -152,6 +152,61 @@ fn xmmIndex(name: []const u8) ?u4 {
     return r.n;
 }
 
+fn ymmIndex(name: []const u8) ?u4 {
+    const r = x86_asm.register(name) orelse return null;
+    if (r.class != .vector or r.size != 32 or r.upper) return null;
+    return r.n;
+}
+
+const ParsedVex = struct { map: u5, pp: u2, wide_w: bool, wide_vec: bool, opcode: u8, reg: u4, vvvv: u4, rm: u4 };
+
+/// Parses a single 2-byte (`C5`) or 3-byte (`C4`) VEX register-register instruction with no immediate.
+fn parseVexBytes(bytes: []const u8) ?ParsedVex {
+    if (bytes.len < 4) return null;
+    var map: u5 = 1;
+    var pp: u2 = 0;
+    var wide_w = false;
+    var wide_vec = false;
+    var r_hi: u4 = 0;
+    var b_hi: u4 = 0;
+    var vvvv: u4 = 0;
+    var at: usize = 0;
+    if (bytes[0] == 0xc5) {
+        if (bytes.len != 4) return null;
+        const b1 = bytes[1];
+        r_hi = @intCast(((b1 >> 7) ^ 1) << 3);
+        vvvv = @truncate(~(b1 >> 3));
+        wide_vec = ((b1 >> 2) & 1) != 0;
+        pp = @truncate(b1 & 3);
+        at = 2;
+    } else if (bytes[0] == 0xc4) {
+        if (bytes.len != 5) return null;
+        const b1 = bytes[1];
+        const b2 = bytes[2];
+        if (((b1 >> 6) & 1) == 0) return null; // VEX.X must be 1 (inactive) for reg-reg.
+        r_hi = @intCast(((b1 >> 7) ^ 1) << 3);
+        b_hi = @intCast(((b1 >> 5) & 1 ^ 1) << 3);
+        map = @truncate(b1 & 0x1f);
+        wide_w = (b2 >> 7) != 0;
+        vvvv = @truncate(~(b2 >> 3));
+        wide_vec = ((b2 >> 2) & 1) != 0;
+        pp = @truncate(b2 & 3);
+        at = 3;
+    } else return null;
+    const modrm = bytes[at + 1];
+    if ((modrm & 0xc0) != 0xc0) return null;
+    return .{
+        .map = map,
+        .pp = pp,
+        .wide_w = wide_w,
+        .wide_vec = wide_vec,
+        .opcode = bytes[at],
+        .reg = r_hi | @as(u4, @intCast((modrm >> 3) & 7)),
+        .vvvv = vvvv,
+        .rm = b_hi | @as(u4, @intCast(modrm & 7)),
+    };
+}
+
 const ParsedSse = struct { has_66: bool, map_0f38: bool, opcode: u8, reg: u4, rm: u4 };
 
 /// Parses a single legacy SSE register-register instruction (`[66] [REX.RB] 0F [38] op ModRM`) with no immediate.
@@ -190,11 +245,55 @@ fn parseSseBytes(bytes: []const u8) ?ParsedSse {
     };
 }
 
-/// Assembles an x86-64 `Call` and packs a pure 128-bit register-only SSE instruction into `ssa.Encoded.X86`.
+/// Assembles an x86-64 `Call` and packs a pure 128-bit SSE or 256-bit VEX register-only instruction
+/// into `ssa.Encoded.X86`.
 fn singleX86(a: mem.Allocator, called: Call) !?ssa.Machine.One {
     const count = called.in.len;
     if (count == 0 or count > ssa.Encoded.most or called.out.len != 1) return null;
     if (mem.findAny(u8, called.text, "\n;") != null) return null;
+
+    if (ymmIndex(called.out[0])) |out_reg| {
+        if (count != 2) return null;
+        const in0 = ymmIndex(called.in[0]) orelse return null;
+        const in1 = ymmIndex(called.in[1]) orelse return null;
+        if (in0 == in1) return null;
+        var o: asmr.Output = .{ .a = a, .underscore = false };
+        var t: x86_asm.Target = .{};
+        asmr.assemble(&o, called.text, x86_asm.Target.comments, &t) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        o.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (o.refs.items.len != 0) return null;
+
+        const p = parseVexBytes(o.bytes.items) orelse return null;
+        if (!p.wide_vec or p.pp != 1 or p.reg != out_reg) return null;
+        const swapped = if (p.vvvv == in0 and p.rm == in1)
+            false
+        else if (p.vvvv == in1 and p.rm == in0)
+            true
+        else
+            return null;
+        const kind: ssa.Encoded.X86.Kind = if (p.map == 1 and !p.wide_w)
+            .vex256_66_0f
+        else if (p.map == 2 and !p.wide_w)
+            .vex256_66_0f38
+        else if (p.map == 2 and p.wide_w)
+            .vex256_66_0f38_w1
+        else
+            return null;
+        const encoded: ssa.Encoded.X86 = .{ .kind = kind, .opcode = p.opcode, .onto = false };
+        if (!encoded.isValid()) return null;
+        const code = encoded.encode();
+        std.debug.assert(code.takes(4));
+        return .{
+            .code = code,
+            .words = false,
+            .swapped = swapped,
+            .in = undefined,
+            .count = 2,
+            .out = undefined,
+        };
+    }
+
     const out_reg = xmmIndex(called.out[0]) orelse return null;
     var in_regs: [ssa.Encoded.most]u4 = undefined;
     for (called.in, 0..) |name, i| in_regs[i] = xmmIndex(name) orelse return null;
@@ -367,8 +466,13 @@ test "codegen.vendor x86-64 128-bit SSE register-only intrinsics encode cleanly"
         .{ "sha1rnds4", &.{ words, words, one_c }, words, null },
         .{ "pclmulqdq", &.{ V(8, 2), V(8, 2), one_c }, V(8, 2), null },
         .{ "aesni.aeskeygenassist", &.{ bytes, one_c }, bytes, null },
-        .{ "avx2.pshuf.b", &.{ wide, wide }, wide, null },
-        .{ "aesni.aesenc.256", &.{ wide, wide }, wide, null },
+        .{ "avx2.pshuf.b", &.{ wide, wide }, wide, .{ .vex256_66_0f38, 0x00, false, 2 } },
+        .{ "aesni.aesenc.256", &.{ wide, wide }, wide, .{ .vex256_66_0f38, 0xdc, false, 2 } },
+        .{ "avx2.permd", &.{ V(4, 8), V(4, 8) }, V(4, 8), .{ .vex256_66_0f38, 0x36, false, 2 } },
+        .{ "avx2.psllv.q.256", &.{ V(8, 4), V(8, 4) }, V(8, 4), .{ .vex256_66_0f38_w1, 0x47, false, 2 } },
+        .{ "avx2.pmadd.wd", &.{ V(2, 16), V(2, 16) }, V(4, 8), .{ .vex256_66_0f, 0xf5, false, 2 } },
+        .{ "avx.min.ps.256", &.{ V(4, 8), V(4, 8) }, V(4, 8), null },
+        .{ "avx2.psll.d", &.{ V(4, 8), words }, V(4, 8), null },
         .{ "bmi.pext.32", &.{ i32_s, i32_s }, i32_s, null },
         .{ "sse41.ptestnzc", &.{ bytes, bytes }, i32_s, null },
         .{ "sse.comilt.ss", &.{ f32x4, f32x4 }, i32_s, null },

@@ -24,6 +24,8 @@ const heap = std.heap;
 const mem = std.mem;
 const memory_ssa = @import("memory_ssa.zig");
 const enums = std.enums;
+const math = std.math;
+const debug = std.debug;
 
 /// Which memory there is: the last write, or the block where different ones meet.
 const Version = u32;
@@ -33,6 +35,7 @@ const always: Version = NONE - 1;
 const Memory = struct {
     f: *const F,
     callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
     tree: *const ssa.DomInfo,
     /// The version that each write replaced, and the one that each block leaves.
     before: []Version,
@@ -52,12 +55,13 @@ const Memory = struct {
     in: []Version,
 
     /// The versions are the greatest that agree with every edge. Null when that takes too long to find.
-    fn of(f: *F, tree: *const ssa.DomInfo, callees: ssa.CalleeFacts, scratch: A) !?Memory {
+    fn of(f: *F, tree: *const ssa.DomInfo, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !?Memory {
         const order = tree.rpo_order;
         const blocks = f.blocks.items.len;
         var m: Memory = .{
             .f = f,
             .callees = callees,
+            .module = module,
             .tree = tree,
             .own = try Bitset.init(scratch, f.insts.len),
             .in = try scratch.alloc(Version, blocks),
@@ -115,7 +119,7 @@ const Memory = struct {
             }
             m.out[b] = version;
         }
-        m.private = try Private.init(scratch, f, callees);
+        m.private = try Private.init(scratch, f, callees, module);
         return m;
     }
 
@@ -131,11 +135,22 @@ const Memory = struct {
             return store.overlapsExact(load, m.f);
         }
         if (x.op != .call and x.op != .call_indirect) return true;
-        if (m.private.alone(m.f, load) and (x.op != .call or !Private.clobberedByCall(m.f, m.callees, i, load))) {
+        if (x.op == .call_indirect) {
+            // Do not extend dynamically indexed or non-private loads across indirect ABI calls:
+            // keeping extra values live across caller-saved clobbers trades a cheap post-call
+            // load for spill/reload pairs around the call.
+            if (!load.origin.known) return true;
+            if (memory_ssa.isReadOnlyLibrary(m.module, m.f, i)) return !m.private.alone(m.f, load);
+        }
+        if (Access.ofCall(m.f, i, m.callees, m.module)) |written| {
+            if (!Private.sameRoot(m.f, written.origin.from, load.origin.from) and
+                (m.private.alone(m.f, written) or m.private.alone(m.f, load))) return false;
+            return written.overlapsExact(load, m.f);
+        }
+        if (m.private.alone(m.f, load) and !Private.clobberedByCall(m.f, m.callees, m.module, i, load)) {
             return false;
         }
-        const written = Access.ofCall(m.f, i, m.callees) orelse return true;
-        return written.overlapsExact(load, m.f);
+        return true;
     }
 
     /// The last version before `start`, or itself, in which the bytes of `load` may be new.
@@ -165,7 +180,7 @@ const Memory = struct {
                 }
                 // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it
                 // promised.
-                const offset = std.math.cast(u32, load.origin.at) orelse return version;
+                const offset = math.cast(u32, load.origin.at) orelse return version;
                 if (!load.origin.known or load.origin.from == load.ptr) return version;
                 load = .init(m.f, load.origin.from, offset, load.width);
                 made = if ((load.base == .global or load.base == .literal) and load.origin.known)
@@ -342,9 +357,53 @@ fn forwardJoin(a: A, f: *F, m: *const Memory, plan: *Plan, b: Block, i: Id) !voi
     const result = if (width == 8)
         word
     else
-        try plan.immediate(.bit_and, word, @as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * width));
+        try plan.immediate(.bit_and, word, @as(u64, math.maxInt(u64)) >> @intCast(64 - 8 * width));
     try plan.replace(i, result);
 }
+
+/// When `load` reads from `select(c, p, q)` (at optional constant offset `off`), and both `*p` and `*q`
+/// already hold dominating values of matching op/type at the current memory version (with no intervening
+/// aliasing store), rewrite the load into `select(c, load_p, load_q)` (or `copy` when both arms match).
+fn foldLoadSelect(
+    f: *F,
+    tree: *const ssa.DomInfo,
+    m: *Memory,
+    held: *const std.AutoHashMapUnmanaged(Key, Held),
+    b: Block,
+    i: usize,
+    x: ssa.Inst,
+    version: Version,
+) bool {
+    const width = x.op.accessWidth();
+    if (width == 0 or width > 8 or x.ty.isVector() or x.ty == .u16) return false;
+    const ptr = Place.of(f, x.lhs, true);
+    if (!ptr.known or ptr.from >= f.insts.len or f.insts.items(.op)[ptr.from] != .select) return false;
+    const off = math.cast(u32, ptr.at +% x.rhs) orelse return false;
+    const sel = f.insts.get(ptr.from);
+    if (sel.ty != .ptr and sel.ty != .u64) return false;
+    if (sel.lhs >= f.insts.len or !f.insts.items(.ty)[sel.lhs].isInt()) return false;
+    if (sel.rhs >= f.insts.len or sel.aux >= f.insts.len) return false;
+    const rhs_ty = f.insts.items(.ty)[sel.rhs];
+    const aux_ty = f.insts.items(.ty)[sel.aux];
+    if ((rhs_ty != .ptr and rhs_ty != .u64) or (aux_ty != .ptr and aux_ty != .u64)) return false;
+    if (m.own.get(sel.rhs) or m.own.get(sel.aux)) return false;
+    const access_p: Access = .init(f, sel.rhs, off, width);
+    const access_q: Access = .init(f, sel.aux, off, width);
+    const hp = held.get(.of(f, x.op, x.ty, access_p, m.last(access_p, version))) orelse return false;
+    if (!tree.dominates(hp.block, b) or hp.mask != 0 or hp.value >= f.insts.len) return false;
+    if (f.insts.items(.ty)[hp.value] != x.ty) return false;
+    const hq = held.get(.of(f, x.op, x.ty, access_q, m.last(access_q, version))) orelse return false;
+    if (!tree.dominates(hq.block, b) or hq.mask != 0 or hq.value >= f.insts.len) return false;
+    if (f.insts.items(.ty)[hq.value] != x.ty) return false;
+    if (hp.value == hq.value) {
+        f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = hp.value });
+    } else {
+        f.insts.set(i, .{ .op = .select, .ty = x.ty, .lhs = sel.lhs, .rhs = hp.value, .aux = hq.value });
+    }
+    return true;
+}
+
+const Held = struct { value: Id, block: Block, mask: u64 = 0 };
 
 /// Leaves a copy, constant or incoming value where the load was.
 pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
@@ -373,10 +432,9 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
         if (ops[sum.parts[0]] != .phi and ops[sum.parts[1]] != .phi) return false;
     }
     const tree = try ssa.computeDominators(a, f);
-    var m = try Memory.of(f, &tree, callees, a) orelse return changed;
+    var m = try Memory.of(f, &tree, callees, module, a) orelse return changed;
     const order = try a.alloc(Block, tree.rpo_order.len);
     for (tree.rpo_order) |b| order[tree.tin[b]] = b;
-    const Held = struct { value: Id, block: Block, mask: u64 = 0 };
     var held: std.AutoHashMapUnmanaged(Key, Held) = .empty;
     var plan: Plan = .{ .a = a, .base = f.insts.len };
     defer plan.deinit();
@@ -412,7 +470,12 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
                 continue;
             }
             if (!x.op.isLoad()) continue;
+            if (x.op == .load32 and x.aux != NONE) continue;
             if (x.lhs < f.insts.len and m.own.get(x.lhs)) continue;
+            if (foldLoadSelect(f, &tree, &m, &held, b, i, x, version)) {
+                changed = true;
+                continue;
+            }
             const access: Access = .init(f, x.lhs, x.rhs, x.op.accessWidth());
             const slot = try held.getOrPut(a, .of(f, x.op, x.ty, access, m.last(access, version)));
             // Blocks come in the order of the tree, so whoever does not dominate this one dominates none that follows.
@@ -446,6 +509,7 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
             .load16 => 2,
             .load32 => 4,
             .load64 => 8,
+            .load128 => 16,
             else => continue,
         };
         const x = f.insts.get(i);
@@ -458,6 +522,23 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
         const address = for (data.pointers) |p| {
             if (p.at + module.word > at and p.at < at + width) break p;
         } else {
+            if (op == .load128) {
+                if (x.ty != ssa.VectorOp.vsplat64.valueType()) continue;
+                const slice = data.bytes[@intCast(offset)..][0..16];
+                const lo = mem.readInt(u64, slice[0..8], .little);
+                const hi = mem.readInt(u64, slice[8..16], .little);
+                if (lo != hi or ssa.VectorOp.vsplat64.repeated(lo) == null) continue;
+                const word = try plan.emit(ssa.Inst.makeConst(.u64, lo));
+                _ = try plan.emit(.{
+                    .op = .v128,
+                    .ty = ssa.VectorOp.vsplat64.valueType(),
+                    .lhs = word,
+                    .rhs = word,
+                    .aux = ssa.VectorOp.vsplat64.encode(),
+                });
+                try plan.stage(@intCast(i), .replace);
+                continue;
+            }
             _ = try plan.emit(ssa.Inst.makeConst(
                 x.ty,
                 mem.readVarInt(u64, data.bytes[@intCast(offset)..][0..width], .little),
@@ -465,6 +546,7 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
             try plan.stage(@intCast(i), .replace);
             continue;
         };
+        if (op == .load128) continue;
         if (address.at != at or width != module.word or x.ty != .u64 and x.ty != .ptr) continue;
         const target = try plan.emit(place(address) orelse continue);
         if (x.ty != .ptr) _ = try plan.emit(.{ .op = .reinterpret, .ty = x.ty, .lhs = target });
@@ -533,6 +615,58 @@ test "a load of a constant is the constant, but not where the linker writes" {
     try t.expectEqual(@as(usize, 1), seen);
 }
 
+test "a load128 of repeated constant bytes folds to vsplat64 while tables and pointer ranges stay loads" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const zeros = try m.addRodata(a, &@as([16]u8, @splat(0)));
+    const ones = try m.addRodata(a, &@as([16]u8, @splat(0xff)));
+    const table = try m.addRodata(a, &[_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+    const with_ptr = try m.addGlobal(a, &@as([16]u8, @splat(0)), 8);
+    try m.fix(a, with_ptr, 16);
+    try m.addDataPointer(a, .{ .at = with_ptr, .target = .{ .rodata = zeros }, .len = 16 });
+
+    var b = try ssa.SsaBuilder.init(a, "const_load128", &.{ .ptr, .ptr }, .u64);
+    b.switchToBlock(try b.createBlock());
+    const v0 = try b.load128(.u8x16, try b.strPtr(zeros, 16), 0);
+    const v1 = try b.load128(.u8x16, try b.strPtr(ones, 16), 0);
+    const vt = try b.load128(.u8x16, try b.strPtr(table, 16), 0);
+    const vp = try b.load128(.u8x16, try b.globalAddr(with_ptr), 0);
+    try b.store128(try b.param(0), try b.v128(.vxor128, v0, v1), 0);
+    try b.store128(try b.param(1), try b.v128(.vxor128, vt, vp), 0);
+    try b.ret(try b.v128(.vword0, v1, NONE));
+    var f = try b.finish();
+
+    try t.expect(try run(a, &f, &.{}, &m, a));
+    try ssa.validateFunc(a, &f, null);
+    var loads_left: usize = 0;
+    var splats: usize = 0;
+    for (0..f.insts.len) |i| {
+        const x = f.insts.get(i);
+        if (x.op == .load128) loads_left += 1;
+        if (x.op == .v128 and x.aux == ssa.VectorOp.vsplat64.encode()) splats += 1;
+    }
+    try t.expectEqual(@as(usize, 2), loads_left);
+    try t.expectEqual(@as(usize, 2), splats);
+
+    // Non-u8x16 vector loads (e.g. f32x4) preserve their exact type and stay load128.
+    var fb = try ssa.SsaBuilder.init(a, "const_load128_f32x4", &.{.ptr}, .void);
+    fb.switchToBlock(try fb.createBlock());
+    const vf = try fb.load128(.f32x4, try fb.strPtr(zeros, 16), 0);
+    try fb.store128(try fb.param(0), vf, 0);
+    try fb.ret(NONE);
+    var ff = try fb.finish();
+    try t.expect(!try run(a, &ff, &.{}, &m, a));
+    try ssa.validateFunc(a, &ff, null);
+    var f32x4_loads: usize = 0;
+    for (ff.insts.items(.op), ff.insts.items(.ty)) |op, ty| {
+        if (op == .load128 and ty == .f32x4) f32x4_loads += 1;
+    }
+    try t.expectEqual(@as(usize, 1), f32x4_loads);
+}
+
 test "a load indexed by a phi reads the low bytes of the last store on every incoming edge" {
     const t = std.testing;
     const Case = enum {
@@ -552,7 +686,7 @@ test "a load indexed by a phi reads the low bytes of the last store on every inc
         short,
     };
     for (enums.values(Case)) |case| {
-        errdefer std.debug.print("case {t}\n", .{case});
+        errdefer debug.print("case {t}\n", .{case});
         var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -610,7 +744,7 @@ test "a load indexed by a phi reads the low bytes of the last store on every inc
             .byte, .constant => 0xff,
             .half => 0xffff,
             .int => 0xffffffff,
-            .word, .both => std.math.maxInt(u64),
+            .word, .both => math.maxInt(u64),
             else => 0,
         };
         const m: ssa.Module = .{};
@@ -916,7 +1050,7 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
             .lent_written,
             => false,
         };
-        errdefer std.debug.print("{s}\n", .{@tagName(case)});
+        errdefer debug.print("{s}\n", .{@tagName(case)});
         try t.expectEqual(kept, try run(a, &f, &callees, null, a));
         try ssa.validateFunc(a, &f, null);
         const pointers: usize = @intFromBool(case == .found or case == .found_taken or case == .marked);
@@ -973,7 +1107,7 @@ test "loads separates globals, indexed fields, private stack/heap, and forwards 
         f64_forward,
     };
     for (enums.values(Case)) |case| {
-        errdefer std.debug.print("case {t}\n", .{case});
+        errdefer debug.print("case {t}\n", .{case});
         var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1225,5 +1359,270 @@ test "loads rejects oversized lsr shifts, pointer-typed zero additions, and f32 
         const facts = [_]ssa.Attributes{.{ .writes_only_arg0 = true, .lent = 1 }};
         try t.expect(!try run(a, &f, if (case == .call_unknown_range) &facts else &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
+    }
+}
+
+test "loads folds load(select(c, p, q)) when both arms dominate without aliasing stores" {
+    const t = std.testing;
+    const Case = enum { same_block, dom_block, non_aliasing_store, aliasing_store, one_arm_only };
+    for (enums.values(Case)) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "load_select", &.{ .ptr, .ptr, .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const body = if (case == .dom_block) try b.createBlock() else entry;
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const r = try b.param(2);
+        const flag = try b.param(3);
+        const lp = try b.load64(p, 0);
+        const lq = if (case != .one_arm_only) try b.load64(q, 0) else NONE;
+        if (case == .dom_block) {
+            try b.jump(body);
+            b.switchToBlock(body);
+        }
+        if (case == .non_aliasing_store) {
+            const local = try b.stackAlloc(8, 8);
+            try b.store64(local, flag, 0);
+        } else if (case == .aliasing_store) {
+            try b.store64(r, flag, 0);
+        }
+        const cond = try b.cmp(.cmp_ne, flag, try b.constU64(0));
+        const ptr = try b.select(.ptr, cond, p, q);
+        const loaded = try b.load64(ptr, 0);
+        const keep = if (lq != NONE) try b.add(lp, lq) else lp;
+        try b.ret(try b.add(loaded, keep));
+        var orig = try b.finish();
+        var f = try orig.clone(a);
+        const should_fold = case == .same_block or case == .dom_block or case == .non_aliasing_store;
+        try t.expectEqual(should_fold, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+        const loads_left = mem.countScalar(ssa.Op, f.insts.items(.op), .load64);
+        try t.expectEqual(@as(usize, if (should_fold) 2 else if (case == .one_arm_only) 2 else 3), loads_left);
+
+        // Interpreter check on both branches of `flag`, including aliasing `r == q`.
+        var m0: ssa.Module = .{};
+        var m1: ssa.Module = .{};
+        _ = try m0.addFunction(a, orig);
+        _ = try m1.addFunction(a, f);
+        for ([_]u64{ 0, 1 }) |fl| {
+            var vm0 = ssa.Interp.init(a, &m0, .{});
+            var vm1 = ssa.Interp.init(a, &m1, .{});
+            const sp0 = try vm0.allocate(8, 8);
+            const sq0 = try vm0.allocate(8, 8);
+            const sp1 = try vm1.allocate(8, 8);
+            const sq1 = try vm1.allocate(8, 8);
+            try vm0.store(.{ .slot = sp0 }, 0, 8, .{ .word = 100 });
+            try vm0.store(.{ .slot = sq0 }, 0, 8, .{ .word = 200 });
+            try vm1.store(.{ .slot = sp1 }, 0, 8, .{ .word = 100 });
+            try vm1.store(.{ .slot = sq1 }, 0, 8, .{ .word = 200 });
+            const r0 = try (try vm0.run(
+                &m0.functions.items[0],
+                &.{ .{ .slot = sp0 }, .{ .slot = sq0 }, .{ .slot = sq0 }, .{ .word = fl } },
+            )).bits();
+            const r1 = try (try vm1.run(
+                &m1.functions.items[0],
+                &.{ .{ .slot = sp1 }, .{ .slot = sq1 }, .{ .slot = sq1 }, .{ .word = fl } },
+            )).bits();
+            try t.expectEqual(r0, r1);
+        }
+    }
+
+    // Negative displacement cancellation (`load64(select(c, p, q) + (-8), 8)`) folds, while a narrowing
+    // `select.u16(c, p, q)` must NOT forward to full-width `p`/`q` loads.
+    for ([_]bool{ false, true }) |narrow_select| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "load_select_edge", &.{ .ptr, .ptr, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const flag = try b.param(2);
+        const lp = try b.load64(p, 0);
+        const lq = try b.load64(q, 0);
+        const cond = try b.cmp(.cmp_ne, flag, try b.constU64(0));
+        const loaded = if (narrow_select) blk: {
+            const narrow = try b.select(.u16, cond, p, q);
+            break :blk try b.load64(narrow, 0);
+        } else blk: {
+            const sel = try b.select(.ptr, cond, p, q);
+            const shifted = try b.add(sel, try b.constU64(@bitCast(@as(i64, -8))));
+            break :blk try b.load64(shifted, 8);
+        };
+        try b.ret(try b.add(loaded, try b.add(lp, lq)));
+        var f = try b.finish();
+        try t.expectEqual(!narrow_select, try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+    }
+}
+
+test "loads preserves disjoint loads across C-library call_indirect and invalidates aliasing writes" {
+    const t = std.testing;
+    const Case = enum {
+        excl_param_across_memcpy,
+        excl_param_across_memmove,
+        excl_param_across_memset,
+        slot_across_memcpy_src,
+        slot_disjoint_const_range,
+        excl_across_memcmp,
+        excl_across_bcmp,
+        excl_across_strlen,
+        excl_across_zero_memcpy,
+        raw_across_private_slot_memcpy,
+        shared_across_memcmp_not_extended,
+        indexed_across_memcmp_not_extended,
+        clobber_slot_same_range,
+        clobber_slot_dyn_len,
+        clobber_raw_aliasing_memcpy,
+        clobber_ret_used_escape,
+        clobber_unknown_indirect,
+    };
+    for (enums.values(Case)) |case| {
+        errdefer debug.print("case {t}\n", .{case});
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        const sym_name: []const u8 = switch (case) {
+            .excl_param_across_memmove => "memmove",
+            .excl_param_across_memset => "memset",
+            .excl_across_memcmp, .shared_across_memcmp_not_extended, .indexed_across_memcmp_not_extended => "memcmp",
+            .excl_across_bcmp => "bcmp",
+            .excl_across_strlen => "strlen",
+            .clobber_unknown_indirect => "unknown_fn",
+            else => "memcpy",
+        };
+        const sym = try m.internExternSym(a, sym_name);
+
+        var b = try ssa.SsaBuilder.init(a, "loads_lib", &.{ .ptr, .ptr, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const n = try b.param(2);
+        const slot = try b.stackAlloc(32, 8);
+        const callee = try b.externAddr(sym);
+        const eight = try b.constU64(8);
+        const zero = try b.constU64(0);
+        var extra_loads: usize = 0;
+
+        const first_and_second: [2]Id = switch (case) {
+            .excl_param_across_memcpy, .excl_param_across_memmove, .excl_param_across_memset => blk: {
+                // `p` is an exclusive `&mut Vec`-like struct; `buf` is loaded from `p` (unknown base).
+                const buf = try b.load64(p, 0);
+                extra_loads = 1;
+                const first = try b.load64(p, 16);
+                const arg1 = if (case == .excl_param_across_memset) zero else q;
+                _ = try b.callIndirect(callee, .void, &.{ try b.add(buf, first), arg1, n });
+                break :blk .{ first, try b.load64(p, 16) };
+            },
+            .slot_across_memcpy_src => blk: {
+                const field = try b.add(slot, eight);
+                const first = try b.load64(field, 0);
+                _ = try b.callIndirect(callee, .void, &.{ q, slot, n });
+                break :blk .{ first, try b.load64(field, 0) };
+            },
+            .slot_disjoint_const_range => blk: {
+                const field = try b.add(slot, try b.constU64(16));
+                const first = try b.load64(field, 0);
+                _ = try b.callIndirect(callee, .void, &.{ slot, q, eight });
+                break :blk .{ first, try b.load64(field, 0) };
+            },
+            .excl_across_memcmp, .excl_across_bcmp, .shared_across_memcmp_not_extended => blk: {
+                const first = try b.load64(p, 0);
+                _ = try b.callIndirect(callee, .u64, &.{ p, q, n });
+                break :blk .{ first, try b.load64(p, 0) };
+            },
+            .excl_across_strlen => blk: {
+                const first = try b.load64(p, 0);
+                _ = try b.callIndirect(callee, .u64, &.{p});
+                break :blk .{ first, try b.load64(p, 0) };
+            },
+            .excl_across_zero_memcpy => blk: {
+                const first = try b.load64(p, 0);
+                _ = try b.callIndirect(callee, .void, &.{ q, p, zero });
+                break :blk .{ first, try b.load64(p, 0) };
+            },
+            .raw_across_private_slot_memcpy => blk: {
+                const first = try b.load64(p, 0);
+                _ = try b.callIndirect(callee, .void, &.{ slot, q, eight });
+                break :blk .{ first, try b.load64(p, 0) };
+            },
+            .indexed_across_memcmp_not_extended => blk: {
+                const elem = try b.gep(p, n, 8);
+                const first = try b.load64(elem, 0);
+                _ = try b.callIndirect(callee, .u64, &.{ p, q, eight });
+                break :blk .{ first, try b.load64(elem, 0) };
+            },
+            .clobber_slot_same_range => blk: {
+                const field = try b.add(slot, eight);
+                const first = try b.load64(field, 0);
+                _ = try b.callIndirect(callee, .void, &.{ slot, q, try b.constU64(16) });
+                break :blk .{ first, try b.load64(field, 0) };
+            },
+            .clobber_slot_dyn_len => blk: {
+                const field = try b.add(slot, eight);
+                const first = try b.load64(field, 0);
+                _ = try b.callIndirect(callee, .void, &.{ slot, q, n });
+                break :blk .{ first, try b.load64(field, 0) };
+            },
+            .clobber_raw_aliasing_memcpy => blk: {
+                const first = try b.load64(p, 0);
+                _ = try b.callIndirect(callee, .void, &.{ q, p, n });
+                break :blk .{ first, try b.load64(p, 0) };
+            },
+            .clobber_ret_used_escape => blk: {
+                const first = try b.load64(slot, 16);
+                const ret_ptr = try b.callIndirect(callee, .ptr, &.{ slot, q, eight });
+                try b.store64(ret_ptr, n, 16);
+                break :blk .{ first, try b.load64(slot, 16) };
+            },
+            .clobber_unknown_indirect => blk: {
+                const first = try b.load64(p, 0);
+                _ = try b.callIndirect(callee, .void, &.{ q, p, n });
+                break :blk .{ first, try b.load64(p, 0) };
+            },
+        };
+        try b.ret(try b.add(first_and_second[0], first_and_second[1]));
+        var f = try b.finish();
+        if (case == .excl_param_across_memcpy or
+            case == .excl_param_across_memmove or
+            case == .excl_param_across_memset or
+            case == .excl_across_memcmp or
+            case == .excl_across_bcmp or
+            case == .excl_across_strlen or
+            case == .excl_across_zero_memcpy)
+        {
+            f.param_noalias_mask = 1;
+        }
+        const should_reuse = switch (case) {
+            .excl_param_across_memcpy,
+            .excl_param_across_memmove,
+            .excl_param_across_memset,
+            .slot_across_memcpy_src,
+            .slot_disjoint_const_range,
+            .excl_across_memcmp,
+            .excl_across_bcmp,
+            .excl_across_strlen,
+            .excl_across_zero_memcpy,
+            .raw_across_private_slot_memcpy,
+            => true,
+            .shared_across_memcmp_not_extended,
+            .indexed_across_memcmp_not_extended,
+            .clobber_slot_same_range,
+            .clobber_slot_dyn_len,
+            .clobber_raw_aliasing_memcpy,
+            .clobber_ret_used_escape,
+            .clobber_unknown_indirect,
+            => false,
+        };
+        try t.expectEqual(should_reuse, try run(a, &f, &.{}, &m, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(
+            extra_loads + @as(usize, if (should_reuse) 1 else 2),
+            mem.countScalar(ssa.Op, f.insts.items(.op), .load64),
+        );
     }
 }

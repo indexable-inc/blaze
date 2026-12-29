@@ -8,6 +8,8 @@ const reuse = @import("../rust/reuse.zig");
 const publication = @import("../store/publication.zig");
 const sources = @import("sources");
 const Crate = @import("../rust/names/crate.zig").Crate;
+const ids = @import("../rust/ids.zig");
+const format_mod = @import("../rust/names/format.zig");
 const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -99,7 +101,6 @@ pub fn judge(
     db: *session.Database,
     roots: []const check.Root,
     plan: *const session.Plan,
-    plan_keys: []const session.Key,
     at: ?At,
     own: ?*Own,
     team: Team,
@@ -110,6 +111,17 @@ pub fn judge(
     if (own) |o| {
         if (o.edit) |edit| {
             std.debug.assert(also == null);
+            if (at) |place| {
+                const asked_keys = try plan.asked(a);
+                const below = if (db.base) |b| b.crates.unkept.len else 0;
+                const all = try keysBelow(a, plan, asked_keys, place, below, team);
+                const bodies: Bodies = try .open(a, io, place, db, plan, asked_keys, all, false);
+                var past: reuse.Past = .{ .key = bodies.place.key };
+                const found = try check.editedWith(a, backing, db, roots, team, edit, depth, &past);
+                o.past = past;
+                o.place = bodies.place;
+                return found;
+            }
             return check.edited(a, backing, db, roots, team, edit, depth);
         }
     }
@@ -120,7 +132,8 @@ pub fn judge(
     };
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
-    const all = try keys(a, plan, plan_keys, place, team);
+    const asked_keys = try plan.asked(a);
+    const all = try keysWith(a, plan, asked_keys, place, team);
     const asked = try a.dupe(check.Root, roots);
     const units = try a.alloc(usize, roots.len);
     var n: usize = 0;
@@ -132,6 +145,10 @@ pub fn judge(
     }
     var texts: ?[]const Key = null;
     for (asked, units) |*root, i| {
+        if (!root.whole or root.crate.faults().len != 0) {
+            root.known = false;
+            continue;
+        }
         root.known = try stored.has(checkedKey(all[i])) or (try stored.has(placedKey(all[i])) and known: {
             if (texts == null) texts = try exact(a, plan, all, place);
             break :known try stored.has(checkedKey(texts.?[i]));
@@ -143,7 +160,7 @@ pub fn judge(
             out.* = texts.?;
         }
     }
-    var bodies: Bodies = try .open(a, io, place, db, plan, all, also != null or for (asked) |root| {
+    var bodies: Bodies = try .open(a, io, place, db, plan, asked_keys, all, also != null or for (asked) |root| {
         if (!root.known) break true;
     } else false);
     if (bodies.past) |*past| {
@@ -192,19 +209,21 @@ const Bodies = struct {
         at: At,
         db: *const session.Database,
         plan: *const session.Plan,
+        asked_keys: []const session.Key,
         all: []const Key,
         asked: bool,
     ) !Bodies {
         var h = Blake3.init(.{});
-        h.update("checked bodies 2");
+        h.update("checked bodies 3");
         for (plan.units, plan.built) |unit, built| {
             if (built != null) {
-                h.update(mem.asBytes(&@as(u64, unit.root.len)));
-                h.update(unit.root);
+                const root = plan.portableRoot(unit);
+                h.update(mem.asBytes(&@as(u64, root.len)));
+                h.update(root);
             }
         }
         // What a script printed is not here: `reuse.zig` compares what the crates are made of.
-        for (try plan.asked(a)) |*key| h.update(key);
+        for (asked_keys) |*key| h.update(key);
         var name: Key = undefined;
         h.final(&name);
         // What is below the program's own crates is one with this check, and those are told apart piece by piece.
@@ -259,15 +278,17 @@ fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
 /// `all` with the texts of what is not published, so with every line and column.
 fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
+    @memset(out, @splat(0));
     for (plan.units, plan.built, all, out, 0..) |unit, built, *key, *to, i| {
         var h = Blake3.init(.{});
-        h.update("crate with its text 1");
+        h.update("crate with its text 2");
         h.update(key);
         if (built) |c| {
             if (!at.published(i)) {
                 for (c.sources(), 0..) |_, buffer| {
                     const x = c.texts.getPtr(@fromBackingInt(@intCast(buffer))) orelse continue;
-                    for ([_][]const u8{ x.file, x.bytes orelse return error.CrateFromImage }) |bytes| {
+                    const file = if (c.options.printed) |p| try p.file(a, x.file) else x.file;
+                    for ([_][]const u8{ file, x.bytes orelse return error.CrateFromImage }) |bytes| {
                         h.update(mem.asBytes(&@as(u64, bytes.len)));
                         h.update(bytes);
                     }
@@ -300,29 +321,63 @@ fn verdictKey(domain: []const u8, key: Key) Key {
     return out;
 }
 
-/// By unit: its crate and all below it. No compiler is named, so each store adds the digest of its own writer.
-/// `plan_keys` are `plan.keys`, `at.base` names the library.
-pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at: At, team: Team) ![]const Key {
+/// By unit: its expanded crate and all below it, without absolute worktree paths. No compiler is named, so each store
+/// adds the digest of its own writer. `at.base` names the library.
+pub fn keys(a: A, plan: *const session.Plan, at: At, team: Team) ![]const Key {
+    return keysWith(a, plan, try plan.asked(a), at, team);
+}
+
+fn keysWith(a: A, plan: *const session.Plan, asked_keys: []const session.Key, at: At, team: Team) ![]const Key {
+    return keysBelow(a, plan, asked_keys, at, std.math.maxInt(usize), team);
+}
+
+fn keysBelow(
+    a: A,
+    plan: *const session.Plan,
+    asked_keys: []const session.Key,
+    at: At,
+    below: usize,
+    team: Team,
+) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
+    @memset(out, @splat(0));
     const Hashing = struct {
         built: []const ?*const Crate,
         contents: []const ?Key,
+        below: usize,
         out: []Key,
 
         fn one(s: @This(), _: usize, i: usize) void {
-            if (s.built[i]) |c| s.out[i] = (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
+            if (s.built[i]) |c| {
+                if (@backingInt(c.options.id) < s.below) {
+                    s.out[i] = (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
+                }
+            }
         }
     };
-    team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out }, Hashing.one);
+    team.each(
+        out.len,
+        Hashing{ .built = plan.built, .contents = at.contents, .below = below, .out = out },
+        Hashing.one,
+    );
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
+        if (built) |c| if (@backingInt(c.options.id) >= below) continue;
         var h = Blake3.init(.{});
-        h.update("crate 3");
+        h.update("crate 4");
         h.update(&at.base);
-        if (built != null) {
-            h.update(&plan_keys[i]);
+        if (built) |c| {
+            h.update(&asked_keys[i]);
+            c.options.hash(&h);
+            h.update(&.{ @intFromBool(c.quotes), @intFromBool(c.procedural) });
+            const faults = c.faults();
+            h.update(mem.asBytes(&@as(u64, faults.len)));
+            for (faults) |f| {
+                h.update(mem.asBytes(&[2]u32{ @backingInt(f.code), @intCast(f.text.len) }));
+                h.update(f.text);
+            }
             h.update(key);
         }
-        // `plan.keys` has the order and the names of the dependencies, but not what is in their files.
+        // `plan.asked` has the order and the names of the dependencies, but not what is in their files.
         for (unit.dependencies) |dep| h.update(&out[dep.unit]);
         h.final(key);
     }
@@ -333,19 +388,79 @@ pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at:
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
     h.put(&c.included);
-    for (c.sources()) |source| {
+    const has_inputs = c.builtins.inputs.count() != 0;
+    for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
         h.put(mem.asBytes(&@as(u64, t.tags.len)));
         h.put(mem.sliceAsBytes(t.tags));
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
-            if (symbol == .empty) continue;
-            const text = c.symbols.get(symbol);
-            h.put(mem.asBytes(&@as(u64, text.len)));
-            h.put(text);
+            if (symbol != .empty) {
+                const text = c.symbols.get(symbol);
+                h.put(mem.asBytes(&@as(u64, text.len)));
+                h.put(text);
+            }
+            if (has_inputs) {
+                if (c.builtins.inputs.get(.{
+                    .buffer = @fromBackingInt(@intCast(buf_idx)),
+                    .token = @intCast(i),
+                })) |in| {
+                    h.put(&.{1});
+                    hashValue(&h, c, in);
+                }
+            }
         }
     }
     return h.end();
+}
+
+/// Hashes decoded builtin macro inputs (`format!`, `asm!`) whose evaluated strings live outside token text.
+fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
+    const V = @TypeOf(v);
+    if (V == ids.Symbol) {
+        const text = c.symbols.get(v);
+        h.put(mem.asBytes(&@as(u64, text.len)));
+        h.put(text);
+        return;
+    }
+    if (V == @FieldType(format_mod.Input, "bindings")) return;
+    switch (@typeInfo(V)) {
+        .pointer => |x| {
+            if (x.child == u8) {
+                h.put(mem.asBytes(&@as(u64, v.len)));
+                h.put(v);
+                return;
+            }
+            h.put(mem.asBytes(&@as(u64, v.len)));
+            for (v) |one| hashValue(h, c, one);
+        },
+        .optional => {
+            h.put(&.{@intFromBool(v != null)});
+            if (v) |one| hashValue(h, c, one);
+        },
+        .@"struct" => |x| {
+            if (x.layout == .@"packed") {
+                const raw: x.backing_integer.? = @bitCast(v);
+                h.put(mem.asBytes(&raw));
+                return;
+            }
+            inline for (comptime std.meta.fieldNames(V)) |name| {
+                if (comptime V == format_mod.Input and mem.eql(u8, name, "literal")) continue;
+                hashValue(h, c, @field(v, name));
+            }
+        },
+        .@"union" => {
+            h.put(mem.asBytes(&@as(u32, @backingInt(std.meta.activeTag(v)))));
+            switch (v) {
+                inline else => |one| hashValue(h, c, one),
+            }
+        },
+        .@"enum" => h.put(mem.asBytes(&@as(u64, @backingInt(v)))),
+        .int => h.put(mem.asBytes(&v)),
+        .bool => h.put(&.{@intFromBool(v)}),
+        .void => {},
+        else => @compileError("no verdict digest for " ++ @typeName(V)),
+    }
 }
 
 /// Blake3 takes many bytes at once far faster than the same ones word by word.
@@ -503,7 +618,6 @@ test "rust.reuse a script that prints something else still finds what the last c
             &db,
             roots.items,
             &plan,
-            plan_keys,
             at,
             &own,
             .{},
@@ -516,7 +630,7 @@ test "rust.reuse a script that prints something else still finds what the last c
         if (own.past) |past| {
             for (past.bodies) |d| {
                 const c = db.crates.unkept[d.crate];
-                if (c.column(d, .parent) != @import("../rust/ids.zig").Def.none) checked += 1;
+                if (c.column(d, .parent) != ids.Def.none) checked += 1;
             }
         }
         try t.expectEqual(case[1], checked);
@@ -526,4 +640,161 @@ test "rust.reuse a script that prints something else still finds what the last c
         }
         last = .{ .keys = plan_keys, .place = own.place.? };
     }
+}
+
+test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while isolating CARGO_MANIFEST_DIR" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Unit = @import("../rust/package/mod.zig").Unit;
+    const State = struct {
+        threadlocal var source: []const u8 = "";
+
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return source;
+        }
+    };
+    const common = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! file {()=>{}}
+        \\pub fn alpha() -> i32 { 1 }
+        \\pub fn beta() -> i32 { 2 }
+        \\pub fn where_from() -> &'static str { file!() }
+    ;
+    const edited = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+        \\#[rustc_builtin_macro] macro_rules! file {()=>{}}
+        \\pub fn alpha() -> i32 { 1 }
+        \\pub fn beta() -> i32 { 3 }
+        \\pub fn where_from() -> &'static str { file!() }
+    ;
+    const with_dir = common ++ "\npub fn manifest() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }";
+    const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(2) };
+
+    const Run = struct {
+        fn go(
+            alloc: A,
+            io: Io,
+            store_at: At,
+            worktree: []const u8,
+            src: []const u8,
+        ) !struct { checked: usize, place: Own.Place, key: Key } {
+            const root_file = try std.fs.path.join(alloc, &.{ worktree, "src", "lib.rs" });
+            const manifest_path = try std.fs.path.join(alloc, &.{ worktree, "Cargo.toml" });
+            const units = [_]Unit{.{
+                .package = .{ .dir = worktree, .workspace = worktree, .name = "demo", .version = "1.0.0" },
+                .primary = true,
+                .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
+                .crate_name = "demo",
+                .root = root_file,
+                .edition = .rust2024,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{
+                    .{ .name = "CARGO_MANIFEST_DIR", .value = worktree },
+                    .{ .name = "CARGO_MANIFEST_PATH", .value = manifest_path },
+                },
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = false,
+                .harness = false,
+            }};
+            var plan = try session.Plan.init(alloc, &units, &.{0});
+            plan.printed = .{ .dir = worktree, .as = "" };
+            State.source = src;
+            var front = try session.Session.init(alloc, &.{});
+            var roots: std.ArrayList(check.Root) = .empty;
+            while (try plan.next(&front, State.read)) |c| try roots.append(alloc, .{ .crate = c });
+            var db = try front.queries(1);
+            const all_keys = try keys(alloc, &plan, store_at, .{});
+            var own: Own = .{};
+            const report = try judge(
+                alloc,
+                t.allocator,
+                io,
+                &db,
+                roots.items,
+                &plan,
+                store_at,
+                &own,
+                .{},
+                .flow,
+                null,
+                null,
+            );
+            try t.expectEqual(0, report.status());
+            var checked: usize = 0;
+            if (own.past) |past| {
+                for (past.bodies) |d| {
+                    const c = db.crates.unkept[d.crate];
+                    if (c.column(d, .parent) != ids.Def.none) checked += 1;
+                }
+            }
+            return .{ .checked = checked, .place = own.place.?, .key = all_keys[0] };
+        }
+    };
+
+    // Identical crate across two worktrees: WT-A checks 3 bodies, WT-B hits checked-crates-1 (0 bodies).
+    const wt_a = try Run.go(a, t.io, at, "/tmp/wt-a", common);
+    const wt_b = try Run.go(a, t.io, at, "/tmp/wt-b", common);
+    try t.expectEqual(3, wt_a.checked);
+    try t.expectEqual(0, wt_b.checked);
+    try t.expectEqual(wt_a.place, wt_b.place);
+    try t.expectEqual(wt_a.key, wt_b.key);
+
+    // A 1-line edit in WT-B misses checked-crates-1 and reuses untouched bodies via WT-A's checked-bodies-1.
+    const wt_b_edit = try Run.go(a, t.io, at, "/tmp/wt-b", edited);
+    try t.expectEqual(1, wt_b_edit.checked);
+    try t.expectEqual(wt_a.place, wt_b_edit.place);
+    try t.expect(!mem.eql(u8, &wt_a.key, &wt_b_edit.key));
+
+    // Expanding env!("CARGO_MANIFEST_DIR") produces distinct keys across worktrees and re-checks only that body.
+    const dir_a = try Run.go(a, t.io, at, "/tmp/wt-a", with_dir);
+    const dir_b = try Run.go(a, t.io, at, "/tmp/wt-b", with_dir);
+    try t.expectEqual(wt_a.place, dir_a.place);
+    try t.expectEqual(dir_a.place, dir_b.place);
+    try t.expect(!mem.eql(u8, &dir_a.key, &dir_b.key));
+    try t.expectEqual(1, dir_b.checked);
+}
+
+test "rust.reuse verdict content distinguishes decoded format_args builtin inputs across worktrees" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const names = @import("../rust/names/crate.zig");
+    const State = struct {
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return
+            \\#![no_core]
+            \\#[rustc_builtin_macro(env)] macro_rules! env {()=>{}}
+            \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+            \\pub fn msg() { let _ = render!(env!("CARGO_MANIFEST_DIR")); }
+            ;
+        }
+    };
+    var digests: [2]Key = undefined;
+    for ([_][]const u8{ "/tmp/wt-a", "/tmp/wt-b" }, &digests) |wt, *out| {
+        var symbols: names.Symbols = undefined;
+        try symbols.init(a);
+        const c = try names.build(a, .{
+            .symbols = &symbols,
+            .id = @fromBackingInt(0),
+            .name = "demo",
+            .file = try std.fs.path.join(a, &.{ wt, "src", "lib.rs" }),
+            .printed = .{ .dir = wt, .as = "" },
+            .read = State.read,
+            .edition = .rust2024,
+            .env = &.{.{ .key = "CARGO_MANIFEST_DIR", .value = wt }},
+        });
+        try t.expectEqual(1, c.builtins.inputs.count());
+        out.* = content(&c);
+    }
+    try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
 }

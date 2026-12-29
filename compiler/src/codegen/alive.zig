@@ -266,6 +266,56 @@ pub fn join(a: Allocator, x: []const Span, y: []const Span) ![]const Span {
     return all[0..n];
 }
 
+/// Merges sorted `src` spans into `dst` in place, growing `dst` geometrically only when needed.
+pub fn joinInto(a: Allocator, dst: *ArrayListUnmanaged(Span), src: []const Span) Allocator.Error!void {
+    if (src.len == 0) return;
+    if (dst.items.len == 0 or dst.items[dst.items.len - 1].chunk < src[0].chunk) {
+        return dst.appendSlice(a, src);
+    }
+    if (dst.items[dst.items.len - 1].chunk == src[0].chunk) {
+        dst.items[dst.items.len - 1].bits |= src[0].bits;
+        return dst.appendSlice(a, src[1..]);
+    }
+    const old_len = dst.items.len;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < old_len and k < src.len) : (out_len += 1) {
+        if (dst.items[i].chunk < src[k].chunk) {
+            i += 1;
+        } else if (src[k].chunk < dst.items[i].chunk) {
+            k += 1;
+        } else {
+            i += 1;
+            k += 1;
+        }
+    }
+    out_len += (old_len - i) + (src.len - k);
+    try dst.ensureTotalCapacity(a, out_len);
+    dst.items.len = out_len;
+    const out = dst.items;
+    var wi = out_len;
+    var di = old_len;
+    var si = src.len;
+    // Right-to-left merge is overlap-safe because the remaining union is never shorter than `di`.
+    while (si > 0) {
+        wi -= 1;
+        std.debug.assert(wi >= di -| 1);
+        if (di == 0 or src[si - 1].chunk > out[di - 1].chunk) {
+            si -= 1;
+            out[wi] = src[si];
+        } else if (out[di - 1].chunk > src[si - 1].chunk) {
+            di -= 1;
+            out[wi] = out[di];
+        } else {
+            di -= 1;
+            si -= 1;
+            out[wi] = .{ .chunk = out[di].chunk, .bits = out[di].bits | src[si].bits };
+        }
+    }
+    std.debug.assert(wi == di);
+}
+
 pub fn holds(spans: []const Span, moment: u32) bool {
     const k = std.sort.lowerBound(Span, spans, moment / 64, struct {
         fn order(chunk: u32, s: Span) std.math.Order {
@@ -340,4 +390,41 @@ test "a parameter is alive from the start, also where its instruction stands in 
     }
     // Else the product could take its register.
     try t.expect(meet(alive.of(late), alive.of(made)));
+}
+
+test "joinInto matches join and a dense reference table on random spans" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x5a17_c0de_1234_5678);
+    const rand = prng.random();
+    const max_chunks = 48;
+    for (0..64) |_| {
+        var acc: ArrayListUnmanaged(Span) = .empty;
+        defer acc.deinit(t.allocator);
+        var dense: [max_chunks]u64 = @splat(0);
+        var ref_arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer ref_arena.deinit();
+        var ref_spans: []const Span = &.{};
+        for (0..24) |_| {
+            var tmp: ArrayListUnmanaged(Span) = .empty;
+            defer tmp.deinit(t.allocator);
+            for (0..max_chunks) |c| {
+                if (rand.uintLessThan(u8, 6) != 0) continue;
+                const bits = rand.int(u64);
+                if (bits == 0) continue;
+                try tmp.append(t.allocator, .{ .chunk = @intCast(c), .bits = bits });
+                dense[c] |= bits;
+            }
+            try joinInto(t.allocator, &acc, tmp.items);
+            ref_spans = try join(ref_arena.allocator(), ref_spans, tmp.items);
+            try t.expectEqualSlices(Span, ref_spans, acc.items);
+        }
+        var expected_len: usize = 0;
+        for (dense, 0..) |bits, c| {
+            if (bits == 0) continue;
+            try t.expectEqual(@as(u32, @intCast(c)), acc.items[expected_len].chunk);
+            try t.expectEqual(bits, acc.items[expected_len].bits);
+            expected_len += 1;
+        }
+        try t.expectEqual(expected_len, acc.items.len);
+    }
 }

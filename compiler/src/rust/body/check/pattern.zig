@@ -29,7 +29,7 @@ fn adjusts(b: *const h.Body, node: h.PatNode) bool {
                 .int, .float, .char, .byte, .bool => true,
             },
             .unary => true,
-            else => false,
+            else => unreachable, // A value pattern is a literal, negated or not.
         },
         .wild, .bind, .guard, .rest, .ref, .deref, .box, .or_, .never, .err => false,
     };
@@ -292,7 +292,7 @@ fn ordered(c: anytype, t: T) bool {
 /// Why a pattern cannot have the value of `e`, if `e` is a name. Only that of a constant is known when it is compiled.
 fn unknown(c: anytype, e: h.Expr) !?typed.Code {
     switch (c.b.exprs[@backingInt(e)]) {
-        .lit, .const_block => return null,
+        .lit => return null,
         // What is no `-` in front of a number is a local whose name stands for what it points to.
         .unary => |x| return if (x.op == .neg) null else .runtime_pattern,
         else => {},
