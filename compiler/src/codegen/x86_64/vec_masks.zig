@@ -13,126 +13,146 @@ const Function = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const regalloc_decode = @import("regalloc_decode.zig");
 
 const mask64_weights: u64 = 0x80402010_08040201;
 
-/// Rewrites byte-mask `shrn(_, 4)` groups and 64-byte `vpairs_u8x16` bitmask trees to `vmask_u8x16`.
+/// Rewrites byte-mask `shrn(_, 4)` groups and 64-byte `vpairs_u8x16` bitmask trees to `vmask_u8x16`,
+/// and folds bytewise sign-bit-preserving wrappers feeding `vmask_u8x16` directly to their underlying vector.
 /// Returns `null` when nothing matches.
 pub fn lower(a: Allocator, source: *const Function) !?Function {
     const ops = source.insts.items(.op);
     const auxs = source.insts.items(.aux);
     const shrn_enc = ssa.VectorOp.shrn.encode();
     const word0_enc = ssa.VectorOp.vword0.encode();
-    var has_candidate = false;
+    const mask_enc = ssa.VectorOp.vmask_u8x16.encode();
+    var has_shrn = false;
+    var has_word0 = false;
+    var has_mask = false;
     for (ops, auxs) |op, aux| {
-        if (op == .v128 and (aux == shrn_enc or aux == word0_enc)) {
-            has_candidate = true;
-            break;
-        }
+        if (op != .v128) continue;
+        if (aux == shrn_enc) has_shrn = true;
+        if (aux == word0_enc) has_word0 = true;
+        if (aux == mask_enc) has_mask = true;
     }
-    if (!has_candidate) return null;
+    if (!has_shrn and !has_word0 and !has_mask) return null;
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const s = arena.allocator();
 
     const n = ops.len;
-    const block_of = try s.alloc(Block, n);
-    for (source.blocks.items, 0..) |blk, bi| {
-        @memset(block_of[blk.inst_start..blk.inst_end], @intCast(bi));
-    }
-
-    // Build CSR user lists so group closure checks are O(edges) without quadratic scans.
-    const use_counts = try s.alloc(u32, n);
-    @memset(use_counts, 0);
-    for (0..n) |u| {
-        var it = source.operands(u);
-        while (it.next()) |in| {
-            if (in.value < n) use_counts[in.value] += 1;
+    var constants = try Bits.init(s, n);
+    const values = try s.alloc(u64, n);
+    for (ops, values, 0..) |op, *v, i| {
+        if (op == .const_u64) {
+            constants.set(i);
+            v.* = source.constValueAt(i);
         }
     }
-    const use_off = try s.alloc(u32, n + 1);
-    var total_uses: u32 = 0;
-    for (0..n) |i| {
-        use_off[i] = total_uses;
-        total_uses += use_counts[i];
-    }
-    use_off[n] = total_uses;
-    const users = try s.alloc(Id, total_uses);
-    const cursor = try s.dupe(u32, use_off[0..n]);
-    for (0..n) |u| {
-        var it = source.operands(u);
-        while (it.next()) |in| {
-            if (in.value < n) {
-                users[cursor[in.value]] = @intCast(u);
-                cursor[in.value] += 1;
-            }
-        }
-    }
-    const Uses = UserGraph{ .off = use_off, .users = users, .counts = use_counts };
+    const known: opt.Facts = .{
+        .ops = ops,
+        .tys = source.insts.items(.ty),
+        .lhs = source.insts.items(.lhs),
+        .rhs = source.insts.items(.rhs),
+        .aux = auxs,
+        .is_const = constants,
+        .is_bool = .{ .words = &.{}, .bit_len = 0 },
+        .values = values,
+    };
 
     var plan: Plan = .{ .a = s, .base = n };
     defer plan.deinit();
 
     // 1. Rewrite 64-byte `vpairs_u8x16` bitmask trees (`mask64`) to 4x `vmask_u8x16` + shifts/ORs.
     var mask64_hits: usize = 0;
-    for (0..n) |i| {
-        const id: Id = @intCast(i);
-        if (ops[i] != .v128 or auxs[i] != word0_enc) continue;
-        const parts = matchMask64(source, id) orelse continue;
-        const m0 = try plan.emit(.{
-            .op = .v128,
-            .ty = .u64,
-            .lhs = parts[0],
-            .rhs = parts[0],
-            .aux = ssa.VectorOp.vmask_u8x16.encode(),
-        });
-        const m1 = try plan.emit(.{
-            .op = .v128,
-            .ty = .u64,
-            .lhs = parts[1],
-            .rhs = parts[1],
-            .aux = ssa.VectorOp.vmask_u8x16.encode(),
-        });
-        const m2 = try plan.emit(.{
-            .op = .v128,
-            .ty = .u64,
-            .lhs = parts[2],
-            .rhs = parts[2],
-            .aux = ssa.VectorOp.vmask_u8x16.encode(),
-        });
-        const m3 = try plan.emit(.{
-            .op = .v128,
-            .ty = .u64,
-            .lhs = parts[3],
-            .rhs = parts[3],
-            .aux = ssa.VectorOp.vmask_u8x16.encode(),
-        });
-        const c16 = try plan.emit(ssa.Inst.makeConst(.u64, 16));
-        const c32 = try plan.emit(ssa.Inst.makeConst(.u64, 32));
-        const lo = try plan.binary(.bit_or, m0, try plan.binary(.shl, m1, c16));
-        const hi = try plan.binary(.bit_or, m2, try plan.binary(.shl, m3, c16));
-        _ = try plan.binary(.bit_or, lo, try plan.binary(.shl, hi, c32));
-        try plan.stage(id, .replace);
-        mask64_hits += 1;
-    }
-
-    // 2. Collect all `ctz(x) >> 2` / `clz(x) >> 2` trees (both unfolded and folded `>> 58`).
-    const lane_counts = try findLaneCounts(s, source, Uses);
-
-    // 3. Rewrite closed `shrn(byte_mask, 4)` groups to `vmask_u8x16` (1-insn `pmovmskb`/`vpmovmskb`).
-    var shrn_hits: usize = 0;
-    var visited = try Bits.init(s, n);
-    for (0..n) |i| {
-        const seed: Id = @intCast(i);
-        if (visited.get(seed)) continue;
-        if (!isByteMaskShrn4(source, seed)) continue;
-        if (try rewriteShrnGroup(s, source, block_of, Uses, lane_counts, &visited, &plan, seed)) {
-            shrn_hits += 1;
+    if (has_word0) {
+        for (0..n) |i| {
+            const id: Id = @intCast(i);
+            if (ops[i] != .v128 or auxs[i] != word0_enc) continue;
+            const parts = matchMask64(source, id) orelse continue;
+            const p0 = opt.vector_rules.signBitSource(&known, parts[0]);
+            const p1 = opt.vector_rules.signBitSource(&known, parts[1]);
+            const p2 = opt.vector_rules.signBitSource(&known, parts[2]);
+            const p3 = opt.vector_rules.signBitSource(&known, parts[3]);
+            const m0 = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = p0, .rhs = p0, .aux = mask_enc });
+            const m1 = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = p1, .rhs = p1, .aux = mask_enc });
+            const m2 = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = p2, .rhs = p2, .aux = mask_enc });
+            const m3 = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = p3, .rhs = p3, .aux = mask_enc });
+            const c16 = try plan.emit(ssa.Inst.makeConst(.u64, 16));
+            const c32 = try plan.emit(ssa.Inst.makeConst(.u64, 32));
+            const lo = try plan.binary(.bit_or, m0, try plan.binary(.shl, m1, c16));
+            const hi = try plan.binary(.bit_or, m2, try plan.binary(.shl, m3, c16));
+            _ = try plan.binary(.bit_or, lo, try plan.binary(.shl, hi, c32));
+            try plan.stage(id, .replace);
+            mask64_hits += 1;
         }
     }
 
-    if (mask64_hits == 0 and shrn_hits == 0) return null;
+    // 2. Rewrite closed `shrn(byte_mask, 4)` groups to `vmask_u8x16` (1-insn `pmovmskb`/`vpmovmskb`).
+    var shrn_hits: usize = 0;
+    if (has_shrn) {
+        const block_of = try s.alloc(Block, n);
+        for (source.blocks.items, 0..) |blk, bi| {
+            @memset(block_of[blk.inst_start..blk.inst_end], @intCast(bi));
+        }
+
+        // Build CSR user lists so group closure checks are O(edges) without quadratic scans.
+        const use_counts = try s.alloc(u32, n);
+        @memset(use_counts, 0);
+        for (0..n) |u| {
+            var it = source.operands(u);
+            while (it.next()) |in| {
+                if (in.value < n) use_counts[in.value] += 1;
+            }
+        }
+        const use_off = try s.alloc(u32, n + 1);
+        var total_uses: u32 = 0;
+        for (0..n) |i| {
+            use_off[i] = total_uses;
+            total_uses += use_counts[i];
+        }
+        use_off[n] = total_uses;
+        const users = try s.alloc(Id, total_uses);
+        const cursor = try s.dupe(u32, use_off[0..n]);
+        for (0..n) |u| {
+            var it = source.operands(u);
+            while (it.next()) |in| {
+                if (in.value < n) {
+                    users[cursor[in.value]] = @intCast(u);
+                    cursor[in.value] += 1;
+                }
+            }
+        }
+        const Uses = UserGraph{ .off = use_off, .users = users, .counts = use_counts };
+        const lane_counts = try findLaneCounts(s, source, Uses);
+
+        var visited = try Bits.init(s, n);
+        for (0..n) |i| {
+            const seed: Id = @intCast(i);
+            if (visited.get(seed)) continue;
+            if (!isByteMaskShrn4(source, seed)) continue;
+            if (try rewriteShrnGroup(s, source, &known, block_of, Uses, lane_counts, &visited, &plan, seed)) {
+                shrn_hits += 1;
+            }
+        }
+    }
+
+    // 3. Fold sign-bit-preserving wrappers feeding existing `vmask_u8x16` ops.
+    var sign_hits: usize = 0;
+    if (has_mask) {
+        for (0..n) |i| {
+            if (ops[i] != .v128 or auxs[i] != mask_enc) continue;
+            const in_vec = source.insts.items(.lhs)[i];
+            const src = opt.vector_rules.signBitSource(&known, in_vec);
+            if (src == in_vec) continue;
+            _ = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = src, .rhs = src, .aux = mask_enc });
+            try plan.stage(@intCast(i), .replace);
+            sign_hits += 1;
+        }
+    }
+
+    if (mask64_hits == 0 and shrn_hits == 0 and sign_hits == 0) return null;
     assert(plan.edits.items.len != 0);
 
     var out = try source.clone(a);
@@ -427,6 +447,7 @@ const ShiftEdit = struct { inst: Id, amt: Id, high: bool };
 fn rewriteShrnGroup(
     s: Allocator,
     f: *const Function,
+    known: *const opt.Facts,
     block_of: []const Block,
     uses: UserGraph,
     lane_counts: LaneCounts,
@@ -538,7 +559,7 @@ fn rewriteShrnGroup(
     const is_high = high_mode orelse false;
 
     for (shrns.items) |sid| {
-        const mask_vec = f.insts.items(.lhs)[sid];
+        const mask_vec = opt.vector_rules.signBitSource(known, f.insts.items(.lhs)[sid]);
         const m16 = try plan.emit(.{
             .op = .v128,
             .ty = .u64,
@@ -639,7 +660,7 @@ fn hasBytes(haystack: []const u8, needle: []const u8) bool {
 }
 
 fn countPmovmskb(code: []const u8) usize {
-    const decode = @import("regalloc_decode.zig");
+    const decode = regalloc_decode;
     const dec = decode.Decoder{ .code = code };
     var pos: u32 = 0;
     var n: usize = 0;
@@ -662,7 +683,7 @@ fn countPmovmskb(code: []const u8) usize {
 }
 
 fn countPackuswb(code: []const u8) usize {
-    const decode = @import("regalloc_decode.zig");
+    const decode = regalloc_decode;
     const dec = decode.Decoder{ .code = code };
     var pos: u32 = 0;
     var n: usize = 0;
@@ -674,6 +695,28 @@ fn countPackuswb(code: []const u8) usize {
                 (inst.len >= 4 and inst[0] == 0xc4 and inst[3] == 0x67) or
                 (inst[0] == 0x66 and ((inst[1] == 0x0f and inst[2] == 0x67) or
                     (inst.len >= 4 and (inst[1] & 0xf0) == 0x40 and inst[2] == 0x0f and inst[3] == 0x67))))
+            {
+                n += 1;
+            }
+        }
+        pos = s.next;
+    }
+    return n;
+}
+
+fn countPcmpgtb(code: []const u8) usize {
+    const decode = regalloc_decode;
+    const dec = decode.Decoder{ .code = code };
+    var pos: u32 = 0;
+    var n: usize = 0;
+    while (pos < code.len) {
+        const s = dec.decode(pos) orelse unreachable;
+        const inst = code[pos..s.next];
+        if (inst.len >= 3) {
+            if ((inst[0] == 0xc5 and inst[2] == 0x64) or
+                (inst.len >= 4 and inst[0] == 0xc4 and inst[3] == 0x64) or
+                (inst[0] == 0x66 and ((inst[1] == 0x0f and inst[2] == 0x64) or
+                    (inst.len >= 4 and (inst[1] & 0xf0) == 0x40 and inst[2] == 0x0f and inst[3] == 0x64))))
             {
                 n += 1;
             }
@@ -912,6 +955,202 @@ test "x86 vec_masks rewrites byte-mask shrn (forward, backward, branchless) and 
                 }
                 @memset(&buf64, 0xaa);
                 try testing.expectEqual(std.math.maxInt(u64), runMask64(&buf64, 0xaa));
+            }
+        }
+    }
+}
+
+test "x86 vec_masks folds sign-bit wrappers feeding vmask_u8x16 and mask64 with exact semantics" {
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+    const host = @import("builtin");
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. Raw bytes -> vgt_i8x16(0, x) -> vmask_u8x16: must emit 0 pcmpgtb and 1 pmovmskb.
+    const raw_gt0_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "raw_gt0", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        const cmp = try b.v128(.vgt_i8x16, zero, v);
+        try b.ret(try b.v128(.vmask_u8x16, cmp, NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. veq_u8x16 + vgt_i8x16(0, eq) + vmask_u8x16: must fold directly to veq + pmovmskb (0 pcmpgtb).
+    const eq_gt0_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "eq_gt0", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const splat = try b.v128(.splat, try b.param(1), NONE);
+        const eq = try b.v128(.veq_u8x16, v, splat);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        const cmp = try b.v128(.vgt_i8x16, zero, eq);
+        try b.ret(try b.v128(.vmask_u8x16, cmp, NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 3. 64-byte mask64 tree over vgt_i8x16(0, chunk) (ASCII/UTF-8 scan shape): 4 pmovmskb, 0 pcmpgtb.
+    const mask64_gt0_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "mask64_gt0", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        const weights = try b.v128(.vsplat64, try b.constU64(mask64_weights), NONE);
+        var parts: [4]Id = undefined;
+        for (&parts, 0..) |*part, k| {
+            const v = try b.load128(.u8x16, ptr, @intCast(16 * k));
+            part.* = try b.v128(.vand128, try b.v128(.vgt_i8x16, zero, v), weights);
+        }
+        const lo = try b.v128(.vpairs_u8x16, parts[0], parts[1]);
+        const hi = try b.v128(.vpairs_u8x16, parts[2], parts[3]);
+        const all = try b.v128(.vpairs_u8x16, lo, hi);
+        const words = try b.v128(.vpairs_u8x16, all, all);
+        try b.ret(try b.v128(.vword0, words, NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 4. vand128(x, 0x80..80) and vsari(x, width=8, by=7) feeding vmask_u8x16: fold directly to pmovmskb(x).
+    const and80_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "and80_mask", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const hi = try b.v128(.vsplat64, try b.constU64(0x8080_8080_8080_8080), NONE);
+        try b.ret(try b.v128(.vmask_u8x16, try b.v128(.vand128, v, hi), NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const sari7_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sari7_mask", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const shifted = try b.turned(.vsari, v, .{ .width = 8, .by = 7 });
+        try b.ret(try b.v128(.vmask_u8x16, shifted, NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 5. Multi-use control: vgt_i8x16(0, x) also stored to memory; store keeps pcmpgtb, vmask_u8x16 reads x.
+    const multi_use_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "multi_use_gt0", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        const cmp = try b.v128(.vgt_i8x16, zero, v);
+        try b.store128(try b.param(1), cmp, 0);
+        try b.ret(try b.v128(.vmask_u8x16, cmp, NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 6. Negative controls: vgt_i8x16(splat(1), x) and vgt_i8x16(x, 0) MUST NOT fold.
+    const gt1_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_gt1", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const one = try b.v128(.vsplat64, try b.constU64(0x0101_0101_0101_0101), NONE);
+        try b.ret(try b.v128(.vmask_u8x16, try b.v128(.vgt_i8x16, one, v), NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const rev_gt0_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_rev_gt0", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.ret(try b.v128(.vmask_u8x16, try b.v128(.vgt_i8x16, v, zero), NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const cpus = [_]CpuFeatures{
+        .{},
+        .{ .avx = true, .avx2 = true, .bmi1 = true, .bmi2 = true, .lzcnt = true },
+    };
+    inline for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+        for (cpus) |cpu| {
+            var img = try x86.compileModuleFor(a, &m, mode, cpu);
+            defer img.deinit(a);
+
+            try testing.expectEqual(@as(usize, 0), countPcmpgtb(img.functionBytes(raw_gt0_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(raw_gt0_id)));
+            try testing.expectEqual(@as(usize, 0), countPcmpgtb(img.functionBytes(eq_gt0_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(eq_gt0_id)));
+            try testing.expectEqual(@as(usize, 0), countPcmpgtb(img.functionBytes(mask64_gt0_id)));
+            try testing.expectEqual(@as(usize, 4), countPmovmskb(img.functionBytes(mask64_gt0_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(and80_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(sari7_id)));
+            try testing.expectEqual(@as(usize, 1), countPcmpgtb(img.functionBytes(multi_use_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(multi_use_id)));
+            try testing.expectEqual(@as(usize, 1), countPcmpgtb(img.functionBytes(gt1_id)));
+            try testing.expectEqual(@as(usize, 1), countPcmpgtb(img.functionBytes(rev_gt0_id)));
+
+            if (comptime host.cpu.arch == .x86_64) {
+                const host_cpu = CpuFeatures.native();
+                const runnable = (!cpu.avx2 or (host_cpu.avx and host_cpu.avx2)) and
+                    (!cpu.bmi1 or host_cpu.bmi1) and
+                    (!cpu.bmi2 or host_cpu.bmi2) and
+                    (!cpu.lzcnt or host_cpu.lzcnt);
+                if (!runnable) continue;
+                const abi: std.builtin.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var arena = try @import("../jit.zig").JitArena.load(a, &img);
+                defer arena.deinit();
+                const runRawGt0 = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, raw_gt0_id);
+                const runEqGt0 = try arena.getFn(*const fn ([*]const u8, u64) callconv(abi) u64, eq_gt0_id);
+                const runMask64Gt0 = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, mask64_gt0_id);
+                const runAnd80 = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, and80_id);
+                const runSari7 = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, sari7_id);
+                const runMulti = try arena.getFn(*const fn ([*]const u8, [*]u8) callconv(abi) u64, multi_use_id);
+                const runGt1 = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, gt1_id);
+                const runRevGt0 = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, rev_gt0_id);
+
+                // Exhaustively test all 256 byte values 0x00..0xFF.
+                for (0..16) |chunk| {
+                    var buf: [16]u8 = undefined;
+                    var out_cmp: [16]u8 = @splat(0x55);
+                    var want_sign: u64 = 0;
+                    var want_gt1: u64 = 0;
+                    var want_rev: u64 = 0;
+                    var want_eq: u64 = 0;
+                    for (&buf, 0..) |*byte, lane| {
+                        const b: u8 = @intCast(chunk * 16 + lane);
+                        byte.* = b;
+                        const sb: i8 = @bitCast(b);
+                        if (b & 0x80 != 0) want_sign |= @as(u64, 1) << @intCast(lane);
+                        if (1 > sb) want_gt1 |= @as(u64, 1) << @intCast(lane);
+                        if (sb > 0) want_rev |= @as(u64, 1) << @intCast(lane);
+                        if (b == 0x80) want_eq |= @as(u64, 1) << @intCast(lane);
+                    }
+                    try testing.expectEqual(want_sign, runRawGt0(&buf));
+                    try testing.expectEqual(want_sign, runAnd80(&buf));
+                    try testing.expectEqual(want_sign, runSari7(&buf));
+                    try testing.expectEqual(want_eq, runEqGt0(&buf, 0x80));
+                    try testing.expectEqual(want_sign, runMulti(&buf, &out_cmp));
+                    for (buf, out_cmp) |b, c| {
+                        try testing.expectEqual(if (b & 0x80 != 0) @as(u8, 0xff) else 0, c);
+                    }
+                    try testing.expectEqual(want_gt1, runGt1(&buf));
+                    try testing.expectEqual(want_rev, runRevGt0(&buf));
+                }
+
+                // Boundary bytes {0x00, 0x7f, 0x80, 0xff} repeated across 64 bytes for mask64_gt0.
+                var buf64: [64]u8 = undefined;
+                var want64: u64 = 0;
+                const edges = [_]u8{ 0x00, 0x7f, 0x80, 0xff };
+                for (&buf64, 0..) |*b, idx| {
+                    b.* = edges[idx % edges.len];
+                    if (b.* & 0x80 != 0) want64 |= @as(u64, 1) << @intCast(idx);
+                }
+                try testing.expectEqual(want64, runMask64Gt0(&buf64));
             }
         }
     }

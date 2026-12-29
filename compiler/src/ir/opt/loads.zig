@@ -495,6 +495,7 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
             .load16 => 2,
             .load32 => 4,
             .load64 => 8,
+            .load128 => 16,
             else => continue,
         };
         const x = f.insts.get(i);
@@ -507,6 +508,23 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
         const address = for (data.pointers) |p| {
             if (p.at + module.word > at and p.at < at + width) break p;
         } else {
+            if (op == .load128) {
+                if (x.ty != ssa.VectorOp.vsplat64.valueType()) continue;
+                const slice = data.bytes[@intCast(offset)..][0..16];
+                const lo = mem.readInt(u64, slice[0..8], .little);
+                const hi = mem.readInt(u64, slice[8..16], .little);
+                if (lo != hi or ssa.VectorOp.vsplat64.repeated(lo) == null) continue;
+                const word = try plan.emit(ssa.Inst.makeConst(.u64, lo));
+                _ = try plan.emit(.{
+                    .op = .v128,
+                    .ty = ssa.VectorOp.vsplat64.valueType(),
+                    .lhs = word,
+                    .rhs = word,
+                    .aux = ssa.VectorOp.vsplat64.encode(),
+                });
+                try plan.stage(@intCast(i), .replace);
+                continue;
+            }
             _ = try plan.emit(ssa.Inst.makeConst(
                 x.ty,
                 mem.readVarInt(u64, data.bytes[@intCast(offset)..][0..width], .little),
@@ -514,6 +532,7 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
             try plan.stage(@intCast(i), .replace);
             continue;
         };
+        if (op == .load128) continue;
         if (address.at != at or width != module.word or x.ty != .u64 and x.ty != .ptr) continue;
         const target = try plan.emit(place(address) orelse continue);
         if (x.ty != .ptr) _ = try plan.emit(.{ .op = .reinterpret, .ty = x.ty, .lhs = target });
@@ -580,6 +599,58 @@ test "a load of a constant is the constant, but not where the linker writes" {
         };
     }
     try t.expectEqual(@as(usize, 1), seen);
+}
+
+test "a load128 of repeated constant bytes folds to vsplat64 while tables and pointer ranges stay loads" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const zeros = try m.addRodata(a, &@as([16]u8, @splat(0)));
+    const ones = try m.addRodata(a, &@as([16]u8, @splat(0xff)));
+    const table = try m.addRodata(a, &[_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+    const with_ptr = try m.addGlobal(a, &@as([16]u8, @splat(0)), 8);
+    try m.fix(a, with_ptr, 16);
+    try m.addDataPointer(a, .{ .at = with_ptr, .target = .{ .rodata = zeros }, .len = 16 });
+
+    var b = try ssa.SsaBuilder.init(a, "const_load128", &.{ .ptr, .ptr }, .u64);
+    b.switchToBlock(try b.createBlock());
+    const v0 = try b.load128(.u8x16, try b.strPtr(zeros, 16), 0);
+    const v1 = try b.load128(.u8x16, try b.strPtr(ones, 16), 0);
+    const vt = try b.load128(.u8x16, try b.strPtr(table, 16), 0);
+    const vp = try b.load128(.u8x16, try b.globalAddr(with_ptr), 0);
+    try b.store128(try b.param(0), try b.v128(.vxor128, v0, v1), 0);
+    try b.store128(try b.param(1), try b.v128(.vxor128, vt, vp), 0);
+    try b.ret(try b.v128(.vword0, v1, NONE));
+    var f = try b.finish();
+
+    try t.expect(try run(a, &f, &.{}, &m, a));
+    try ssa.validateFunc(a, &f, null);
+    var loads_left: usize = 0;
+    var splats: usize = 0;
+    for (0..f.insts.len) |i| {
+        const x = f.insts.get(i);
+        if (x.op == .load128) loads_left += 1;
+        if (x.op == .v128 and x.aux == ssa.VectorOp.vsplat64.encode()) splats += 1;
+    }
+    try t.expectEqual(@as(usize, 2), loads_left);
+    try t.expectEqual(@as(usize, 2), splats);
+
+    // Non-u8x16 vector loads (e.g. f32x4) preserve their exact type and stay load128.
+    var fb = try ssa.SsaBuilder.init(a, "const_load128_f32x4", &.{.ptr}, .void);
+    fb.switchToBlock(try fb.createBlock());
+    const vf = try fb.load128(.f32x4, try fb.strPtr(zeros, 16), 0);
+    try fb.store128(try fb.param(0), vf, 0);
+    try fb.ret(NONE);
+    var ff = try fb.finish();
+    try t.expect(!try run(a, &ff, &.{}, &m, a));
+    try ssa.validateFunc(a, &ff, null);
+    var f32x4_loads: usize = 0;
+    for (ff.insts.items(.op), ff.insts.items(.ty)) |op, ty| {
+        if (op == .load128 and ty == .f32x4) f32x4_loads += 1;
+    }
+    try t.expectEqual(@as(usize, 1), f32x4_loads);
 }
 
 test "a load indexed by a phi reads the low bytes of the last store on every incoming edge" {
