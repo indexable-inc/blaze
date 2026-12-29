@@ -99,6 +99,7 @@ pub fn optimize(
         func,
         scratch.allocator(),
         callees,
+        to.module,
         to.callee_counts,
         to.layout,
         trace,
@@ -137,7 +138,8 @@ pub fn optimize(
         _ = try passes.divisions();
     }
     passes.begin();
-    const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
+    const moved = runs(.hoisting) and
+        try licm.runLicmWithModule(allocator, func, scratch.allocator(), callees, to.module);
     try passes.done("licm", moved);
     passes.begin();
     const told = to.last and forget(func, .everything);
@@ -255,6 +257,7 @@ const Passes = struct {
             p.func,
             p.scratch.allocator(),
             p.callees,
+            p.module,
             p.callee_counts,
             p.layout,
             p.trace,
@@ -471,7 +474,7 @@ const Passes = struct {
         // The new blocks have their constants inside.
         p.begin();
         const moved = runs(.hoisting) and
-            try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
+            try licm.runLicmWithModule(p.allocator, p.func, p.scratch.allocator(), p.callees, p.module);
         try p.done("licm", moved);
         try p.scalar();
         // Constant-trip vectorized inner loops collapse to straight-line fixed-offset vector accesses;
