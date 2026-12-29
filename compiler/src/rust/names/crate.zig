@@ -37,6 +37,7 @@ const debug = std.debug;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const late = @import("late.zig");
 pub const Dependency = struct { name: Str, crate: *const Crate };
 pub const Proc = struct {
     call: Place,
@@ -252,6 +253,9 @@ pub const Crate = struct {
     ends: Map(Def, Snapshot) = .empty,
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
+    /// The last of `label_bindings` in scope at each item in a body.
+    label_scopes: Map(Place, u32) = .empty,
+    label_bindings: List(late.LabelBinding) = .empty,
     history: Map(Key, List(Change)) = .empty,
     contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
@@ -1290,11 +1294,15 @@ pub const Crate = struct {
         if (c.options.again) {
             c.sites = .fromOwnedSlice(try c.a.dupe(Snapshot, c.sites.items));
             c.frames = .fromOwnedSlice(try c.a.dupe(Frame, c.frames.items));
+            c.label_scopes = try c.label_scopes.clone(c.a);
+            c.label_bindings = .fromOwnedSlice(try c.a.dupe(late.LabelBinding, c.label_bindings.items));
             c.history = try c.history.clone(c.a);
             var changes = c.history.valueIterator();
             while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
         } else {
             c.sites = .empty;
+            c.label_scopes = .empty;
+            c.label_bindings = .empty;
             c.frames = .empty;
             c.history = .empty;
         }
@@ -1328,7 +1336,7 @@ pub const Crate = struct {
         defer lexical.deinit();
         var next: usize = 0;
         while (next < c.rows.len) : (next += 1) {
-            try @import("late.zig").resolve(lexical.allocator(), c, try Def.init(c.options.id, @intCast(next)));
+            try late.resolve(lexical.allocator(), c, try Def.init(c.options.id, @intCast(next)));
             _ = lexical.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         }
         try c.endImports();

@@ -97,6 +97,7 @@ fn against(root: *const ledger.Root) enum { other, script, system } {
                 .syntax,
                 .unresolved_unstable,
                 .outer_parameter,
+                .unresolved_label,
                 .outer_label,
                 .outer_local,
                 .constant_local,

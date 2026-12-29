@@ -1,4 +1,5 @@
-//! Lexical names are temporary. Only the places that introduce and use them survive.
+//! Lexical names are temporary. Only the places that introduce and use them survive, and the labels around each item of
+//! a body, which a later edit of that item asks for.
 const std = @import("std");
 const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
@@ -63,12 +64,37 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const outer = c.reader;
     defer c.reader = outer;
     c.reader = .{ .body = &w };
+    if (c.label_scopes.count() != 0) {
+        var item = owner;
+        while (item != c.table.root) : (item = c.column(item, .parent)) {
+            w.inherited = c.label_scopes.get(c.column(item, .place)) orelse continue;
+            w.last_binding = w.inherited;
+            break;
+        }
+    }
     try w.visit(row.place.node);
 }
 
 const Space = enum { local, label, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
-const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, constants: u32, region: usize = 0 };
+/// A label, or a macro that is declared where one is in scope, with the binding in scope before it. The items in a body
+/// keep only their last one, so all of them share what is around them.
+pub const LabelBinding = struct {
+    key: Key,
+    /// None for a label.
+    macro: ids.Def,
+    prev: ?u32,
+};
+const Entry = struct {
+    key: Key,
+    res: Res,
+    prev: ?usize,
+    label_scope: u32,
+    constants: u32,
+    /// `Walk.last_binding` before it.
+    last_binding: ?u32,
+    region: usize = 0,
+};
 const Region = struct {
     def: ids.Def,
     constrained: bool = false,
@@ -114,6 +140,10 @@ pub const Walk = struct {
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
+    /// The last of `Crate.label_bindings` in scope here, and around the item. A macro in it only says which labels it
+    /// can name.
+    last_binding: ?u32 = null,
+    inherited: ?u32 = null,
     regions: ArrayList(Region) = .empty,
     pending: ArrayList(Pending) = .empty,
     phase: enum { bounds, input, projection, output, body } = .body,
@@ -161,25 +191,54 @@ pub const Walk = struct {
     }
 
     fn lexicalAt(w: *Walk, initial: Key) ?usize {
+        const found = w.find(initial) orelse return null;
+        return switch (found) {
+            .here => |i| i,
+            .around_item => null,
+        };
+    }
+
+    /// Of what is around the item only a label is found, for a jump that cannot reach it.
+    fn find(w: *Walk, initial: Key) ?union(enum) { here: usize, around_item } {
         var k = initial;
         var limit = w.stack.items.len;
+        var outer = if (k.space == .label) w.inherited else null;
+        // Each round goes on before the declaration of the macro that it found, so this ends.
         while (true) {
-            var id = w.heads.get(k);
-            while (id) |i| {
-                if (i < limit) return i;
-                id = w.stack.items[i].prev;
-            }
+            if (w.within(k, .none, limit)) |i| return .{ .here = i };
+            if (w.beyond(k, .none, outer) != null) return .around_item;
             const site = collect.localSite(w.c, k.context) orelse return null;
-            var macro = w.heads.get(.{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) });
-            while (macro) |i| {
-                if (i < limit and w.stack.items[i].res.def == site.def) {
-                    limit = i;
-                    k.context = site.written;
-                    break;
-                }
-                macro = w.stack.items[i].prev;
-            } else return null;
+            const macro: Key = .{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) };
+            if (w.within(macro, site.def, limit)) |i| {
+                limit = i;
+            } else {
+                const i = w.beyond(macro, site.def, outer) orelse return null;
+                limit = 0;
+                outer = w.c.label_bindings.items[i].prev;
+            }
+            k.context = site.written;
         }
+    }
+
+    /// The last binding of `k` in this item before `limit`, of `macro` if one is given.
+    fn within(w: *const Walk, k: Key, macro: ids.Def, limit: usize) ?usize {
+        var next = w.heads.get(k);
+        while (next) |i| : (next = w.stack.items[i].prev) {
+            if (i < limit and (macro == ids.Def.none or w.stack.items[i].res.def == macro)) return i;
+        }
+        return null;
+    }
+
+    /// The last one of `k` around the item, from `last` back.
+    fn beyond(w: *const Walk, k: Key, macro: ids.Def, last: ?u32) ?u32 {
+        var next = last;
+        while (next) |i| {
+            const x = w.c.label_bindings.items[i];
+            if (x.macro == macro and meta.eql(x.key, k)) return i;
+            if (x.prev) |prev| std.debug.assert(prev < i);
+            next = x.prev;
+        }
+        return null;
     }
 
     fn set(w: *Walk, res: Res) !void {
@@ -210,12 +269,22 @@ pub const Walk = struct {
             .res = res,
             .label_scope = w.barrier,
             .constants = w.constants,
+            .last_binding = w.last_binding,
         });
+        if (k.space != .label and (k.space != .macro or w.last_binding == null)) return;
+        const bindings = &w.c.label_bindings;
+        try bindings.append(w.c.work, .{
+            .key = k,
+            .macro = if (k.space == .macro) res.def else .none,
+            .prev = w.last_binding,
+        });
+        w.last_binding = @intCast(bindings.items.len - 1);
     }
 
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
             const e = w.stack.pop().?;
+            w.last_binding = e.last_binding;
             if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else std.debug.assert(w.heads.remove(e.key));
         }
     }
@@ -695,12 +764,21 @@ pub const Walk = struct {
             try w.push(k, r);
             return w.set(r);
         }
-        if (w.lexical(k)) |e| {
-            if (e.label_scope == w.barrier) return w.set(e.res);
-            try w.c.fault(w.at, .outer_label, w.c.symbols.get(k.name));
-            return w.set(.err);
-        }
-        return w.missing(k.name);
+        const found = w.find(k);
+        if (found) |x| switch (x) {
+            .here => |i| {
+                const e = w.stack.items[i];
+                if (e.label_scope == w.barrier and e.constants == w.constants) return w.set(e.res);
+            },
+            .around_item => {},
+        };
+        try w.c.issues.append(w.c.a, .{
+            .place = w.at,
+            .token = tok,
+            .code = if (found == null) .unresolved_label else .outer_label,
+            .text = w.c.text(k.name),
+        });
+        return w.set(.err);
     }
 
     fn expansion(
@@ -830,7 +908,7 @@ pub const Walk = struct {
                         defer w.at = outer;
                         w.at = at;
                         try w.push(w.key(x.name, .macro), .{ .def = def });
-                    }
+                    } else if (w.last_binding) |last| try c.label_scopes.put(c.work, at, last);
                     for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
                 } else for (t.list(x.attrs)) |n| {
                     if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
@@ -1512,7 +1590,7 @@ pub const Walk = struct {
     }
 };
 
-test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+test "rust.names a name of the item around is refused as such" {
     const front = @import("crate.zig");
     const Str = []const u8;
     const fixture = struct {
@@ -1528,8 +1606,6 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "trait R<T> { fn f() { struct Q(T); } }", .outer_parameter },
         .{ "fn f<T>() { fn g() { T } }", .unresolved_path },
         .{ "fn f() { fn g(x: T) {} }", .unresolved_path },
-        .{ "fn f() { 'a: loop { || { break 'a }; } }", .outer_label },
-        .{ "fn f() { 'a: loop {} break 'a; }", .unresolved_path },
         .{ "fn f(x: u8) { fn g() { x; } }", .outer_local },
         .{ "fn f() { let x = 1; { struct S; impl S { fn g() { || x; } } } }", .outer_local },
         .{ "fn f() { { let x = 1; } fn g() { x; } }", .unresolved_path },

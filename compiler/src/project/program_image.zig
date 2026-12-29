@@ -1010,6 +1010,22 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
     });
 }
 
+test "rust.reuse an edited item in a body of the image keeps the labels and macros around it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head =
+        "pub fn f() { macro_rules! early { () => { break 'a } } 'a: loop { macro_rules! jump { () => { break 'a } } { fn g() {";
+    const tail = "} } break 'a; } }";
+    try compareSteps(4, &.{
+        .{ .lib = head ++ tail, .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ tail, .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "1;" ++ tail, .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "loop { break 'a; }" ++ tail, .part = "", .edited = 1, .faults = true },
+        .{ .lib = head ++ "loop { jump!(); }" ++ tail, .part = "", .edited = 1, .faults = true },
+        .{ .lib = head ++ "loop { early!(); }" ++ tail, .part = "", .edited = 1, .faults = true },
+        .{ .lib = head ++ "'a: loop { break 'a; }" ++ tail, .part = "", .edited = 1, .faults = false },
+    });
+}
+
 test "rust.reuse types, traits and impls in an edited body count everywhere" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const head =

@@ -211,7 +211,8 @@ pub const Code = enum {
     unresolved_unstable,
     /// The name is a parameter, or `Self`, of an item around this one.
     outer_parameter,
-    /// The label is outside the closure or block that would jump to it.
+    unresolved_label,
+    /// A jump cannot leave its item, closure or constant.
     outer_label,
     /// The name is a local of a function around this item.
     outer_local,
@@ -280,6 +281,7 @@ pub const Code = enum {
             .unresolved_path,
             .unresolved_unstable,
             .outer_parameter,
+            .unresolved_label,
             .outer_label,
             .outer_local,
             .constant_local,

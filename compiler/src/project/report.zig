@@ -13,6 +13,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const math = std.math;
 
 pub const Line = struct {
     fault: *const check.Fault,
@@ -21,16 +22,23 @@ pub const Line = struct {
     spot: ?names.Spot,
 
     /// Which cause it is, and where.
-    fn order(x: Line, y: Line) std.math.Order {
+    fn order(x: Line, y: Line) math.Order {
         const file = mem.order(u8, x.file, y.file);
         if (file != .eq) return file;
-        const place = std.math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
+        const place = math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
         if (place != .eq) return place;
-        const cause = std.math.order(
+        const cause = math.order(
             @backingInt(std.meta.activeTag(x.fault.cause)),
             @backingInt(std.meta.activeTag(y.fault.cause)),
         );
-        return if (cause != .eq) cause else mem.order(u8, x.fault.reason, y.fault.reason);
+        if (cause != .eq) return cause;
+        const reason = mem.order(u8, x.fault.reason, y.fault.reason);
+        if (reason != .eq) return reason;
+        // One macro call can name a label twice, once where nothing has it and once where the jump cannot reach it.
+        return switch (x.fault.cause) {
+            .names => |code| math.order(@backingInt(code), @backingInt(y.fault.cause.names)),
+            else => .eq,
+        };
     }
 
     /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
@@ -651,7 +659,8 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 "`{s}` is not around this item, so the item cannot be visible only there",
                 .{fault.reason},
             ),
-            .outer_label => return w.print("the label `{s}` is outside this closure or block", .{fault.reason}),
+            .unresolved_label => return w.print("no label named `{s}` is in scope", .{fault.reason}),
+            .outer_label => return w.print("this jump cannot reach the label `{s}`", .{fault.reason}),
             .unresolved_macro => return if (fault.right.len != 0)
                 w.writeAll(fault.right)
             else
@@ -1645,6 +1654,31 @@ test "project rows share the report's deduplication and code selection" {
     try t.expect(row.message.len > 0 and mem.indexOf(u8, out.written(), row.message) != null);
 }
 
+test "project rows keep different errors for the same name at one macro call" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{ .a = arena.allocator() };
+    var out = Io.Writer.Allocating.init(rows.a);
+    const missing: check.Fault = .{
+        .cause = .{ .names = .unresolved_label },
+        .state = .wrong,
+        .reason = "'a",
+        .at = null,
+        .certain = true,
+        .codes = &.{426},
+    };
+    var outer = missing;
+    outer.cause = .{ .names = .outer_label };
+    outer.codes = &.{767};
+    try writeRows(rows.a, &out.writer, ".", "demo", .{ .faults = &.{ outer, missing, outer } }, &rows);
+    try testing.expectEqual(2, rows.items.items.len);
+    for ([_]S{ "E0426", "E0767" }) |code| {
+        for (rows.items.items) |row| {
+            if (mem.eql(u8, code, row.code)) break;
+        } else return error.MissingDiagnostic;
+    }
+}
+
 const Example = struct {
     code: u16,
     cause: check.Cause,
@@ -1700,7 +1734,7 @@ const examples = [_]Example{
     named(408, .{ .names = .unresolved_path }, "x", "match option { Some(x) | None => x }"),
     named(423, .{ .names = .unresolved_path }, "S", "struct S { x: u8 } let s = S;"),
     named(424, .{ .names = .unresolved_path }, "self", "fn f() { drop(self); }"),
-    named(426, .{ .names = .unresolved_path }, "'outer", "loop { break 'outer; }"),
+    named(426, .{ .names = .unresolved_label }, "'outer", "loop { break 'outer; }"),
     named(531, .{ .names = .unresolved_path }, "Missing", "if let Missing(x) = value {}"),
     named(532, .{ .names = .unresolved_path }, "S", "struct S; let S(x) = value;"),
     named(574, .{ .names = .unresolved_path }, "Missing", "let x = Missing { field: 0 };"),
@@ -1877,6 +1911,12 @@ test "project. explain uses each numbered example once and renders its cause" {
         try t.expect(w.buffered().len > e.source.len);
     }
     var w: Io.Writer = .fixed(&buf);
+    try t.expect(try explain(&w, 426));
+    try t.expectEqualStrings(
+        "E0426: no label named `'outer` is in scope\nExample: loop { break 'outer; }\n",
+        w.buffered(),
+    );
+    w = .fixed(&buf);
     try t.expect(try explain(&w, 382));
     try t.expectEqualStrings(
         "E0382: this value was moved before\nExample: let s = String::new(); drop(s); drop(s);\n",

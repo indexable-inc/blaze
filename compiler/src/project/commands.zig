@@ -4037,6 +4037,22 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .text = "error[E0308]: this has type `u8`, but `bool` is expected here\n --> dep/src/lib.rs:1:22\n",
         },
         .{ .src = "pub fn f() { let x: u8; let y = x; }", .code = 1, .text = "error[E0381]: " },
+        .{
+            .src = "pub fn f() { loop { break\n    'missing; } }",
+            .code = 1,
+            .text = "error[E0426]: no label named `'missing` is in scope\n --> dep/src/lib.rs:2:5\n",
+        },
+        .{
+            .src = "macro_rules! jump { ($l:lifetime) => { continue $l } }\npub fn f() { loop { jump!(\n    'gone); } }",
+            .code = 1,
+            .text = "error[E0426]: no label named `'gone` is in scope\n --> dep/src/lib.rs:3:5\n",
+        },
+        .{
+            .src = "pub fn f() { 'a: loop { fn g() { loop { break 'a; } } } }",
+            .code = 1,
+            .text = "error[E0767]: this jump cannot reach the label `'a`\n --> dep/src/lib.rs:1:47\n",
+        },
+        .{ .src = "pub fn f() { 'a: loop { fn g() { 'a: loop { break 'a; } } break 'a; } }", .code = 0, .text = "" },
         .{ .src = "pub enum E { A = 1isize, B = -2 } pub fn f() {}", .code = 0, .text = "" },
         .{ .src = "pub enum E { A = 1i64 } pub fn f() {}", .code = 1, .text = "error[E0308]: " },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
