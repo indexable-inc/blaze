@@ -7,6 +7,7 @@ const Bits = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const mem = std.mem;
 pub const UNWRITTEN: Id = NONE - 1;
 const Memory = @This();
 
@@ -104,7 +105,7 @@ pub const Place = struct {
                 const step = linear(f, inc.value, through, allow_reinterpret);
                 if (step.from >= f.insts.len or !isWord(f, step.from)) return null;
                 if (f.insts.items(.op)[step.from] == .phi) {
-                    if (std.mem.findScalar(Id, seen[0..seen_len], step.from) != null) continue;
+                    if (mem.findScalar(Id, seen[0..seen_len], step.from) != null) continue;
                     if (seen_len >= seen.len) return null;
                     seen[seen_len] = step.from;
                     seen_len += 1;
@@ -214,7 +215,7 @@ pub const Place = struct {
     }
 
     fn pushWork(work: *[16]Id, seen: *[16]Id, len: *usize, id: Id) bool {
-        if (std.mem.findScalar(Id, seen[0..len.*], id) != null) return true;
+        if (mem.findScalar(Id, seen[0..len.*], id) != null) return true;
         if (len.* >= work.len) return false;
         work[len.*] = id;
         seen[len.*] = id;
@@ -451,25 +452,81 @@ pub const Access = struct {
     }
 };
 
+const max_zero_ext_nodes = 128;
+const max_zero_ext_or_depth: u8 = 2;
+
 /// Whether `id` is already proven zero-extended to `width` bytes (1, 2, or 4) on a 64-bit word.
+/// Uses a bounded, deduplicated worklist so shared `select` DAGs resolve without tree blowup.
 /// SSA shift counts wrap modulo 64, so `lsr` must test the effective 6-bit shift count.
 pub fn zeroExtended(f: *const ssa.Function, id: Id, width: u32) bool {
     std.debug.assert(width == 1 or width == 2 or width == 4 or width == 8);
     if (width >= 8) return true;
+    return zeroExtendedWalk(f, id, width, max_zero_ext_or_depth);
+}
+
+fn isLeafZeroExt(f: *const ssa.Function, id: Id, width: u32, mask: u64) bool {
+    if (id >= f.insts.len) return false;
     const x = f.insts.get(id);
-    const mask = (@as(u64, 1) << @intCast(width * 8)) - 1;
+    if (!x.ty.isInt()) return false;
     return switch (x.op) {
         .const_u64 => x.constVal() <= mask,
         .load8, .load16, .load32 => x.op.accessWidth() <= width,
-        .bit_and => (f.insts.items(.op)[x.lhs] == .const_u64 and f.constValueAt(x.lhs) <= mask) or
-            (f.insts.items(.op)[x.rhs] == .const_u64 and f.constValueAt(x.rhs) <= mask),
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
+        .ror32 => width >= 4,
         .lsr => blk: {
-            if (x.ty != .u64 or f.insts.items(.op)[x.rhs] != .const_u64) break :blk false;
+            if (x.ty != .u64 or x.rhs >= f.insts.len or f.insts.items(.op)[x.rhs] != .const_u64) break :blk false;
             const by: u6 = @truncate(f.constValueAt(x.rhs));
             break :blk by >= 64 - width * 8;
         },
         else => false,
     };
+}
+
+fn pushZeroExt(work: *[max_zero_ext_nodes]Id, len: *usize, id: Id) bool {
+    if (mem.findScalar(Id, work[0..len.*], id) != null) return true;
+    if (len.* >= work.len) return false;
+    work[len.*] = id;
+    len.* += 1;
+    return true;
+}
+
+fn zeroExtendedWalk(f: *const ssa.Function, start: Id, width: u32, or_depth: u8) bool {
+    var work: [max_zero_ext_nodes]Id = undefined;
+    var seen_len: usize = 1;
+    work[0] = start;
+    var head: usize = 0;
+    const mask = (@as(u64, 1) << @intCast(width * 8)) - 1;
+    while (head < seen_len) : (head += 1) {
+        const cur = work[head];
+        if (cur >= f.insts.len) return false;
+        const x = f.insts.get(cur);
+        if (!x.ty.isInt()) return false;
+        if (isLeafZeroExt(f, cur, width, mask)) continue;
+        switch (x.op) {
+            .copy => {
+                if (!pushZeroExt(&work, &seen_len, x.lhs)) return false;
+            },
+            .select => {
+                if (!pushZeroExt(&work, &seen_len, x.rhs)) return false;
+                if (!pushZeroExt(&work, &seen_len, x.aux)) return false;
+            },
+            .bit_or, .bit_xor => {
+                if (!pushZeroExt(&work, &seen_len, x.lhs)) return false;
+                if (!pushZeroExt(&work, &seen_len, x.rhs)) return false;
+            },
+            .bit_and => {
+                if (isLeafZeroExt(f, x.lhs, width, mask) or isLeafZeroExt(f, x.rhs, width, mask)) continue;
+                if (or_depth == 0) return false;
+                if (!zeroExtendedWalk(f, x.lhs, width, or_depth - 1) and
+                    !zeroExtendedWalk(f, x.rhs, width, or_depth - 1))
+                {
+                    return false;
+                }
+            },
+            else => return false,
+        }
+    }
+    return true;
 }
 
 /// Objects whose address never escapes beyond direct loads/stores, address arithmetic, comparisons, and `.lent` calls:
@@ -1078,7 +1135,183 @@ test "Private keeps single-root pointer-phi stack slots private and rejects mixe
 
         var priv = try Private.init(a, &f, &.{});
         defer priv.locals.deinit(a);
-        const slot_id: Id = @intCast(std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
+        const slot_id: Id = @intCast(mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
         try t.expectEqual(!mixed, priv.alone(&f, Access.init(&f, slot_id, 0, 4)));
     }
+}
+
+test "zeroExtended tracks copy, select, bitwise ops, depth bound, and rejects non-zero-extended arms" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "zero_ext", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const x = try b.param(1);
+    const cond = try b.param(2);
+
+    const l8 = try b.load8(p, 0);
+    const l16 = try b.load16(p, 2);
+    const l32 = try b.load32(p, 4);
+    const c_ff = try b.constU64(0xff);
+    const c_100 = try b.constU64(0x100);
+
+    // Positive cases for width=4, width=2, width=1.
+    const sel_ok32 = try b.select(.u64, cond, l32, l16);
+    const sel_copy = try b.know(sel_ok32, .{});
+    const and_ok16 = try b.bitAnd(x, l16);
+    const or_ok8 = try b.bitOr(l8, c_ff);
+    const xor_ok32 = try b.bitXor(sel_copy, and_ok16);
+    // Depth-5 shared DAG chain: copy -> copy -> select -> bit_or -> bit_xor -> load8.
+    const d1 = try b.bitXor(l8, c_ff);
+    const d2 = try b.bitOr(d1, l8);
+    const d3 = try b.select(.u64, cond, d2, l8);
+    const d4 = try b.know(d3, .{});
+    const d5 = try b.know(d4, .{});
+
+    // Negative cases: one unproved arm or too-wide operand.
+    const sel_bad = try b.select(.u64, cond, l32, x);
+    const or_bad8 = try b.bitOr(l8, c_100);
+    const xor_bad8 = try b.bitXor(l8, l16);
+    const and_bad = try b.bitAnd(x, cond);
+
+    // Anchor all values in the return sum so they stay live in the finished IR.
+    var acc = try b.add(sel_copy, and_ok16);
+    acc = try b.add(acc, or_ok8);
+    acc = try b.add(acc, xor_ok32);
+    acc = try b.add(acc, d4);
+    acc = try b.add(acc, d5);
+    acc = try b.add(acc, sel_bad);
+    acc = try b.add(acc, or_bad8);
+    acc = try b.add(acc, xor_bad8);
+    acc = try b.add(acc, and_bad);
+    try b.ret(acc);
+
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+
+    // Collect post-finish IDs by matching the emitted ops in order.
+    var sel_ids: [3]Id = undefined;
+    var sel_n: usize = 0;
+    var copy_ids: [3]Id = undefined;
+    var copy_n: usize = 0;
+    var and_ids: [2]Id = undefined;
+    var and_n: usize = 0;
+    var or_ids: [3]Id = undefined;
+    var or_n: usize = 0;
+    var xor_ids: [3]Id = undefined;
+    var xor_n: usize = 0;
+    for (f.insts.items(.op), 0..) |op, i| {
+        const id: Id = @intCast(i);
+        switch (op) {
+            .select => {
+                sel_ids[sel_n] = id;
+                sel_n += 1;
+            },
+            .copy => {
+                copy_ids[copy_n] = id;
+                copy_n += 1;
+            },
+            .bit_and => {
+                and_ids[and_n] = id;
+                and_n += 1;
+            },
+            .bit_or => {
+                or_ids[or_n] = id;
+                or_n += 1;
+            },
+            .bit_xor => {
+                xor_ids[xor_n] = id;
+                xor_n += 1;
+            },
+            else => {},
+        }
+    }
+    try t.expectEqual(@as(usize, 3), sel_n);
+    try t.expectEqual(@as(usize, 3), copy_n);
+    try t.expectEqual(@as(usize, 2), and_n);
+    try t.expectEqual(@as(usize, 3), or_n);
+    try t.expectEqual(@as(usize, 3), xor_n);
+
+    // sel_ok32 = select(l32, l16): zero-extended to 4 bytes, not 2 bytes.
+    try t.expect(zeroExtended(&f, sel_ids[0], 4));
+    try t.expect(!zeroExtended(&f, sel_ids[0], 2));
+    // sel_copy = copy(sel_ok32)
+    try t.expect(zeroExtended(&f, copy_ids[0], 4));
+    try t.expect(!zeroExtended(&f, copy_ids[0], 2));
+    // and_ok16 = bit_and(x, l16): zero-extended to 2 and 4 bytes, not 1 byte.
+    try t.expect(zeroExtended(&f, and_ids[0], 2));
+    try t.expect(zeroExtended(&f, and_ids[0], 4));
+    try t.expect(!zeroExtended(&f, and_ids[0], 1));
+    // or_ok8 = bit_or(l8, 0xff): zero-extended to 1, 2, 4 bytes.
+    try t.expect(zeroExtended(&f, or_ids[0], 1));
+    try t.expect(zeroExtended(&f, or_ids[0], 2));
+    // xor_ok32 = bit_xor(sel_copy, and_ok16): zero-extended to 4 bytes, not 2.
+    try t.expect(zeroExtended(&f, xor_ids[0], 4));
+    try t.expect(!zeroExtended(&f, xor_ids[0], 2));
+    // Depth-5+ shared select/copy DAG succeeds via bounded deduplicated worklist.
+    try t.expect(zeroExtended(&f, copy_ids[1], 1));
+    try t.expect(zeroExtended(&f, copy_ids[2], 1));
+    // Negative controls.
+    try t.expect(!zeroExtended(&f, sel_ids[2], 4));
+    try t.expect(!zeroExtended(&f, or_ids[2], 1));
+    try t.expect(zeroExtended(&f, or_ids[2], 2));
+    try t.expect(!zeroExtended(&f, xor_ids[2], 1));
+    try t.expect(zeroExtended(&f, xor_ids[2], 2));
+    try t.expect(!zeroExtended(&f, and_ids[1], 4));
+    // Out-of-bounds and NONE value IDs return false cleanly.
+    try t.expect(!zeroExtended(&f, NONE, 4));
+    try t.expect(!zeroExtended(&f, @intCast(f.insts.len), 1));
+}
+
+test "zeroExtended recognizes comparisons and ror32" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "zero_ext_cmp_ror", &.{ .u64, .f64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const cmp_int = try b.cmp(.cmp_ult, x, try b.constU64(9));
+    const cmp_flt = try b.cmp(.fcmp_lt, y, y);
+    const r32 = try b.binop(.ror32, .u64, x, try b.constU64(7));
+    try b.ret(try b.add(
+        r32,
+        try b.select(
+            .u64,
+            cmp_int,
+            try b.constU64(1),
+            try b.select(.u64, cmp_flt, try b.constU64(2), try b.constU64(3)),
+        ),
+    ));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+
+    const ops = f.insts.items(.op);
+    const cmp_id: Id = @intCast(mem.findScalar(ssa.Op, ops, .cmp_ult).?);
+    const fcmp_id: Id = @intCast(mem.findScalar(ssa.Op, ops, .fcmp_lt).?);
+    const ror_id: Id = @intCast(mem.findScalar(ssa.Op, ops, .ror32).?);
+    for ([_]u32{ 1, 2, 4 }) |w| {
+        try t.expect(zeroExtended(&f, cmp_id, w));
+        try t.expect(zeroExtended(&f, fcmp_id, w));
+    }
+    try t.expect(zeroExtended(&f, ror_id, 4));
+    try t.expect(!zeroExtended(&f, ror_id, 2));
+    try t.expect(!zeroExtended(&f, ror_id, 1));
+
+    // Worklist budget exhaustion (> max_zero_ext_nodes) refuses cleanly.
+    var b2 = try ssa.SsaBuilder.init(a, "zero_ext_limit", &.{.ptr}, .u64);
+    defer b2.deinit();
+    b2.switchToBlock(try b2.createBlock());
+    const p2 = try b2.param(0);
+    var cur = try b2.load8(p2, 0);
+    for (0..max_zero_ext_nodes) |_| cur = try b2.know(cur, .{});
+    try b2.ret(cur);
+    var f2 = try b2.finish();
+    defer f2.deinit(a);
+    try ssa.validateFunc(a, &f2, null);
+    const ret_val = f2.insts.items(.lhs)[f2.insts.len - 1];
+    try t.expect(!zeroExtended(&f2, ret_val, 1));
 }
