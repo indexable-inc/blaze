@@ -2273,7 +2273,7 @@ pub fn For(comptime Isa: type) type {
                 if (obj_bit) |bit| {
                     if (s.signed) {
                         const load_id = c.lhs[c.lhs[c.first]];
-                        if (c.objectAt(c.lhs[load_id])) |base| {
+                        if (c.addrOfValue(c.lhs[load_id])) |base| {
                             if (o != base + @as(i64, c.rhs[load_id])) {
                                 return c.fail(.wrong_value, @intCast(@max(o, 0)), load_id, .junk);
                             }
@@ -3647,9 +3647,13 @@ pub fn For(comptime Isa: type) type {
                 else => {},
             }
             if (cell.tag == .addr and (op == .add or op == .sub)) {
-                for ([_][2]u32{ .{ c.lhs[i], c.rhs[i] }, .{ c.rhs[i], c.lhs[i] } }) |p| {
+                const pairs: []const [2]u32 = if (op == .add)
+                    &.{ .{ c.lhs[i], c.rhs[i] }, .{ c.rhs[i], c.lhs[i] } }
+                else
+                    &.{.{ c.lhs[i], c.rhs[i] }};
+                for (pairs) |p| {
                     if (c.ops[p[1]] != .const_u64) continue;
-                    const base: u64 = @intCast(c.objectAt(p[0]) orelse continue);
+                    const base: u64 = @intCast(c.addrOfValue(p[0]) orelse continue);
                     const k = c.in.f.constValueAt(p[1]);
                     if (cell.val == if (op == .add) base +% k else base -% k) return true;
                 }
