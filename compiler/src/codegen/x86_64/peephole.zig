@@ -763,11 +763,27 @@ fn foldCmpZero(it: *Inst) bool {
     }
     const r: u4 = @intCast((it.bytes[2] & 7) | ((it.bytes[0] & 1) << 3));
     if (r == 4) return false;
-    const low: u8 = r & 7;
-    it.bytes[0..3].* = .{ if (r >= 8) 0x4d else 0x48, 0x85, 0xc0 | (low << 3) | low };
-    it.len = 3;
-    it.step = .{ .kind = .op, .a = r, .b = r, .flags_out = true };
+    writeTestSelf(it, r, false);
     return true;
+}
+
+fn writeTestSelf(it: *Inst, reg: u4, width32: bool) void {
+    assert(reg != 4);
+    const low: u8 = reg & 7;
+    const modrm: u8 = 0xc0 | (low << 3) | low;
+    if (width32) {
+        if (reg >= 8) {
+            it.bytes[0..3].* = .{ 0x45, 0x85, modrm };
+            it.len = 3;
+        } else {
+            it.bytes[0..2].* = .{ 0x85, modrm };
+            it.len = 2;
+        }
+    } else {
+        it.bytes[0..3].* = .{ if (reg >= 8) 0x4d else 0x48, 0x85, modrm };
+        it.len = 3;
+    }
+    it.step = .{ .kind = .op, .a = reg, .b = reg, .flags_out = true };
 }
 
 fn writeMov64(it: *Inst, dst: u4, src: u4) void {
@@ -786,6 +802,30 @@ fn matchMov64(it: *const Inst) ?struct { dst: u4, src: u4 } {
     const dst: u4 = @intCast((it.bytes[2] & 7) | ((rex & 1) << 3));
     if (dst == 4 or src == 4) return null;
     return .{ .dst = dst, .src = src };
+}
+
+fn matchMov32(it: *const Inst) ?struct { dst: u4, src: u4 } {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2 or it.len > 3) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        at = 1;
+    }
+    if (at + 2 != it.len or (rex & 0x0a) != 0) return null;
+    if (it.bytes[at] != 0x89 or (it.bytes[at + 1] >> 6) != 3) return null;
+    const src: u4 = @intCast(((it.bytes[at + 1] >> 3) & 7) | ((rex >> 2 & 1) << 3));
+    const dst: u4 = @intCast((it.bytes[at + 1] & 7) | ((rex & 1) << 3));
+    if (dst == 4 or src == 4) return null;
+    return .{ .dst = dst, .src = src };
+}
+
+const RegMove = struct { dst: u4, src: u4, width32: bool };
+
+fn matchRegMove(it: *const Inst) ?RegMove {
+    if (matchMov64(it)) |m| return .{ .dst = m.dst, .src = m.src, .width32 = false };
+    if (matchMov32(it)) |m| return .{ .dst = m.dst, .src = m.src, .width32 = true };
+    return null;
 }
 
 /// Matches 5/6-byte `mov r32, 0` (`[REX(W=0)] B8..BF 00*4`) or 10-byte `mov r64, 0` (`REX(W=1) B8..BF 00*8`),
@@ -1169,7 +1209,8 @@ fn redundantZeroAndCopyPass(
     }
 }
 
-/// Backward pass eliminating dead 64-bit GPR moves and folding `mov r1, r2; mov r3, r1` when `r1` dies.
+/// Backward pass eliminating dead 32/64-bit GPR moves, folding `mov r1, r2; mov r3, r1` when `r1`
+/// dies, and forwarding dead-destination `mov r32/r64, src` into an immediately following `test r, r`.
 fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, incoming: []u32) void {
     recomputeIncoming(items, landing_pads, tables, incoming);
     var i = items.len;
@@ -1177,7 +1218,7 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
         i -= 1;
         const it = &items[i];
         if (it.dead or it.pinned) continue;
-        const m1 = matchMov64(it) orelse continue;
+        const m1 = matchRegMove(it) orelse continue;
         const next = nextLive(items, i);
         if (next >= items.len) continue;
         if (gprDead(items, incoming, next, m1.dst)) {
@@ -1185,6 +1226,21 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
             continue;
         }
         if (incoming[next] != 0 or items[next].pinned) continue;
+        if (matchTestSelf(&items[next])) |t| {
+            if (t.reg == m1.dst) {
+                const after = nextLive(items, next);
+                const narrows = m1.width32 and !t.width32;
+                if (after < items.len and
+                    gprDeadCfg(items, after, m1.dst) and
+                    (!narrows or flagConsumersSafe(items, after, .zf_only)))
+                {
+                    writeTestSelf(&items[next], m1.src, m1.width32 or t.width32);
+                    killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                    continue;
+                }
+            }
+        }
+        if (m1.width32) continue;
         const m2 = matchMov64(&items[next]) orelse continue;
         if (m2.src != m1.dst or m2.dst == m1.dst) continue;
         const after = nextLive(items, next);
@@ -2201,7 +2257,7 @@ fn rewriteFlagConsumers(items: []Inst, incoming: []const u32, start: usize, mode
         steps += 1;
         const it = &items[i];
         if (isDeadFlagSink(it)) return true;
-        if (incoming[i] != 0) return false;
+        if (incoming[i] != 0) return flagsDead(items, i);
         if (isBreakpoint(it) or it.kind == .opaque_run) return false;
         switch (it.kind) {
             .jmp => return it.target_idx < items.len and flagsDead(items, it.target_idx),
@@ -2224,7 +2280,9 @@ fn rewriteFlagConsumers(items: []Inst, incoming: []const u32, start: usize, mode
         switch (it.step.kind) {
             .cond, .jump_reg, .syscall => return false,
             .jump => return it.ref_idx != NONE,
-            else => if (modifiesFlags(it)) return false,
+            // Partial-flag modifiers (`shl`/`shr`/`sar`/`imul`/`bsf`/`bsr`) leave the original flags unusable,
+            // so rewriting remains sound iff no subsequent instruction reads any un-overwritten flag.
+            else => if (modifiesFlags(it)) return flagsDead(items, nextLive(items, i)),
         }
     }
     return false;
@@ -6169,6 +6227,273 @@ test "x86 peephole cross-branch and 32-bit/shift redundantTestPass guards width 
         &.{ 0xc1, 0xef, 0x20, 0x48, 0x85, 0xff, 0x74, 0x01, 0xc3, 0xc3 },
         // and edi, -1; test rdi, rdi; js +1; ret; ret (bit 31 != bit 63)
         &.{ 0x83, 0xe7, 0xff, 0x48, 0x85, 0xff, 0x78, 0x01, 0xc3, 0xc3 },
+    };
+    for (preserve) |seq| {
+        var buf: ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, seq);
+        try optimize(arena.allocator(), a, &buf, .{}, .strict, .{});
+        try testing.expectEqualSlices(u8, seq, buf.items);
+    }
+}
+
+test "x86 peephole rewriteFlagConsumers crosses partial-flag ops and dead-flag joins soundly" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: `cmp; mov 0; sete; test; je; mov; shl $32; or $1; ret` folds to `cmp; jne; ...`.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.movReg64(&code, a, .rdx, .rdi);
+        try x86.enc.cmpImm64(&code, a, .rdx, -1);
+        try x86.enc.movImm32(&code, a, .rdi, 0);
+        try x86.enc.setccReg(&code, a, .e, .rdi);
+        try x86.enc.testReg64(&code, a, .rdi, .rdi);
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const je_end = code.items.len;
+        try x86.enc.movReg64(&code, a, .rdi, .rsi);
+        try x86.enc.shlImm64(&code, a, .rdi, 32);
+        try x86.enc.orImm64(&code, a, .rdi, 1);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.ret(&code, a);
+        try image.patch(&code, je_end, @intCast(code.items.len));
+        try x86.enc.movReg64(&code, a, .rdi, .rdx);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\xbf\x00\x00\x00\x00"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x0f\x94"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x85\xff"));
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try testing.expectEqual(@as(u64, (0x1234 << 32) | 1), run(math.maxInt(u64), 0x1234));
+            try testing.expectEqual(@as(u64, 0), run(0, 0x1234));
+            try testing.expectEqual(@as(u64, 42), run(42, 0x1234));
+        }
+    }
+
+    // 2. Positive: `imul` + `add` + `ret` after `je` folds `mov 0; setl; test; je` to `jge`.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.cmpReg64(&code, a, .rdi, .rsi);
+        try x86.enc.movImm32(&code, a, .r8, 0);
+        try x86.enc.setccReg(&code, a, .l, .r8);
+        try x86.enc.testReg64(&code, a, .r8, .r8);
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const je_end = code.items.len;
+        try x86.enc.imulReg64(&code, a, .rdi, .rdx);
+        try x86.enc.addImm64(&code, a, .rdi, 7);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.ret(&code, a);
+        try image.patch(&code, je_end, @intCast(code.items.len));
+        try x86.enc.movReg64(&code, a, .rax, .rsi);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x0f\x9c"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x4d\x85\xc0"));
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(*const fn (i64, i64, i64) callconv(.{ .x86_64_sysv = .{} }) i64, 0);
+            try testing.expectEqual(@as(i64, 3 * 5 + 7), run(3, 10, 5));
+            try testing.expectEqual(@as(i64, 10), run(10, 10, 5));
+            try testing.expectEqual(@as(i64, 10), run(12, 10, 5));
+        }
+    }
+
+    // 3. Positive: join target with dead flags (`mov rdx, rax; ret`) allows `setccFlagReusePass` to fold.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.cmpReg64(&code, a, .rdi, .rsi);
+        try x86.enc.movImm32(&code, a, .r8, 0);
+        try x86.enc.setccReg(&code, a, .l, .r8);
+        try x86.enc.testReg64(&code, a, .r8, .r8);
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        const je_join = code.items.len;
+        try x86.enc.movImm32(&code, a, .rax, 9);
+        try image.patch(&code, je_join, @intCast(code.items.len));
+        try x86.enc.movReg64(&code, a, .rdx, .rax);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x0f\x9c"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x4d\x85\xc0"));
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(*const fn (i64, i64) callconv(.{ .x86_64_sysv = .{} }) i64, 0);
+            try testing.expectEqual(@as(i64, 9), run(-2, 5));
+            try testing.expectEqual(@as(i64, 0), run(5, 5));
+            try testing.expectEqual(@as(i64, 0), run(8, 5));
+        }
+    }
+
+    // 4. Negative controls: partial-flag ops (`shl r, cl`, `shl r, 32`, `imul`) followed by flag readers
+    //    (`jb`, `je`, `adc`), and a join point that reads flags (`cmove`), MUST NOT fold.
+    const preserve = [_][]const u8{
+        // Variable shift `shl rdx, cl` preserves CF when cl == 0 -> `jb` reads old CF; MUST keep `test r8, r8`!
+        &.{
+            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+            0x74, 0x06, 0x48, 0xd3, 0xe2, 0x72, 0x01, 0xc3, 0xc3,
+        },
+        // Immediate shift `shl rdx, 32` followed by `jb` -> `flagsDead` false; MUST keep `test r8, r8`!
+        &.{
+            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+            0x74, 0x07, 0x48, 0xc1, 0xe2, 0x20, 0x72, 0x01, 0xc3, 0xc3,
+        },
+        // `imul rax, rdx` followed by `je` -> `flagsDead` false; MUST keep `test r8, r8`!
+        &.{
+            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+            0x74, 0x07, 0x48, 0x0f, 0xaf, 0xc2, 0x74, 0x01, 0xc3, 0xc3,
+        },
+        // `shl rdx, 32` followed by `adc rax, rdx` -> `flagsDead` false; MUST keep `test r8, r8`!
+        &.{
+            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+            0x74, 0x08, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x11, 0xd0, 0xc3, 0xc3,
+        },
+        // Join point reads flags (`cmove rax, rdx`) -> MUST NOT fold across join!
+        &.{
+            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+            0x74, 0x03, 0x48, 0x89, 0xf0, 0x48, 0x0f, 0x44, 0xc2, 0xc3,
+        },
+    };
+    for (preserve) |seq| {
+        var buf: ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, seq);
+        try optimize(arena.allocator(), a, &buf, .{}, .strict, .{});
+        try testing.expectEqualSlices(u8, seq, buf.items);
+    }
+}
+
+test "x86 peephole deadMovePass forwards zero-extending 32-bit and 64-bit moves into test" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: `mov edi, edx; test rdi, rdi; jne Lerr` -> `test edx, edx; jne Lerr` when `rdi` dies.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.movReg32(&code, a, .rdi, .rdx);
+        try x86.enc.testReg64(&code, a, .rdi, .rdi);
+        try x86.enc.jccRel32(&code, a, .ne, 0);
+        const jne_err = code.items.len;
+        try x86.enc.movReg64(&code, a, .rdi, .rsi);
+        try x86.enc.addImm64(&code, a, .rdi, 1);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.ret(&code, a);
+        try image.patch(&code, jne_err, @intCast(code.items.len));
+        try x86.enc.movReg64(&code, a, .rdi, .rdx);
+        try x86.enc.shrImm64(&code, a, .rdi, 32);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqualSlices(u8, &.{ 0x85, 0xd2 }, code.items[0..2]); // mov edi, edx folded into test edx, edx
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x85\xff"));
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x85\xd2")); // test edx, edx
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run = try loaded.getFn(*const fn (u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try testing.expectEqual(@as(u64, 100), run(0, 99, 0));
+            try testing.expectEqual(@as(u64, 100), run(0, 99, 0x0000_0005_0000_0000)); // high32 != 0, low32 == 0
+            try testing.expectEqual(@as(u64, 7), run(0, 99, 0x0000_0007_8000_0000)); // bit 31 == 1
+            try testing.expectEqual(@as(u64, 9), run(0, 99, 0x0000_0009_0000_0001));
+        }
+    }
+
+    // 2. Positive: high registers (`mov r9d, r12d; test r9, r9; je`), self-move (`mov edi, edi; test rdi, rdi; je`),
+    //    and chained `mov r8, rax; mov r9d, r8d; test r9, r9; jne` cascading all the way to `test eax, eax; jne`.
+    const fold_cases = [_]struct { input: []const u8, expected: []const u8 }{
+        // mov r9d, r12d (45 89 e1); test r9, r9 (4d 85 c9); je +1; ret; ret -> test r12d, r12d (45 85 e4); je +1; ret;
+        // ret
+        .{
+            .input = &.{ 0x45, 0x89, 0xe1, 0x4d, 0x85, 0xc9, 0x74, 0x01, 0xc3, 0xc3 },
+            .expected = &.{ 0x45, 0x85, 0xe4, 0x74, 0x01, 0xc3, 0xc3 },
+        },
+        // mov r8d, r8d (45 89 c0); test r8, r8 (4d 85 c0); je +1; ret; ret -> test r8d, r8d (45 85 c0); je +1; ret; ret
+        .{
+            .input = &.{ 0x45, 0x89, 0xc0, 0x4d, 0x85, 0xc0, 0x74, 0x01, 0xc3, 0xc3 },
+            .expected = &.{ 0x45, 0x85, 0xc0, 0x74, 0x01, 0xc3, 0xc3 },
+        },
+        // mov edi, edi (89 ff); test rdi, rdi (48 85 ff); je +4; mov rdi, rsi; ret; mov rdi, rdx; ret
+        .{
+            .input = &.{ 0x89, 0xff, 0x48, 0x85, 0xff, 0x74, 0x04, 0x48, 0x89, 0xf7, 0xc3, 0x48, 0x89, 0xd7, 0xc3 },
+            .expected = &.{ 0x85, 0xff, 0x74, 0x04, 0x48, 0x89, 0xf7, 0xc3, 0x48, 0x89, 0xd7, 0xc3 },
+        },
+        // Cascade: mov r8, rax; mov r9d, r8d; test r9, r9; jne +1; ret; ret -> test eax, eax; jne +1; ret; ret
+        .{
+            .input = &.{ 0x49, 0x89, 0xc0, 0x45, 0x89, 0xc1, 0x4d, 0x85, 0xc9, 0x75, 0x01, 0xc3, 0xc3 },
+            .expected = &.{ 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3 },
+        },
+        // Partial cascade (rdx live, r9 dead): mov rdx, rax; mov r9d, edx; test r9, r9; jne +1; ret; ret
+        .{
+            .input = &.{ 0x48, 0x89, 0xc2, 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x75, 0x01, 0xc3, 0xc3 },
+            .expected = &.{ 0x48, 0x89, 0xc2, 0x85, 0xd2, 0x75, 0x01, 0xc3, 0xc3 },
+        },
+    };
+    for (fold_cases) |case| {
+        var buf: ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, case.input);
+        try optimize(arena.allocator(), a, &buf, .{}, .strict, .{});
+        try testing.expectEqualSlices(u8, case.expected, buf.items);
+    }
+
+    // 3. Negative controls: non-ZF flag consumers (`js`, `jns`, `jl`, `jp`), live `dst` on fallthrough or taken edge,
+    //    live self-zero-extension, and `incoming != 0` on `test` MUST NOT fold.
+    const preserve = [_][]const u8{
+        // `js` reads SF (0 after 32->64 zext, bit31 after `test r32, r32`) -> MUST NOT fold!
+        &.{ 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x78, 0x01, 0xc3, 0xc3 },
+        // `jns` reads SF -> MUST NOT fold!
+        &.{ 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x79, 0x01, 0xc3, 0xc3 },
+        // `jl` reads SF != OF -> MUST NOT fold!
+        &.{ 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x7c, 0x01, 0xc3, 0xc3 },
+        // `jp` reads PF (rejected by `.zf_only`) -> MUST NOT fold!
+        &.{ 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x7a, 0x01, 0xc3, 0xc3 },
+        // Live `r9` on fallthrough (`mov rax, r9`) -> MUST NOT fold!
+        &.{ 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x75, 0x04, 0x4c, 0x89, 0xc8, 0xc3, 0xc3 },
+        // Live `r9` on taken edge (`mov rax, r9`) -> MUST NOT fold!
+        &.{ 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x75, 0x01, 0xc3, 0x4c, 0x89, 0xc8, 0xc3 },
+        // Live self-zero-extending `mov r8d, r8d` (`mov rax, r8`) -> MUST NOT fold!
+        &.{ 0x45, 0x89, 0xc0, 0x4d, 0x85, 0xc0, 0x74, 0x04, 0x4c, 0x89, 0xc0, 0xc3, 0xc3 },
+        // External jump targeting `test r9, r9` directly (`incoming[test] != 0`) -> MUST NOT fold!
+        &.{ 0x48, 0x85, 0xf6, 0x74, 0x03, 0x41, 0x89, 0xd1, 0x4d, 0x85, 0xc9, 0x75, 0x01, 0xc3, 0xc3 },
     };
     for (preserve) |seq| {
         var buf: ArrayListUnmanaged(u8) = .empty;
