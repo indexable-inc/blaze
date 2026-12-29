@@ -764,7 +764,8 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             .wall = 3 * time.ns_per_s,
             .all = 60 * time.ns_per_s,
             .memory = 64 << 20,
-            .ready_bytes = 64 << 20,
+            .awaited_bytes = 64 << 20,
+            .spare_bytes = 0,
         },
         .grants = &grants,
         .known = &.{ mem.span(p.source), mem.span(p.out) },
@@ -894,41 +895,39 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         }
     };
     job.forks = true;
-    // The guest holds 32 MiB, half of its limit. Its machine has 16 at first, and then nothing or as much again.
-    const Machine = struct {
-        /// Each worker is a new process, so it starts with its own.
-        var started = false;
-
-        fn full() error{HostMemoryUnknown}!u64 {
-            defer started = true;
-            return if (started) 0 else 16 << 20;
-        }
-
-        fn freed() error{HostMemoryUnknown}!u64 {
-            return 16 << 20;
-        }
-
-        fn hold(_: *const Place) usize {
-            const words = heap.page_allocator.alloc(u8, 32 << 20) catch return refusal(1);
+    // The guest holds more than it waited for and less than its limit. The machine keeps all for others, or nothing.
+    const Hold = struct {
+        fn some() bool {
+            const words = heap.page_allocator.alloc(u8, 32 << 20) catch return false;
             @memset(words, 1);
             mem.doNotOptimizeAway(words.ptr);
-            // Longer than the worker waits between two looks at the guest.
+            return true;
+        }
+
+        fn always(_: *const Place) usize {
+            if (some()) pause();
+            return refusal(1);
+        }
+
+        fn once(_: *const Place) usize {
+            if (!some()) return refusal(1);
+            // The worker looks several times meanwhile.
             const pause_ns = linux.timespec{ .sec = 0, .nsec = 400 * time.ns_per_ms };
             _ = linux.nanosleep(&pause_ns, null);
             return 0;
         }
     };
-    for ([_]struct { ready: @FieldType(worker.Job, "ready"), want: worker.Status }{
-        .{ .ready = Machine.full, .want = .busy },
-        .{ .ready = Machine.freed, .want = .done },
+    for ([_]struct { spare_bytes: u64, do: *const fn (*const Place) usize, want: worker.Status }{
+        .{ .spare_bytes = std.math.maxInt(u64), .do = Hold.always, .want = .busy },
+        .{ .spare_bytes = 0, .do = Hold.once, .want = .done },
     }) |case| {
         var small = job;
-        small.limits.ready_bytes = 16 << 20;
-        small.ready = case.ready;
-        const got = try attempt(a, &p, Machine.hold, small);
-        if (got.status == case.want) continue;
+        small.limits.awaited_bytes = 0;
+        small.limits.spare_bytes = case.spare_bytes;
+        const got = try attempt(a, &p, case.do, small);
+        if (got.status == case.want and (got.status != .done or got.result == 0)) continue;
         failures += 1;
-        debug.print("WRONG a run past what was ready ended with {t}, and shall end with {t}\n", .{
+        debug.print("WRONG a run past what it waited for ended with {t}, and shall end with {t}\n", .{
             got.status, case.want,
         });
     }
@@ -1285,7 +1284,7 @@ test "rust.host a script with tools may run programs in build dependencies, stil
     }.run, null);
     try t.expectEqual(@as(?usize, 10), free_probe.result);
 
-    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864";
+    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
     const tools_job = try worker.parse(a, &.{
         "worker", limits_arg, f.image, f.source, f.out,
         "+exec",  "+tools",   f.shims, f.priv,   "+exec-read",
@@ -1614,7 +1613,7 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     // Pick a real unrelated system file not granted by `target`'s transitive closure.
     const placeholder = try fmt.allocPrintSentinel(a, "{s}/work/placeholder", .{top}, 0);
     try writeDynamicProbeElf(a, temp.dir, t.io, "work/placeholder", loader, target.name, secret, secret);
-    const limits_arg: [:0]const u8 = "5,4194304,5000000000,60000000000,134217728,16,134217728";
+    const limits_arg: [:0]const u8 = "5,4194304,5000000000,60000000000,134217728,16,134217728,0";
     const probe_job = try worker.parse(a, &.{ "worker", limits_arg, placeholder, source, out, "+exec" });
     const unrelated: S = blk: {
         for ([_]S{
@@ -1728,7 +1727,7 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
     }.f, null);
     try t.expect(ok(free_secret.result.?));
 
-    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864";
+    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
     const jobs = [_]worker.Job{
         try worker.parse(a, &.{ "worker", limits_arg, image, source, out, "+exec", "+home", home }),
         try worker.parse(a, &.{

@@ -17,22 +17,19 @@ extern const int SANDBOX_CHECK_NO_REPORT;
 // takes that for an answer. So a run that came near the limit does not count.
 enum { ROOM = 256, TOOL_ROOM = 256, NEAR = 64, MAX_PROCESSES = 1024 };
 
-// What the person's own programs keep.
-#define SPARE (4ull << 30)
-
 enum { RUN_NAME = 64 };
 
-// The driver gives them as "CPU,FILE,WALL,ALL,MEMORY,PROCESSES,READY_BYTES", because this file is in the key of every
-// answer and a run that ended well ends the same under any other limit. FILES is here, because a guest that cannot open
-// one more file goes on without it.
-struct bounds { unsigned long long cpu, file, wall, all, memory, processes, ready_bytes; };
+// The driver gives them as "CPU,FILE,WALL,ALL,MEMORY,PROCESSES,AWAITED_BYTES,SPARE_BYTES", because this file is
+// in the key of every answer and a run that ended well ends the same under any other limit. FILES is here, because a
+// guest that cannot open one more file goes on without it.
+struct bounds { unsigned long long cpu, file, wall, all, memory, processes, awaited_bytes, spare_bytes; };
 enum { FILES = 64, TOOL_FILES = 1024 };
 
 static int bounded(const char *text, struct bounds *b) {
     int end = 0;
-    return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu,%llu%n",
-        &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &b->processes, &b->ready_bytes, &end) == 7 &&
-        !text[end] && b->processes >= 1 && b->processes <= MAX_PROCESSES && b->ready_bytes <= b->memory;
+    return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu%n",
+        &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &b->processes, &b->awaited_bytes, &b->spare_bytes, &end) == 8 &&
+        !text[end] && b->processes >= 1 && b->processes <= MAX_PROCESSES && b->awaited_bytes <= b->memory;
 }
 
 static pid_t pids[32768];
@@ -345,14 +342,14 @@ static uint64_t available(void) {
     int level;
     uint64_t all;
     size_t n = sizeof(level), m = sizeof(all);
-    if (sysctlbyname("kern.memorystatus_level", &level, &n, NULL, 0) || sysctlbyname("hw.memsize", &all, &m, NULL, 0)) return UINT64_MAX / 2;
+    if (sysctlbyname("kern.memorystatus_level", &level, &n, NULL, 0) || sysctlbyname("hw.memsize", &all, &m, NULL, 0)) return UINT64_MAX;
     return all / 100 * level;
 }
 
 // Beyond what the person's own programs keep. As in linux_worker.zig: every guest counts with what it holds now.
-static uint64_t ready_bytes(void) {
+static uint64_t ready_bytes(uint64_t spare_bytes) {
     const uint64_t free_bytes = available();
-    return free_bytes > SPARE ? free_bytes - SPARE : 0;
+    return free_bytes > spare_bytes ? free_bytes - spare_bytes : 0;
 }
 
 // The driver takes a request away once its answer is there. A half-written one has no such name yet.
@@ -369,7 +366,7 @@ static volatile sig_atomic_t stopped;
 static void stop(int signal) { (void)signal; stopped = 1; }
 
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid, int most, int tool, const struct bounds *b, uint64_t share_bytes, const char *ask, const char *run, int *gone) {
+static int supervise(pid_t pid, int most, int tool, const struct bounds *b, const char *ask, const char *run, int *gone) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
@@ -390,12 +387,8 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, uint
         if ((tool || ask) && sum.user + NEAR >= most) crowded = 1;
         if (sum.own > (int)b->processes) return 76;
         if (sum.memory > b->memory) return 74;
-        if (sum.memory > share_bytes) {
-            // Within its own limit, so only a machine that has no more ready ends it.
-            const uint64_t more_bytes = ready_bytes();
-            if (!more_bytes) return 75;
-            share_bytes = sum.memory + more_bytes;
-        }
+        // It has all that it waited for, so only a machine with more to give lets it go on.
+        if (sum.memory > b->awaited_bytes && !ready_bytes(b->spare_bytes)) return 75;
         if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu) return 78;
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
@@ -434,8 +427,7 @@ int main(int argc, char **argv) {
     argc--;
     if (confined) return guest(argc, argv, &limits);
     const int tool = is_tool(argc, argv);
-    uint64_t share_bytes;
-    for (int waits = 0; (share_bytes = ready_bytes()) < limits.ready_bytes; waits++) {
+    for (int waits = 0; ready_bytes(limits.spare_bytes) < limits.awaited_bytes; waits++) {
         if (waits == 600) return 75;
         usleep(100000);
     }
@@ -484,7 +476,7 @@ int main(int argc, char **argv) {
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, all, clean)) return 71;
     int gone = 0;
-    int code = supervise(pid, limit_procs, tool, &limits, share_bytes, asks ? ask : NULL, run + 4, &gone);
+    int code = supervise(pid, limit_procs, tool, &limits, asks ? ask : NULL, run + 4, &gone);
     // Once waited for, its id may be another process's.
     if (code && !gone) {
         kill(pid, SIGKILL);

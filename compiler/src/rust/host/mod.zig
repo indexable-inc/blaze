@@ -84,7 +84,8 @@ pub const Limits = struct {
     /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
-    /// Resident bytes. A run that holds less is ended too when the machine has no more ready.
+    /// Resident bytes. A run that holds less, but more than it waited for, is ended too once the machine has no more
+    /// ready.
     memory: u64 = 256 << 20,
     /// Living processes of the run.
     processes: u64 = default_processes,
@@ -97,14 +98,16 @@ pub const Limits = struct {
     /// take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first C++ program that a script
     /// links, because Zig then compiles its C++ library, in one process for each core. All of SQLite in one file
     /// takes 859 MiB.
-    pub const ready_bytes_max: u64 = 2 << 30;
+    pub const awaited_bytes_max: u64 = 2 << 30;
+    /// What the machine keeps for the person's own programs, unless a quarter of it is less.
+    pub const spare_bytes_max: u64 = 4 << 30;
 
     comptime {
         assert(default_processes > 0);
         assert(default_processes <= builder_processes);
         assert(builder_processes <= max_processes);
-        assert(ready_bytes_max > 0);
-        assert(ready_bytes_max <= tool.memory);
+        assert(awaited_bytes_max > 0);
+        assert(awaited_bytes_max <= tool.memory);
     }
 
     pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
@@ -126,23 +129,32 @@ pub const Limits = struct {
         .processes = 256,
     };
 
-    /// Bytes that the machine has ready before the run starts, beyond what it keeps for other programs.
-    pub fn readyBytes(l: Limits) u64 {
-        return @min(l.memory, ready_bytes_max);
+    /// Bytes that the machine has to have ready before the run starts, beside those that it keeps for other programs.
+    pub fn awaitedBytes(l: Limits) u64 {
+        return @min(l.memory, awaited_bytes_max);
     }
 
-    /// The worker's first argument.
+    fn spareOf(all_bytes: u64) u64 {
+        return @min(spare_bytes_max, all_bytes / 4);
+    }
+
+    /// The worker's first argument on this machine.
     pub fn text(l: Limits, a: A) !S {
+        return l.textFor(a, try process.totalSystemMemory());
+    }
+
+    fn textFor(l: Limits, a: A, all_bytes: u64) !S {
         assert(l.processes > 0);
         assert(l.processes <= max_processes);
-        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d},{d}", .{
+        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d},{d},{d}", .{
             l.cpu,
             l.file,
             l.wall * std.time.ns_per_s,
             l.all * std.time.ns_per_s,
             l.memory,
             l.processes,
-            l.readyBytes(),
+            l.awaitedBytes(),
+            spareOf(all_bytes),
         });
     }
 
@@ -673,16 +685,16 @@ test "rust.host limits format, with the memory that a run waits for, and report 
     defer arena.deinit();
     const a = arena.allocator();
     try t.expectEqualStrings(
-        "120,67108864,180000000000,3600000000000,268435456,16,268435456",
-        try Limits.program.text(a),
+        "120,67108864,180000000000,3600000000000,268435456,16,268435456,4294967296",
+        try Limits.program.textFor(a, 64 << 30),
     );
     try t.expectEqualStrings(
-        "600,67108864,180000000000,3600000000000,268435456,64,268435456",
-        try Limits.builder.text(a),
+        "600,67108864,180000000000,3600000000000,268435456,64,268435456,4294967296",
+        try Limits.builder.textFor(a, 64 << 30),
     );
     try t.expectEqualStrings(
-        "600,1073741824,600000000000,600000000000,4294967296,256,2147483648",
-        try Limits.tool.text(a),
+        "600,1073741824,600000000000,600000000000,4294967296,256,2147483648,1073741824",
+        try Limits.tool.textFor(a, 4 << 30),
     );
     try t.expectEqualStrings("the limit of 16 processes", (try Limits.program.met(a, .{ .exited = 76 })).?);
     try t.expectEqualStrings("the limit of 64 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
@@ -694,23 +706,18 @@ test "rust.host limits format, with the memory that a run waits for, and report 
     }
 }
 
-test "rust.host a run starts once its memory is ready beyond what other programs keep" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const beyondSpare = @import("linux_worker.zig").beyondSpare;
+test "rust.host a machine with little memory keeps less of it for other programs" {
     const gb = 1 << 30;
-    // `least_bytes` of the machine have to be ready.
-    const Case = struct { limits: Limits, all_bytes: u64, least_bytes: u64 };
-    for ([_]Case{
-        .{ .limits = .tool, .all_bytes = 64 * gb, .least_bytes = 6 * gb },
-        .{ .limits = .tool, .all_bytes = 16 * gb, .least_bytes = 6 * gb },
-        .{ .limits = .tool, .all_bytes = 4 * gb, .least_bytes = 3 * gb },
-        .{ .limits = .program, .all_bytes = 4 * gb, .least_bytes = 5 * gb / 4 },
+    // `needed_bytes` of the machine have to be ready before the run starts.
+    for ([_]struct { limits: Limits, all_bytes: u64, needed_bytes: u64 }{
+        .{ .limits = .tool, .all_bytes = 64 * gb, .needed_bytes = 6 * gb },
+        .{ .limits = .tool, .all_bytes = 16 * gb, .needed_bytes = 6 * gb },
+        .{ .limits = .tool, .all_bytes = 4 * gb, .needed_bytes = 3 * gb },
+        .{ .limits = .program, .all_bytes = 4 * gb, .needed_bytes = 5 * gb / 4 },
     }) |case| {
-        const wanted_bytes = case.limits.readyBytes();
-        try std.testing.expectEqual(wanted_bytes, beyondSpare(case.all_bytes, case.least_bytes));
-        try std.testing.expect(beyondSpare(case.all_bytes, case.least_bytes - 1) < wanted_bytes);
+        const needed_bytes = case.limits.awaitedBytes() + Limits.spareOf(case.all_bytes);
+        try std.testing.expectEqual(case.needed_bytes, needed_bytes);
     }
-    try std.testing.expectEqual(0, beyondSpare(4 * gb, gb / 2));
 }
 
 test "rust.host confined home creates fresh cache directory, clears stale state, and cleans up" {
