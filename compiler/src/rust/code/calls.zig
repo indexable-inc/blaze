@@ -520,7 +520,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         .fn_def => blk: {
             try checkItem(call.callee);
             if (method) |m| {
-                callee = .{ .indirect = try virtual.target(c, m, operands) };
+                callee = .{ .indirect = try virtual.target(c, t, m, operands) };
                 location = m.location;
                 break :blk m.signature.get(c.ts);
             }

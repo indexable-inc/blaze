@@ -274,12 +274,24 @@ pub const SharedPoolLease = struct {
     }
 };
 
+/// Default worker ceiling when `BLAZE_JOBS` is unset, keeping per-lane arena
+/// memory and scheduler contention bounded on high-core-count machines.
+pub const default_max_jobs: u32 = 16;
+
 pub fn requestedJobs() !?u32 {
     if (@import("builtin").is_test) return 2;
     const value = os_fast.envVar("BLAZE_JOBS") orelse return null;
     const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
     if (n == 0 or n > 64) return error.InvalidBlazeJobs;
     return n;
+}
+
+pub fn boundedDefaultJobs(cpus: usize) u32 {
+    return @intCast(math.clamp(cpus, @as(usize, 1), @as(usize, default_max_jobs)));
+}
+
+pub fn defaultJobs() !u32 {
+    return try requestedJobs() orelse boundedDefaultJobs(try Thread.getCpuCount());
 }
 
 /// Acquires the process-wide pool (at most six cores) or a temporary pool
@@ -413,4 +425,14 @@ test "work_pool: the holder of the shared pool borrows it again, but not inside 
     const again = try acquireSharedPool();
     defer again.release();
     try t.expectEqual(.shared, again.from);
+}
+
+test "work_pool: boundedDefaultJobs clamps high core counts to default_max_jobs" {
+    try testing.expectEqual(@as(u32, 1), boundedDefaultJobs(0));
+    try testing.expectEqual(@as(u32, 1), boundedDefaultJobs(1));
+    try testing.expectEqual(@as(u32, 8), boundedDefaultJobs(8));
+    try testing.expectEqual(default_max_jobs, boundedDefaultJobs(default_max_jobs));
+    try testing.expectEqual(default_max_jobs, boundedDefaultJobs(84));
+    try testing.expectEqual(default_max_jobs, boundedDefaultJobs(256));
+    try testing.expectEqual(@as(u32, 2), try defaultJobs());
 }

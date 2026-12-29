@@ -624,7 +624,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         for (libraries) |library| {
             for (input.extern_syms) |s| {
                 const import = try ssa.Import.parse(s);
-                if (!library.has(import.name) or
+                const name = import.symbol();
+                if (!library.has(name) or
                     import.library != null and library.prefixes.len != 0 and library.prefixes[0].len != 0)
                 {
                     continue;
@@ -640,6 +641,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                 input.extern_syms[i]
             else
                 "__libc_start_main");
+            const name = import.symbol();
             const from: ?*const system_libraries.Library = if (import.library) |wanted|
                 system_libraries.ofFile(wanted) orelse blk: {
                     // A library of this machine that a script or `#[link]` named, which has no row: `needed` has its
@@ -648,18 +650,18 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                     return error.UnsupportedLibrary;
                 }
             else
-                system_libraries.owner(input.libraries, import.name);
+                system_libraries.owner(input.libraries, name);
             const version: ?glibc.Version = if (from) |l| blk: {
                 for (&system_libraries.table, &used) |*library, *is| {
                     if (library == l) {
                         is.* = true;
                     }
                 }
-                break :blk if (l.meant(import.name)) |name| .{ .file = l.file, .name = name } else null;
-            } else if (glibc.row(machine == .aarch64, import.name)) |row| glibc.rows[row].version else null;
-            if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
+                break :blk if (l.meant(name)) |v| .{ .file = l.file, .name = v } else null;
+            } else if (glibc.row(machine == .aarch64, name)) |row| glibc.rows[row].version else null;
+            if (name.len > limit - strings.items.len) return error.ImageTooLarge;
             slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak, .version = null };
-            try strings.print(a, "{s}\x00", .{import.name});
+            try strings.print(a, "{s}\x00", .{name});
             const wanted = version orelse continue;
             slot.version = for (versions.items, 0..) |old, at| {
                 if (mem.eql(u8, old.version.file, wanted.file) and mem.eql(u8, old.version.name, wanted.name)) break at;
@@ -1075,16 +1077,32 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             }
             const bytes = c.asBytes();
             const starts = c.fn_byte_offsets.items;
+            const lens = c.fn_byte_lens.items;
             if (c.names.len != 0 and c.names.len != starts.len) return error.InvalidSymbol;
+            const has_lens = lens.len == starts.len;
+            const has_cold_split = machine == .x86_64 and c.cold_code_offset != 0;
+            var monotonic = true;
+            for (1..starts.len) |i| {
+                if (starts[i] < starts[i - 1]) {
+                    monotonic = false;
+                    break;
+                }
+            }
             var functions: ArrayList(Function) = try .initCapacity(scratch, c.names.len);
             for (c.names, 0..) |name, i| {
-                const end = if (i + 1 < starts.len) starts[i + 1] else code_len;
                 // A function that nothing calls keeps its number, but not its code.
-                if (end <= starts[i]) continue;
+                if (has_lens and lens[i] == 0) continue;
+                const len: usize = if (has_lens and (!monotonic or has_cold_split))
+                    lens[i]
+                else blk: {
+                    const end = if (i + 1 < starts.len) starts[i + 1] else code_len;
+                    break :blk if (end > starts[i]) end - starts[i] else 0;
+                };
+                if (len == 0) continue;
                 functions.appendAssumeCapacity(.{
-                    .name = name,
+                    .name = mem.cutPrefix(u8, name, "\x01") orelse name,
                     .at = starts[i],
-                    .len = math.cast(u32, end - starts[i]) orelse return error.ImageTooLarge,
+                    .len = math.cast(u32, len) orelse return error.ImageTooLarge,
                 });
             }
             return emitLinkedElf(a, machine, .{
@@ -1109,4 +1127,70 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             });
         },
     }
+}
+
+pub const DebugLayout = struct {
+    digest: [16]u8,
+    text_addr: u64,
+    text_offset: u64,
+    text_size: u64,
+};
+
+/// Read `.text` placement and a deterministic 16-byte SHA-256 content digest from a 64-bit little-endian ELF image.
+pub fn debugLayout(img: []const u8) error{InvalidElf}!DebugLayout {
+    const invalid = error.InvalidElf;
+    if (img.len < 64) return invalid;
+    if (!mem.eql(u8, img[0..4], "\x7fELF") or img[4] != 2 or img[5] != 1 or img[6] != 1) return invalid;
+    const kind = mem.readInt(u16, img[16..18], .little);
+    if (kind != @backingInt(elf.ET.EXEC) and kind != @backingInt(elf.ET.DYN)) return invalid;
+    const arch = mem.readInt(u16, img[18..20], .little);
+    if (arch != @backingInt(elf.EM.X86_64) and arch != @backingInt(elf.EM.AARCH64)) return invalid;
+    const shoff = mem.readInt(u64, img[40..48], .little);
+    const shentsize = mem.readInt(u16, img[58..60], .little);
+    const shnum = mem.readInt(u16, img[60..62], .little);
+    const shstrndx = mem.readInt(u16, img[62..64], .little);
+    if (shoff < 64 or shentsize < 64 or shnum == 0) return invalid;
+    if (shstrndx == 0 or shstrndx >= shnum or shstrndx >= 0xff00) return invalid;
+    const sh_bytes = math.mul(u64, shentsize, shnum) catch return invalid;
+    const sh_end = math.add(u64, shoff, sh_bytes) catch return invalid;
+    if (sh_end > img.len) return invalid;
+
+    const str_hdr_off: usize = @intCast(shoff + @as(u64, shstrndx) * shentsize);
+    if (mem.readInt(u32, img[str_hdr_off + 4 ..][0..4], .little) != elf.SHT_STRTAB) return invalid;
+    const str_off = mem.readInt(u64, img[str_hdr_off + 24 ..][0..8], .little);
+    const str_size = mem.readInt(u64, img[str_hdr_off + 32 ..][0..8], .little);
+    const str_end = math.add(u64, str_off, str_size) catch return invalid;
+    if (str_end > img.len) return invalid;
+    const shstr = img[@intCast(str_off)..@intCast(str_end)];
+
+    const text_flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR;
+    var found: ?struct { addr: u64, offset: u64, size: u64 } = null;
+    for (0..shnum) |i| {
+        const hdr_off: usize = @intCast(shoff + @as(u64, i) * shentsize);
+        const name_off = mem.readInt(u32, img[hdr_off..][0..4], .little);
+        if (name_off >= shstr.len) return invalid;
+        const nul = mem.findScalarPos(u8, shstr, name_off, 0) orelse return invalid;
+        if (!mem.eql(u8, shstr[name_off..nul], ".text")) continue;
+        if (found != null) return invalid;
+        const sh_type = mem.readInt(u32, img[hdr_off + 4 ..][0..4], .little);
+        const sh_flags = mem.readInt(u64, img[hdr_off + 8 ..][0..8], .little);
+        if (sh_type != elf.SHT_PROGBITS or (sh_flags & text_flags) != text_flags) return invalid;
+        const addr = mem.readInt(u64, img[hdr_off + 16 ..][0..8], .little);
+        const offset = mem.readInt(u64, img[hdr_off + 24 ..][0..8], .little);
+        const size = mem.readInt(u64, img[hdr_off + 32 ..][0..8], .little);
+        if (size == 0) return invalid;
+        const file_end = math.add(u64, offset, size) catch return invalid;
+        if (file_end > img.len) return invalid;
+        _ = math.add(u64, addr, size) catch return invalid;
+        found = .{ .addr = addr, .offset = offset, .size = size };
+    }
+    const text = found orelse return invalid;
+    var full: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(img, &full, .{});
+    return .{
+        .digest = full[0..16].*,
+        .text_addr = text.addr,
+        .text_offset = text.offset,
+        .text_size = text.size,
+    };
 }

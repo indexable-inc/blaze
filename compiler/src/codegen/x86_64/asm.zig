@@ -543,6 +543,23 @@ pub const Target = struct {
         "retf", "retfq", "lret", "lretq", "lretl",
     };
     pub const comments: asmr.Comments = .{ .line = &.{ "#", "//" } };
+    pub const cfa_reg: u16 = 7; // rsp
+    pub const cfa_offset: i64 = 8;
+
+    /// DWARF register number for a lower-case x86-64 register name (optional `%` prefix).
+    pub fn dwarfRegister(raw: []const u8) ?u16 {
+        const s = if (raw.len > 1 and raw[0] == '%') raw[1..] else raw;
+        if (eql(u8, s, "rip")) return 16;
+        if (eql(u8, s, "rflags") or eql(u8, s, "eflags")) return 49;
+        const r = register(s) orelse return null;
+        return switch (r.class) {
+            .gp => if (r.high) null else ([16]u16{ 0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 })[r.n],
+            .vector => if (r.number() < 16) @as(u16, 17) + r.number() else @as(u16, 67) + (r.number() - 16),
+            .segment => @as(u16, 50) + r.n,
+            .mask => @as(u16, 118) + r.n,
+            else => null,
+        };
+    }
 
     /// The syntax is AT&T's.
     att: bool = false,
@@ -1930,6 +1947,9 @@ test "codegen.x86_64.att encodes as LLVM does" {
         pub const align_is_power = Target.align_is_power;
         pub const nop = Target.nop;
         pub const last = Target.last;
+        pub const cfa_reg = Target.cfa_reg;
+        pub const cfa_offset = Target.cfa_offset;
+        pub const dwarfRegister = Target.dwarfRegister;
 
         pub fn directive(x: *@This(), o: *Output, name: []const u8, args: []const u8) Error!void {
             return x.t.directive(o, name, args);

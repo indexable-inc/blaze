@@ -200,7 +200,13 @@ const Plan = struct {
             }
             if ((d.kind == .build) != build or (d.kind == .dev and !harness)) continue;
             const index = self.state[edge.node].lib orelse return error.MissingLibraryTarget;
-            const external = if (d.renamed) try normalized(a, d.name) else self.units.items[index].crate_name;
+            const aliased = !d.renamed and
+                self.units.items[index].package.alias != null and
+                mem.eql(u8, self.units.items[index].package.alias.?, d.package);
+            const external = if (d.renamed or aliased)
+                try normalized(a, d.name)
+            else
+                self.units.items[index].crate_name;
             try deps.put(a, external, index);
         }
         if (own_lib) |lib| {
@@ -230,7 +236,7 @@ const Plan = struct {
         if (n.root) try env.append(a, .{ .name = "CARGO_PRIMARY_PACKAGE", .value = "1" });
         var flags: ArrayList(S) = .empty;
         for (try cfg.flags(triple, if (host) .host else .target)) |flag| {
-            if (host or (self.opts.profile.has(flag) and n.checks.has(flag))) try flags.append(a, flag);
+            if (host or n.checks.hasFor(self.opts.profile, flag)) try flags.append(a, flag);
         }
         if (t.kind == .proc_macro) try flags.append(a, "proc_macro");
         if (harness) try flags.append(a, "test");

@@ -42,6 +42,21 @@ const Set = struct {
         if (said == .relaxed) if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
     }
 
+    const SelfBounds = enum { header, alias_proof, supertraits };
+
+    fn collectSelfBounds(s: *Set, q: anytype, d: Def, which: SelfBounds) Error!void {
+        const sub = try lower.selfType(q, d);
+        try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
+        if (which != .header) try s.addImplicitMetaSized(q, d, sub);
+        try s.clauses(q, d, if (which == .supertraits) .of_self else .all);
+    }
+
+    fn addImplicitMetaSized(s: *Set, q: anytype, d: Def, sub: Term) Error!void {
+        const meta = q.lang(.meta_sized) orelse return;
+        if (s.sizedness.contains(sub) or d == meta or d == q.lang(.pointee_sized)) return;
+        if (!(try q.trait(d)).flags.auto) try s.positive(q, sub, meta);
+    }
+
     fn bounds(s: *Set, q: anytype, d: Def, base: Context, subject: Term, list: tree.List) Error!void {
         for (q.source(d).tree.list(list)) |n| try s.bound(q, d, base, subject, n);
     }
@@ -323,7 +338,11 @@ fn region(q: anytype, d: Def, c: *Context, tok: tree.Token) Error!Term {
 pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predicates {
     const kind = q.kind(d);
     const trait = kind == .trait or kind == .trait_alias;
-    const written = if (trait) try q.declaredPredicates(d) else try declared(q, d);
+    const written = switch (kind) {
+        .trait => try q.declaredPredicates(d),
+        .trait_alias => try collect(q, d, .alias_proof),
+        else => try declared(q, d),
+    };
     const bare = @import("../types/cache.zig").Predicates{ .all = written };
     if (!trait and kind != .impl and kind != .fn_ and kind != .assoc_fn) return bare;
     if (!try q.impliedBounds(d)) return bare;
@@ -351,6 +370,10 @@ pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predic
 }
 
 pub fn declared(q: anytype, d: Def) Error![]const ty.Pred {
+    return collect(q, d, .header);
+}
+
+fn collect(q: anytype, d: Def, which: Set.SelfBounds) Error![]const ty.Pred {
     switch (q.kind(d)) {
         .trait,
         .trait_alias,
@@ -404,11 +427,10 @@ pub fn declared(q: anytype, d: Def) Error![]const ty.Pred {
             else => return q.fail(d, "generic parameter node"),
         }
     }
-    if (q.kind(d) == .trait or q.kind(d) == .trait_alias) {
-        const sub = try lower.selfType(q, d);
-        try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
+    switch (q.kind(d)) {
+        .trait, .trait_alias => try s.collectSelfBounds(q, d, which),
+        else => try s.clauses(q, d, .all),
     }
-    try s.clauses(q, d, .all);
     for (g.own) |p| if (p.sort == .ty and p.def != d) try s.sized(q, d, try q.param(p.def));
     return s.preds.items;
 }
@@ -462,12 +484,7 @@ pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
 pub fn superPredicates(q: anytype, d: Def) Error![]const ty.Pred {
     if (q.kind(d) == .trait_alias) return q.predicates(d);
     var s: Set = .{};
-    const sub = try lower.selfType(q, d);
-    try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
-    try s.clauses(q, d, .of_self);
-    if (!s.sizedness.contains(sub) and d != q.lang(.pointee_sized) and d != q.lang(.meta_sized)) {
-        if (q.lang(.meta_sized)) |meta| try s.positive(q, sub, meta);
-    }
+    try s.collectSelfBounds(q, d, .supertraits);
     return s.preds.items;
 }
 

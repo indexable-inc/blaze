@@ -658,9 +658,9 @@ pub const Rewrite = struct {
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
             .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
-            // A constant has one value whatever the options of a crate, so there every check is on. A program is built
-            // in the development profile, which checks overflow. Checks for undefined behavior stay off in it.
-            .check => |kind| try number(r.ts, .bool, @intFromBool(queue.program != null or kind == .overflow)),
+            // A constant has one value whatever the options of a crate, so there every check is on. Runtime honors
+            // per-crate check options and `#[rustc_inherit_overflow_checks]` / `#![rustc_preserve_ub_checks]`.
+            .check => |kind| try number(r.ts, .bool, @intFromBool(queue.runtimeCheck(r.owner, kind))),
             .three_way => blk: {
                 var sides: [2]g.Operand = undefined;
                 for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {

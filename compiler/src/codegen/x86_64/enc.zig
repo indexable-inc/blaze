@@ -206,8 +206,25 @@ pub fn addReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x01, num(src), dst);
 }
 
+pub fn adcReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try rr(b, a, true, 0x11, num(src), dst);
+}
+
 pub fn subReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x29, num(src), dst);
+}
+
+pub fn subReg8(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    assert(src != .rsp);
+    try rex(b, a, false, num(src), 0, num(dst), num(src) >= 4 or num(dst) >= 4);
+    try b.appendSlice(a, &.{ 0x28, 0xc0 | (low(src) << 3) | low(dst) });
+}
+
+pub fn sbbReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try rr(b, a, true, 0x19, num(src), dst);
 }
 
 pub fn andReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
@@ -284,6 +301,56 @@ pub fn orIndexed64(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale:
 
 pub fn xorIndexed64(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
     try memIndexed(b, a, 64, 0x33, dst, base, index, scale, d);
+}
+
+pub fn addBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x03, dst, base, d);
+}
+
+pub fn subBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x2b, dst, base, d);
+}
+
+pub fn andBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x23, dst, base, d);
+}
+
+pub fn orBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x0b, dst, base, d);
+}
+
+pub fn xorBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x33, dst, base, d);
+}
+
+pub fn addIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x03, dst, base, index, scale, d);
+}
+
+pub fn subIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x2b, dst, base, index, scale, d);
+}
+
+pub fn andIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x23, dst, base, index, scale, d);
+}
+
+pub fn orIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x0b, dst, base, index, scale, d);
+}
+
+pub fn xorIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x33, dst, base, index, scale, d);
 }
 
 pub fn cmpReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
@@ -448,8 +515,24 @@ pub fn addImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 0, dst, v);
 }
 
+pub fn adcImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+    assert(dst != .rsp);
+    try alu(b, a, 2, dst, v);
+}
+
 pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 5, dst, v);
+}
+
+pub fn sbbImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+    assert(dst != .rsp);
+    try alu(b, a, 3, dst, v);
+}
+
+pub fn sbbImm8(b: Buf, a: Allocator, dst: Reg, v: i8) !void {
+    assert(dst != .rsp);
+    try rex(b, a, false, 0, 0, num(dst), num(dst) >= 4);
+    try b.appendSlice(a, &.{ 0x80, 0xd8 | low(dst), @bitCast(v) });
 }
 
 pub fn andImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
@@ -540,6 +623,14 @@ pub fn rorImm32(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try b.append(a, count % 32);
 }
 
+/// Rotates the low 16 bits of `dst` right by `count`, leaving the upper 48 bits unchanged.
+pub fn rorImm16(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
+    assert(dst != .rsp);
+    try b.append(a, 0x66);
+    try rr(b, a, false, 0xc1, 1, dst);
+    try b.append(a, count % 16);
+}
+
 pub fn rorCl32(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, false, 0xd3, 1, dst);
 }
@@ -628,6 +719,54 @@ pub fn andnReg32(b: Buf, a: Allocator, dst: Reg, inv: Reg, src: Reg) !void {
     try vexGpr(b, a, 2, 0, false, 0xf2, dst, @backingInt(inv), src);
 }
 
+/// BMI1 `blsr dst, src` (`dst = src & (src - 1)`, sets ZF/SF/CF, clears OF).
+pub fn blsrReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf3, @fromBackingInt(1), @backingInt(dst), src);
+}
+
+/// BMI1 `blsr dst32, src32` (`dst = (src & (src - 1)) & 0xffffffff`, sets ZF/SF/CF, clears OF).
+pub fn blsrReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf3, @fromBackingInt(1), @backingInt(dst), src);
+}
+
+/// BMI1 `blsmsk dst, src` (`dst = src ^ (src - 1)`, sets ZF/SF/CF, clears OF).
+pub fn blsmskReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf3, @fromBackingInt(2), @backingInt(dst), src);
+}
+
+/// BMI1 `blsmsk dst32, src32` (`dst = (src ^ (src - 1)) & 0xffffffff`, sets ZF/SF/CF, clears OF).
+pub fn blsmskReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf3, @fromBackingInt(2), @backingInt(dst), src);
+}
+
+/// BMI1 `blsi dst, src` (`dst = src & (-src)`, sets ZF/SF/CF, clears OF).
+pub fn blsiReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf3, @fromBackingInt(3), @backingInt(dst), src);
+}
+
+/// BMI1 `blsi dst32, src32` (`dst = (src & (-src)) & 0xffffffff`, sets ZF/SF/CF, clears OF).
+pub fn blsiReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf3, @fromBackingInt(3), @backingInt(dst), src);
+}
+
+/// BMI2 `bzhi dst, src, index` (`dst = src & ((1 << (index & 0xff)) - 1)`, saturates to `src` for index >= 64).
+pub fn bzhiReg64(b: Buf, a: Allocator, dst: Reg, src: Reg, index: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf5, dst, @backingInt(index), src);
+}
+
+/// BMI2 `bzhi dst32, src32, index32` (zero-extends 32-bit result to 64 bits, saturates for index >= 32).
+pub fn bzhiReg32(b: Buf, a: Allocator, dst: Reg, src: Reg, index: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf5, dst, @backingInt(index), src);
+}
+
 pub fn neg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 3, r);
 }
@@ -657,8 +796,18 @@ pub fn callReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, false, 0xff, 2, r);
 }
 
+pub fn callRipRel32(b: Buf, a: Allocator, rel: i32) !void {
+    try b.appendSlice(a, &.{ 0xff, 0x15 });
+    try imm(b, a, rel);
+}
+
 pub fn jmpReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, false, 0xff, 4, r);
+}
+
+pub fn jmpRipRel32(b: Buf, a: Allocator, rel: i32) !void {
+    try b.appendSlice(a, &.{ 0xff, 0x25 });
+    try imm(b, a, rel);
 }
 
 pub fn jmpRel8(b: Buf, a: Allocator, rel: i8) !void {

@@ -2250,12 +2250,10 @@ pub fn Solver(comptime Q: type) type {
                 },
                 // The language supplies impls that the index does not list.
                 else => |tag| if (solver.q.langOf(goal_trait)) |lang| switch (lang) {
-                    .unsize, .index, .index_mut => {},
+                    .unsize, .index, .index_mut, .eq, .partial_ord => {},
                     // Of these only a coroutine has it without an impl.
                     .iterator => if (tag == .coroutine or tag == .coroutine_closure) return null,
                     .deref,
-                    .eq,
-                    .partial_ord,
                     .add,
                     .sub,
                     .mul,
@@ -2266,9 +2264,7 @@ pub fn Solver(comptime Q: type) type {
                     .bitxor,
                     .shl,
                     .shr,
-                    => if (tag != .ref and
-                        !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice or tag == .tuple)))
-                        return null,
+                    => if (tag != .ref) return null,
                     .add_assign,
                     .sub_assign,
                     .mul_assign,

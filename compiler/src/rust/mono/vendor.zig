@@ -128,11 +128,16 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     var one = if (register_only) try vendor.single(a, target, made) else null;
     if (one) |*x| {
         for (x.in[0..x.count], 0..) |*part, i| part.* = try piece(assembly.slot(queue, in.?, @intCast(i)));
+        if (x.swapped and x.count == 2) std.mem.swap(ssa.Machine.One.Part, &x.in[0], &x.in[1]);
         x.out = try piece(slots.items[0]);
         if (target == .sysv or target == .win64) {
-            var all_16 = x.out.size == 16;
-            for (x.in[0..x.count]) |part| all_16 = all_16 and part.size == 16;
-            if (!all_16) one = null;
+            const want: u8 = if (ssa.Encoded.X86.decode(x.code)) |enc_x|
+                (if (enc_x.isWide256()) 32 else 16)
+            else
+                16;
+            var all_ok = x.out.size == want;
+            for (x.in[0..x.count]) |part| all_ok = all_ok and part.size == want;
+            if (!all_ok) one = null;
         }
     }
     const pure_registers = switch (row) {

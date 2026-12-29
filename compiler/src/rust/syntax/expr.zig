@@ -135,7 +135,7 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
         const tok = p.bump();
         if (is_pattern) {
             if (p.tag() == .pipe) return p.fail("write alternatives in parentheses after `is`");
-            const pat = try @import("patterns.zig").singleRestricted(p, r);
+            const pat = try @import("patterns.zig").singleFor(p, if (r) .header else .any);
             if (p.tag() == .pipe) return p.fail("write alternatives in parentheses after `is`");
             lhs = try p.add(at, .{ .expr_is = .{ .value = lhs, .pat = pat } });
             continue;

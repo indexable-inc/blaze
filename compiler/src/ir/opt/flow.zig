@@ -4,6 +4,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
 const cost = @import("cost.zig");
+const Address = @import("address.zig");
 const facts = @import("facts.zig");
 const induction = @import("induction.zig");
 const Plan = @import("rewrite.zig");
@@ -16,7 +17,8 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
-const full = std.math.maxInt(u64);
+const math = std.math;
+const full = math.maxInt(u64);
 
 /// Whether anything changed. The function has no dead edge afterwards. The `last` round also takes divisions apart.
 pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
@@ -89,6 +91,7 @@ const Walk = struct {
         const preds = f.predsOf(b);
         if (b != 0 and preds.len == 1) try w.passed(preds[0], b);
         try induction.prove(s, b);
+        try w.lockstepPhis(b);
         const info = f.blocks.items[b];
         for (info.inst_start + 1..info.inst_end - 1) |i| {
             const id: Id = @intCast(i);
@@ -143,7 +146,7 @@ const Walk = struct {
         const left = try w.through(from, to);
         if (left > @import("choices.zig").limits.thread) return;
         const end_ = f.terminator(to);
-        const r = s.of(end_.lhs);
+        const r: facts.Range = if (s.known(end_.lhs)) |c| .exact(c) else s.of(end_.lhs);
         if (!r.has(0) or r.umax == 0) {
             try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
             return;
@@ -156,7 +159,8 @@ const Walk = struct {
             defer s.forget(case);
             try w.passed(to, next);
             if (left + try w.through(to, next) > @import("choices.zig").limits.thread) continue;
-            const answer = s.of(f.terminator(next).lhs);
+            const next_cond = f.terminator(next).lhs;
+            const answer: facts.Range = if (s.known(next_cond)) |c| .exact(c) else s.of(next_cond);
             if (answer.has(0) and answer.umax != 0) continue;
             try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = ssa.NONE });
             return;
@@ -184,7 +188,7 @@ const Walk = struct {
                 }
             }
             try s.learn(id, s.transfer(id), .operation);
-            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
+            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.known(x.lhs) != null));
         }
         return left;
     }
@@ -202,6 +206,113 @@ const Walk = struct {
         while (inputs.next()) |input| try w.simplify(id, input);
     }
 
+    fn constWord(w: *Walk, c: u64) !Id {
+        const slot = try w.constants.getOrPut(w.plan.a, c);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = try w.plan.emit(ssa.Inst.makeConst(.u64, c));
+            try w.plan.stage(w.f.bodyOf(0), .insert);
+        }
+        return slot.value_ptr.*;
+    }
+
+    fn constOffset(f: *const F, a: Id, b: Id) ?u64 {
+        const pa = Address.known(f, a);
+        const pb = Address.known(f, b);
+        if (pa.from != pb.from) return null;
+        return pa.at -% pb.at;
+    }
+
+    const LoopPhi = struct { id: Id, entry_val: Id, latch_val: Id };
+
+    fn collectLoopPhis(f: *const F, b: Block, entry: Block, latch: Block, out: *[16]LoopPhi) struct {
+        count: usize,
+        first_non_phi: Id,
+    } {
+        const info = f.blocks.items[b];
+        const ops = f.insts.items(.op);
+        const tys = f.insts.items(.ty);
+        var count: usize = 0;
+        var first_non_phi = info.inst_start + 1;
+        while (first_non_phi < info.inst_end and ops[first_non_phi] == .phi) : (first_non_phi += 1) {
+            const id: Id = @intCast(first_non_phi);
+            if ((tys[id] != .u64 and tys[id] != .ptr) or f.insts.items(.rhs)[id] != 2) continue;
+            var ev: Id = NONE;
+            var lv: Id = NONE;
+            for (f.phiArgsOf(id)) |arg| {
+                if (arg.block == entry) ev = arg.value else if (arg.block == latch) lv = arg.value;
+            }
+            if (ev == NONE or lv == NONE or count == out.len) continue;
+            out[count] = .{ .id = id, .entry_val = ev, .latch_val = lv };
+            count += 1;
+        }
+        return .{ .count = count, .first_non_phi = first_non_phi };
+    }
+
+    fn lockstepDelta(f: *const F, p: LoopPhi, q: LoopPhi) ?u64 {
+        const d = constOffset(f, p.entry_val, q.entry_val) orelse return null;
+        if (math.cast(i32, @as(i64, @bitCast(d))) == null) return null;
+        const direct_lag = if (constOffset(f, p.latch_val, q.latch_val)) |dl| dl == d else false;
+        const parallel = blk: {
+            const sp = constOffset(f, p.latch_val, p.id) orelse break :blk false;
+            const sq = constOffset(f, q.latch_val, q.id) orelse break :blk false;
+            break :blk sp == sq;
+        };
+        if (!direct_lag and !parallel) return null;
+        if (direct_lag) {
+            const p_self = Address.known(f, p.latch_val).from == p.id;
+            const q_self = Address.known(f, q.latch_val).from == q.id;
+            if (p_self and !q_self) return null;
+            if (p_self == q_self and q.id > p.id) return null;
+        } else if (q.id > p.id) {
+            return null;
+        }
+        return d;
+    }
+
+    /// Eliminates a loop-header phi `p` that stays at a constant i32-encodable wrapping offset `d`
+    /// from another header phi `q` on both loop entry and the single backedge (`p == q +% d`),
+    /// freeing an induction register and exposing same-base disjoint offsets to load forwarding.
+    fn lockstepPhis(w: *Walk, b: Block) !void {
+        const f = w.f;
+        const preds = f.predsOf(b);
+        if (preds.len != 2) return;
+        const back0 = w.s.tree.dominates(b, preds[0]);
+        const back1 = w.s.tree.dominates(b, preds[1]);
+        if (back0 == back1) return;
+        const entry = preds[@intFromBool(back0)];
+        const latch = preds[@intFromBool(!back0)];
+        if (w.s.tree.rpo_num[entry] == NONE) return;
+
+        var phis: [16]LoopPhi = undefined;
+        const collected = collectLoopPhis(f, b, entry, latch, &phis);
+        if (collected.count < 2) return;
+
+        const tys = f.insts.items(.ty);
+        var replaced: [16]bool = @splat(false);
+        var anchored: [16]bool = @splat(false);
+        for (0..collected.count) |ip| {
+            if (replaced[ip] or anchored[ip]) continue;
+            const p = phis[ip];
+            for (0..collected.count) |iq| {
+                if (ip == iq or replaced[iq] or tys[p.id] != tys[phis[iq].id]) continue;
+                const q = phis[iq];
+                const d = lockstepDelta(f, p, q) orelse continue;
+                replaced[ip] = true;
+                anchored[iq] = true;
+                if (d == 0) {
+                    try w.plan.replace(p.id, q.id);
+                } else {
+                    const c = try w.constWord(d);
+                    const sum = try w.plan.emit(.{ .op = .add, .ty = tys[p.id], .lhs = q.id, .rhs = c });
+                    try w.plan.stage(collected.first_non_phi, .insert);
+                    try w.plan.replace(p.id, sum);
+                }
+                w.changed = true;
+                break;
+            }
+        }
+    }
+
     /// The simplest value that is the same here.
     fn simplify(w: *Walk, user: Id, input: ssa.Operand) !void {
         const f = w.f;
@@ -215,12 +326,8 @@ const Walk = struct {
         if (ty != .u64 and ty != .i1) return;
         const c = w.s.known(v) orelse return;
         if (!cost.immediate(c)) return;
-        const slot = try w.constants.getOrPut(w.plan.a, c);
-        if (!slot.found_existing) {
-            slot.value_ptr.* = try w.plan.emit(ssa.Inst.makeConst(.u64, c));
-            try w.plan.stage(f.blocks.items[0].inst_start + 1, .insert);
-        }
-        try w.decided.append(w.plan.a, .{ .user = user, .input = input, .constant = slot.value_ptr.* });
+        const const_id = try w.constWord(c);
+        try w.decided.append(w.plan.a, .{ .user = user, .input = input, .constant = const_id });
     }
 
     fn publish(w: *Walk, a: A) !void {
@@ -265,6 +372,7 @@ const Walk = struct {
         const x = f.insts.get(id);
         if (x.op == .select) {
             if (try w.kept(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
+            if (try w.maskedSelect(x)) |v| return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v });
             if (try w.nested(id, x)) return;
         }
         if (x.op == .const_u64 or x.op == .phi or !x.op.isPureValue() or x.ty != .u64 and x.ty != .i1) return;
@@ -281,7 +389,7 @@ const Walk = struct {
                 if (w.s.of(pair[0]).zeros | w.s.of(pair[1]).ones == full) {
                     break .{ .op = .copy, .ty = x.ty, .lhs = pair[0] };
                 }
-            } else return,
+            } else return w.elideTrailingSentinel(id, x),
             .cmp_eq, .cmp_ne => return w.asked(id, x),
             // Without a negative operand the sign says nothing.
             .sdiv, .cmp_lt, .cmp_le => if (w.s.of(x.lhs).smin < 0 or w.s.of(x.rhs).smin < 0) return else signless: {
@@ -299,6 +407,119 @@ const Walk = struct {
         w.set(id, new);
     }
 
+    const DecKind = enum { sub1, add_u64_max, add_u32_max };
+    const TrailingSentinel = struct { v: Id, inv_mask: u64, dec_kind: DecKind, masked32: bool };
+
+    fn rangeThroughCopies(w: *const Walk, raw: Id, resolved: Id) facts.Range {
+        const f = w.f;
+        var r = w.s.of(raw).meet(w.s.of(resolved));
+        var cur = resolved;
+        for (0..8) |_| {
+            if (cur >= f.insts.len or f.insts.items(.op)[cur] != .copy) break;
+            const next = f.insts.items(.lhs)[cur];
+            if (next >= f.insts.len or f.insts.items(.ty)[next] != .u64) break;
+            r = r.meet(w.s.of(next));
+            cur = next;
+        }
+        return r;
+    }
+
+    fn matchDecOf(w: *const Walk, diff_id: Id, target: Id) ?struct { kind: DecKind, masked32: bool } {
+        const f = w.f;
+        const u32_max = math.maxInt(u32);
+        if (diff_id >= f.insts.len) return null;
+        var dec_id = diff_id;
+        var masked32 = false;
+        const diff = f.insts.get(diff_id);
+        if (diff.op == .bit_and and diff.ty == .u64) {
+            if (w.s.of(diff.rhs).single() == u32_max) {
+                dec_id = diff.lhs;
+                masked32 = true;
+            } else if (w.s.of(diff.lhs).single() == u32_max) {
+                dec_id = diff.rhs;
+                masked32 = true;
+            }
+        }
+        if (dec_id >= f.insts.len) return null;
+        const dec = f.insts.get(dec_id);
+        if (dec.ty != .u64) return null;
+        if (dec.op == .sub and w.arm(dec.lhs) == target and w.s.of(dec.rhs).single() == 1) {
+            return .{ .kind = .sub1, .masked32 = masked32 };
+        }
+        if (dec.op == .add) {
+            for ([_][2]Id{ .{ dec.lhs, dec.rhs }, .{ dec.rhs, dec.lhs } }) |p| {
+                if (w.arm(p[0]) != target) continue;
+                const c = w.s.of(p[1]).single() orelse continue;
+                if (c == full) return .{ .kind = .add_u64_max, .masked32 = masked32 };
+                if (c == u32_max) return .{ .kind = .add_u32_max, .masked32 = masked32 };
+            }
+        }
+        return null;
+    }
+
+    fn matchTrailingSentinel(w: *const Walk, x: ssa.Inst) ?TrailingSentinel {
+        const f = w.f;
+        const u32_max = math.maxInt(u32);
+        if (x.ty != .u64) return null;
+        for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
+            if (pair[0] >= f.insts.len or pair[1] >= f.insts.len) continue;
+            const inv = f.insts.get(pair[0]);
+            if (inv.op != .bit_xor or inv.ty != .u64) continue;
+            const stopped_raw, const inv_mask = blk: {
+                if (w.s.of(inv.rhs).single()) |m| {
+                    if (m == full or m == u32_max) break :blk .{ inv.lhs, m };
+                }
+                if (w.s.of(inv.lhs).single()) |m| {
+                    if (m == full or m == u32_max) break :blk .{ inv.rhs, m };
+                }
+                continue;
+            };
+            const stopped_id = w.arm(stopped_raw);
+            if (stopped_id >= f.insts.len) continue;
+            const stopped = f.insts.get(stopped_id);
+            if (stopped.op != .bit_or or stopped.ty != .u64) continue;
+            const dec = w.matchDecOf(pair[1], stopped_id) orelse continue;
+            const is_32 = inv_mask == u32_max or dec.masked32 or dec.kind == .add_u32_max;
+            for ([_][2]Id{ .{ stopped.lhs, stopped.rhs }, .{ stopped.rhs, stopped.lhs } }) |or_pair| {
+                const sentinel = w.s.of(or_pair[1]).single() orelse continue;
+                if (sentinel == 0 or (is_32 and sentinel > u32_max)) continue;
+                const low_bit = sentinel & (0 -% sentinel);
+                if (low_bit <= 1) continue;
+                const v_id = w.arm(or_pair[0]);
+                if (v_id >= f.insts.len or f.insts.items(.ty)[v_id] != .u64) continue;
+                const vr = w.rangeThroughCopies(or_pair[0], v_id);
+                if (vr.umin == 0 or vr.umax >= low_bit) continue;
+                std.debug.assert(vr.umin >= 1);
+                std.debug.assert(vr.umax < low_bit);
+                return .{ .v = v_id, .inv_mask = inv_mask, .dec_kind = dec.kind, .masked32 = dec.masked32 };
+            }
+        }
+        return null;
+    }
+
+    /// Rewrites `~(v | S) & ((v | S) - 1)` to `~v & (v - 1)` when `1 <= v < low_bit(S)`,
+    /// eliding the narrow-width `trailing_zeros` sentinel (`| 0x100` / `| 0x10000`) when `v` is
+    /// proven nonzero and strictly below the sentinel bit.
+    fn elideTrailingSentinel(w: *Walk, id: Id, x: ssa.Inst) !void {
+        const m = w.matchTrailingSentinel(x) orelse return;
+        const u32_max = math.maxInt(u32);
+        const inv_c = try w.constWord(m.inv_mask);
+        const dec_c = try w.constWord(switch (m.dec_kind) {
+            .sub1 => 1,
+            .add_u64_max => full,
+            .add_u32_max => u32_max,
+        });
+        const mask32_c = if (m.masked32) try w.constWord(u32_max) else NONE;
+
+        const new_inv = try w.plan.binary(.bit_xor, m.v, inv_c);
+        const dec_op: ssa.Op = if (m.dec_kind == .sub1) .sub else .add;
+        var new_diff = try w.plan.binary(dec_op, m.v, dec_c);
+        if (m.masked32) new_diff = try w.plan.binary(.bit_and, new_diff, mask32_c);
+        _ = try w.plan.binary(.bit_and, new_inv, new_diff);
+        try w.plan.stage(id, .replace);
+        w.changed = true;
+    }
+
     /// One arm, if it is the constant of the other one wherever that one is taken: `p != 0 ? p : 0` is `p`.
     fn kept(w: *Walk, x: ssa.Inst) !?Id {
         for ([_]bool{ true, false }) |truth| {
@@ -309,6 +530,31 @@ const Walk = struct {
             defer w.s.forget(case);
             try w.s.assume(x.lhs, truth, .operation);
             if (w.s.estimate(v, 3).single() == c) return v;
+        }
+        return null;
+    }
+
+    /// `cond ? v : (v & mask)` (and swapped) is `v & mask` whenever `cond` taking the `v` arm
+    /// implies every bit cleared by `mask` is already zero in `v`.
+    fn maskedSelect(w: *Walk, x: ssa.Inst) !?Id {
+        if (x.ty != .u64) return null;
+        const f = w.f;
+        for ([_]bool{ true, false }) |truth| {
+            const unmasked_raw = if (truth) x.rhs else x.aux;
+            const masked_raw = if (truth) x.aux else x.rhs;
+            if (unmasked_raw >= f.insts.len or masked_raw >= f.insts.len) continue;
+            const m_inst = f.insts.get(masked_raw);
+            if (m_inst.op != .bit_and or m_inst.ty != .u64) continue;
+            const v = w.arm(unmasked_raw);
+            if (v >= f.insts.len or f.insts.items(.ty)[v] != .u64) continue;
+            const ml = w.arm(m_inst.lhs);
+            const mr = w.arm(m_inst.rhs);
+            const mask_id = if (ml == v) mr else if (mr == v) ml else continue;
+            if (mask_id >= f.insts.len or f.insts.items(.ty)[mask_id] != .u64) continue;
+            const case = w.s.suppose();
+            defer w.s.forget(case);
+            try w.s.assume(x.lhs, truth, .operation);
+            if (w.s.of(v).zeros | w.s.of(mask_id).ones == full) return masked_raw;
         }
         return null;
     }
@@ -327,6 +573,9 @@ const Walk = struct {
                 if (step.op.operands() != .pair or
                     !step.op.isPureValue() or
                     step.op == .v128 or
+                    step.op == .udiv or
+                    step.op == .sdiv or
+                    step.op == .urem or
                     step.rhs >= ops.len or
                     ops[step.rhs] != .const_u64)
                 {
@@ -397,7 +646,7 @@ const Walk = struct {
         if (up.lhs >= f.insts.len or f.insts.items(.ty)[up.lhs] != x.ty) return null;
         const r = w.s.of(up.lhs);
         if (x.op == .lsr) return if (r.zeros | @as(u64, full) >> @intCast(by) == full) up.lhs else null;
-        const most = @as(i64, std.math.maxInt(i64)) >> @intCast(by);
+        const most = @as(i64, math.maxInt(i64)) >> @intCast(by);
         return if (r.smin >= -most - 1 and r.smax <= most) up.lhs else null;
     }
 
@@ -430,3 +679,74 @@ const Walk = struct {
         w.edges = true;
     }
 };
+
+test "flow maskedSelect folds byte-width high-bit test and rejects incomplete mask" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { test_mask: u64, expect_fold: bool }{
+        .{ .test_mask = 0x80, .expect_fold = true },
+        .{ .test_mask = 0x40, .expect_fold = false },
+    }) |tc| {
+        var b = try ssa.SsaBuilder.init(a, "byte_mask_sel", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const byte = try b.load8(try b.param(0), 0);
+        const zero = try b.constU64(0);
+        const cond = try b.cmp(.cmp_eq, try b.bitAnd(byte, try b.constU64(tc.test_mask)), zero);
+        const masked = try b.bitAnd(byte, try b.constU64(0x7f));
+        try b.ret(try b.select(.u64, cond, byte, masked));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try run(a, f, a, false);
+        _ = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(tc.expect_fold, std.mem.countScalar(ssa.Op, f.insts.items(.op), .select) == 0);
+        for ([_]u8{ 0, 1, 0x3f, 0x40, 0x7f, 0x80, 0xc0, 0xff }) |bv| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const ptr_val: ssa.Interp.Value = .{ .slot = try vm.allocate(1, 8) };
+            try vm.store(ptr_val, 0, 1, .{ .word = bv });
+            try t.expectEqual(
+                try (try vm.call(orig_id, &.{ptr_val})).bits(),
+                try (try vm.call(opt_id, &.{ptr_val})).bits(),
+            );
+        }
+    }
+}
+
+test "flow nested does not speculatively replay trapping sdiv after select factoring" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "guarded_sdiv", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const base = try b.param(1);
+    const alt = try b.param(2);
+    const int_min: u64 = @as(u64, 1) << 63;
+    const safe = try b.cmp(.cmp_ne, x, try b.constU64(int_min));
+    const safe_x = try b.select(.u64, safe, x, try b.constU64(0));
+    const q = try b.sdiv(safe_x, try b.constU64(full));
+    try b.ret(try b.select(.u64, safe, try b.add(base, q), try b.add(base, alt)));
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const orig_id = try m.addFunction(a, try b.finish());
+    const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+    const f = &m.functions.items[opt_id];
+    _ = try @import("pipeline.zig").optimizeFunc(a, f);
+    try ssa.validateFunc(a, f, null);
+    for ([_]u64{ int_min, 0, 1, 42, full }) |vx| {
+        var vm = ssa.Interp.init(a, &m, .{});
+        const args = [_]ssa.Interp.Value{ .{ .word = vx }, .{ .word = 10 }, .{ .word = 7 } };
+        try t.expectEqual(
+            try (try vm.call(orig_id, &args)).bits(),
+            try (try vm.call(opt_id, &args)).bits(),
+        );
+    }
+}

@@ -546,3 +546,205 @@ test "Linux images name a library of the system only when they use it, and the v
         }
     }
 }
+
+test "Linux images strip the literal symbol prefix and preserve exact names" {
+    const a = testing.allocator;
+    const code: [16]u8 = @splat(0);
+    for (enums.values(elf64.Machine)) |machine| {
+        const bytes = try elf64.emitLinkedElf(a, machine, .{
+            .code = &code,
+            .extern_syms = &.{ "\x01foo", "\x01_bar", "\x01sin", "\x01pow" },
+        });
+        defer a.free(bytes);
+        const r = try Reader.init(bytes);
+        try r.check(machine);
+        const strings = (try r.section(".dynstr")).?.addr;
+        const symbols = (try r.section(".dynsym")).?.addr;
+        const dynamic = (try r.section(".dynamic")).?;
+        for ([_][]const u8{ "libc.so.6", "libm.so.6" }, 0..) |lib, i| {
+            try testing.expectEqual(elf.DT_NEEDED, try r.word(dynamic.addr + 16 * i));
+            try testing.expectEqualStrings(
+                lib,
+                mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0),
+            );
+        }
+        for ([_][]const u8{ "foo", "_bar", "sin", "pow", "__libc_start_main" }, 0..) |name, i| {
+            const sym_off: u32 = @truncate(try r.word(symbols + 24 * (i + 1)));
+            try testing.expectEqualStrings(name, mem.sliceTo(try r.data(strings + sym_off), 0));
+        }
+        const need = (try r.section(".gnu.version_r")).?;
+        const file = try r.data(need.addr);
+        const version = file[mem.readInt(u32, file[8..12], .little)..];
+        try testing.expectEqualStrings(
+            "GLIBC_2.29",
+            mem.sliceTo(try r.data(strings + mem.readInt(u32, version[8..12], .little)), 0),
+        );
+        for ([_][]const u8{ "\x01", "\x01?", "lib!\x01", "\x01a\x01b", "\x01a\nb" }) |bad| {
+            try testing.expectError(
+                error.InvalidSymbol,
+                elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = &.{bad} }),
+            );
+        }
+    }
+    // Exported/local function symbols in `.symtab` strip leading `\x01`.
+    var compiled: x86_64.CompiledModule = .{};
+    defer compiled.deinit(a);
+    try compiled.bytes.appendSlice(a, &.{ 0xc3, 0xc3 });
+    compiled.code_len = 2;
+    try compiled.fn_byte_offsets.appendSlice(a, &.{ 0, 1 });
+    compiled.names = &.{ "\x01raw_fn", "plain_fn" };
+    const exe = try elf64.emitExecutable(a, .{ .x86_64 = &compiled }, 0);
+    defer a.free(exe);
+    const r = try Reader.init(exe);
+    const symtab = (try r.section(".symtab")).?;
+    const strtab = (try r.section(".strtab")).?;
+    const syms = exe[symtab.offset..][0..symtab.size];
+    const strs = exe[strtab.offset..][0..strtab.size];
+    for ([_][]const u8{ "raw_fn", "plain_fn" }, 1..) |want, i| {
+        const off = mem.readInt(u32, syms[i * 24 ..][0..4], .little);
+        try testing.expectEqualStrings(want, mem.sliceTo(strs[off..], 0));
+    }
+}
+
+test "elf64 debugLayout extracts text bounds and digest for x86_64 and aarch64 executables" {
+    const a = testing.allocator;
+    const code: [32]u8 = @splat(0x90);
+    for (enums.values(elf64.Machine)) |machine| {
+        const bytes = try elf64.emitLinkedElf(a, machine, .{
+            .code = &code,
+            .functions = &.{.{ .name = "entry", .at = 0, .len = code.len }},
+        });
+        defer a.free(bytes);
+        const r = try Reader.init(bytes);
+        const text = (try r.section(".text")).?;
+        const layout = try elf64.debugLayout(bytes);
+        try testing.expectEqual(text.addr, layout.text_addr);
+        try testing.expectEqual(text.offset, layout.text_offset);
+        try testing.expectEqual(text.size, layout.text_size);
+        const layout2 = try elf64.debugLayout(bytes);
+        try testing.expectEqualSlices(u8, &layout.digest, &layout2.digest);
+    }
+    try testing.expectError(error.InvalidElf, elf64.debugLayout("not an elf"));
+
+    // Reject malformed section headers: zero shoff, non-STRTAB shstrtab, NOBITS/non-exec .text, unterminated name.
+    const base = try elf64.emitLinkedElf(a, .x86_64, .{
+        .code = &code,
+        .functions = &.{.{ .name = "entry", .at = 0, .len = code.len }},
+    });
+    defer a.free(base);
+    const shoff = mem.readInt(u64, base[40..48], .little);
+    const shentsize = mem.readInt(u16, base[58..60], .little);
+    const shnum = mem.readInt(u16, base[60..62], .little);
+    const shstrndx = mem.readInt(u16, base[62..64], .little);
+
+    const bad_shoff = try a.dupe(u8, base);
+    defer a.free(bad_shoff);
+    mem.writeInt(u64, bad_shoff[40..48], 0, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_shoff));
+
+    const bad_strtab = try a.dupe(u8, base);
+    defer a.free(bad_strtab);
+    const str_hdr: usize = @intCast(shoff + @as(u64, shstrndx) * shentsize);
+    mem.writeInt(u32, bad_strtab[str_hdr + 4 ..][0..4], elf.SHT_PROGBITS, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_strtab));
+
+    const str_off: usize = @intCast(mem.readInt(u64, base[str_hdr + 24 ..][0..8], .little));
+    const str_size: usize = @intCast(mem.readInt(u64, base[str_hdr + 32 ..][0..8], .little));
+    var text_hdr: usize = 0;
+    for (0..shnum) |i| {
+        const off: usize = @intCast(shoff + @as(u64, i) * shentsize);
+        const name_off = mem.readInt(u32, base[off..][0..4], .little);
+        if (mem.eql(u8, mem.sliceTo(base[str_off + name_off .. str_off + str_size], 0), ".text")) text_hdr = off;
+    }
+    try testing.expect(text_hdr != 0);
+
+    const bad_text_type = try a.dupe(u8, base);
+    defer a.free(bad_text_type);
+    mem.writeInt(u32, bad_text_type[text_hdr + 4 ..][0..4], elf.SHT_NOBITS, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_text_type));
+
+    const bad_text_flags = try a.dupe(u8, base);
+    defer a.free(bad_text_flags);
+    mem.writeInt(u64, bad_text_flags[text_hdr + 8 ..][0..8], elf.SHF_ALLOC, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_text_flags));
+
+    const bad_str_nul = try a.dupe(u8, base);
+    defer a.free(bad_str_nul);
+    @memset(bad_str_nul[str_off..][0..str_size], 'x');
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_str_nul));
+}
+
+test "Linux x86-64 ELF64 with cold-tail splitting runs both hot and split cold paths cleanly" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    // 0: cold helper (also serves as personality placeholder for `.eh_frame` verification)
+    var cb = try fixture.builder("cold_add", &.{.u64});
+    defer cb.deinit();
+    try cb.ret(try cb.add(try cb.param(0), try cb.constU64(40)));
+    var cold_fn = try cb.finish();
+    cold_fn.attrs.cold = true;
+    const cold_id = try m.addFunction(a, cold_fn);
+    m.personality = cold_id;
+
+    // 1: worker with hot fast path and cold slow path calling `cold_add` and rejoining
+    var wb = try fixture.builder("worker", &.{.u64});
+    defer wb.deinit();
+    const hot_done = try wb.createBlock();
+    const cold_slow = try wb.createBlock();
+    const x = try wb.param(0);
+    try wb.writeVar(0, 0, try wb.add(x, try wb.constU64(3)));
+    try wb.branch(try wb.cmp(.cmp_ult, x, try wb.constU64(10)), hot_done, cold_slow);
+    wb.switchToBlock(hot_done);
+    try wb.ret(try wb.readVar(0, hot_done));
+    wb.switchToBlock(cold_slow);
+    const slow_val = try wb.call(cold_id, .u64, &.{x});
+    try wb.writeVar(0, cold_slow, slow_val);
+    try wb.jump(hot_done);
+    const worker_id = try m.addFunction(a, try wb.finish());
+
+    // 2: main invokes worker(5) [hot -> 8] + worker(12) [cold tail -> 52] = 60
+    var mb = try fixture.builder("main", &.{});
+    defer mb.deinit();
+    const r1 = try mb.call(worker_id, .u64, &.{try mb.constU64(5)});
+    const r2 = try mb.call(worker_id, .u64, &.{try mb.constU64(12)});
+    try mb.ret(try mb.add(r1, r2));
+    const main_id = try m.addFunction(a, try mb.finish());
+    try ssa.validateModule(a, &m);
+
+    const names = [_][]const u8{ "cold_add", "worker", "main" };
+    var compiled_a = try x86_64.compileStoredWithLayout(alloc, &m, .native, .{}, null, true);
+    var compiled_b = try x86_64.compileStoredWithLayout(alloc, &m, .native, .{}, null, true);
+    compiled_a.names = &names;
+    compiled_b.names = &names;
+    try testing.expect(compiled_a.cold_code_offset > 0);
+    try testing.expect(compiled_a.cold_code_offset < compiled_a.code_len);
+
+    const exe_a = try elf64.emitExecutable(alloc, .{ .x86_64 = &compiled_a }, main_id);
+    const exe_b = try elf64.emitExecutable(alloc, .{ .x86_64 = &compiled_b }, main_id);
+    try testing.expectEqualSlices(u8, exe_a, exe_b);
+    try (try Reader.init(exe_a)).check(.x86_64);
+
+    if (here == .x86_64) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "split_prog",
+            .data = exe_a,
+            .flags = .{ .permissions = .executable_file },
+        });
+        const path = try std.fs.path.join(
+            alloc,
+            &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", alloc), "split_prog" },
+        );
+        const got = try std.process.run(alloc, testing.io, .{ .argv = &.{path} });
+        try exits.expect(alloc, path, &.{}, got.term, 60);
+        try testing.expectEqualStrings("", got.stdout);
+        try testing.expectEqualStrings("", got.stderr);
+    }
+}

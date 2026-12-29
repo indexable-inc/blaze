@@ -552,9 +552,11 @@ pub const Places = struct {
         return if (id == 0) null else self.results.items[id - 1];
     }
 
-    /// What was there when the crate was done stays: a walk of an edited function meets its declaration again.
+    /// What was there when the crate was done stays. A walk of an edited function meets its signature again. What
+    /// `Splice.next` does not match there, such as a block with items or a closure with an attribute, is a new
+    /// definition at a settled place.
     fn add(self: *Places, a: A, p: Place, comptime what: []const u8, x: anytype) !void {
-        if (self.settled.?.at(p)) |i| if (@field(self.settled.?, what ++ "s").get(i) != null) return error.SettledTwice;
+        if (self.settled.?.at(p)) |i| if (@field(self.settled.?, what ++ "s").get(i) != null) return error.NotSpliced;
         const e = try self.later.getOrPutValue(a, p, .{});
         @field(e.value_ptr, what) = x;
     }

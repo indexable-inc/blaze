@@ -68,7 +68,7 @@ static int common(const char *what, const char *path) {
         return pause();
     }
     // Each leaves its group and its session.
-    if (!strcmp(what, "swarm")) { for (int i = 0; i < 40; i++) if (!fork()) { setsid(); return pause(); } return pause(); }
+    if (!strcmp(what, "swarm")) { for (int i = 0; i < 80; i++) if (!fork()) { setsid(); return pause(); } return pause(); }
     if (!strcmp(what, "leave")) {
         struct stat made;
         // All of them end with the script, so it waits for the one that got away.

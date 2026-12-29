@@ -3629,6 +3629,18 @@ test "rust.flow an object lives as long as its traits ask" {
     });
 }
 
+test "rust.flow a static that cannot change is not borrowed to change it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let _=&mut A;}static A:u8=0;", 596 },
+        .{ "fn f(){let _=&raw mut A;}static A:u8=0;", 596 },
+        .{ "fn f(){let _=&raw mut A as *const u8;}static A:u8=0;", 596 },
+        .{ "fn f(){let _=&mut A.0;}static A:(u8,)=(0,);", 596 },
+        .{ "fn f(){let r=&raw mut A;}static mut A:u8=0;", 0 },
+        .{ "fn f(){let _=&raw const A as *const u8;}static A:u8=0;", 0 },
+        .{ "fn f()->&'static u8{&A}static A:u8=0;", 0 },
+    });
+}
+
 test "rust.flow the fields of two variants are never one place" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{

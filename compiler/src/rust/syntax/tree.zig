@@ -359,7 +359,7 @@ pub const Node = union(enum(u8)) {
     /// A lone identifier: a binding, or a constant or unit struct; names decide.
     pat_bind: struct { flags: BindingFlags, name: Token, sub: Index },
     pat_path: struct { path: Index },
-    /// `value` is a literal, a negated literal or a const block.
+    /// `value` is a literal, a negated literal or, only in the pattern of a type, a const block.
     pat_lit: struct { value: Index },
     /// Either end may be absent.
     pat_range: struct { start: Index, end: Index, kind: RangeKind },

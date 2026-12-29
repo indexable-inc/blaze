@@ -85,6 +85,7 @@ pub const Variants = struct {
         var clone = try f.clone(a);
         // The profile measured all calls to the generic body, not this variant.
         clone.profile_count = 0;
+        clone.profile_cold = false;
         errdefer clone.deinit(a);
         for (clone.insts.items(.op), clone.insts.items(.aux), 0..) |kind, param, j| {
             if (kind == .param and mask & (@as(u32, 1) << @intCast(param)) != 0) {

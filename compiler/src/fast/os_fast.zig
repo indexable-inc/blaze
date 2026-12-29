@@ -15,6 +15,8 @@ const mem = std.mem;
 const posix = std.posix;
 const unicode = std.unicode;
 pub extern "c" fn pthread_fchdir_np(fd: c_int) c_int;
+pub const PeerId = if (os == .windows) u32 else std.c.uid_t;
+pub extern "c" fn getpeereid(fd: c_int, euid: *PeerId, egid: *PeerId) c_int;
 /// For the test that holds the instruction for a square root against them.
 pub extern "c" fn sqrt(x: f64) f64;
 pub extern "c" fn sqrtf(x: f32) f32;

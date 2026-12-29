@@ -2,11 +2,13 @@
 const std = @import("std");
 const ssa = @import("../../ssa/mod.zig");
 const flow = @import("../flow.zig");
+const pass = @import("../pass.zig");
 const Random = std.Random;
 const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
+const enums = std.enums;
 
 test "flow branches on the comparison before widening its truth value" {
     const a = testing.allocator;
@@ -309,7 +311,7 @@ test "random slot programs keep their answers, and most lose the last check" {
         var arena = heap.ArenaAllocator.init(a);
         defer arena.deinit();
         // Two reads of a length are one value first.
-        _ = try @import("../pass.zig").optimizePass(.release, a, f, arena.allocator(), &.{}, false, null);
+        _ = try pass.optimizePass(.release, a, f, arena.allocator(), &.{}, false, null);
         _ = try flow.run(a, f, arena.allocator(), false);
         try ssa.validateFunc(a, f, null);
         for (0..f.blocks.items.len) |at| {
@@ -1154,6 +1156,1446 @@ test "a sum that is not one of its two values says that the other one is not zer
             var compares: usize = 0;
             for (f.insts.items(.op)) |op| compares += @intFromBool(op.isCompare());
             try t.expectEqual(@as(usize, if (asked == compared) 2 else 1), compares);
+        }
+    }
+}
+
+test "checked add and min bounds eliminate slice checks while wrapping add keeps them" {
+    const t = testing;
+    for ([_]enum { checked_const, checked_var, unchecked_wrap }{
+        .checked_const,
+        .checked_var,
+        .unchecked_wrap,
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "checked_slice", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const no_wrap = try b.createBlock();
+        const in_len = try b.createBlock();
+        const has_k = try b.createBlock();
+        const ok1 = try b.createBlock();
+        const ok2 = try b.createBlock();
+        const trap_blk = try b.createBlock();
+        const miss = try b.createBlock();
+        b.switchToBlock(entry);
+        const pos = try b.param(0);
+        // Slice length is at most `maxInt(i64)`.
+        const len = try b.lsr(try b.param(1), try b.constU64(1));
+        const k = if (case == .checked_var) try b.param(2) else try b.constU64(4);
+        const end = try b.add(pos, k);
+        if (case == .unchecked_wrap) {
+            try b.jump(no_wrap);
+        } else {
+            try b.branch(try b.cmp(.cmp_ult, end, pos), miss, no_wrap);
+        }
+        b.switchToBlock(no_wrap);
+        try b.branch(try b.cmp(.cmp_ule, end, len), in_len, miss);
+        b.switchToBlock(in_len);
+        if (case == .checked_var) {
+            try b.branch(try b.cmp(.cmp_ult, k, try b.constU64(2)), miss, has_k);
+        } else {
+            try b.jump(has_k);
+        }
+        b.switchToBlock(has_k);
+        try b.branch(try b.cmp(.cmp_ult, pos, len), ok1, trap_blk);
+        b.switchToBlock(ok1);
+        const pos1 = try b.add(pos, try b.constU64(1));
+        try b.branch(try b.cmp(.cmp_ult, pos1, len), ok2, trap_blk);
+        b.switchToBlock(ok2);
+        try b.ret(pos1);
+        b.switchToBlock(trap_blk);
+        try b.trap();
+        b.switchToBlock(miss);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(case == .unchecked_wrap, has_trap);
+    }
+}
+
+test "strided offset-guarded loop through min eliminates overflow and bounds checks only when bounded" {
+    const t = testing;
+    // `slice_bound`: `limit = min(n, len)` with `len <= maxInt(i64)` proves `i + 4` cannot wrap and `i + 3 < len`.
+    // `full_bound`: `limit` may be `u64::MAX`, so `i + 4` CAN wrap and its overflow trap must remain.
+    for ([_]bool{ true, false }) |slice_bound| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "strided", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const check_len = try b.createBlock();
+        const body = try b.createBlock();
+        const ok1 = try b.createBlock();
+        const ok2 = try b.createBlock();
+        const panic_blk = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const raw_len = try b.param(0);
+        const len = if (slice_bound) try b.lsr(raw_len, try b.constU64(1)) else raw_len;
+        const n = try b.param(1);
+        const limit = try b.select(.u64, try b.cmp(.cmp_ult, n, len), n, len);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        const next = try b.add(i, try b.constU64(4));
+        try b.branch(try b.cmp(.cmp_ult, next, i), panic_blk, check_len);
+        b.switchToBlock(check_len);
+        try b.branch(try b.cmp(.cmp_ule, next, limit), body, exit);
+        b.switchToBlock(body);
+        try b.branch(try b.cmp(.cmp_ult, i, len), ok1, panic_blk);
+        b.switchToBlock(ok1);
+        const idx3 = try b.add(i, try b.constU64(3));
+        try b.branch(try b.cmp(.cmp_ult, idx3, len), ok2, panic_blk);
+        b.switchToBlock(ok2);
+        try b.writeVar(0, ok2, next);
+        try b.writeVar(1, ok2, try b.add(acc, idx3));
+        try b.jump(head);
+        b.switchToBlock(panic_blk);
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        for (0..4) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(!slice_bound, has_trap);
+    }
+}
+
+test "remaining-space guarded refill loop proves pos <= len unless base or step is invalid" {
+    const t = testing;
+    const Case = enum { valid, bad_base, bad_step };
+    for (enums.values(Case)) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "refill", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const try_refill = try b.createBlock();
+        const check_rem = try b.createBlock();
+        const refill = try b.createBlock();
+        const join = try b.createBlock();
+        const panic_blk = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const len = try b.lsr(try b.param(0), try b.constU64(1));
+        const flag = try b.param(1);
+        const start = if (case == .bad_base) try b.param(2) else try b.constU64(0);
+        try b.writeVar(0, entry, start);
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const pos = try b.readVar(0, head);
+        const n = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, n, flag), try_refill, join);
+        b.switchToBlock(try_refill);
+        const rem = try b.sub(len, pos);
+        try b.branch(try b.cmp(.cmp_ult, len, pos), panic_blk, check_rem);
+        b.switchToBlock(check_rem);
+        try b.branch(try b.cmp(.cmp_ult, rem, try b.constU64(4)), exit, refill);
+        b.switchToBlock(refill);
+        const step: u64 = if (case == .bad_step) 5 else 4;
+        try b.writeVar(0, refill, try b.add(pos, try b.constU64(step)));
+        try b.jump(join);
+        b.switchToBlock(join);
+        const next_pos = try b.readVar(0, join);
+        try b.writeVar(0, join, next_pos);
+        try b.writeVar(1, join, try b.add(n, try b.constU64(1)));
+        try b.branch(try b.cmp(.cmp_ult, n, try b.constU64(10)), head, exit);
+        b.switchToBlock(panic_blk);
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(pos);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        for (0..4) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(case != .valid, has_trap);
+    }
+}
+
+test "downward strided loop proves rem <= len and index bounds unless step exceeds guard" {
+    const t = testing;
+    for ([_]u64{ 4, 5 }) |step| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "countdown", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const ok1 = try b.createBlock();
+        const ok2 = try b.createBlock();
+        const panic_blk = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const len = try b.lsr(try b.param(0), try b.constU64(1));
+        try b.writeVar(0, entry, len);
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const rem = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, rem, try b.constU64(4)), exit, body);
+        b.switchToBlock(body);
+        const i = try b.sub(len, rem);
+        try b.branch(try b.cmp(.cmp_ult, len, rem), panic_blk, ok1);
+        b.switchToBlock(ok1);
+        const idx3 = try b.add(i, try b.constU64(3));
+        try b.branch(try b.cmp(.cmp_ult, idx3, len), ok2, panic_blk);
+        b.switchToBlock(ok2);
+        try b.writeVar(0, ok2, try b.sub(rem, try b.constU64(step)));
+        try b.writeVar(1, ok2, try b.add(acc, idx3));
+        try b.jump(head);
+        b.switchToBlock(panic_blk);
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        for (0..4) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const has_trap = mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null;
+        try t.expectEqual(step == 5, has_trap);
+    }
+}
+
+test "adds_c, subs_b, transitive signed orders, and lsr equality narrow ranges soundly" {
+    const t = testing;
+    // 1. `subs_b` false edge proves `b <= a`; `lsr(x, 5) == 0` proves `x < 32`.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "subs_lsr", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const ok_sub = try b.createBlock();
+        const ok_shift = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.branch(try b.subsB(x, y), out, ok_sub);
+        b.switchToBlock(ok_sub);
+        const sh = try b.lsr(y, try b.constU64(5));
+        try b.branch(try b.cmp(.cmp_eq, sh, try b.constU64(0)), ok_shift, out);
+        b.switchToBlock(ok_shift);
+        const c1 = try b.cmp(.cmp_ule, y, x);
+        const c2 = try b.cmp(.cmp_ult, y, try b.constU64(32));
+        try b.ret(try b.bitAnd(try b.reinterpret(c1, .u64), try b.reinterpret(c2, .u64)));
+        b.switchToBlock(out);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        for (0..3) |_| if (!try flow.run(a, &f, a, false)) break;
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(ok_shift).lhs;
+        try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[ret_val]);
+        try t.expectEqual(@as(u64, 1), f.constValueAt(ret_val));
+    }
+    // 1b. `x >> 1 == 0` leaves bit 0 unconstrained: `x < 2` folds to 1, while `x == 1` MUST stay undecided.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "lsr_lowbit", &.{.u64}, .i1);
+        const entry = try b.createBlock();
+        const ok = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(try b.cmp(.cmp_eq, try b.lsr(x, try b.constU64(1)), try b.constU64(0)), ok, out);
+        b.switchToBlock(ok);
+        try b.ret(try b.cmp(.cmp_eq, x, try b.constU64(1)));
+        b.switchToBlock(out);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(ok).lhs;
+        try t.expect(f.insts.items(.op)[ret_val] != .const_u64);
+    }
+    // 1c. `(x +% 3) < x` proves `x >= maxInt(u64) - 2`, while `x < (x +% 3)` MUST keep `x == 5` reachable.
+    for ([_]bool{ true, false }) |wrapped| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "wrap_dir", &.{.u64}, .i1);
+        const entry = try b.createBlock();
+        const taken = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const sum = try b.add(x, try b.constU64(3));
+        const cmp = if (wrapped) try b.cmp(.cmp_ult, sum, x) else try b.cmp(.cmp_ult, x, sum);
+        try b.branch(cmp, taken, out);
+        b.switchToBlock(taken);
+        try b.ret(try b.cmp(.cmp_eq, x, try b.constU64(5)));
+        b.switchToBlock(out);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(taken).lhs;
+        try t.expectEqual(wrapped, f.insts.items(.op)[ret_val] == .const_u64);
+        if (wrapped) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+    // 2. Transitive signed order `a < b && b <= c => a < c`, while reversed `c < a` is false and `a <= b` with `b <= c`
+    // does NOT imply `a < c`.
+    for ([_]bool{ true, false }) |strict_first| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "signed_trans", &.{ .u64, .u64, .u64 }, .i1);
+        const entry = try b.createBlock();
+        const mid = try b.createBlock();
+        const both = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const z = try b.param(2);
+        try b.branch(try b.cmp(if (strict_first) .cmp_lt else .cmp_le, x, y), mid, out);
+        b.switchToBlock(mid);
+        try b.branch(try b.cmp(.cmp_le, y, z), both, out);
+        b.switchToBlock(both);
+        try b.ret(try b.cmp(.cmp_lt, x, z));
+        b.switchToBlock(out);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(both).lhs;
+        try t.expectEqual(strict_first, f.insts.items(.op)[ret_val] == .const_u64);
+        if (strict_first) try t.expectEqual(@as(u64, 1), f.constValueAt(ret_val));
+    }
+}
+
+test "jump threading resolves a join branch whose comparison was computed in a dominating block" {
+    const t = testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "dom_thread", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const small = try b.createBlock();
+    const other = try b.createBlock();
+    const join = try b.createBlock();
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    // Computed in `entry`, BEFORE the join block `join` branches on it.
+    const wide_check = try b.cmp(.cmp_ult, x, try b.constU64(256));
+    try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(128)), small, other);
+    b.switchToBlock(small);
+    try b.writeVar(0, small, try b.add(x, y));
+    try b.jump(join);
+    b.switchToBlock(other);
+    try b.writeVar(0, other, try b.sub(x, y));
+    try b.jump(join);
+    b.switchToBlock(join);
+    const v = try b.readVar(0, join);
+    try b.branch(wide_check, yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.add(v, try b.constU64(1)));
+    b.switchToBlock(no);
+    try b.ret(try b.add(v, try b.constU64(2)));
+    for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try flow.run(a, &f, a, false));
+    try ssa.validateFunc(a, &f, null);
+    // `small` threads directly to `yes`, leaving `join` with only `other` as predecessor.
+    var saw_phi = false;
+    for (f.insts.items(.op)) |op| {
+        if (op == .phi) {
+            saw_phi = true;
+        }
+    }
+    // `yes` gets a phi from `small` and `join`, while `small -> join` is gone so only 2 branches remain.
+    try t.expect(saw_phi);
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+}
+
+test "flow proves narrow signed add/sub overflow dead after sign-extended bound and keeps unsafe cases" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]struct { is_sub: bool, bit_mask: bool, safe: bool }{
+        .{ .is_sub = false, .bit_mask = false, .safe = true },
+        .{ .is_sub = false, .bit_mask = true, .safe = true },
+        .{ .is_sub = true, .bit_mask = false, .safe = true },
+        .{ .is_sub = false, .bit_mask = false, .safe = false },
+        .{ .is_sub = true, .bit_mask = false, .safe = false },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "narrow_ovf", &.{.u64}, .i1);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.bitAnd(try b.param(0), try b.constU64(0xffff_ffff));
+        const sext = try b.asr(try b.shl(x, try b.constU64(32)), try b.constU64(32));
+        // Safe add: `sext < 6` (`[-2^31, 5]`, +1 fits). Unsafe add: `sext >= 0` (`[0, 2^31-1]`, +1 can wrap).
+        // Safe sub: `-6 < sext` (`[-5, 2^31-1]`, -1 fits). Unsafe sub: `sext < 6` (`i32::MIN - 1` wraps).
+        const cond = if (!case.is_sub and case.safe)
+            try b.cmp(.cmp_le, try b.constU64(6), sext)
+        else if (case.is_sub and case.safe)
+            try b.cmp(.cmp_le, sext, try b.constU64(@bitCast(@as(i64, -6))))
+        else if (!case.is_sub)
+            try b.cmp(.cmp_lt, sext, try b.constU64(0))
+        else
+            try b.cmp(.cmp_le, try b.constU64(6), sext);
+        try b.branch(cond, exit, body);
+        b.switchToBlock(body);
+        const one = try b.constU64(1);
+        const raw = if (case.is_sub) try b.sub(x, one) else try b.add(x, one);
+        const v = try b.bitAnd(raw, try b.constU64(0xffff_ffff));
+        const both = try b.bitAnd(try b.bitXor(x, v), try b.bitXor(one, if (case.is_sub) x else v));
+        const ovf = if (case.bit_mask)
+            try b.cmp(.cmp_ne, try b.bitAnd(both, try b.constU64(0x8000_0000)), try b.constU64(0))
+        else
+            try b.cmp(.cmp_ule, try b.constU64(0x8000_0000), both);
+        try b.ret(ovf);
+        b.switchToBlock(exit);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(body).lhs;
+        try t.expectEqual(case.safe, f.insts.items(.op)[ret_val] == .const_u64);
+        if (case.safe) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+}
+
+test "flow proves umulh zero from transitive order upper bounds" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]bool{ true, false }) |safe| {
+        var b = try ssa.SsaBuilder.init(a, "mul_bound", &.{ .u64, .u64, .u64 }, .i1);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const check_n = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const idx = try b.param(0);
+        const n = try b.param(1);
+        const stride = try b.param(2);
+        const cap = try b.constU64(if (safe) 1_000_000 else (@as(u64, 1) << 40));
+        try b.branch(try b.cmp(.cmp_ule, n, cap), check_n, exit);
+        b.switchToBlock(check_n);
+        try b.branch(try b.cmp(.cmp_ult, idx, n), body, exit);
+        b.switchToBlock(body);
+        const s = try b.bitAnd(stride, try b.constU64(if (safe) 0xffff else 0xffff_ffff));
+        const hi = try b.umulh(idx, s);
+        const ovf = try b.cmp(.cmp_ne, hi, try b.constU64(0));
+        try b.ret(ovf);
+        b.switchToBlock(exit);
+        try b.ret(try b.constTyped(.i1, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        const ret_val = f.terminator(body).lhs;
+        try t.expectEqual(safe, f.insts.items(.op)[ret_val] == .const_u64);
+        if (safe) try t.expectEqual(@as(u64, 0), f.constValueAt(ret_val));
+    }
+}
+
+test "flow eliminates lockstep loop phis at constant wrapping offset and keeps diverging phis" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { direct_lag, parallel_stride, mismatched_backedge };
+    for (enums.values(Mode)) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "lockstep", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const start = try b.param(0);
+        const n = try b.param(1);
+        const init_p = switch (mode) {
+            .direct_lag, .mismatched_backedge => try b.sub(start, try b.constU64(8)),
+            .parallel_stride => try b.add(start, try b.constU64(16)),
+        };
+        try b.writeVar(0, entry, start);
+        try b.writeVar(1, entry, init_p);
+        try b.writeVar(2, entry, try b.constU64(0));
+        try b.writeVar(3, entry, n);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const q = try b.readVar(0, head);
+        const p = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        const rem = try b.readVar(3, head);
+        try b.branch(try b.cmp(.cmp_ne, rem, try b.constU64(0)), body, exit);
+
+        b.switchToBlock(body);
+        const next_q = try b.add(q, try b.constU64(8));
+        const next_p = switch (mode) {
+            .direct_lag => q,
+            .parallel_stride => try b.add(p, try b.constU64(8)),
+            .mismatched_backedge => try b.add(p, try b.constU64(16)),
+        };
+        try b.writeVar(0, body, next_q);
+        try b.writeVar(1, body, next_p);
+        try b.writeVar(2, body, try b.add(acc, try b.add(p, q)));
+        try b.writeVar(3, body, try b.sub(rem, try b.constU64(1)));
+        try b.jump(head);
+
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        var scratch = heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const phis_before = mem.countScalar(ssa.Op, f.insts.items(.op), .phi);
+        _ = try flow.run(a, f, scratch.allocator(), true);
+        try ssa.validateFunc(a, f, null);
+        _ = try pass.optimizePass(.dev, a, f, scratch.allocator(), &.{}, false, null);
+        try ssa.validateFunc(a, f, null);
+        const phis_after = mem.countScalar(ssa.Op, f.insts.items(.op), .phi);
+        try t.expectEqual(
+            if (mode == .mismatched_backedge) phis_before else phis_before - 1,
+            phis_after,
+        );
+
+        for ([_][2]u64{ .{ 0, 0 }, .{ 100, 5 }, .{ math.maxInt(u64) - 4, 4 } }) |args| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const want = try (try vm.call(orig_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } })).bits();
+            const got = try (try vm.call(opt_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } })).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+
+    // Negative control: a narrowed `.u16` reinterpret on the initial value must NOT be treated as transparent.
+    {
+        var b = try ssa.SsaBuilder.init(a, "lockstep_u16_narrow", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const start = try b.param(0);
+        const n = try b.param(1);
+        const narrow = try b.reinterpret(start, .u16);
+        try b.writeVar(0, entry, start);
+        try b.writeVar(1, entry, try b.add(narrow, try b.constU64(1)));
+        try b.writeVar(2, entry, try b.constU64(0));
+        try b.writeVar(3, entry, n);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const q = try b.readVar(0, head);
+        const p = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        const rem = try b.readVar(3, head);
+        try b.branch(try b.cmp(.cmp_ne, rem, try b.constU64(0)), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(0, body, try b.add(q, try b.constU64(8)));
+        try b.writeVar(1, body, try b.add(p, try b.constU64(8)));
+        try b.writeVar(2, body, try b.add(acc, try b.add(p, q)));
+        try b.writeVar(3, body, try b.sub(rem, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        var scratch = heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const phis_before = mem.countScalar(ssa.Op, f.insts.items(.op), .phi);
+        _ = try flow.run(a, &f, scratch.allocator(), true);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(phis_before, mem.countScalar(ssa.Op, f.insts.items(.op), .phi));
+    }
+}
+
+test "affine offset bounds eliminate slice checks when non-wrapping and preserve wrap-around" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum {
+        bounded_p,
+        adds_c_guard,
+        sub_rem_guard,
+        reassoc_offset_guarded,
+        hoisted_sub_bound,
+        sat_sub_strict,
+        unconstrained_wrap,
+        reassoc_wrap_p,
+        sat_sub_non_strict,
+    };
+    for (enums.values(Mode)) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "affine_bounds", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const guard2 = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const len = try b.param(1);
+        const c1 = try b.constU64(1);
+        const c2 = try b.constU64(2);
+        const c3 = try b.constU64(3);
+        const c4 = try b.constU64(4);
+        const zero = try b.constU64(0);
+        // Hoist `len - 3` in entry before any `len >= 3` guard to test hoisted subtraction / saturating_sub.
+        const len_m3 = try b.sub(len, c3);
+        const sat_m3 = try b.select(.u64, try b.cmp(.cmp_ule, c3, len), len_m3, zero);
+        const p1_e = try b.add(p, c1);
+        const p3_e = try b.add(c3, p); // commutative constant on lhs
+        const p4_e = try b.add(p, c4);
+
+        switch (mode) {
+            .bounded_p => {
+                // `p <= maxInt(i64)` proves `p + 3` cannot wrap.
+                try b.branch(try b.cmp(.cmp_ule, p, try b.constU64(math.maxInt(i64))), guard2, exit);
+                b.switchToBlock(guard2);
+                try b.branch(try b.cmp(.cmp_ule, p3_e, len), body, exit);
+            },
+            .adds_c_guard => {
+                // Unconstrained `p` and `len`, guarded by `adds_c(p, 3) == 0`.
+                try b.branch(try b.addsC(p, c3), exit, guard2);
+                b.switchToBlock(guard2);
+                try b.branch(try b.cmp(.cmp_ule, p3_e, len), body, exit);
+            },
+            .sub_rem_guard => {
+                try b.branch(try b.cmp(.cmp_ule, p, len), guard2, exit);
+                b.switchToBlock(guard2);
+                const rem = try b.sub(len, p);
+                try b.branch(try b.cmp(.cmp_ule, c3, rem), body, exit);
+            },
+            .reassoc_offset_guarded => {
+                // `p < len` proves `p <= full - 1` (`p + 1` cannot wrap); `p + 1 <= p + 4` then proves `p <= full - 4`.
+                try b.branch(try b.cmp(.cmp_ult, p, len), guard2, exit);
+                b.switchToBlock(guard2);
+                const ok_ovf = try b.cmp(.cmp_ule, p1_e, p4_e);
+                const ok_len = try b.cmp(.cmp_ule, p4_e, len);
+                try b.branch(try b.bitAnd(ok_ovf, ok_len), body, exit);
+            },
+            .hoisted_sub_bound => {
+                try b.branch(try b.cmp(.cmp_ule, c3, len), guard2, exit);
+                b.switchToBlock(guard2);
+                try b.branch(try b.cmp(.cmp_ule, p, len_m3), body, exit);
+            },
+            .sat_sub_strict => {
+                try b.branch(try b.cmp(.cmp_ult, p, sat_m3), body, exit);
+                b.switchToBlock(guard2);
+                try b.ret(zero);
+            },
+            .unconstrained_wrap => {
+                // Unconstrained `p` with wrapping `p +% 3 <= len`: MUST NOT fold `p < len` or `p + 1 < len`.
+                try b.branch(try b.cmp(.cmp_ule, p3_e, len), body, exit);
+                b.switchToBlock(guard2);
+                try b.ret(zero);
+            },
+            .reassoc_wrap_p => {
+                // `p +% 1 <= p +% 4 <= len` WITHOUT `p + 1` non-wrapping: when `p == full`, `0 <= 3 <= 10`, `p >= 10`.
+                const ok_ovf = try b.cmp(.cmp_ule, p1_e, p4_e);
+                const ok_len = try b.cmp(.cmp_ule, p4_e, len);
+                try b.branch(try b.bitAnd(ok_ovf, ok_len), body, exit);
+                b.switchToBlock(guard2);
+                try b.ret(zero);
+            },
+            .sat_sub_non_strict => {
+                // `p <= len.saturating_sub(3)`: when `p == 0, len == 0`, `0 <= 0` holds yet `p < len` is false!
+                try b.branch(try b.cmp(.cmp_ule, p, sat_m3), body, exit);
+                b.switchToBlock(guard2);
+                try b.ret(zero);
+            },
+        }
+
+        b.switchToBlock(body);
+        const chk0 = try b.cmp(.cmp_ult, p, len);
+        const chk1 = try b.cmp(.cmp_ult, try b.add(p, c1), len);
+        const chk2 = try b.cmp(.cmp_ult, try b.add(p, c2), len);
+        const sum = try b.add(try b.add(chk0, chk1), chk2);
+        try b.ret(sum);
+        b.switchToBlock(exit);
+        try b.ret(zero);
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        for (0..2) |_| _ = try flow.run(a, f, a, false);
+        try ssa.validateFunc(a, f, null);
+
+        const body_ret = f.terminator(body).lhs;
+        const folded_to_3 = f.insts.items(.op)[body_ret] == .const_u64 and f.constValueAt(body_ret) == 3;
+        const should_fold = switch (mode) {
+            .bounded_p,
+            .adds_c_guard,
+            .sub_rem_guard,
+            .reassoc_offset_guarded,
+            .hoisted_sub_bound,
+            .sat_sub_strict,
+            => true,
+            .unconstrained_wrap, .reassoc_wrap_p, .sat_sub_non_strict => false,
+        };
+        try t.expectEqual(should_fold, folded_to_3);
+
+        // Verify semantic equivalence across boundary and wrap-around inputs.
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_][2]u64{
+            .{ 0, 0 },
+            .{ 0, 2 },
+            .{ 0, 3 },
+            .{ 0, 4 },
+            .{ 5, 10 },
+            .{ math.maxInt(u64) - 3, 10 },
+            .{ math.maxInt(u64) - 2, 10 },
+            .{ math.maxInt(u64) - 1, 10 },
+            .{ math.maxInt(u64), 10 },
+            .{ math.maxInt(u64) - 4, math.maxInt(u64) },
+        }) |args| {
+            const want = (try vm.call(orig_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } })).bits();
+            const got = (try vm.call(opt_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } })).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "affine variable offset bounds cancel common addend and strict room only when non-wrapping" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { add_cancel_safe, add_cancel_wrap, sub_room_strict };
+    for (enums.values(Mode)) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "var_offset", &.{ .u64, .u64, .u64, .u64 }, .i1);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const g1 = try b.createBlock();
+        const g2 = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const k = try b.param(2);
+        const len = try b.param(3);
+
+        switch (mode) {
+            .add_cancel_safe => {
+                // `adds_c(p, n) == 0`, `p + n <= len`, `k < n` => `p + k < len`.
+                const end = try b.add(p, n);
+                try b.branch(try b.addsC(p, n), exit, g1);
+                b.switchToBlock(g1);
+                try b.branch(try b.cmp(.cmp_ule, end, len), g2, exit);
+                b.switchToBlock(g2);
+                try b.branch(try b.cmp(.cmp_ult, k, n), body, exit);
+            },
+            .add_cancel_wrap => {
+                // Wrapping `p +% n <= len` and `k < n` WITHOUT no-wrap proof: MUST NOT fold `p + k < len`.
+                const end = try b.add(p, n);
+                try b.branch(try b.cmp(.cmp_ule, end, len), g1, exit);
+                b.switchToBlock(g1);
+                try b.branch(try b.cmp(.cmp_ult, k, n), body, exit);
+                b.switchToBlock(g2);
+                try b.ret(try b.constTyped(.i1, 0));
+            },
+            .sub_room_strict => {
+                // `p <= len`, `n <= len - p`, `k < n` => `p + k < len`.
+                try b.branch(try b.cmp(.cmp_ule, p, len), g1, exit);
+                b.switchToBlock(g1);
+                const rem = try b.sub(len, p);
+                try b.branch(try b.cmp(.cmp_ule, n, rem), g2, exit);
+                b.switchToBlock(g2);
+                try b.branch(try b.cmp(.cmp_ult, k, n), body, exit);
+            },
+        }
+
+        b.switchToBlock(body);
+        try b.ret(try b.cmp(.cmp_ult, try b.add(p, k), len));
+        b.switchToBlock(exit);
+        try b.ret(try b.constTyped(.i1, 0));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try flow.run(a, f, a, false);
+        try ssa.validateFunc(a, f, null);
+
+        const body_ret = f.terminator(body).lhs;
+        const folded_true = f.insts.items(.op)[body_ret] == .const_u64 and f.constValueAt(body_ret) == 1;
+        try t.expectEqual(mode != .add_cancel_wrap, folded_true);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_][4]u64{
+            .{ 0, 4, 2, 10 },
+            .{ 5, 5, 4, 10 },
+            .{ math.maxInt(u64) - 1, 3, 1, 10 },
+            .{ math.maxInt(u64) - 2, 4, 2, 10 },
+        }) |args| {
+            const want = (try vm.call(
+                orig_id,
+                &.{ .{ .word = args[0] }, .{ .word = args[1] }, .{ .word = args[2] }, .{ .word = args[3] } },
+            )).bits();
+            const got = (try vm.call(
+                opt_id,
+                &.{ .{ .word = args[0] }, .{ .word = args[1] }, .{ .word = args[2] }, .{ .word = args[3] } },
+            )).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "facts keeps slice element upper bound when constants precede params in entry block" {
+    const t = testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "hoisted_const_param", &.{ .ptr, .u64, .u64 }, .i1);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    // Emit a constant before `.param` in block 0, matching post-hoist SSA layout.
+    const c3 = try b.constU64(3);
+    _ = try b.param(0);
+    const len = try b.param(1);
+    const p = try b.param(2);
+    try b.branch(try b.cmp(.cmp_ult, p, len), body, exit);
+    b.switchToBlock(body);
+    try b.ret(try b.addsC(p, c3));
+    b.switchToBlock(exit);
+    try b.ret(try b.constTyped(.i1, 0));
+
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[f.blocks.items[0].inst_start + 1]);
+    // Mark `param 0` as a counted 1-byte slice borrow so `len` (`param 1`) is bounded by `maxInt(i64)`.
+    var marked = false;
+    for (0..f.insts.len) |i| {
+        if (f.insts.items(.op)[i] == .param and f.insts.items(.aux)[i] == 0) {
+            f.insts.items(.rhs)[i] = @bitCast(ssa.Borrow{ .input = 0, .bytes = 1, .counted = true, .alignment = 1 });
+            marked = true;
+            break;
+        }
+    }
+    try t.expect(marked);
+    _ = try flow.run(a, &f, a, false);
+    try ssa.validateFunc(a, &f, null);
+    const body_ret = f.terminator(body).lhs;
+    try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[body_ret]);
+    try t.expectEqual(@as(u64, 0), f.constValueAt(body_ret));
+}
+
+fn buildSwarPopcnt32(b: *ssa.SsaBuilder, x: ssa.ValueId) !ssa.ValueId {
+    const sub = try b.sub(x, try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555)));
+    const pairs = try b.add(
+        try b.bitAnd(sub, try b.constU64(0x3333_3333)),
+        try b.bitAnd(try b.lsr(sub, try b.constU64(2)), try b.constU64(0x3333_3333)),
+    );
+    const sum = try b.bitAnd(
+        try b.add(pairs, try b.lsr(pairs, try b.constU64(4))),
+        try b.constU64(0x0f0f_0f0f),
+    );
+    const prod = try b.bitAnd(try b.mul(sum, try b.constU64(0x0101_0101)), try b.constU64(0xffff_ffff));
+    return b.lsr(prod, try b.constU64(24));
+}
+
+test "vmask_u8x16 shrinking loop preserves 16-bit range and elides u16 mask and ctz sentinel" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { blsr, shr1, widening_or };
+    for ([_]Mode{ .blsr, .shr1, .widening_or }) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "mask_iter", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const m0 = try b.v128(.vmask_u8x16, v, ssa.NONE);
+        try b.writeVar(0, entry, m0);
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const mask = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        const low16 = try b.bitAnd(mask, try b.constU64(0xffff));
+        try b.branch(try b.cmp(.cmp_ne, low16, try b.constU64(0)), body, exit);
+        b.switchToBlock(body);
+        const stopped = try b.bitOr(low16, try b.constU64(0x10000));
+        const low_ones = try b.bitAnd(
+            try b.bitXor(stopped, try b.constU64(math.maxInt(u64))),
+            try b.sub(stopped, try b.constU64(1)),
+        );
+        const tz = try buildSwarPopcnt32(&b, low_ones);
+        const step_acc = if (mode == .widening_or)
+            try b.add(try b.add(tz, try b.constU64(1)), try b.lsr(mask, try b.constU64(16)))
+        else
+            try b.add(tz, try b.constU64(1));
+        try b.writeVar(1, body, try b.add(acc, step_acc));
+        const next_mask = switch (mode) {
+            .blsr => try b.bitAnd(mask, try b.sub(mask, try b.constU64(1))),
+            .shr1 => try b.lsr(mask, try b.constU64(1)),
+            .widening_or => try b.bitOr(
+                try b.bitAnd(low16, try b.sub(low16, try b.constU64(1))),
+                try b.constU64(0x10000),
+            ),
+        };
+        try b.writeVar(0, body, next_mask);
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        var has_mask16 = false;
+        var has_or_10000 = false;
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == .bit_and) {
+                for ([_]ssa.ValueId{ f.insts.items(.lhs)[i], f.insts.items(.rhs)[i] }) |side| {
+                    if (f.insts.items(.op)[side] == .const_u64 and f.constValueAt(side) == 0xffff) has_mask16 = true;
+                }
+            } else if (op == .bit_or) {
+                for ([_]ssa.ValueId{ f.insts.items(.lhs)[i], f.insts.items(.rhs)[i] }) |side| {
+                    if (f.insts.items(.op)[side] == .const_u64 and f.constValueAt(side) == 0x10000) has_or_10000 = true;
+                }
+            }
+        }
+        if (mode == .widening_or) {
+            // Backedge sets bit 16 and the body observes `mask >> 16`: header `& 0xffff` MUST stay.
+            try t.expect(has_mask16);
+        } else {
+            try t.expect(!has_mask16);
+            try t.expect(!has_or_10000);
+        }
+
+        // Differential check against the interpreter across edge-case byte patterns.
+        const patterns = [_][16]u8{
+            .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            .{ 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff },
+            .{ 0x80, 0, 0x80, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0x80 },
+            .{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
+        };
+        for (patterns) |bytes| {
+            var vm0 = ssa.Interp.init(a, &m, .{});
+            var vm1 = ssa.Interp.init(a, &m, .{});
+            const s0 = try vm0.allocate(16, 16);
+            const s1 = try vm1.allocate(16, 16);
+            for (bytes, 0..) |byte, k| {
+                try vm0.store(.{ .slot = s0 }, @intCast(k), 1, .{ .word = byte });
+                try vm1.store(.{ .slot = s1 }, @intCast(k), 1, .{ .word = byte });
+            }
+            const want = try (try vm0.call(orig_id, &.{.{ .slot = s0 }})).bits();
+            const got = try (try vm1.call(opt_id, &.{.{ .slot = s1 }})).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "trailing_zeros sentinel elides when nonzero and below sentinel, and stays on zero or high-bit controls" {
+    const t = testing;
+    const a = t.allocator;
+    const Case = struct {
+        mask: u64,
+        sentinel: u64,
+        guard_nonzero: bool,
+        form: enum { u64_swar, u32_swar, u32_xor_raw },
+        expect_elided: bool,
+    };
+    const cases = [_]Case{
+        // Positive: u8 and u16 nonzero guarded, both 64-bit and 32-bit `~s & (s - 1)` forms.
+        .{ .mask = 0xff, .sentinel = 0x100, .guard_nonzero = true, .form = .u64_swar, .expect_elided = true },
+        .{ .mask = 0xffff, .sentinel = 0x10000, .guard_nonzero = true, .form = .u64_swar, .expect_elided = true },
+        .{ .mask = 0xffff, .sentinel = 0x10000, .guard_nonzero = true, .form = .u32_swar, .expect_elided = true },
+        // Negative control 1: input can be 0 (`umin == 0`) -> sentinel MUST stay so ctz(0) == 16, not 32/64.
+        .{ .mask = 0xffff, .sentinel = 0x10000, .guard_nonzero = false, .form = .u64_swar, .expect_elided = false },
+        // Negative control 2: input can have bit 17 set (`0x20000 >= 0x10000`) -> sentinel MUST stay so ctz == 16, not 17.
+        .{ .mask = 0x3ffff, .sentinel = 0x10000, .guard_nonzero = true, .form = .u64_swar, .expect_elided = false },
+        // Negative control 3: 32-bit xor mask with sentinel above u32 and full-word result -> bit 32 differs, MUST
+        // stay.
+        .{ .mask = 0xffff, .sentinel = 1 << 32, .guard_nonzero = true, .form = .u32_xor_raw, .expect_elided = false },
+    };
+    for (cases) |c| {
+        var b = try ssa.SsaBuilder.init(a, "ctz_sentinel", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const body = try b.createBlock();
+        const zero_blk = try b.createBlock();
+        b.switchToBlock(entry);
+        const v = try b.bitAnd(try b.param(0), try b.constU64(c.mask));
+        if (c.guard_nonzero) {
+            try b.branch(try b.cmp(.cmp_ne, v, try b.constU64(0)), body, zero_blk);
+        } else {
+            try b.jump(body);
+        }
+        b.switchToBlock(body);
+        const stopped = try b.bitOr(v, try b.constU64(c.sentinel));
+        switch (c.form) {
+            .u64_swar => {
+                const low_ones = try b.bitAnd(
+                    try b.bitXor(stopped, try b.constU64(math.maxInt(u64))),
+                    try b.sub(stopped, try b.constU64(1)),
+                );
+                try b.ret(try buildSwarPopcnt32(&b, low_ones));
+            },
+            .u32_swar => {
+                const inv = try b.bitXor(stopped, try b.constU64(math.maxInt(u32)));
+                const dec = try b.bitAnd(
+                    try b.add(stopped, try b.constU64(math.maxInt(u32))),
+                    try b.constU64(math.maxInt(u32)),
+                );
+                try b.ret(try buildSwarPopcnt32(&b, try b.bitAnd(inv, dec)));
+            },
+            .u32_xor_raw => {
+                const inv = try b.bitXor(stopped, try b.constU64(math.maxInt(u32)));
+                try b.ret(try b.bitAnd(inv, try b.sub(stopped, try b.constU64(1))));
+            },
+        }
+        b.switchToBlock(zero_blk);
+        try b.ret(try b.constU64(99));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        const has_or = mem.countScalar(ssa.Op, f.insts.items(.op), .bit_or) != 0;
+        try t.expectEqual(!c.expect_elided, has_or);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_]u64{ 0, 1, 2, 0x80, 0x100, 0x8000, 0x10000, 0x20000, 0x20001, 0x3ffff }) |x| {
+            const want = try (try vm.call(orig_id, &.{.{ .word = x }})).bits();
+            const got = try (try vm.call(opt_id, &.{.{ .word = x }})).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "coupled IV monotonicity kills underflow check only when non-wrapping is proved" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { symbolic_cap, range_half, unchecked_wrap, wrapping_sub };
+    for ([_]Mode{ .symbolic_cap, .range_half, .unchecked_wrap, .wrapping_sub }) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "coupled_mono", &.{ .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const ok_blk = try b.createBlock();
+        const panic = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const cap0 = try b.param(0);
+        const raw_len0 = try b.param(1);
+        const raw_n = try b.param(2);
+        const off = try b.param(3);
+        const half_max = try b.constU64(math.maxInt(i64));
+        const len0 = if (mode == .range_half) try b.bitAnd(raw_len0, half_max) else raw_len0;
+        const n = if (mode == .range_half) try b.bitAnd(raw_n, half_max) else raw_n;
+        const off_ok = try b.cmp(.cmp_ule, off, len0);
+        const guard_cond = switch (mode) {
+            .symbolic_cap => blk: {
+                const rem = try b.sub(cap0, len0);
+                const no_uf = try b.cmp(.cmp_ule, len0, cap0);
+                const room = try b.cmp(.cmp_ule, n, rem);
+                break :blk try b.bitAnd(off_ok, try b.bitAnd(no_uf, room));
+            },
+            .wrapping_sub => blk: {
+                const rem = try b.sub(cap0, len0);
+                break :blk try b.bitAnd(off_ok, try b.cmp(.cmp_ule, n, rem));
+            },
+            .range_half, .unchecked_wrap => off_ok,
+        };
+        try b.branch(guard_cond, pre, exit);
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, try b.constU64(0));
+        try b.writeVar(1, pre, len0);
+        try b.writeVar(2, pre, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const len = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const underflow = try b.cmp(.cmp_ult, len, off);
+        try b.branch(underflow, panic, ok_blk);
+        b.switchToBlock(ok_blk);
+        const idx = try b.sub(len, off);
+        try b.writeVar(2, ok_blk, try b.add(acc, idx));
+        try b.writeVar(1, ok_blk, try b.add(len, try b.constU64(1)));
+        try b.writeVar(0, ok_blk, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(panic);
+        try b.ret(try b.constU64(0xbad));
+        b.switchToBlock(exit);
+        try b.ret(try b.constU64(1));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try flow.run(a, f, a, false);
+        try ssa.validateFunc(a, f, null);
+
+        var has_bad = false;
+        for (f.insts.items(.op), 0..) |op, idx_i| {
+            if (op == .const_u64 and f.constValueAt(idx_i) == 0xbad) has_bad = true;
+        }
+        const expect_eliminated = mode == .symbolic_cap or mode == .range_half;
+        try t.expectEqual(!expect_eliminated, has_bad);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        const vectors = [_][4]u64{
+            .{ 16, 4, 0, 4 },
+            .{ 16, 4, 12, 4 },
+            .{ math.maxInt(u64), math.maxInt(u64) - 4, 4, 3 },
+            .{ math.maxInt(u64), math.maxInt(u64) - 1, 3, 2 },
+            .{ 2, math.maxInt(u64) - 1, 3, 2 },
+            .{ 5, 10, 4, 4 },
+        };
+        for (vectors) |v| {
+            const want = try (try vm.call(
+                orig_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] }, .{ .word = v[3] } },
+            )).bits();
+            const got = try (try vm.call(
+                opt_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] }, .{ .word = v[3] } },
+            )).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "conditional-invariant phi induction eliminates guarded cold path and rejects unsound variants" {
+    const t = testing;
+    const a = t.allocator;
+    const Case = enum {
+        sub_room,
+        checked_add_room,
+        zero_entry_room,
+        cold_mutates_len,
+        filtered_step,
+        neg_off_by_one,
+        neg_len_gt_cap,
+        neg_step_two,
+        neg_inc_before_guard,
+        neg_second_unguarded_mut,
+    };
+    const all_cases = [_]Case{
+        .sub_room,
+        .checked_add_room,
+        .zero_entry_room,
+        .cold_mutates_len,
+        .filtered_step,
+        .neg_off_by_one,
+        .neg_len_gt_cap,
+        .neg_step_two,
+        .neg_inc_before_guard,
+        .neg_second_unguarded_mut,
+    };
+    for (all_cases) |case| {
+        var b = try ssa.SsaBuilder.init(a, "cond_invar", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const push_blk = try b.createBlock();
+        const cold = try b.createBlock();
+        const after_grow = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        const early_ret = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const cap0 = try b.param(0);
+        const raw_len0 = try b.param(1);
+        const n = try b.param(2);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const len0 = if (case == .zero_entry_room) zero else raw_len0;
+        const enter_cond = switch (case) {
+            .checked_add_room => blk: {
+                const end_len = try b.add(len0, n);
+                const ovf = try b.addsC(len0, n);
+                const no_ovf = try b.cmp(.cmp_eq, ovf, zero);
+                const fits = try b.cmp(.cmp_ule, end_len, cap0);
+                break :blk try b.bitAnd(no_ovf, fits);
+            },
+            .zero_entry_room => try b.cmp(.cmp_ule, n, cap0),
+            .neg_off_by_one => blk: {
+                const n_pos = try b.cmp(.cmp_ne, n, zero);
+                const n_minus_1 = try b.sub(n, one);
+                const rem = try b.sub(cap0, len0);
+                const no_uf = try b.cmp(.cmp_ule, len0, cap0);
+                const room = try b.cmp(.cmp_ule, n_minus_1, rem);
+                break :blk try b.bitAnd(n_pos, try b.bitAnd(no_uf, room));
+            },
+            .neg_len_gt_cap => blk: {
+                const rem = try b.sub(cap0, len0);
+                break :blk try b.cmp(.cmp_ule, n, rem);
+            },
+            else => blk: {
+                const rem = try b.sub(cap0, len0);
+                const no_uf = try b.cmp(.cmp_ule, len0, cap0);
+                const room = try b.cmp(.cmp_ule, n, rem);
+                break :blk try b.bitAnd(no_uf, room);
+            },
+        };
+        try b.branch(enter_cond, pre, early_ret);
+
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, zero); // i
+        try b.writeVar(1, pre, len0); // len
+        try b.writeVar(2, pre, cap0); // cap
+        try b.writeVar(3, pre, zero); // grew_flag
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const len = try b.readVar(1, head);
+        const cap = try b.readVar(2, head);
+        const grew = try b.readVar(3, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+        b.switchToBlock(body);
+        if (case == .filtered_step) {
+            const take = try b.cmp(.cmp_ne, try b.bitAnd(i, one), zero);
+            try b.writeVar(1, body, len);
+            try b.writeVar(2, body, cap);
+            try b.writeVar(3, body, grew);
+            try b.branch(take, push_blk, latch);
+        } else if (case == .neg_second_unguarded_mut) {
+            const odd = try b.cmp(.cmp_ne, try b.bitAnd(i, one), zero);
+            try b.writeVar(1, body, try b.add(len, one));
+            try b.writeVar(2, body, try b.sub(cap, one)); // unguarded mutation of cap on skip edge
+            try b.writeVar(3, body, grew);
+            try b.branch(odd, push_blk, latch);
+        } else {
+            try b.jump(push_blk);
+        }
+
+        b.switchToBlock(push_blk);
+        const checked_len = if (case == .neg_inc_before_guard) try b.add(len, one) else len;
+        const need_grow = switch (case) {
+            .checked_add_room => try b.cmp(.cmp_ule, cap, checked_len),
+            .zero_entry_room => try b.cmp(.cmp_eq, try b.sub(cap, checked_len), zero),
+            else => try b.cmp(.cmp_eq, checked_len, cap),
+        };
+        try b.writeVar(1, push_blk, checked_len);
+        try b.writeVar(2, push_blk, cap);
+        try b.writeVar(3, push_blk, grew);
+        try b.branch(need_grow, cold, after_grow);
+
+        b.switchToBlock(cold);
+        try b.writeVar(2, cold, try b.add(cap, try b.constU64(8)));
+        try b.writeVar(3, cold, try b.constU64(0xdead));
+        if (case == .cold_mutates_len) {
+            try b.writeVar(1, cold, try b.add(checked_len, try b.constU64(3)));
+        } else {
+            try b.writeVar(1, cold, checked_len);
+        }
+        try b.jump(after_grow);
+
+        b.switchToBlock(after_grow);
+        try b.sealBlock(after_grow);
+        const cur_len = try b.readVar(1, after_grow);
+        const cur_cap = try b.readVar(2, after_grow);
+        const cur_grew = try b.readVar(3, after_grow);
+        const next_len = switch (case) {
+            .neg_step_two => try b.add(cur_len, try b.constU64(2)),
+            .neg_inc_before_guard => cur_len,
+            else => try b.add(cur_len, one),
+        };
+        try b.writeVar(1, after_grow, next_len);
+        try b.writeVar(2, after_grow, cur_cap);
+        try b.writeVar(3, after_grow, cur_grew);
+        try b.jump(latch);
+
+        b.switchToBlock(latch);
+        try b.sealBlock(latch);
+        const l_len = try b.readVar(1, latch);
+        const l_cap = try b.readVar(2, latch);
+        const l_grew = try b.readVar(3, latch);
+        try b.writeVar(0, latch, try b.add(i, one));
+        try b.writeVar(1, latch, l_len);
+        try b.writeVar(2, latch, l_cap);
+        try b.writeVar(3, latch, l_grew);
+        try b.jump(head);
+        try b.sealBlock(head);
+
+        // Return `(grew_flag << 1) | (len == cap0)` to verify both dead cold-path removal and
+        // sound post-loop boundary preservation (`len == cap0` must NOT fold to 0 at exit!).
+        b.switchToBlock(exit);
+        const at_cap = try b.cmp(.cmp_eq, len, cap0);
+        try b.ret(try b.bitOr(try b.shl(grew, one), at_cap));
+
+        b.switchToBlock(early_ret);
+        try b.ret(try b.constU64(0xff));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        var has_dead_marker = false;
+        for (f.insts.items(.op), 0..) |op, idx_i| {
+            if (op == .const_u64 and f.constValueAt(idx_i) == 0xdead) has_dead_marker = true;
+        }
+        const expect_eliminated = switch (case) {
+            .sub_room, .checked_add_room, .zero_entry_room, .cold_mutates_len, .filtered_step => true,
+            .neg_off_by_one, .neg_len_gt_cap, .neg_step_two, .neg_inc_before_guard, .neg_second_unguarded_mut => false,
+        };
+        try t.expectEqual(!expect_eliminated, has_dead_marker);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        const vectors = [_][3]u64{
+            .{ 10, 4, 0 },
+            .{ 10, 4, 6 }, // exact boundary: len0 + n == cap0
+            .{ 10, 4, 5 }, // strict slack: len0 + n < cap0
+            .{ 10, 4, 7 }, // off-by-1: triggers grow on last iteration
+            .{ 10, 10, 0 }, // zero-trip at cap
+            .{ 10, 10, 1 },
+            .{ 2, 5, 4 }, // len0 > cap0 wrapping sub
+            .{ math.maxInt(u64), math.maxInt(u64) - 4, 4 },
+        };
+        for (vectors) |v| {
+            const want = try (try vm.call(
+                orig_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } },
+            )).bits();
+            const got = try (try vm.call(opt_id, &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } })).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "latch-tested conditional-invariant phi requires nonzero trip proof" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |guard_nonzero| {
+        var b = try ssa.SsaBuilder.init(a, "latch_cond_invar", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const cold = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        const early_ret = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const cap0 = try b.param(0);
+        const len0 = try b.param(1);
+        const n = try b.param(2);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const rem = try b.sub(cap0, len0);
+        var ok = try b.bitAnd(try b.cmp(.cmp_ule, len0, cap0), try b.cmp(.cmp_ule, n, rem));
+        if (guard_nonzero) ok = try b.bitAnd(ok, try b.cmp(.cmp_ult, zero, n));
+        try b.branch(ok, pre, early_ret);
+
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, zero);
+        try b.writeVar(1, pre, len0);
+        try b.writeVar(2, pre, cap0);
+        try b.writeVar(3, pre, zero);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const len = try b.readVar(1, head);
+        const cap = try b.readVar(2, head);
+        const grew = try b.readVar(3, head);
+        try b.writeVar(2, head, cap);
+        try b.writeVar(3, head, grew);
+        try b.branch(try b.cmp(.cmp_eq, len, cap), cold, latch);
+
+        b.switchToBlock(cold);
+        try b.writeVar(2, cold, try b.add(cap, try b.constU64(8)));
+        try b.writeVar(3, cold, try b.constU64(0xdead));
+        try b.jump(latch);
+
+        b.switchToBlock(latch);
+        try b.sealBlock(latch);
+        const cur_cap = try b.readVar(2, latch);
+        const cur_grew = try b.readVar(3, latch);
+        const next_i = try b.add(i, one);
+        const next_len = try b.add(len, one);
+        try b.writeVar(0, latch, next_i);
+        try b.writeVar(1, latch, next_len);
+        try b.writeVar(2, latch, cur_cap);
+        try b.writeVar(3, latch, cur_grew);
+        try b.branch(try b.cmp(.cmp_ult, next_i, n), head, exit);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.ret(cur_grew);
+        b.switchToBlock(early_ret);
+        try b.ret(try b.constU64(0xff));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        var has_dead_marker = false;
+        for (f.insts.items(.op), 0..) |op, idx_i| {
+            if (op == .const_u64 and f.constValueAt(idx_i) == 0xdead) has_dead_marker = true;
+        }
+        try t.expectEqual(!guard_nonzero, has_dead_marker);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_][3]u64{ .{ 10, 10, 0 }, .{ 10, 4, 6 }, .{ 10, 4, 1 }, .{ 10, 4, 0 } }) |v| {
+            const want = try (try vm.call(
+                orig_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } },
+            )).bits();
+            const got = try (try vm.call(opt_id, &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } })).bits();
+            try t.expectEqual(want, got);
         }
     }
 }

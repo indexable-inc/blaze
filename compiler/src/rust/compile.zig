@@ -94,6 +94,7 @@ pub fn add(s: *Session, src: S, out: *Product, edition: Edition, deps: []const n
         .file = "entry.rs",
         .read = read,
         .cfg = .{ .values = out.cfg, .flags = out.cfg_flags },
+        .limit = out.limit,
     });
     for (s.crates.items) |dep| {
         if (s.base == null or @backingInt(dep.options.id) >= s.base.?.offsets.len) try complete(dep, out);

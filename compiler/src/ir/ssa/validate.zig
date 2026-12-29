@@ -54,7 +54,7 @@ const Uses = struct {
     inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
         const d_blk = try self.definition(val);
         if (self.func.insts.items(.ty)[val].isVector()) switch (self.ops[use_idx]) {
-            .v128, .encoded, .store128, .phi, .copy => {},
+            .v128, .vfma, .encoded, .store128, .phi, .copy => {},
             else => return error.TypeMismatch,
         };
         if (d_blk == NONE) return error.OperandOutOfBounds;
@@ -203,6 +203,13 @@ pub fn validateFuncWithScratch(
             if (module_opt) |module| {
                 if (r.target()) |id| if (id.* >= module.functions.items.len) return error.InvalidCallTarget;
             }
+        }
+        var prev_end: u32 = 0;
+        for (m.cfi) |proc| {
+            if (proc.start < prev_end or proc.start >= proc.end or proc.end > m.code.len) {
+                return error.OperandOutOfBounds;
+            }
+            prev_end = proc.end;
         }
         return;
     }
@@ -392,6 +399,11 @@ pub fn validateFuncWithScratch(
                 },
                 .load8, .load16, .load32, .load64, .load128, .peek128 => {
                     if ((op == .load128 or op == .peek128) != isPacket(ty)) return error.TypeMismatch;
+                    if (op == .load32 and auxs[i] != ssa.NONE) {
+                        if (module_opt) |m| {
+                            if (auxs[i] >= m.devirt.sites.len) return error.OperandOutOfBounds;
+                        }
+                    }
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
@@ -467,6 +479,13 @@ pub fn validateFuncWithScratch(
                         return error.TypeMismatch;
                     }
                 },
+                .vfma => {
+                    if (ty != .f32x4 and ty != .f64x2) return error.TypeMismatch;
+                    try uses.operands(i, b_idx);
+                    for ([3]ValueId{ lhss[i], rhss[i], auxs[i] }) |v| {
+                        if (!isPacket(tys[v])) return error.TypeMismatch;
+                    }
+                },
                 .encoded => {
                     const start = lhss[i];
                     const argc = rhss[i];
@@ -528,6 +547,46 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
     for (module.vtable_entries.items) |entry| {
         if (entry.callee >= module.functions.items.len) return error.InvalidCallTarget;
         if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) {
+            return error.OperandOutOfBounds;
+        }
+    }
+    for (module.devirt.sites) |site| {
+        if (@as(usize, site.targets_start) + site.targets_len > module.devirt.targets.len) {
+            return error.OperandOutOfBounds;
+        }
+    }
+    for (module.devirt.targets) |target| {
+        if (target.callee >= module.functions.items.len) return error.InvalidCallTarget;
+        if (@as(usize, target.crates_start) + target.crates_len > module.devirt.target_crates.len) {
+            return error.OperandOutOfBounds;
+        }
+        if (target.span_len == 0 or
+            target.vtable_offset < target.span_offset or
+            @as(u64, target.vtable_offset) >= @as(u64, target.span_offset) + target.span_len)
+        {
+            return error.OperandOutOfBounds;
+        }
+        if (module.rodata.items.len != 0 and
+            @as(usize, target.span_offset) + target.span_len > module.rodata.items.len)
+        {
+            return error.OperandOutOfBounds;
+        }
+    }
+    {
+        const vis = module.devirt.visibility;
+        if (vis.crate_count == 0) {
+            if (vis.crate_words != 0 or vis.sees_bits.len != 0) return error.OperandOutOfBounds;
+        } else {
+            const expected_words = (vis.crate_count + 63) / 64;
+            if (vis.crate_words != expected_words) return error.OperandOutOfBounds;
+            if (vis.sees_bits.len != @as(usize, vis.crate_count) * vis.crate_words) {
+                return error.OperandOutOfBounds;
+            }
+        }
+        if (vis.fn_crate.len != 0 and vis.fn_crate.len != module.functions.items.len) {
+            return error.OperandOutOfBounds;
+        }
+        if (vis.fn_takes_world.len != 0 and vis.fn_takes_world.len != module.functions.items.len) {
             return error.OperandOutOfBounds;
         }
     }

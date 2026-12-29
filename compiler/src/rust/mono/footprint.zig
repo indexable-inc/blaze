@@ -208,7 +208,10 @@ const Graph = struct {
         if (system.get(bare)) |entry| {
             out.does.sets = entry.sets;
             out.outside = entry.outside;
-        } else out.outside = try fmt.allocPrint(g.a, "it calls `{s}` of the system", .{bare});
+        } else {
+            const display = mem.cutPrefix(u8, bare, "\x01") orelse bare;
+            out.outside = try fmt.allocPrint(g.a, "it calls `{s}` of the system", .{display});
+        }
         return out;
     }
 
@@ -479,6 +482,7 @@ const Graph = struct {
                 },
                 .vector,
                 .v128,
+                .vfma,
                 .encoded,
                 .load128,
                 .store128,
