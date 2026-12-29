@@ -1080,6 +1080,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             const lens = c.fn_byte_lens.items;
             if (c.names.len != 0 and c.names.len != starts.len) return error.InvalidSymbol;
             const has_lens = lens.len == starts.len;
+            const has_cold_split = machine == .x86_64 and c.cold_code_offset != 0;
             var monotonic = true;
             for (1..starts.len) |i| {
                 if (starts[i] < starts[i - 1]) {
@@ -1091,7 +1092,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             for (c.names, 0..) |name, i| {
                 // A function that nothing calls keeps its number, but not its code.
                 if (has_lens and lens[i] == 0) continue;
-                const len: usize = if (has_lens and !monotonic)
+                const len: usize = if (has_lens and (!monotonic or has_cold_split))
                     lens[i]
                 else blk: {
                     const end = if (i + 1 < starts.len) starts[i + 1] else code_len;

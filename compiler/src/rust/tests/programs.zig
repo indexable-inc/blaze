@@ -593,7 +593,7 @@ fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var product: mono.Product = .{};
+    var product: mono.Product = .{ .cfg_flags = &.{"overflow_checks"} };
     const source = try mem.concat(a, u8, &.{ program, "type Word=", element, "; const MASK:Word=", mask, ";" });
     try compile.single(a, source, null, &product);
     const view = try native.prepare(a, a, &product.module);

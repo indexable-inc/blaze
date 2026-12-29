@@ -43,6 +43,11 @@ const tiny_caller_limit: usize = 65536;
 const tiny_helper_insts: usize = 24;
 const tiny_helper_blocks: usize = 4;
 const tiny_caller_budget: usize = 4096;
+/// Small `stack_alloc` slots up to this size (scalar, slice, and pair temporaries) collapse under
+/// SROA/coloring and are excluded from recursive-frame stack accounting.
+const recursive_stack_small_slot_bytes: u32 = 32;
+/// Cumulative non-small `stack_alloc` threshold (bytes) refused in recursive callers unless `#[inline(always)]`.
+const recursive_stack_limit_bytes: usize = 64;
 
 comptime {
     assert(native_size <= tiny_helper_insts);
@@ -50,6 +55,8 @@ comptime {
     assert(normal_caller_limit == native_caller_limit);
     assert(normal_caller_limit < tiny_caller_limit);
     assert(tiny_caller_limit <= math.maxInt(u32));
+    assert(recursive_stack_small_slot_bytes >= 32);
+    assert(recursive_stack_limit_bytes > recursive_stack_small_slot_bytes);
 }
 
 /// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
@@ -298,7 +305,7 @@ fn classifyVectorLeaf(f: *const ssa.Function) ?struct { has_stack: bool, has_enc
             switch (op) {
                 .param => {},
                 .global_addr, .extern_addr, .thread_addr => return null,
-                .load128, .store128, .v128 => has_vector = true,
+                .load128, .store128, .v128, .vfma => has_vector = true,
                 .encoded => {
                     if (!f.insts.items(.ty)[i].isVector()) return null;
                     has_vector = true;
@@ -808,6 +815,7 @@ pub fn inlineActive(
         }
     }
     if (work != null) try call_graph.stopCycles(scratch, graphs);
+    const recursive = try call_graph.findRecursive(scratch, module.functions.items);
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
     const selections = try scratch.alloc([]const u32, jobs.len);
@@ -843,6 +851,7 @@ pub fn inlineActive(
         const initial = available;
         const initial_tiny = tiny_available;
         var selected: ArrayList(u32) = .empty;
+        const caller_recursive = recursive.get(id);
         var edges = ssa.remap.Edges{ .ops = insts.items(.op) };
         var count = edges;
         while (count.next(false)) |i| {
@@ -904,6 +913,8 @@ pub fn inlineActive(
                             .raw = f.insts.len,
                             .room = if (would_be_tiny) tiny_room else normal_room,
                             .tiny = would_be_tiny,
+                            .caller_recursive = caller_recursive,
+                            .return_exit = caller_recursive and isReturnExit(&module.functions.items[id], i),
                         };
                         countOrder(t, c, other, false);
                     }
@@ -948,6 +959,8 @@ pub fn inlineActive(
                 .raw = raw,
                 .room = if (tiny) tiny_room else normal_room,
                 .tiny = tiny,
+                .caller_recursive = caller_recursive,
+                .return_exit = caller_recursive and isReturnExit(&module.functions.items[id], i),
             };
             var decision = why_inlined(call);
             if (choices.call(id, target)) |yes| {
@@ -975,7 +988,7 @@ pub fn inlineActive(
             {
                 stable = false;
             }
-            const charge = @max(1, decision.cost);
+            const charge = @max(1, decision.cost + decision.trap_cost);
             assert(charge <= cap);
             if (raw <= normal_room and charge <= normal_cap) {
                 available -= charge;
@@ -1457,6 +1470,10 @@ pub const Call = struct {
     raw: usize,
     /// Whether the callee qualifies as a tiny loop-free helper.
     tiny: bool = false,
+    /// Whether the caller can recurse into itself (directly or via a call-graph cycle).
+    caller_recursive: bool = false,
+    /// Whether this call immediately exits the caller by returning.
+    return_exit: bool = false,
 
     /// What the program grows by when `cost` instructions take the place of this call. The arguments, the branch and
     /// the return go away, and the only call to a body takes the body with it.
@@ -1469,6 +1486,8 @@ pub const Call = struct {
 pub const Decision = struct {
     refused: ?call_graph.Refusal = null,
     cost: usize,
+    trap_cost: usize = 0,
+    stack_bytes: usize = 0,
     growth: usize = 0,
     raw: usize,
     room: usize,
@@ -1482,11 +1501,59 @@ pub const Decision = struct {
     callee_samples: u64,
 };
 
+/// Total non-small, non-pair-result `stack_alloc` bytes in `f` (fallback when `estimate` skips oversized bodies).
+fn stackBytes(f: *const ssa.Function) usize {
+    const result = if (f.ret_type.isPair()) resultSlot(f) else NONE;
+    var total: usize = 0;
+    for (f.insts.items(.op), f.insts.items(.lhs), 0..) |op, lhs, i| {
+        if (op == .stack_alloc and i != result and lhs > recursive_stack_small_slot_bytes) total +|= lhs;
+    }
+    return total;
+}
+
+/// Whether `site` immediately exits `caller` via a return (directly, or through at most two
+/// trivial return or join blocks on the normal edge).
+fn isReturnExit(caller: *const ssa.Function, site: usize) bool {
+    const ops = caller.insts.items(.op);
+    assert(site < ops.len);
+    assert(ops[site] == .call);
+    var at = site + 1;
+    var skipped: u8 = 0;
+    while (skipped < 4 and at < ops.len and (ops[at] == .copy or ops[at] == .const_u64)) : (skipped += 1) at += 1;
+    if (at >= ops.len) return false;
+    switch (ops[at]) {
+        .ret => return true,
+        .jump, .unwind => {},
+        else => return false,
+    }
+    var target: BlockId = caller.insts.items(.aux)[at];
+    const blocks = caller.blocks.items;
+    for (0..2) |_| {
+        if (target >= blocks.len) return false;
+        const b = blocks[target];
+        if (b.inst_end < b.inst_start + 2) return false;
+        for (ops[b.inst_start + 1 .. b.inst_end - 1]) |op| {
+            if (op != .phi and op != .copy and op != .const_u64) return false;
+        }
+        const term = caller.insts.get(b.inst_end - 1);
+        if (term.op == .ret) return true;
+        if (term.op == .jump) {
+            target = term.aux;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 /// Price reachable operations after substitution. A lowered slice length is
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
+    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) {
+        d.stack_bytes = stackBytes(f);
+        return;
+    }
     const args = c.caller.physicalArgs(c.site);
     // Two words come back in registers. The slot that says so is not there after the call is gone.
     const result = if (f.ret_type.isPair()) resultSlot(f) else NONE;
@@ -1495,11 +1562,18 @@ fn estimate(c: Call, d: *Decision) void {
     var pending: u64 = 1;
     var seen: u64 = 0;
     d.cost = 0;
+    d.trap_cost = 0;
+    d.stack_bytes = 0;
     while (pending != 0) {
         const index = @ctz(pending);
         seen |= @as(u64, 1) << @intCast(index);
         pending &= pending - 1;
         const block = f.blocks.items[index];
+        // A non-entry block ending in `trap` never returns normally: exclude it from hot-path
+        // execution cost, but still count its instructions in `trap_cost` for code-growth budgets.
+        const is_trap_blk = index != 0 and
+            block.inst_end > block.inst_start and
+            f.insts.items(.op)[block.inst_end - 1] == .trap;
         for (block.inst_start + 1..block.inst_end) |i| {
             var v = f.insts.get(i);
             if (v.op == .param) {
@@ -1547,7 +1621,10 @@ fn estimate(c: Call, d: *Decision) void {
                 }
             }
             if (i == result or v.op.isStore() and v.lhs == result) continue;
-            if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
+            if (v.op == .stack_alloc and v.lhs > recursive_stack_small_slot_bytes) d.stack_bytes +|= v.lhs;
+            if (v.op != .ret and v.op != .jump and v.op != .copy) {
+                if (is_trap_blk) d.trap_cost += 1 else d.cost += 1;
+            }
         }
     }
 }
@@ -1595,7 +1672,8 @@ fn decide(c: Call, asked: Inlining) Decision {
         return d;
     }
     estimate(c, &d);
-    d.growth = c.growth(d.cost);
+    const total_cost = d.cost + d.trap_cost;
+    d.growth = c.growth(total_cost);
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
     const specializes = d.direct != 0 or d.checks != 0 or d.folded != 0;
@@ -1609,6 +1687,10 @@ fn decide(c: Call, asked: Inlining) Decision {
         d.callee_samples == 0 and
         !specializes)
         d.limit = @min(d.limit, native_size);
+    // Large multi-block exit helpers in recursive callers inflate frame register pressure
+    // and code footprint across every recursive activation.
+    if (c.caller_recursive and c.return_exit and f.blocks.items.len > 1)
+        d.limit = @min(d.limit, tiny_helper_insts);
     if (asked == .hint) d.limit *|= 2;
     // Expanding the same graph at every site multiplies its branches and loops. Share the
     // allowance unless this site simplifies the graph or samples say the callee is hot.
@@ -1621,8 +1703,10 @@ fn decide(c: Call, asked: Inlining) Decision {
     // call sites in non-cold callers are cold; hot sites were often already inlined.
     const callee_cold = source_cold or
         (f.attrs.cold and (c.caller.attrs.cold or (asked != .hint and !c.tiny)));
-    if (@max(1, d.cost) > c.available or d.growth > c.program) {
+    if (@max(1, total_cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
+    } else if (asked != .always and c.caller_recursive and d.stack_bytes >= recursive_stack_limit_bytes) {
+        d.refused = .stack;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
     } else if (asked != .always and (callee_cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
@@ -1748,6 +1832,7 @@ fn straight(f: *ssa.Function, limit: usize) bool {
                 .syscall,
                 .vector,
                 .encoded,
+                .vfma,
                 .memchr,
                 .peek128,
                 .phi,
@@ -3598,4 +3683,389 @@ test "profile_cold preserves inlining of small and #[inline] helpers in hot call
     try t.expectEqual(@as(usize, 1), kept_cold_auto);
     try t.expectEqual(@as(usize, 1), kept_src_cold);
     try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[cold_id].insts.items(.op), .call));
+}
+
+test "inliner estimate ignores non-entry trap blocks when pricing hot fast paths" {
+    const t = testing;
+    const a = t.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    var callee_b = try ssa.SsaBuilder.init(a, "checked_unwrap", &.{.u64}, .u64);
+    defer callee_b.deinit();
+    const entry = try callee_b.createBlock();
+    const ok_blk = try callee_b.createBlock();
+    const panic_blk = try callee_b.createBlock();
+    callee_b.switchToBlock(entry);
+    const x = try callee_b.param(0);
+    try callee_b.branch(try callee_b.cmp(.cmp_ne, x, try callee_b.constU64(0)), ok_blk, panic_blk);
+    callee_b.switchToBlock(ok_blk);
+    try callee_b.ret(x);
+    callee_b.switchToBlock(panic_blk);
+    // Heavy cold formatting/error prep inside a trap-terminated block.
+    var acc = x;
+    for (0..24) |k| acc = try callee_b.add(acc, try callee_b.constU64(k + 1));
+    try callee_b.trap();
+    const callee_id = try m.addFunction(a, try callee_b.finish());
+
+    var caller_b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer caller_b.deinit();
+    caller_b.switchToBlock(try caller_b.createBlock());
+    const res = try caller_b.call(callee_id, .u64, &.{try caller_b.param(0)});
+    try caller_b.ret(res);
+    const caller_id = try m.addFunction(a, try caller_b.finish());
+    const site = mem.findScalar(ssa.Op, m.functions.items[caller_id].insts.items(.op), .call).?;
+
+    const d = why_inlined(.{
+        .caller = &m.functions.items[caller_id],
+        .site = site,
+        .callee = &m.functions.items[callee_id],
+        .uses = 2,
+        .limit = 8,
+        .available = 64,
+        .program = 64,
+        .room = 64,
+        .raw = m.functions.items[callee_id].insts.len,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, null), d.refused);
+    try t.expect(d.cost <= 4);
+    try t.expect(d.trap_cost >= 24);
+
+    // Zero program-growth budget must still refuse duplicating the large trap arm.
+    const d_zero = why_inlined(.{
+        .caller = &m.functions.items[caller_id],
+        .site = site,
+        .callee = &m.functions.items[callee_id],
+        .uses = 2,
+        .limit = 8,
+        .available = 64,
+        .program = 0,
+        .room = 64,
+        .raw = m.functions.items[callee_id].insts.len,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, .budget), d_zero.refused);
+
+    // Two calls in one caller must both deduct `cost + trap_cost` against a single cumulative caller budget.
+    var multi_b = try ssa.SsaBuilder.init(a, "multi_caller", &.{.u64}, .u64);
+    defer multi_b.deinit();
+    multi_b.switchToBlock(try multi_b.createBlock());
+    const p0 = try multi_b.param(0);
+    const c1 = try multi_b.call(callee_id, .u64, &.{p0});
+    const c2 = try multi_b.call(callee_id, .u64, &.{c1});
+    try multi_b.ret(c2);
+    const multi_id = try m.addFunction(a, try multi_b.finish());
+    var work_arena = heap.ArenaAllocator.init(a);
+    defer work_arena.deinit();
+    var work = try call_graph.Work.init(work_arena.allocator(), m.functions.items.len);
+    work.remaining[multi_id] = 80;
+    work.program_remaining = 200;
+    _ = try inlineActive(a, &m, choices.limits.leaf, null, false, null, &work);
+    // Each call charges `cost + trap_cost` (~51), so a caller budget of 80 admits exactly one inline.
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[multi_id].insts.items(.op), .call),
+    );
+    try t.expect(work.remaining[multi_id] < 40);
+}
+
+test "inliner refuses large stack frames in recursive callers while allowing tiny, non-recursive, and always calls" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: callee with a 256-byte scratch stack_alloc (asked == .auto)
+    var big_stack_b = try ssa.SsaBuilder.init(a, "scratch_helper", &.{ .ptr, .u64 }, .u64);
+    defer big_stack_b.deinit();
+    big_stack_b.switchToBlock(try big_stack_b.createBlock());
+    const p_in = try big_stack_b.param(0);
+    const n_in = try big_stack_b.param(1);
+    const buf = try big_stack_b.stackAlloc(256, 8);
+    try big_stack_b.store64(buf, try big_stack_b.load64(p_in, 0), 0);
+    try big_stack_b.ret(try big_stack_b.add(try big_stack_b.load64(buf, 0), n_in));
+    const big_stack_id = try m.addFunction(a, try big_stack_b.finish());
+
+    // 1: leaf callee with four small 16-byte temporaries (sum 64 B, each <= 32 B; must still inline into recursive
+    // callers)
+    var leaf_b = try ssa.SsaBuilder.init(a, "tiny_leaf", &.{.u64}, .u64);
+    defer leaf_b.deinit();
+    leaf_b.switchToBlock(try leaf_b.createBlock());
+    const lx = try leaf_b.param(0);
+    var lsum = lx;
+    for (0..4) |_| {
+        const small_slot = try leaf_b.stackAlloc(16, 8);
+        try leaf_b.store64(small_slot, lsum, 0);
+        lsum = try leaf_b.add(try leaf_b.load64(small_slot, 0), try leaf_b.constU64(1));
+    }
+    try leaf_b.ret(lsum);
+    const leaf_id = try m.addFunction(a, try leaf_b.finish());
+
+    // 2: #[inline(always)] callee with a 256-byte stack_alloc (must still honor .always)
+    var always_b = try ssa.SsaBuilder.init(a, "always_scratch", &.{ .ptr, .u64 }, .u64);
+    defer always_b.deinit();
+    always_b.switchToBlock(try always_b.createBlock());
+    const ap = try always_b.param(0);
+    const an = try always_b.param(1);
+    const abuf = try always_b.stackAlloc(256, 8);
+    try always_b.store64(abuf, try always_b.load64(ap, 0), 0);
+    try always_b.ret(try always_b.add(try always_b.load64(abuf, 0), an));
+    var always_f = try always_b.finish();
+    always_f.attrs.inlining = .always;
+    const always_id = try m.addFunction(a, always_f);
+
+    // 3: self-recursive caller invoking scratch_helper (refused .stack) and tiny_leaf (inlined)
+    var rec_b = try ssa.SsaBuilder.init(a, "rec_caller", &.{ .ptr, .u64 }, .u64);
+    defer rec_b.deinit();
+    const r_entry = try rec_b.createBlock();
+    const r_base = try rec_b.createBlock();
+    const r_step = try rec_b.createBlock();
+    rec_b.switchToBlock(r_entry);
+    const rp = try rec_b.param(0);
+    const rn = try rec_b.param(1);
+    try rec_b.branch(try rec_b.cmp(.cmp_ule, rn, try rec_b.constU64(32)), r_base, r_step);
+    rec_b.switchToBlock(r_base);
+    try rec_b.ret(try rec_b.call(big_stack_id, .u64, &.{ rp, rn }));
+    rec_b.switchToBlock(r_step);
+    const next_n = try rec_b.call(leaf_id, .u64, &.{try rec_b.sub(rn, try rec_b.constU64(2))});
+    try rec_b.ret(try rec_b.call(3, .u64, &.{ rp, next_n }));
+    const rec_id = try m.addFunction(a, try rec_b.finish());
+
+    // 4: non-recursive caller calling scratch_helper (must inline normally)
+    var plain_b = try ssa.SsaBuilder.init(a, "plain_caller", &.{ .ptr, .u64 }, .u64);
+    defer plain_b.deinit();
+    plain_b.switchToBlock(try plain_b.createBlock());
+    const pp = try plain_b.param(0);
+    const pn = try plain_b.param(1);
+    try plain_b.ret(try plain_b.call(big_stack_id, .u64, &.{ pp, pn }));
+    const plain_id = try m.addFunction(a, try plain_b.finish());
+
+    // 5: self-recursive caller invoking #[inline(always)] always_scratch (must honor .always)
+    var rec_always_b = try ssa.SsaBuilder.init(a, "rec_always", &.{ .ptr, .u64 }, .u64);
+    defer rec_always_b.deinit();
+    const ra_entry = try rec_always_b.createBlock();
+    const ra_base = try rec_always_b.createBlock();
+    const ra_step = try rec_always_b.createBlock();
+    rec_always_b.switchToBlock(ra_entry);
+    const rap = try rec_always_b.param(0);
+    const ran = try rec_always_b.param(1);
+    try rec_always_b.branch(try rec_always_b.cmp(.cmp_ule, ran, try rec_always_b.constU64(32)), ra_base, ra_step);
+    rec_always_b.switchToBlock(ra_base);
+    try rec_always_b.ret(try rec_always_b.call(always_id, .u64, &.{ rap, ran }));
+    rec_always_b.switchToBlock(ra_step);
+    try rec_always_b.ret(try rec_always_b.call(
+        5,
+        .u64,
+        &.{ rap, try rec_always_b.sub(ran, try rec_always_b.constU64(1)) },
+    ));
+    const rec_always_id = try m.addFunction(a, try rec_always_b.finish());
+
+    // 6 & 7: mutually recursive pair calling scratch_helper (must refuse hoisting into mutual recursion too)
+    var mut_a_b = try ssa.SsaBuilder.init(a, "mut_a", &.{ .ptr, .u64 }, .u64);
+    defer mut_a_b.deinit();
+    const ma_entry = try mut_a_b.createBlock();
+    const ma_base = try mut_a_b.createBlock();
+    const ma_step = try mut_a_b.createBlock();
+    mut_a_b.switchToBlock(ma_entry);
+    const map = try mut_a_b.param(0);
+    const man = try mut_a_b.param(1);
+    try mut_a_b.branch(try mut_a_b.cmp(.cmp_ule, man, try mut_a_b.constU64(32)), ma_base, ma_step);
+    mut_a_b.switchToBlock(ma_base);
+    try mut_a_b.ret(try mut_a_b.call(big_stack_id, .u64, &.{ map, man }));
+    mut_a_b.switchToBlock(ma_step);
+    try mut_a_b.ret(try mut_a_b.call(7, .u64, &.{ map, try mut_a_b.sub(man, try mut_a_b.constU64(1)) }));
+    const mut_a_id = try m.addFunction(a, try mut_a_b.finish());
+
+    var mut_b_b = try ssa.SsaBuilder.init(a, "mut_b", &.{ .ptr, .u64 }, .u64);
+    defer mut_b_b.deinit();
+    mut_b_b.switchToBlock(try mut_b_b.createBlock());
+    const mbp = try mut_b_b.param(0);
+    const mbn = try mut_b_b.param(1);
+    try mut_b_b.ret(try mut_b_b.call(mut_a_id, .u64, &.{ mbp, mbn }));
+    _ = try m.addFunction(a, try mut_b_b.finish());
+
+    // 8: non-recursive caller whose entry block has a CFG loop backedge (must NOT be treated as recursive)
+    var loop_b = try ssa.SsaBuilder.init(a, "entry_loop_caller", &.{ .ptr, .u64 }, .u64);
+    defer loop_b.deinit();
+    const l_entry = try loop_b.createBlock();
+    const l_exit = try loop_b.createBlock();
+    loop_b.switchToBlock(l_entry);
+    const lp = try loop_b.param(0);
+    const ln = try loop_b.param(1);
+    try loop_b.branch(try loop_b.cmp(.cmp_eq, ln, try loop_b.constU64(0)), l_exit, l_entry);
+    loop_b.switchToBlock(l_exit);
+    try loop_b.ret(try loop_b.call(big_stack_id, .u64, &.{ lp, ln }));
+    const loop_id = try m.addFunction(a, try loop_b.finish());
+    const loop_graph = classify(&m.functions.items[loop_id], loop_id, m.functions.items);
+    try t.expectEqual(@as(?call_graph.Refusal, .recursion), loop_graph.refused);
+
+    // Verify direct why_inlined reports .stack and exact byte size for recursive caller.
+    const rec_site = mem.findScalar(ssa.Op, m.functions.items[rec_id].insts.items(.op), .call).?;
+    const d_rec = why_inlined(.{
+        .caller = &m.functions.items[rec_id],
+        .site = rec_site,
+        .callee = &m.functions.items[big_stack_id],
+        .uses = 1,
+        .limit = choices.limits.leaf,
+        .available = choices.limits.caller,
+        .program = choices.limits.caller,
+        .room = normal_caller_limit,
+        .raw = m.functions.items[big_stack_id].insts.len,
+        .caller_recursive = true,
+        .return_exit = true,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, .stack), d_rec.refused);
+    try t.expectEqual(@as(usize, 256), d_rec.stack_bytes);
+
+    // Pair-return result slot > 32 B is elided on leaf inlining and must not trigger .stack.
+    var pair_b = try ssa.SsaBuilder.init(a, "pair_oversized_slot", &.{.u64}, .pair64);
+    defer pair_b.deinit();
+    pair_b.switchToBlock(try pair_b.createBlock());
+    const px = try pair_b.param(0);
+    const pslot = try pair_b.stackAlloc(64, 16);
+    try pair_b.store64(pslot, px, 0);
+    try pair_b.store64(pslot, px, 8);
+    try pair_b.ret(pslot);
+    const pair_fn = try pair_b.finish();
+    const d_pair = why_inlined(.{
+        .caller = &m.functions.items[rec_id],
+        .site = rec_site,
+        .callee = &pair_fn,
+        .uses = 1,
+        .limit = choices.limits.leaf,
+        .available = choices.limits.caller,
+        .program = choices.limits.caller,
+        .room = normal_caller_limit,
+        .raw = pair_fn.insts.len,
+        .caller_recursive = true,
+        .return_exit = true,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, null), d_pair.refused);
+    try t.expectEqual(@as(usize, 0), d_pair.stack_bytes);
+    try t.expectEqual(@as(usize, 0), stackBytes(&pair_fn));
+
+    // Run full inlining pass: tiny_leaf into rec_caller, big_stack into plain_caller and entry_loop_caller, always into
+    // rec_always.
+    try t.expectEqual(@as(u32, 4), try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
+
+    // rec_caller kept scratch_helper out-of-line (only tiny_leaf's four 16 B temporaries inlined); mut_a hoisted 0
+    // slots.
+    try t.expectEqual(@as(usize, 4), mem.countScalar(ssa.Op, m.functions.items[rec_id].insts.items(.op), .stack_alloc));
+    for (m.functions.items[rec_id].insts.items(.op), m.functions.items[rec_id].insts.items(.lhs)) |op, size| {
+        if (op == .stack_alloc) try t.expectEqual(@as(u32, 16), size);
+    }
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[rec_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 0),
+        mem.countScalar(ssa.Op, m.functions.items[mut_a_id].insts.items(.op), .stack_alloc),
+    );
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[mut_a_id].insts.items(.op), .call));
+    // plain_caller and entry_loop_caller both inlined scratch_helper normally.
+    try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, m.functions.items[plain_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[plain_id].insts.items(.op), .stack_alloc),
+    );
+    try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, m.functions.items[loop_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[loop_id].insts.items(.op), .stack_alloc),
+    );
+    // rec_always inlined always_scratch (only self-call remains, 1 stack_alloc hoisted).
+    try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, m.functions.items[rec_always_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[rec_always_id].insts.items(.op), .stack_alloc),
+    );
+}
+
+test "inliner caps large multi-block exit callees in recursive callers while preserving small and interior calls" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: large multi-block callee (no stack_alloc, > tiny_helper_insts cost)
+    var big_cfg_b = try ssa.SsaBuilder.init(a, "big_exit_helper", &.{.u64}, .u64);
+    defer big_cfg_b.deinit();
+    const b_entry = try big_cfg_b.createBlock();
+    const b_lo = try big_cfg_b.createBlock();
+    const b_hi = try big_cfg_b.createBlock();
+    big_cfg_b.switchToBlock(b_entry);
+    const bx = try big_cfg_b.param(0);
+    var acc = bx;
+    for (0..32) |_| acc = try big_cfg_b.mul(acc, try big_cfg_b.add(acc, bx));
+    try big_cfg_b.branch(try big_cfg_b.cmp(.cmp_ult, acc, bx), b_lo, b_hi);
+    big_cfg_b.switchToBlock(b_lo);
+    try big_cfg_b.ret(acc);
+    big_cfg_b.switchToBlock(b_hi);
+    try big_cfg_b.ret(bx);
+    const big_cfg_id = try m.addFunction(a, try big_cfg_b.finish());
+
+    // 1: small multi-block callee (no stack_alloc, <= tiny_helper_insts cost)
+    var small_cfg_b = try ssa.SsaBuilder.init(a, "small_exit_helper", &.{.u64}, .u64);
+    defer small_cfg_b.deinit();
+    const s_entry = try small_cfg_b.createBlock();
+    const s_zero = try small_cfg_b.createBlock();
+    const s_nz = try small_cfg_b.createBlock();
+    small_cfg_b.switchToBlock(s_entry);
+    const sx = try small_cfg_b.param(0);
+    try small_cfg_b.branch(try small_cfg_b.cmp(.cmp_eq, sx, try small_cfg_b.constU64(0)), s_zero, s_nz);
+    small_cfg_b.switchToBlock(s_zero);
+    try small_cfg_b.ret(try small_cfg_b.constU64(1));
+    small_cfg_b.switchToBlock(s_nz);
+    try small_cfg_b.ret(try small_cfg_b.add(sx, sx));
+    const small_cfg_id = try m.addFunction(a, try small_cfg_b.finish());
+
+    // 2: self-recursive caller with:
+    //    - exit-path call to big_exit_helper via shared return block (must be refused .cost)
+    //    - exit-path call to small_exit_helper (must inline)
+    //    - interior (non-exit) call to big_exit_helper before recursion (must inline)
+    var rec_b = try ssa.SsaBuilder.init(a, "rec_paths", &.{.u64}, .u64);
+    defer rec_b.deinit();
+    const entry = try rec_b.createBlock();
+    const base_big = try rec_b.createBlock();
+    const check_small = try rec_b.createBlock();
+    const base_small = try rec_b.createBlock();
+    const step = try rec_b.createBlock();
+    const exit_ret = try rec_b.createBlock();
+    rec_b.switchToBlock(entry);
+    const x = try rec_b.param(0);
+    try rec_b.branch(try rec_b.cmp(.cmp_ult, x, try rec_b.constU64(8)), base_big, check_small);
+    rec_b.switchToBlock(base_big);
+    const res_big = try rec_b.call(big_cfg_id, .u64, &.{x});
+    try rec_b.writeVar(0, base_big, res_big);
+    try rec_b.jump(exit_ret);
+    rec_b.switchToBlock(check_small);
+    try rec_b.branch(try rec_b.cmp(.cmp_ult, x, try rec_b.constU64(16)), base_small, step);
+    rec_b.switchToBlock(base_small);
+    const res_small = try rec_b.call(small_cfg_id, .u64, &.{x});
+    try rec_b.writeVar(0, base_small, res_small);
+    try rec_b.jump(exit_ret);
+    rec_b.switchToBlock(step);
+    const mid = try rec_b.call(big_cfg_id, .u64, &.{try rec_b.sub(x, try rec_b.constU64(1))});
+    const rec_res = try rec_b.call(2, .u64, &.{try rec_b.add(mid, try rec_b.constU64(1))});
+    try rec_b.writeVar(0, step, rec_res);
+    try rec_b.jump(exit_ret);
+    rec_b.switchToBlock(exit_ret);
+    try rec_b.ret(try rec_b.readVar(0, exit_ret));
+    const rec_id = try m.addFunction(a, try rec_b.finish());
+
+    // Two sites inline: small_exit_helper on exit path and big_exit_helper on interior path.
+    // The exit-path call to big_exit_helper stays out-of-line alongside the recursive self-call.
+    try t.expectEqual(@as(u32, 2), try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
+    const got = &m.functions.items[rec_id];
+    var kept: [2]u32 = undefined;
+    var kept_n: usize = 0;
+    for (got.insts.items(.op), got.insts.items(.aux)) |op, target| {
+        if (op == .call) {
+            kept[kept_n] = target;
+            kept_n += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), kept_n);
+    try t.expectEqualSlices(u32, &.{ big_cfg_id, rec_id }, &kept);
 }

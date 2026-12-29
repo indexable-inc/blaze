@@ -14,6 +14,7 @@ const defs = @import("names/defs.zig");
 const paths = @import("paths.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
+const LockedAllocator = @import("../fast/sync.zig").LockedAllocator;
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
@@ -35,6 +36,8 @@ const Wanted = union(enum) {
     bounds,
     machine: struct { code: S, alignment: u32, frame: u32, text: [2]u32, signature: ty.FnShape },
     table: @FieldType(Need, "table"),
+    recast: @FieldType(Need, "recast"),
+    virtual_site: @FieldType(Need, "virtual_site"),
     routine: @FieldType(Need, "routine"),
     static: @FieldType(Need, "static"),
     personality,
@@ -78,6 +81,7 @@ const Written = struct {
 
 pub const Kept = struct {
     a: A,
+    locked: LockedAllocator,
     backing: A,
     db: *DB,
     team: Team,
@@ -127,6 +131,10 @@ pub const Kept = struct {
         worker: DB.Worker,
         walk: digest.Walk(digest.Quick, Names),
         arena: std.heap.ArenaAllocator,
+        /// Per-worker arena backed by `Kept.locked` (`Kept.a`) so parallel decoding never contends on `k.a`. Not
+        /// deinited in `close`: decoded function names and constant bytes stay owned by `Kept.a` until the caller's
+        /// arena ends.
+        decode: std.heap.ArenaAllocator,
         nodes: IdMap(Def, []const defs.Place) = .empty,
 
         fn name(s: *Side, key: T) A.Error!?u128 {
@@ -181,6 +189,7 @@ pub const Kept = struct {
                 .worker = db.worker(db.a, @intCast(i)),
                 .walk = undefined,
                 .arena = .init(backing),
+                .decode = undefined,
             };
             s.worker.reads = &s.reads;
             s.worker.query_scratch = backing;
@@ -197,6 +206,7 @@ pub const Kept = struct {
         const graph: []align(16) const u8 = if (whole) @alignCast(bytes[start..][0..@intCast(head.?.graph)]) else &.{};
         k.* = .{
             .a = a,
+            .locked = .{ .child = a },
             .backing = backing,
             .db = db,
             .team = team,
@@ -208,9 +218,11 @@ pub const Kept = struct {
             .file = null,
             .lost = if (whole) head.?.lost else 0,
         };
+        const locked_a = k.locked.allocator();
         for (sides) |*s| {
+            s.decode = .init(locked_a);
             s.walk = .{
-                .a = a,
+                .a = s.arena.allocator(),
                 .ts = .{ .global = db.types.global },
                 .text = db.symbols,
                 .names = .{ .facts = &k.reuse.facts },
@@ -219,6 +231,10 @@ pub const Kept = struct {
         if (whole and k.reuse.old.units.len != 0) {
             const n = k.reuse.old.units.len - @as(usize, @intFromBool(head.?.program == 1));
             try k.read(@alignCast(bytes[start + graph.len + pad(graph.len) ..]), n);
+            if (k.rows.count() != 0) {
+                try k.used.ensureTotalCapacity(a, k.rows.count());
+                try k.summaries.ensureTotalCapacity(a, @intCast(k.rows.count()));
+            }
             if (head.?.program == 1 and k.lost == 0 and k.file != null and k.rows.count() == n) {
                 if (k.reuse.heldBeside(n)) |layout| {
                     if (layout == k.layoutKey(layout & 1 != 0)) {
@@ -315,9 +331,10 @@ pub const Kept = struct {
         // code, retaining this program's own validated reads.
         if (shared) |x| return .{ .record = x.record, .from = .{ .held = i } };
         const row = file.find(i, .instance) orelse return null;
-        const x = file.one(k.a, Written, row.rest) catch |err|
+        const alloc = side.decode.allocator();
+        const x = file.one(alloc, Written, row.rest) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        const needs = try k.a.alloc(Need, x.needs.len);
+        const needs = try alloc.alloc(Need, x.needs.len);
         for (x.needs, needs) |from, *to| to.* = switch (from) {
             .machine => |m| .{ .machine = .{
                 .code = .{ .code = m.code, .alignment = m.alignment, .frame = m.frame, .text = m.text, .refs = &.{} },
@@ -334,7 +351,16 @@ pub const Kept = struct {
                     .called = s.called,
                 } };
             },
-            inline .function, .demanded, .address, .table, .routine, .static, .end => |v, tag| @unionInit(
+            inline .function,
+            .demanded,
+            .address,
+            .table,
+            .recast,
+            .virtual_site,
+            .routine,
+            .static,
+            .end,
+            => |v, tag| @unionInit(
                 Need,
                 @tagName(tag),
                 v,
@@ -352,7 +378,7 @@ pub const Kept = struct {
             .convention = b.convention,
         };
         @memcpy(f.param_types[0..b.params.len], b.params);
-        try f.insts.resize(k.a, b.op.len);
+        try f.insts.resize(alloc, b.op.len);
         inline for (.{ "op", "ty", "lhs", "rhs", "aux" }, .{ .op, .ty, .lhs, .rhs, .aux }) |name, field| {
             if (@field(b, name).len != b.op.len) return null;
             @memcpy(f.insts.items(field), @field(b, name));
@@ -361,7 +387,7 @@ pub const Kept = struct {
         f.block_preds = .fromOwnedSlice(@constCast(b.preds));
         f.phi_incomings = .fromOwnedSlice(@constCast(b.phis));
         f.call_args = .fromOwnedSlice(@constCast(b.args));
-        const out = try k.a.create(Record);
+        const out = try alloc.create(Record);
         out.* = .{
             .needs = needs,
             .deepest = @intCast(x.deepest),
@@ -385,8 +411,10 @@ pub const Kept = struct {
     /// Who makes an instance reads the item that its caller locations are nodes of.
     fn begin(of: *anyopaque, lane: usize, key: T) void {
         const k: *const Kept = @ptrCast(@alignCast(of));
+        const def = k.db.types.get(key).fn_def.def;
+        if (def.crate < k.reuse.facts.crates) return;
         const r = &k.sides[lane].reads;
-        const item = k.reuse.facts.home(k.db.types.get(key).fn_def.def);
+        const item = k.reuse.facts.home(def);
         r.fact(item, .shell);
         r.fact(item, .body);
     }
@@ -396,8 +424,12 @@ pub const Kept = struct {
         const k: *Kept = @ptrCast(@alignCast(of));
         if (r.result != .code or r.result.code == null) return;
         try k.summaries.put(k.a, key, null);
+        const name = switch (from) {
+            .held => |idx| k.reuse.old.names[k.reuse.old.units[idx].what / 4],
+            .made => try k.sides[0].name(key) orelse return,
+        };
         try k.used.append(k.a, .{
-            .name = try k.sides[0].name(key) orelse return,
+            .name = name,
             .key = key,
             .record = r,
             .from = from,
@@ -437,7 +469,16 @@ pub const Kept = struct {
                 } else return false;
                 break :blk .{ .own_site = .{ .item = item_of, .node = @intCast(node), .called = s.called } };
             },
-            inline .function, .demanded, .address, .table, .routine, .static, .end => |v, tag| @unionInit(
+            inline .function,
+            .demanded,
+            .address,
+            .table,
+            .recast,
+            .virtual_site,
+            .routine,
+            .static,
+            .end,
+            => |v, tag| @unionInit(
                 Wanted,
                 @tagName(tag),
                 v,
@@ -671,7 +712,10 @@ pub const Kept = struct {
                 k.lost,
             });
         }
-        if (made <= k.lost + k.rows.count() / 8 and k.file != null and (k.program == null or k.proof != null)) {
+        if (made <= k.lost + k.rows.count() / 8 and
+            k.file != null and
+            (k.program == null or k.proof != null or k.lost != 0))
+        {
             return null;
         }
         k.proof = null;

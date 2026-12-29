@@ -24,6 +24,7 @@ pub const i64_eqz = 0x50;
 pub const i64_gt_u = 0x56;
 pub const i32_add = 0x6a;
 pub const i64_add = 0x7c;
+pub const i32_sub = 0x6b;
 pub const i64_sub = 0x7d;
 pub const i64_mul = 0x7e;
 pub const i64_and = 0x83;

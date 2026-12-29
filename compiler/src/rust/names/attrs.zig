@@ -62,6 +62,7 @@ pub const Asked = enum {
     rustc_intrinsic,
     rustc_non_const_trait_method,
     rustc_nounwind,
+    rustc_preserve_ub_checks,
     rustc_promotable,
     rustc_reallocator,
     rustc_std_internal_symbol,

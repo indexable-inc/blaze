@@ -147,8 +147,21 @@ pub const X86 = struct {
     const import = 0x8b;
 
     fn indirect(op: u8, image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
+        if (at + 4 > code_len) return error.InvalidInstruction;
+        if (op == import and at >= 2 and image[at - 2] == 0xff and (image[at - 1] == 0x15 or image[at - 1] == 0x25)) {
+            try relative(image[at..][0..4], at, 4, slot);
+            std.mem.writeInt(u64, image[slot..][0..8], address, .little);
+            return;
+        }
+        // A settled call/jmp to a module-defined `.global` becomes `67 E8/E9 rel32` for ELF/PE;
+        // in JIT mode `globals` may lie >2 GiB away, so turn it back into `FF 15/25 [rip + slot]`.
+        if (op == own and at >= 2 and image[at - 2] == 0x67 and (image[at - 1] == 0xe8 or image[at - 1] == 0xe9)) {
+            image[at - 2 ..][0..2].* = .{ 0xff, if (image[at - 1] == 0xe8) 0x15 else 0x25 };
+            try relative(image[at..][0..4], at, 4, slot);
+            std.mem.writeInt(u64, image[slot..][0..8], address, .little);
+            return;
+        }
         if (at < 3 or
-            at + 4 > code_len or
             image[at - 3] & 0xfb != 0x48 or
             image[at - 2] != op or
             image[at - 1] & 0xc7 != 5)
