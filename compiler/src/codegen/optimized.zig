@@ -59,31 +59,19 @@ pub const Session = struct {
         const store = &(s.store orelse return);
         if (s.pending.count() == 0) return;
         const sa = s.arena.?.allocator();
-        const replace = s.outside > s.checked / 8;
-        var w: squeeze.Writer = .{ .by = {}, .a = sa };
-        var misses: usize = 0;
-        for (s.touched.keys()) |key| {
-            const old = store.rows.get(key);
-            if (!replace and old != null and old.?.base) continue;
-            const bytes = if (old) |row| row.bytes else s.pending.get(key) orelse continue;
-            if (old == null) misses += 1;
-            try w.bytes.appendSlice(sa, &key);
-            const pos = w.bytes.items.len;
-            try w.bytes.appendNTimes(sa, 0, 4);
-            try w.bytes.appendSlice(sa, bytes);
-            mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(bytes.len), .little);
-        }
-        if (misses == 0) return;
-        if (@import("../accel/platform.zig").timing()) {
-            std.debug.print("pack {s} missing functions {d} distinct {d} key bytes {d} payload bytes {d}\n", .{
-                store.paths[0],          s.made, misses, misses * @sizeOf(pack.Key),
-                s.pending_payload_bytes,
-            });
-        }
         const lease = @import("../fast/work_pool.zig").acquireSharedPool() catch null;
         defer if (lease) |owned| owned.release();
         const team = if (lease) |owned| owned.pool else null;
-        try store.writePack(replace, w.bytes.items, team);
+        try store.publishPending(
+            sa,
+            s.touched.keys(),
+            &s.pending,
+            s.checked,
+            s.outside,
+            s.made,
+            s.pending_payload_bytes,
+            team,
+        );
     }
 
     fn of(context: *anyopaque) *Session {
