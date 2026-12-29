@@ -6107,3 +6107,281 @@ test "x86 AVX2 and AVX-512 share incoming homes across skippable loop and exit p
         }
     }
 }
+
+test "avx2_pair shares rotated phi incoming homes to eliminate redundant backedge vmovdqa and runs unrolled 256-bit loops" {
+    const a = testing.allocator;
+    const avx2_fma: CpuFeatures = .{ .avx = true, .avx2 = true, .fma = true };
+
+    // 1. Rotated 256-bit `vfma` reduction loop with 2-pred exit phi shares `wide_inc` (zero YMM reg-reg copies).
+    {
+        var b = try ssa.SsaBuilder.init(a, "dot_fma_rotated", &.{ .ptr, .ptr, .u64 }, .f32);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const n = try b.param(2);
+        const z = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .f32x4);
+        try b.declareVar(2, .f32x4);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, z);
+        try b.writeVar(2, entry, z);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const a0 = try b.readVar(1, head);
+        const a1 = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const ap = try b.gep(pa, i, 32);
+        const bp = try b.gep(pb, i, 32);
+        try b.writeVar(1, body, try b.vfma(.f32x4, try b.load128(.f32x4, ap, 0), try b.load128(.f32x4, bp, 0), a0));
+        try b.writeVar(2, body, try b.vfma(.f32x4, try b.load128(.f32x4, ap, 16), try b.load128(.f32x4, bp, 16), a1));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        const merged = try b.v128(.vadd_f32x4, a0, a1);
+        try b.ret(try b.reinterpret(try b.v128(.vword0, merged, NONE), .f32));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const opt = @import("../../ir/opt.zig");
+        _ = try opt.optimizeModule(a, &m);
+
+        var img = try x86.compileModuleFor(a, &m, .native, avx2_fma);
+        defer img.deinit(a);
+        // Expect 256-bit FMA instructions and zero redundant YMM reg-reg `vmovdqa` copies (`C5 FD 6F` / `C5 7D 6F` /
+        // `C4 C1 7D 6F`).
+        const code = img.functionBytes(0);
+        var fma_count: usize = 0;
+        var vmovdqa_ymm: usize = 0;
+        var pos: usize = 0;
+        while (pos + 4 <= code.len) : (pos += 1) {
+            if (code[pos] == 0xc4 and (code[pos + 1] & 0x1f) == 0x02 and code[pos + 3] == 0xb8) fma_count += 1;
+            if (code[pos] == 0xc5 and (code[pos + 1] & 0x7f) == 0x7d and code[pos + 2] == 0x6f) vmovdqa_ymm += 1;
+            if (code[pos] == 0xc4 and (code[pos + 1] & 0x1f) == 0x01 and (code[pos + 2] & 0x7f) == 0x7d and
+                code[pos + 3] == 0x6f)
+            {
+                vmovdqa_ymm += 1;
+            }
+        }
+        try testing.expect(fma_count >= 5);
+        try testing.expectEqual(@as(usize, 0), vmovdqa_ymm);
+    }
+
+    // 2. End-to-end unrolled + 4x split 256-bit `sum_i32` compiles cleanly and passes JIT execution across 0..17.
+    {
+        var b = try ssa.SsaBuilder.init(a, "sum_i32_unrolled_jit", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const z = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u32x4);
+        try b.declareVar(2, .u32x4);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, z);
+        try b.writeVar(2, entry, z);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const a0 = try b.readVar(1, head);
+        const a1 = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const bp = try b.gep(p, i, 32);
+        try b.writeVar(1, body, try b.v128(.vadd_u32x4, a0, try b.load128(.u32x4, bp, 0)));
+        try b.writeVar(2, body, try b.v128(.vadd_u32x4, a1, try b.load128(.u32x4, bp, 16)));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.v128(.vsum_u32x4, try b.v128(.vadd_u32x4, a0, a1), NONE));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const opt = @import("../../ir/opt.zig");
+        _ = try opt.optimizeModule(a, &m);
+
+        var img = try x86.compileModuleFor(a, &m, .native, avx2_fma);
+        defer img.deinit(a);
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2) {
+                var jit = try @import("../jit.zig").JitArena.load(a, &img);
+                defer jit.deinit();
+                const func = try jit.getFn(*const fn ([*]const u32, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+                var buf: [18 * 8]u32 = undefined;
+                for (0..buf.len) |k| buf[k] = @truncate(@as(u64, k + 1) *% 2654435761);
+                for (0..18) |n_val| {
+                    var lanes: [4]u32 = @splat(0);
+                    for (0..n_val * 8) |k| lanes[k & 3] +%= buf[k];
+                    const want: u64 = @as(u64, lanes[0]) + lanes[1] + lanes[2] + lanes[3];
+                    try testing.expectEqual(want, func(&buf, n_val));
+                }
+            }
+        }
+    }
+
+    // 3. End-to-end unrolled 256-bit `.encoded` (`vpshufb`) map loop passes JIT execution across 0..17.
+    {
+        const vpshufb_lo = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+        const vpshufb_hi = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = true }).encode();
+        var b = try ssa.SsaBuilder.init(a, "pshufb_unrolled_jit", &.{ .ptr, .ptr, .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const lut = try b.param(2);
+        const n = try b.param(3);
+        const t0 = try b.load128(.u8x16, lut, 0);
+        const t1 = try b.load128(.u8x16, lut, 16);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const sp = try b.gep(src, i, 32);
+        const dp = try b.gep(dst, i, 32);
+        const x0 = try b.load128(.u8x16, sp, 0);
+        const x1 = try b.load128(.u8x16, sp, 16);
+        try b.store128(dp, try b.encoded(vpshufb_lo, .u8x16, &.{ t0, t1, x0, x1 }), 0);
+        try b.store128(dp, try b.encoded(vpshufb_hi, .u8x16, &.{ t0, t1, x0, x1 }), 16);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(NONE);
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const opt = @import("../../ir/opt.zig");
+        _ = try opt.optimizeModule(a, &m);
+
+        var img = try x86.compileModuleFor(a, &m, .native, avx2_fma);
+        defer img.deinit(a);
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2) {
+                var jit = try @import("../jit.zig").JitArena.load(a, &img);
+                defer jit.deinit();
+                const func = try jit.getFn(
+                    *const fn ([*]const u8, [*]u8, [*]const u8, u64) callconv(.{ .x86_64_sysv = .{} }) void,
+                    0,
+                );
+                var lut_buf: [32]u8 = undefined;
+                for (0..16) |k| {
+                    lut_buf[k] = "0123456789abcdef"[k];
+                    lut_buf[k + 16] = "fedcba9876543210"[k];
+                }
+                var src_buf: [18 * 32]u8 = undefined;
+                for (0..src_buf.len) |k| src_buf[k] = @truncate((k * 7 + 3) & 0x0f);
+                for (0..18) |n_val| {
+                    var dst_buf: [18 * 32]u8 = @splat(0xaa);
+                    func(&src_buf, &dst_buf, &lut_buf, n_val);
+                    for (0..n_val * 32) |k| {
+                        const lane_base: usize = if ((k & 16) == 0) 0 else 16;
+                        try testing.expectEqual(lut_buf[lane_base + src_buf[k]], dst_buf[k]);
+                    }
+                    for (n_val * 32..dst_buf.len) |k| try testing.expectEqual(@as(u8, 0xaa), dst_buf[k]);
+                }
+            }
+        }
+    }
+
+    // 4. `togetherScalar` / `togetherPaired` / `edgeAlreadyWrote`: matching shared predecessors share one incoming
+    //    slot and emit one write, while conflicting shared predecessors keep independent incoming slots.
+    {
+        var arena = heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const s = arena.allocator();
+        var f: Function = .{ .name = "together_edges" };
+        for (0..2) |i| try f.insts.append(s, .{ .op = .phi, .ty = .u64x2, .lhs = @intCast(i * 2), .rhs = 2 });
+        for (0..4) |i| try f.phi_incomings.append(s, .{ .block = @intCast(i), .value = @intCast(i + 2) });
+        const incoming = [_]Id{ 9, NONE };
+        try testing.expect(!togetherScalar(&f, &incoming, &.{0}, 9, 1));
+        f.phi_incomings.items[2].block = 1;
+        try testing.expect(!togetherScalar(&f, &incoming, &.{0}, 9, 1));
+        f.phi_incomings.items[2].value = 3;
+        try testing.expect(togetherScalar(&f, &incoming, &.{0}, 9, 1));
+
+        for ([_]bool{ false, true }) |conflict| {
+            var b = try ssa.SsaBuilder.init(
+                a,
+                if (conflict) "pair_conflict" else "pair_share",
+                &.{ .ptr, .u64, .u64 },
+                .void,
+            );
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const left = try b.createBlock();
+            const right = try b.createBlock();
+            const join_a = try b.createBlock();
+            const join_b = try b.createBlock();
+            b.switchToBlock(entry);
+            const p = try b.param(0);
+            const c0 = try b.param(1);
+            const c1 = try b.param(2);
+            const x0 = try b.load128(.u64x2, p, 0);
+            const x1 = try b.load128(.u64x2, p, 16);
+            const y0 = try b.load128(.u64x2, p, 32);
+            const y1 = try b.load128(.u64x2, p, 48);
+            try b.declareVar(0, .u64x2);
+            try b.declareVar(1, .u64x2);
+            try b.declareVar(2, .u64x2);
+            try b.declareVar(3, .u64x2);
+            try b.branch(c0, left, right);
+            b.switchToBlock(left);
+            try b.writeVar(0, left, x0);
+            try b.writeVar(1, left, x1);
+            try b.writeVar(2, left, if (conflict) y0 else x0);
+            try b.writeVar(3, left, if (conflict) y1 else x1);
+            try b.branch(c1, join_a, join_b);
+            b.switchToBlock(right);
+            try b.writeVar(0, right, y0);
+            try b.writeVar(1, right, y1);
+            try b.writeVar(2, right, if (conflict) x0 else y0);
+            try b.writeVar(3, right, if (conflict) x1 else y1);
+            try b.branch(c1, join_a, join_b);
+            try b.sealBlock(join_a);
+            try b.sealBlock(join_b);
+            b.switchToBlock(join_a);
+            try b.store128(p, try b.readVar(0, join_a), 64);
+            try b.store128(p, try b.readVar(1, join_a), 80);
+            try b.ret(NONE);
+            b.switchToBlock(join_b);
+            try b.store128(p, try b.readVar(2, join_b), 64);
+            try b.store128(p, try b.readVar(3, join_b), 80);
+            try b.ret(NONE);
+            var df = try b.finish();
+            defer df.deinit(a);
+            var lowered = (try lower(a, &df, avx2_fma)).?;
+            defer lowered.deinit(a);
+            try ssa.validateFunc(a, &lowered, null);
+            var slots32: usize = 0;
+            for (lowered.insts.items(.op), lowered.insts.items(.lhs)) |op, sz| {
+                if (op == .stack_alloc and sz == 32) slots32 += 1;
+            }
+            if (conflict) try testing.expect(slots32 >= 6) else try testing.expect(slots32 <= 5);
+        }
+    }
+}
