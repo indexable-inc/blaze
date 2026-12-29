@@ -228,7 +228,6 @@ test "rust.ext_effects a panic that constants rule out is none" {
                 "{ f() }",
             .{ .fault = "Forbidden effect panic in f -> booms -> boom" },
         },
-        // A target has the bits of its number, also below zero.
         // The bits of a float have another order than its numbers.
         .{
             "const LOW:f64=-1.0; fn f()->i32 / {} { if LOW < 1.0 { booms() } else { 3 } } " ++ entry ++ "{ f() }",
