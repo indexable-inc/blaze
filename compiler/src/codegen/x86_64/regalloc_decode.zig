@@ -200,6 +200,18 @@ fn ripPatchPos(code: []const u8, word_idx: u32, rd: u5, expected_op: u8) u32 {
     return start;
 }
 
+/// Validates an x86-64 `extern_addr` patch: either RIP-relative `call/jmp [rip + disp32]`
+/// (`FF 15/25 disp32`, `rd == 0`) or `mov rd, [rip + disp32]` (`48/4c 8b /r disp32`).
+fn externPatchPos(code: []const u8, word_idx: u32, rd: u5) u32 {
+    if (word_idx >= 2 and word_idx <= code.len and code.len - word_idx >= 4) {
+        const start = word_idx - 2;
+        if (code[start] == 0xff and (code[start + 1] == 0x15 or code[start + 1] == 0x25)) {
+            return if (rd == 0) start else math.maxInt(u32);
+        }
+    }
+    return ripPatchPos(code, word_idx, rd, 0x8b);
+}
+
 pub fn input(
     a: mem.Allocator,
     f: *const ssa.Function,
@@ -260,7 +272,7 @@ pub fn input(
             }),
         },
         .external => |p| try externs.append(a, .{
-            .pos = ripPatchPos(e.code, p.word_idx, p.rd, 0x8b),
+            .pos = externPatchPos(e.code, p.word_idx, p.rd),
             .rd = NO,
             .value = p.sym_id,
         }),
@@ -899,6 +911,16 @@ fn instruction(r: *Reader) ?Step {
             s.rd = reg;
             return s;
         },
+        0xff => {
+            if (prefix != .none) return null;
+            if (rm == NO and (!m.rip or r.rex != null)) return null;
+            if (rm == SP) return null;
+            return switch (m.reg & 7) {
+                2 => .{ .kind = .call_reg, .a = rm },
+                4 => .{ .kind = .jump_reg, .a = rm },
+                else => null,
+            };
+        },
         else => {},
     }
     if (rm == NO) return null;
@@ -1023,11 +1045,6 @@ fn instruction(r: *Reader) ?Step {
                 },
                 else => null,
             };
-        },
-        0xff => return switch (m.reg & 7) {
-            2 => .{ .kind = .call_reg, .a = rm },
-            4 => .{ .kind = .jump_reg, .a = rm },
-            else => null,
         },
         else => return null,
     }

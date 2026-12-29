@@ -425,6 +425,7 @@ const Const = union(enum) {
     fn_ptr: u32,
     str_ptr: u32,
     global_addr: u32,
+    extern_addr: u32,
 };
 
 pub const Cell = packed struct(u64) {
@@ -1104,6 +1105,7 @@ pub fn For(comptime Isa: type) type {
                     .fn_ptr => |target| c.ops[v] == .fn_ptr and c.aux[v] == target,
                     .str_ptr => |off| c.ops[v] == .str_ptr and c.lhs[v] == off,
                     .global_addr => |off| c.ops[v] == .global_addr and c.lhs[v] == off,
+                    .extern_addr => |sym| c.ops[v] == .extern_addr and c.lhs[v] == sym,
                 },
                 .addr => if (c.addrOfValue(v)) |base| base == cell.val else false,
                 else => false,
@@ -1336,7 +1338,9 @@ pub fn For(comptime Isa: type) type {
             const op = c.ops[v];
             if (op == .const_u64) return c.ops[x] == .const_u64 and c.in.f.constValueAt(x) == c.in.f.constValueAt(v);
             if (op == .fn_ptr) return c.ops[x] == .fn_ptr and c.aux[x] == c.aux[v];
-            if (op == .str_ptr or op == .global_addr) return c.ops[x] == op and c.lhs[x] == c.lhs[v];
+            if (op == .str_ptr or op == .global_addr or op == .extern_addr) {
+                return c.ops[x] == op and c.lhs[x] == c.lhs[v];
+            }
             if (c.addrOfValue(v)) |av| {
                 if (c.addrOfValue(x)) |ax| return ax == av;
             }
@@ -2887,7 +2891,15 @@ pub fn For(comptime Isa: type) type {
             if ((s.kind == .call) != (c.ops[i] == .call) or (s.kind == .call_reg and c.ops[i] != .call_indirect)) {
                 return c.fail(.unsupported, NONE, NONE, .junk);
             }
-            if (s.kind == .call) try c.patched("call", c.aux[i]) else try c.expect(s.a, id(c.aux[i]), .wrong_argument);
+            if (s.kind == .call) {
+                try c.patched("call", c.aux[i]);
+            } else if (c.in.abi.x86 and !c.in.sfi and s.a == NO) {
+                const callee = c.aux[i];
+                if (c.ops[callee] != .extern_addr) return c.fail(.wrong_patch, NONE, callee, .junk);
+                try c.patched("extern_addr", c.lhs[callee]);
+            } else {
+                try c.expect(s.a, id(c.aux[i]), .wrong_argument);
+            }
             const abi = c.in.choice(c.in.f.callConvention(i));
             var cursor = Cursor{ .abi = abi, .stack = abi.shadow };
             for (c.in.f.physicalArgs(i)) |v| switch (cursor.next(if (c.in.sfi) .u64 else tys[v])) {
@@ -3077,7 +3089,15 @@ pub fn For(comptime Isa: type) type {
             if (c.ops[c.last - 1] != .ret) return c.fail(.unsupported, NONE, NONE, .junk);
             if (c.s.sp != c.in.entry_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
             if ((s.kind == .jump) != (c.ops[i] == .call)) return c.fail(.unsupported, NONE, NONE, .junk);
-            if (s.kind == .jump) try c.patched("call", c.aux[i]) else try c.expect(s.a, id(c.aux[i]), .wrong_argument);
+            if (s.kind == .jump) {
+                try c.patched("call", c.aux[i]);
+            } else if (c.in.abi.x86 and !c.in.sfi and s.a == NO) {
+                const callee = c.aux[i];
+                if (c.ops[callee] != .extern_addr) return c.fail(.wrong_patch, NONE, callee, .junk);
+                try c.patched("extern_addr", c.lhs[callee]);
+            } else {
+                try c.expect(s.a, id(c.aux[i]), .wrong_argument);
+            }
             const tys = c.in.f.insts.items(.ty);
             const abi = c.in.choice(c.in.f.callConvention(i));
             var cursor = Cursor{ .abi = abi, .stack = abi.shadow };
@@ -3121,7 +3141,7 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn hasRipSymPatch(c: *const Self) bool {
-            inline for (.{ "fn_ptr", "str_ptr", "global_addr" }) |name| {
+            inline for (.{ "fn_ptr", "str_ptr", "global_addr", "extern_addr" }) |name| {
                 const list = @field(c.in.patches, name);
                 const k = meta.fieldIndex(Patches, name).?;
                 if (c.used[k] < list.len and list[c.used[k]].pos == c.pos) return true;
@@ -3130,7 +3150,7 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn consumeRipSymPatch(c: *Self, rd: u8) Error!?Cell {
-            inline for (.{ "fn_ptr", "str_ptr", "global_addr" }) |name| {
+            inline for (.{ "fn_ptr", "str_ptr", "global_addr", "extern_addr" }) |name| {
                 const list = @field(c.in.patches, name);
                 const k = meta.fieldIndex(Patches, name).?;
                 if (c.used[k] < list.len and list[c.used[k]].pos == c.pos) {
@@ -3610,7 +3630,7 @@ pub fn For(comptime Isa: type) type {
             if (until == c.pos) switch (op) {
                 // No code: either nothing to do or folded into a later user.
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop, .const_u64 => return,
-                .fn_ptr, .str_ptr, .global_addr => return if (c.in.locs[first].tag == .remat or
+                .fn_ptr, .str_ptr, .global_addr, .extern_addr => return if (c.in.locs[first].tag == .remat or
                     c.in.locs[first].tag == .none)
                 {} else c.fail(.result_not_in_home, NONE, first, .junk),
                 .atomic_fence => {
@@ -3841,8 +3861,8 @@ pub fn For(comptime Isa: type) type {
                     c.clobber(c.in.abi.thread);
                     try c.patched("thread_addr", c.lhs[first]);
                 },
-                .extern_addr => try c.patched("extern_addr", c.lhs[first]),
-                inline .str_ptr, .global_addr => |tag| if (!c.in.abi.x86) try c.patched(@tagName(tag), c.lhs[first]),
+                inline .str_ptr, .global_addr, .extern_addr => |tag| if (!c.in.abi.x86)
+                    try c.patched(@tagName(tag), c.lhs[first]),
                 else => {},
             }
             var jt_norm_checked = false;
@@ -4172,7 +4192,7 @@ pub fn For(comptime Isa: type) type {
             const need_deps = c.group_deps[i] & ~c.const_leaves;
             switch (op) {
                 .const_u64 => return c.holds(cell, id(i)) == true,
-                .fn_ptr, .str_ptr, .global_addr => if (c.in.abi.x86) return c.holds(cell, id(i)) == true,
+                .fn_ptr, .str_ptr, .global_addr, .extern_addr => if (c.in.abi.x86) return c.holds(cell, id(i)) == true,
                 // Untouched since the pad began, which only the unwinder enters.
                 .caught => return cell.tag == .in and cell.val == c.in.abi.result[0],
                 .copy, .reinterpret => if (try c.isCopy(cell, c.lhs[i])) return true,

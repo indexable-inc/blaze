@@ -404,7 +404,7 @@ const Batch = struct {
 };
 
 /// Makes the references to what the module itself defines direct: `mov rd, [rip + slot]` becomes a `lea`, and
-/// `call [rip + slot]` a call with a prefix that means nothing to it.
+/// `call/jmp [rip + slot]` a direct call/jmp with a prefix that preserves the 6-byte instruction length.
 fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenError!void {
     var kept: usize = 0;
     for (out.extern_patches.items) |p| {
@@ -415,13 +415,17 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
             kept += 1;
             continue;
         }
-        if (p.word_idx < 3) return error.UnsupportedOp;
-        const before = out.bytes.items[p.word_idx - 3 ..][0..3];
-        const called = before[1] == 0xFF and before[2] == 0x15;
-        if (called and place == .code) {
-            before[1..3].* = .{ 0x67, 0xE8 };
-        } else if (!called and (before[0] & 0xfb) == 0x48 and before[1] == 0x8b and (before[2] & 0xc7) == 0x05) {
-            before[1] = 0x8D;
+        if (p.word_idx < 2 or p.word_idx + 4 > out.bytes.items.len) return error.UnsupportedOp;
+        const tail = out.bytes.items[p.word_idx - 2 ..][0..2];
+        const called = tail[0] == 0xFF and tail[1] == 0x15;
+        const jumped = tail[0] == 0xFF and tail[1] == 0x25;
+        if (called or jumped) {
+            tail.* = .{ 0x67, if (called) 0xE8 else 0xE9 };
+        } else if (p.word_idx >= 3 and
+            (out.bytes.items[p.word_idx - 3] & 0xfb) == 0x48 and
+            tail[0] == 0x8b and (tail[1] & 0xc7) == 0x05)
+        {
+            tail[0] = 0x8D;
         } else return error.UnsupportedOp;
         switch (place) {
             .import => unreachable,

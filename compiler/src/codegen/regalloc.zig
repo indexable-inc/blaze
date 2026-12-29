@@ -1312,6 +1312,9 @@ pub fn For(comptime Config: type) type {
             const worth = try scratch.alloc(u64, n);
             @memset(worth, 0);
             const constants = Config.REMAT_CONSTANTS and mode == .native;
+            const fold_extern_call = @hasDecl(Config, "FOLD_EXTERN_CALL") and
+                Config.FOLD_EXTERN_CALL and
+                mode == .native;
             @memset(loose, false);
             for (func.blocks.items, 0..) |block, b| {
                 for (block.inst_start..block.inst_end) |i| {
@@ -1323,6 +1326,13 @@ pub fn For(comptime Config: type) type {
                                 if (often[b] > often[alive.home[x.value]] and
                                     Config.prefersRegister(func, @intCast(i), alive.count))
                                     loose[x.value] = true;
+                                continue;
+                            }
+                            if (fold_extern_call and
+                                ops[i] == .call_indirect and
+                                x.kind == .aux and
+                                ops[x.value] == .extern_addr)
+                            {
                                 continue;
                             }
                             worth[x.value] += often[x.block orelse b];

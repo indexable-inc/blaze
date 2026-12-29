@@ -22,6 +22,7 @@ const testing = std.testing;
 const assert = std.debug.assert;
 const heap = std.heap;
 const lang = std.lang;
+const fmt = std.fmt;
 
 /// The system the code is for: what C means there, and how its stack grows. A function or a call can
 /// name another convention.
@@ -3763,9 +3764,11 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
 /// Whether the instruction that ends with the disp32 after `before` reads eight bytes there: a `mov` into any
 /// register, a call or a jump. Another would take the slot of an import for the import.
 pub fn readsSlot(before: []const u8) bool {
+    if (before.len >= 2 and before[before.len - 2] == 0xFF) {
+        return before[before.len - 1] == 0x15 or before[before.len - 1] == 0x25;
+    }
     if (before.len < 3) return false;
     const last = before[before.len - 3 ..];
-    if (last[1] == 0xFF) return last[2] == 0x15 or last[2] == 0x25;
     return last[0] & 0xF8 == 0x48 and last[1] == 0x8B and last[2] & 0xC7 == 0x05;
 }
 
@@ -4053,10 +4056,11 @@ fn ArchConfig(comptime win: bool, comptime bmi2: bool) type {
         }
 
         pub const REMAT_CONSTANTS = true;
+        pub const FOLD_EXTERN_CALL = true;
 
         pub fn canRemat(func: *const ssa.Function, v: ssa.ValueId) bool {
             return switch (func.insts.items(.op)[v]) {
-                .const_u64, .global_addr, .str_ptr, .fn_ptr => true,
+                .const_u64, .global_addr, .str_ptr, .fn_ptr, .extern_addr => true,
                 .add => stackAddOffset(func, v) != null,
                 else => false,
             };
@@ -4757,9 +4761,13 @@ const Lower = struct {
                 assert(inst.ty != .u16 or val <= 0xffff);
                 if (val == 0) try enc.xorReg32(c.b, c.a, r, r) else try enc.movImmAuto(c.b, c.a, r, val);
             },
-            .global_addr, .str_ptr, .fn_ptr => {
+            .global_addr, .str_ptr, .fn_ptr, .extern_addr => {
                 if (c.strict) return error.UnsupportedOp;
-                try enc.leaRipRel32(c.b, c.a, r, 0);
+                if (inst.op == .extern_addr) {
+                    try enc.loadRipRel32(c.b, c.a, r, 0);
+                } else {
+                    try enc.leaRipRel32(c.b, c.a, r, 0);
+                }
                 const code_offset = math.cast(u32, c.b.items.len) orelse return error.RipOutOfRange;
                 const rd: u5 = @backingInt(r);
                 const site = c.refSite(v);
@@ -4779,6 +4787,12 @@ const Lower = struct {
                     .fn_ptr => .{ .function = .{
                         .word_idx = code_offset - 4,
                         .target_fn = inst.aux,
+                        .rd = rd,
+                        .site = site,
+                    } },
+                    .extern_addr => .{ .external = .{
+                        .word_idx = code_offset - 4,
+                        .sym_id = inst.lhs,
                         .rd = rd,
                         .site = site,
                     } },
@@ -6264,28 +6278,13 @@ const Lower = struct {
                 try ops.emit(lowering, ssa_inst);
                 if (lowering.dirtiesUpper(inst_index)) lowering.ymm_dirty = true;
             },
-            .fn_ptr, .str_ptr, .global_addr => {
+            .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
                 if (lowering.strict) return error.UnsupportedOp;
                 const dst = lowering.loc[inst_index];
                 if (dst.tag != .none and dst.tag != .remat) {
                     try lowering.emitMove(dst, .{ .tag = .remat, .val = @intCast(inst_index) });
                 }
                 return;
-            },
-            .extern_addr => {
-                if (lowering.strict) return error.UnsupportedOp;
-                const dst = lowering.loc[inst_index];
-                const dst_reg: Reg = if (isGpReg(dst) and ssa_inst.ty != .u16) reg(dst) else .rax;
-                result = dst_reg;
-                // The address of an import is in a slot that the loader or the JIT fills.
-                try enc.loadRipRel32(machine_code, a, dst_reg, 0);
-                const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
-                try lowering.refs.append(a, .{ .external = .{
-                    .word_idx = code_offset - 4,
-                    .sym_id = ssa_inst.lhs,
-                    .rd = @backingInt(dst_reg),
-                    .site = lowering.refSite(inst_index),
-                } });
             },
             .thread_addr => {
                 if (lowering.strict) return error.UnsupportedOp;
@@ -6708,7 +6707,10 @@ const Lower = struct {
             if (ssa_inst.op == .vector) return error.UnsupportedOp;
         }
         try lowering.emitVzeroupperIfDirty();
-        if (ssa_inst.op == .call_indirect) try lowering.read(ssa_inst.aux, .r11);
+        const direct_extern = ssa_inst.op == .call_indirect and
+            !lowering.strict and
+            lowering.f.insts.items(.op)[ssa_inst.aux] == .extern_addr;
+        if (ssa_inst.op == .call_indirect and !direct_extern) try lowering.read(ssa_inst.aux, .r11);
         const called = lowering.callRow(inst_index);
         // A callee type names the convention or that there are unnamed arguments, not both.
         const variadic = ssa_inst.op == .call_indirect and
@@ -6729,7 +6731,17 @@ const Lower = struct {
             }
             assert(regalloc.Save.atInst(lowering.call_saves, @intCast(inst_index)).len == 0);
             try lowering.undo();
-            if (ssa_inst.op == .call_indirect) {
+            if (direct_extern) {
+                try enc.jmpRipRel32(machine_code, a, 0);
+                const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
+                const ext_id = ssa_inst.aux;
+                try lowering.refs.append(a, .{ .external = .{
+                    .word_idx = code_offset - 4,
+                    .sym_id = lowering.f.insts.items(.lhs)[ext_id],
+                    .rd = 0,
+                    .site = lowering.refSite(ext_id),
+                } });
+            } else if (ssa_inst.op == .call_indirect) {
                 try enc.jmpReg64(machine_code, a, .r11);
             } else {
                 try enc.jmpRel32(machine_code, a, 0);
@@ -6745,6 +6757,16 @@ const Lower = struct {
         if (ssa_inst.op == .syscall) {
             try enc.movImm32(machine_code, a, .rax, ssa_inst.aux);
             try enc.syscall(machine_code, a);
+        } else if (direct_extern) {
+            try enc.callRipRel32(machine_code, a, 0);
+            const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
+            const ext_id = ssa_inst.aux;
+            try lowering.refs.append(a, .{ .external = .{
+                .word_idx = code_offset - 4,
+                .sym_id = lowering.f.insts.items(.lhs)[ext_id],
+                .rd = 0,
+                .site = lowering.refSite(ext_id),
+            } });
         } else if (ssa_inst.op == .call_indirect) {
             try enc.callReg64(machine_code, a, .r11);
         } else {
@@ -13332,7 +13354,7 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             };
             break :blk if (mode == .native) @intFromPtr(&Helper.targetSysv) else @intFromPtr(&Helper.targetWin);
         } else 0x1000;
-        const ext_name = try std.fmt.allocPrint(
+        const ext_name = try fmt.allocPrint(
             a,
             "{s}{s}",
             .{ @import("jit.zig").JitArena.known, mem.asBytes(&helper_addr) },
@@ -13371,8 +13393,14 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             const g2_v = try b.bitOr(try b.load64(g2, 0), try b.load64(g2, 0));
             const g3_v = try b.bitOr(try b.load64(g3, 0), try b.load64(g3, 0));
             const s1_v = try b.bitOr(try b.load8(s1, 0), try b.load8(s1, 0));
+            // Keep `ep` live for three non-call uses so it gets a direct non-rax GPR load
+            // alongside the folded `call [rip + disp32]`.
+            const ep_nz = try b.bitAnd(
+                try b.bitAnd(try b.cmp(.cmp_ne, ep, try b.constU64(0)), try b.cmp(.cmp_ne, ep, try b.constU64(1))),
+                try b.cmp(.cmp_ne, ep, try b.constU64(2)),
+            );
             const s1_acc = try b.add(try b.add(g2_v, g3_v), s1_v);
-            const total = try b.add(try b.add(s0_acc, s1_acc), r_fn);
+            const total = try b.add(try b.add(s0_acc, s1_acc), try b.add(r_fn, ep_nz));
             // Actually invoke `ep` so a wrong slot address vs target pointer would fail immediately.
             const r_ext = try b.callIndirect(ep, .u64, &.{total});
             try b.ret(r_ext);
@@ -13415,9 +13443,9 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
         try t.expect(rip_low >= 1);
         try t.expect(rip_ext >= 1);
         try t.expectEqual(@as(usize, 0), rax_bounces);
-        // Every global/extern patch must record its actual encoded rd (remat call-reloads may add extra LEA patches).
+        // Every global/extern patch must record its actual encoded rd (remat call-reloads may add extra patches).
         try t.expect(cm.global_patches.items.len >= 5);
-        try t.expectEqual(@as(usize, 1), cm.extern_patches.items.len);
+        try t.expect(cm.extern_patches.items.len >= 2);
         var saw_nonzero_rd = false;
         for (cm.global_patches.items) |gp| {
             const rex_b = cm.asBytes()[gp.word_idx - 3];
@@ -13427,11 +13455,23 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             if (gp.rd != 0) saw_nonzero_rd = true;
         }
         try t.expect(saw_nonzero_rd);
-        const ep = cm.extern_patches.items[0];
-        const ep_rex = cm.asBytes()[ep.word_idx - 3];
-        const ep_modrm = cm.asBytes()[ep.word_idx - 1];
-        try t.expectEqual(@as(u5, @intCast(((ep_rex >> 2 & 1) << 3) | (ep_modrm >> 3 & 7))), ep.rd);
-        try t.expect(ep.rd != 0);
+        var saw_ext_load = false;
+        var saw_ext_call = false;
+        for (cm.extern_patches.items) |ep| {
+            const raw = cm.asBytes();
+            if (raw[ep.word_idx - 2] == 0xff and raw[ep.word_idx - 1] == 0x15) {
+                try t.expectEqual(@as(u5, 0), ep.rd);
+                saw_ext_call = true;
+            } else {
+                const ep_rex = raw[ep.word_idx - 3];
+                const ep_modrm = raw[ep.word_idx - 1];
+                try t.expectEqual(@as(u5, @intCast(((ep_rex >> 2 & 1) << 3) | (ep_modrm >> 3 & 7))), ep.rd);
+                try t.expect(ep.rd != 0);
+                saw_ext_load = true;
+            }
+        }
+        try t.expect(saw_ext_load);
+        try t.expect(saw_ext_call);
 
         // Verify IPRA clobberMask records every GPR written by `leaf_rip_id` (including direct RIP-rel targets).
         const leaf_bytes = cm.functionBytes(leaf_rip_id);
@@ -13464,7 +13504,7 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             else
                 .{ .x86_64_win = .{} };
             const runRip = try arena.getFn(*const fn (u64) callconv(abi) u64, rip_id);
-            const expected: u64 = (0x11 + 0x22 + 0x33 + 0x44 + 'a' + 'o' + (100 + 13)) + 77;
+            const expected: u64 = (0x11 + 0x22 + 0x33 + 0x44 + 'a' + 'o' + (100 + 13) + 1) + 77;
             try t.expectEqual(expected, runRip(100));
         }
     }
@@ -13645,7 +13685,7 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             const pf = try b.externAddr(sym_code);
             const r = try b.callIndirect(pf, .u64, &.{x});
             const pg = try b.externAddr(sym_glob);
-            const gv = try b.load64(pg, 0);
+            const gv = try b.bitOr(try b.load64(pg, 0), try b.load64(pg, 0));
             try b.ret(try b.add(r, gv));
             break :blk try sm.addFunction(a, try b.finish());
         };
@@ -13665,6 +13705,463 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             defer arena.deinit();
             const runSettle = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, user_fn);
             try t.expectEqual(@as(u64, 5 + 9 + 0x5a), runSettle(5));
+        }
+    }
+}
+
+test "x86 call_indirect extern_addr folds to RIP-relative call/jmp and rematerializes without spills" {
+    const t = testing;
+    const a = t.allocator;
+    const Sysv = struct {
+        fn addOne(v: u64) callconv(.{ .x86_64_sysv = .{} }) u64 {
+            return v + 1;
+        }
+
+        fn mulTwo(v: u64) callconv(.{ .x86_64_sysv = .{} }) u64 {
+            return v *% 2;
+        }
+
+        fn apply(
+            f: *const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+            x: u64,
+        ) callconv(.{ .x86_64_sysv = .{} }) u64 {
+            return f(x) +% 5;
+        }
+    };
+    const Win64 = struct {
+        fn addOne(v: u64) callconv(.{ .x86_64_win = .{} }) u64 {
+            return v + 1;
+        }
+
+        fn mulTwo(v: u64) callconv(.{ .x86_64_win = .{} }) u64 {
+            return v *% 2;
+        }
+
+        fn apply(f: *const fn (u64) callconv(.{ .x86_64_win = .{} }) u64, x: u64) callconv(.{ .x86_64_win = .{} }) u64 {
+            return f(x) +% 5;
+        }
+    };
+    const jit = @import("jit.zig");
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const add_addr: u64 = if (comptime @import("builtin").cpu.arch == .x86_64)
+            (if (mode == .native) @intFromPtr(&Sysv.addOne) else @intFromPtr(&Win64.addOne))
+        else
+            0x1000;
+        const mul_addr: u64 = if (comptime @import("builtin").cpu.arch == .x86_64)
+            (if (mode == .native) @intFromPtr(&Sysv.mulTwo) else @intFromPtr(&Win64.mulTwo))
+        else
+            0x2000;
+        const apply_addr: u64 = if (comptime @import("builtin").cpu.arch == .x86_64)
+            (if (mode == .native) @intFromPtr(&Sysv.apply) else @intFromPtr(&Win64.apply))
+        else
+            0x3000;
+        const add_name = try fmt.allocPrint(a, "{s}{s}", .{ jit.JitArena.known, mem.asBytes(&add_addr) });
+        defer a.free(add_name);
+        const mul_name = try fmt.allocPrint(a, "{s}{s}", .{ jit.JitArena.known, mem.asBytes(&mul_addr) });
+        defer a.free(mul_name);
+        const apply_name = try fmt.allocPrint(a, "{s}{s}", .{ jit.JitArena.known, mem.asBytes(&apply_addr) });
+        defer a.free(apply_name);
+        const sym_add = try m.internExternSym(a, add_name);
+        const sym_mul = try m.internExternSym(a, mul_name);
+        const sym_apply = try m.internExternSym(a, apply_name);
+
+        // 0: Frameless tail-call thunk whose very first byte (offset 0) is `FF 25 disp32` (`word_idx == 2`).
+        const tail_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "tail_ext", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            const ext = try b.externAddr(sym_add);
+            try b.tailRet(try b.callIndirect(ext, .u64, &.{x}));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        // 1: Hot loop calling two distinct externs directly without spilling either `extern_addr`.
+        const loop_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "loop_ext", &.{ .u64, .u64 }, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const head = try b.createBlock();
+            const body = try b.createBlock();
+            const exit = try b.createBlock();
+            b.switchToBlock(entry);
+            const n = try b.param(0);
+            const init_acc = try b.param(1);
+            const f_add = try b.externAddr(sym_add);
+            const f_mul = try b.externAddr(sym_mul);
+            try b.writeVar(0, entry, try b.constU64(0));
+            try b.writeVar(1, entry, init_acc);
+            try b.jump(head);
+            b.switchToBlock(head);
+            const i = try b.readVar(0, head);
+            const acc = try b.readVar(1, head);
+            try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+            b.switchToBlock(body);
+            const a1 = try b.callIndirect(f_add, .u64, &.{acc});
+            const a2 = try b.callIndirect(f_mul, .u64, &.{a1});
+            try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+            try b.writeVar(1, body, a2);
+            try b.jump(head);
+            b.switchToBlock(exit);
+            try b.ret(acc);
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        // 2: `extern_addr` both passed as a value argument AND called directly across another call.
+        const val_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "val_and_call_ext", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            const f_add = try b.externAddr(sym_add);
+            const f_apply = try b.externAddr(sym_apply);
+            const r0 = try b.callIndirect(f_apply, .u64, &.{ f_add, x });
+            const r1 = try b.callIndirect(f_add, .u64, &.{r0});
+            const nz = try b.cmp(.cmp_ne, f_add, try b.constU64(0));
+            try b.ret(try b.add(r1, nz));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        var cm = try compileModule(a, &m, mode);
+        defer cm.deinit(a);
+
+        // `tail_id` must end with `FF 25 00 00 00 00` (`jmp [rip + disp32]`) and emit zero `mov [rip+disp]`.
+        const tail_bytes = cm.functionBytes(tail_id);
+        try t.expect(mem.endsWith(u8, tail_bytes, "\xff\x25\x00\x00\x00\x00"));
+        try t.expect(mem.find(u8, tail_bytes, "\x41\xff\xe3") == null);
+
+        // `loop_id` must emit two `FF 15` direct calls, zero `mov r, [rip+disp]` (`8b`) extern loads,
+        // and zero `call *r11` (`41 ff d3`) register-indirect calls.
+        const loop_bytes = cm.functionBytes(loop_id);
+        const dec = check.Decoder{ .code = loop_bytes };
+        var ff15_count: usize = 0;
+        var call_reg_count: usize = 0;
+        var rip_mov_count: usize = 0;
+        var pos: u32 = 0;
+        while (pos < loop_bytes.len) {
+            const s = dec.decode(pos).?;
+            if (s.kind == .call_reg) {
+                if (s.a == regalloc_check.NO) {
+                    try t.expectEqual(@as(u8, 0xff), loop_bytes[pos]);
+                    try t.expectEqual(@as(u8, 0x15), loop_bytes[pos + 1]);
+                    ff15_count += 1;
+                } else {
+                    call_reg_count += 1;
+                }
+            }
+            if (s.next - pos == 7 and
+                (loop_bytes[pos] == 0x48 or loop_bytes[pos] == 0x4c) and
+                loop_bytes[pos + 1] == 0x8b and
+                (loop_bytes[pos + 2] & 0xc7) == 0x05)
+            {
+                rip_mov_count += 1;
+            }
+            pos = s.next;
+        }
+        try t.expectEqual(@as(usize, 2), ff15_count);
+        try t.expectEqual(@as(usize, 0), call_reg_count);
+        try t.expectEqual(@as(usize, 0), rip_mov_count);
+
+        // Live JIT execution on x86-64 hosts across both SysV and Win64 ABIs.
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try jit.JitArena.load(a, &cm);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const runTail = try arena.getFn(*const fn (u64) callconv(abi) u64, tail_id);
+            const runLoop = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, loop_id);
+            const runVal = try arena.getFn(*const fn (u64) callconv(abi) u64, val_id);
+            try t.expectEqual(@as(u64, 42), runTail(41));
+            // 3 iterations from 1: (1+1)*2=4 -> (4+1)*2=10 -> (10+1)*2=22
+            try t.expectEqual(@as(u64, 22), runLoop(3, 1));
+            // apply(addOne, 10) = 16 -> addOne(16) = 17 -> + 1 = 18
+            try t.expectEqual(@as(u64, 18), runVal(10));
+        }
+    }
+
+    // Verify ELF64 and PE/COFF image emitters accept offset-0 `FF 25` tail calls and `FF 15` direct calls.
+    {
+        var em: ssa.Module = .{};
+        defer em.deinit(a);
+        const sym_puts = try em.internExternSym(a, "puts");
+        const sym_exit = try em.internExternSym(a, "exit");
+        // Function 0 at byte offset 0: frameless `FF 25` tail call (`before.len == 2`).
+        _ = blk: {
+            var b = try ssa.SsaBuilder.init(a, "tail0", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.tailRet(try b.callIndirect(try b.externAddr(sym_puts), .u64, &.{try b.param(0)}));
+            break :blk try em.addFunction(a, try b.finish());
+        };
+        const main_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const r = try b.callIndirect(try b.externAddr(sym_puts), .u64, &.{try b.constU64(0)});
+            _ = try b.callIndirect(try b.externAddr(sym_exit), .u64, &.{r});
+            try b.ret(r);
+            break :blk try em.addFunction(a, try b.finish());
+        };
+        var cm_elf = try compileModule(a, &em, .native);
+        defer cm_elf.deinit(a);
+        const elf_bytes = try @import("elf64.zig").emitExecutable(a, .{ .x86_64 = &cm_elf }, main_id);
+        defer a.free(elf_bytes);
+        try t.expect(elf_bytes.len > 64);
+
+        var cm_pe = try compileModule(a, &em, .native_windows);
+        defer cm_pe.deinit(a);
+        const pe_bytes = try @import("pe_coff.zig").emitExecutable(a, &cm_pe, main_id);
+        defer a.free(pe_bytes);
+        try t.expect(pe_bytes.len > 64);
+    }
+
+    // Verify `readsSlot` accepts offset-0 2-byte `FF 15`/`FF 25` prefixes (`before.len == 2`) and rejects invalid ones.
+    try t.expect(readsSlot("\xff\x15"));
+    try t.expect(readsSlot("\xff\x25"));
+    try t.expect(!readsSlot("\xff\x10"));
+    try t.expect(!readsSlot("\x8b\x05"));
+
+    // Verify `module.settle` converts `FF 25` tail call (including at offset 0 via a machine thunk) into `67 E9 rel32`.
+    {
+        var sm: ssa.Module = .{};
+        defer sm.deinit(a);
+        const sym_local = try sm.internExternSym(a, "local_tail_target");
+        const tail_fn = blk: {
+            var b = try ssa.SsaBuilder.init(a, "tail_caller", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.tailRet(try b.callIndirect(try b.externAddr(sym_local), .u64, &.{try b.param(0)}));
+            break :blk try sm.addFunction(a, try b.finish());
+        };
+        const target_fn = blk: {
+            var b = try ssa.SsaBuilder.init(a, "local_tail_target", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.ret(try b.add(try b.param(0), try b.constU64(19)));
+            break :blk try sm.addFunction(a, try b.finish());
+        };
+        try sm.definitions.append(a, .{ .sym = sym_local, .at = .{ .code = .{ .function = target_fn, .offset = 0 } } });
+        var sc = try compileModule(a, &sm, .native);
+        defer sc.deinit(a);
+        try t.expectEqual(@as(usize, 0), sc.extern_patches.items.len);
+        const settled_tail = sc.functionBytes(tail_fn);
+        try t.expect(settled_tail.len >= 6);
+        try t.expectEqualSlices(u8, &.{ 0x67, 0xe9 }, settled_tail[settled_tail.len - 6 ..][0..2]);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try jit.JitArena.load(a, &sc);
+            defer arena.deinit();
+            const runSettledTail = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, tail_fn);
+            try t.expectEqual(@as(u64, 50), runSettledTail(31));
+        }
+    }
+
+    // Verify `module.settle` also handles direct `call`/`jmp` to a `.global`-defined symbol across
+    // ELF64, PE/COFF, and JIT loading without failing `error.UnsupportedOp`.
+    {
+        var gm: ssa.Module = .{};
+        defer gm.deinit(a);
+        try gm.globals.appendSlice(a, &.{ 0xc3, 0, 0, 0, 0, 0, 0, 0 });
+        const sym_g = try gm.internExternSym(a, "global_callee");
+        const call_fn = blk: {
+            var b = try ssa.SsaBuilder.init(a, "call_glob", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.ret(try b.callIndirect(try b.externAddr(sym_g), .u64, &.{try b.param(0)}));
+            break :blk try gm.addFunction(a, try b.finish());
+        };
+        const tail_gfn = blk: {
+            var b = try ssa.SsaBuilder.init(a, "tail_glob", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.tailRet(try b.callIndirect(try b.externAddr(sym_g), .u64, &.{try b.param(0)}));
+            break :blk try gm.addFunction(a, try b.finish());
+        };
+        try gm.definitions.append(a, .{ .sym = sym_g, .at = .{ .global = 0 } });
+        for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+            var gc = try compileModule(a, &gm, mode);
+            defer gc.deinit(a);
+            try t.expectEqual(@as(usize, 0), gc.extern_patches.items.len);
+            try t.expectEqual(@as(usize, 2), gc.global_patches.items.len);
+            const g0 = gc.global_patches.items[0];
+            const g1 = gc.global_patches.items[1];
+            try t.expectEqualSlices(u8, &.{ 0x67, 0xe8 }, gc.asBytes()[g0.word_idx - 2 ..][0..2]);
+            try t.expectEqualSlices(u8, &.{ 0x67, 0xe9 }, gc.asBytes()[g1.word_idx - 2 ..][0..2]);
+            if (mode == .native) {
+                const elf_b = try @import("elf64.zig").emitExecutable(a, .{ .x86_64 = &gc }, call_fn);
+                defer a.free(elf_b);
+                try t.expect(elf_b.len > 64);
+                if (comptime @import("builtin").cpu.arch == .x86_64) {
+                    var arena = try jit.JitArena.load(a, &gc);
+                    defer arena.deinit();
+                    _ = tail_gfn;
+                }
+            } else {
+                const pe_b = try @import("pe_coff.zig").emitExecutable(a, &gc, call_fn);
+                defer a.free(pe_b);
+                try t.expect(pe_b.len > 64);
+            }
+        }
+    }
+
+    // Negative controls: `regalloc_check` must reject wrong extern symbol IDs on `FF 15`/`FF 25`,
+    // non-`extern_addr` callees on `FF 15`, corrupted opcodes (`FF 10`), and non-zero `rd` metadata.
+    if (check.on) {
+        const MutExtern = struct {
+            const Kind = enum { wrong_sym_call, wrong_sym_tail };
+            witness: check.Witness = .{ .see = see },
+            kind: Kind,
+            refused: u32 = 0,
+            passed: u32 = 0,
+
+            fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const tmp = arena.allocator();
+                const patched = tmp.dupe(regalloc_check.Patch, in.patches.extern_addr) catch unreachable;
+                if (patched.len != 0) patched[0].value +%= 1;
+                var bad_in = in;
+                bad_in.patches.extern_addr = patched;
+                var fault: regalloc_check.Fault = .{};
+                if (regalloc_check.For(check.Decoder).run(tmp, bad_in, isa, &fault)) |_| {
+                    self.passed += 1;
+                } else |_| if (fault.kind == .wrong_patch) self.refused += 1;
+            }
+        };
+        for ([_]MutExtern.Kind{ .wrong_sym_call, .wrong_sym_tail }) |kind| {
+            var nm: ssa.Module = .{};
+            defer nm.deinit(a);
+            const s0 = try nm.internExternSym(a, "sym0");
+            _ = try nm.internExternSym(a, "sym1");
+            var b = try ssa.SsaBuilder.init(a, "neg_ext", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            const e = try b.externAddr(s0);
+            if (kind == .wrong_sym_call) {
+                try b.ret(try b.callIndirect(e, .u64, &.{x}));
+            } else {
+                try b.tailRet(try b.callIndirect(e, .u64, &.{x}));
+            }
+            _ = try nm.addFunction(a, try b.finish());
+            var mw = MutExtern{ .kind = kind };
+            check.witness = &mw.witness;
+            defer check.witness = null;
+            var out_nm = try compileModule(a, &nm, .native);
+            out_nm.deinit(a);
+            try t.expectEqual([2]u32{ 1, 0 }, .{ mw.refused, mw.passed });
+        }
+
+        // Direct encoding/metadata negative controls: `FF 10` (non-RIP memory call) and `rd != 0` on `FF 15`.
+        try t.expect(check.Decoder.decode(.{ .code = "\xff\x10" }, 0) == null);
+        try t.expect(check.Decoder.decode(.{ .code = "\x66\xff\x15\x00\x00\x00\x00" }, 0) == null);
+        try t.expect(check.Decoder.decode(.{ .code = "\x48\xff\x15\x00\x00\x00\x00" }, 0) == null);
+        {
+            var dm: ssa.Module = .{};
+            defer dm.deinit(a);
+            const s0 = try dm.internExternSym(a, "s0");
+            var b = try ssa.SsaBuilder.init(a, "bad_meta", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.tailRet(try b.callIndirect(try b.externAddr(s0), .u64, &.{try b.param(0)}));
+            const fid = try dm.addFunction(a, try b.finish());
+            const f = &dm.functions.items[fid];
+            const bad_refs = [_]image.Relocation{.{ .external = .{ .word_idx = 2, .sym_id = s0, .rd = 1 } }};
+            const bad_e = check.Emitted{
+                .code = "\xff\x25\x00\x00\x00\x00",
+                .marks = &.{},
+                .starts = &.{0},
+                .edges = &.{},
+                .exit = 6,
+                .frame = 0,
+                .alignment = 16,
+                .framed = false,
+            };
+            var tmp_arena = heap.ArenaAllocator.init(a);
+            defer tmp_arena.deinit();
+            const locs = try tmp_arena.allocator().alloc(Loc, f.insts.len);
+            @memset(locs, .{});
+            const inp = try check.input(tmp_arena.allocator(), f, .sysv, locs, null, null, &bad_refs, bad_e);
+            try t.expectEqual(math.maxInt(u32), inp.patches.extern_addr[0].pos);
+        }
+
+        // Negative control: `call_indirect(param)` forged as `FF 15`/`FF 25` (`s.a = NO`) + fake
+        // `extern_addr` patch must be rejected by `regalloc_check` with `.wrong_patch`.
+        {
+            const ForgeParam = struct {
+                const Isa = struct {
+                    isa: check.Decoder,
+                    patched_pos: u32,
+
+                    pub fn decode(self: @This(), pos: u32) ?regalloc_check.Step {
+                        var s = self.isa.decode(pos) orelse return null;
+                        if (pos == self.patched_pos and (s.kind == .call_reg or s.kind == .jump_reg)) {
+                            s.a = regalloc_check.NO;
+                        }
+                        return s;
+                    }
+                };
+                witness: check.Witness = .{ .see = see },
+                refused: u32 = 0,
+                passed: u32 = 0,
+
+                fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
+                    const self: *@This() = @fieldParentPtr("witness", w);
+                    var arena = heap.ArenaAllocator.init(testing.allocator);
+                    defer arena.deinit();
+                    const tmp = arena.allocator();
+                    // Find the indirect call/jump position in `isa.code`.
+                    var pos: u32 = 0;
+                    var call_pos: u32 = math.maxInt(u32);
+                    while (pos < isa.code.len) {
+                        const s = isa.decode(pos) orelse break;
+                        if (s.kind == .call_reg or s.kind == .jump_reg) {
+                            call_pos = pos;
+                            break;
+                        }
+                        pos = s.next;
+                    }
+                    const fake = tmp.dupe(
+                        regalloc_check.Patch,
+                        &.{.{ .pos = call_pos, .rd = regalloc_check.NO, .value = 0 }},
+                    ) catch unreachable;
+                    var bad_in = in;
+                    bad_in.patches.extern_addr = fake;
+                    var fault: regalloc_check.Fault = .{};
+                    if (regalloc_check.For(Isa).run(
+                        tmp,
+                        bad_in,
+                        .{ .isa = isa, .patched_pos = call_pos },
+                        &fault,
+                    )) |_| {
+                        self.passed += 1;
+                    } else |_| if (fault.kind == .wrong_patch) self.refused += 1;
+                }
+            };
+            for ([_]bool{ false, true }) |is_tail| {
+                var pm: ssa.Module = .{};
+                defer pm.deinit(a);
+                var b = try ssa.SsaBuilder.init(a, "forged_param_call", &.{ .ptr, .u64 }, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const fp = try b.param(0);
+                const x = try b.param(1);
+                if (is_tail) {
+                    try b.tailRet(try b.callIndirect(fp, .u64, &.{x}));
+                } else {
+                    try b.ret(try b.callIndirect(fp, .u64, &.{x}));
+                }
+                _ = try pm.addFunction(a, try b.finish());
+                var fw = ForgeParam{};
+                check.witness = &fw.witness;
+                defer check.witness = null;
+                var out_pm = try compileModule(a, &pm, .native);
+                out_pm.deinit(a);
+                try t.expectEqual([2]u32{ 1, 0 }, .{ fw.refused, fw.passed });
+            }
         }
     }
 }
