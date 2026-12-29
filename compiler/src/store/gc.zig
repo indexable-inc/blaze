@@ -1,6 +1,7 @@
 //! Snapshot policy is pure. Run filesystem operations on a maintenance
 //! thread or explicit CLI invocation. Slices borrow the caller's arena.
 const std = @import("std");
+const images = @import("image_files.zig");
 const os_fast = @import("../fast/os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -251,11 +252,92 @@ fn leased(io: Io, root: Io.Dir, reap: bool) !bool {
     return active;
 }
 
-const Object = struct { path: Path, inode: Io.File.INode, mtime: Io.Timestamp, ctime: Io.Timestamp };
+const Object = struct {
+    path: Path,
+    inode: Io.File.INode,
+    mtime: Io.Timestamp,
+    ctime: Io.Timestamp,
+    image: ?*const Program = null,
+
+    fn sweep(obj: Object, io: Io, root: Io.Dir, size: u64) !u64 {
+        if (obj.image) |program| return program.sweep(io, root);
+        return if (try remove(io, root, root, obj.path, obj, size, true)) size else 0;
+    }
+
+    fn of(path: Path, stat: Io.File.Stat) Object {
+        return .{ .path = path, .inode = stat.inode, .mtime = stat.mtime, .ctime = stat.ctime };
+    }
+};
+
+/// One image and its optional use and checksum records form one eviction candidate.
+/// All three start pinned. Only a closed program with no protected files can leave.
+const Program = struct {
+    pinned: bool = false,
+    parts: [images.marks.len]?Part = @splat(null),
+    const Part = struct { obj: Object, size: u64, access: u64 };
+    const Map = std.StringArrayHashMapUnmanaged(Program);
+
+    fn locked(p: *const Program, io: Io, dir: Io.Dir) !?Io.File {
+        const main = p.parts[0] orelse return null;
+        const lock = images.exclusive(io, dir, main.obj.path) catch |err| switch (err) {
+            error.FileNotFound, error.WouldBlock, error.AccessDenied => return null,
+            else => return err,
+        };
+        errdefer lock.close(io);
+        if (matches(main.obj, try lock.stat(io), main.size)) return lock;
+        lock.close(io);
+        return null;
+    }
+
+    fn offer(p: *const Program, s: *Snapshot, dir: Io.Dir) !void {
+        const main = p.parts[0] orelse return;
+        if (p.pinned) return;
+        const lock = try p.locked(s.io, dir) orelse return;
+        defer lock.close(s.io);
+        var size: u64 = 0;
+        // The image manager reads every use record while making room. Only a write shows use.
+        var latest = main.access;
+        for (p.parts) |part| {
+            const file = part orelse continue;
+            size += file.size;
+            latest = @max(latest, seconds(file.obj.mtime));
+        }
+        s.pinned -= size;
+        if (s.status) return;
+        var obj = main.obj;
+        obj.image = p;
+        try s.append(obj, size, @max(seconds(obj.ctime), seconds(obj.mtime)), latest);
+    }
+
+    fn sweep(p: *const Program, io: Io, root: Io.Dir) !u64 {
+        const main = p.parts[0] orelse return 0;
+        const dir = try root.openDir(io, images.directory, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const lock = try p.locked(io, dir) orelse return 0;
+        defer lock.close(io);
+        for (p.parts, images.marks) |part, end| {
+            var buf: [128]u8 = undefined;
+            const path = try fmt.bufPrint(&buf, "{s}{s}", .{ main.obj.path, end });
+            const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => if (part == null) continue else return 0,
+                else => return err,
+            };
+            const file = part orelse return 0;
+            if (!matches(file.obj, stat, file.size) or file.obj.ctime.nanoseconds != stat.ctime.nanoseconds) return 0;
+        }
+        var freed: u64 = 0;
+        for (p.parts) |part| {
+            const file = part orelse continue;
+            if (!try remove(io, root, dir, file.obj.path, file.obj, file.size, false)) break;
+            freed += file.size;
+        }
+        return freed;
+    }
+};
 
 fn eligible(name: Path) bool {
-    // A missing file in these caches is a miss. Images manage their own
-    // readers, and host records and extents can refer to other files.
+    // Each file here stands alone. Program images need their reader lock.
+    // Host records and extents can refer to other files.
     inline for (.{
         "cache",    "items",            "registry",  "certs",       "jit",
         "bodies-1", "checked-bodies-1", "settled-1", "instances-1", "native-1",
@@ -292,9 +374,24 @@ const Snapshot = struct {
     entries: ArrayList(Entry) = .empty,
     objects: ArrayList(Object) = .empty,
 
+    fn append(s: *Snapshot, obj: Object, size: u64, created: u64, access: u64) !void {
+        const reused = access > created;
+        try s.entries.append(s.a, .{
+            .key = @import("../cas.zig").hashRaw(obj.path),
+            .size_bytes = size,
+            .created_sec = created,
+            .last_access_sec = @max(access, created),
+            .hits = if (reused) 2 else 1,
+            .tier = if (reused) .main_protected else .probation_1hit,
+        });
+        try s.objects.append(s.a, obj);
+    }
+
     fn scan(s: *Snapshot, dir: Io.Dir, prefix: Path, allowed: bool, depth: u8) !void {
         if (depth >= 64) return error.StoreTooDeep;
         const mutable = allowed and !try journaled(s.io, dir);
+        const program_dir = depth == 1 and mem.eql(u8, prefix, images.directory) and !try journaled(s.io, dir);
+        var programs: Program.Map = .empty;
         var it = dir.iterate();
         while (try it.next(s.io)) |e| {
             if (depth == 0 and mem.eql(u8, e.name, lease_dir)) continue;
@@ -310,7 +407,12 @@ const Snapshot = struct {
                 };
                 defer sub.close(s.io);
                 const descend = if (depth == 0) eligible(e.name) else mutable;
-                const path = if (descend and !s.status) try fs.path.join(s.a, &.{ prefix, e.name }) else "";
+                const path = if (depth == 0 and mem.eql(u8, e.name, images.directory))
+                    images.directory
+                else if (descend and !s.status)
+                    try fs.path.join(s.a, &.{ prefix, e.name })
+                else
+                    "";
                 try s.scan(sub, path, descend, depth + 1);
                 continue;
             }
@@ -324,26 +426,27 @@ const Snapshot = struct {
             const created = @max(seconds(stat.mtime), seconds(stat.ctime));
             s.used = try math.add(u64, s.used, stat.size);
             s.count += 1;
+            const access = seconds(stat.atime orelse stat.mtime);
+            const protected = stat.nlink != 1 or s.now -| created < s.config.min_age_secs;
+            if (program_dir) {
+                s.pinned += stat.size;
+                const part = images.identify(e.name) orelse continue;
+                const name = try s.a.dupe(u8, e.name);
+                const item = try programs.getOrPutValue(s.a, name[0..part.name.len], .{});
+                if (protected) item.value_ptr.pinned = true;
+                item.value_ptr.parts[part.index] = .{ .obj = .of(name, stat), .size = stat.size, .access = access };
+                continue;
+            }
             const removable = if (depth == 0) mem.eql(u8, e.name, "checked-crates-1") else mutable;
-            if (!removable or stat.nlink != 1 or s.now -| created < s.config.min_age_secs) {
+            if (!removable or protected) {
                 s.pinned += stat.size;
                 continue;
             }
             if (s.status) continue;
             const path = try fs.path.join(s.a, &.{ prefix, e.name });
-            const access = seconds(stat.atime orelse stat.mtime);
-            const reused = access > created;
-            const key = @import("../cas.zig").hashRaw(path);
-            try s.entries.append(s.a, .{
-                .key = key,
-                .size_bytes = stat.size,
-                .created_sec = created,
-                .last_access_sec = @max(access, created),
-                .hits = if (reused) 2 else 1,
-                .tier = if (reused) .main_protected else .probation_1hit,
-            });
-            try s.objects.append(s.a, .{ .path = path, .inode = stat.inode, .mtime = stat.mtime, .ctime = stat.ctime });
+            try s.append(.of(path, stat), stat.size, created, access);
         }
+        for (programs.values()) |*program| try program.offer(s, dir);
     }
 };
 
@@ -443,13 +546,13 @@ pub const Sweep = struct {
             const i = s.remaining[0];
             const obj = s.snapshot.objects.items[i];
             const size = s.snapshot.entries.items[i].size_bytes;
-            const removed = remove(io, s.root, s.root, obj.path, obj, size, true) catch |err| switch (err) {
-                error.FileNotFound => false,
+            const reclaimed = obj.sweep(io, s.root, size) catch |err| switch (err) {
+                error.FileNotFound => 0,
                 else => return err,
             };
-            if (removed) {
+            if (reclaimed != 0) {
                 s.report.reclaimed_entries += 1;
-                s.report.reclaimed_bytes += size;
+                s.report.reclaimed_bytes += reclaimed;
             }
             s.remaining = s.remaining[1..];
         }
