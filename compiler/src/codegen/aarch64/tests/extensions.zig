@@ -1309,3 +1309,34 @@ test "native CLZ matches smear after simplifying (x | 1) >> 1 to x >> 1" {
         }
     }
 }
+
+test "u16 byte swap emits rev16 alone for load16 and rev16 plus mask for arbitrary u64" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]bool{ true, false }) |from_load| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "swap16", &.{if (from_load) .ptr else .u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = if (from_load) try b.load16(try b.param(0), 0) else try b.param(0);
+        const down_in = if (from_load) src else try b.bitAnd(src, try b.constU64(0xffff));
+        const res = try b.bitOr(
+            try b.lsr(down_in, try b.constU64(8)),
+            try b.shl(try b.bitAnd(src, try b.constU64(0xff)), try b.constU64(8)),
+        );
+        try b.ret(res);
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        var rev16_count: usize = 0;
+        var mask16_count: usize = 0;
+        for (image.words.items[0..image.code_words]) |w| {
+            if (w & 0xffff_fc00 == enc.rev16W(0, 0)) rev16_count += 1;
+            if (w & 0xffff_fc00 == enc.andHalfW(0, 0)) mask16_count += 1;
+        }
+        try t.expectEqual(@as(usize, 1), rev16_count);
+        try t.expectEqual(@as(usize, @intFromBool(!from_load)), mask16_count);
+    }
+}

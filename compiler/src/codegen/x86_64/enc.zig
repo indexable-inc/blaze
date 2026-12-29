@@ -573,6 +573,14 @@ pub fn rorImm32(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try b.append(a, count % 32);
 }
 
+/// Rotates the low 16 bits of `dst` right by `count`, leaving the upper 48 bits unchanged.
+pub fn rorImm16(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
+    assert(dst != .rsp);
+    try b.append(a, 0x66);
+    try rr(b, a, false, 0xc1, 1, dst);
+    try b.append(a, count % 16);
+}
+
 pub fn rorCl32(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, false, 0xd3, 1, dst);
 }

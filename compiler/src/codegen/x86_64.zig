@@ -3773,12 +3773,13 @@ pub fn readsSlot(before: []const u8) bool {
 }
 
 const BitCount = @import("../ir/opt.zig").BitCount;
+const SwapWidth = enum { w16, w32, w64 };
 /// What an instruction becomes that is not what its operation says.
-const Scan = union(enum) { ordinary, dead, count: BitCount.Count, swap: struct { wide: bool, src: u32 } };
+const Scan = union(enum) { ordinary, dead, count: BitCount.Count, swap: struct { width: SwapWidth, src: u32 } };
 
 pub const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
 
-/// Finds bit counts answered by BSF/BSR (baseline), POPCNT/TZCNT/LZCNT (when `cpu` has them), and BSWAP.
+/// Finds bit counts answered by BSF/BSR (baseline), POPCNT/TZCNT/LZCNT (when `cpu` has them), and BSWAP/ROR16.
 fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Function, cpu: CpuFeatures) ![]Scan {
     const source = if (lowered.*) |*l| l else original;
     const p = BitCount.init(source);
@@ -3790,9 +3791,11 @@ fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Functio
             else
                 continue,
             .bit_or, .bit_and => if (p.reverseBytes(@intCast(i), u64)) |src|
-                .{ .swap = .{ .wide = true, .src = src } }
+                .{ .swap = .{ .width = .w64, .src = src } }
             else if (p.reverseBytes(@intCast(i), u32)) |src|
-                .{ .swap = .{ .wide = false, .src = src } }
+                .{ .swap = .{ .width = .w32, .src = src } }
+            else if (p.reverseBytes(@intCast(i), u16)) |src|
+                .{ .swap = .{ .width = .w16, .src = src } }
             else
                 continue,
             else => continue,
@@ -6004,11 +6007,26 @@ const Lower = struct {
             .swap => |word| {
                 const dst = lowering.loc[inst_index];
                 const dst_reg: Reg = if (!lowering.strict and isGpReg(dst)) reg(dst) else .rax;
-                try lowering.read(word.src, dst_reg);
-                if (word.wide)
-                    try enc.bswapReg64(machine_code, a, dst_reg)
-                else
-                    try enc.bswapReg32(machine_code, a, dst_reg);
+                switch (word.width) {
+                    .w64 => {
+                        try lowering.read(word.src, dst_reg);
+                        try enc.bswapReg64(machine_code, a, dst_reg);
+                    },
+                    .w32 => {
+                        try lowering.read(word.src, dst_reg);
+                        try enc.bswapReg32(machine_code, a, dst_reg);
+                    },
+                    .w16 => {
+                        const zero_hi = BitCount.init(lowering.f).knownZeroUpper16(word.src);
+                        if (!zero_hi and isGpReg(lowering.loc[word.src])) {
+                            try enc.movzx16(machine_code, a, dst_reg, reg(lowering.loc[word.src]));
+                        } else {
+                            try lowering.read(word.src, dst_reg);
+                            if (!zero_hi) try enc.movzx16(machine_code, a, dst_reg, dst_reg);
+                        }
+                        try enc.rorImm16(machine_code, a, dst_reg, 8);
+                    },
+                }
                 try lowering.emitMove(dst, register(dst_reg));
                 return;
             },
@@ -7148,6 +7166,136 @@ test "x86 turns the bytes of a word round with one BSWAP, and not the halves alo
                     try t.expectEqual(if (case.wide) @byteSwap(v) else @byteSwap(@as(u32, @truncate(v))), run(v));
                 }
             }
+        }
+    }
+}
+
+test "x86 compiles u16/u32/u64 from_be_bytes and u16 swap_bytes to single wide load plus ror16/bswap" {
+    const t = testing;
+    const a = t.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+
+    // 0..2: u16, u32, u64 from_be_bytes (byte loads + SWAR swap_bytes -> optimizeModule -> wide load + ror16/bswap).
+    inline for (.{ u16, u32, u64 }) |Word| {
+        var b = try ssa.SsaBuilder.init(a, "from_be", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        var w = try b.load8(p, 0);
+        for (1..@sizeOf(Word)) |k| {
+            w = try b.bitOr(w, try b.shl(try b.load8(p, @intCast(k)), try b.constU64(k * 8)));
+        }
+        var v = w;
+        var by: u64 = 8;
+        while (by < @bitSizeOf(Word)) : (by *= 2) {
+            const mask = try b.constU64(math.maxInt(Word) & @as(u64, switch (by) {
+                8 => 0x00ff_00ff_00ff_00ff,
+                16 => 0x0000_ffff_0000_ffff,
+                else => 0xffff_ffff,
+            }));
+            const k = try b.constU64(by);
+            v = try b.bitOr(try b.bitAnd(try b.lsr(v, k), mask), try b.shl(try b.bitAnd(v, mask), k));
+        }
+        try b.ret(v);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    // 3: u16 swap_bytes on arbitrary u64 parameter (upper 48 bits must be cleared).
+    {
+        var b = try ssa.SsaBuilder.init(a, "swap16", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const down = try b.lsr(try b.bitAnd(p, try b.constU64(0xffff)), try b.constU64(8));
+        const up = try b.shl(try b.bitAnd(p, try b.constU64(0xff)), try b.constU64(8));
+        try b.ret(try b.bitOr(down, up));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    // 4: (x & 0x00ff_ffff).swap_bytes() on u32.
+    {
+        var b = try ssa.SsaBuilder.init(a, "swap32_m24", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.bitAnd(try b.param(0), try b.constU64(0x00ff_ffff));
+        const s1 = try b.bitOr(
+            try b.bitAnd(try b.lsr(p, try b.constU64(8)), try b.constU64(0x00ff_00ff)),
+            try b.shl(try b.bitAnd(p, try b.constU64(0x00ff_00ff)), try b.constU64(8)),
+        );
+        const s2 = try b.bitOr(
+            try b.bitAnd(try b.lsr(s1, try b.constU64(16)), try b.constU64(0xffff)),
+            try b.shl(try b.bitAnd(s1, try b.constU64(0xffff)), try b.constU64(16)),
+        );
+        try b.ret(s2);
+        _ = try m.addFunction(a, try b.finish());
+    }
+
+    _ = try @import("../ir/opt.zig").optimizeModule(a, &m);
+    var code = try compileModule(a, &m, .native);
+    defer code.deinit(a);
+
+    const hasRor16 = struct {
+        fn checkFn(bytes: []const u8) usize {
+            var count: usize = 0;
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                if (bytes[pos] == 0x66) {
+                    var at: usize = pos + 1;
+                    if (at < s.next and bytes[at] & 0xf0 == 0x40) at += 1;
+                    if (at + 2 < s.next and
+                        bytes[at] == 0xc1 and
+                        (bytes[at + 1] & 0xf8) == 0xc8 and
+                        bytes[at + 2] == 8)
+                    {
+                        count += 1;
+                    }
+                }
+                pos = s.next;
+            }
+            return count;
+        }
+    }.checkFn;
+    const hasBswap = struct {
+        fn checkFn(bytes: []const u8) usize {
+            var count: usize = 0;
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                var at: usize = pos;
+                if (bytes[at] & 0xf0 == 0x40) at += 1;
+                if (at + 1 < s.next and bytes[at] == 0x0f and bytes[at + 1] >= 0xc8 and bytes[at + 1] <= 0xcf) {
+                    count += 1;
+                }
+                pos = s.next;
+            }
+            return count;
+        }
+    }.checkFn;
+
+    try t.expectEqual(@as(usize, 1), hasRor16(code.functionBytes(0)));
+    try t.expectEqual(@as(usize, 1), hasBswap(code.functionBytes(1)));
+    try t.expectEqual(@as(usize, 1), hasBswap(code.functionBytes(2)));
+    try t.expectEqual(@as(usize, 1), hasRor16(code.functionBytes(3)));
+    try t.expectEqual(@as(usize, 1), hasBswap(code.functionBytes(4)));
+
+    if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) {
+        var arena = try @import("jit.zig").JitArena.load(a, &code);
+        defer arena.deinit();
+        const data = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+        const fn_ptr = *const fn ([*]const u8) callconv(.{ .x86_64_sysv = .{} }) u64;
+        const fn_u64 = *const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64;
+        try t.expectEqual(@as(u64, 0x0123), (try arena.getFn(fn_ptr, 0))(&data));
+        try t.expectEqual(@as(u64, 0x0123_4567), (try arena.getFn(fn_ptr, 1))(&data));
+        try t.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), (try arena.getFn(fn_ptr, 2))(&data));
+        const run_swap16 = try arena.getFn(fn_u64, 3);
+        for ([_]u64{ 0, 0x1234, 0xdead_beef_0000_1234, math.maxInt(u64) }) |v| {
+            try t.expectEqual(@as(u64, @byteSwap(@as(u16, @truncate(v)))), run_swap16(v));
+        }
+        const run_m24 = try arena.getFn(fn_u64, 4);
+        for ([_]u64{ 0, 0x1234_5678, 0xffff_ffff_fedc_ba98 }) |v| {
+            try t.expectEqual(@as(u64, @byteSwap(@as(u32, @truncate(v & 0x00ff_ffff)))), run_m24(v));
         }
     }
 }
