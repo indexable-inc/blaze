@@ -192,6 +192,8 @@ pub const Product = struct {
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     cfg_flags: []const S = &.{},
+    /// The limit of its package, for a file compiled on its own.
+    limit: @import("../effect.zig").PackageLimit = .{},
     /// What build scripts made for the program to link.
     archives: []const Archive = &.{},
     /// Set for code that a running program loads, in place of `entry`.

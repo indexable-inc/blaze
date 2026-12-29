@@ -649,30 +649,6 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
     }
 }
 
-/// Compiles one file whose package has a limit.
-fn packaged(a: mem.Allocator, src: []const u8, out: *mono.Product, edition: Edition, limit: effect.PackageLimit) !void {
-    const file = struct {
-        threadlocal var text: []const u8 = "";
-
-        fn read(_: mem.Allocator, _: []const u8) ![]const u8 {
-            return text;
-        }
-    };
-    file.text = src;
-    var s = try @import("../session.zig").Session.init(a, &.{});
-    const c = try s.add(.{
-        .id = @fromBackingInt(0),
-        .symbols = s.symbols,
-        .edition = edition,
-        .name = "entry",
-        .file = "entry.rs",
-        .read = file.read,
-        .limit = limit,
-    });
-    var db = try s.queries(1);
-    return mono.fromDatabase(a, &db, c, null, out, null);
-}
-
 test "rust.ext_effects the limit of a file or a package leaves what a derive makes to its callers" {
     const prefix = header ++
         "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose { fn drop(&mut self); } " ++
@@ -708,14 +684,14 @@ test "rust.ext_effects the limit of a file or a package leaves what a derive mak
                 const inner = if (limit.bits == 0) "#![blaze::limit(alloc, block)]\n" else "";
                 var src = try mem.concat(a, u8, &.{ inner, prefix, case[0] });
                 if (edition == .blaze) src = try mem.replaceOwned(u8, a, src, "unsafe {", "unsafe(ffi) {");
-                var out: mono.Product = .{};
+                var out: mono.Product = .{ .limit = limit };
                 errdefer debug.print("{s} {d} {s}: {s}\n", .{
                     @tagName(edition),
                     limit.bits,
                     case[0],
                     out.fault orelse "",
                 });
-                const result = packaged(a, src, &out, edition, limit);
+                const result = rust.compile.singleEdition(a, src, null, &out, edition);
                 if (case[1]) |expected| {
                     try testing.expectError(error.EffectViolation, result);
                     try testing.expect(mem.startsWith(u8, out.fault.?, expected));
