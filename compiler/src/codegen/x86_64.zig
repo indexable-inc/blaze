@@ -3822,6 +3822,14 @@ fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Functio
         };
         lowered.*.?.insts.set(i, .{ .op = .copy, .ty = source.insts.items(.ty)[i], .lhs = src });
     }
+    if (scans.len != 0) {
+        const l = &lowered.*.?;
+        const counts = try @import("vector_homes.zig").useCounts(a, l);
+        BitCount.markDead(l, scans, counts);
+        for (scans, 0..) |scan, j| {
+            if (scan == .dead) l.insts.set(j, .{ .op = .nop, .ty = .void });
+        }
+    }
     return scans;
 }
 
@@ -7494,6 +7502,126 @@ test "x86 lowers elided-narrow u16/u32 trailing and leading zero SWAR patterns t
             const low32: u32 = @truncate(v);
             try t.expectEqual(@as(u64, @ctz(low32)), ctz32(v));
             try t.expectEqual(@as(u64, @clz(@as(u32, @intCast(v & 0xffff)))), clz16(v));
+        }
+    }
+}
+
+test "x86 vmask_u8x16 bitmask loop elides movzwl and u16 ctz sentinel while preserving tzcnt and blsr" {
+    const t = testing;
+    const a = t.allocator;
+    const opt = @import("../ir/opt.zig");
+    var b = try ssa.SsaBuilder.init(a, "vmask_ctz_blsr", &.{.ptr}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const vec = try b.load128(.u8x16, try b.param(0), 0);
+    const m0 = try b.v128(.vmask_u8x16, vec, ssa.NONE);
+    try b.writeVar(0, entry, m0);
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const mask = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    const low16 = try b.bitAnd(mask, try b.constU64(0xffff));
+    try b.branch(try b.cmp(.cmp_ne, low16, try b.constU64(0)), body, exit);
+    b.switchToBlock(body);
+    const stopped = try b.bitOr(low16, try b.constU64(0x10000));
+    const low_ones = try b.bitAnd(
+        try b.bitXor(stopped, try b.constU64(math.maxInt(u64))),
+        try b.sub(stopped, try b.constU64(1)),
+    );
+    const sub = try b.sub(
+        low_ones,
+        try b.bitAnd(try b.lsr(low_ones, try b.constU64(1)), try b.constU64(0x5555_5555)),
+    );
+    const pairs = try b.add(
+        try b.bitAnd(sub, try b.constU64(0x3333_3333)),
+        try b.bitAnd(try b.lsr(sub, try b.constU64(2)), try b.constU64(0x3333_3333)),
+    );
+    const sum = try b.bitAnd(try b.add(pairs, try b.lsr(pairs, try b.constU64(4))), try b.constU64(0x0f0f_0f0f));
+    const tz = try b.lsr(
+        try b.bitAnd(try b.mul(sum, try b.constU64(0x0101_0101)), try b.constU64(0xffff_ffff)),
+        try b.constU64(24),
+    );
+    try b.writeVar(1, body, try b.add(acc, try b.add(tz, try b.constU64(1))));
+    try b.writeVar(0, body, try b.bitAnd(mask, try b.sub(mask, try b.constU64(1))));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const fid = try m.addFunction(a, try b.finish());
+    _ = try opt.optimizeFunc(a, &m.functions.items[fid]);
+    try ssa.validateFunc(a, &m.functions.items[fid], null);
+
+    const cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .bmi1 = true, .bmi2 = true, .popcnt = true };
+    var code = try compileModuleFor(a, &m, .native, cpu);
+    defer code.deinit(a);
+    const bytes = code.functionBytes(0);
+    // No `movzwl` (`0f b7`), no `0x10000` immediate, yes `tzcnt` (`F3 [REX] 0F BC`), yes `blsr` (`VEX.0F38 F3 /1`).
+    try t.expectEqual(@as(usize, 0), mem.count(u8, bytes, "\x0f\xb7"));
+    try t.expectEqual(@as(usize, 0), mem.count(u8, bytes, "\x00\x00\x01\x00"));
+    var saw_tzcnt = false;
+    var saw_blsr = false;
+    var k: usize = 0;
+    while (k < bytes.len) : (k += 1) {
+        if (bytes[k] == 0xf3) {
+            if (k + 2 < bytes.len and bytes[k + 1] == 0x0f and bytes[k + 2] == 0xbc) {
+                saw_tzcnt = true;
+            } else if (k + 3 < bytes.len and (bytes[k + 1] & 0xf0) == 0x40 and bytes[k + 2] == 0x0f and
+                bytes[k + 3] == 0xbc)
+            {
+                saw_tzcnt = true;
+            }
+        }
+        if (k + 4 < bytes.len and bytes[k] == 0xc4 and (bytes[k + 1] & 0x1f) == 2 and bytes[k + 3] == 0xf3 and
+            (bytes[k + 4] & 0xf8) == 0xc8)
+        {
+            saw_blsr = true;
+        }
+    }
+    try t.expect(saw_tzcnt);
+    try t.expect(saw_blsr);
+
+    if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) {
+        const host = CpuFeatures.native();
+        if (host.avx and host.avx2 and host.bmi1 and host.bmi2) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (*const [16]u8) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            const cases = [_]struct { data: [16]u8, want: u64 }{
+                .{ .data = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .want = 0 },
+                .{ .data = .{ 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .want = 1 },
+                .{ .data = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff }, .want = 16 },
+                .{ .data = .{ 0x80, 0, 0x80, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0x80 }, .want = 39 },
+                .{
+                    .data = .{
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                        0xff,
+                    },
+                    .want = 136,
+                },
+            };
+            for (cases) |c| try t.expectEqual(c.want, run(&c.data));
         }
     }
 }

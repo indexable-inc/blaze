@@ -2005,3 +2005,200 @@ test "facts keeps slice element upper bound when constants precede params in ent
     try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[body_ret]);
     try t.expectEqual(@as(u64, 0), f.constValueAt(body_ret));
 }
+
+fn buildSwarPopcnt32(b: *ssa.SsaBuilder, x: ssa.ValueId) !ssa.ValueId {
+    const sub = try b.sub(x, try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555)));
+    const pairs = try b.add(
+        try b.bitAnd(sub, try b.constU64(0x3333_3333)),
+        try b.bitAnd(try b.lsr(sub, try b.constU64(2)), try b.constU64(0x3333_3333)),
+    );
+    const sum = try b.bitAnd(
+        try b.add(pairs, try b.lsr(pairs, try b.constU64(4))),
+        try b.constU64(0x0f0f_0f0f),
+    );
+    const prod = try b.bitAnd(try b.mul(sum, try b.constU64(0x0101_0101)), try b.constU64(0xffff_ffff));
+    return b.lsr(prod, try b.constU64(24));
+}
+
+test "vmask_u8x16 shrinking loop preserves 16-bit range and elides u16 mask and ctz sentinel" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { blsr, shr1, widening_or };
+    for ([_]Mode{ .blsr, .shr1, .widening_or }) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "mask_iter", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const m0 = try b.v128(.vmask_u8x16, v, ssa.NONE);
+        try b.writeVar(0, entry, m0);
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const mask = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        const low16 = try b.bitAnd(mask, try b.constU64(0xffff));
+        try b.branch(try b.cmp(.cmp_ne, low16, try b.constU64(0)), body, exit);
+        b.switchToBlock(body);
+        const stopped = try b.bitOr(low16, try b.constU64(0x10000));
+        const low_ones = try b.bitAnd(
+            try b.bitXor(stopped, try b.constU64(math.maxInt(u64))),
+            try b.sub(stopped, try b.constU64(1)),
+        );
+        const tz = try buildSwarPopcnt32(&b, low_ones);
+        const step_acc = if (mode == .widening_or)
+            try b.add(try b.add(tz, try b.constU64(1)), try b.lsr(mask, try b.constU64(16)))
+        else
+            try b.add(tz, try b.constU64(1));
+        try b.writeVar(1, body, try b.add(acc, step_acc));
+        const next_mask = switch (mode) {
+            .blsr => try b.bitAnd(mask, try b.sub(mask, try b.constU64(1))),
+            .shr1 => try b.lsr(mask, try b.constU64(1)),
+            .widening_or => try b.bitOr(
+                try b.bitAnd(low16, try b.sub(low16, try b.constU64(1))),
+                try b.constU64(0x10000),
+            ),
+        };
+        try b.writeVar(0, body, next_mask);
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        var has_mask16 = false;
+        var has_or_10000 = false;
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == .bit_and) {
+                for ([_]ssa.ValueId{ f.insts.items(.lhs)[i], f.insts.items(.rhs)[i] }) |side| {
+                    if (f.insts.items(.op)[side] == .const_u64 and f.constValueAt(side) == 0xffff) has_mask16 = true;
+                }
+            } else if (op == .bit_or) {
+                for ([_]ssa.ValueId{ f.insts.items(.lhs)[i], f.insts.items(.rhs)[i] }) |side| {
+                    if (f.insts.items(.op)[side] == .const_u64 and f.constValueAt(side) == 0x10000) has_or_10000 = true;
+                }
+            }
+        }
+        if (mode == .widening_or) {
+            // Backedge sets bit 16 and the body observes `mask >> 16`: header `& 0xffff` MUST stay.
+            try t.expect(has_mask16);
+        } else {
+            try t.expect(!has_mask16);
+            try t.expect(!has_or_10000);
+        }
+
+        // Differential check against the interpreter across edge-case byte patterns.
+        const patterns = [_][16]u8{
+            .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            .{ 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff },
+            .{ 0x80, 0, 0x80, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0x80 },
+            .{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
+        };
+        for (patterns) |bytes| {
+            var vm0 = ssa.Interp.init(a, &m, .{});
+            var vm1 = ssa.Interp.init(a, &m, .{});
+            const s0 = try vm0.allocate(16, 16);
+            const s1 = try vm1.allocate(16, 16);
+            for (bytes, 0..) |byte, k| {
+                try vm0.store(.{ .slot = s0 }, @intCast(k), 1, .{ .word = byte });
+                try vm1.store(.{ .slot = s1 }, @intCast(k), 1, .{ .word = byte });
+            }
+            const want = try (try vm0.call(orig_id, &.{.{ .slot = s0 }})).bits();
+            const got = try (try vm1.call(opt_id, &.{.{ .slot = s1 }})).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "trailing_zeros sentinel elides when nonzero and below sentinel, and stays on zero or high-bit controls" {
+    const t = testing;
+    const a = t.allocator;
+    const Case = struct {
+        mask: u64,
+        sentinel: u64,
+        guard_nonzero: bool,
+        form: enum { u64_swar, u32_swar, u32_xor_raw },
+        expect_elided: bool,
+    };
+    const cases = [_]Case{
+        // Positive: u8 and u16 nonzero guarded, both 64-bit and 32-bit `~s & (s - 1)` forms.
+        .{ .mask = 0xff, .sentinel = 0x100, .guard_nonzero = true, .form = .u64_swar, .expect_elided = true },
+        .{ .mask = 0xffff, .sentinel = 0x10000, .guard_nonzero = true, .form = .u64_swar, .expect_elided = true },
+        .{ .mask = 0xffff, .sentinel = 0x10000, .guard_nonzero = true, .form = .u32_swar, .expect_elided = true },
+        // Negative control 1: input can be 0 (`umin == 0`) -> sentinel MUST stay so ctz(0) == 16, not 32/64.
+        .{ .mask = 0xffff, .sentinel = 0x10000, .guard_nonzero = false, .form = .u64_swar, .expect_elided = false },
+        // Negative control 2: input can have bit 17 set (`0x20000 >= 0x10000`) -> sentinel MUST stay so ctz == 16, not 17.
+        .{ .mask = 0x3ffff, .sentinel = 0x10000, .guard_nonzero = true, .form = .u64_swar, .expect_elided = false },
+        // Negative control 3: 32-bit xor mask with sentinel above u32 and full-word result -> bit 32 differs, MUST
+        // stay.
+        .{ .mask = 0xffff, .sentinel = 1 << 32, .guard_nonzero = true, .form = .u32_xor_raw, .expect_elided = false },
+    };
+    for (cases) |c| {
+        var b = try ssa.SsaBuilder.init(a, "ctz_sentinel", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const body = try b.createBlock();
+        const zero_blk = try b.createBlock();
+        b.switchToBlock(entry);
+        const v = try b.bitAnd(try b.param(0), try b.constU64(c.mask));
+        if (c.guard_nonzero) {
+            try b.branch(try b.cmp(.cmp_ne, v, try b.constU64(0)), body, zero_blk);
+        } else {
+            try b.jump(body);
+        }
+        b.switchToBlock(body);
+        const stopped = try b.bitOr(v, try b.constU64(c.sentinel));
+        switch (c.form) {
+            .u64_swar => {
+                const low_ones = try b.bitAnd(
+                    try b.bitXor(stopped, try b.constU64(math.maxInt(u64))),
+                    try b.sub(stopped, try b.constU64(1)),
+                );
+                try b.ret(try buildSwarPopcnt32(&b, low_ones));
+            },
+            .u32_swar => {
+                const inv = try b.bitXor(stopped, try b.constU64(math.maxInt(u32)));
+                const dec = try b.bitAnd(
+                    try b.add(stopped, try b.constU64(math.maxInt(u32))),
+                    try b.constU64(math.maxInt(u32)),
+                );
+                try b.ret(try buildSwarPopcnt32(&b, try b.bitAnd(inv, dec)));
+            },
+            .u32_xor_raw => {
+                const inv = try b.bitXor(stopped, try b.constU64(math.maxInt(u32)));
+                try b.ret(try b.bitAnd(inv, try b.sub(stopped, try b.constU64(1))));
+            },
+        }
+        b.switchToBlock(zero_blk);
+        try b.ret(try b.constU64(99));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        const has_or = mem.countScalar(ssa.Op, f.insts.items(.op), .bit_or) != 0;
+        try t.expectEqual(!c.expect_elided, has_or);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_]u64{ 0, 1, 2, 0x80, 0x100, 0x8000, 0x10000, 0x20000, 0x20001, 0x3ffff }) |x| {
+            const want = try (try vm.call(orig_id, &.{.{ .word = x }})).bits();
+            const got = try (try vm.call(opt_id, &.{.{ .word = x }})).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
