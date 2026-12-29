@@ -261,7 +261,7 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
         const method = lang(c, h, "from") orelse return error.MissingConversionMethod;
         if (c.column(method, .parent) != trait) return error.InvalidConversionMethod;
         try out.print(a, "#[inline]{s} fn {s}(__value:", .{
-            @import("derive.zig").inferred,
+            @import("derive.zig").may_all,
             c.text(c.column(method, .name)),
         });
         const first = out.items.len;

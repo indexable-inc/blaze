@@ -80,7 +80,6 @@ test "rust.ext_effects instances and witnesses" {
 }
 
 test "rust.ext_effects all three-function graphs agree with transitive closure" {
-    const row = effect;
     const graph = @import("../mono/effects/graph.zig");
     for (0..512) |pattern| {
         var arena = heap.ArenaAllocator.init(testing.allocator);
@@ -106,7 +105,7 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
                 }
             }
         }
-        const seeds = [_]row.Row{ row.bit(.io), row.bit(.alloc), row.bit(.panic) };
+        const seeds = [_]effect.Row{ effect.bit(.io), effect.bit(.alloc), effect.bit(.panic) };
         var local = seeds;
         const actual = try graph.settle(
             effect.Row,
@@ -121,7 +120,7 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
             for (0..3) |j| {
                 if (reach[i][j]) {
                     expected |= seeds[j];
-                    if (reach[j][j]) expected |= row.cycle;
+                    if (reach[j][j]) expected |= effect.cycle;
                 }
             }
             try testing.expectEqual(expected, actual[i]);
@@ -205,7 +204,6 @@ test "rust.ext_effects trust requires one nonempty reason" {
 }
 
 test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
-    const row = effect;
     const graph = @import("../mono/effects/graph.zig");
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -213,29 +211,29 @@ test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
     // 0 calls both 1 and 2. 1 and 2 call each other and 3.
     const starts = [_]usize{ 0, 2, 4, 6, 6 };
     const edges = [_]u32{ 1, 2, 2, 3, 1, 3 };
-    const panic = row.bit(.panic);
-    const alloc = row.bit(.alloc);
-    var local = [_]row.Row{ 0, 0, 0, panic | alloc };
-    const rows = try graph.settleMasked(row.Row, a, &starts, &edges, &local, row.cycle, &.{ 0, panic, 0, 0 });
+    const panic = effect.bit(.panic);
+    const alloc = effect.bit(.alloc);
+    var local = [_]effect.Row{ 0, 0, 0, panic | alloc };
+    const rows = try graph.settleMasked(effect.Row, a, &starts, &edges, &local, effect.cycle, &.{ 0, panic, 0, 0 });
     try testing.expectEqualSlices(
-        row.Row,
-        &.{ panic | alloc | row.cycle, alloc | row.cycle, panic | alloc | row.cycle, panic | alloc },
+        effect.Row,
+        &.{ panic | alloc | effect.cycle, alloc | effect.cycle, panic | alloc | effect.cycle, panic | alloc },
         rows,
     );
     try testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, try graph.witness(a, &starts, &edges, &local, rows, 0, panic));
     // A panic that allocates and an allocation that panics are no cycle of the program, since both are trusted for the
     // rest.
-    var ends = [_]row.Row{ 0, panic, alloc };
+    var ends = [_]effect.Row{ 0, panic, alloc };
     const settled = try graph.settleMasked(
-        row.Row,
+        effect.Row,
         a,
         &.{ 0, 1, 2, 3 },
         &.{ 1, 2, 1 },
         &ends,
-        row.cycle,
+        effect.cycle,
         &.{ 0, ~panic, ~alloc },
     );
-    try testing.expectEqualSlices(row.Row, &.{ panic, panic, alloc }, settled);
+    try testing.expectEqualSlices(effect.Row, &.{ panic, panic, alloc }, settled);
 }
 
 test "rust.ext_effects pure pointers check targets and widen only to ordinary pointers" {
