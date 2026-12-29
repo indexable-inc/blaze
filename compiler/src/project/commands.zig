@@ -7822,3 +7822,104 @@ test "project.commands profile.release check overrides control intrinsics and in
         }
     }
 }
+
+test "project.commands single-file build applies profile cfgs and isolates settled cache" {
+    const host = Target.host orelse return error.SkipZigTest;
+    const named = os_fast.envVar("BLAZE_STD");
+    if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lease = try pool.acquirePool(t.io, try threads());
+    defer lease.release();
+    var lib = try Library.load(a, general, t.io, .to(host.triple()), lease.pool);
+    defer lib.close();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "solo.rs",
+        .data =
+        \\#![feature(core_intrinsics, cfg_overflow_checks, cfg_ub_checks)]
+        \\fn main() {
+        \\    println!(
+        \\        "cfg={},{},{} rt={},{}",
+        \\        cfg!(overflow_checks),
+        \\        cfg!(debug_assertions),
+        \\        cfg!(ub_checks),
+        \\        core::intrinsics::overflow_checks(),
+        \\        core::intrinsics::ub_checks(),
+        \\    );
+        \\}
+        \\
+        ,
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const file = try fs.path.join(a, &.{ dir, "solo.rs" });
+    for ([_]struct { goal: native.Goal, out: S, want: S }{
+        .{ .goal = .build, .out = "bin_build", .want = "cfg=true,true,true rt=true,true\n" },
+        .{ .goal = .speed, .out = "bin_speed", .want = "cfg=true,false,false rt=true,false\n" },
+        .{ .goal = .size, .out = "bin_size", .want = "cfg=true,false,false rt=true,false\n" },
+    }) |c| {
+        const bin = try fs.path.join(a, &.{ dir, c.out });
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        const made = try make(
+            a,
+            t.io,
+            dir,
+            &lib,
+            .{ .dir = file, .output = bin, .target = host, .goal = c.goal },
+            lease.pool,
+            &out.writer,
+        );
+        try t.expectEqual(0, made.status);
+        const got = try process.run(a, t.io, .{ .argv = &.{bin} });
+        try t.expectEqual(process.Child.Term{ .exited = 0 }, got.term);
+        try t.expectEqualStrings(c.want, got.stdout);
+    }
+    const id_build = try (BuildOptions{ .dir = file, .goal = .build }).identity(a, host);
+    const id_speed = try (BuildOptions{ .dir = file, .goal = .speed }).identity(a, host);
+    const id_size = try (BuildOptions{ .dir = file, .goal = .size }).identity(a, host);
+    const id_test = try (BuildOptions{ .dir = file, .goal = .build, .tests = true }).identity(a, host);
+    const identities = [_]S{ id_build, id_speed, id_size, id_test };
+    for (identities, 0..) |lhs, i| {
+        for (identities[i + 1 ..]) |rhs| try t.expect(!std.mem.eql(u8, lhs, rhs));
+    }
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    var opt_build: project.Options = .{ .dir = dir, .file = "solo.rs", .backing = t.allocator, .goal = .targets };
+    opt_build.graph.profile = .dev;
+    var opt_speed = opt_build;
+    opt_speed.graph.profile = .optimized;
+    var opt_test = opt_build;
+    opt_test.graph.testing = true;
+    const ready_build = try project.Ready.of(a, &cache, null, opt_build);
+    const ready_speed = try project.Ready.of(a, &cache, null, opt_speed);
+    const ready_test = try project.Ready.of(a, &cache, null, opt_test);
+    try t.expect(!std.mem.eql(u8, &ready_build.keys[0], &ready_speed.keys[0]));
+    try t.expect(!std.mem.eql(u8, &ready_build.keys[0], &ready_test.keys[0]));
+    try t.expect(!std.mem.eql(u8, &ready_speed.keys[0], &ready_test.keys[0]));
+    var witness_build: files.Witness = .{ .a = a, .io = t.io };
+    var opened_build = try ready_build.open(a, null, t.io, opt_build, &witness_build);
+    opened_build.release();
+    var witness_speed: files.Witness = .{ .a = a, .io = t.io };
+    var opened_speed = try ready_speed.open(a, null, t.io, opt_speed, &witness_speed);
+    opened_speed.release();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "solo_out", .data = "build-bin" });
+    const prog = try fs.path.join(a, &.{ dir, "solo_out" });
+    var rec_build = Settled.of(t.io, dir, @splat(1), @splat(2), &ready_build, dir, "solo.rs", id_build);
+    var rec_speed = Settled.of(t.io, dir, @splat(1), @splat(2), &ready_speed, dir, "solo.rs", id_speed);
+    const rec_size = Settled.of(t.io, dir, @splat(1), @splat(2), &ready_speed, dir, "solo.rs", id_size);
+    const rec_test = Settled.of(t.io, dir, @splat(1), @splat(2), &ready_test, dir, "solo.rs", id_test);
+    const keys = [_][32]u8{ rec_build.key, rec_speed.key, rec_size.key, rec_test.key };
+    for (keys, 0..) |lhs, i| {
+        for (keys[i + 1 ..]) |rhs| try t.expect(!std.mem.eql(u8, &lhs, &rhs));
+    }
+    try rec_build.keep(a, .{}, &witness_build, &.{}, .{ .made = &.{prog} });
+    try t.expectEqual(.yes, try rec_build.holds(a, dir, ready_build.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_speed.holds(a, dir, ready_speed.reader(t.io), .{}));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "solo_out", .data = "speed-bin-different-len" });
+    try rec_speed.keep(a, .{}, &witness_speed, &.{}, .{ .made = &.{prog} });
+    try t.expectEqual(.yes, try rec_speed.holds(a, dir, ready_speed.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_build.holds(a, dir, ready_build.reader(t.io), .{}));
+}
