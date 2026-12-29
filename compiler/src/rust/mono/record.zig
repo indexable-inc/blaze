@@ -174,6 +174,10 @@ pub const Options = struct {
     code: bool,
     /// `DB.obligations` of the layer. The library's own bodies never have them.
     obligations: bool = false,
+    /// Whether the program enables inherited overflow checks (`#[rustc_inherit_overflow_checks]`).
+    overflow: bool = false,
+    /// Whether the program enables preserved UB checks (`#![rustc_preserve_ub_checks]`).
+    ub_checks: bool = false,
 };
 
 /// The layer below programs of one process, each with a database of its own. The crates in it keep their numbers as
@@ -346,6 +350,8 @@ pub const Ahead = struct {
                     .target = queue.out.target,
                     .code = true,
                     .obligations = db.obligations,
+                    .overflow = queue.overflow,
+                    .ub_checks = queue.ub_checks,
                 },
             },
         };
@@ -596,6 +602,8 @@ pub const Lane = struct {
             .ts = .{ .global = l.worker.types.global, .local = &l.local },
             .pool = .{ .allocator = a, .module = &l.out.module, .traced = true },
             .panic = v.options.panic,
+            .overflow = v.options.overflow,
+            .ub_checks = v.options.ub_checks,
         };
         if (l.worker.reads != null) {
             for ([_]*Cache{ &l.queue.solve_cache, &l.queue.proof_cache }) |c| {

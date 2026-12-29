@@ -52,6 +52,7 @@ const heap = std.heap;
 const json = std.json;
 const meta = std.meta;
 const testing = std.testing;
+const process = std.process;
 
 const read_word = "read";
 const home_folder = ".blaze";
@@ -2330,7 +2331,7 @@ fn unitOf(a: A, made: Made, file: S, tests: bool) !?*const project.Unit {
 }
 
 /// What a test program of `unit` is started with, which is part of why its tests may stay out.
-fn testEnvironment(a: A, io: Io, made: Made, unit: ?*const project.Unit) !std.process.Environ.Map {
+fn testEnvironment(a: A, io: Io, made: Made, unit: ?*const project.Unit) !process.Environ.Map {
     var env = try confined.environment(a);
     _ = try confined.programPaths(a, io, &env, made.started);
     if (unit) |u| for (u.package.env) |v| try env.put(v.name, v.value);
@@ -4896,7 +4897,7 @@ test "rust.check build writes a program for every target from any machine" {
             );
             continue;
         }
-        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        const got = try process.run(a, t.io, .{ .argv = &.{file} });
         try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
     }
     try tmp.dir.writeFile(t.io, .{
@@ -5128,7 +5129,7 @@ test "rust.check a program that uses std runs" {
     );
     try t.expectEqual(0, made.status);
     @import("../rust/flow/drops/audit.zig").allow(.states);
-    const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
+    const got = try process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
     const neon = if (builtin.cpu.arch == .aarch64) "vpaddlq_u8 510\n" else "";
     try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
@@ -7708,4 +7709,90 @@ test "project.commands detachForRun shares package metadata across units and rel
     const own = try ownHarnesses(run_arena.allocator(), plan.units, "/tmp/pkg");
     try t.expectEqual(1, own.len);
     try t.expectEqualStrings("t0", own[0]);
+}
+
+test "project.commands profile.release check overrides control intrinsics and inherited overflow" {
+    const host = Target.host orelse return error.SkipZigTest;
+    const named = os_fast.envVar("BLAZE_STD");
+    if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lease = try pool.acquirePool(t.io, try threads());
+    defer lease.release();
+    var lib = try Library.load(a, general, t.io, .to(host.triple()), lease.pool);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct {
+        dir: S,
+        profile: S,
+        want: S,
+    }{
+        .{
+            .dir = "default_speed",
+            .profile = "",
+            .want = "const=true,true rt=true,false pow=err\n",
+        },
+        .{
+            .dir = "no_overflow",
+            .profile = "[profile.release]\noverflow-checks = false\n",
+            .want = "const=true,true rt=false,false pow=ok(2808348672)\n",
+        },
+        .{
+            .dir = "with_debug",
+            .profile = "[profile.release]\ndebug-assertions = true\n",
+            .want = "const=true,true rt=true,true pow=err\n",
+        },
+        .{
+            .dir = "no_overflow_with_debug",
+            .profile = "[profile.release]\noverflow-checks = false\ndebug-assertions = true\n",
+            .want = "const=true,true rt=false,true pow=ok(2808348672)\n",
+        },
+    };
+    const main_rs =
+        \\#![feature(core_intrinsics)]
+        \\use std::{hint::black_box, panic::catch_unwind};
+        \\const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks());
+        \\fn main() {
+        \\    let ov = core::intrinsics::overflow_checks();
+        \\    let ub = core::intrinsics::ub_checks();
+        \\    match catch_unwind(|| black_box(1_000_000u32).pow(black_box(3))) {
+        \\        Ok(v) => println!("const={},{} rt={},{} pow=ok({v})", ON.0, ON.1, ov, ub),
+        \\        Err(_) => println!("const={},{} rt={},{} pow=err", ON.0, ON.1, ov, ub),
+        \\    }
+        \\}
+    ;
+    for (cases) |c| {
+        const src_dir = try fmt.allocPrint(a, "{s}/src", .{c.dir});
+        try tmp.dir.createDirPath(t.io, src_dir);
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fmt.allocPrint(a, "{s}/Cargo.toml", .{c.dir}),
+            .data = try fmt.allocPrint(
+                a,
+                "[package]\nname = \"{s}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{s}",
+                .{ c.dir, c.profile },
+            ),
+        });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fmt.allocPrint(a, "{s}/src/main.rs", .{c.dir}),
+            .data = main_rs,
+        });
+        const pkg_dir = try tmp.dir.realPathFileAlloc(t.io, c.dir, a);
+        const bin = try fs.path.join(a, &.{ pkg_dir, "bin" });
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        const made = try make(
+            a,
+            t.io,
+            pkg_dir,
+            &lib,
+            .{ .dir = pkg_dir, .output = bin, .target = host, .goal = .speed },
+            lease.pool,
+            &out.writer,
+        );
+        try t.expectEqual(0, made.status);
+        const got = try process.run(a, t.io, .{ .argv = &.{bin} });
+        try t.expectEqualStrings(c.want, got.stdout);
+    }
 }
