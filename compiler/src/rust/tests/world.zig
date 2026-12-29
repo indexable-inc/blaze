@@ -1812,7 +1812,7 @@ test "rust.world duplicate candidates ignore labels and docs but keep constants"
     try testing.expect(std.mem.indexOf(u8, run.copies, "crate::different") == null);
 }
 
-test "rust.world a number has its sign, also in a type of 24 bits" {
+test "rust.world a number has its sign, and all its digits, in a type of any size" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1820,7 +1820,7 @@ test "rust.world a number has its sign, also in a type of 24 bits" {
     var out: rust.mono.Product = .{};
     const c = try rust.compile.add(
         &s,
-        header ++ "const LOW: i24 = -3; fn low() -> i24 { LOW } fn run() -> i32 { -7 }",
+        header ++ "const LOW: i24 = -3; fn low() -> i24 { LOW } const HIGH: u128 = 170141183460469231731687303715884105728; fn high() -> u128 { HIGH } fn run() -> i32 { -7 }",
         &out,
         .rust2024,
         &.{},
@@ -1831,7 +1831,7 @@ test "rust.world a number has its sign, also in a type of 24 bits" {
     try @import("../world/graphs.zig").Graphs.write(a, c, &db, &errors.writer, &to.writer);
     try testing.expectEqualStrings("", errors.written());
     errdefer debug.print("{s}\n", .{to.written()});
-    for ([_]S{ "\"-3\"", "\"-7\"" }) |number| {
+    for ([_]S{ "\"-3\"", "\"-7\"", "\"170141183460469231731687303715884105728\"" }) |number| {
         try testing.expect(std.mem.indexOf(u8, to.written(), number) != null);
     }
 }

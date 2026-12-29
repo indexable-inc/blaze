@@ -246,6 +246,8 @@ test "rust.ext_effects a panic that constants rule out is none" {
             .{ .row = 0 },
         },
         .{ "fn f()->i32 / {} { if 1u24 as u32 > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
+        .{ "fn f()->i32 / {} { if 1u32 as u24 as u32 > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
+        .{ "fn f()->i32 / {} { if -3i24 as i32 > 0 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
         // What is below zero is a target by its bits.
         .{
             bounds ++ "fn f()->i32 / {} { match LEAST { -128 => booms(), _ => 3 } } " ++ entry ++ "{ f() }",
