@@ -415,7 +415,7 @@ fn does(target: ?Target, machine: *const Machine) Does {
         .state => .{ .row = row.bit(.state) },
         .storage => .{ .row = row.bit(.state) | row.bit(.alloc) },
         // What the compiler puts around the text only moves the operands.
-        .unknown, .declared_pure => written(target, .{
+        .unknown, .declared_pure => textDoes(target, .{
             .code = machine.code[machine.text[0]..machine.text[1]],
             .names = machine.refs.len != 0,
         }, machine.touches == .declared_pure),
@@ -424,7 +424,7 @@ fn does(target: ?Target, machine: *const Machine) Does {
 
 /// What a block of assembly does. Its code comes before the word of its author. What the processor says of itself is
 /// not in the arguments, but it is no io. A function that the text names has effects of its own.
-pub fn written(target: ?Target, text: @import("../assembly.zig").Text, declared_pure: bool) Does {
+pub fn textDoes(target: ?Target, text: @import("../assembly.zig").Text, declared_pure: bool) Does {
     if (text.names) return .unknown;
     if (target == .sysv or target == .win64) if (processor.reads(text.code)) |what| return .{ .row = switch (what) {
         .registers => 0,

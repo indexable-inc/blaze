@@ -1003,7 +1003,7 @@ const One = struct {
             const o = c.one;
             const target = o.e.target orelse return o.unknown();
             const text = try @import("../assembly.zig").open(o.a, o.e.q, o.e.ts, target, x) orelse return o.unknown();
-            switch (mono.written(target, text, x.declaredPure())) {
+            switch (mono.textDoes(target, text, x.declaredPure())) {
                 .row => |bits| o.own.bits |= bits,
                 .unchecked => {},
                 .unknown => o.unknown(),
