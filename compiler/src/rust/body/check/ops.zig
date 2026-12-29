@@ -423,18 +423,14 @@ pub fn isPlace(c: anytype, e: E) bool {
 /// or an element is a part of what holds it, also where a method such as `Vec`'s `index` finds it.
 fn hasAddress(c: anytype, start: E) bool {
     var e = start;
-    while (true) {
-        const i = @backingInt(e);
-        switch (c.b.exprs[i]) {
-            .field, .member, .index => {},
-            else => return isPlace(c, e),
-        }
-        const base = operator.beneath(c, e).?;
-        for (c.changes.items[c.spans[@backingInt(base)].to..c.spans[i].to]) |change| {
+    while (c.b.exprs[@backingInt(e)] != .unary) {
+        const base = operator.beneath(c, e) orelse break;
+        for (c.changes.items[c.spans[@backingInt(base)].to..c.spans[@backingInt(e)].to]) |change| {
             if (change.expr == base and change.adjustment.kind == .deref) return true;
         }
         e = base;
     }
+    return isPlace(c, e);
 }
 
 pub fn place(c: anytype, e: E) !void {
