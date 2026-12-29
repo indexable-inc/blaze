@@ -12,9 +12,9 @@ module and its descendants. This includes private functions, methods and
 tests. Tests may still report results through inherited I/O limits.
 Foreign declarations describe code elsewhere. The generated test
 runner has its own effects. The derives of the compiler write `may` with every
-effect on the functions that they make, so a function of the module that calls
-one has to keep the limit with it. What a procedural derive or `macro_rules!`
-makes keeps the limit, unless it writes `may` too.
+effect on the functions that they make, so the limit does not cover those. A
+function of the module that calls one still has to keep it. What a procedural
+derive or `macro_rules!` makes keeps the limit, unless it writes `may` too.
 
 ```rust
 #![blaze::limit(alloc, block)]
