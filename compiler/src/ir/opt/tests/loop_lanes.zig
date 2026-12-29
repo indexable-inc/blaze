@@ -1633,3 +1633,101 @@ test "escaping stack accumulator keeps alias check against memory-loaded pointer
         try testing.expectEqual(want, (try run.call(after, &args)).word);
     }
 }
+
+test "loop lanes vectorize f32-to-f64 widening loops bit-exactly" {
+    const a = testing.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "widen_mul_loop", &.{ .ptr, .ptr, .ptr, .u64 }, .void);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const pa = try b.param(0);
+    const pb = try b.param(1);
+    const po = try b.param(2);
+    const n = try b.param(3);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+    b.switchToBlock(body);
+    const fa = try b.convertFloat(try b.reinterpret(try b.load32(try b.gep(pa, i, 4), 0), .f32), .f64, false);
+    const fb = try b.convertFloat(try b.reinterpret(try b.load32(try b.gep(pb, i, 4), 0), .f32), .f64, false);
+    try b.store64(try b.gep(po, i, 8), try b.reinterpret(try b.fmul(fa, fb), .u64), 0);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(body);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(ssa.NONE);
+
+    var raw = try b.finish();
+    raw.param_noalias_mask = 0b111;
+    const before = try m.addFunction(a, raw);
+    var opt_f = try m.functions.items[before].clone(a);
+    try testing.expect(try loop_lanes.run(a, &opt_f, a));
+    try ssa.validateFunc(a, &opt_f, null);
+
+    var saw_lo: usize = 0;
+    var saw_hi: usize = 0;
+    for (opt_f.insts.items(.op), opt_f.insts.items(.aux)) |op, aux| {
+        if (op == .v128) {
+            if (ssa.VectorOp.decode(aux)) |vop| {
+                if (vop == .vf32_to_f64_lo) saw_lo += 1;
+                if (vop == .vf32_to_f64_hi) saw_hi += 1;
+            }
+        }
+    }
+    try testing.expect(saw_lo >= 2);
+    try testing.expect(saw_hi >= 2);
+
+    const after = try m.addFunction(a, opt_f);
+    var run: ssa.Interp = .init(a, &m, .{});
+    const max_n: usize = 13;
+    const sa = try run.allocate(max_n * 4, 16);
+    const sb = try run.allocate(max_n * 4, 16);
+    const so0 = try run.allocate(max_n * 8, 16);
+    const so1 = try run.allocate(max_n * 8, 16);
+    const edge_f32 = [_]f32{
+        -0.0,
+        @bitCast(@as(u32, 0x0000_0001)),
+        math.inf(f32),
+        -math.inf(f32),
+        math.nan(f32),
+        1.5,
+        -3.25,
+        0.125,
+        1024.75,
+        -0.5,
+        @bitCast(@as(u32, 0x007f_ffff)),
+        42.0,
+        -7.75,
+    };
+    for (0..max_n) |idx| {
+        try run.store(.{ .slot = sa }, @intCast(idx * 4), 4, .{ .word = @as(u32, @bitCast(edge_f32[idx])) });
+        try run.store(.{ .slot = sb }, @intCast(idx * 4), 4, .{
+            .word = @as(u32, @bitCast(edge_f32[(idx + 5) % max_n])),
+        });
+    }
+    for ([_]u64{ 0, 1, 3, 4, 5, 8, 9, 13 }) |len| {
+        run.fuel = 200_000;
+        _ = try run.call(before, &.{ .{ .slot = sa }, .{ .slot = sb }, .{ .slot = so0 }, .{ .word = len } });
+        run.fuel = 200_000;
+        _ = try run.call(after, &.{ .{ .slot = sa }, .{ .slot = sb }, .{ .slot = so1 }, .{ .word = len } });
+        for (0..@intCast(len)) |idx| {
+            const w0 = try (try run.load(.{ .slot = so0 }, @intCast(idx * 8), 8)).bits();
+            const w1 = try (try run.load(.{ .slot = so1 }, @intCast(idx * 8), 8)).bits();
+            try testing.expectEqual(w0, w1);
+        }
+    }
+}

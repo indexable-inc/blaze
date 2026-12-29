@@ -1819,6 +1819,16 @@ const Group = struct {
                 try g.low(x.lhs, width),
                 try g.all(width, try d.every(if (is_f32) 0x8000_0000 else sign, width)),
             ),
+            .float_resize => blk: {
+                if (is_f32 or d.f.insts.items(.ty)[x.lhs] != .f32) return keep(.operation);
+                const src = try g.low(x.lhs, 32);
+                const regs = try d.a.alloc(Id, src.len * 2);
+                for (src, 0..) |r, i| {
+                    regs[2 * i] = try d.v128(.vf32_to_f64_lo, r, r);
+                    regs[2 * i + 1] = try d.v128(.vf32_to_f64_hi, r, r);
+                }
+                break :blk regs;
+            },
             .select => blk: {
                 const m = try g.mask(x.lhs, width);
                 const yes = try g.low(x.rhs, width);

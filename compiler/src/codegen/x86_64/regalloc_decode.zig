@@ -1232,7 +1232,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x11 => return m.store(vec(m.reg), 16),
         0x28 => return if (m.rm == NO) null else .{ .kind = .move, .rd = vec(m.reg), .a = vec(m.rm) },
         0x2e => return comparison(m),
-        0x57, 0x58, 0x59, 0x5c, 0x5e, 0xc6 => {},
+        0x57, 0x58, 0x59, 0x5a, 0x5c, 0x5e, 0xc6 => {},
         else => return null,
     };
     const d = vec(m.reg);
@@ -1275,6 +1275,11 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x58, 0x59 => {
             var s = two;
             s.width = fp_width;
+            return s;
+        },
+        0x5a => if (prefix == .none) {
+            var s = one;
+            s.width = 16;
             return s;
         },
         0x5c, 0x5e => {
@@ -1439,6 +1444,11 @@ fn decodeVexBody(
                 },
                 0x6f => return if (pp == 2) m.load(vec(m.reg), vec_width) else null, // vmovdqu
                 0x7f => return if (pp == 2) m.store(vec(m.reg), vec_width) else null, // vmovdqu
+                0x5a => if (wide_vec and pp == 0) {
+                    var s = m.load(vec(m.reg), 32) orelse return null;
+                    s.mem_arith = .widen_f32_f64;
+                    return s;
+                },
                 else => {},
             };
             if (!wide_vec and (pp == 2 or pp == 3)) switch (op) {
@@ -1701,7 +1711,12 @@ fn decodeVexBody(
             .b = if (vvvv == m.rm) NO else vvvv_x,
             .width = fp_width,
         },
-        0x5a => if (!wide_vec and (pp == 2 or pp == 3)) return .{
+        0x5a => if (pp == 0 and vvvv == 0) return .{
+            .kind = .op,
+            .rd = reg_x,
+            .a = rm_x,
+            .width = vec_width,
+        } else if (!wide_vec and (pp == 2 or pp == 3)) return .{
             .kind = .op,
             .rd = reg_x,
             .a = rm_x,
@@ -1856,6 +1871,12 @@ fn decodeEvex(r: *Reader) ?Step {
             if (mem_info) |info| {
                 if (mod_is_disp8) m.disp *= info.width;
                 return if (info.is_store) m.store(vec(reg5), info.width) else m.load(vec(reg5), info.width);
+            }
+            if (pp == 0 and w == 0 and op == 0x5a and ll == 1) {
+                if (mod_is_disp8) m.disp *= 16;
+                var s = m.load(vec(reg5), 32) orelse return null;
+                s.mem_arith = .widen_f32_f64;
+                return s;
             }
         }
         if (ll == 1) {
@@ -2041,6 +2062,9 @@ fn decodeEvex(r: *Reader) ?Step {
     if (map != 1) return null;
     if (pp == 0 and w == 0 and vvvv == 0 and op == 0x28) {
         return .{ .kind = .move, .rd = reg_x, .a = rm_x, .width = vec_width };
+    }
+    if (pp == 0 and w == 0 and vvvv == 0 and op == 0x5a) {
+        return .{ .kind = .op, .rd = reg_x, .a = rm_x, .width = vec_width };
     }
     if (pp == 1 and vvvv == 0) switch (op) {
         0x6f => return .{ .kind = .move, .rd = reg_x, .a = rm_x, .width = vec_width },
