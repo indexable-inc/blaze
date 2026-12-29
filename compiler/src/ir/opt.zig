@@ -33,6 +33,11 @@ pub const inlineSingle = @import("opt/inliner.zig").inlineSingle;
 pub const reach = @import("opt/reach.zig").run;
 pub const settle = @import("opt/settled.zig").run;
 pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
+const stack_coloring = @import("opt/stack_coloring.zig");
+pub const stackColoring = stack_coloring.runModule;
+pub const stackColoringFunc = stack_coloring.runFunc;
+pub const stackColoringHasCandidates = stack_coloring.hasCandidates;
+pub const Library = @import("opt/derived.zig").Library;
 
 /// For measurements.
 pub const dropPads = @import("opt/cfg.zig").dropPads;
@@ -52,8 +57,14 @@ pub const lowerLoops = cpu_loops.lower;
 pub const writeLoops = @import("opt/loop_text.zig").write;
 pub const inferEffects = @import("opt/effects.zig").infer;
 pub const mapModule = cpu_loops.mapModule;
+pub const mapModuleNonDeferrable = cpu_loops.mapModuleNonDeferrable;
+pub const mapFunc = cpu_loops.mapFunc;
+pub const mayMap = cpu_loops.mayMap;
+pub const canDeferMap = cpu_loops.canDeferMap;
 pub const BitCount = @import("opt/bit_count.zig");
+pub const Facts = @import("opt/rules.zig").Facts;
 pub const Rewrite = @import("opt/rewrite.zig");
+pub const vector_rules = @import("opt/vector_rules.zig");
 /// Which bits of a word anything reads.
 pub const wanted = @import("opt/wanted.zig");
 
@@ -68,9 +79,12 @@ pub const explainOrder = @import("opt/effects.zig").explain;
 
 /// Single passes, for tests of what a code generator makes of their output.
 pub const testing = if (@import("builtin").is_test) struct {
+    pub const devirt = @import("opt/devirt.zig");
     pub const forwardStores = @import("opt/dse.zig").run;
     pub const loop_lanes = @import("opt/loop_lanes.zig");
+    pub const slp = @import("opt/slp.zig");
     pub const random_loops = @import("opt/tests/loop_lanes.zig");
     pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
+    pub const orderHotColdBlocks = @import("opt/dce_layout.zig").orderHotColdBlocks;
     pub const valId = @import("opt/poly_dedup.zig").valId;
 } else struct {};

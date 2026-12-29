@@ -716,11 +716,12 @@ pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node
     } };
 }
 
-/// `None = x` asks whether `x` is `None`, as a pattern does.
+/// `None = x` asks whether `x` is `None`, as a pattern does. So does a member of a type such as `Self::None`, which
+/// is found only when the type is known. No place is a member of a type.
 fn constructor(b: anytype, path: I) Error!bool {
     if (b.omitted(path)) return false;
     const p = try b.lookup(path);
-    return p.unresolved == 0 and switch (p.res) {
+    return p.unresolved != 0 or switch (p.res) {
         .def => |d| b.names.column(d, .kind) == .constructor,
         .self_constructor => true,
         else => false,

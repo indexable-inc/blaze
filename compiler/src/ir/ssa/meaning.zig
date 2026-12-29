@@ -221,6 +221,10 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vmul_u16x8 => wrapping(u16, .mul, x, y),
         .vmul_u32x4 => wrapping(u32, .mul, x, y),
         .vmul_u64x2 => wrapping(u64, .mul, x, y),
+        .vadd_f32x4 => singles(.fadd, x, y),
+        .vsub_f32x4 => singles(.fsub, x, y),
+        .vmul_f32x4 => singles(.fmul, x, y),
+        .vdiv_f32x4 => singles(.fdiv, x, y),
         .vadd_f64x2 => doubles(.fadd, x, y),
         .vsub_f64x2 => doubles(.fsub, x, y),
         .vmul_f64x2 => doubles(.fmul, x, y),
@@ -282,6 +286,20 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vsum_f64x2 => .{ binary(.fadd, x[0], x[1]).?, 0 },
         .vsum_u8x16 => .{ @reduce(.Add, @as(@Vector(16, u64), split(u8, x))), 0 },
         .vsum_u32x4 => .{ @reduce(.Add, @as(@Vector(4, u64), split(u32, x))), 0 },
+        .vf32_to_f64_lo => blk: {
+            const v: [4]u32 = @bitCast(x);
+            break :blk .{
+                unary(.float_resize, .f32, .f64, v[0]).?,
+                unary(.float_resize, .f32, .f64, v[1]).?,
+            };
+        },
+        .vf32_to_f64_hi => blk: {
+            const v: [4]u32 = @bitCast(x);
+            break :blk .{
+                unary(.float_resize, .f32, .f64, v[2]).?,
+                unary(.float_resize, .f32, .f64, v[3]).?,
+            };
+        },
         else => null,
     };
 }
@@ -314,6 +332,14 @@ fn split(comptime T: type, x: [2]u64) @Vector(16 / @sizeOf(T), T) {
 
 fn wrapping(comptime T: type, comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
     return @bitCast(lanes(T, 16 / @sizeOf(T), op, split(T, x), split(T, y)));
+}
+
+fn singles(comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
+    const a: [4]u32 = @bitCast(x);
+    const b: [4]u32 = @bitCast(y);
+    var out: [4]u32 = undefined;
+    for (0..4) |k| out[k] = @truncate(typed(op, .f32, a[k], b[k]).?);
+    return @bitCast(out);
 }
 
 fn doubles(comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {

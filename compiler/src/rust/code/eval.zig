@@ -240,7 +240,7 @@ pub const Source = struct {
     context: *anyopaque,
     load: *const fn (*anyopaque, ty.Ty, *Frame) anyerror!*const graph.Body,
     /// The first body is about to call the second for the first time.
-    enters: *const fn (*anyopaque, *const graph.Body, *const graph.Body) void,
+    enters: *const fn (*anyopaque, *const graph.Body, *const graph.Body) anyerror!void,
 };
 
 /// Where a local of a frame is that is no number.
@@ -1013,7 +1013,7 @@ pub const Frame = struct {
         const known = bodies.get(item);
         const source = self.source orelse return known orelse error.GapInstance;
         const found = known orelse try source.load(source.context, item, self);
-        source.enters(source.context, self.body, found);
+        try source.enters(source.context, self.body, found);
         return found;
     }
 

@@ -128,8 +128,17 @@ fn generate(
     defer if (ex != null) for (source.traces.?) |*t| t.arena.deinit();
     try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
+    const defer_build_local = goal == .build and target != .wasm32 and ex == null;
     var timer = @import("../accel/platform.zig").Timer.start();
-    const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, target.vectors(), session);
+    const module = try optimizeCached(
+        scratch,
+        a,
+        if (ex != null) &source else input,
+        goal,
+        target.vectors(),
+        session,
+        defer_build_local,
+    );
     timer.lap("native optimize");
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s|
@@ -144,11 +153,42 @@ fn generate(
         c.hits.* = saved_store.?.pack.hits;
     };
     const x86 = @import("x86_64.zig");
+    const order_functions = goal == .speed;
     const image: Image = switch (target) {
-        .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
-        .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
-        .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, cpu, store) },
-        .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, cpu, store) },
+        .aarch64_macos => .{ .aarch64_macos = try arm.compileStoredWithOptions(
+            a,
+            &module,
+            .native,
+            cpu,
+            store,
+            .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
+        ) },
+        .aarch64_linux => .{ .aarch64_linux = try arm.compileStoredWithOptions(
+            a,
+            &module,
+            .linux,
+            cpu,
+            store,
+            .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
+        ) },
+        .x86_64_linux => .{ .x86_64_linux = try x86.compileStoredWithOptions(
+            a,
+            &module,
+            .native,
+            cpu,
+            store,
+            .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
+        ) },
+        .x86_64_windows => .{
+            .x86_64_windows = try x86.compileStoredWithOptions(
+                a,
+                &module,
+                .native_windows,
+                cpu,
+                store,
+                .{ .order_functions = order_functions, .build_local_opt = defer_build_local },
+            ),
+        },
         .wasm32 => .{ .wasm32 = try @import("wasm.zig").compileModule(a, &module) },
     };
     if (ex) |log| {
@@ -200,7 +240,8 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         .{ .hits = 1, .value = 8 },
         // A caller keeps its values elsewhere around a call that is rare, so it is made again as well.
         .{ .hits = 0, .cold = true },
-        .{ .hits = 0 },
+        // Returning to the non-cold variant hits the retained rows from earlier builds.
+        .{ .hits = 2 },
         // Once the caller itself is a leaf, changing just its callee
         // must invalidate both entries.
         .{ .hint = true, .value = 9, .hits = 0 },
@@ -328,7 +369,7 @@ pub const Goal = saved.Goal;
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
 pub fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
-    return optimizeCached(a, temp, input, goal, executable.host_vectors, null);
+    return optimizeCached(a, temp, input, goal, executable.host_vectors, null, false);
 }
 
 /// Capture the inliner decisions before the trace arenas disappear. Vector
@@ -361,37 +402,112 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 
 const Session = @import("optimized.zig").Session;
 
+/// Copies any surviving module buffers that may reside in a temporary optimization arena into `a`.
+fn copySurvivingModule(a: A, view: *ssa.Module, input: *const ssa.Module) !void {
+    const funcs = try view.functions.clone(a);
+    for (funcs.items) |*f| {
+        if (!f.absent()) f.* = try f.clone(a);
+        if (f.name.len != 0) f.name = try a.dupe(u8, f.name);
+    }
+    view.functions = funcs;
+    view.extern_sym_map = .empty;
+    // When `opt.reach(a, view, .all)` did not close data areas (skipped or fixed), re-home any
+    // module-level slices that optimization replaced in the temporary arena before mutating them.
+    if (!opt.passes.runs(.reach) or view.fixed.items.len != 0) {
+        if (view.rodata.items.len != 0 and view.rodata.items.ptr != input.rodata.items.ptr) {
+            view.rodata = try view.rodata.clone(a);
+        }
+        if (view.globals.items.len != 0 and view.globals.items.ptr != input.globals.items.ptr) {
+            view.globals = try view.globals.clone(a);
+        }
+        if (view.pieces.items.len != 0 and view.pieces.items.ptr != input.pieces.items.ptr) {
+            view.pieces = try view.pieces.clone(a);
+        }
+        if (view.data_pointers.items.len != 0 and view.data_pointers.items.ptr != input.data_pointers.items.ptr) {
+            view.data_pointers = try view.data_pointers.clone(a);
+        }
+        if (view.fixed.items.len != 0 and view.fixed.items.ptr != input.fixed.items.ptr) {
+            view.fixed = try view.fixed.clone(a);
+        }
+        if (view.vtable_entries.items.len != 0 and view.vtable_entries.items.ptr != input.vtable_entries.items.ptr) {
+            view.vtable_entries = try view.vtable_entries.clone(a);
+        }
+        view.devirt = .{};
+        if (view.definitions.items.len != 0 and view.definitions.items.ptr != input.definitions.items.ptr) {
+            view.definitions = try view.definitions.clone(a);
+        }
+        if (view.extern_syms.items.len != 0 and view.extern_syms.items.ptr != input.extern_syms.items.ptr) {
+            view.extern_syms = try view.extern_syms.clone(a);
+        }
+    }
+    if (view.extern_syms.items.ptr != input.extern_syms.items.ptr) {
+        for (view.extern_syms.items) |*sym| sym.* = try a.dupe(u8, sym.*);
+    }
+}
+
 /// `a` is an arena.
-fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
-    var view = switch (goal) {
-        .build, .speed => try prepareFor(a, temp, input, vectors),
-        // Substituting tiny marked leaves often removes a whole call sequence.
-        .size => try opt.inlineSingle(a, input),
-    };
+fn optimizeCached(
+    a: A,
+    temp: A,
+    input: *const ssa.Module,
+    goal: Goal,
+    vectors: bool,
+    reuse: ?*Session,
+    defer_build_local: bool,
+) !ssa.Module {
     if (goal == .build) {
+        var pruned = input.*;
+        pruned.functions = try input.functions.clone(a);
+        // Prune unreachable functions before inlining so dead code is never rewritten.
+        try opt.reach(a, &pruned, .functions);
+        var view = try opt.inlineSingle(a, &pruned);
+        try ssa.Devirt.clearTagsCow(a, &view, input);
+        view.devirt = .{};
         try opt.reach(a, &view, .all);
+        if (!defer_build_local) {
+            try opt.mapModule(a, temp, &view, vectors);
+            const lease = try ssa.jobs.lease(view.functions.items.len, 0);
+            defer if (lease) |owned| owned.release();
+            _ = try opt.stackColoring(a, &view, &.{}, true, if (lease) |owned| owned.pool else null);
+        } else if (vectors) {
+            try opt.mapModuleNonDeferrable(a, temp, &view);
+        }
         return view;
     }
-    try opt.reach(a, &view, .functions);
+    const isolated = goal == .speed and input.entries != null;
+    var opt_arena: ?heap.ArenaAllocator = if (isolated) heap.ArenaAllocator.init(heap.smp_allocator) else null;
+    defer if (opt_arena) |*oa| oa.deinit();
+    const work_a = if (opt_arena) |*oa| oa.allocator() else a;
+    var view = switch (goal) {
+        .build => unreachable,
+        .speed => try prepareFor(work_a, temp, input, vectors),
+        // Substituting tiny marked leaves often removes a whole call sequence.
+        .size => try opt.inlineSingle(work_a, input),
+    };
+    try opt.reach(work_a, &view, .functions);
     _ = try opt.settle(&view);
     try explain.Trace.capture(&view, "inline");
     const constants = view.rodata.items.len;
     const kept = if (reuse) |s| s.kept() else null;
     if (goal == .speed) {
-        _ = try opt.optimizeModuleWithOptions(a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
+        _ = try opt.optimizeModuleWithOptions(work_a, &view, .{ .kept = kept, .borrowed = true, .vectors = vectors });
     } else {
-        try opt.compactModule(a, &view, kept);
+        try ssa.Devirt.clearTagsCow(work_a, &view, input);
+        view.devirt = .{};
+        try opt.compactModule(work_a, &view, kept);
     }
+    if (reuse) |s| try s.finish();
     // The tables that the optimizer made.
     const tables = mem.alignForward(usize, constants, 8);
     if (view.entries != null and view.rodata.items.len > tables)
-        try view.pieces.append(a, .{
+        try view.pieces.append(work_a, .{
             .at = @intCast(tables),
             .len = @intCast(view.rodata.items.len - tables),
             .alignment = 8,
             .global = false,
         });
     try opt.reach(a, &view, .all);
+    if (isolated) try copySurvivingModule(a, &view, input);
     try @import("forward.zig").run(a, &view);
     return view;
 }
@@ -514,7 +630,7 @@ test "rust.mono reuse optimized callers across private edits but track callee he
                 _ = try m.addFunction(a, try b.finish());
             }
             session.hits = 0;
-            const actual = try optimizeCached(a, t.allocator, &m, goal, executable.host_vectors, &session);
+            const actual = try optimizeCached(a, t.allocator, &m, goal, executable.host_vectors, &session, false);
             const expected = try optimized(a, t.allocator, &m, goal);
             try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
             for (expected.functions.items, actual.functions.items) |*x, *y| {
@@ -528,6 +644,249 @@ test "rust.mono reuse optimized callers across private edits but track callee he
                 else => unreachable,
             };
             try t.expectEqual(hits, session.hits);
+        }
+    }
+}
+
+test "rust.mono parallel optimizer cache tracks callee profile count changes without races" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = ssa.digest;
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var session: Session = .{
+        .home = home,
+        .io = t.io,
+        .target = "x86_64_linux",
+        .cpu = .{},
+        .options = .{ .name = "pgo_cache", .goal = .speed },
+    };
+    const counts = [_][2]u64{ .{ 5000, 5 }, .{ 5000, 5 }, .{ 5, 5000 }, .{ 5, 5000 } };
+    const expected_hits = [_]usize{ 0, 74, 0, 74 };
+    for (counts, expected_hits) |pair, want_hits| {
+        var m: ssa.Module = .{};
+        for (0..2) |k| {
+            var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(k + 1)));
+            var f = try leaf.finish();
+            f.attrs.inlining = .never;
+            f.profile_count = pair[k];
+            _ = try m.addFunction(a, f);
+        }
+        for (0..24) |i| {
+            var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const arm_a = try b.createBlock();
+            const arm_b = try b.createBlock();
+            const join = try b.createBlock();
+            b.switchToBlock(entry);
+            const x = try b.param(0);
+            try b.branch(x, arm_a, arm_b);
+            b.switchToBlock(arm_a);
+            try b.writeVar(0, arm_a, try b.call(0, .u64, &.{x}));
+            try b.jump(join);
+            b.switchToBlock(arm_b);
+            try b.writeVar(0, arm_b, try b.call(1, .u64, &.{x}));
+            try b.jump(join);
+            b.switchToBlock(join);
+            try b.ret(try b.add(try b.readVar(0, join), try b.constU64(i)));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        session.hits = 0;
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        const expected = try optimized(a, t.allocator, &m, .speed);
+        try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+        try t.expectEqual(want_hits, session.hits);
+    }
+}
+
+test "rust.mono optimized cache survives ID shifts, caches final round, and invalidates on semantic edits" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = ssa.digest;
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const Case = struct {
+        shift: bool = false,
+        str_byte: u8 = 'A',
+        fixed_byte: u8 = 7,
+        sym_name: []const u8 = "custom_ext",
+        callee_cold: bool = false,
+        expect_hits: usize,
+    };
+    var session: Session = .{
+        .home = home,
+        .io = t.io,
+        .target = "x86_64_linux",
+        .cpu = .{},
+        .options = .{ .name = "opt-shifts", .goal = .speed },
+    };
+    for ([_]Case{
+        .{ .expect_hits = 0 },
+        // Shift FnIds (+1), rodata (+13), globals (+16), extern_syms (+1) and threads (+1):
+        // callee + worker hit in round 0, and worker hits again in final_each (udiv triggers final).
+        .{ .shift = true, .expect_hits = 3 },
+        // Changing rodata bytes invalidates worker (both round 0 and final), callee still hits.
+        .{ .shift = true, .str_byte = 'B', .expect_hits = 1 },
+        // Changing fixed global bytes invalidates worker, callee still hits.
+        .{ .shift = true, .str_byte = 'B', .fixed_byte = 9, .expect_hits = 1 },
+        // Changing extern symbol name invalidates worker, callee still hits.
+        .{ .shift = true, .str_byte = 'B', .fixed_byte = 9, .sym_name = "memcpy", .expect_hits = 1 },
+        // Changing callee attributes invalidates worker in speed mode, callee itself also misses.
+        .{
+            .shift = true,
+            .str_byte = 'B',
+            .fixed_byte = 9,
+            .sym_name = "memcpy",
+            .callee_cold = true,
+            .expect_hits = 0,
+        },
+    }) |case| {
+        var m: ssa.Module = .{};
+        if (case.shift) {
+            _ = try m.addAlignedRodata(a, "padding_bytes", 1);
+            const pad_g = try m.addGlobal(a, &@as([16]u8, @splat(0)), 8);
+            try m.pieces.append(a, .{ .at = pad_g, .len = 16, .alignment = 8, .global = true });
+            _ = try m.internExternSym(a, "pad_sym");
+            var dummy = try ssa.SsaBuilder.init(a, "dummy", &.{}, .u64);
+            defer dummy.deinit();
+            dummy.switchToBlock(try dummy.createBlock());
+            try dummy.ret(try dummy.constU64(99));
+            _ = try m.addFunction(a, try dummy.finish());
+        }
+        const text = try m.addAlignedRodata(a, &.{ case.str_byte, 'x', 'y', 'z' }, 1);
+        try m.pieces.append(a, .{ .at = text, .len = 4, .alignment = 1, .global = false });
+        const fixed_g = try m.addGlobal(a, &.{ case.fixed_byte, 0, 0, 0, 0, 0, 0, 0 }, 8);
+        try m.pieces.append(a, .{ .at = fixed_g, .len = 8, .alignment = 8, .global = true });
+        try m.fix(a, fixed_g, 8);
+        const sym = try m.internExternSym(a, case.sym_name);
+        if (case.shift) {
+            try m.placeThreads(a, &.{
+                .{ .bytes = &.{ 0, 0, 0, 0 }, .alignment = 4 },
+                .{ .bytes = &.{ 1, 0, 0, 0 }, .alignment = 4 },
+            });
+        } else {
+            try m.placeThreads(a, &.{.{ .bytes = &.{ 1, 0, 0, 0 }, .alignment = 4 }});
+        }
+        const tls_idx: u32 = if (case.shift) 1 else 0;
+
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(5)));
+        var lf = try leaf.finish();
+        lf.attrs.inlining = .never;
+        lf.attrs.cold = case.callee_cold;
+        const leaf_id = try m.addFunction(a, lf);
+
+        var w = try ssa.SsaBuilder.init(a, "worker", &.{.u64}, .u64);
+        defer w.deinit();
+        w.switchToBlock(try w.createBlock());
+        const p = try w.param(0);
+        const q = try w.udiv(p, try w.constU64(7));
+        const b0 = try w.load8(try w.strPtr(text, 4), 0);
+        const g0 = try w.load64(try w.globalAddr(fixed_g), 0);
+        const fptr = try w.reinterpret(try w.fnPtr(leaf_id), .u64);
+        const ext = try w.reinterpret(try w.externAddr(sym), .u64);
+        const tls = try w.reinterpret(try w.threadAddr(tls_idx), .u64);
+        const c = try w.call(leaf_id, .u64, &.{q});
+        var sum = try w.add(c, b0);
+        sum = try w.add(sum, g0);
+        sum = try w.add(sum, fptr);
+        sum = try w.add(sum, ext);
+        try w.ret(try w.add(sum, tls));
+        const worker_id = try m.addFunction(a, try w.finish());
+
+        // An unreachable function with a division must be pruned before final_each.
+        var dead = try ssa.SsaBuilder.init(a, "dead", &.{.u64}, .u64);
+        defer dead.deinit();
+        dead.switchToBlock(try dead.createBlock());
+        try dead.ret(try dead.udiv(try dead.param(0), try dead.constU64(3)));
+        _ = try m.addFunction(a, try dead.finish());
+
+        m.entries = &.{worker_id};
+        session.hits = 0;
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        const expected = try optimized(a, t.allocator, &m, .speed);
+        try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+        try t.expectEqual(case.expect_hits, session.hits);
+        // Verify udiv in worker was strength-reduced in final_each and restored identically.
+        try t.expect(mem.findScalar(ssa.Op, actual.functions.items[worker_id].insts.items(.op), .umulh) != null);
+    }
+}
+
+test "rust.mono native cache survives shifts of fn_ptr, str_ptr, global_addr, extern_addr and thread_addr" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]executable.Target{ .x86_64_linux, .aarch64_macos }) |target| {
+        for ([_]bool{ false, true }) |shift| {
+            var m: ssa.Module = .{};
+            if (shift) {
+                _ = try m.addAlignedRodata(a, "shifted_prefix", 1);
+                _ = try m.addGlobal(a, &@as([16]u8, @splat(0)), 8);
+                _ = try m.internExternSym(a, "pad_import");
+                var pad = try ssa.SsaBuilder.init(a, "pad", &.{}, .u64);
+                defer pad.deinit();
+                pad.switchToBlock(try pad.createBlock());
+                try pad.ret(try pad.constU64(123));
+                _ = try m.addFunction(a, try pad.finish());
+            }
+            const text = try m.addAlignedRodata(a, "hello", 1);
+            const glob = try m.addGlobal(a, &.{ 5, 0, 0, 0, 0, 0, 0, 0 }, 8);
+            const sym = try m.internExternSym(a, "getpid");
+            if (shift) {
+                try m.placeThreads(a, &.{
+                    .{ .bytes = &.{ 0, 0, 0, 0 }, .alignment = 4 },
+                    .{ .bytes = &.{ 7, 0, 0, 0 }, .alignment = 4 },
+                });
+            } else {
+                try m.placeThreads(a, &.{.{ .bytes = &.{ 7, 0, 0, 0 }, .alignment = 4 }});
+            }
+            var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            try leaf.ret(try leaf.constU64(42));
+            const leaf_id = try m.addFunction(a, try leaf.finish());
+
+            var main_b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
+            defer main_b.deinit();
+            main_b.switchToBlock(try main_b.createBlock());
+            var sum = try main_b.call(leaf_id, .u64, &.{});
+            sum = try main_b.add(sum, try main_b.reinterpret(try main_b.fnPtr(leaf_id), .u64));
+            sum = try main_b.add(sum, try main_b.reinterpret(try main_b.strPtr(text, 5), .u64));
+            sum = try main_b.add(sum, try main_b.reinterpret(try main_b.globalAddr(glob), .u64));
+            sum = try main_b.add(sum, try main_b.reinterpret(try main_b.externAddr(sym), .u64));
+            sum = try main_b.add(sum, try main_b.reinterpret(try main_b.threadAddr(if (shift) 1 else 0), .u64));
+            try main_b.ret(sum);
+            const main_id = try m.addFunction(a, try main_b.finish());
+
+            var hits: usize = 0;
+            const opts: saved.Options = .{ .name = "native-shifts", .goal = .build };
+            const cached = try build(a, t.io, home, target, &m, &hits, opts);
+            const fresh = try emit(a, target, &m, .build);
+            try t.expectEqualSlices(u8, try fresh.link(a, main_id, "main"), try cached.link(a, main_id, "main"));
+            // On the shifted build both `leaf` and `main` must hit (only `pad` is new).
+            try t.expectEqual(@as(usize, if (shift) 2 else 0), hits);
         }
     }
 }
@@ -884,4 +1243,211 @@ fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []co
     }
     const image = try emit(a, target, &m, .build);
     try t.expectEqualSlices(u8, file, try image.link(a, entry.?, "start"));
+}
+
+test "codegen.native lowered loops and splits rebind str_ptr, global_addr, fn_ptr, and call across targets" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    // Build a module with a rotatable counted loop that references rodata, globals, fn_ptr, and a direct call,
+    // then shift rodata and global offsets on the second build to prove 100% native cache hits and exact rebind.
+    for ([_]executable.Target{ .x86_64_linux, .aarch64_macos }) |target| {
+        const opts: saved.Options = .{ .name = @tagName(target), .goal = .speed };
+        for ([_]u32{ 0, 1 }) |shift| {
+            var m: ssa.Module = .{};
+            if (shift != 0) {
+                _ = try m.addRodata(a, "leading_padding_bytes_to_shift_rodata!");
+                try m.globals.appendNTimes(a, 0xaa, 16);
+            }
+            const s_off = try m.addRodata(a, "abcdefgh");
+            const g_off: u32 = @intCast(m.globals.items.len);
+            try m.globals.appendNTimes(a, 0, 8);
+            mem.writeInt(u64, m.globals.items[g_off..][0..8], 0x12345678, .little);
+
+            // fn 0: leaf helper (never inline so call stays direct)
+            var helper = try ssa.SsaBuilder.init(a, "helper", &.{.u64}, .u64);
+            defer helper.deinit();
+            helper.switchToBlock(try helper.createBlock());
+            try helper.ret(try helper.add(try helper.param(0), try helper.constU64(3)));
+            var hf = try helper.finish();
+            hf.attrs.inlining = .never;
+            const helper_id = try m.addFunction(a, hf);
+
+            // fn 1: counted loop referencing str_ptr, global_addr, fn_ptr, and call(helper)
+            var main_b = try ssa.SsaBuilder.init(a, "loop_refs", &.{.u64}, .u64);
+            defer main_b.deinit();
+            const entry = try main_b.createBlock();
+            const hdr = try main_b.createBlock();
+            const body = try main_b.createBlock();
+            const exit = try main_b.createBlock();
+            main_b.switchToBlock(entry);
+            const n = try main_b.param(0);
+            try main_b.writeVar(0, entry, try main_b.constU64(0));
+            try main_b.writeVar(1, entry, try main_b.constU64(0));
+            try main_b.jump(hdr);
+            main_b.switchToBlock(hdr);
+            const idx = try main_b.readVar(0, hdr);
+            const acc = try main_b.readVar(1, hdr);
+            try main_b.branch(try main_b.cmp(.cmp_ult, idx, n), body, exit);
+            main_b.switchToBlock(body);
+            const sp = try main_b.strPtr(s_off, 8);
+            const b0 = try main_b.load8(sp, 0);
+            const gp = try main_b.globalAddr(g_off);
+            const gv = try main_b.load64(gp, 0);
+            const fp = try main_b.fnPtr(helper_id);
+            const fp_u = try main_b.reinterpret(fp, .u64);
+            const called = try main_b.call(helper_id, .u64, &.{idx});
+            const sum1 = try main_b.add(acc, b0);
+            const sum2 = try main_b.add(sum1, gv);
+            const sum3 = try main_b.add(sum2, fp_u);
+            const sum4 = try main_b.add(sum3, called);
+            try main_b.writeVar(0, body, try main_b.add(idx, try main_b.constU64(1)));
+            try main_b.writeVar(1, body, sum4);
+            try main_b.jump(hdr);
+            main_b.switchToBlock(exit);
+            try main_b.ret(acc);
+            const main_id = try m.addFunction(a, try main_b.finish());
+            m.entries = try a.dupe(ssa.FnId, &.{main_id});
+
+            var hits: usize = 0;
+            const cached = try build(a, t.io, home, target, &m, &hits, opts);
+            const fresh = try emit(a, target, &m, .speed);
+            if (shift != 0) try t.expectEqual(@as(usize, 2), hits);
+            try t.expectEqualSlices(u8, try fresh.link(a, main_id, "m"), try cached.link(a, main_id, "m"));
+        }
+    }
+}
+
+test "codegen.native build mode defers stack coloring behind native-1, tracks extern library changes, and converges across branches" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const buildModule = struct {
+        fn run(
+            al: A,
+            edited_val: u64,
+            ext_name: []const u8,
+            shift_externs: bool,
+        ) !struct { m: ssa.Module, entry: ssa.FnId } {
+            var m: ssa.Module = .{};
+            if (shift_externs) _ = try m.internExternSym(al, "pad_import");
+            const ext_sym = try m.internExternSym(al, ext_name);
+
+            // fn 0: sequential stack slots passed to an indirect extern call (`memset` vs unknown capture).
+            var stack_b = try ssa.SsaBuilder.init(al, "stack_user", &.{.u64}, .u64);
+            defer stack_b.deinit();
+            stack_b.switchToBlock(try stack_b.createBlock());
+            const seed = try stack_b.param(0);
+            const ext_fn = try stack_b.externAddr(ext_sym);
+            const s0 = try stack_b.stackAlloc(4096, 8);
+            _ = try stack_b.callIndirect(ext_fn, .ptr, &.{ s0, seed, try stack_b.constU64(4096) });
+            const v0 = try stack_b.load64(s0, 0);
+            const s1 = try stack_b.stackAlloc(4096, 8);
+            _ = try stack_b.callIndirect(ext_fn, .ptr, &.{ s1, v0, try stack_b.constU64(4096) });
+            const v1 = try stack_b.load64(s1, 0);
+            try stack_b.ret(try stack_b.add(v0, v1));
+            const stack_id = try m.addFunction(al, try stack_b.finish());
+
+            // fn 1: editable leaf function.
+            var leaf_b = try ssa.SsaBuilder.init(al, "editable", &.{.u64}, .u64);
+            defer leaf_b.deinit();
+            leaf_b.switchToBlock(try leaf_b.createBlock());
+            try leaf_b.ret(try leaf_b.add(try leaf_b.param(0), try leaf_b.constU64(edited_val)));
+            const leaf_id = try m.addFunction(al, try leaf_b.finish());
+
+            // fn 2..19: unchanged functions with sequential stack slots (colored lazily on miss only).
+            var last_id: ssa.FnId = leaf_id;
+            for (0..18) |k| {
+                var f_b = try ssa.SsaBuilder.init(al, "unchanged", &.{.u64}, .u64);
+                defer f_b.deinit();
+                f_b.switchToBlock(try f_b.createBlock());
+                const x = try f_b.param(0);
+                const a_slot = try f_b.stackAlloc(2048, 8);
+                try f_b.store64(a_slot, x, 0);
+                const a_val = try f_b.load64(a_slot, 0);
+                const b_slot = try f_b.stackAlloc(2048, 8);
+                try f_b.store64(b_slot, try f_b.add(a_val, try f_b.constU64(k + 1)), 0);
+                const b_val = try f_b.load64(b_slot, 0);
+                const prev = try f_b.call(last_id, .u64, &.{b_val});
+                try f_b.ret(try f_b.add(prev, b_val));
+                last_id = try m.addFunction(al, try f_b.finish());
+            }
+
+            // Entry calling both `stack_user` and the chain.
+            var main_b = try ssa.SsaBuilder.init(al, "main", &.{.u64}, .u64);
+            defer main_b.deinit();
+            main_b.switchToBlock(try main_b.createBlock());
+            const p = try main_b.param(0);
+            const r0 = try main_b.call(stack_id, .u64, &.{p});
+            const r1 = try main_b.call(last_id, .u64, &.{p});
+            try main_b.ret(try main_b.add(r0, r1));
+            const entry = try m.addFunction(al, try main_b.finish());
+            m.entries = try al.dupe(ssa.FnId, &.{entry});
+            return .{ .m = m, .entry = entry };
+        }
+    }.run;
+
+    for ([_]executable.Target{ .x86_64_linux, .aarch64_macos }) |target| {
+        const opts: saved.Options = .{ .name = @tagName(target), .goal = .build };
+        // Cold build with `memset` (C-library -> stack slots coalesce into ~4 KiB frame).
+        const m_a = try buildModule(a, 10, "memset", false);
+        var hits: usize = 0;
+        const img_a = try build(a, t.io, home, target, &m_a.m, &hits, opts);
+        try t.expectEqual(@as(usize, 0), hits);
+        const fresh_a = try emit(a, target, &m_a.m, .build);
+        try t.expectEqualSlices(u8, try fresh_a.link(a, m_a.entry, "m"), try img_a.link(a, m_a.entry, "m"));
+        const memset_frame = switch (img_a) {
+            .x86_64_linux => |x| x.fn_frame_sizes.items[0],
+            .aarch64_macos => |x| x.fn_frame_sizes.items[0],
+            else => unreachable,
+        };
+        try t.expect(memset_frame < 6144);
+
+        // Shifting extern_syms index while keeping `"memset"` must hit 100% of functions.
+        const m_shift = try buildModule(a, 10, "memset", true);
+        const img_shift = try build(a, t.io, home, target, &m_shift.m, &hits, opts);
+        try t.expectEqual(m_shift.m.functions.items.len, hits);
+        const fresh_shift = try emit(a, target, &m_shift.m, .build);
+        try t.expectEqualSlices(
+            u8,
+            try fresh_shift.link(a, m_shift.entry, "m"),
+            try img_shift.link(a, m_shift.entry, "m"),
+        );
+
+        // Changing `"memset"` -> `"custom_capture"` must invalidate `stack_user` (slots can no longer coalesce).
+        const m_cap = try buildModule(a, 10, "custom_capture", false);
+        const img_cap = try build(a, t.io, home, target, &m_cap.m, &hits, opts);
+        try t.expect(hits < m_cap.m.functions.items.len);
+        const fresh_cap = try emit(a, target, &m_cap.m, .build);
+        try t.expectEqualSlices(u8, try fresh_cap.link(a, m_cap.entry, "m"), try img_cap.link(a, m_cap.entry, "m"));
+        const capture_frame = switch (img_cap) {
+            .x86_64_linux => |x| x.fn_frame_sizes.items[0],
+            .aarch64_macos => |x| x.fn_frame_sizes.items[0],
+            else => unreachable,
+        };
+        try t.expect(capture_frame >= 8192);
+
+        // 1-function body edit invalidates only the edited function (and alternating branches converge to 100% hits).
+        const m_b = try buildModule(a, 20, "memset", false);
+        const img_b = try build(a, t.io, home, target, &m_b.m, &hits, opts);
+        try t.expectEqual(m_b.m.functions.items.len - 1, hits);
+        const fresh_b = try emit(a, target, &m_b.m, .build);
+        try t.expectEqualSlices(u8, try fresh_b.link(a, m_b.entry, "m"), try img_b.link(a, m_b.entry, "m"));
+
+        // Alternating back to Branch A and Branch B hits 100% on both (zero clobbering!).
+        _ = try build(a, t.io, home, target, &m_a.m, &hits, opts);
+        try t.expectEqual(m_a.m.functions.items.len, hits);
+        _ = try build(a, t.io, home, target, &m_b.m, &hits, opts);
+        try t.expectEqual(m_b.m.functions.items.len, hits);
+    }
 }

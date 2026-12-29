@@ -147,8 +147,21 @@ pub const X86 = struct {
     const import = 0x8b;
 
     fn indirect(op: u8, image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
+        if (at + 4 > code_len) return error.InvalidInstruction;
+        if (op == import and at >= 2 and image[at - 2] == 0xff and (image[at - 1] == 0x15 or image[at - 1] == 0x25)) {
+            try relative(image[at..][0..4], at, 4, slot);
+            std.mem.writeInt(u64, image[slot..][0..8], address, .little);
+            return;
+        }
+        // A settled call/jmp to a module-defined `.global` becomes `67 E8/E9 rel32` for ELF/PE;
+        // in JIT mode `globals` may lie >2 GiB away, so turn it back into `FF 15/25 [rip + slot]`.
+        if (op == own and at >= 2 and image[at - 2] == 0x67 and (image[at - 1] == 0xe8 or image[at - 1] == 0xe9)) {
+            image[at - 2 ..][0..2].* = .{ 0xff, if (image[at - 1] == 0xe8) 0x15 else 0x25 };
+            try relative(image[at..][0..4], at, 4, slot);
+            std.mem.writeInt(u64, image[slot..][0..8], address, .little);
+            return;
+        }
         if (at < 3 or
-            at + 4 > code_len or
             image[at - 3] & 0xfb != 0x48 or
             image[at - 2] != op or
             image[at - 1] & 0xc7 != 5)
@@ -292,11 +305,16 @@ pub const JitArena = struct {
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
         const import = ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
-        var name = import.name;
-        if (name.len != 0 and name[0] == 1) {
-            name = name[1..];
-            if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
-        }
+        const name = if (import.literal()) |lit|
+            if (is_darwin)
+                if (lit.len > 1 and lit[0] == '_')
+                    lit[1..]
+                else
+                    return if (import.weak) 0 else error.UnresolvedExternSymbol
+            else
+                lit
+        else
+            import.name;
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
         // `dlopen` would search for it.
         if (is_darwin and !import.found()) return error.UnresolvedExternSymbol;
@@ -825,6 +843,13 @@ pub const Lazy = struct {
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);
     }
 };
+
+test "JIT lookup handles literal weak and unresolved symbols" {
+    const t = std.testing;
+    try t.expectEqual(0, try JitArena.lookup(t.allocator, "\x01_?"));
+    try t.expectEqual(0, try JitArena.lookup(t.allocator, "\x01blaze_no_such_symbol?"));
+    try t.expectError(error.UnresolvedExternSymbol, JitArena.lookup(t.allocator, "\x01blaze_no_such_symbol"));
+}
 
 test {
     _ = @import("x86_64/jit_data_test.zig");

@@ -606,8 +606,8 @@ fn nameless(a: A, ts: ty.Types, t: ty.Ty) A.Error!bool {
     return walk.found;
 }
 
-/// Whether constants run another graph of `d` than the program does: with the overflow checks that its own code has
-/// not.
+/// Whether constants or inherited overflow checks run another graph of `d` than the crate's own code does: with the
+/// overflow checks that its own code has not.
 pub fn twice(q: *Worker, d: Def) bool {
     return (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !@import("written.zig").overflows(q, d);
 }

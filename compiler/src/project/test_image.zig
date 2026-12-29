@@ -38,8 +38,8 @@ pub const Output = struct {
         return imports.items;
     }
 
-    pub fn available(a: A, m: *const ssa.Module) !bool {
-        return try @import("archives.zig").absent(a, try importsOf(a, m), &.{}) == null;
+    pub fn available(a: A, m: *const ssa.Module, libraries: []const S) !bool {
+        return try @import("archives.zig").absent(a, try importsOf(a, m), libraries) == null;
     }
 
     fn bind(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !void {
@@ -149,7 +149,7 @@ pub const Output = struct {
     }
 
     fn writeMap(o: Output, a: A, io: Io, image: *const executable.Image, bytes: S) !void {
-        const map = try @import("commands.zig").machMap(a, o.sampler_map, image, bytes, o.owners);
+        const map = try @import("commands.zig").profileMap(a, o.sampler_map, image, bytes, o.owners);
         const path = try mem.concat(a, u8, &.{ o.file, ".sample-map" });
         try publication.write(io, Io.Dir.cwd(), path, &.{map}, .{ .kind = .private });
     }

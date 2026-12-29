@@ -1512,10 +1512,7 @@ const Builder = struct {
                 expr_origin,
             ),
             .borrow => |b| {
-                if (adjust.shared(builder, b.value)) |def| {
-                    if (b.mutability == .mut and builder.facts.statics.get(def).?.mutability != .mut) {
-                        return error.GapImmutableStaticBorrow;
-                    }
+                if (adjust.shared(builder, b)) |def| {
                     return builder.assign(
                         destination,
                         .{ .use = .{ .constant = .{ .ty = expr_type, .value = .{ .static = def } } } },

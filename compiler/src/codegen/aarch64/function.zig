@@ -6,6 +6,7 @@ const Function = ssa.Function;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const types = @import("types.zig");
+const common = @import("../common.zig");
 const CodegenMode = types.CodegenMode;
 const CodegenError = types.CodegenError;
 const frame = @import("frame.zig");
@@ -110,6 +111,7 @@ const Emitter = struct {
     scratch: Allocator,
     patch_allocator: Allocator,
     func: *const Function,
+    ref_sites: common.RefSites,
     mode: CodegenMode,
     syscall_target: CodegenMode,
     cpu: types.CpuFeatures,
@@ -168,7 +170,20 @@ const Emitter = struct {
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .rev, .rev32, .abs => {
+                .cnt,
+                .ctz,
+                .clz,
+                .cnt32,
+                .ctz32,
+                .clz32,
+                .rbit,
+                .rbit32,
+                .rev,
+                .rev32,
+                .rev16,
+                .rev16_mask,
+                .abs,
+                => {
                     try emit.emitScalar(
                         e.allocator,
                         e.code,
@@ -183,7 +198,10 @@ const Emitter = struct {
             };
             const saves = e.allocation.savesAt(i);
             for (saves) |x| {
-                if (x.store and x.place.tag == .spill) try emitStoreToLoc(e.allocator, e.code, x.place, x.register);
+                assert(x.register < 32);
+                if (x.store and x.place.tag == .spill) {
+                    try emitStoreToLoc(e.allocator, e.code, x.place, @intCast(x.register));
+                }
             }
             switch (try e.emitSelected(e.machine.get(i), i, blk.inst_end, &held)) {
                 .done => |last| i = last,
@@ -194,7 +212,8 @@ const Emitter = struct {
             assert(i == first);
             for (saves) |x| {
                 if (x.load) {
-                    const r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, x.place, x.register);
+                    assert(x.register < 32);
+                    const r = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, x.place, @intCast(x.register));
                     assert(r == x.register);
                 }
             }
@@ -499,7 +518,7 @@ const Emitter = struct {
                 e.call_patches,
             ),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
-            .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
+            .v128, .vfma, .load128, .peek128, .store128 => return error.UnsupportedOp,
             .encoded => try e.calls.encoded(i),
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i),
@@ -581,12 +600,14 @@ const Emitter = struct {
                         .word_idx = patch_idx,
                         .target_fn = aux,
                         .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
                     });
                 } else {
                     try e.rodata_patches.append(e.patch_allocator, .{
                         .word_idx = patch_idx,
                         .rodata_offset = lhs,
                         .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
                     });
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
@@ -597,12 +618,18 @@ const Emitter = struct {
                 const patch_idx: u32 = @intCast(e.code.items.len);
                 try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP });
                 if (op == .extern_addr) {
-                    try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd });
+                    try e.extern_patches.append(e.allocator, .{
+                        .word_idx = patch_idx,
+                        .sym_id = lhs,
+                        .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
+                    });
                 } else {
                     try e.global_patches.append(e.allocator, .{
                         .word_idx = patch_idx,
                         .target = .{ .global = lhs },
                         .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
                     });
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
@@ -615,6 +642,7 @@ const Emitter = struct {
                     .word_idx = patch_idx,
                     .target = .{ .thread = lhs },
                     .rd = 0,
+                    .site = e.ref_sites.at(e.func, i),
                 });
                 try emitStoreToLoc(e.allocator, e.code, dst, 0);
             },
@@ -999,6 +1027,11 @@ fn decidesBranch(f: *const Function, a: regalloc.Allocation, v: u32) bool {
     return v + 2 < f.insts.len and a.use_count[v + 1] == 1 and ops[v + 2] == .branch and lhs[v + 2] == v + 1;
 }
 
+pub const BuildOpts = struct {
+    build_local_opt: bool = false,
+    module: ?*const ssa.Module = null,
+};
+
 pub fn compileFunction(
     allocator: Allocator,
     scratch: Allocator,
@@ -1007,6 +1040,44 @@ pub fn compileFunction(
     syscall_target: CodegenMode,
     cpu: types.CpuFeatures,
     callee_clobbers: ?[]const u32,
+    code: *ArrayListUnmanaged(u32),
+    call_patches: *ArrayListUnmanaged(CallPatch),
+    fn_addr_patches: *ArrayListUnmanaged(FnAddrPatch),
+    rodata_patches: *ArrayListUnmanaged(RodataPatch),
+    global_patches: *ArrayListUnmanaged(GlobalPatch),
+    extern_patches: *ArrayListUnmanaged(ExternPatch),
+    unwind: *types.Unwind,
+    trace: ?*Trace,
+) CodegenError!u32 {
+    return compileFunctionWithOpts(
+        allocator,
+        scratch,
+        patch_allocator,
+        source,
+        syscall_target,
+        cpu,
+        callee_clobbers,
+        .{},
+        code,
+        call_patches,
+        fn_addr_patches,
+        rodata_patches,
+        global_patches,
+        extern_patches,
+        unwind,
+        trace,
+    );
+}
+
+pub fn compileFunctionWithOpts(
+    allocator: Allocator,
+    scratch: Allocator,
+    patch_allocator: Allocator,
+    source: *const Function,
+    syscall_target: CodegenMode,
+    cpu: types.CpuFeatures,
+    callee_clobbers: ?[]const u32,
+    build_opts: BuildOpts,
     code: *ArrayListUnmanaged(u32),
     call_patches: *ArrayListUnmanaged(CallPatch),
     fn_addr_patches: *ArrayListUnmanaged(FnAddrPatch),
@@ -1034,13 +1105,72 @@ pub fn compileFunction(
     const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
-    var loops = if (mode == .native) try opt.lowerLoops(scratch, source) else null;
-    defer if (loops) |*f| f.deinit(scratch);
-    if (mode == .native) {
-        try selection.testBits(scratch, source, &loops);
-        if (cpu.sha3) try selection.maskedXor(scratch, source, &loops);
+    var ref_sites = common.RefSites.init(source);
+    var mapped: ?Function = null;
+    defer if (mapped) |*m_fn| m_fn.deinit(scratch);
+    if (mode == .native and build_opts.build_local_opt and opt.mayMap(source) and opt.canDeferMap(source)) {
+        if (ref_sites.has_refs) {
+            var tagged = try ref_sites.tag(scratch, source);
+            defer tagged.deinit(scratch);
+            mapped = opt.mapFunc(scratch, scratch, &tagged) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SilentChange,
+                error.BrokenFunction,
+                error.No,
+                error.InvalidRewrite,
+                => return error.WrongAllocation,
+            };
+            if (mapped != null) try ref_sites.extract(scratch, &mapped.?);
+        } else {
+            mapped = opt.mapFunc(scratch, scratch, source) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SilentChange,
+                error.BrokenFunction,
+                error.No,
+                error.InvalidRewrite,
+                => return error.WrongAllocation,
+            };
+        }
+        if (mapped) |*m_fn| if (trace) |t| try t.record(m_fn, "vector");
     }
-    const looped = if (loops) |*f| f else source;
+    const f_mapped = if (mapped) |*m_fn| m_fn else source;
+    var colored: ?Function = null;
+    defer if (colored) |*c_fn| c_fn.deinit(scratch);
+    if (mode == .native and
+        build_opts.build_local_opt and
+        opt.passes.runs(.stack_coloring) and
+        opt.stackColoringHasCandidates(f_mapped))
+    {
+        const seq = try ref_sites.snapshot(scratch, f_mapped);
+        var copy = try f_mapped.clone(scratch);
+        errdefer copy.deinit(scratch);
+        if (try opt.stackColoringFunc(scratch, &copy, build_opts.module, &.{}, scratch)) {
+            try ref_sites.restoreOrder(scratch, seq, &copy);
+            if (trace) |t| try t.record(&copy, "stack_coloring");
+            colored = copy;
+        } else {
+            copy.deinit(scratch);
+        }
+    }
+    const f_ready = if (colored) |*c_fn| c_fn else f_mapped;
+    var loops = if (mode == .native) try opt.lowerLoops(scratch, f_ready) else null;
+    defer if (loops) |*f| f.deinit(scratch);
+    if (loops != null and ref_sites.has_refs) {
+        var tagged = try ref_sites.tag(scratch, f_ready);
+        defer tagged.deinit(scratch);
+        loops.?.deinit(scratch);
+        loops = null;
+        loops = (try opt.lowerLoops(scratch, &tagged)).?;
+        try ref_sites.extract(scratch, &loops.?);
+    }
+    if (mode == .native) {
+        const pre_sel = if (loops) |*f| f else f_ready;
+        const pre_sel_seq = try ref_sites.snapshot(scratch, pre_sel);
+        try selection.testBits(scratch, f_ready, &loops);
+        if (cpu.sha3) try selection.maskedXor(scratch, f_ready, &loops);
+        if (loops) |*l| try ref_sites.restoreOrder(scratch, pre_sel_seq, l);
+    }
+    const looped = if (loops) |*f| f else f_ready;
     var homes = try vector_homes.lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
     if (homes) |*h| {
@@ -1058,6 +1188,8 @@ pub fn compileFunction(
                 h.* = parted;
             }
         }
+        const seq = try ref_sites.snapshot(scratch, looped);
+        try ref_sites.restoreOrder(scratch, seq, h);
     }
     const original = if (homes) |*h| h else looped;
     // Scalar locations cannot preserve vector lanes across spills or calls.
@@ -1067,19 +1199,40 @@ pub fn compileFunction(
     for (original.insts.items(.ty)) |ty| if (ty.isVector() or ty.convention() != .system) return error.UnsupportedOp;
     var lowered: ?Function = null;
     defer if (lowered) |*f| f.deinit(scratch);
+    const pre_arith_seq = try ref_sites.snapshot(scratch, original);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../carries.zig").lower(scratch, original, &lowered);
-    if (mode == .native) try opt.joined_branches.lower(scratch, original, &lowered);
+    if (lowered) |*l| try ref_sites.restoreOrder(scratch, pre_arith_seq, l);
+    if (mode == .native) {
+        const pre_join = if (lowered) |*f| f else original;
+        var joined: ?Function = null;
+        try opt.joined_branches.lower(scratch, pre_join, &joined, .conditional_compare);
+        if (joined != null) {
+            if (ref_sites.has_refs) {
+                var tagged = try ref_sites.tag(scratch, pre_join);
+                defer tagged.deinit(scratch);
+                joined.?.deinit(scratch);
+                joined = null;
+                try opt.joined_branches.lower(scratch, &tagged, &joined, .conditional_compare);
+                try ref_sites.extract(scratch, &joined.?);
+            }
+            if (lowered) |*old| old.deinit(scratch);
+            lowered = joined;
+        }
+    }
+    const pre_sel2_seq = try ref_sites.snapshot(scratch, if (lowered) |*f| f else original);
     if (mode == .native) try selection.gatherLoads(scratch, original, &lowered);
     var scalars: []emit.Scalar = if (mode == .native)
         try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc)
     else
         &.{};
+    if (lowered) |*l| try ref_sites.restoreOrder(scratch, pre_sel2_seq, l);
     const whole = if (lowered) |*f| f else original;
     if (whole.insts.len == 0 or whole.blocks.items.len == 0) return 0;
     const split = try regalloc.Splits.run(scratch, whole, mode, callee_clobbers);
     const func = split.plan.func;
+    if (split.map.len != 0) try ref_sites.remapByMap(scratch, whole, func.insts.len, split.map);
     if (scalars.len != 0 and split.map.len != 0) {
         const moved = try scratch.alloc(emit.Scalar, split.plan.func.insts.len);
         @memset(moved, .ordinary);
@@ -1116,6 +1269,7 @@ pub fn compileFunction(
         .scratch = scratch,
         .patch_allocator = patch_allocator,
         .func = func,
+        .ref_sites = ref_sites,
         .mode = mode,
         .syscall_target = syscall_target,
         .cpu = cpu,
@@ -1131,6 +1285,7 @@ pub fn compileFunction(
             .allocator = allocator,
             .code = code,
             .func = func,
+            .ref_sites = ref_sites,
             .mode = mode,
             .locs = allocation.locs,
             .landings = &unwind.landings,

@@ -36,13 +36,27 @@ pub fn optimizePass(
     hot_cold_layout: bool,
     trace: ?*explain.Trace,
 ) !OptStats {
+    return optimizePassWithProfile(level, allocator, func, scratch, callees, null, &.{}, hot_cold_layout, trace);
+}
+
+pub fn optimizePassWithProfile(
+    comptime level: OptLevel,
+    allocator: Allocator,
+    func: *Function,
+    scratch: Allocator,
+    callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
+    callee_counts: []const u64,
+    hot_cold_layout: bool,
+    trace: ?*explain.Trace,
+) !OptStats {
     if (trace) |t| {
         try t.record(func, "untracked");
-        const stats = try run(level, allocator, func, scratch, callees, hot_cold_layout, t);
+        const stats = try run(level, allocator, func, scratch, callees, module, callee_counts, hot_cold_layout, t);
         try t.record(func, "untracked");
         return stats;
     }
-    return run(level, allocator, func, scratch, callees, hot_cold_layout, {});
+    return run(level, allocator, func, scratch, callees, module, callee_counts, hot_cold_layout, {});
 }
 
 fn run(
@@ -51,6 +65,8 @@ fn run(
     func: *Function,
     scratch: Allocator,
     callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
+    callee_counts: []const u64,
     hot_cold_layout: bool,
     trace: anytype,
 ) !OptStats {
@@ -110,8 +126,8 @@ fn run(
         }
         if (release) {
             if (op.isStore()) has_store = true;
-            // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .call or op.isLoad()) pure_count += 1;
+            // Forwarded scalar loads may become constants before GVN; `.vfma` and `.encoded` also insert entries.
+            if (op.isPureValue() or op == .call or op.isLoad() or op == .vfma or op == .encoded) pure_count += 1;
         }
     }
     if (release) {
@@ -130,6 +146,14 @@ fn run(
     // Cache small shift/constant hoisted ids for O(1) lookup.
     var small_const_ids: [64]ValueId = @splat(NONE);
 
+    const def_block = if (release) try scratch.alloc(BlockId, orig_n) else &[_]BlockId{};
+    if (release) {
+        @memset(def_block, NONE);
+        for (func.blocks.items, 0..) |blk, b| {
+            @memset(def_block[blk.inst_start..blk.inst_end], @intCast(b));
+        }
+    }
+
     var log: explain.Scalar = if (tracing) .{ .a = trace.arena.allocator() } else undefined;
     const scalar: Scalar(release, tracing) = .{
         .log = if (tracing) &log else {},
@@ -142,7 +166,14 @@ fn run(
         .uses = &uses,
         .stats = &stats,
         .gvn = if (release)
-            .{ .slots = gvn_slots, .undo = &undo_slots, .is_bool = is_bool, .small = &small_const_ids }
+            .{
+                .slots = gvn_slots,
+                .undo = &undo_slots,
+                .is_bool = is_bool,
+                .small = &small_const_ids,
+                .dom = dom,
+                .def_block = def_block,
+            }
         else {},
     };
     const canonical: []const ValueId = scalar.canonical;
@@ -162,7 +193,7 @@ fn run(
         EscapeScan.direct(func, local);
     }
     if (release and has_store) {
-        _ = @import("dse.zig").run(func, local, callees);
+        _ = @import("dse.zig").runWithModule(func, local, callees, module);
         if (tracing) try trace.record(func, "dse");
     }
     const slot_has_narrow = if (has_stack_alloc) try Bitset.init(scratch, orig_n) else empty;
@@ -230,7 +261,9 @@ fn run(
                 },
                 .call, .call_indirect, .syscall, .vector, .memchr, .peek128, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
-                    if (op != .call or !ssa.Attributes.movable(callees, func, i)) stores.invalidate();
+                    const readonly = (op == .call and ssa.Attributes.movable(callees, func, i)) or
+                        (op == .call_indirect and @import("memory_ssa.zig").isReadOnlyLibrary(module, func, i));
+                    if (!readonly) stores.invalidate();
                 },
                 else => {},
             }
@@ -276,6 +309,21 @@ fn run(
                         _ = try scalar.intern(i, .{
                             .op = @backingInt(op),
                             .ty = @backingInt(tys[i]),
+                            .lhs = lhss[i],
+                            .rhs = rhss[i],
+                            .aux = auxs[i],
+                        });
+                    }
+                },
+                .vfma => {
+                    lhss[i] = canonical[lhss[i]];
+                    rhss[i] = canonical[rhss[i]];
+                    auxs[i] = canonical[auxs[i]];
+                    // The dominating one proves the processor has FMA at this point.
+                    if (release) {
+                        _ = try scalar.intern(i, .{
+                            .op = @backingInt(op),
+                            .ty = @backingInt(ty),
                             .lhs = lhss[i],
                             .rhs = rhss[i],
                             .aux = auxs[i],
@@ -408,6 +456,7 @@ fn run(
         canonical[0 .. orig_n + added.items.len],
         has_stack_alloc,
         callees,
+        callee_counts,
         if (release) dom else null,
         hot_cold_layout,
         &stats,

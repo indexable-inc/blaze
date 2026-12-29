@@ -13,6 +13,10 @@ const choice = @import("chosen.zig");
 const Def = @import("../../ids.zig").Def;
 const ty = @import("../../types/ty.zig");
 const dispatch = @import("../dispatch.zig");
+const ssa = @import("../../../ir/ssa/mod.zig");
+const Machine = ssa.Machine;
+const Target = ssa.convention.Target;
+const processor = @import("../../../codegen/x86_64/processor.zig");
 const ArrayList = std.ArrayList;
 const Sink = struct {
     q: @FieldType(Certain, "q"),
@@ -402,14 +406,31 @@ pub fn allocator(q: anytype, d: Def) bool {
         attrs.contains(.rustc_allocator_zeroed);
 }
 
-/// Whether the text of a block only reads the processor. What the compiler puts around it only moves the operands.
-fn asksProcessor(
-    target: ?@import("../../../ir/ssa/mod.zig").convention.Target,
-    machine: *const @import("../../../ir/ssa/mod.zig").Machine,
-) bool {
-    if (target != .sysv and target != .win64) return false;
-    return machine.refs.len == 0 and
-        @import("../../../codegen/x86_64/processor.zig").asks(machine.code[machine.text[0]..machine.text[1]]);
+/// What machine code does. `unchecked`: nothing, as its author says.
+pub const Does = union(enum) { row: row.Row, unchecked, unknown };
+
+fn does(target: ?Target, machine: *const Machine) Does {
+    return switch (machine.touches) {
+        .registers => .{ .row = 0 },
+        .state => .{ .row = row.bit(.state) },
+        .storage => .{ .row = row.bit(.state) | row.bit(.alloc) },
+        // What the compiler puts around the text only moves the operands.
+        .unknown, .declared_pure => textDoes(target, .{
+            .code = machine.code[machine.text[0]..machine.text[1]],
+            .names = machine.refs.len != 0,
+        }, machine.touches == .declared_pure),
+    };
+}
+
+/// What a block of assembly does. Its code comes before the word of its author. What the processor says of itself is
+/// not in the arguments, but it is no io. A function that the text names has effects of its own.
+pub fn textDoes(target: ?Target, text: @import("../assembly.zig").Text, declared_pure: bool) Does {
+    if (text.names) return .unknown;
+    if (target == .sysv or target == .win64) if (processor.reads(text.code)) |what| return .{ .row = switch (what) {
+        .registers => 0,
+        .processor => row.bit(.state),
+    } };
+    return if (declared_pure) .unchecked else .unknown;
 }
 
 /// What the declaration of a function says, the same for each of its instances.
@@ -457,7 +478,8 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     // Without a row of its own, a function of the C library does what is known of its name, as `reach.zig` has it, and
     // what its declaration says: the handler for no memory ends the program, and counts as an allocation.
     if (foreign and q.node(d) == .item_fn and q.node(d).item_fn.effects.start == q.node(d).item_fn.effects.end) {
-        if (symbols.of(try dispatch.linkName(q, d))) |known| {
+        const name = dispatch.normalizeFor(dispatch.crateUnderscored(q, d), try dispatch.linkName(q, d));
+        if (symbols.of(name)) |known| {
             out.allowed &= symbolRow(known) | out.seeds;
         }
     }
@@ -623,14 +645,16 @@ fn split(queue: anytype, defs: *Definitions, all_calls: choice.Graph) !?Split {
 }
 
 const Definitions = @import("own.zig").Definitions;
-const opaque_call: u16 = 1 << 15;
+/// Nobody knows or has checked what runs.
+pub const opaque_call: u16 = 1 << 15;
 /// A pointer or an object ran. Whoever made it has what it can do.
 pub const given_call: u16 = 1 << 14;
 const flow = @import("../../flow/effects.zig");
 
 fn externalCaps(queue: anytype, d: Def) !u16 {
     // Match Queue.demand: a compiler intrinsic can name a different C function.
-    const name = try queue.dispatch.symbol(queue, d) orelse try dispatch.linkName(queue.q, d);
+    const name = try queue.dispatch.symbol(queue, d) orelse
+        dispatch.normalize(queue.out.target, try dispatch.linkName(queue.q, d));
     const known = symbols.of(name) orelse return opaque_call;
     const mask = comptime symbols.Set.initMany(&symbols.capabilities).bits.mask;
     return (known.yes.bits.mask | known.perhaps.bits.mask) & mask;
@@ -693,6 +717,8 @@ pub fn check(queue: anytype) !void {
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         const made = queue.howOf(job);
+        // Its row is the word of somebody whom nobody checked.
+        var unchecked = false;
         queue.out.at = d;
         if (made.bounds != null or
             made.machine != null or
@@ -722,15 +748,10 @@ pub fn check(queue: anytype) !void {
                 try sink.edges.append(a, if (instance.symbol() != null) sink.jobs + instance.id else instance.id);
             }
         } else if (made.machine) |machine| {
-            // What the processor says of itself is not in the arguments, but it is no io.
-            switch (machine.touches) {
-                .registers => {},
-                .state => sink.seed(.state),
-                .storage => {
-                    sink.seed(.state);
-                    sink.seed(.alloc);
-                },
-                .unknown => if (asksProcessor(queue.out.target, machine)) sink.seed(.state) else sink.unknown(),
+            switch (does(queue.out.target, machine)) {
+                .row => |bits_| sink.bits |= bits_,
+                .unchecked => unchecked = true,
+                .unknown => sink.unknown(),
             }
         } else if (made.external != null) {
             sink.bits |= allowed[i];
@@ -767,7 +788,7 @@ pub fn check(queue: anytype) !void {
             // An external declaration's allowed effects are no evidence of its authority.
             bits[i] = if (made.external != null)
                 try externalCaps(queue, d)
-            else if (sink.bits == row.all)
+            else if (sink.bits == row.all or unchecked)
                 opaque_call
             else if (sink.bits & row.bit(.given) != 0)
                 given_call
@@ -784,7 +805,7 @@ pub fn check(queue: anytype) !void {
         const given = if (queue.out.loads == null)
             null
         else
-            @import("../module.zig").givenRow(try dispatch.linkName(queue.q, d));
+            @import("../module.zig").givenRow(dispatch.normalize(queue.out.target, try dispatch.linkName(queue.q, d)));
         local[i] = given orelse said.allowed;
         if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }

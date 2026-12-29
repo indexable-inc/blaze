@@ -181,3 +181,198 @@ test "backend x86_64-windows links a Win64 entry point" {
     defer gpa.free(pe);
     try testing.expect(std.mem.startsWith(u8, pe, "MZ"));
 }
+
+test "internal_abi rewritten signatures lower cleanly across regalloc_check, x86-64, AArch64, and WASM" {
+    const a = testing.allocator;
+    var mod: ssa.Module = .{};
+    defer mod.deinit(a);
+
+    // Non-inlined internal helper taking: (in_pair: ptr [frozen], dead: u64, k: u64 [const], out: ptr [exclusive])
+    // Promotes `in_pair` -> 2 scalar regs, drops `dead` & `k`, promotes `out` -> `.pair64` return!
+    var cb = try ssa.SsaBuilder.init(a, "helper", &.{ .ptr, .u64, .u64, .ptr }, .void);
+    defer cb.deinit();
+    cb.switchToBlock(try cb.createBlock());
+    const in_p = try cb.param(0);
+    cb.insts.items(.rhs)[in_p] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = 16 });
+    _ = try cb.param(1);
+    const k = try cb.param(2);
+    const out_p = try cb.param(3);
+    const x0 = try cb.load64(in_p, 0);
+    const x1 = try cb.load64(in_p, 8);
+    try cb.store64(out_p, try cb.add(x0, k), 0);
+    try cb.store64(out_p, try cb.mul(x1, k), 8);
+    try cb.ret(null);
+    var cf = try cb.finish();
+    cf.attrs.inlining = .never;
+    cf.param_noalias_mask = 1 << 3;
+    const callee_id = try mod.addFunction(a, cf);
+
+    var eb = try ssa.SsaBuilder.init(a, "entry", &.{ .u64, .u64 }, .u64);
+    defer eb.deinit();
+    eb.switchToBlock(try eb.createBlock());
+    const a0 = try eb.param(0);
+    const a1 = try eb.param(1);
+    const in_slot = try eb.stackAlloc(16, 8);
+    const out_slot = try eb.stackAlloc(16, 8);
+    try eb.store64(in_slot, a0, 0);
+    try eb.store64(in_slot, a1, 8);
+    _ = try eb.call(callee_id, .void, &.{ in_slot, a0, try eb.constU64(5), out_slot });
+    try eb.ret(try eb.add(try eb.load64(out_slot, 0), try eb.load64(out_slot, 8)));
+    const entry_id = try mod.addFunction(a, try eb.finish());
+
+    const entries = [_]ssa.FnId{entry_id};
+    const exports = [_]ssa.Module.Export{.{
+        .name = "entry",
+        .function = entry_id,
+        .params = &.{ .u64, .u64 },
+        .result = .u64,
+    }};
+    mod.entries = &entries;
+    mod.exports = &exports;
+
+    _ = try opt.optimizeModule(a, &mod);
+    try ssa.validateModule(a, &mod);
+    try @import("../regalloc_check.zig").signatures(&mod);
+
+    const callee = &mod.functions.items[callee_id];
+    try testing.expectEqual(@as(u8, 2), callee.param_count);
+    try testing.expectEqual(ssa.IrType.pair64, callee.ret_type);
+
+    var x86_sysv = try x86_64.compileModule(a, &mod, .native);
+    defer x86_sysv.deinit(a);
+    try testing.expect(x86_sysv.code_len > 0);
+
+    var x86_win = try x86_64.compileModule(a, &mod, .native_windows);
+    defer x86_win.deinit(a);
+    try testing.expect(x86_win.code_len > 0);
+
+    var arm = try aarch64.compileModule(a, &mod, .native, .{});
+    defer arm.deinit(a);
+    try testing.expect(arm.code_words > 0);
+
+    var wasm_mod = try @import("../wasm.zig").compileModule(a, &mod);
+    defer wasm_mod.deinit(a);
+    try testing.expect(wasm_mod.bytes.len > 0);
+}
+
+test "stack_coloring shrinks sequential inlined frames and keeps overlapping slots distinct across targets" {
+    const a = testing.allocator;
+    var mod: ssa.Module = .{};
+    defer mod.deinit(a);
+
+    // Non-inlined lent callee touching start, middle, and end of a 4 KiB buffer.
+    var touch_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "touch", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const seed = try b.param(1);
+        try b.store64(ptr, seed, 0);
+        try b.store64(ptr, try b.add(seed, try b.constU64(7)), 2048);
+        try b.store64(ptr, try b.add(seed, try b.constU64(13)), 4088);
+        const s0 = try b.load64(ptr, 0);
+        const s1 = try b.load64(ptr, 2048);
+        const s2 = try b.load64(ptr, 4088);
+        try b.ret(try b.add(try b.add(s0, s1), s2));
+        var f = try b.finish();
+        f.attrs.inlining = .never;
+        touch_id = try mod.addFunction(a, f);
+    }
+
+    // Inline-always helper owning a 4 KiB local buffer.
+    var stage_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "stage", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const seed = try b.param(0);
+        const acc = try b.param(1);
+        const buf = try b.stackAlloc(4096, 8);
+        const v = try b.call(touch_id, .u64, &.{ buf, seed });
+        try b.ret(try b.add(acc, v));
+        var f = try b.finish();
+        f.attrs.inlining = .always;
+        stage_id = try mod.addFunction(a, f);
+    }
+
+    // 8 sequential inlined stages: 32 KiB uncolored -> 4 KiB colored.
+    var seq_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "sequential", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const seed = try b.param(0);
+        var acc = try b.constU64(0);
+        for (0..8) |k| {
+            const s = try b.add(seed, try b.constU64(k));
+            acc = try b.call(stage_id, .u64, &.{ s, acc });
+        }
+        try b.ret(acc);
+        seq_id = try mod.addFunction(a, try b.finish());
+    }
+
+    // Negative control: 2 interleaved 4 KiB buffers live at the same time must stay distinct.
+    var overlap_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "overlapping", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const seed = try b.param(0);
+        const buf1 = try b.stackAlloc(4096, 8);
+        const buf2 = try b.stackAlloc(4096, 8);
+        _ = try b.call(touch_id, .u64, &.{ buf1, seed });
+        _ = try b.call(touch_id, .u64, &.{ buf2, try b.add(seed, try b.constU64(100)) });
+        const v1 = try b.load64(buf1, 2048);
+        const v2 = try b.load64(buf2, 2048);
+        try b.ret(try b.add(v1, v2));
+        overlap_id = try mod.addFunction(a, try b.finish());
+    }
+
+    const exports = [_]ssa.Module.Export{
+        .{ .name = "sequential", .function = seq_id, .params = &.{.u64}, .result = .u64 },
+        .{ .name = "overlapping", .function = overlap_id, .params = &.{.u64}, .result = .u64 },
+    };
+    mod.exports = &exports;
+
+    _ = try opt.optimizeModule(a, &mod);
+    try ssa.validateModule(a, &mod);
+    try @import("../regalloc_check.zig").signatures(&mod);
+
+    var seq_slots: usize = 0;
+    for (mod.functions.items[seq_id].insts.items(.op)) |op| {
+        if (op == .stack_alloc) seq_slots += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), seq_slots);
+
+    var overlap_slots: usize = 0;
+    for (mod.functions.items[overlap_id].insts.items(.op)) |op| {
+        if (op == .stack_alloc) overlap_slots += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), overlap_slots);
+
+    // Check AArch64 and x86-64 frame sizes directly via regalloc and full backend compilation + regalloc_check.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const arm_ra = @import("../aarch64/regalloc.zig");
+    const arm_seq = try arm_ra.allocate(arena.allocator(), &mod.functions.items[seq_id], .native, null);
+    const arm_ov = try arm_ra.allocate(arena.allocator(), &mod.functions.items[overlap_id], .native, null);
+    try testing.expect(arm_seq.frame_size <= 4352);
+    try testing.expect(arm_ov.frame_size >= 8192);
+
+    var x86_sysv = try x86_64.compileModule(a, &mod, .native);
+    defer x86_sysv.deinit(a);
+    try testing.expect(x86_sysv.code_len > 0);
+
+    var x86_win = try x86_64.compileModule(a, &mod, .native_windows);
+    defer x86_win.deinit(a);
+    try testing.expect(x86_win.code_len > 0);
+
+    var arm = try aarch64.compileModule(a, &mod, .native, .{});
+    defer arm.deinit(a);
+    try testing.expect(arm.code_words > 0);
+
+    var wasm_mod = try @import("../wasm.zig").compileModule(a, &mod);
+    defer wasm_mod.deinit(a);
+    try testing.expect(wasm_mod.bytes.len > 0);
+}

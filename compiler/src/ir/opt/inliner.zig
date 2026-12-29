@@ -18,6 +18,9 @@ const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
+const devirt = @import("devirt.zig");
+const passes = @import("../passes.zig");
+const transfers = @import("transfers.zig");
 
 /// `operation` and `forward` name the only instruction that does something. Copies may stand around it.
 const Replacement = union(enum) { none, operation: u32, param: u8, forward: u32 };
@@ -40,6 +43,11 @@ const tiny_caller_limit: usize = 65536;
 const tiny_helper_insts: usize = 24;
 const tiny_helper_blocks: usize = 4;
 const tiny_caller_budget: usize = 4096;
+/// Small `stack_alloc` slots up to this size (scalar, slice, and pair temporaries) collapse under
+/// SROA/coloring and are excluded from recursive-frame stack accounting.
+const recursive_stack_small_slot_bytes: u32 = 32;
+/// Cumulative non-small `stack_alloc` threshold (bytes) refused in recursive callers unless `#[inline(always)]`.
+const recursive_stack_limit_bytes: usize = 64;
 
 comptime {
     assert(native_size <= tiny_helper_insts);
@@ -47,6 +55,8 @@ comptime {
     assert(normal_caller_limit == native_caller_limit);
     assert(normal_caller_limit < tiny_caller_limit);
     assert(tiny_caller_limit <= math.maxInt(u32));
+    assert(recursive_stack_small_slot_bytes >= 32);
+    assert(recursive_stack_limit_bytes > recursive_stack_small_slot_bytes);
 }
 
 /// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
@@ -60,7 +70,7 @@ fn tails(f: *const ssa.Function) bool {
 /// remapper can fuse these blocks only in execution order.
 fn nativeResult(f: *const ssa.Function) ?Inst {
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or
-        f.attrs.cold or
+        (f.attrs.cold and !f.profile_cold) or
         f.attrs.noreturn_ or
         f.ret_type.isPair())
     {
@@ -95,7 +105,12 @@ fn pairLeaf(f: *const ssa.Function) bool {
     const end = f.insts.len;
     // Same budget as nativeResult plus the slot and two output stores.
     // A zero literal can use the zero register when selecting either word.
-    if (f.ret_type != .pair64 or f.attrs.cold or f.attrs.noreturn_ or end < 5 or end > @as(usize, f.param_count) + 14) {
+    if (f.ret_type != .pair64 or
+        (f.attrs.cold and !f.profile_cold) or
+        f.attrs.noreturn_ or
+        end < 5 or
+        end > @as(usize, f.param_count) + 14)
+    {
         return false;
     }
     var cost = end;
@@ -156,10 +171,17 @@ fn singleOperation(f: *const ssa.Function) Replacement {
 
 /// Follow only a direct projection. A second forwarder (including a
 /// recursive call) cannot qualify, independent of traversal order.
-fn forwarded(f: *const ssa.Function, i: u32, funcs: []const ssa.Function, eligible: []const Replacement) ?ValueId {
+fn forwarded(
+    f: *const ssa.Function,
+    i: u32,
+    funcs: []const ssa.Function,
+    eligible: []const Replacement,
+    caller_cold: bool,
+) ?ValueId {
     const target = f.insts.items(.aux)[i];
     if (target >= funcs.len or eligible[target] != .param) return null;
     const callee = &funcs[target];
+    if (callee.profile_cold and caller_cold and callee.attrs.inlining != .always) return null;
     const args = f.callArgsOf(i);
     if (args.len != callee.param_count or f.ret_type != callee.ret_type) return null;
     for (args, callee.param_types[0..args.len]) |arg, ty| {
@@ -185,6 +207,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
             const id = caller.insts.items(.aux)[site];
             if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
             const f = &funcs[id];
+            if (f.profile_cold and caller.attrs.cold and f.attrs.inlining != .always) continue;
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
             var map: [ssa.MAX_PARAMS + native_size]ValueId = undefined;
@@ -204,7 +227,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 .forward => |i| .{
                     .op = .copy,
                     .ty = f.ret_type,
-                    .lhs = forwarded(f, i, funcs, eligible) orelse continue,
+                    .lhs = forwarded(f, i, funcs, eligible, caller.attrs.cold) orelse continue,
                 },
             };
             operands(&result, &map);
@@ -282,7 +305,7 @@ fn classifyVectorLeaf(f: *const ssa.Function) ?struct { has_stack: bool, has_enc
             switch (op) {
                 .param => {},
                 .global_addr, .extern_addr, .thread_addr => return null,
-                .load128, .store128, .v128 => has_vector = true,
+                .load128, .store128, .v128, .vfma => has_vector = true,
                 .encoded => {
                     if (!f.insts.items(.ty)[i].isVector()) return null;
                     has_vector = true;
@@ -302,7 +325,7 @@ fn classifyVectorLeaf(f: *const ssa.Function) ?struct { has_stack: bool, has_enc
 
 fn nativeCandidate(f: *const ssa.Function, id: usize, funcs: []const ssa.Function) NativeKind {
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or
-        f.attrs.cold or
+        (f.attrs.cold and !f.profile_cold) or
         f.attrs.noreturn_ or
         f.ret_type.isPair())
     {
@@ -451,7 +474,7 @@ fn collectNativeCandidates(
             var has_encoded = v.has_encoded;
             if (v.has_stack) {
                 if (failed_compact.get(id)) continue;
-                _ = scratch.reset(.retain_capacity);
+                _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
                 has_encoded = try compactVectorLeaf(a, scratch.allocator(), view, id) orelse {
                     failed_compact.set(id);
                     continue;
@@ -517,7 +540,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
             graphs,
         );
         if (!found.any) return;
-        _ = scratch.reset(.retain_capacity);
+        _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         try call_graph.stopCycles(scratch.allocator(), graphs);
         const caller_cap = if (found.any_tiny) tiny_caller_limit else native_caller_limit;
 
@@ -531,7 +554,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
             {
                 continue;
             }
-            _ = scratch.reset(.retain_capacity);
+            _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             const tmp = scratch.allocator();
             const pick = try selectNativeSites(
                 tmp,
@@ -545,7 +568,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
                 &caller_growth[id],
             );
             if (pick.sites.len == 0) continue;
-            try rewrite(a, tmp, view, id, pick.added, leaves, graphs, pick.sites, .borrowed);
+            try rewrite(a, tmp, view, id, pick.added, leaves, graphs, pick.sites, null, .borrowed);
             failed_compact.clear(id);
             changed = true;
         }
@@ -634,7 +657,7 @@ pub fn inlineActive(
     const n_fns = module.functions.items.len;
     if (n_fns == 0) return 0;
 
-    var scratch_arena = heap.ArenaAllocator.init(allocator);
+    var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
@@ -659,28 +682,124 @@ pub fn inlineActive(
     @memset(last_use, 0);
     const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(Graph, n_fns);
     var silent: ?Bitset = null;
-    for (0..n_fns) |i| {
-        const f = &module.functions.items[i];
-        if (work) |w| if (!w.active[i]) continue;
-        graphs[i] = .{ .refused = .never };
-        if (eligible.get(i)) continue;
-        // Straight-line leaves have already proved they contain no calls.
-        // Promote before classifying the remaining graphs, since a guard
-        // changes both the block count and the caller instruction IDs.
-        // What it takes away, `transfers` reads: a call with a pad is none of a known length.
-        const quieter = try dropPads(allocator, scratch, module, i, &silent);
-        const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize) +
-            if (@import("../passes.zig").runs(.transfers))
-                try @import("transfers.zig").run(allocator, module, i)
-            else
-                0;
-        if (Trace.get(module, i)) |t| try t.record(f, "devirt");
-        if (modified) |mask| {
-            mask[i] = promoted != 0 or quieter;
-            total += promoted;
+    if (team != null and !specialize and module.traces == null) {
+        const pre_jobs = try scratch.alloc(usize, n_fns);
+        var pre_n: usize = 0;
+        var any_unwind = false;
+        for (0..n_fns) |i| {
+            if (work) |w| if (!w.active[i]) continue;
+            graphs[i] = .{ .refused = .never };
+            if (eligible.get(i)) continue;
+            pre_jobs[pre_n] = i;
+            pre_n += 1;
+            if (!any_unwind and mem.findScalar(ssa.Op, module.functions.items[i].insts.items(.op), .unwind) != null) {
+                any_unwind = true;
+            }
         }
-        total += @intFromBool(quieter);
-        if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+        if (any_unwind) {
+            const set = try Bitset.init(scratch, n_fns);
+            for (module.functions.items, 0..) |*g, k| {
+                if (silentBody(module, g)) set.set(k);
+            }
+            silent = set;
+        }
+        if (pre_n >= ssa.jobs.team_min) {
+            // Read-only header snapshot so devirt/classify never race against concurrent
+            // struct assignments to other functions in `module.functions.items`.
+            const orig_funcs = try scratch.dupe(ssa.Function, module.functions.items);
+            const PreBatch = struct {
+                output: ssa.jobs.Output,
+                module: *Module,
+                orig_funcs: []const ssa.Function,
+                silent: ?Bitset,
+                modified: ?[]bool,
+                graphs: []Graph,
+                totals: []u32,
+                errors: []?anyerror,
+
+                fn run(self: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
+                    self.one(id, lane, core.allocator()) catch |err| {
+                        self.errors[lane] = err;
+                    };
+                }
+
+                fn one(self: *@This(), id: usize, lane: usize, tmp: Allocator) !void {
+                    const out_a = self.output.lane(lane);
+                    const f = &self.module.functions.items[id];
+                    var s_copy = self.silent;
+                    const quieter = try dropPads(out_a, tmp, self.module, id, &s_copy);
+                    const promoted = try devirt.promoteWith(out_a, self.module, id, self.orig_funcs, false) +
+                        if (passes.runs(.transfers))
+                            try transfers.run(out_a, self.module, id)
+                        else
+                            0;
+                    if (self.modified) |mask| {
+                        mask[id] = promoted != 0 or quieter;
+                        self.totals[lane] += promoted;
+                    }
+                    self.totals[lane] += @intFromBool(quieter);
+                    if (f.attrs.inlining != .never) self.graphs[id] = classify(f, id, self.orig_funcs);
+                }
+            };
+            const lanes = team.?.threadCount();
+            const totals = try scratch.alloc(u32, lanes);
+            @memset(totals, 0);
+            const pre_errors = try scratch.alloc(?anyerror, lanes);
+            @memset(pre_errors, null);
+            var pre_batch: PreBatch = .{
+                .output = .{ .child = allocator },
+                .module = module,
+                .orig_funcs = orig_funcs,
+                .silent = silent,
+                .modified = modified,
+                .graphs = graphs,
+                .totals = totals,
+                .errors = pre_errors,
+            };
+            try ssa.jobs.each(team, module, pre_jobs[0..pre_n], &pre_batch, PreBatch.run);
+            for (pre_errors) |failure| if (failure) |err| return err;
+            for (totals) |cnt| total += cnt;
+        } else {
+            for (pre_jobs[0..pre_n]) |i| {
+                const f = &module.functions.items[i];
+                const quieter = try dropPads(allocator, scratch, module, i, &silent);
+                const promoted = try devirt.promote(allocator, module, i, false) +
+                    if (passes.runs(.transfers))
+                        try transfers.run(allocator, module, i)
+                    else
+                        0;
+                if (modified) |mask| {
+                    mask[i] = promoted != 0 or quieter;
+                    total += promoted;
+                }
+                total += @intFromBool(quieter);
+                if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+            }
+        }
+    } else {
+        for (0..n_fns) |i| {
+            const f = &module.functions.items[i];
+            if (work) |w| if (!w.active[i]) continue;
+            graphs[i] = .{ .refused = .never };
+            if (eligible.get(i)) continue;
+            // Straight-line leaves have already proved they contain no calls.
+            // Promote before classifying the remaining graphs, since a guard
+            // changes both the block count and the caller instruction IDs.
+            // What it takes away, `transfers` reads: a call with a pad is none of a known length.
+            const quieter = try dropPads(allocator, scratch, module, i, &silent);
+            const promoted = try devirt.promote(allocator, module, i, specialize) +
+                if (passes.runs(.transfers))
+                    try transfers.run(allocator, module, i)
+                else
+                    0;
+            if (Trace.get(module, i)) |t| try t.record(f, "devirt");
+            if (modified) |mask| {
+                mask[i] = promoted != 0 or quieter;
+                total += promoted;
+            }
+            total += @intFromBool(quieter);
+            if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+        }
     }
     const order = try CallOrder.init(scratch, module.functions.items, measured);
     var budget = @max(4 * 4096, order.size * choices.limits.program / 100);
@@ -696,9 +815,12 @@ pub fn inlineActive(
         }
     }
     if (work != null) try call_graph.stopCycles(scratch, graphs);
+    const recursive = try call_graph.findRecursive(scratch, module.functions.items);
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
     const selections = try scratch.alloc([]const u32, jobs.len);
+    const callee_snaps = try scratch.alloc([]const ssa.Function, jobs.len);
+    const referenced = try Bitset.init(scratch, if (team != null) n_fns else 0);
     const Sites = struct { caller: u32 = ssa.NONE, count: u16 = 0 };
     const sites = try scratch.alloc(Sites, n_fns);
     @memset(sites, .{});
@@ -708,8 +830,15 @@ pub fn inlineActive(
         const id = order.at(rank);
         if (work) |w| if (!w.active[id]) continue;
         if (eligible.get(id)) continue;
+        if (module.functions.items[id].insts.len > tiny_caller_limit) continue;
+        // Clone before in-place specialization (`variants.redirect`) or rewriting if an earlier
+        // deferred job snapshotted this function's columns as a callee.
+        if (specialize and team != null and referenced.get(id)) {
+            const cloned = try module.functions.items[id].clone(allocator);
+            module.functions.items[id] = cloned;
+            referenced.clear(id);
+        }
         const insts = module.functions.items[id].insts;
-        if (insts.len > tiny_caller_limit) continue;
         var stable = true;
         var added: usize = 0;
         var available: usize = choices.limits.caller;
@@ -722,6 +851,7 @@ pub fn inlineActive(
         const initial = available;
         const initial_tiny = tiny_available;
         var selected: ArrayList(u32) = .empty;
+        const caller_recursive = recursive.get(id);
         var edges = ssa.remap.Edges{ .ops = insts.items(.op) };
         var count = edges;
         while (count.next(false)) |i| {
@@ -783,6 +913,8 @@ pub fn inlineActive(
                             .raw = f.insts.len,
                             .room = if (would_be_tiny) tiny_room else normal_room,
                             .tiny = would_be_tiny,
+                            .caller_recursive = caller_recursive,
+                            .return_exit = caller_recursive and isReturnExit(&module.functions.items[id], i),
                         };
                         countOrder(t, c, other, false);
                     }
@@ -827,6 +959,8 @@ pub fn inlineActive(
                 .raw = raw,
                 .room = if (tiny) tiny_room else normal_room,
                 .tiny = tiny,
+                .caller_recursive = caller_recursive,
+                .return_exit = caller_recursive and isReturnExit(&module.functions.items[id], i),
             };
             var decision = why_inlined(call);
             if (choices.call(id, target)) |yes| {
@@ -854,7 +988,7 @@ pub fn inlineActive(
             {
                 stable = false;
             }
-            const charge = @max(1, decision.cost);
+            const charge = @max(1, decision.cost + decision.trap_cost);
             assert(charge <= cap);
             if (raw <= normal_room and charge <= normal_cap) {
                 available -= charge;
@@ -878,19 +1012,28 @@ pub fn inlineActive(
             w.program_remaining = budget;
         }
         // Only defer callers that cannot themselves be read by a later
-        // inline or specialization. Graphs with calls may change before
-        // dispatch, so consume those immediately in the same order.
+        // inline or specialization. Snapshot selected callees' headers so a later
+        // serial rewrite of a referenced callee clones (.borrowed) instead of mutating
+        // columns read by parallel workers.
         if (team != null and
-            stable and
+            (stable or module.traces == null) and
             graphs[id].refused != null and
             (!specialize or last_use[id] <= rank or caller.blocks.items.len > 16))
         {
+            const snaps = try scratch.alloc(ssa.Function, selected.items.len);
+            for (selected.items, snaps) |site, *dst| {
+                const target = insts.items(.aux)[site];
+                dst.* = module.functions.items[target];
+                referenced.set(target);
+            }
             jobs[n] = id;
             growth[id] = added;
             selections[id] = selected.items;
+            callee_snaps[id] = snaps;
             n += 1;
         } else {
-            try rewrite(allocator, scratch, module, id, added, eligible, graphs, selected.items, .owned);
+            const own: Ownership = if (team != null and referenced.get(id)) .borrowed else .owned;
+            try rewrite(allocator, scratch, module, id, added, eligible, graphs, selected.items, null, own);
             // Another caller must not read what is known of the body before.
             graphs[id].refused = .budget;
         }
@@ -905,6 +1048,7 @@ pub fn inlineActive(
             .module = module,
             .growth = growth,
             .selections = selections,
+            .callee_snaps = callee_snaps,
             .eligible = eligible,
             .graphs = graphs,
             .errors = errors,
@@ -915,6 +1059,7 @@ pub fn inlineActive(
     return total;
 }
 
+const Ownership = enum { owned, borrowed };
 const pool = @import("../../fast/work_pool.zig");
 const driver = @import("driver.zig");
 const Batch = struct {
@@ -922,13 +1067,14 @@ const Batch = struct {
     module: *Module,
     growth: []const usize,
     selections: []const []const u32,
+    callee_snaps: []const []const ssa.Function,
     eligible: Bitset,
     graphs: []const Graph,
     errors: []?anyerror,
 
     fn run(self: *Batch, id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
         rewrite(
-            self.output.allocator(),
+            self.output.lane(lane),
             core.allocator(),
             self.module,
             id,
@@ -936,6 +1082,7 @@ const Batch = struct {
             self.eligible,
             self.graphs,
             self.selections[id],
+            self.callee_snaps[id],
             .owned,
         ) catch |err| {
             self.errors[lane] = err;
@@ -1142,7 +1289,7 @@ pub fn splice(
     const none = try Bitset.init(scratch, both.len);
     const graphs = try scratch.alloc(Graph, both.len);
     @memset(graphs, .{});
-    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, wide, .owned);
+    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, wide, null, .owned);
     f.* = both[0];
 }
 
@@ -1155,7 +1302,8 @@ fn rewrite(
     eligible: Bitset,
     graphs: []const Graph,
     selected: ?[]const u32,
-    ownership: enum { owned, borrowed },
+    callee_snaps: ?[]const ssa.Function,
+    ownership: Ownership,
 ) !void {
     const caller = &module.functions.items[id];
     var plan = Plan{ .a = scratch, .base = caller.insts.len };
@@ -1195,7 +1343,7 @@ fn rewrite(
             }
             cursor += 1;
             const target = caller.insts.items(.aux)[i];
-            const f = &module.functions.items[target];
+            const f = if (callee_snaps) |snaps| &snaps[cursor - 1] else &module.functions.items[target];
             const pad: ?BlockId = if (caller.unwinds(i)) caller.insts.items(.rhs)[i + 1] else null;
             const body: ssa.Function = if (pad) |p|
                 try landing.within(
@@ -1322,6 +1470,10 @@ pub const Call = struct {
     raw: usize,
     /// Whether the callee qualifies as a tiny loop-free helper.
     tiny: bool = false,
+    /// Whether the caller can recurse into itself (directly or via a call-graph cycle).
+    caller_recursive: bool = false,
+    /// Whether this call immediately exits the caller by returning.
+    return_exit: bool = false,
 
     /// What the program grows by when `cost` instructions take the place of this call. The arguments, the branch and
     /// the return go away, and the only call to a body takes the body with it.
@@ -1334,6 +1486,8 @@ pub const Call = struct {
 pub const Decision = struct {
     refused: ?call_graph.Refusal = null,
     cost: usize,
+    trap_cost: usize = 0,
+    stack_bytes: usize = 0,
     growth: usize = 0,
     raw: usize,
     room: usize,
@@ -1347,11 +1501,59 @@ pub const Decision = struct {
     callee_samples: u64,
 };
 
+/// Total non-small, non-pair-result `stack_alloc` bytes in `f` (fallback when `estimate` skips oversized bodies).
+fn stackBytes(f: *const ssa.Function) usize {
+    const result = if (f.ret_type.isPair()) resultSlot(f) else NONE;
+    var total: usize = 0;
+    for (f.insts.items(.op), f.insts.items(.lhs), 0..) |op, lhs, i| {
+        if (op == .stack_alloc and i != result and lhs > recursive_stack_small_slot_bytes) total +|= lhs;
+    }
+    return total;
+}
+
+/// Whether `site` immediately exits `caller` via a return (directly, or through at most two
+/// trivial return or join blocks on the normal edge).
+fn isReturnExit(caller: *const ssa.Function, site: usize) bool {
+    const ops = caller.insts.items(.op);
+    assert(site < ops.len);
+    assert(ops[site] == .call);
+    var at = site + 1;
+    var skipped: u8 = 0;
+    while (skipped < 4 and at < ops.len and (ops[at] == .copy or ops[at] == .const_u64)) : (skipped += 1) at += 1;
+    if (at >= ops.len) return false;
+    switch (ops[at]) {
+        .ret => return true,
+        .jump, .unwind => {},
+        else => return false,
+    }
+    var target: BlockId = caller.insts.items(.aux)[at];
+    const blocks = caller.blocks.items;
+    for (0..2) |_| {
+        if (target >= blocks.len) return false;
+        const b = blocks[target];
+        if (b.inst_end < b.inst_start + 2) return false;
+        for (ops[b.inst_start + 1 .. b.inst_end - 1]) |op| {
+            if (op != .phi and op != .copy and op != .const_u64) return false;
+        }
+        const term = caller.insts.get(b.inst_end - 1);
+        if (term.op == .ret) return true;
+        if (term.op == .jump) {
+            target = term.aux;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 /// Price reachable operations after substitution. A lowered slice length is
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) return;
+    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) {
+        d.stack_bytes = stackBytes(f);
+        return;
+    }
     const args = c.caller.physicalArgs(c.site);
     // Two words come back in registers. The slot that says so is not there after the call is gone.
     const result = if (f.ret_type.isPair()) resultSlot(f) else NONE;
@@ -1360,11 +1562,18 @@ fn estimate(c: Call, d: *Decision) void {
     var pending: u64 = 1;
     var seen: u64 = 0;
     d.cost = 0;
+    d.trap_cost = 0;
+    d.stack_bytes = 0;
     while (pending != 0) {
         const index = @ctz(pending);
         seen |= @as(u64, 1) << @intCast(index);
         pending &= pending - 1;
         const block = f.blocks.items[index];
+        // A non-entry block ending in `trap` never returns normally: exclude it from hot-path
+        // execution cost, but still count its instructions in `trap_cost` for code-growth budgets.
+        const is_trap_blk = index != 0 and
+            block.inst_end > block.inst_start and
+            f.insts.items(.op)[block.inst_end - 1] == .trap;
         for (block.inst_start + 1..block.inst_end) |i| {
             var v = f.insts.get(i);
             if (v.op == .param) {
@@ -1412,7 +1621,10 @@ fn estimate(c: Call, d: *Decision) void {
                 }
             }
             if (i == result or v.op.isStore() and v.lhs == result) continue;
-            if (v.op != .ret and v.op != .jump and v.op != .copy) d.cost += 1;
+            if (v.op == .stack_alloc and v.lhs > recursive_stack_small_slot_bytes) d.stack_bytes +|= v.lhs;
+            if (v.op != .ret and v.op != .jump and v.op != .copy) {
+                if (is_trap_blk) d.trap_cost += 1 else d.cost += 1;
+            }
         }
     }
 }
@@ -1460,7 +1672,8 @@ fn decide(c: Call, asked: Inlining) Decision {
         return d;
     }
     estimate(c, &d);
-    d.growth = c.growth(d.cost);
+    const total_cost = d.cost + d.trap_cost;
+    d.growth = c.growth(total_cost);
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
     const specializes = d.direct != 0 or d.checks != 0 or d.folded != 0;
@@ -1474,6 +1687,10 @@ fn decide(c: Call, asked: Inlining) Decision {
         d.callee_samples == 0 and
         !specializes)
         d.limit = @min(d.limit, native_size);
+    // Large multi-block exit helpers in recursive callers inflate frame register pressure
+    // and code footprint across every recursive activation.
+    if (c.caller_recursive and c.return_exit and f.blocks.items.len > 1)
+        d.limit = @min(d.limit, tiny_helper_insts);
     if (asked == .hint) d.limit *|= 2;
     // Expanding the same graph at every site multiplies its branches and loops. Share the
     // allowance unless this site simplifies the graph or samples say the callee is hot.
@@ -1481,11 +1698,18 @@ fn decide(c: Call, asked: Inlining) Decision {
     if (c.sites > 1 and f.blocks.items.len > 1 and !specializes and d.callee_samples == 0)
         d.limit = @max(repeated_floor, d.limit / c.sites);
     if (asked == .always) d.limit = math.maxInt(usize);
-    if (@max(1, d.cost) > c.available or d.growth > c.program) {
+    const source_cold = f.attrs.cold and !f.profile_cold;
+    // Zero out-of-line samples on a small or #[inline] helper do not prove its
+    // call sites in non-cold callers are cold; hot sites were often already inlined.
+    const callee_cold = source_cold or
+        (f.attrs.cold and (c.caller.attrs.cold or (asked != .hint and !c.tiny)));
+    if (@max(1, total_cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
+    } else if (asked != .always and c.caller_recursive and d.stack_bytes >= recursive_stack_limit_bytes) {
+        d.refused = .stack;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
-    } else if (asked != .always and (f.attrs.cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
+    } else if (asked != .always and (callee_cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
         d.refused = .cold;
     } else if (asked == .auto and
         d.callee_samples != 0 and
@@ -1608,6 +1832,7 @@ fn straight(f: *ssa.Function, limit: usize) bool {
                 .syscall,
                 .vector,
                 .encoded,
+                .vfma,
                 .memchr,
                 .peek128,
                 .phi,
@@ -1686,7 +1911,7 @@ fn hasCycleSmall(f: *const ssa.Function) bool {
 
 /// Shape check for tiny loop-free helpers, ignoring `f.attrs.inlining` so `countOrder` can query `.never` bodies.
 fn isTinyBody(f: *const ssa.Function, is_leaf: bool, graph: Graph, funcs: []const ssa.Function) bool {
-    if (f.attrs.cold or f.attrs.noreturn_) return false;
+    if ((f.attrs.cold and !f.profile_cold) or f.attrs.noreturn_) return false;
     if (f.insts.len > tiny_helper_insts) return false;
     if (is_leaf) return true;
     if (graph.refused != null) return false;
@@ -2533,7 +2758,7 @@ test "a wrapper of a callback goes into its callers, and a known callback become
     try testing.expectEqual(1, why.direct);
     try testing.expect(why.refused == null);
     try testing.expectEqual(2, try inlineSmallFunctions(a, &m, 32));
-    try testing.expectEqual(1, try @import("devirt.zig").promote(a, &m, id, false));
+    try testing.expectEqual(1, try devirt.promote(a, &m, id, false));
     const caller = &m.functions.items[id];
     try testing.expectEqual(1, mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
     try testing.expectEqual(1, mem.countScalar(ssa.Op, caller.insts.items(.op), .call_indirect));
@@ -3287,4 +3512,560 @@ test "inliner inlineSingle inlines tiny scalar leaves and forwarders into large 
     const mixed = &view.functions.items[mix_id];
     try t.expectEqual(@as(usize, 45), mem.countScalar(ssa.Op, mixed.insts.items(.op), .store128));
     try t.expectEqual(@as(usize, 5), mem.countScalar(ssa.Op, mixed.insts.items(.op), .call));
+}
+
+test "profile_cold preserves inlining of small and #[inline] helpers in hot callers while keeping cold callees out" {
+    const t = testing;
+    const a = t.allocator;
+    const makeHelper = struct {
+        fn build(alloc: Allocator, name: []const u8, steps: usize) !ssa.Function {
+            var b = try ssa.SsaBuilder.init(alloc, name, &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            var x = try b.param(0);
+            const one = try b.constU64(1);
+            for (0..steps) |_| x = try b.add(x, one);
+            try b.ret(x);
+            return b.finish();
+        }
+    }.build;
+
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    // 0: #[inline] helper (> tiny_helper_insts) marked profile_cold (out-of-line copy had 0 samples)
+    var hint_helper = try makeHelper(a, "hint_helper", 30);
+    hint_helper.attrs.inlining = .hint;
+    hint_helper.attrs.cold = true;
+    hint_helper.profile_cold = true;
+    const hint_id = try m.addFunction(a, hint_helper);
+
+    // 1: tiny .auto helper (<= tiny_helper_insts) marked profile_cold
+    var tiny_helper = try makeHelper(a, "tiny_helper", 4);
+    tiny_helper.attrs.cold = true;
+    tiny_helper.profile_cold = true;
+    const tiny_id = try m.addFunction(a, tiny_helper);
+
+    // 2: non-tiny .auto callee (> tiny_helper_insts) marked profile_cold — must stay cold
+    var cold_auto = try makeHelper(a, "cold_auto", 30);
+    cold_auto.attrs.cold = true;
+    cold_auto.profile_cold = true;
+    const cold_auto_id = try m.addFunction(a, cold_auto);
+
+    // 3: source #[cold] #[inline] tiny helper (profile_cold == false) — must stay cold
+    var src_cold = try makeHelper(a, "src_cold", 4);
+    src_cold.attrs.inlining = .hint;
+    src_cold.attrs.cold = true;
+    src_cold.profile_cold = false;
+    const src_cold_id = try m.addFunction(a, src_cold);
+
+    // 4: hot caller calling all four callees
+    var hot_b = try ssa.SsaBuilder.init(a, "hot_caller", &.{.u64}, .u64);
+    defer hot_b.deinit();
+    hot_b.switchToBlock(try hot_b.createBlock());
+    var acc = try hot_b.param(0);
+    acc = try hot_b.call(hint_id, .u64, &.{acc});
+    acc = try hot_b.call(tiny_id, .u64, &.{acc});
+    acc = try hot_b.call(cold_auto_id, .u64, &.{acc});
+    acc = try hot_b.call(src_cold_id, .u64, &.{acc});
+    try hot_b.ret(acc);
+    var hot_caller = try hot_b.finish();
+    hot_caller.profile_count = 1000;
+    const hot_id = try m.addFunction(a, hot_caller);
+
+    // 5: cold caller calling hint_helper and tiny_helper — must NOT inline profile_cold callees
+    var cold_b = try ssa.SsaBuilder.init(a, "cold_caller", &.{.u64}, .u64);
+    defer cold_b.deinit();
+    cold_b.switchToBlock(try cold_b.createBlock());
+    var cacc = try cold_b.param(0);
+    cacc = try cold_b.call(hint_id, .u64, &.{cacc});
+    cacc = try cold_b.call(tiny_id, .u64, &.{cacc});
+    try cold_b.ret(cacc);
+    var cold_caller = try cold_b.finish();
+    cold_caller.attrs.cold = true;
+    cold_caller.profile_cold = true;
+    const cold_id = try m.addFunction(a, cold_caller);
+
+    // First verify inlineSingle inlines profile_cold #[inline] tiny leaves into non-cold callers only.
+    var single_m: Module = .{};
+    defer single_m.deinit(a);
+    var one_op = try makeHelper(a, "one_op", 1);
+    one_op.attrs.inlining = .hint;
+    one_op.attrs.cold = true;
+    one_op.profile_cold = true;
+    const one_op_id = try single_m.addFunction(a, one_op);
+    var sc_hot_b = try ssa.SsaBuilder.init(a, "sc_hot", &.{.u64}, .u64);
+    defer sc_hot_b.deinit();
+    sc_hot_b.switchToBlock(try sc_hot_b.createBlock());
+    try sc_hot_b.ret(try sc_hot_b.call(one_op_id, .u64, &.{try sc_hot_b.param(0)}));
+    var sc_hot = try sc_hot_b.finish();
+    sc_hot.profile_count = 500;
+    const sc_hot_id = try single_m.addFunction(a, sc_hot);
+    var sc_cold_b = try ssa.SsaBuilder.init(a, "sc_cold", &.{.u64}, .u64);
+    defer sc_cold_b.deinit();
+    sc_cold_b.switchToBlock(try sc_cold_b.createBlock());
+    try sc_cold_b.ret(try sc_cold_b.call(one_op_id, .u64, &.{try sc_cold_b.param(0)}));
+    var sc_cold = try sc_cold_b.finish();
+    sc_cold.attrs.cold = true;
+    sc_cold.profile_cold = true;
+    const sc_cold_id = try single_m.addFunction(a, sc_cold);
+    var single_arena = heap.ArenaAllocator.init(a);
+    defer single_arena.deinit();
+    const single_view = try inlineSingle(single_arena.allocator(), &single_m);
+    try t.expectEqual(
+        @as(usize, 0),
+        mem.countScalar(ssa.Op, single_view.functions.items[sc_hot_id].insts.items(.op), .call),
+    );
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, single_view.functions.items[sc_cold_id].insts.items(.op), .call),
+    );
+
+    // Also verify a cold caller calling a non-cold forwarder to a profile_cold identity helper keeps the call.
+    var fwd_m: Module = .{};
+    defer fwd_m.deinit(a);
+    var id_b = try ssa.SsaBuilder.init(a, "id_helper", &.{.u64}, .u64);
+    defer id_b.deinit();
+    id_b.switchToBlock(try id_b.createBlock());
+    try id_b.ret(try id_b.param(0));
+    var id_fn = try id_b.finish();
+    id_fn.attrs.inlining = .hint;
+    id_fn.attrs.cold = true;
+    id_fn.profile_cold = true;
+    const id_fn_id = try fwd_m.addFunction(a, id_fn);
+    var wrap_b = try ssa.SsaBuilder.init(a, "non_cold_forwarder", &.{.u64}, .u64);
+    defer wrap_b.deinit();
+    wrap_b.switchToBlock(try wrap_b.createBlock());
+    try wrap_b.ret(try wrap_b.call(id_fn_id, .u64, &.{try wrap_b.param(0)}));
+    var wrap_fn = try wrap_b.finish();
+    wrap_fn.attrs.inlining = .hint;
+    const wrap_fn_id = try fwd_m.addFunction(a, wrap_fn);
+    var fc_hot_b = try ssa.SsaBuilder.init(a, "fc_hot", &.{.u64}, .u64);
+    defer fc_hot_b.deinit();
+    fc_hot_b.switchToBlock(try fc_hot_b.createBlock());
+    try fc_hot_b.ret(try fc_hot_b.call(wrap_fn_id, .u64, &.{try fc_hot_b.param(0)}));
+    var fc_hot = try fc_hot_b.finish();
+    fc_hot.profile_count = 500;
+    const fc_hot_id = try fwd_m.addFunction(a, fc_hot);
+    var fc_cold_b = try ssa.SsaBuilder.init(a, "fc_cold", &.{.u64}, .u64);
+    defer fc_cold_b.deinit();
+    fc_cold_b.switchToBlock(try fc_cold_b.createBlock());
+    try fc_cold_b.ret(try fc_cold_b.call(wrap_fn_id, .u64, &.{try fc_cold_b.param(0)}));
+    var fc_cold = try fc_cold_b.finish();
+    fc_cold.attrs.cold = true;
+    fc_cold.profile_cold = true;
+    const fc_cold_id = try fwd_m.addFunction(a, fc_cold);
+    const fwd_view = try inlineSingle(single_arena.allocator(), &fwd_m);
+    try t.expectEqual(
+        @as(usize, 0),
+        mem.countScalar(ssa.Op, fwd_view.functions.items[fc_hot_id].insts.items(.op), .call),
+    );
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, fwd_view.functions.items[fc_cold_id].insts.items(.op), .call),
+    );
+
+    // Now verify inlineSmallFunctions inlines only hint_helper and tiny_helper into hot_caller.
+    try t.expectEqual(@as(u32, 2), try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
+    const hot_ops = m.functions.items[hot_id].insts.items(.op);
+    const hot_aux = m.functions.items[hot_id].insts.items(.aux);
+    var kept_cold_auto: usize = 0;
+    var kept_src_cold: usize = 0;
+    var hot_calls: usize = 0;
+    for (hot_ops, hot_aux) |op, target| {
+        if (op != .call) continue;
+        hot_calls += 1;
+        if (target == cold_auto_id) kept_cold_auto += 1;
+        if (target == src_cold_id) kept_src_cold += 1;
+    }
+    try t.expectEqual(@as(usize, 2), hot_calls);
+    try t.expectEqual(@as(usize, 1), kept_cold_auto);
+    try t.expectEqual(@as(usize, 1), kept_src_cold);
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[cold_id].insts.items(.op), .call));
+}
+
+test "inliner estimate ignores non-entry trap blocks when pricing hot fast paths" {
+    const t = testing;
+    const a = t.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    var callee_b = try ssa.SsaBuilder.init(a, "checked_unwrap", &.{.u64}, .u64);
+    defer callee_b.deinit();
+    const entry = try callee_b.createBlock();
+    const ok_blk = try callee_b.createBlock();
+    const panic_blk = try callee_b.createBlock();
+    callee_b.switchToBlock(entry);
+    const x = try callee_b.param(0);
+    try callee_b.branch(try callee_b.cmp(.cmp_ne, x, try callee_b.constU64(0)), ok_blk, panic_blk);
+    callee_b.switchToBlock(ok_blk);
+    try callee_b.ret(x);
+    callee_b.switchToBlock(panic_blk);
+    // Heavy cold formatting/error prep inside a trap-terminated block.
+    var acc = x;
+    for (0..24) |k| acc = try callee_b.add(acc, try callee_b.constU64(k + 1));
+    try callee_b.trap();
+    const callee_id = try m.addFunction(a, try callee_b.finish());
+
+    var caller_b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer caller_b.deinit();
+    caller_b.switchToBlock(try caller_b.createBlock());
+    const res = try caller_b.call(callee_id, .u64, &.{try caller_b.param(0)});
+    try caller_b.ret(res);
+    const caller_id = try m.addFunction(a, try caller_b.finish());
+    const site = mem.findScalar(ssa.Op, m.functions.items[caller_id].insts.items(.op), .call).?;
+
+    const d = why_inlined(.{
+        .caller = &m.functions.items[caller_id],
+        .site = site,
+        .callee = &m.functions.items[callee_id],
+        .uses = 2,
+        .limit = 8,
+        .available = 64,
+        .program = 64,
+        .room = 64,
+        .raw = m.functions.items[callee_id].insts.len,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, null), d.refused);
+    try t.expect(d.cost <= 4);
+    try t.expect(d.trap_cost >= 24);
+
+    // Zero program-growth budget must still refuse duplicating the large trap arm.
+    const d_zero = why_inlined(.{
+        .caller = &m.functions.items[caller_id],
+        .site = site,
+        .callee = &m.functions.items[callee_id],
+        .uses = 2,
+        .limit = 8,
+        .available = 64,
+        .program = 0,
+        .room = 64,
+        .raw = m.functions.items[callee_id].insts.len,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, .budget), d_zero.refused);
+
+    // Two calls in one caller must both deduct `cost + trap_cost` against a single cumulative caller budget.
+    var multi_b = try ssa.SsaBuilder.init(a, "multi_caller", &.{.u64}, .u64);
+    defer multi_b.deinit();
+    multi_b.switchToBlock(try multi_b.createBlock());
+    const p0 = try multi_b.param(0);
+    const c1 = try multi_b.call(callee_id, .u64, &.{p0});
+    const c2 = try multi_b.call(callee_id, .u64, &.{c1});
+    try multi_b.ret(c2);
+    const multi_id = try m.addFunction(a, try multi_b.finish());
+    var work_arena = heap.ArenaAllocator.init(a);
+    defer work_arena.deinit();
+    var work = try call_graph.Work.init(work_arena.allocator(), m.functions.items.len);
+    work.remaining[multi_id] = 80;
+    work.program_remaining = 200;
+    _ = try inlineActive(a, &m, choices.limits.leaf, null, false, null, &work);
+    // Each call charges `cost + trap_cost` (~51), so a caller budget of 80 admits exactly one inline.
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[multi_id].insts.items(.op), .call),
+    );
+    try t.expect(work.remaining[multi_id] < 40);
+}
+
+test "inliner refuses large stack frames in recursive callers while allowing tiny, non-recursive, and always calls" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: callee with a 256-byte scratch stack_alloc (asked == .auto)
+    var big_stack_b = try ssa.SsaBuilder.init(a, "scratch_helper", &.{ .ptr, .u64 }, .u64);
+    defer big_stack_b.deinit();
+    big_stack_b.switchToBlock(try big_stack_b.createBlock());
+    const p_in = try big_stack_b.param(0);
+    const n_in = try big_stack_b.param(1);
+    const buf = try big_stack_b.stackAlloc(256, 8);
+    try big_stack_b.store64(buf, try big_stack_b.load64(p_in, 0), 0);
+    try big_stack_b.ret(try big_stack_b.add(try big_stack_b.load64(buf, 0), n_in));
+    const big_stack_id = try m.addFunction(a, try big_stack_b.finish());
+
+    // 1: leaf callee with four small 16-byte temporaries (sum 64 B, each <= 32 B; must still inline into recursive
+    // callers)
+    var leaf_b = try ssa.SsaBuilder.init(a, "tiny_leaf", &.{.u64}, .u64);
+    defer leaf_b.deinit();
+    leaf_b.switchToBlock(try leaf_b.createBlock());
+    const lx = try leaf_b.param(0);
+    var lsum = lx;
+    for (0..4) |_| {
+        const small_slot = try leaf_b.stackAlloc(16, 8);
+        try leaf_b.store64(small_slot, lsum, 0);
+        lsum = try leaf_b.add(try leaf_b.load64(small_slot, 0), try leaf_b.constU64(1));
+    }
+    try leaf_b.ret(lsum);
+    const leaf_id = try m.addFunction(a, try leaf_b.finish());
+
+    // 2: #[inline(always)] callee with a 256-byte stack_alloc (must still honor .always)
+    var always_b = try ssa.SsaBuilder.init(a, "always_scratch", &.{ .ptr, .u64 }, .u64);
+    defer always_b.deinit();
+    always_b.switchToBlock(try always_b.createBlock());
+    const ap = try always_b.param(0);
+    const an = try always_b.param(1);
+    const abuf = try always_b.stackAlloc(256, 8);
+    try always_b.store64(abuf, try always_b.load64(ap, 0), 0);
+    try always_b.ret(try always_b.add(try always_b.load64(abuf, 0), an));
+    var always_f = try always_b.finish();
+    always_f.attrs.inlining = .always;
+    const always_id = try m.addFunction(a, always_f);
+
+    // 3: self-recursive caller invoking scratch_helper (refused .stack) and tiny_leaf (inlined)
+    var rec_b = try ssa.SsaBuilder.init(a, "rec_caller", &.{ .ptr, .u64 }, .u64);
+    defer rec_b.deinit();
+    const r_entry = try rec_b.createBlock();
+    const r_base = try rec_b.createBlock();
+    const r_step = try rec_b.createBlock();
+    rec_b.switchToBlock(r_entry);
+    const rp = try rec_b.param(0);
+    const rn = try rec_b.param(1);
+    try rec_b.branch(try rec_b.cmp(.cmp_ule, rn, try rec_b.constU64(32)), r_base, r_step);
+    rec_b.switchToBlock(r_base);
+    try rec_b.ret(try rec_b.call(big_stack_id, .u64, &.{ rp, rn }));
+    rec_b.switchToBlock(r_step);
+    const next_n = try rec_b.call(leaf_id, .u64, &.{try rec_b.sub(rn, try rec_b.constU64(2))});
+    try rec_b.ret(try rec_b.call(3, .u64, &.{ rp, next_n }));
+    const rec_id = try m.addFunction(a, try rec_b.finish());
+
+    // 4: non-recursive caller calling scratch_helper (must inline normally)
+    var plain_b = try ssa.SsaBuilder.init(a, "plain_caller", &.{ .ptr, .u64 }, .u64);
+    defer plain_b.deinit();
+    plain_b.switchToBlock(try plain_b.createBlock());
+    const pp = try plain_b.param(0);
+    const pn = try plain_b.param(1);
+    try plain_b.ret(try plain_b.call(big_stack_id, .u64, &.{ pp, pn }));
+    const plain_id = try m.addFunction(a, try plain_b.finish());
+
+    // 5: self-recursive caller invoking #[inline(always)] always_scratch (must honor .always)
+    var rec_always_b = try ssa.SsaBuilder.init(a, "rec_always", &.{ .ptr, .u64 }, .u64);
+    defer rec_always_b.deinit();
+    const ra_entry = try rec_always_b.createBlock();
+    const ra_base = try rec_always_b.createBlock();
+    const ra_step = try rec_always_b.createBlock();
+    rec_always_b.switchToBlock(ra_entry);
+    const rap = try rec_always_b.param(0);
+    const ran = try rec_always_b.param(1);
+    try rec_always_b.branch(try rec_always_b.cmp(.cmp_ule, ran, try rec_always_b.constU64(32)), ra_base, ra_step);
+    rec_always_b.switchToBlock(ra_base);
+    try rec_always_b.ret(try rec_always_b.call(always_id, .u64, &.{ rap, ran }));
+    rec_always_b.switchToBlock(ra_step);
+    try rec_always_b.ret(try rec_always_b.call(
+        5,
+        .u64,
+        &.{ rap, try rec_always_b.sub(ran, try rec_always_b.constU64(1)) },
+    ));
+    const rec_always_id = try m.addFunction(a, try rec_always_b.finish());
+
+    // 6 & 7: mutually recursive pair calling scratch_helper (must refuse hoisting into mutual recursion too)
+    var mut_a_b = try ssa.SsaBuilder.init(a, "mut_a", &.{ .ptr, .u64 }, .u64);
+    defer mut_a_b.deinit();
+    const ma_entry = try mut_a_b.createBlock();
+    const ma_base = try mut_a_b.createBlock();
+    const ma_step = try mut_a_b.createBlock();
+    mut_a_b.switchToBlock(ma_entry);
+    const map = try mut_a_b.param(0);
+    const man = try mut_a_b.param(1);
+    try mut_a_b.branch(try mut_a_b.cmp(.cmp_ule, man, try mut_a_b.constU64(32)), ma_base, ma_step);
+    mut_a_b.switchToBlock(ma_base);
+    try mut_a_b.ret(try mut_a_b.call(big_stack_id, .u64, &.{ map, man }));
+    mut_a_b.switchToBlock(ma_step);
+    try mut_a_b.ret(try mut_a_b.call(7, .u64, &.{ map, try mut_a_b.sub(man, try mut_a_b.constU64(1)) }));
+    const mut_a_id = try m.addFunction(a, try mut_a_b.finish());
+
+    var mut_b_b = try ssa.SsaBuilder.init(a, "mut_b", &.{ .ptr, .u64 }, .u64);
+    defer mut_b_b.deinit();
+    mut_b_b.switchToBlock(try mut_b_b.createBlock());
+    const mbp = try mut_b_b.param(0);
+    const mbn = try mut_b_b.param(1);
+    try mut_b_b.ret(try mut_b_b.call(mut_a_id, .u64, &.{ mbp, mbn }));
+    _ = try m.addFunction(a, try mut_b_b.finish());
+
+    // 8: non-recursive caller whose entry block has a CFG loop backedge (must NOT be treated as recursive)
+    var loop_b = try ssa.SsaBuilder.init(a, "entry_loop_caller", &.{ .ptr, .u64 }, .u64);
+    defer loop_b.deinit();
+    const l_entry = try loop_b.createBlock();
+    const l_exit = try loop_b.createBlock();
+    loop_b.switchToBlock(l_entry);
+    const lp = try loop_b.param(0);
+    const ln = try loop_b.param(1);
+    try loop_b.branch(try loop_b.cmp(.cmp_eq, ln, try loop_b.constU64(0)), l_exit, l_entry);
+    loop_b.switchToBlock(l_exit);
+    try loop_b.ret(try loop_b.call(big_stack_id, .u64, &.{ lp, ln }));
+    const loop_id = try m.addFunction(a, try loop_b.finish());
+    const loop_graph = classify(&m.functions.items[loop_id], loop_id, m.functions.items);
+    try t.expectEqual(@as(?call_graph.Refusal, .recursion), loop_graph.refused);
+
+    // Verify direct why_inlined reports .stack and exact byte size for recursive caller.
+    const rec_site = mem.findScalar(ssa.Op, m.functions.items[rec_id].insts.items(.op), .call).?;
+    const d_rec = why_inlined(.{
+        .caller = &m.functions.items[rec_id],
+        .site = rec_site,
+        .callee = &m.functions.items[big_stack_id],
+        .uses = 1,
+        .limit = choices.limits.leaf,
+        .available = choices.limits.caller,
+        .program = choices.limits.caller,
+        .room = normal_caller_limit,
+        .raw = m.functions.items[big_stack_id].insts.len,
+        .caller_recursive = true,
+        .return_exit = true,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, .stack), d_rec.refused);
+    try t.expectEqual(@as(usize, 256), d_rec.stack_bytes);
+
+    // Pair-return result slot > 32 B is elided on leaf inlining and must not trigger .stack.
+    var pair_b = try ssa.SsaBuilder.init(a, "pair_oversized_slot", &.{.u64}, .pair64);
+    defer pair_b.deinit();
+    pair_b.switchToBlock(try pair_b.createBlock());
+    const px = try pair_b.param(0);
+    const pslot = try pair_b.stackAlloc(64, 16);
+    try pair_b.store64(pslot, px, 0);
+    try pair_b.store64(pslot, px, 8);
+    try pair_b.ret(pslot);
+    const pair_fn = try pair_b.finish();
+    const d_pair = why_inlined(.{
+        .caller = &m.functions.items[rec_id],
+        .site = rec_site,
+        .callee = &pair_fn,
+        .uses = 1,
+        .limit = choices.limits.leaf,
+        .available = choices.limits.caller,
+        .program = choices.limits.caller,
+        .room = normal_caller_limit,
+        .raw = pair_fn.insts.len,
+        .caller_recursive = true,
+        .return_exit = true,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, null), d_pair.refused);
+    try t.expectEqual(@as(usize, 0), d_pair.stack_bytes);
+    try t.expectEqual(@as(usize, 0), stackBytes(&pair_fn));
+
+    // Run full inlining pass: tiny_leaf into rec_caller, big_stack into plain_caller and entry_loop_caller, always into
+    // rec_always.
+    try t.expectEqual(@as(u32, 4), try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
+
+    // rec_caller kept scratch_helper out-of-line (only tiny_leaf's four 16 B temporaries inlined); mut_a hoisted 0
+    // slots.
+    try t.expectEqual(@as(usize, 4), mem.countScalar(ssa.Op, m.functions.items[rec_id].insts.items(.op), .stack_alloc));
+    for (m.functions.items[rec_id].insts.items(.op), m.functions.items[rec_id].insts.items(.lhs)) |op, size| {
+        if (op == .stack_alloc) try t.expectEqual(@as(u32, 16), size);
+    }
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[rec_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 0),
+        mem.countScalar(ssa.Op, m.functions.items[mut_a_id].insts.items(.op), .stack_alloc),
+    );
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, m.functions.items[mut_a_id].insts.items(.op), .call));
+    // plain_caller and entry_loop_caller both inlined scratch_helper normally.
+    try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, m.functions.items[plain_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[plain_id].insts.items(.op), .stack_alloc),
+    );
+    try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, m.functions.items[loop_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[loop_id].insts.items(.op), .stack_alloc),
+    );
+    // rec_always inlined always_scratch (only self-call remains, 1 stack_alloc hoisted).
+    try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, m.functions.items[rec_always_id].insts.items(.op), .call));
+    try t.expectEqual(
+        @as(usize, 1),
+        mem.countScalar(ssa.Op, m.functions.items[rec_always_id].insts.items(.op), .stack_alloc),
+    );
+}
+
+test "inliner caps large multi-block exit callees in recursive callers while preserving small and interior calls" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: large multi-block callee (no stack_alloc, > tiny_helper_insts cost)
+    var big_cfg_b = try ssa.SsaBuilder.init(a, "big_exit_helper", &.{.u64}, .u64);
+    defer big_cfg_b.deinit();
+    const b_entry = try big_cfg_b.createBlock();
+    const b_lo = try big_cfg_b.createBlock();
+    const b_hi = try big_cfg_b.createBlock();
+    big_cfg_b.switchToBlock(b_entry);
+    const bx = try big_cfg_b.param(0);
+    var acc = bx;
+    for (0..32) |_| acc = try big_cfg_b.mul(acc, try big_cfg_b.add(acc, bx));
+    try big_cfg_b.branch(try big_cfg_b.cmp(.cmp_ult, acc, bx), b_lo, b_hi);
+    big_cfg_b.switchToBlock(b_lo);
+    try big_cfg_b.ret(acc);
+    big_cfg_b.switchToBlock(b_hi);
+    try big_cfg_b.ret(bx);
+    const big_cfg_id = try m.addFunction(a, try big_cfg_b.finish());
+
+    // 1: small multi-block callee (no stack_alloc, <= tiny_helper_insts cost)
+    var small_cfg_b = try ssa.SsaBuilder.init(a, "small_exit_helper", &.{.u64}, .u64);
+    defer small_cfg_b.deinit();
+    const s_entry = try small_cfg_b.createBlock();
+    const s_zero = try small_cfg_b.createBlock();
+    const s_nz = try small_cfg_b.createBlock();
+    small_cfg_b.switchToBlock(s_entry);
+    const sx = try small_cfg_b.param(0);
+    try small_cfg_b.branch(try small_cfg_b.cmp(.cmp_eq, sx, try small_cfg_b.constU64(0)), s_zero, s_nz);
+    small_cfg_b.switchToBlock(s_zero);
+    try small_cfg_b.ret(try small_cfg_b.constU64(1));
+    small_cfg_b.switchToBlock(s_nz);
+    try small_cfg_b.ret(try small_cfg_b.add(sx, sx));
+    const small_cfg_id = try m.addFunction(a, try small_cfg_b.finish());
+
+    // 2: self-recursive caller with:
+    //    - exit-path call to big_exit_helper via shared return block (must be refused .cost)
+    //    - exit-path call to small_exit_helper (must inline)
+    //    - interior (non-exit) call to big_exit_helper before recursion (must inline)
+    var rec_b = try ssa.SsaBuilder.init(a, "rec_paths", &.{.u64}, .u64);
+    defer rec_b.deinit();
+    const entry = try rec_b.createBlock();
+    const base_big = try rec_b.createBlock();
+    const check_small = try rec_b.createBlock();
+    const base_small = try rec_b.createBlock();
+    const step = try rec_b.createBlock();
+    const exit_ret = try rec_b.createBlock();
+    rec_b.switchToBlock(entry);
+    const x = try rec_b.param(0);
+    try rec_b.branch(try rec_b.cmp(.cmp_ult, x, try rec_b.constU64(8)), base_big, check_small);
+    rec_b.switchToBlock(base_big);
+    const res_big = try rec_b.call(big_cfg_id, .u64, &.{x});
+    try rec_b.writeVar(0, base_big, res_big);
+    try rec_b.jump(exit_ret);
+    rec_b.switchToBlock(check_small);
+    try rec_b.branch(try rec_b.cmp(.cmp_ult, x, try rec_b.constU64(16)), base_small, step);
+    rec_b.switchToBlock(base_small);
+    const res_small = try rec_b.call(small_cfg_id, .u64, &.{x});
+    try rec_b.writeVar(0, base_small, res_small);
+    try rec_b.jump(exit_ret);
+    rec_b.switchToBlock(step);
+    const mid = try rec_b.call(big_cfg_id, .u64, &.{try rec_b.sub(x, try rec_b.constU64(1))});
+    const rec_res = try rec_b.call(2, .u64, &.{try rec_b.add(mid, try rec_b.constU64(1))});
+    try rec_b.writeVar(0, step, rec_res);
+    try rec_b.jump(exit_ret);
+    rec_b.switchToBlock(exit_ret);
+    try rec_b.ret(try rec_b.readVar(0, exit_ret));
+    const rec_id = try m.addFunction(a, try rec_b.finish());
+
+    // Two sites inline: small_exit_helper on exit path and big_exit_helper on interior path.
+    // The exit-path call to big_exit_helper stays out-of-line alongside the recursive self-call.
+    try t.expectEqual(@as(u32, 2), try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
+    const got = &m.functions.items[rec_id];
+    var kept: [2]u32 = undefined;
+    var kept_n: usize = 0;
+    for (got.insts.items(.op), got.insts.items(.aux)) |op, target| {
+        if (op == .call) {
+            kept[kept_n] = target;
+            kept_n += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), kept_n);
+    try t.expectEqualSlices(u32, &.{ big_cfg_id, rec_id }, &kept);
 }

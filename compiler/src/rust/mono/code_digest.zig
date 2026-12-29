@@ -219,7 +219,7 @@ const Walk = struct {
             }
             if (w.runtime(f.def)) {
                 w.int(@backingInt(Is.runtime));
-                return w.text(try dispatch.linkName(q, f.def));
+                return w.text(dispatch.normalize(queue.out.target, try dispatch.linkName(q, f.def)));
             }
             if (try queue.dispatch.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } })) |rule| {
                 w.int(@backingInt(Is.intrinsic));
@@ -250,17 +250,18 @@ const Walk = struct {
     /// a package brings along in another language would be missing here.
     fn foreign(w: *Walk, d: Def, args: T) !void {
         const q = w.queue.q;
-        const name = try dispatch.linkName(q, d);
+        const name = dispatch.normalize(w.queue.out.target, try dispatch.linkName(q, d));
         const by = w.nodes.values()[w.at].by;
         const caller = w.nodes.keys()[by];
         const known = caller == .function and
             !w.queue.ts.get(caller.function).fn_def.def.isMade() and
             try q.enables(w.queue.ts.get(caller.function).fn_def.def, "staged_api");
         if (!known) {
+            const display = mem.cutPrefix(u8, name, "\x01") orelse name;
             return w.refuse(
                 by,
                 w.site,
-                try fmt.allocPrint(w.a, "calls the foreign function `{s}`, whose code is not here", .{name}),
+                try fmt.allocPrint(w.a, "calls the foreign function `{s}`, whose code is not here", .{display}),
             );
         }
         w.text(name);
@@ -654,7 +655,7 @@ const Walk = struct {
         if (node_of.item_static.value == .none) {
             const own = try queue.dispatch.static(queue, d) orelse {
                 w.enters(.static);
-                return w.text(try dispatch.linkName(queue.q, d));
+                return w.text(dispatch.normalize(queue.out.target, try dispatch.linkName(queue.q, d)));
             };
             return w.ref(.{ .static = own });
         }
@@ -787,6 +788,7 @@ const Walk = struct {
                 w.int(frame.states);
                 w.int(frame.fields.len);
                 for (frame.fields) |field| try w.term(field);
+                w.text(frame.conflicts);
             },
             else => unreachable,
         }

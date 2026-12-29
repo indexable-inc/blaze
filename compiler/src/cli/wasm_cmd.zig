@@ -30,13 +30,13 @@ test "wasm only a command line that names exports is for one file" {
     try t.expect(requested(&.{ "a.bl", "--target", triple, "--export", "f", "-o", "a.wasm" }));
     try t.expect(!requested(&.{ "dir", "--target", triple, "-o", "a.wasm" }));
     try t.expect(!requested(&.{ "a.bl", "--export", "f" }));
-    try t.expect(@import("../project/commands.zig").BuildOptions.parse(&.{
+    try t.expect((try @import("../project/commands.zig").BuildOptions.parse(t.allocator, &.{
         "dir",
         "--target",
         triple,
         "-o",
         "a.wasm",
-    }).?.target == .wasm32);
+    })).?.target == .wasm32);
 }
 
 const Options = struct { file: S, output: S, names: []const S };

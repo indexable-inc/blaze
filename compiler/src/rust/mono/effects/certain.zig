@@ -199,7 +199,7 @@ pub const Certain = struct {
         }
     }
 
-    /// The number that a constant is.
+    /// The number that a constant is, unless it is a float.
     fn known(c: Certain, k: g.Constant) !?Wide {
         const t: T = switch (k.value) {
             .term => |y| y,
@@ -213,7 +213,10 @@ pub const Certain = struct {
             },
             else => return null,
         };
-        return if (c.ts.tag(t) == .ct_int) numbers.value(c.ts, c.ts.get(t).ct_int) else null;
+        if (c.ts.tag(t) != .ct_int) return null;
+        const int = c.ts.get(t).ct_int;
+        // The bits of a float have another order than its numbers, and two zeros are equal.
+        return if (ty.floating(int.ty)) null else numbers.value(c.ts, int);
     }
 
     fn width(c: Certain, x: g.Operand) ?u8 {

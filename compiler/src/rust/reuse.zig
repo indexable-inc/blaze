@@ -530,7 +530,79 @@ pub const Reuse = struct {
                 try queue.append(a, @intCast(i));
             }
         }
+        if (queue.items.len == 1 and !hasFaultyReader(g)) return;
         _ = try r.spread(a, &queue, try .of(a, g), workers, team);
+    }
+
+    fn hasFaultyReader(g: *const Graph) bool {
+        for (g.edges) |e| if (e == Vertex.faulty) return true;
+        for (g.steps) |s| if (s.from == Vertex.faulty) return true;
+        for (g.units) |u| if (u.from == Vertex.faulty) return true;
+        for (g.pieces) |p| if (p.from == Vertex.faulty) return true;
+        return false;
+    }
+
+    fn isFaulty(g: *const Graph, bad: *const DynamicBitSetUnmanaged, v: Vertex) bool {
+        return switch (v.kind) {
+            .fact => v.index == 0,
+            .node => bad.isSet(v.index),
+            .step => bad.isSet(g.nodes.len + v.index),
+            .bucket, .unit, .piece => false,
+        };
+    }
+
+    /// Marks every node and step that can reach vertex 0 (`.faulty`).
+    fn badVertices(a: A, g: *const Graph) A.Error!DynamicBitSetUnmanaged {
+        var bad: DynamicBitSetUnmanaged = try .initEmpty(a, g.nodes.len + g.steps.len);
+        const max_passes = 8;
+        for (0..max_passes) |_| {
+            var changed = false;
+            var i = g.nodes.len;
+            while (i > 0) {
+                i -= 1;
+                if (bad.isSet(i)) continue;
+                const n = g.nodes[i];
+                for (g.edges[n.start..][0..n.len]) |e| {
+                    if (isFaulty(g, &bad, e)) {
+                        bad.set(i);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            i = g.steps.len;
+            while (i > 0) {
+                i -= 1;
+                const bit = g.nodes.len + i;
+                if (bad.isSet(bit)) continue;
+                if (isFaulty(g, &bad, g.steps[i].from)) {
+                    bad.set(bit);
+                    changed = true;
+                }
+            }
+            if (!changed) return bad;
+        }
+        // Bounded fallback for deep reverse-numbered chains or cycles.
+        const by: Turned = try .of(a, g);
+        var full: DynamicBitSetUnmanaged = try .initEmpty(a, by.offsets.len);
+        var queue: List(u32) = .empty;
+        full.set(0);
+        try queue.append(a, 0);
+        while (queue.pop()) |v| {
+            for (by.readers[by.offsets[v]..by.offsets[v + 1]]) |x| {
+                const at = flat(g, x);
+                if (full.isSet(at)) continue;
+                full.set(at);
+                try queue.append(a, @intCast(at));
+            }
+        }
+        for (0..g.nodes.len) |ni| {
+            if (full.isSet(flat(g, .{ .kind = .node, .index = @intCast(ni) }))) bad.set(ni);
+        }
+        for (0..g.steps.len) |si| {
+            if (full.isSet(flat(g, .{ .kind = .step, .index = @intCast(si) }))) bad.set(g.nodes.len + si);
+        }
+        return bad;
     }
 
     const gone = math.maxInt(u32);
@@ -760,31 +832,22 @@ pub const Reuse = struct {
             .nodes = k.nodes.items,
             .edges = k.edges.items,
         };
-        const by: Turned = try .of(k.a, &g);
-        var bad: DynamicBitSetUnmanaged = try .initEmpty(k.a, by.offsets.len);
-        var queue: List(u32) = .empty;
-        try queue.append(k.a, 0);
-        while (queue.pop()) |v| {
-            for (by.readers[by.offsets[v]..by.offsets[v + 1]]) |x| {
-                const at = flat(&g, x);
-                if (bad.isSet(at)) continue;
-                bad.set(at);
-                try queue.append(k.a, @intCast(at));
-            }
-        }
-        var n: usize = 0;
-        var i: usize = 0;
-        for (keep) |*yes| {
-            if (yes.*) {
-                yes.* = !bad.isSet(flat(&g, .{ .kind = .unit, .index = @intCast(i) }));
+        if (k.saw_faulty) {
+            const bad = try badVertices(k.a, &g);
+            var n: usize = 0;
+            var i: usize = 0;
+            for (keep) |*yes| {
                 if (yes.*) {
-                    k.units.items[n] = k.units.items[i];
-                    n += 1;
+                    yes.* = !isFaulty(&g, &bad, k.units.items[i].from);
+                    if (yes.*) {
+                        k.units.items[n] = k.units.items[i];
+                        n += 1;
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
+            k.units.shrinkRetainingCapacity(n);
         }
-        k.units.shrinkRetainingCapacity(n);
         return try r.written(a, &k, workers, team);
     }
 
@@ -908,6 +971,12 @@ const Keep = struct {
     bucket_at: IdMap(u128, u32) = .empty,
     /// By slot: the lane that made the answer, and the place in its `steps`.
     made: []Made,
+    saw_faulty: bool = false,
+
+    fn markFaulty(k: *Keep) Vertex {
+        k.saw_faulty = true;
+        return .faulty;
+    }
 
     const none = math.maxInt(u32);
     const Made = struct { lane: u32 = none, at: u32 = 0 };
@@ -1030,7 +1099,7 @@ const Keep = struct {
         if (at.* == none) {
             const fresh = k.made[slot].lane != none;
             // Nobody made it or its maker met a fault, so the question that led here says that too.
-            if (!fresh and old == null) return .faulty;
+            if (!fresh and old == null) return k.markFaulty();
             at.* = @intCast(k.steps.items.len);
             try k.steps.append(k.a, .{
                 .digest = if (fresh) 0 else k.r.old.steps[old.?].digest,
@@ -1052,7 +1121,7 @@ const Keep = struct {
     /// Something that `lane` read.
     fn now(k: *Keep, lane: usize, ref: reads.Ref) A.Error!Vertex {
         if (ref == reads.Ref.none) return .nothing;
-        if (ref == reads.Ref.faulty) return .faulty;
+        if (ref == reads.Ref.faulty) return k.markFaulty();
         return switch (ref.kind) {
             .node => k.node(
                 &k.lane_node[lane][ref.index],
@@ -1123,3 +1192,54 @@ const Keep = struct {
         if (k.edges.items.len > math.maxInt(u29) or k.nodes.items.len >= math.maxInt(u29)) return error.OutOfMemory;
     }
 };
+
+test "rust.reuse badVertices matches reverse-BFS on DAGs, deep reverse chains, and cycles" {
+    const t = std.testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Case 1: Deep reverse-numbered chain (12 nodes > max_passes=8) + cycle reaching faulty + clean branch.
+    // Node 0 -> faulty; Node k -> Node k-1 for k in 1..12 (worst-case order for reverse scan, forces fallback).
+    // Nodes 12 <-> 13 cycle reaching Node 0.
+    // Node 14 -> clean fact 1.
+    // Step 0 -> Node 11 (bad), Step 1 -> Node 13 (bad), Step 2 -> Node 14 (clean).
+    var nodes: [15]Node = undefined;
+    var edges: [16]Vertex = undefined;
+    edges[0] = .faulty;
+    nodes[0] = .{ .start = 0, .len = 1 };
+    for (1..12) |k| {
+        edges[k] = .{ .kind = .node, .index = @intCast(k - 1) };
+        nodes[k] = .{ .start = @intCast(k), .len = 1 };
+    }
+    // Cycle 12 -> {13, 0}, 13 -> {12}
+    edges[12] = .{ .kind = .node, .index = 13 };
+    edges[13] = .faulty;
+    nodes[12] = .{ .start = 12, .len = 2 };
+    edges[14] = .{ .kind = .node, .index = 12 };
+    nodes[13] = .{ .start = 14, .len = 1 };
+    // Clean node 14 -> fact 1
+    edges[15] = .{ .kind = .fact, .index = 1 };
+    nodes[14] = .{ .start = 15, .len = 1 };
+
+    const facts = [_]Fact{ .{ .digest = 0, .what = 0 }, .{ .digest = 1, .what = 0 } };
+    const steps = [_]Step{
+        .{ .digest = 0, .what = 0, .from = .{ .kind = .node, .index = 11 } },
+        .{ .digest = 0, .what = 1, .from = .{ .kind = .node, .index = 13 } },
+        .{ .digest = 0, .what = 2, .from = .{ .kind = .node, .index = 14 } },
+    };
+    const g: Graph = .{ .facts = &facts, .nodes = &nodes, .edges = &edges, .steps = &steps };
+    const bad = try Reuse.badVertices(a, &g);
+    for (0..14) |k| try t.expect(bad.isSet(k));
+    try t.expect(!bad.isSet(14));
+    try t.expect(Reuse.isFaulty(&g, &bad, .{ .kind = .step, .index = 0 }));
+    try t.expect(Reuse.isFaulty(&g, &bad, .{ .kind = .step, .index = 1 }));
+    try t.expect(!Reuse.isFaulty(&g, &bad, .{ .kind = .step, .index = 2 }));
+    try t.expect(Reuse.hasFaultyReader(&g));
+
+    // Clean graph has no faulty reader.
+    const clean_edges = [_]Vertex{.{ .kind = .fact, .index = 1 }};
+    const clean_nodes = [_]Node{.{ .start = 0, .len = 1 }};
+    const clean_g: Graph = .{ .facts = &facts, .nodes = &clean_nodes, .edges = &clean_edges };
+    try t.expect(!Reuse.hasFaultyReader(&clean_g));
+}

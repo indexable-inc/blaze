@@ -404,6 +404,29 @@ const Frame = struct {
             },
             .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
             .v128 => return packet(x.aux, v[x.lhs], v[x.rhs]),
+            .vfma => {
+                const a = if (v[x.lhs] == .packet) v[x.lhs].packet else return error.Unknown;
+                const b = if (v[x.rhs] == .packet) v[x.rhs].packet else return error.Unknown;
+                const acc = if (v[x.aux] == .packet) v[x.aux].packet else return error.Unknown;
+                if (x.ty == .f64x2) {
+                    const fa: [2]f64 = @bitCast(a);
+                    const fb: [2]f64 = @bitCast(b);
+                    const fc: [2]f64 = @bitCast(acc);
+                    return .{ .packet = @bitCast([2]f64{
+                        @mulAdd(f64, fa[0], fb[0], fc[0]),
+                        @mulAdd(f64, fa[1], fb[1], fc[1]),
+                    }) };
+                }
+                const fa: [4]f32 = @bitCast(a);
+                const fb: [4]f32 = @bitCast(b);
+                const fc: [4]f32 = @bitCast(acc);
+                return .{ .packet = @bitCast([4]f32{
+                    @mulAdd(f32, fa[0], fb[0], fc[0]),
+                    @mulAdd(f32, fa[1], fb[1], fc[1]),
+                    @mulAdd(f32, fa[2], fb[2], fc[2]),
+                    @mulAdd(f32, fa[3], fb[3], fc[3]),
+                }) };
+            },
             .load8, .load16, .load32, .load64, .load128 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
             .store8, .store16, .store32, .store64, .store128 => try m.store(
                 v[x.lhs],

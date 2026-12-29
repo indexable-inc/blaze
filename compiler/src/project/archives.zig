@@ -40,6 +40,16 @@ const Wanted = struct {
         if (mem.findScalar(u8, w.name, ':')) |colon| w.name = w.name[colon + 1 ..];
         return if (w.name.len == 0) null else w;
     }
+
+    /// Returns the target library name for a Windows `raw-dylib[:modifiers]=NAME[:RENAME]` link spec.
+    fn rawDylib(text: S) ?S {
+        const eq = mem.findScalar(u8, text, '=') orelse return null;
+        var parts = mem.splitScalar(u8, text[0..eq], ':');
+        if (!mem.eql(u8, parts.first(), "raw-dylib")) return null;
+        var name = text[eq + 1 ..];
+        if (mem.findScalar(u8, name, ':')) |colon| name = name[colon + 1 ..];
+        return if (name.len == 0) null else name;
+    }
 };
 
 pub const Missing = struct { crate: S, library: S, static: bool };
@@ -51,6 +61,8 @@ pub const Found = struct {
     needed: *ArrayList(Needed),
     /// Every `rustc-link-search` of the scripts, where `#[link]` names are looked for too.
     dirs: []const S,
+    /// `raw-dylib` library names declared by build scripts, kept for whole-program openness checks.
+    raw_dylibs: []const S = &.{},
 };
 pub const Needed = @import("../codegen/common.zig").Needed;
 
@@ -73,6 +85,7 @@ pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missin
         .crates = walk.seen.keys(),
         .needed = walk.needed,
         .dirs = walk.dirs.items,
+        .raw_dylibs = walk.raw_dylibs.items,
     };
 }
 
@@ -127,11 +140,16 @@ const Walk = struct {
     libraries: *std.StringArrayHashMapUnmanaged(void),
     needed: *ArrayList(Needed),
     dirs: ArrayList(S) = .empty,
+    raw_dylibs: ArrayList(S) = .empty,
 
     fn visit(w: *Walk, c: *const names.Crate, missing: *?Missing) !void {
         if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
         for (c.unkeyed.link_dirs) |dir| try w.dirs.append(w.a, place(dir) orelse continue);
         each: for (c.unkeyed.links) |text| {
+            if (Wanted.rawDylib(text)) |raw_name| {
+                try w.raw_dylibs.append(w.a, raw_name);
+                continue;
+            }
             const wanted = Wanted.parse(text) orelse continue;
             const files = try archiveNames(w.a, w.target, wanted.name);
             if (wanted.kind == .any or wanted.kind == .static) {
@@ -151,7 +169,12 @@ const Walk = struct {
                             },
                             else => return err,
                         };
-                        try w.found.append(w.a, .{ .name = wanted.name, .bytes = bytes, .whole = wanted.whole });
+                        try w.found.append(w.a, .{
+                            .name = wanted.name,
+                            .bytes = bytes,
+                            .whole = wanted.whole,
+                            .crate = @backingInt(c.options.id),
+                        });
                         continue :each;
                     }
                 }
@@ -187,7 +210,7 @@ pub fn absent(a: A, imports: []const []u8, libraries: []const S) !?struct { libr
     each: for (imports) |symbol| {
         const import = try Import.parse(symbol);
         if (import.weak or import.fromHost()) continue;
-        const name = mem.cutPrefix(u8, import.name, "\x01") orelse try mem.concat(a, u8, &.{ "_", import.name });
+        const name = import.literal() orelse try mem.concat(a, u8, &.{ "_", import.name });
         if (import.library) |path| {
             if (!system.has(path)) return .{ .library = path };
             if (try system.exports(path, name)) continue;
@@ -232,6 +255,10 @@ test "project.archives lines that ask for a library" {
     try t.expectEqualStrings("/a=b", place("/a=b").?);
     try t.expectEqualStrings("/a", place("native=/a").?);
     try t.expectEqual(null, place("dependency=/a"));
+    try t.expectEqualStrings("x", Wanted.rawDylib("raw-dylib=x").?);
+    try t.expectEqualStrings("y", Wanted.rawDylib("raw-dylib:+verbatim=x:y").?);
+    try t.expectEqual(null, Wanted.rawDylib("raw-dylib="));
+    try t.expectEqual(null, Wanted.rawDylib("dylib=x"));
 }
 
 test "project.archives a bare name is found in the libraries that a program loads" {

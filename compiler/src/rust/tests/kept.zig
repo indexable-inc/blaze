@@ -298,3 +298,306 @@ test "rust.mono native two programs share a new instance and save its original r
     try t.expectEqualStrings("area", after.made);
     try t.expectEqualSlices(u8, fresh.code, after.code);
 }
+
+test "rust.kept publish isolates shared records and read lanes from per-target arenas" {
+    const Arena = @import("../../fast/arena.zig");
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var outer: Arena = .init(t.allocator);
+    defer outer.deinit();
+    const a = outer.allocator();
+    text = program;
+    var s: Session = try .init(a, &.{});
+    const c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = read,
+        .edition = .rust2024,
+    });
+    var db = try s.queries(@intCast(pool.threadCount()));
+    var past: reuse.Past = .{ .key = @splat(7) };
+    const found = try check.program(
+        a,
+        t.allocator,
+        &db,
+        &.{.{ .crate = c, .known = false }},
+        .{ .pool = pool },
+        &past,
+        .graph,
+        null,
+    );
+    try t.expectEqual(0, found.status());
+    var shelf_arena: Arena = .init(t.allocator);
+    defer shelf_arena.deinit();
+    const shelf_a = shelf_arena.allocator();
+    var shared: Kept.Shared = .{};
+    var lanes: std.ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+    try lanes.appendSlice(shelf_a, past.lanes);
+    past.lanes = lanes.items;
+    var last: Left = .{};
+    var lanes_after_first: usize = 0;
+    for (0..2) |i| {
+        var target_arena: Arena = .init(t.allocator);
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const k = try Kept.open(target_a, t.allocator, &db, &past, @splat(9), &.{}, .{ .pool = pool });
+        defer k.close();
+        shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
+        try mono.fromDatabase(target_a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        try t.expect(k.used.items.len > 0);
+        for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+        _ = try k.finishLocal(target_a);
+        try k.publish(&shared, &past, &lanes, shelf_a, null);
+        if (i == 0) {
+            lanes_after_first = past.lanes.len;
+        } else {
+            // Target 1 reused every instance from `shared`, so no extra read lanes were cloned.
+            try t.expectEqual(lanes_after_first, past.lanes.len);
+            last.instances = try Built.aligned(a, (try k.save(target_a)).?);
+        }
+    }
+    // Disk-held records promote into `shared` without growing `past.lanes`, then serve the next target.
+    var disk_shared: Kept.Shared = .{};
+    var disk_lanes: std.ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+    var disk_past: reuse.Past = .{ .key = @splat(7), .facts = past.facts };
+    for (0..2) |_| {
+        var target_arena: Arena = .init(t.allocator);
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const k = try Kept.open(target_a, t.allocator, &db, &disk_past, @splat(9), last.instances, .{ .pool = pool });
+        defer k.close();
+        disk_shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
+        try mono.fromDatabase(target_a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        _ = try k.finishLocal(target_a);
+        try k.publish(&disk_shared, &disk_past, &disk_lanes, shelf_a, null);
+        try t.expect(disk_shared.entries.count() > 0);
+        try t.expectEqual(0, disk_past.lanes.len);
+    }
+    // Private crate filter excludes instances owned by the leaf crate from `shared`.
+    var private_shared: Kept.Shared = .{};
+    var private_lanes: std.ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+    var private_past: reuse.Past = .{ .key = @splat(7), .facts = past.facts };
+    {
+        var target_arena: Arena = .init(t.allocator);
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const k = try Kept.open(target_a, t.allocator, &db, &private_past, @splat(9), &.{}, .{ .pool = pool });
+        defer k.close();
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
+        try mono.fromDatabase(target_a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        _ = try k.finishLocal(target_a);
+        try k.publish(&private_shared, &private_past, &private_lanes, shelf_a, @backingInt(c.options.id));
+        try t.expectEqual(0, private_shared.entries.count());
+        try t.expectEqual(0, private_past.lanes.len);
+    }
+    const edited = try std.mem.replaceOwned(u8, a, program, "i32 = 3", "i32 = 4");
+    const after: Built = try .of(a, pool, edited, last, .asked);
+    const fresh: Built = try .of(a, pool, edited, .{}, .asked);
+    try t.expectEqualStrings("area", after.made);
+    try t.expectEqualSlices(u8, fresh.code, after.code);
+}
+
+test "rust.kept unshared lower layer caches in Kept and invalidates on edits" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const BaseSrc = struct {
+        const src = prelude ++
+            \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+            \\pub fn helper(x: i32) -> i32 { x + 10 }
+            \\pub fn twice(x: i32) -> i32 { helper(x) + helper(x) }
+        ;
+
+        fn readBase(_: A, _: S) !S {
+            return src;
+        }
+    };
+    const Run = struct {
+        fn build(
+            out_a: A,
+            wp: *work.WorkPool,
+            app_src: S,
+            prev: []align(16) const u8,
+        ) !struct { code: S, taken: usize, made: usize, saved: []align(16) const u8 } {
+            var mem_arena: heap.ArenaAllocator = .init(t.allocator);
+            defer mem_arena.deinit();
+            const m = mem_arena.allocator();
+            var base_s: Session = try .init(m, &.{});
+            const base_c = try base_s.add(.{
+                .symbols = base_s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "base",
+                .file = "base.rs",
+                .read = BaseSrc.readBase,
+                .edition = .rust2024,
+            });
+            var base_db = try base_s.queries(@intCast(wp.threadCount()));
+            var base_q = base_db.worker(m, 0);
+            try base_q.buildIndex();
+
+            // Layer 1 app crate defines a lang item, disabling `queue.shared[0]` via `hasLangs`.
+            var app_s: Session = try .init(m, base_s.crates.items);
+            app_s.base = &base_db;
+            text = app_src;
+            const app_c = try app_s.add(.{
+                .symbols = app_s.symbols,
+                .id = @fromBackingInt(1),
+                .name = "app",
+                .file = "app.rs",
+                .read = read,
+                .edition = .rust2024,
+                .deps = &.{.{ .name = "base", .crate = base_c }},
+            });
+            var db = try app_s.queries(@intCast(wp.threadCount()));
+            var past: reuse.Past = .{ .key = @splat(17) };
+            const found = try check.program(
+                m,
+                t.allocator,
+                &db,
+                &.{.{ .crate = app_c }},
+                .{ .pool = wp },
+                &past,
+                .graph,
+                null,
+            );
+            try t.expectEqual(0, found.status());
+            const kept = try Kept.open(m, t.allocator, &db, &past, @splat(19), prev, .{ .pool = wp });
+            defer kept.close();
+            var product: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try kept.keeper(),
+            };
+            try mono.fromDatabase(m, &db, app_c, wp, &product, null);
+            kept.watch(product.owners);
+            _ = try kept.finish(m);
+            var taken: usize = 0;
+            var made: usize = 0;
+            for (kept.used.items) |x| {
+                if (x.from == .held) taken += 1 else made += 1;
+            }
+            const code = (try @import("../../codegen/x86_64.zig").compileModule(
+                m,
+                &product.module,
+                .native,
+            )).bytes.items;
+            const next = if (try kept.save(m)) |parts| try Built.aligned(out_a, parts) else prev;
+            return .{ .code = try out_a.dupe(u8, code), .taken = taken, .made = made, .saved = next };
+        }
+    };
+
+    const app_v1 =
+        \\#![feature(lang_items)]
+        \\#[lang = "blaze_auto_copy"] pub trait ExtraLang {}
+        \\fn leaf(x: i32) -> i32 { x + 1 }
+        \\fn start(x: i32) -> i32 { base::twice(x) + leaf(x) }
+    ;
+    const app_v2 =
+        \\#![feature(lang_items)]
+        \\#[lang = "blaze_auto_copy"] pub trait ExtraLang {}
+        \\fn leaf(x: i32) -> i32 { x + 2 }
+        \\fn start(x: i32) -> i32 { base::twice(x) + leaf(x) }
+    ;
+
+    const cold = try Run.build(a, pool, app_v1, &.{});
+    // Both base-layer (`helper`, `twice`) and app-layer (`leaf`, `start`) instances are captured in `Kept`.
+    try t.expect(cold.made >= 4);
+    try t.expectEqual(0, cold.taken);
+    try t.expect(cold.saved.len != 0);
+
+    // 1-line edit to `leaf`: `base::helper`, `base::twice`, and `start` must all be `.held`, only `leaf` re-made.
+    const inc = try Run.build(a, pool, app_v2, cold.saved);
+    const fresh = try Run.build(a, pool, app_v2, &.{});
+    try t.expectEqual(1, inc.made);
+    try t.expect(inc.taken >= 3);
+    try t.expectEqualSlices(u8, fresh.code, inc.code);
+}
+
+test "rust.kept save skips rewriting instances-1 on small edits when prior save had lost instances" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Include a function calling `type_name` (which marks its reads `.faulty`, creating `lost == 1`),
+    // plus enough normal functions so `made <= lost + rows / 8` holds after a 1-line edit.
+    const src_v1 = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[rustc_intrinsic] fn type_name<T: ?Sized>() -> &'static str;
+        \\fn faulty_fn() -> i32 { let _ = type_name::<i32>(); 1 }
+        \\fn f0(x: i32) -> i32 { x + 1 }
+        \\fn f1(x: i32) -> i32 { x + 2 }
+        \\fn f2(x: i32) -> i32 { x + 3 }
+        \\fn f3(x: i32) -> i32 { x + 4 }
+        \\fn f4(x: i32) -> i32 { x + 5 }
+        \\fn f5(x: i32) -> i32 { x + 6 }
+        \\fn f6(x: i32) -> i32 { x + 7 }
+        \\fn f7(x: i32) -> i32 { x + 8 }
+        \\fn f8(x: i32) -> i32 { x + 9 }
+        \\fn f9(x: i32) -> i32 { x + 10 }
+        \\fn start(x: i32) -> i32 {
+        \\    faulty_fn() + f0(x) + f1(x) + f2(x) + f3(x) + f4(x) + f5(x) + f6(x) + f7(x) + f8(x) + f9(x)
+        \\}
+    ;
+    const src_v2 = try std.mem.replaceOwned(u8, a, src_v1, "x + 1 }", "x + 99 }");
+
+    // Cold build saves with `lost == 1` (`faulty_fn`).
+    const first: Built = try .of(a, pool, src_v1, .{}, .asked);
+    try t.expect(first.left.instances.len != 0);
+
+    // 1-line edit to `f0`: `made == 2` (`faulty_fn` + `f0`), `lost == 1`, `rows == 11`, `2 <= 1 + 11 / 8 = 2`.
+    // Because `k.lost != 0`, `Kept.save` returns null instead of rewriting `instances-1`.
+    var mem_arena: heap.ArenaAllocator = .init(t.allocator);
+    defer mem_arena.deinit();
+    const m = mem_arena.allocator();
+    text = src_v2;
+    var s: Session = try .init(m, &.{});
+    const c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = read,
+        .edition = .rust2024,
+    });
+    var db = try s.queries(@intCast(pool.threadCount()));
+    var past: reuse.Past = .{ .key = @splat(7), .bytes = first.left.checked };
+    const found = try check.program(m, t.allocator, &db, &.{.{ .crate = c }}, .{ .pool = pool }, &past, .graph, null);
+    try t.expectEqual(0, found.status());
+    const kept = try Kept.open(m, t.allocator, &db, &past, @splat(9), first.left.instances, .{ .pool = pool });
+    defer kept.close();
+    try t.expectEqual(@as(u32, 1), kept.lost);
+    var product: mono.Product = .{
+        .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+        .kept = try kept.keeper(),
+    };
+    try mono.fromDatabase(m, &db, c, pool, &product, null);
+    kept.watch(product.owners);
+    _ = try kept.finish(m);
+    try t.expectEqual(@as(?[]const S, null), try kept.save(m));
+    const fresh: Built = try .of(a, pool, src_v2, .{}, .asked);
+    const code = (try @import("../../codegen/x86_64.zig").compileModule(m, &product.module, .native)).bytes.items;
+    try t.expectEqualSlices(u8, fresh.code, code);
+}

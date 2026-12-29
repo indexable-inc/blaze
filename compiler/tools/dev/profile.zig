@@ -1,16 +1,18 @@
-//! Convert macOS sample(1) call graphs without attaching to a process.
+//! Convert macOS `sample(1)` or Linux ELF (`perf script`, `perf report`, raw PC) reports without attaching.
 const std = @import("std");
 const r = @import("run.zig");
 const S = []const u8;
 const convert = @import("sample_report").convert;
 
 pub const usage =
-    \\dev profile MAP REPORT COUNTS   import a saved macOS sample report for a native speed build
+    \\dev profile MAP REPORT COUNTS   import a saved macOS sample or Linux perf report for a native speed build
     \\  blaze build --opt speed --profile-map MAP
-    \\  Capture an already running sandboxed build with sample PID 10 -file REPORT.
+    \\  macOS: capture a running build with sample PID 10 -file REPORT.
+    \\  Linux: record with perf record -g -- PROGRAM, then perf script > REPORT
+    \\         (or perf report --stdio --no-demangle -n > REPORT; add `# elf-digest: HEX` / `# dso: PATH` to bind).
     \\  dev profile MAP REPORT COUNTS
     \\  blaze build --opt speed --profile COUNTS
-    \\  Use new paths. Counts include callers and recursive frames.
+    \\  Use new paths. Call-graph reports credit callers and recursive frames (inclusive counts).
     \\  Zero means unseen in this run. A dash means the function emitted no instructions.
     \\
 ;

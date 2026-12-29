@@ -22,6 +22,7 @@ pub const DomInfo = dom.DomInfo;
 pub const computeDominators = dom.computeDominators;
 pub const computeRpo = dom.computeRpo;
 pub const loopDepths = dom.loopDepths;
+pub const loopForest = dom.loopForest;
 
 const validate = @import("validate.zig");
 pub const ValidateError = validate.ValidateError;
@@ -374,21 +375,36 @@ pub const Machine = struct {
     refs: []Ref,
     /// Object fields whose values depend on the final address of a segment.
     fields: []const Field = &.{},
+    /// Call frame instructions from `.cfi_startproc` ... `.cfi_endproc` blocks in `code`.
+    cfi: []const Cfi = &.{},
     frame: u32,
     /// Where the code is that a text in the source stands for, without what the compiler put around it.
     text: [2]u32 = @splat(0),
     /// The compiler chose the instruction, for a vendor intrinsic.
     vendor: bool = false,
     /// What the instruction can touch beyond its arguments. Unclassified instructions can even do IO.
-    touches: enum(u8) { unknown, registers, state, storage } = .unknown,
+    /// `declared_pure`: its author says that it touches nothing else. Whoever asks looks at the code first.
+    touches: enum(u8) { unknown, registers, state, storage, declared_pure } = .unknown,
     /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
     one: ?One = null,
+
+    /// One `.cfi_startproc` ... `.cfi_endproc` range within `code`, with encoded DWARF CFA bytes.
+    pub const Cfi = struct {
+        start: u32,
+        end: u32,
+        /// `.cfi_startproc simple`: omit the ABI's default CIE initial rules.
+        simple: bool = false,
+        /// DWARF CFA bytecode (code alignment factor 1, data alignment factor -8).
+        cfa: []const u8,
+    };
 
     /// Operands from the memory of the first parameter, and the result to that of the second one.
     pub const One = struct {
         code: Encoded,
         /// The operands are integers in general registers, not vectors.
         words: bool,
+        /// Two-input VEX instruction whose operand order (`vvvv`, `rm`) is reversed from `in[0]`, `in[1]`.
+        swapped: bool = false,
         in: [Encoded.most]Part,
         count: u8,
         out: Part,
@@ -525,6 +541,8 @@ pub const Function = struct {
     param_noalias_mask: u32 = 0,
     /// Applied after restoring the front-end product. Zero means no samples.
     profile_count: u64 = 0,
+    /// True when `attrs.cold` was inferred from zero out-of-line profile samples rather than source `#[cold]`.
+    profile_cold: bool = false,
     system_heap: SystemHeap = .unknown,
     name: []const u8,
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
@@ -684,10 +702,177 @@ pub const Function = struct {
 
 pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
+/// Whole-program virtual call world built from monomorphization, consumed by `ir/opt/devirt.zig`
+/// and cleared once inlining finishes so library records and native packs stay program-independent.
+pub const Devirt = struct {
+    pub const OpenReason = enum(u8) {
+        none,
+        library,
+        loaded_module,
+        open_crate,
+        dynamic_loader,
+        linked_dylib,
+        foreign_edge,
+        no_principal,
+        method_where_clause,
+        unseen_target,
+        track_caller,
+        specialization,
+        too_many_targets,
+        absent,
+        signature_mismatch,
+    };
+
+    pub const Target = struct {
+        vtable_offset: u32,
+        span_offset: u32,
+        span_len: u32,
+        callee: FnId,
+        type_digest: u64,
+        impl_crate: u32,
+        crates_start: u32 = 0,
+        crates_len: u32 = 0,
+        refused: OpenReason = .none,
+    };
+
+    pub const Site = struct {
+        slot: u32,
+        slot_offset: u32,
+        open: OpenReason = .none,
+        closed: bool = false,
+        targets_start: u32 = 0,
+        targets_len: u32 = 0,
+        concrete_count: u32 = 0,
+        principal_digest: u64 = 0,
+        digest: u64 = 0,
+    };
+
+    pub const Visibility = struct {
+        crate_count: u32 = 0,
+        crate_words: u32 = 0,
+        sees_bits: []const u64 = &.{},
+        fn_crate: []const u32 = &.{},
+        fn_takes_world: []const bool = &.{},
+
+        pub fn sees(self: Visibility, caller_crate: u32, target_crate: u32) bool {
+            if (target_crate == NONE) return true;
+            if (caller_crate >= self.crate_count or target_crate >= self.crate_count) return false;
+            const row = @as(usize, caller_crate) * self.crate_words;
+            return (self.sees_bits[row + (target_crate / 64)] & (@as(u64, 1) << @intCast(target_crate % 64))) != 0;
+        }
+    };
+
+    world_digest: u64 = 0,
+    program_open: OpenReason = .none,
+    sites: []const Site = &.{},
+    targets: []const Target = &.{},
+    target_crates: []const u32 = &.{},
+    visibility: Visibility = .{},
+
+    pub fn deinit(self: *Devirt, a: Allocator) void {
+        if (self.sites.len != 0) a.free(self.sites);
+        if (self.targets.len != 0) a.free(self.targets);
+        if (self.target_crates.len != 0) a.free(self.target_crates);
+        if (self.visibility.sees_bits.len != 0) a.free(self.visibility.sees_bits);
+        if (self.visibility.fn_crate.len != 0) a.free(self.visibility.fn_crate);
+        if (self.visibility.fn_takes_world.len != 0) a.free(self.visibility.fn_takes_world);
+        self.* = .{};
+    }
+
+    pub fn clone(self: Devirt, a: Allocator) Allocator.Error!Devirt {
+        var out: Devirt = .{
+            .world_digest = self.world_digest,
+            .program_open = self.program_open,
+            .visibility = .{
+                .crate_count = self.visibility.crate_count,
+                .crate_words = self.visibility.crate_words,
+            },
+        };
+        errdefer out.deinit(a);
+        if (self.sites.len != 0) out.sites = try a.dupe(Site, self.sites);
+        if (self.targets.len != 0) out.targets = try a.dupe(Target, self.targets);
+        if (self.target_crates.len != 0) out.target_crates = try a.dupe(u32, self.target_crates);
+        if (self.visibility.sees_bits.len != 0) {
+            out.visibility.sees_bits = try a.dupe(u64, self.visibility.sees_bits);
+        }
+        if (self.visibility.fn_crate.len != 0) {
+            out.visibility.fn_crate = try a.dupe(u32, self.visibility.fn_crate);
+        }
+        if (self.visibility.fn_takes_world.len != 0) {
+            out.visibility.fn_takes_world = try a.dupe(bool, self.visibility.fn_takes_world);
+        }
+        return out;
+    }
+
+    /// Returns whether `caller_crate` can see `target`'s impl crate and all nominal type crates.
+    pub fn targetVisible(self: *const Devirt, caller_crate: u32, target: Target) bool {
+        if (self.visibility.crate_count == 0 or caller_crate == NONE) return true;
+        if (!self.visibility.sees(caller_crate, target.impl_crate)) return false;
+        const extra = self.target_crates[target.crates_start..][0..target.crates_len];
+        for (extra) |c| {
+            if (!self.visibility.sees(caller_crate, c)) return false;
+        }
+        return true;
+    }
+
+    /// Rejects two worlds that claim the same `world_digest` while carrying different site rows.
+    pub fn checkConsistent(a: *const Devirt, b: *const Devirt) error{ConflictingDevirtWorld}!void {
+        if (a.world_digest == 0 or a.world_digest != b.world_digest) return;
+        if (a.sites.len != b.sites.len) return error.ConflictingDevirtWorld;
+        for (a.sites, b.sites) |sa, sb| {
+            if (sa.digest != sb.digest or sa.principal_digest != sb.principal_digest) {
+                return error.ConflictingDevirtWorld;
+            }
+        }
+    }
+
+    /// Removes per-site `load32.aux` tags once devirtualization rounds have finished.
+    pub fn clearTags(module: *Module) void {
+        if (module.devirt.sites.len == 0) return;
+        for (module.functions.items) |*f| {
+            if (f.absent()) continue;
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, *aux| {
+                if (op == .load32 and aux.* != NONE) aux.* = NONE;
+            }
+        }
+    }
+
+    /// Removes per-site `load32.aux` tags without mutating functions whose instruction columns
+    /// are still shared with `borrowed_from` (or clones any tagged function when `borrowed_from == null`).
+    pub fn clearTagsCow(
+        allocator: Allocator,
+        module: *Module,
+        borrowed_from: ?*const Module,
+    ) Allocator.Error!void {
+        if (module.devirt.sites.len == 0) return;
+        for (module.functions.items, 0..) |*f, idx| {
+            if (f.absent()) continue;
+            var has_tag = false;
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+                if (op == .load32 and aux != NONE) {
+                    has_tag = true;
+                    break;
+                }
+            }
+            if (!has_tag) continue;
+            const shared = if (borrowed_from) |src|
+                idx < src.functions.items.len and
+                    f.insts.items(.aux).ptr == src.functions.items[idx].insts.items(.aux).ptr
+            else
+                true;
+            if (shared) f.* = try f.clone(allocator);
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, *aux| {
+                if (op == .load32 and aux.* != NONE) aux.* = NONE;
+            }
+        }
+    }
+};
+
 /// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
 /// A name that has a `!` itself is spelled `!name`.
+/// A leading `\x01` marks a verbatim linker symbol name (suppressing target prefixing such as Mach-O's `_`).
 /// `?` at the end marks one that may be absent: its address is then zero.
-/// Both are part of the spelling so that interning, cache keys and images cannot lose it.
+/// All three are part of the spelling so that interning, cache keys and images cannot lose them.
 pub const Import = struct {
     /// Reserved import source. A source library name cannot contain a slash.
     pub const host_path = "/@host";
@@ -700,13 +885,28 @@ pub const Import = struct {
     name: []const u8,
     weak: bool = false,
 
-    pub fn parse(symbol: []const u8) error{InvalidSymbol}!Import {
-        const text = mem.cutSuffix(u8, symbol, "?") orelse symbol;
+    /// The verbatim linker symbol name after a leading `\x01` prefix, or null for a normal C name.
+    pub fn literal(i: Import) ?[]const u8 {
+        return mem.cutPrefix(u8, i.name, "\x01");
+    }
+
+    /// The linker symbol name on targets without a leading C underscore prefix (ELF, PE/COFF, Wasm).
+    pub fn symbol(i: Import) []const u8 {
+        return i.literal() orelse i.name;
+    }
+
+    pub fn parse(raw: []const u8) error{InvalidSymbol}!Import {
+        const text = mem.cutSuffix(u8, raw, "?") orelse raw;
         if (text.len == 0 or mem.findScalar(u8, text, 0) != null) return error.InvalidSymbol;
-        const weak = text.len != symbol.len;
-        const at = mem.findScalar(u8, text, '!') orelse return .{ .name = text, .weak = weak };
-        if (at + 1 == text.len) return error.InvalidSymbol;
-        return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
+        const weak = text.len != raw.len;
+        const library: ?[]const u8, const name: []const u8 = if (mem.findScalar(u8, text, '!')) |at| blk: {
+            if (at + 1 == text.len) return error.InvalidSymbol;
+            break :blk .{ if (at == 0) null else text[0..at], text[at + 1 ..] };
+        } else .{ null, text };
+        const body = mem.cutPrefix(u8, name, "\x01") orelse name;
+        if (body.len == 0) return error.InvalidSymbol;
+        for (body) |b| if (b < 0x20 or b == 0x7f) return error.InvalidSymbol;
+        return .{ .library = library, .name = name, .weak = weak };
     }
 
     /// A bare name stands for a library that nobody found. Code can call it, and no image can load it.
@@ -887,6 +1087,7 @@ pub const Module = struct {
     /// Bytes of an address in memory. A register holds a shorter one without a sign.
     word: u8 = 8,
     vtable_entries: ArrayListUnmanaged(VtableEntry) = .empty,
+    devirt: Devirt = .{},
     rodata: ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
     globals: ArrayListUnmanaged(u8) = .empty,
@@ -940,6 +1141,7 @@ pub const Module = struct {
         for (self.sections.items) |s| s.deinit(allocator);
         self.sections.deinit(allocator);
         self.vtable_entries.deinit(allocator);
+        self.devirt.deinit(allocator);
         self.extern_sym_map.deinit(allocator);
         for (self.extern_syms.items) |name| allocator.free(name);
         self.extern_syms.deinit(allocator);

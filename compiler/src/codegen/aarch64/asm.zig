@@ -74,6 +74,7 @@ pub fn register(s: []const u8) ?Reg {
     for (fixed) |f| if (eql(u8, s, f[0])) return f[1];
     if (s.len < 2) return null;
     const dot = mem.findScalar(u8, s, '.');
+    if (dot) |at| if (at < 2) return null;
     const digits = s[1 .. dot orelse s.len];
     if (digits.len == 0 or digits.len > 2 or (digits.len == 2 and digits[0] == '0')) return null;
     const n = fmt.parseInt(u5, digits, 10) catch return null;
@@ -338,6 +339,20 @@ pub const Target = struct {
     pub const comments: asmr.Comments = .{ .line = &.{"//"} };
     /// Darwin's assembler takes `;` as a comment and `%%` as the separator.
     pub const darwin_comments: asmr.Comments = .{ .line = &.{ "//", ";" }, .separator = "%%" };
+    pub const cfa_reg: u16 = 31; // sp
+    pub const cfa_offset: i64 = 0;
+    pub const has_negate_ra_state = true;
+
+    /// DWARF register number for a lower-case AArch64 register name.
+    pub fn dwarfRegister(raw: []const u8) ?u16 {
+        const r = register(raw) orelse return null;
+        return switch (r.kind) {
+            .gp => if (r.n == 31) null else r.n,
+            .sp => 31,
+            .fp, .whole => @as(u16, 64) + r.n,
+            else => null,
+        };
+    }
 
     /// The register and symbol of an `adrp` whose `add` comes next.
     page: ?struct { rd: u5, symbol: u32 } = null,
