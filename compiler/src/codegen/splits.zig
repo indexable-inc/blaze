@@ -101,7 +101,7 @@ pub fn For(comptime Ra: type) type {
             const plan = try out.create(Plan);
             plan.* = try Plan.initWithFp(out, f, mode, masks, fp_masks, &.{});
             const whole: Result = .{ .plan = plan };
-            if (mode != .native or !@import("../ir/opt.zig").passes.runs(.splits)) return whole;
+            if (!plan.placing.native or !@import("../ir/opt.zig").passes.runs(.splits)) return whole;
             var best_plan: *const Plan = plan;
             var best_map: []const Id = &.{};
             // Block-level splitting requires multiple blocks and an entry without predecessors.

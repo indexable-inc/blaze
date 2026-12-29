@@ -3886,10 +3886,11 @@ fn compileFunction(
     cpu: CpuFeatures,
     callee_clobbers: ?[]const u32,
     callee_fp_clobbers: ?[]const u16,
-    split_cold: bool,
+    opts: image.CompileOpts,
     result: *image.FunctionCode,
     trace: ?*@import("../ir/explain.zig").Trace,
 ) CodegenError!u32 {
+    assert(!opts.allow_nonleaf_r15 or !mode.isSfi());
     if (f.machine) |m| {
         if (mode.isSfi()) return error.UnsupportedOp;
         try result.bytes.appendSlice(a, m.code);
@@ -3954,7 +3955,8 @@ fn compileFunction(
         .strict = mode.isSfi(),
         .callee_clobbers = callee_clobbers,
         .callee_fp_clobbers = callee_fp_clobbers,
-        .split_cold = split_cold and !mode.isSfi(),
+        .split_cold = opts.split_cold and !mode.isSfi(),
+        .allow_nonleaf_r15 = opts.allow_nonleaf_r15 and !mode.isSfi(),
         .refs = &result.refs,
         .landings = &result.landings,
         .split_branches = &result.split_branches,
@@ -4055,9 +4057,19 @@ fn stackAddOffset(func: *const ssa.Function, v: ssa.ValueId) ?struct { base: ssa
     return .{ .base = pair[0], .disp = @intCast(k) };
 }
 
+const AllocMode = enum {
+    native,
+    native_r15,
+    sfi_x86_64_v1_strict,
+
+    pub inline fn isSfi(self: AllocMode) bool {
+        return self == .sfi_x86_64_v1_strict;
+    }
+};
+
 fn ArchConfig(comptime win: bool, comptime bmi2: bool) type {
     return struct {
-        pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+        pub const CodegenMode = AllocMode;
         pub const CodegenError = @import("x86_64.zig").CodegenError;
         pub const MAX_PARAMS = math.maxInt(u8);
         pub const row = ssa.convention.of(if (win) .win64 else .sysv);
@@ -4167,17 +4179,17 @@ fn ArchConfig(comptime win: bool, comptime bmi2: bool) type {
             return CALLER_REGS;
         }
 
-        // Indexed sandbox accesses read r15; frameless leaf functions also allocate rbp and r15.
+        // Indexed sandbox accesses read r15; non-SFI modules also allocate r15 in non-leaf functions.
         pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 5, 12, 13, 14, 15 };
         const CALLEE_REGS_NATIVE_NO_RBP: []const u5 = &.{ 3, 12, 13, 14, 15 };
         const CALLEE_REGS_NATIVE_NO_R15: []const u5 = &.{ 3, 5, 12, 13, 14 };
         const CALLEE_REGS_NATIVE_BASE: []const u5 = &.{ 3, 12, 13, 14 };
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
 
-        pub fn calleeRegs(func: *const ssa.Function, mode: @This().CodegenMode) []const u5 {
+        pub fn calleeRegs(func: *const ssa.Function, mode: AllocMode) []const u5 {
             if (mode.isSfi()) return CALLEE_REGS_SFI;
             const use_rbp = check.canUseRbp(func);
-            const use_r15 = check.canUseR15(func);
+            const use_r15 = check.canUseR15(func, mode == .native_r15);
             if (use_rbp and use_r15) return CALLEE_REGS_NATIVE;
             if (use_r15) return CALLEE_REGS_NATIVE_NO_RBP;
             if (use_rbp) return CALLEE_REGS_NATIVE_NO_R15;
@@ -4335,6 +4347,7 @@ const Lower = struct {
     refs: *ArrayListUnmanaged(Relocation),
     landings: *ArrayListUnmanaged(common.Landing),
     split_cold: bool = false,
+    allow_nonleaf_r15: bool = false,
     cold_split_offset: u32 = 0,
     split_branches: ?*ArrayListUnmanaged(image.SplitBranch) = null,
     loc: []const Loc = &.{},
@@ -4482,7 +4495,12 @@ const Lower = struct {
     fn allocate(c: *Lower, comptime Arch: type) !void {
         const ra = regalloc.For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
-        const kind: CodegenMode = if (c.strict) .sfi_x86_64_v1_strict else .native;
+        const kind: AllocMode = if (c.strict)
+            .sfi_x86_64_v1_strict
+        else if (c.allow_nonleaf_r15)
+            .native_r15
+        else
+            .native;
         const split = try @import("splits.zig").For(ra).runFp(c.tmp, c.f, kind, c.ipraMasks(), c.ipraFpMasks());
         if (split.map.len != 0) try c.follow(split.plan.func, split.map);
         allocation.* = try ra.settle(c.tmp, split.plan, kind);
@@ -5936,6 +5954,7 @@ const Lower = struct {
                     .frame = @intCast(lowering.frame),
                     .alignment = lowering.alignment,
                     .framed = lowering.has_fp,
+                    .allow_nonleaf_r15 = lowering.allow_nonleaf_r15,
                     .landings = lowering.landings.items,
                     .vectors = lowering.vec_regs,
                     .shrink_wrap = if (lowering.shrink_wrap) |sw| .{
@@ -19083,7 +19102,7 @@ test "x86 rematerializes global_addr, str_ptr, fn_ptr, and stack-field adds acro
             cap.landings.deinit(a);
             cap.split_branches.deinit(a);
         }
-        const frame_sz = try compileFunction(a, f, mode, .{}, null, null, false, &cap, null);
+        const frame_sz = try compileFunction(a, f, mode, .{}, null, null, .{}, &cap, null);
         const saved_fn = cap.save(frame_sz);
         try t.expect(saved_fn.rebind(f));
 
