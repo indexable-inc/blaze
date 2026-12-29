@@ -2,14 +2,18 @@
 //! user reads: past an arm of an `or`, a mask, a pair of shifts, the payload that comes with a tag.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const bit_count = @import("bit_count.zig");
 const facts = @import("facts.zig");
 const Plan = @import("rewrite.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
+const passes = @import("../passes.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const Op = ssa.Op;
 const Id = ssa.ValueId;
 const heap = std.heap;
-const full = std.math.maxInt(u64);
+const math = std.math;
+const full = math.maxInt(u64);
 
 /// A loop can want one more bit on each turn. After this many turns everything is wanted.
 const turns = 4;
@@ -20,6 +24,11 @@ pub const Wanted = struct {
     pub fn of(f: *const F, order: []const ssa.BlockId, scratch: A) A.Error!Wanted {
         const bits = try scratch.alloc(u64, f.insts.len);
         @memset(bits, 0);
+        propagate(f, order, bits);
+        return .{ .bits = bits };
+    }
+
+    fn propagate(f: *const F, order: []const ssa.BlockId, bits: []u64) void {
         for (0..turns) |_| {
             var changed = false;
             var at = order.len;
@@ -32,10 +41,9 @@ pub const Wanted = struct {
                     changed = mark(f, bits, i) or changed;
                 }
             }
-            if (!changed) return .{ .bits = bits };
+            if (!changed) return;
         }
         @memset(bits, full);
-        return .{ .bits = bits };
     }
 
     /// Adds what the instruction reads of each input.
@@ -74,7 +82,7 @@ pub const Wanted = struct {
                 const by: u6 = @truncate(constant(f, x.rhs) orelse return full);
                 return if (x.op == .shl) wanted >> by else wanted << by;
             },
-            .ror32 => return if (x.rhs == input) full else std.math.maxInt(u32),
+            .ror32 => return if (x.rhs == input) full else math.maxInt(u32),
             else => return full,
         }
     }
@@ -124,30 +132,108 @@ pub const Later = struct {
     }
 };
 
+fn multiByte(w: u64) bool {
+    var seen: u8 = 0;
+    var v = w;
+    while (v != 0) : (v >>= 8) {
+        if (v & 0xff != 0) {
+            seen += 1;
+            if (seen > 1) return true;
+        }
+    }
+    return false;
+}
+
+fn protectSwap(
+    protected: *?Bitset,
+    wanted_bits: []u64,
+    grew: *bool,
+    scratch: A,
+    n: usize,
+    matched: bit_count.SwapMatch,
+    word_mask: u64,
+) A.Error!void {
+    if (protected.* == null) protected.* = try Bitset.init(scratch, n);
+    for (matched.nodes) |id| protected.*.?.set(id);
+    if (matched.src < wanted_bits.len) {
+        const more = wanted_bits[matched.src] | word_mask;
+        if (more != wanted_bits[matched.src]) {
+            wanted_bits[matched.src] = more;
+            grew.* = true;
+        }
+    }
+}
+
+/// Marks internal nodes of live 32/64-bit byte- and bit-reversal networks so demanded-bits
+/// rewrites do not split their shared source across even/odd lanes and defeat hardware selection
+/// or wide-load gathering. Demands the full word of each protected source so partial masks on the
+/// swap output cannot zero out lanes of the source and fold away upper swap stages.
+fn protectedSwaps(f: *const F, wanted_bits: []u64, order: []const ssa.BlockId, scratch: A) A.Error!?Bitset {
+    const ops = f.insts.items(.op);
+    if (std.mem.findScalar(Op, ops, .bit_or) == null) return null;
+    const p = bit_count.init(f);
+    const byte_order = passes.runs(.byte_order);
+    var protected: ?Bitset = null;
+    var grew = false;
+    var buf: [64]u32 = undefined;
+    for (ops, 0..) |op, idx| {
+        if (op != .bit_or and op != .bit_and) continue;
+        const w = wanted_bits[idx];
+        if (w == 0) continue;
+        const i: u32 = @intCast(idx);
+        if (@popCount(w) > 1) {
+            if (p.collectSwap(i, u64, 32, 1, &buf)) |m| {
+                try protectSwap(&protected, wanted_bits, &grew, scratch, ops.len, m, full);
+            } else if (byte_order and multiByte(w)) {
+                if (p.collectSwap(i, u64, 32, 8, &buf)) |m| {
+                    try protectSwap(&protected, wanted_bits, &grew, scratch, ops.len, m, full);
+                }
+            }
+        }
+        const w32 = w & math.maxInt(u32);
+        if (@popCount(w32) > 1) {
+            if (p.collectSwap(i, u32, 16, 1, &buf)) |m| {
+                try protectSwap(&protected, wanted_bits, &grew, scratch, ops.len, m, math.maxInt(u32));
+            } else if (byte_order and multiByte(w32)) {
+                if (p.collectSwap(i, u32, 16, 8, &buf)) |m| {
+                    try protectSwap(&protected, wanted_bits, &grew, scratch, ops.len, m, math.maxInt(u32));
+                }
+            }
+        }
+    }
+    if (grew) Wanted.propagate(f, order, wanted_bits);
+    return protected;
+}
+
 /// Takes inputs from further back, in place.
 pub fn reread(f: *F, settled: []const facts.Range, order: []const ssa.BlockId, later: *Later, scratch: A) A.Error!bool {
-    const wanted = try Wanted.of(f, order, scratch);
-    defer scratch.free(wanted.bits);
+    const bits = try scratch.alloc(u64, f.insts.len);
+    defer scratch.free(bits);
+    @memset(bits, 0);
+    Wanted.propagate(f, order, bits);
+    var protected = try protectedSwaps(f, bits, order, scratch);
+    defer if (protected) |*p| p.deinit(scratch);
     var changed = false;
     for (order) |b| {
         const info = f.blocks.items[b];
         for (info.inst_start + 1..info.inst_end) |i| {
             const x = f.insts.get(i);
-            if (x.op != .phi and x.ty != .u64 or wanted.bits[i] == 0) continue;
+            if (x.op != .phi and x.ty != .u64 or bits[i] == 0) continue;
+            if (protected) |p| if (p.get(i)) continue;
             var inputs = f.operands(i);
             while (inputs.next()) |input| {
                 if (!word(f, input.value) or f.insts.items(.op)[input.value] == .const_u64) continue;
-                const bits = Wanted.reads(f, x, input.value, wanted.bits[i]);
-                if (x.op == .phi and clear(settled, input.value, bits)) {
+                const need = Wanted.reads(f, x, input.value, bits[i]);
+                if (x.op == .phi and clear(settled, input.value, need)) {
                     try later.zeroed.append(scratch, .{ .user = i, .input = input });
                     continue;
                 }
-                const v = back(f, settled, input.value, bits);
+                const v = back(f, settled, protected, input.value, need);
                 if (v == input.value) continue;
                 input.set(f, i, v);
                 changed = true;
             }
-            if (oneShift(f, f.insts.get(i), wanted.bits[i])) |one| {
+            if (oneShift(f, f.insts.get(i), bits[i])) |one| {
                 try later.shifts.append(scratch, .{ .at = i, .x = one });
             }
         }
@@ -182,11 +268,12 @@ fn clear(settled: []const facts.Range, id: Id, bits: u64) bool {
 }
 
 /// The value furthest back that has the same `bits` as `id`.
-fn back(f: *const F, settled: []const facts.Range, id: Id, bits: u64) Id {
+fn back(f: *const F, settled: []const facts.Range, protected: ?Bitset, id: Id, bits: u64) Id {
     var best = id;
     var v = id;
     // Each step goes to an earlier definition. A longer chain gets the next round.
     for (0..8) |_| {
+        if (protected) |p| if (p.get(v)) return best;
         const x = f.insts.get(v);
         // The word that a copy speaks of is the same one. Without a step behind it, the reader would only lose what the
         // copy says.
@@ -352,5 +439,123 @@ test "a field of a word that was just packed is the field itself" {
             try t.expectEqual(w, try (try m.run(&f, &.{.{ .word = input }})).bits());
         }
         for (f.insts.items(.op)) |op| try t.expect(op != .bit_or);
+    }
+}
+
+test "wanted preserves multi-byte swap_bytes over byte-gathered words while collapsing single-byte extracts" {
+    const t = std.testing;
+    const bytes = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    inline for (.{ u32, u64 }) |Word| {
+        for ([_]u64{ math.maxInt(Word), 0x00ff_ffff, 0xff }) |final_mask| {
+            errdefer std.debug.print("failed Word={s} final_mask=0x{x}\n", .{ @typeName(Word), final_mask });
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var b = try ssa.SsaBuilder.init(a, "be_swap", &.{.ptr}, .u64);
+            b.switchToBlock(try b.createBlock());
+            const p = try b.param(0);
+            const n_bytes: usize = @sizeOf(Word);
+            var w = try b.load8(p, 0);
+            for (1..n_bytes) |k| {
+                const byte = try b.load8(p, @intCast(k));
+                w = try b.bitOr(w, try b.shl(byte, try b.constU64(k * 8)));
+            }
+            var v = w;
+            var by: u64 = 8;
+            while (by < @bitSizeOf(Word)) : (by *= 2) {
+                const m = try b.constU64(math.maxInt(Word) & @as(u64, switch (by) {
+                    8 => 0x00ff_00ff_00ff_00ff,
+                    16 => 0x0000_ffff_0000_ffff,
+                    else => 0xffff_ffff,
+                }));
+                const k = try b.constU64(by);
+                v = try b.bitOr(try b.bitAnd(try b.lsr(v, k), m), try b.shl(try b.bitAnd(v, m), k));
+            }
+            const out = if (final_mask == math.maxInt(Word)) v else try b.bitAnd(v, try b.constU64(final_mask));
+            try b.ret(out);
+            var f = try b.finish();
+            var orig = try f.clone(a);
+            _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+            try ssa.validateFunc(a, &f, null);
+            const module: ssa.Module = .{};
+            var interp0 = ssa.Interp.init(a, &module, .{});
+            var interp1 = ssa.Interp.init(a, &module, .{});
+            const s0 = try interp0.allocate(16, 8);
+            const s1 = try interp1.allocate(16, 8);
+            for (bytes, 0..) |byte, k| {
+                try interp0.store(.{ .slot = s0 }, @intCast(k), 1, .{ .word = byte });
+                try interp1.store(.{ .slot = s1 }, @intCast(k), 1, .{ .word = byte });
+            }
+            const want = try (try interp0.run(&orig, &.{.{ .slot = s0 }})).bits();
+            const got = try (try interp1.run(&f, &.{.{ .slot = s1 }})).bits();
+            try t.expectEqual(want, got);
+            const ret_val = f.insts.items(.lhs)[f.insts.len - 1];
+            const swap_root = if (final_mask == math.maxInt(Word))
+                ret_val
+            else if (f.insts.items(.op)[ret_val] == .bit_and)
+                f.insts.items(.lhs)[ret_val]
+            else
+                ret_val;
+            if (final_mask == 0xff) {
+                // Single-byte extract must collapse directly to the last byte load without any swap network.
+                try t.expectEqual(@as(?u32, null), bit_count.init(&f).reverseBytes(swap_root, Word));
+                try t.expectEqual(.load8, f.insts.items(.op)[ret_val]);
+            } else {
+                try t.expect(bit_count.init(&f).reverseBytes(swap_root, Word) != null);
+            }
+        }
+    }
+}
+
+test "wanted preserves multi-bit reverseBits while collapsing single-bit extracts" {
+    const t = std.testing;
+    for ([_]u64{ math.maxInt(u32), 1 }) |final_mask| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "rbit32", &.{.ptr}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        var w = try b.load8(p, 0);
+        for (1..4) |k| {
+            w = try b.bitOr(w, try b.shl(try b.load8(p, @intCast(k)), try b.constU64(k * 8)));
+        }
+        var v = w;
+        for ([_]struct { s: u64, m: u64 }{
+            .{ .s = 1, .m = 0x5555_5555 },
+            .{ .s = 2, .m = 0x3333_3333 },
+            .{ .s = 4, .m = 0x0f0f_0f0f },
+            .{ .s = 8, .m = 0x00ff_00ff },
+            .{ .s = 16, .m = 0x0000_ffff },
+        }) |st| {
+            const m = try b.constU64(st.m);
+            const k = try b.constU64(st.s);
+            v = try b.bitOr(try b.bitAnd(try b.lsr(v, k), m), try b.shl(try b.bitAnd(v, m), k));
+        }
+        const out = if (final_mask == math.maxInt(u32)) v else try b.bitAnd(v, try b.constU64(final_mask));
+        try b.ret(out);
+        var f = try b.finish();
+        var orig = try f.clone(a);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const module: ssa.Module = .{};
+        var interp0 = ssa.Interp.init(a, &module, .{});
+        var interp1 = ssa.Interp.init(a, &module, .{});
+        const s0 = try interp0.allocate(16, 8);
+        const s1 = try interp1.allocate(16, 8);
+        for ([_]u8{ 0x12, 0x34, 0x56, 0x89 }, 0..) |byte, k| {
+            try interp0.store(.{ .slot = s0 }, @intCast(k), 1, .{ .word = byte });
+            try interp1.store(.{ .slot = s1 }, @intCast(k), 1, .{ .word = byte });
+        }
+        try t.expectEqual(
+            try (try interp0.run(&orig, &.{.{ .slot = s0 }})).bits(),
+            try (try interp1.run(&f, &.{.{ .slot = s1 }})).bits(),
+        );
+        const ret_val = f.insts.items(.lhs)[f.insts.len - 1];
+        if (final_mask == 1) {
+            try t.expectEqual(@as(?u32, null), bit_count.init(&f).reverseBits(ret_val, u32));
+        } else {
+            try t.expect(bit_count.init(&f).reverseBits(ret_val, u32) != null);
+        }
     }
 }

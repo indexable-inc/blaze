@@ -396,28 +396,82 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     try testing.expectEqual(0, try run(a, &f, arena.allocator()));
 }
 
-/// Nothing is computed there, or only what the choice computes on its way: `x + 1`, `0 - x` and `~x` (csinc, csneg,
-/// csinv). A way that computes more stays a way: both would be paid for, and what the branch says of its values, such
-/// as that a pointer is not null, would be lost to every later pass.
-fn idle(f: *const ssa.Function, blk: ssa.BlockInfo) bool {
+pub const DiamondMode = enum {
+    /// Only zero-extra-work arms (constants, copies, and at most one `csinc`/`csneg`/`csinv`).
+    idle_only,
+    /// Also allow small pure total single-cycle integer ALU arms to flatten into `select`s.
+    cheap_alu,
+};
+
+const ArmCost = struct {
+    alu: u8 = 0,
+    idle: bool = true,
+};
+
+const max_arm_alu: u8 = 2;
+const max_diamond_alu: u8 = 4;
+const max_idle_phis: usize = 8;
+const max_alu_phis: usize = 2;
+
+/// Classifies an if-conversion arm. Returns `null` if the block contains any memory, call,
+/// division, multiply, float, vector, trapping, borrow, or excess ALU instruction.
+fn armCost(f: *const ssa.Function, blk: ssa.BlockInfo) ?ArmCost {
+    std.debug.assert(blk.inst_end >= blk.inst_start + 2);
     const ops = f.insts.items(.op);
-    var free: u8 = 1;
-    for (blk.inst_start + 1..blk.inst_end - 1) |i| switch (ops[i]) {
-        .const_u64, .copy, .nop => {},
-        .add, .sub, .bit_xor => |op| {
-            const x = f.insts.get(i);
-            const at = if (op == .sub) x.lhs else x.rhs;
-            const word: u64 = switch (op) {
-                .add => 1,
-                .sub => 0,
-                else => math.maxInt(u64),
-            };
-            if (free == 0 or x.ty != .u64 or ops[at] != .const_u64 or f.insts.get(at).constVal() != word) return false;
-            free -= 1;
-        },
-        else => return false,
-    };
-    return true;
+    var cs_free: u8 = 1;
+    var cost: ArmCost = .{};
+    for (blk.inst_start + 1..blk.inst_end - 1) |i| {
+        const x = f.insts.get(i);
+        switch (x.op) {
+            .const_u64, .nop => {},
+            .copy => if (ssa.Borrow.decode(x) != null) return null,
+            .add, .sub, .bit_xor => |op| {
+                const at = if (op == .sub) x.lhs else x.rhs;
+                const word: u64 = switch (op) {
+                    .add => 1,
+                    .sub => 0,
+                    else => math.maxInt(u64),
+                };
+                const is_cs = cs_free != 0 and
+                    x.ty == .u64 and
+                    at < ops.len and
+                    ops[at] == .const_u64 and
+                    f.insts.get(at).constVal() == word;
+                if (is_cs) {
+                    cs_free -= 1;
+                } else {
+                    if (!x.ty.isInt()) return null;
+                    cost.idle = false;
+                }
+                cost.alu += 1;
+                if (!cost.idle and cost.alu > max_arm_alu) return null;
+            },
+            .bit_and,
+            .bit_or,
+            .shl,
+            .lsr,
+            .asr,
+            .ror,
+            .ror32,
+            .cmp_eq,
+            .cmp_ne,
+            .cmp_lt,
+            .cmp_le,
+            .cmp_ult,
+            .cmp_ule,
+            .select,
+            .adds_c,
+            .subs_b,
+            => {
+                if (!x.ty.isInt()) return null;
+                cost.idle = false;
+                cost.alu += 1;
+                if (cost.alu > max_arm_alu) return null;
+            },
+            else => return null,
+        }
+    }
+    return cost;
 }
 
 /// The arm runs whichever way the branch goes from now on.
@@ -425,7 +479,7 @@ fn always(f: *ssa.Function, arm: ssa.BlockInfo) void {
     for (arm.inst_start + 1..arm.inst_end - 1) |i| ssa.unsay(f, @intCast(i));
 }
 
-fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
+fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32, max_phis: usize) bool {
     const blk = f.blocks.items[join];
     var id = blk.inst_start + 1;
     var count: usize = 0;
@@ -440,7 +494,7 @@ fn canConvertPhis(f: *const ssa.Function, join: u32, p1: u32, p2: u32) bool {
             if (toldApart(f, args[k].value, args[1 - k].value) and !asked(f, join, id)) return false;
         }
         count += 1;
-        if (count > 8) return false;
+        if (count > max_phis) return false;
     }
     return true;
 }
@@ -545,9 +599,86 @@ fn answer(f: *ssa.Function, first: Id, last: Id, id: Id, cond: Id, some: bool) v
     }
 }
 
-/// Two ways that compute nothing and meet again (`bi -> L, R -> join`, or `bi -> arm -> join` and `bi -> join`) become
-/// choices between two values. No instruction gets another number.
+const DiamondMatch = union(enum) {
+    diamond: struct { left: u32, right: u32, join: u32 },
+    triangle: struct { arm: u32, join: u32, arm_true: bool },
+};
+
+fn matchDiamondAt(f: *const ssa.Function, bi: u32, mode: DiamondMode) ?DiamondMatch {
+    const blocks = f.blocks.items;
+    const block = blocks[bi];
+    const br = f.insts.get(block.inst_end - 1);
+    if (br.op != .branch or br.rhs == br.aux or br.rhs == 0 or br.aux == 0) return null;
+    const left_id = br.rhs;
+    const right_id = br.aux;
+    if (left_id == bi or right_id == bi) return null;
+    const left = blocks[left_id];
+    const right = blocks[right_id];
+
+    // Case 1: Diamond (bi -> left_id, right_id -> join).
+    if (left.preds_len == 1 and
+        right.preds_len == 1 and
+        f.predsOf(left_id)[0] == bi and
+        f.predsOf(right_id)[0] == bi)
+    {
+        const lx = f.insts.get(left.inst_end - 1);
+        const rx = f.insts.get(right.inst_end - 1);
+        if (lx.op == .jump and rx.op == .jump and lx.aux == rx.aux and lx.aux != 0) {
+            const join = lx.aux;
+            if (join != bi and join != left_id and join != right_id and blocks[join].preds_len == 2) {
+                const lc = armCost(f, left);
+                const rc = armCost(f, right);
+                if (lc != null and rc != null) {
+                    const both_idle = lc.?.idle and rc.?.idle;
+                    const fits = both_idle or (mode == .cheap_alu and
+                        lc.?.alu <= max_arm_alu and
+                        rc.?.alu <= max_arm_alu and
+                        lc.?.alu + rc.?.alu <= max_diamond_alu);
+                    const max_phis = if (both_idle) max_idle_phis else max_alu_phis;
+                    if (fits and canConvertPhis(f, join, left_id, right_id, max_phis)) {
+                        return .{ .diamond = .{ .left = left_id, .right = right_id, .join = join } };
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: Triangle (bi -> arm -> join and bi -> join).
+    for ([_]struct { arm: u32, join: u32, arm_true: bool }{
+        .{ .arm = left_id, .join = right_id, .arm_true = true },
+        .{ .arm = right_id, .join = left_id, .arm_true = false },
+    }) |tri| {
+        const arm_blk = blocks[tri.arm];
+        if (arm_blk.preds_len != 1 or f.predsOf(tri.arm)[0] != bi) continue;
+        const ax = f.insts.get(arm_blk.inst_end - 1);
+        if (ax.op != .jump or ax.aux != tri.join) continue;
+        if (blocks[tri.join].preds_len != 2) continue;
+        const ac = armCost(f, arm_blk) orelse continue;
+        if (!ac.idle and (mode != .cheap_alu or ac.alu > max_arm_alu)) continue;
+        const max_phis = if (ac.idle) max_idle_phis else max_alu_phis;
+        if (!canConvertPhis(f, tri.join, tri.arm, bi, max_phis)) continue;
+        return .{ .triangle = .{ .arm = tri.arm, .join = tri.join, .arm_true = tri.arm_true } };
+    }
+    return null;
+}
+
+/// Fast read-only probe for whether `selectDiamondsWith(a, f, .cheap_alu)` has any candidate in `f`.
+pub fn hasCheapDiamond(f: *const ssa.Function) bool {
+    if (f.blocks.items.len < 3) return false;
+    for (0..f.blocks.items.len) |bi_usize| {
+        if (matchDiamondAt(f, @intCast(bi_usize), .cheap_alu) != null) return true;
+    }
+    return false;
+}
+
+/// Two ways that compute nothing or bounded cheap pure integer ALU and meet again
+/// (`bi -> L, R -> join`, or `bi -> arm -> join` and `bi -> join`) become choices between two values.
+/// No instruction gets another number.
 pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
+    return selectDiamondsWith(a, f, .cheap_alu);
+}
+
+pub fn selectDiamondsWith(a: A, f: *ssa.Function, mode: DiamondMode) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 3) return false;
     var touched = try @import("../../fast/bitset.zig").Bitset.init(a, blocks.len);
@@ -556,70 +687,38 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
     for (blocks, 0..) |block, bi_usize| {
         const bi: u32 = @intCast(bi_usize);
         if (touched.get(bi)) continue;
+        const found = matchDiamondAt(f, bi, mode) orelse continue;
         const end = block.inst_end - 1;
         const br = f.insts.get(end);
-        if (br.op != .branch or br.rhs == br.aux or br.rhs == 0 or br.aux == 0) continue;
-        const left_id = br.rhs;
-        const right_id = br.aux;
-        if (left_id == bi or right_id == bi or touched.get(left_id) or touched.get(right_id)) continue;
-        const left = blocks[left_id];
-        const right = blocks[right_id];
-
-        // Case 1: Diamond (bi -> left_id, right_id -> join).
-        if (left.preds_len == 1 and
-            right.preds_len == 1 and
-            f.predsOf(left_id)[0] == bi and
-            f.predsOf(right_id)[0] == bi)
-        {
-            const lx = f.insts.get(left.inst_end - 1);
-            const rx = f.insts.get(right.inst_end - 1);
-            if (lx.op == .jump and rx.op == .jump and lx.aux == rx.aux and lx.aux != 0) {
-                const join = lx.aux;
-                if (join != bi and
-                    join != left_id and
-                    join != right_id and
-                    !touched.get(join) and
-                    blocks[join].preds_len == 2)
-                {
-                    if (idle(f, left) and idle(f, right) and canConvertPhis(f, join, left_id, right_id)) {
-                        rewriteJoinPhis(f, join, br.lhs, left_id, right_id);
-                        always(f, left);
-                        always(f, right);
-                        f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = left_id });
-                        f.insts.set(left.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = right_id });
-                        touched.set(bi);
-                        touched.set(left_id);
-                        touched.set(right_id);
-                        touched.set(join);
-                        changed = true;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // Case 2: Triangle (bi -> arm -> join and bi -> join).
-        for ([_]struct { arm: u32, join: u32, arm_true: bool }{
-            .{ .arm = left_id, .join = right_id, .arm_true = true },
-            .{ .arm = right_id, .join = left_id, .arm_true = false },
-        }) |tri| {
-            const arm_blk = blocks[tri.arm];
-            if (arm_blk.preds_len != 1 or f.predsOf(tri.arm)[0] != bi) continue;
-            const ax = f.insts.get(arm_blk.inst_end - 1);
-            if (ax.op != .jump or ax.aux != tri.join) continue;
-            if (blocks[tri.join].preds_len != 2) continue;
-            if (!idle(f, arm_blk)) continue;
-            if (!canConvertPhis(f, tri.join, tri.arm, bi)) continue;
-            const true_pred = if (tri.arm_true) tri.arm else bi;
-            const false_pred = if (tri.arm_true) bi else tri.arm;
-            rewriteJoinPhis(f, tri.join, br.lhs, true_pred, false_pred);
-            always(f, arm_blk);
-            f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = tri.arm });
-            touched.set(bi);
-            touched.set(tri.arm);
-            touched.set(tri.join);
-            changed = true;
-            break;
+        switch (found) {
+            .diamond => |d| {
+                if (touched.get(d.left) or touched.get(d.right) or touched.get(d.join)) continue;
+                const left = blocks[d.left];
+                const right = blocks[d.right];
+                rewriteJoinPhis(f, d.join, br.lhs, d.left, d.right);
+                always(f, left);
+                always(f, right);
+                f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = d.left });
+                f.insts.set(left.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = d.right });
+                touched.set(bi);
+                touched.set(d.left);
+                touched.set(d.right);
+                touched.set(d.join);
+                changed = true;
+            },
+            .triangle => |tri| {
+                if (touched.get(tri.arm) or touched.get(tri.join)) continue;
+                const arm_blk = blocks[tri.arm];
+                const true_pred = if (tri.arm_true) tri.arm else bi;
+                const false_pred = if (tri.arm_true) bi else tri.arm;
+                rewriteJoinPhis(f, tri.join, br.lhs, true_pred, false_pred);
+                always(f, arm_blk);
+                f.insts.set(end, .{ .op = .jump, .ty = .void, .aux = tri.arm });
+                touched.set(bi);
+                touched.set(tri.arm);
+                touched.set(tri.join);
+                changed = true;
+            },
         }
     }
     if (changed) try @import("cfg.zig").rebuildPreds(a, f);
@@ -734,6 +833,170 @@ test "an option of a reference that is only handed on stays two ways, and one th
         for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
         var f = try b.finish();
         try t.expectEqual(answers, try selectDiamonds(a, &f));
+        try ssa.validateFunc(a, &f, null);
+    }
+}
+
+test "fast_math selectDiamonds converts bounded pure ALU diamonds and triangles" {
+    const t = testing;
+    const a = t.allocator;
+    const inputs = [_][2]u64{ .{ 10, 0 }, .{ 10, 127 }, .{ 10, 128 }, .{ 10, 255 }, .{ 99, 0x1ff } };
+
+    // Diamond: left `acc + b`, right `acc + (b & 0x7f)` (3 total pure ALU ops, 1 phi).
+    {
+        var b = try ssa.SsaBuilder.init(a, "alu_diamond", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const acc = try b.param(0);
+        const val = try b.param(1);
+        try b.branch(try b.cmp(.cmp_ult, val, try b.constU64(128)), left, right);
+        b.switchToBlock(left);
+        try b.writeVar(0, left, try b.add(acc, val));
+        try b.jump(join);
+        b.switchToBlock(right);
+        const masked = try b.bitAnd(val, try b.constU64(0x7f));
+        try b.writeVar(0, right, try b.add(acc, masked));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        try t.expect(!try selectDiamondsWith(a, f, .idle_only));
+        try t.expect(try selectDiamondsWith(a, f, .cheap_alu));
+        _ = try @import("cfg.zig").simplify(a, f, a, null);
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .select));
+        for (inputs) |pair| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const args = [_]ssa.Interp.Value{ .{ .word = pair[0] }, .{ .word = pair[1] } };
+            try t.expectEqual(
+                try (try vm.call(orig_id, &args)).bits(),
+                try (try vm.call(opt_id, &args)).bits(),
+            );
+        }
+    }
+
+    // Triangle: arm `(b & 0x7f) + acc` (2 ALU ops), bypass `acc`.
+    {
+        var b = try ssa.SsaBuilder.init(a, "alu_triangle", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const arm = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const acc = try b.param(0);
+        const val = try b.param(1);
+        try b.writeVar(0, entry, acc);
+        try b.branch(try b.cmp(.cmp_ult, val, try b.constU64(128)), arm, join);
+        b.switchToBlock(arm);
+        const masked = try b.bitAnd(val, try b.constU64(0x7f));
+        try b.writeVar(0, arm, try b.add(acc, masked));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        try t.expect(!try selectDiamondsWith(a, f, .idle_only));
+        try t.expect(try selectDiamonds(a, f));
+        _ = try @import("cfg.zig").simplify(a, f, a, null);
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .select));
+        for (inputs) |pair| {
+            var vm = ssa.Interp.init(a, &m, .{});
+            const args = [_]ssa.Interp.Value{ .{ .word = pair[0] }, .{ .word = pair[1] } };
+            try t.expectEqual(
+                try (try vm.call(orig_id, &args)).bits(),
+                try (try vm.call(opt_id, &args)).bits(),
+            );
+        }
+    }
+}
+
+test "fast_math selectDiamonds rejects memory, div, mul, call, borrow, excess ALU, and excess phis" {
+    const t = testing;
+    const a = t.allocator;
+    const Case = enum { load, store, udiv, mul, call, three_alu, three_phis, borrow };
+    for (std.enums.values(Case)) |case| {
+        var b = try ssa.SsaBuilder.init(a, "reject_diamond", &.{ .u64, .u64, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const cond = try b.param(0);
+        const x = try b.param(1);
+        const ptr = try b.param(2);
+        const two = try b.constU64(2);
+        try b.branch(cond, left, right);
+        b.switchToBlock(left);
+        switch (case) {
+            .load => try b.writeVar(0, left, try b.load64(ptr, 0)),
+            .store => {
+                try b.store64(ptr, x, 0);
+                try b.writeVar(0, left, x);
+            },
+            .udiv => try b.writeVar(0, left, try b.udiv(x, two)),
+            .mul => try b.writeVar(0, left, try b.mul(x, two)),
+            .call => try b.writeVar(0, left, try b.call(0, .u64, &.{x})),
+            .three_alu => {
+                const s1 = try b.add(x, two);
+                const s2 = try b.bitXor(s1, two);
+                const s3 = try b.sub(s2, two);
+                try b.writeVar(0, left, s3);
+            },
+            .three_phis => {
+                try b.writeVar(0, left, try b.add(x, two));
+                try b.writeVar(1, left, x);
+                try b.writeVar(2, left, two);
+            },
+            .borrow => {
+                const c = try b.add(x, two);
+                try b.writeVar(0, left, c);
+            },
+        }
+        try b.jump(join);
+        b.switchToBlock(right);
+        try b.writeVar(0, right, x);
+        if (case == .three_phis) {
+            try b.writeVar(1, right, two);
+            try b.writeVar(2, right, x);
+        }
+        try b.jump(join);
+        b.switchToBlock(join);
+        var res = try b.readVar(0, join);
+        if (case == .three_phis) {
+            res = try b.add(res, try b.readVar(1, join));
+            res = try b.add(res, try b.readVar(2, join));
+        }
+        try b.ret(res);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        if (case == .borrow) {
+            const add_id = mem.findScalar(Op, f.insts.items(.op), .add).?;
+            f.insts.set(add_id, .{
+                .op = .copy,
+                .ty = .u64,
+                .lhs = f.insts.items(.lhs)[add_id],
+                .rhs = @bitCast(ssa.Borrow{ .input = 2, .alignment = 8, .bytes = 8 }),
+                .aux = 1,
+            });
+        }
+        errdefer std.debug.print("unexpected conversion for case={s}\n", .{@tagName(case)});
+        try t.expect(!try selectDiamonds(a, &f));
         try ssa.validateFunc(a, &f, null);
     }
 }

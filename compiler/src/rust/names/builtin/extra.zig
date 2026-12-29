@@ -260,7 +260,10 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
     if (kind == .From) {
         const method = lang(c, h, "from") orelse return error.MissingConversionMethod;
         if (c.column(method, .parent) != trait) return error.InvalidConversionMethod;
-        try out.print(a, "#[inline] fn {s}(__value:", .{c.text(c.column(method, .name))});
+        try out.print(a, "#[inline]{s} fn {s}(__value:", .{
+            @import("derive.zig").may_all,
+            c.text(c.column(method, .name)),
+        });
         const first = out.items.len;
         try input.emit(a, v, &out);
         copies[count] = .{ .start = first, .end = out.items.len };

@@ -13,6 +13,7 @@ const inlineActive = @import("inliner.zig").inlineActive;
 const heap = std.heap;
 const mem = std.mem;
 const effects = @import("effects.zig");
+const stack_coloring = @import("stack_coloring.zig");
 /// Specialized functions and at most one shared byte comparison.
 pub const max_clones = @import("specialize.zig").max_clones + 1;
 const choices = @import("choices.zig");
@@ -70,6 +71,20 @@ const Round = struct {
 
 const Goal = enum { dev, release, compact };
 
+/// Whether two function bodies have identical instructions, CFG blocks, preds, phis, and call args.
+fn sameBody(x: *const Function, y: *const Function) bool {
+    if (x.insts.len != y.insts.len) return false;
+    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| {
+        if (!mem.eql(@TypeOf(x.insts.items(field)[0]), x.insts.items(field), y.insts.items(field))) return false;
+    }
+    inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
+        if (!mem.eql(u8, mem.sliceAsBytes(@field(x, field).items), mem.sliceAsBytes(@field(y, field).items))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// One round over the functions that `modified` marks, each by itself.
 fn each(
     comptime goal: Goal,
@@ -84,6 +99,7 @@ fn each(
         callees: ssa.CalleeFacts,
         callee_counts: []const u64,
         output: ssa.jobs.Output,
+        work_arenas: []heap.ArenaAllocator,
         stats: []OptStats,
         failed: ssa.jobs.First(anyerror),
         round: Round,
@@ -101,12 +117,18 @@ fn each(
                 if (try kept.calls.take(kept.context, output, scratch.allocator(), i, f)) return;
             }
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
-            if (self.round.borrowed) f.* = try f.clone(output);
+            if (f.insts.len == 0 or f.blocks.items.len == 0) return;
+            // Isolate intermediate pass rebuilds in a per-lane arena so only the final function
+            // body enters the module arena.
+            const work = &self.work_arenas[lane];
+            defer _ = work.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            const work_a = work.allocator();
+            var copy = try f.clone(work_a);
             const level = if (goal == .dev) .dev else .release;
             self.stats[lane].merge(try pipeline.optimize(
                 level,
-                output,
-                f,
+                work_a,
+                &copy,
                 scratch,
                 self.callees,
                 .{
@@ -119,6 +141,23 @@ fn each(
                 },
                 trace,
             ));
+            if (!self.round.borrowed and sameBody(f, &copy)) {
+                const kept_insts = f.insts;
+                const kept_blocks = f.blocks;
+                const kept_preds = f.block_preds;
+                const kept_phis = f.phi_incomings;
+                const kept_args = f.call_args;
+                f.* = copy;
+                f.insts = kept_insts;
+                f.blocks = kept_blocks;
+                f.block_preds = kept_preds;
+                f.phi_incomings = kept_phis;
+                f.call_args = kept_args;
+            } else {
+                const fresh = try copy.clone(output);
+                if (!self.round.borrowed) f.deinit(output);
+                f.* = fresh;
+            }
         }
     };
     const order = try allocator.alloc(usize, module.functions.items.len);
@@ -135,11 +174,15 @@ fn each(
     }
     if (n == 0) return .{};
     const workers = if (n < ssa.jobs.team_min) null else team;
-    const stats = try allocator.alloc(OptStats, ssa.jobs.lanes(workers));
+    const lane_count = ssa.jobs.lanes(workers);
+    const stats = try allocator.alloc(OptStats, lane_count);
     defer allocator.free(stats);
     @memset(stats, .{});
     var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
+    const work_arenas = try arena.allocator().alloc(heap.ArenaAllocator, lane_count);
+    for (work_arenas) |*w| w.* = .init(heap.smp_allocator);
+    defer for (work_arenas) |*w| w.deinit();
     // Before any worker replaces a function.
     const callees: ssa.CalleeFacts = if (goal == .compact)
         &.{}
@@ -177,6 +220,7 @@ fn each(
         .callees = callees,
         .callee_counts = callee_counts,
         .output = .{ .child = allocator },
+        .work_arenas = work_arenas,
         .stats = stats,
         .failed = try .init(arena.allocator(), workers),
         .round = round,
@@ -206,13 +250,35 @@ pub fn finish(
 ) !void {
     _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, .{ .module = module }, trace);
     scratch.reset();
+    if (runs(.stack_coloring)) {
+        if (try stack_coloring.runFunc(allocator, func, module, &.{}, scratch.allocator())) {
+            if (trace) |t| try t.record(func, "stack_coloring");
+        }
+        scratch.reset();
+    }
 }
 
 /// Small code: one short round. The columns are borrowed.
 pub fn compactModule(allocator: Allocator, module: *Module, kept: ?Kept) !void {
     const lease = try ssa.jobs.lease(module.functions.items.len, 0);
     defer if (lease) |owned| owned.release();
-    _ = try each(.compact, allocator, module, null, if (lease) |owned| owned.pool else null, .{ .kept = kept });
+    const team = if (lease) |owned| owned.pool else null;
+    _ = try each(.compact, allocator, module, null, team, .{ .kept = kept });
+    if (runs(.stack_coloring)) {
+        var any_cand = false;
+        for (module.functions.items) |*f| {
+            if (stack_coloring.hasCandidates(f)) {
+                any_cand = true;
+                break;
+            }
+        }
+        if (any_cand) {
+            var arena = heap.ArenaAllocator.init(heap.smp_allocator);
+            defer arena.deinit();
+            const callees = try effects.infer(arena.allocator(), module);
+            _ = try stack_coloring.runModule(allocator, module, callees, true, team);
+        }
+    }
 }
 
 pub fn optimizeModule(allocator: Allocator, module: *Module) !OptStats {
@@ -310,6 +376,11 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         @memset(effects_dirty[before..module.functions.items.len], true);
     }
     // Inlining leaves most callees unreachable; drop them before post-inlining passes and final cleanup.
+    if (opts.borrowed) {
+        try ssa.Devirt.clearTagsCow(allocator, module, null);
+    } else {
+        ssa.Devirt.clearTags(module);
+    }
     try @import("reach.zig").run(allocator, module, .functions);
     std.debug.assert(module.functions.items.len <= changes.len);
     for (module.functions.items, 0..) |*f, i| {
@@ -413,13 +484,12 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
             ) != null;
             if (forgot or trusted or gathered or divides or pipeline.hasBorrows(f)) self.changes[i] = true;
-            if (self.vectors and
-                !self.changes[i] and
-                !self.short_copy_cand[i] and
+            const has_wide = self.vectors and
                 (@import("loop_lanes.zig").candidate(f) or
                     @import("loop_unroll.zig").candidate(f) or
-                    @import("slp.zig").candidate(f)))
-            {
+                    @import("slp.zig").candidate(f));
+            const has_diamond = runs(.diamonds) and @import("fast_math.zig").hasCheapDiamond(f);
+            if (!self.changes[i] and !self.short_copy_cand[i] and (has_wide or has_diamond)) {
                 self.changes[i] = true;
                 self.settled[i] = true;
             }
@@ -472,6 +542,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             .effects_cache = &effects_cache,
             .effects_dirty = effects_dirty,
         }));
+    }
+    if (pending == null and runs(.stack_coloring)) {
+        const callees = try effects_cache.refresh(module, effects_dirty, team);
+        _ = try stack_coloring.runModule(allocator, module, callees, opts.borrowed, team);
     }
     return total;
 }

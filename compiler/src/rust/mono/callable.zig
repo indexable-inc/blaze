@@ -112,7 +112,7 @@ pub fn frame(queue: anytype, t: T) anyerror!layouts.Frame {
     const list = ts.items(own.fields);
     const fields = try queue.a.alloc(T, list.len);
     for (list, fields) |part, *field| field.* = try queue.unrecorded(part.term(), ts.get(t).coroutine.args);
-    return .{ .fields = fields, .states = own.states };
+    return .{ .fields = fields, .states = own.states, .conflicts = own.conflicts };
 }
 
 /// Adds the body of `key` when it is one of these. A closure's own body comes with its owner's graph.

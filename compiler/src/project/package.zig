@@ -23,6 +23,8 @@ const ArrayList = std.ArrayList;
 const Io = std.Io;
 const fmt = std.fmt;
 const mem = std.mem;
+const assert = std.debug.assert;
+const heap = std.heap;
 
 pub const Options = struct {
     dir: S,
@@ -78,7 +80,7 @@ pub const Ready = struct {
         else
             try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return if (o.goal == .targets and o.bin != null) error.MissingTarget else error.NoTargets;
-        std.debug.assert(o.bin == null or o.goal == .targets);
+        assert(o.bin == null or o.goal == .targets);
         const requested = switch (o.goal) {
             .main => if (o.file != null)
                 try session.mainUnits(a, units, o.dir)
@@ -97,10 +99,8 @@ pub const Ready = struct {
             for (plan.needed, 0..) |yes, i| if (yes) try needed.append(a, i);
             break :blk needed.items;
         } else requested;
-        if (o.goal == .targets) {
-            // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
-            plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
-        }
+        // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
+        plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
         // A crate without its script's output is built, and `missingOutput` says so.
         plan.scoring = true;
         const planned = @max(1, now() - start);
@@ -269,7 +269,7 @@ pub fn startsBin(units: []const Unit, selected: []const usize, unit: Unit) bool 
 /// A library harness defines the library's items itself. Only a dependency edge
 /// should bring in its ordinary copy. Integration tests also start binaries.
 fn targetRoots(a: A, units: []const Unit, testing: bool, bin: ?S) ![]const usize {
-    std.debug.assert(units.len != 0);
+    assert(units.len != 0);
     const roots = try a.alloc(usize, units.len);
     if (bin) |name| {
         var n: usize = 0;
@@ -288,7 +288,7 @@ fn targetRoots(a: A, units: []const Unit, testing: bool, bin: ?S) ![]const usize
             }
         }
         if (n == 0) return error.MissingTarget;
-        std.debug.assert(n <= units.len);
+        assert(n <= units.len);
         return roots[0..n];
     }
     if (testing) {
@@ -310,7 +310,7 @@ test "rust.check test roots include only the libraries needed by harnesses and i
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -364,7 +364,7 @@ test "rust.check bin target filter selects only the named target and its depende
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -511,7 +511,12 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
             return error.FileNameIsNoCrateName;
         }
     }
-    const flags = try @import("../rust/package/cfg.zig").flags(o.target, .target);
+    var flags: ArrayList(S) = .empty;
+    for (try @import("../rust/package/cfg.zig").flags(o.target, .target)) |flag| {
+        if (o.profile.has(flag)) try flags.append(a, flag);
+    }
+    if (o.testing) try flags.append(a, "test");
+    assert(flags.items.len != 0);
     var features: []const S = &.{};
     if (o.features.len != 0) {
         const sorted = try a.dupe(S, o.features);
@@ -536,7 +541,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .root = try path.join(a, &.{ dir, file }),
         .edition = if (@import("../rust/paths.zig").isBlazeFile(file)) .blaze2027 else .rust2024,
         .features = features,
-        .cfgs = if (o.testing) try mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
+        .cfgs = flags.items,
         .env = &.{},
         .run_env = &.{},
         .dependencies = &.{},
@@ -545,6 +550,58 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .harness = o.testing,
         .triple = o.target,
     };
+}
+
+test "rust.package alone filters cfgs by profile and appends test" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "prog.rs", .data = "fn main() {}\n" });
+    const has = struct {
+        fn flag(list: []const S, want: S) bool {
+            for (list) |item| if (mem.eql(u8, item, want)) return true;
+            return false;
+        }
+    }.flag;
+    const cases = [_]struct {
+        profile: @FieldType(graph.Options, "profile"),
+        testing: bool,
+        overflow: bool,
+        debug: bool,
+        ub: bool,
+    }{
+        .{ .profile = .dev, .testing = false, .overflow = true, .debug = true, .ub = true },
+        .{ .profile = .optimized, .testing = false, .overflow = true, .debug = false, .ub = false },
+        .{ .profile = .release, .testing = false, .overflow = false, .debug = false, .ub = false },
+        .{ .profile = .dev, .testing = true, .overflow = true, .debug = true, .ub = true },
+        .{ .profile = .optimized, .testing = true, .overflow = true, .debug = false, .ub = false },
+        .{ .profile = .release, .testing = true, .overflow = false, .debug = false, .ub = false },
+    };
+    for (cases) |c| {
+        const unit = try alone(a, dir, "prog.rs", .{
+            .host = "x86_64-unknown-linux-gnu",
+            .target = "x86_64-unknown-linux-gnu",
+            .profile = c.profile,
+            .testing = c.testing,
+        });
+        try t.expectEqual(c.overflow, has(unit.cfgs, "overflow_checks"));
+        try t.expectEqual(c.debug, has(unit.cfgs, "debug_assertions"));
+        try t.expectEqual(c.ub, has(unit.cfgs, "ub_checks"));
+        try t.expectEqual(c.testing, has(unit.cfgs, "test"));
+        try t.expect(has(unit.cfgs, "unix"));
+    }
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    var opt_dev: Options = .{ .dir = dir, .file = "prog.rs", .backing = t.allocator, .goal = .targets };
+    opt_dev.graph.profile = .dev;
+    var opt_speed = opt_dev;
+    opt_speed.graph.profile = .optimized;
+    const ready_dev = try Ready.of(a, &cache, null, opt_dev);
+    const ready_speed = try Ready.of(a, &cache, null, opt_speed);
+    try t.expect(!mem.eql(u8, &ready_dev.keys[0], &ready_speed.keys[0]));
 }
 
 /// Called once the Cargo workspace root is known, before reading the first index row.
@@ -667,7 +724,7 @@ test "rust.check a source names files of its own workspace alone, and only a mem
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const links = @import("builtin").os.tag != .windows;
