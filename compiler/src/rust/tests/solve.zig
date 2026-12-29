@@ -19,14 +19,14 @@ fn say(comptime fmt: []const u8, args: anytype) void {
 }
 
 /// A table whose rows all run. `before` and `after` go around each source.
-const Table = struct {
+pub const Table = struct {
     rows: @import("programs.zig").Rows = .{},
     in: In = .{},
     before: []const u8 = "",
     after: []const u8 = "",
 
     /// `want` is the code or null, whether any code is there, or the error.
-    fn row(t: *Table, source: []const u8, want: anytype) void {
+    pub fn row(t: *Table, source: []const u8, want: anytype) void {
         const text = mem.concat(testing.allocator, u8, &.{ t.before, source, t.after }) catch @panic("OOM");
         defer testing.allocator.free(text);
         t.judge(source, text, want);
@@ -60,7 +60,7 @@ const Table = struct {
         }
     }
 
-    fn end(t: *Table) !void {
+    pub fn end(t: *Table) !void {
         return t.rows.end();
     }
 };
