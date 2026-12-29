@@ -88,7 +88,10 @@ pub const Splice = struct {
             // Only the body sees these, so `vis` is no more than the block around it, which can be a new one.
             s.taken.set(i);
             c.rows.set(d.index, r);
-            try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+            // One that did not move is recorded already, and two closures of an async one share a place.
+            if (!std.meta.eql(old.place, r.place)) {
+                try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+            }
             return d;
         }
         return null;
