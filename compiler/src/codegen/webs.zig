@@ -65,6 +65,7 @@ pub fn build(
     f: *const Function,
     alive: *const Alive,
     often: []const u32,
+    edge_often: []const [2]u32,
     alone: []const bool,
     given: []const Given,
     wishes: *ArrayListUnmanaged(Wish),
@@ -90,7 +91,7 @@ pub fn build(
                 try moves.append(a, .{
                     .value = v,
                     .other = inc.value,
-                    .often = often[inc.block],
+                    .often = ssa.frequency.edgeWeight(f, often, edge_often, inc.block, alive.home[i]),
                     .at = alive.home[i],
                     .other_at = inc.block,
                 });
@@ -174,11 +175,13 @@ test "a loop's counter is one web with its next value, unless the old one is rea
         const alone = try a.alloc(bool, f.insts.len);
         @memset(alone, false);
         var wishes: ArrayListUnmanaged(Wish) = .empty;
+        const prof = try ssa.frequency.profile(a, &f, u32, &.{}, ssa.frequency.marked);
         const webs = try build(
             a,
             &f,
             &alive,
-            try ssa.frequency.run(a, &f, u32, &.{}, ssa.frequency.marked),
+            prof.often,
+            prof.edge_often,
             alone,
             &.{},
             &wishes,
@@ -230,7 +233,7 @@ test "joining a value across 1000 sequential loops keeps scratch memory bounded"
     try b.ret(acc);
     const f = try b.finish();
     const alive = try Alive.init(ba, &f);
-    const often = try ssa.frequency.run(ba, &f, u32, &.{}, ssa.frequency.marked);
+    const prof = try ssa.frequency.profile(ba, &f, u32, &.{}, ssa.frequency.marked);
     const alone = try ba.alloc(bool, f.insts.len);
     @memset(alone, false);
 
@@ -239,7 +242,7 @@ test "joining a value across 1000 sequential loops keeps scratch memory bounded"
     defer scratch.deinit();
     const sa = scratch.allocator();
     var wishes: ArrayListUnmanaged(Wish) = .empty;
-    const webs = try build(sa, &f, &alive, often, alone, &.{}, &wishes);
+    const webs = try build(sa, &f, &alive, prof.often, prof.edge_often, alone, &.{}, &wishes);
 
     // Every member of the main coalesced web must match the union of its members' spans,
     // and total scratch arena capacity must stay well below the old O(n^2) (~38 MB) blowup.
