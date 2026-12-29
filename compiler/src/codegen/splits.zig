@@ -393,7 +393,7 @@ pub fn For(comptime Ra: type) type {
                             const from = x.block orelse @as(u32, @intCast(b));
                             try all.append(s.a, .{
                                 .block = from,
-                                .often = @min(often[from], often[b]),
+                                .often = if (phi) s.plan.edgeOften(from, @intCast(b)) else often[b],
                                 .next = s.heads[x.value],
                             });
                             s.heads[x.value] = @intCast(all.items.len - 1);
@@ -457,7 +457,7 @@ pub fn For(comptime Ra: type) type {
                     if (f.insts.items(.op)[v] == .phi) {
                         for (f.phiArgsOf(v)) |inc| {
                             if (s.plan.placing.webs.find(inc.value) != w) {
-                                inside[s.place[home]] += @min(often[home], often[inc.block]);
+                                inside[s.place[home]] += s.plan.edgeOften(inc.block, home);
                             }
                         }
                     } else inside[s.place[home]] += often[home];
@@ -484,7 +484,7 @@ pub fn For(comptime Ra: type) type {
                         try edges.append(s.a, .{
                             .from = p,
                             .to = b,
-                            .often = @min(often[p], often[b]),
+                            .often = s.plan.edgeOften(p, b),
                             .home = alive.home[v],
                             .phi = is_phi,
                         });
@@ -987,7 +987,7 @@ pub fn For(comptime Ra: type) type {
                     else
                         s.registerOf(x.other, x.other_at);
                     if (r >= Ra.MAX_REGS) continue;
-                    const often: i64 = @min(s.plan.often[x.at], s.plan.often[x.other_at]);
+                    const often: i64 = x.often;
                     all += often;
                     saved[r] += often;
                 }

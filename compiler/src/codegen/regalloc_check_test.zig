@@ -215,8 +215,10 @@ fn Planter(comptime decode: type) type {
             var pos: u32 = 0;
             var last: ?struct { u32, Step } = null;
             var saves: std.AutoArrayHashMapUnmanaged(u8, void) = .empty;
+            var touched_spills: std.AutoHashMapUnmanaged(i64, void) = .empty;
             while (pos < in.end) {
                 const s = isa.decode(pos).?;
+                if (s.base == check.SP) try touched_spills.put(a, s.disp, {});
                 const frame = framed(in, s);
                 const kind: ?Plant = switch (s.kind) {
                     .move => .drop_move,
@@ -280,7 +282,10 @@ fn Planter(comptime decode: type) type {
                 try self.plant(.forget_clobber, bad, .{ .isa = isa, .rename = .{ @intCast(r), clobbered } });
             }
             var spills: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
-            for (in.locs) |loc| if (loc.tag == .spill) try spills.put(a, loc.val, {});
+            // Only alias spill slots actually accessed in machine code (folded compares/addresses emit no SP ops).
+            for (in.locs) |loc| {
+                if (loc.tag == .spill and touched_spills.contains(loc.val)) try spills.put(a, loc.val, {});
+            }
             if (spills.count() != 0) {
                 for (spills.keys()[1..], spills.keys()[0 .. spills.count() - 1]) |x, y| {
                     const locs = try a.dupe(@TypeOf(in.locs[0]), in.locs);

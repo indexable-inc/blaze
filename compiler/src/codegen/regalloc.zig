@@ -497,6 +497,7 @@ pub fn For(comptime Config: type) type {
         pub const Plan = struct {
             func: *const Function,
             often: []const u32,
+            edge_often: []const [2]u32,
             depth: []const u32,
             loop_head: []const u32,
             loop_parent: []const u32,
@@ -537,17 +538,18 @@ pub fn For(comptime Config: type) type {
                     frequency.marked,
                 );
                 const often = profile.often;
+                const edge_often = profile.edge_often;
                 const alive = try scratch.create(Alive);
                 alive.* = if (two_address) try Alive.initTwoAddress(scratch, func) else try Alive.init(scratch, func);
                 const folded = try computeFolded(scratch, func, mode, alive);
                 const loose = try scratch.alloc(bool, func.insts.len);
-                const worth = try worths(scratch, func, mode, alive, often, folded, loose);
+                const worth = try worths(scratch, func, mode, alive, often, edge_often, folded, loose);
                 const alone = try scratch.alloc(bool, func.insts.len);
                 for (alone, 0..) |*x, i| {
                     x.* = isRemat(func, mode, @intCast(i));
                 }
                 var wishes: ArrayListUnmanaged(webs_.Wish) = .empty;
-                const webs = try webs_.build(scratch, func, alive, often, alone, given, &wishes);
+                const webs = try webs_.build(scratch, func, alive, often, edge_often, alone, given, &wishes);
                 if (!mode.isSfi()) try fixedPlaces(scratch, func, mode, alive, often, &wishes);
                 if (two_address and !mode.isSfi()) {
                     try coalesceTwoAddress(scratch, func, alive, alone, loose, folded, given, wishes.items, webs);
@@ -555,10 +557,11 @@ pub fn For(comptime Config: type) type {
                 for (worth, loose, 0..) |w, l, v| {
                     if (!l) webs.web[webs.find(@intCast(v))].worth += w;
                 }
-                inside(func, alive, often, webs);
+                inside(func, alive, often, edge_often, webs);
                 var self: Plan = .{
                     .func = func,
                     .often = often,
+                    .edge_often = edge_often,
                     .depth = profile.depth,
                     .loop_head = profile.loop_head,
                     .loop_parent = profile.loop_parent,
@@ -1067,20 +1070,33 @@ pub fn For(comptime Config: type) type {
                 return best_order;
             }
 
+            /// Estimated execution count of CFG edge `from -> to`.
+            pub fn edgeOften(self: *const Plan, from: u32, to: u32) u32 {
+                return frequency.edgeWeight(self.func, self.often, self.edge_often, from, to);
+            }
+
             /// A phi was counted as a store, and what comes to it as a load. In one web that is no move, wherever it
             /// is.
-            fn inside(func: *const Function, alive: *const Alive, often: []const u32, webs: webs_.Webs) void {
+            fn inside(
+                func: *const Function,
+                alive: *const Alive,
+                often: []const u32,
+                edge_often: []const [2]u32,
+                webs: webs_.Webs,
+            ) void {
                 for (func.insts.items(.op), 0..) |op, i| {
                     if (op != .phi or alive.of(i).len == 0) continue;
                     const web = webs.find(@intCast(i));
-                    const here = often[alive.home[i]];
+                    const block = alive.home[i];
+                    const here = often[block];
                     var stored: u64 = 0;
                     var loaded: u64 = 0;
                     for (func.phiArgsOf(i)) |inc| {
+                        const edge = frequency.edgeWeight(func, often, edge_often, inc.block, block);
                         if (webs.find(inc.value) == web) {
-                            loaded += often[inc.block];
+                            loaded += edge;
                         } else {
-                            stored += @min(here, often[inc.block]);
+                            stored += edge;
                         }
                     }
                     webs.web[web].worth = webs.web[web].worth - loaded - here + @min(here, stored);
@@ -1115,7 +1131,7 @@ pub fn For(comptime Config: type) type {
                             .phi => {
                                 if (lives) {
                                     for (f.phiArgsOf(i)) |inc| {
-                                        sum[0] += self.move(v, inc.value) * @min(self.often[inc.block], here);
+                                        sum[0] += self.move(v, inc.value) * self.edgeOften(inc.block, @intCast(b));
                                     }
                                 }
                                 continue;
@@ -1315,6 +1331,7 @@ pub fn For(comptime Config: type) type {
             mode: CodegenMode,
             alive: *const Alive,
             often: []const u32,
+            edge_often: []const [2]u32,
             folded: []const bool,
             loose: []bool,
         ) ![]u64 {
@@ -1346,7 +1363,10 @@ pub fn For(comptime Config: type) type {
                             {
                                 continue;
                             }
-                            worth[x.value] += often[x.block orelse b];
+                            worth[x.value] += if (x.block) |from|
+                                frequency.edgeWeight(func, often, edge_often, from, @intCast(b))
+                            else
+                                often[b];
                         }
                     }
                 }
