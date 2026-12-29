@@ -109,7 +109,7 @@ fn setRefWordIdx(ref: *image.Relocation, idx: u32) void {
     }
 }
 
-fn refInstStart(ref: image.Relocation) ?u32 {
+fn refInstStart(code: []const u8, ref: image.Relocation) ?u32 {
     return switch (ref) {
         .call => |p| if (p.word_idx >= 1) p.word_idx - 1 else null,
         .global => |p| if (p.target == .thread)
@@ -118,7 +118,16 @@ fn refInstStart(ref: image.Relocation) ?u32 {
             p.word_idx - 3
         else
             null,
-        inline .function, .data, .external => |p| if (p.word_idx >= 3) p.word_idx - 3 else null,
+        .external => |p| if (p.word_idx >= 2 and
+            p.word_idx <= code.len and
+            code[p.word_idx - 2] == 0xff and
+            (code[p.word_idx - 1] == 0x15 or code[p.word_idx - 1] == 0x25))
+            p.word_idx - 2
+        else if (p.word_idx >= 3)
+            p.word_idx - 3
+        else
+            null,
+        inline .function, .data => |p| if (p.word_idx >= 3) p.word_idx - 3 else null,
     };
 }
 
@@ -263,8 +272,10 @@ fn hasUnsupportedEncoding(bytes: []const u8) bool {
     return false;
 }
 
-/// True for RIP-relative `mov r64, [rip+disp]` (`0x8b`) or `lea r64, [rip+disp]` (`0x8d`).
+/// True for RIP-relative `mov r64, [rip+disp]` (`0x8b`), `lea r64, [rip+disp]` (`0x8d`),
+/// or memory-indirect `call/jmp [rip+disp]` (`FF 15/25`).
 fn isRipRelative(bytes: []const u8) bool {
+    if (bytes.len >= 2 and bytes[0] == 0xff and (bytes[1] == 0x15 or bytes[1] == 0x25)) return true;
     var at: usize = 0;
     while (at < bytes.len and
         (bytes[at] == 0x66 or bytes[at] == 0xf0 or bytes[at] == 0xf2 or bytes[at] == 0xf3)) : (at += 1)
@@ -326,7 +337,7 @@ fn decodeStream(
     const ref_at = try scratch.alloc(u32, code_len);
     @memset(ref_at, NONE);
     for (patches.refs, 0..) |ref, k| {
-        const start = refInstStart(ref) orelse return null;
+        const start = refInstStart(code[0..code_len], ref) orelse return null;
         if (start >= code_len or ref_at[start] != NONE) return null;
         ref_at[start] = @intCast(k);
     }
@@ -2913,7 +2924,7 @@ fn verifyRewritten(
     const ref_at = try scratch.alloc(u32, exec.len);
     @memset(ref_at, NONE);
     for (patches.refs, 0..) |ref, k| {
-        const start = refInstStart(ref) orelse return error.WrongAllocation;
+        const start = refInstStart(exec, ref) orelse return error.WrongAllocation;
         if (start >= exec.len) return error.WrongAllocation;
         ref_at[start] = @intCast(k);
     }
@@ -2946,7 +2957,7 @@ fn verifyRewritten(
         pos = s.next;
     }
     for (patches.refs) |ref| {
-        const start = refInstStart(ref) orelse return error.WrongAllocation;
+        const start = refInstStart(exec, ref) orelse return error.WrongAllocation;
         if (!boundaries[start]) return error.WrongAllocation;
     }
     for (patches.landings) |l| {

@@ -738,8 +738,18 @@ pub fn callReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, false, 0xff, 2, r);
 }
 
+pub fn callRipRel32(b: Buf, a: Allocator, rel: i32) !void {
+    try b.appendSlice(a, &.{ 0xff, 0x15 });
+    try imm(b, a, rel);
+}
+
 pub fn jmpReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, false, 0xff, 4, r);
+}
+
+pub fn jmpRipRel32(b: Buf, a: Allocator, rel: i32) !void {
+    try b.appendSlice(a, &.{ 0xff, 0x25 });
+    try imm(b, a, rel);
 }
 
 pub fn jmpRel8(b: Buf, a: Allocator, rel: i8) !void {
