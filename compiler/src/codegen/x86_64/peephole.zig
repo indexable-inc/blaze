@@ -58,6 +58,7 @@ pub const Patches = struct {
     fast_return_swap: ?FastReturnSwap = null,
     code_end: u32 = 0,
     split_cold: ?*ColdSplit = null,
+    win: bool = true,
 };
 
 const DecodedTable = struct {
@@ -1034,9 +1035,10 @@ fn isConditionalBitScan(it: *const Inst) bool {
     return it.bytes[at] == 0x0f and (it.bytes[at + 1] == 0xbc or it.bytes[at + 1] == 0xbd);
 }
 
-/// True for GPRs that are volatile and never return values on both SysV and Win64 ABIs (`rcx`, `r8..r11`).
-fn isVolatileNonReturnGpr(r: u4) bool {
-    return r == 1 or (r >= 8 and r <= 11);
+/// True for GPRs that are volatile and never return values under the active ABI
+/// (`rcx`, `r8..r11` on Win64; additionally `rsi`, `rdi` on SysV).
+fn isVolatileNonReturnGpr(r: u4, win: bool) bool {
+    return r == 1 or (r >= 8 and r <= 11) or (!win and (r == 6 or r == 7));
 }
 
 /// True only when `it` unconditionally overwrites all 64 bits of GPR `r` (caller separately checks `!readsGpr`).
@@ -1057,7 +1059,7 @@ fn isFullWriteGpr(it: *const Inst, r: u4) bool {
 }
 
 /// Bounded straight-line proof that GPR `r` is completely overwritten before any read (or dead at `ret`).
-fn gprDead(items: []const Inst, incoming: []const u32, start: usize, r: u4) bool {
+fn gprDead(items: []const Inst, incoming: []const u32, start: usize, r: u4, win: bool) bool {
     if (r == 4) return false;
     var i = start;
     var steps: usize = 0;
@@ -1068,7 +1070,7 @@ fn gprDead(items: []const Inst, incoming: []const u32, start: usize, r: u4) bool
         const it = &items[i];
         if (it.kind != .normal or isTrapInst(it) or isBreakpoint(it)) return false;
         switch (it.step.kind) {
-            .ret => return isVolatileNonReturnGpr(r),
+            .ret => return isVolatileNonReturnGpr(r, win),
             .call, .call_reg, .jump, .jump_reg, .cond, .syscall, .trap => return false,
             else => {},
         }
@@ -1211,7 +1213,7 @@ fn redundantZeroAndCopyPass(
 
 /// Backward pass eliminating dead 32/64-bit GPR moves, folding `mov r1, r2; mov r3, r1` when `r1`
 /// dies, and forwarding dead-destination `mov r32/r64, src` into an immediately following `test r, r`.
-fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, incoming: []u32) void {
+fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, incoming: []u32, win: bool) void {
     recomputeIncoming(items, landing_pads, tables, incoming);
     var i = items.len;
     while (i > 0) {
@@ -1221,7 +1223,7 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
         const m1 = matchRegMove(it) orelse continue;
         const next = nextLive(items, i);
         if (next >= items.len) continue;
-        if (gprDead(items, incoming, next, m1.dst)) {
+        if (gprDead(items, incoming, next, m1.dst, win)) {
             killAndRedirect(items, landing_pads, tables, incoming, i, next);
             continue;
         }
@@ -1231,7 +1233,7 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
                 const after = nextLive(items, next);
                 const narrows = m1.width32 and !t.width32;
                 if (after < items.len and
-                    gprDeadCfg(items, after, m1.dst) and
+                    gprDeadCfg(items, after, m1.dst, win) and
                     (!narrows or flagConsumersSafe(items, after, .zf_only)))
                 {
                     writeTestSelf(&items[next], m1.src, m1.width32 or t.width32);
@@ -1244,7 +1246,7 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
         const m2 = matchMov64(&items[next]) orelse continue;
         if (m2.src != m1.dst or m2.dst == m1.dst) continue;
         const after = nextLive(items, next);
-        if (!gprDead(items, incoming, after, m1.dst)) continue;
+        if (!gprDead(items, incoming, after, m1.dst, win)) continue;
         if (m2.dst == m1.src) {
             if (after < items.len) {
                 items[next].dead = true;
@@ -2151,7 +2153,7 @@ fn flagConsumersSafe(items: []const Inst, start: usize, flags: FlagKind) bool {
 
 /// Bounded CFG proof that GPR `r` is overwritten before any read (or dead at `ret`/`ud2`) on every
 /// path starting at `start`.
-fn gprDeadCfg(items: []const Inst, start: usize, r: u4) bool {
+fn gprDeadCfg(items: []const Inst, start: usize, r: u4, win: bool) bool {
     if (r == 4) return false;
     var work: [flag_scan_work_max]usize = undefined;
     var work_len: u32 = 1;
@@ -2189,7 +2191,7 @@ fn gprDeadCfg(items: []const Inst, start: usize, r: u4) bool {
                 .normal => {},
             }
             switch (it.step.kind) {
-                .ret => if (isVolatileNonReturnGpr(r)) break else return false,
+                .ret => if (isVolatileNonReturnGpr(r, win)) break else return false,
                 .call, .call_reg, .jump, .jump_reg, .cond, .syscall, .trap => return false,
                 else => {},
             }
@@ -2301,18 +2303,19 @@ fn killDeadSetcc(
     incoming: []u32,
     entry: SetccEntry,
     r: u4,
+    win: bool,
 ) bool {
     if (entry.setcc_idx == NONE) return false;
     const si: usize = entry.setcc_idx;
     if (items[si].dead or items[si].pinned) return false;
     const s_next = nextLive(items, si);
-    if (s_next >= items.len or !gprDeadCfg(items, s_next, r)) return false;
+    if (s_next >= items.len or !gprDeadCfg(items, s_next, r, win)) return false;
     killAndRedirect(items, landing_pads, tables, incoming, si, s_next);
     if (entry.zero_idx != NONE) {
         const zi: usize = entry.zero_idx;
         if (!items[zi].dead and !items[zi].pinned and matchMovZero(&items[zi]) == r) {
             const z_next = nextLive(items, zi);
-            if (z_next < items.len and gprDeadCfg(items, z_next, r)) {
+            if (z_next < items.len and gprDeadCfg(items, z_next, r, win)) {
                 killAndRedirect(items, landing_pads, tables, incoming, zi, z_next);
             }
         }
@@ -2328,6 +2331,7 @@ fn setccFlagReusePass(
     landing_pads: []u32,
     tables: []DecodedTable,
     incoming: []u32,
+    win: bool,
 ) void {
     recomputeIncoming(items, landing_pads, tables, incoming);
     var gpr_zero: u16 = 0;
@@ -2348,7 +2352,7 @@ fn setccFlagReusePass(
                     if (next < items.len and rewriteFlagConsumers(items, incoming, next, mode, false)) {
                         assert(rewriteFlagConsumers(items, incoming, next, mode, true));
                         it.dead = true;
-                        if (killDeadSetcc(items, landing_pads, tables, incoming, entry, t.reg)) {
+                        if (killDeadSetcc(items, landing_pads, tables, incoming, entry, t.reg, win)) {
                             active[t.reg] = null;
                         }
                         continue;
@@ -3173,8 +3177,8 @@ pub fn optimize(
     instructionPass(items, landing_pads, tables, incoming, cpu, rounding);
     rspStoreForwardPass(items, landing_pads, tables, incoming);
     redundantZeroAndCopyPass(items, landing_pads, tables, incoming);
-    deadMovePass(items, landing_pads, tables, incoming);
-    setccFlagReusePass(items, landing_pads, tables, incoming);
+    deadMovePass(items, landing_pads, tables, incoming, patches.win);
+    setccFlagReusePass(items, landing_pads, tables, incoming, patches.win);
     try redundantTestPass(scratch, items, landing_pads, tables, incoming);
     try redundantCmpPass(scratch, items, landing_pads, tables, incoming);
     compactZeroMovPass(items);
@@ -6501,5 +6505,44 @@ test "x86 peephole deadMovePass forwards zero-extending 32-bit and 64-bit moves 
         try buf.appendSlice(a, seq);
         try optimize(arena.allocator(), a, &buf, .{}, .strict, .{});
         try testing.expectEqualSlices(u8, seq, buf.items);
+    }
+
+    // 4. ABI sensitivity: on SysV (`win = false`), `rdi`/`rsi` are volatile non-return GPRs so
+    //    `mov edi, edx; test rdi, rdi; jne +1; ret; ret` folds to `test edx, edx; jne +1; ret; ret`.
+    //    On Win64 (`win = true`), `rdi`/`rsi` are callee-saved and MUST NOT be dropped before `ret`.
+    const sysv_only = [_]struct { input: []const u8, expected_sysv: []const u8 }{
+        // mov edi, edx (89 d7); test rdi, rdi (48 85 ff); jne +1; ret; ret -> test edx, edx (85 d2); jne +1; ret; ret
+        .{
+            .input = &.{ 0x89, 0xd7, 0x48, 0x85, 0xff, 0x75, 0x01, 0xc3, 0xc3 },
+            .expected_sysv = &.{ 0x85, 0xd2, 0x75, 0x01, 0xc3, 0xc3 },
+        },
+        // mov esi, edx (89 d6); test rsi, rsi (48 85 f6); je +1; ret; ret -> test edx, edx (85 d2); je +1; ret; ret
+        .{
+            .input = &.{ 0x89, 0xd6, 0x48, 0x85, 0xf6, 0x74, 0x01, 0xc3, 0xc3 },
+            .expected_sysv = &.{ 0x85, 0xd2, 0x74, 0x01, 0xc3, 0xc3 },
+        },
+    };
+    for (sysv_only) |case| {
+        var sysv_buf: ArrayListUnmanaged(u8) = .empty;
+        defer sysv_buf.deinit(a);
+        try sysv_buf.appendSlice(a, case.input);
+        try optimize(arena.allocator(), a, &sysv_buf, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, case.expected_sysv, sysv_buf.items);
+
+        var win_buf: ArrayListUnmanaged(u8) = .empty;
+        defer win_buf.deinit(a);
+        try win_buf.appendSlice(a, case.input);
+        try optimize(arena.allocator(), a, &win_buf, .{}, .strict, .{ .win = true });
+        try testing.expectEqualSlices(u8, case.input, win_buf.items);
+    }
+
+    // Negative control on SysV too: `mov edi, edx; test rdi, rdi; js +1; ret; ret` reads SF and must NOT narrow.
+    {
+        const js_seq = [_]u8{ 0x89, 0xd7, 0x48, 0x85, 0xff, 0x78, 0x01, 0xc3, 0xc3 };
+        var buf: ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, &js_seq);
+        try optimize(arena.allocator(), a, &buf, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, &js_seq, buf.items);
     }
 }
