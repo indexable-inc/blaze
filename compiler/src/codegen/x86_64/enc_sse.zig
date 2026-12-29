@@ -1660,9 +1660,10 @@ const ResolvedMem = struct {
 };
 
 fn resolveVecMem(c: anytype, addr: VecMemAddr, width_bytes: u32) !ResolvedMem {
+    const loc = c.loc[addr.base];
     if (addr.index == ssa.NONE) {
-        const loc = c.loc[addr.base];
         if (loc.tag == .stack_obj and
+            c.f.insts.items(.op)[addr.base] == .stack_alloc and
             addr.disp >= 0 and
             @as(i64, loc.val) + addr.disp <= math.maxInt(i32) and
             @as(u64, @intCast(addr.disp)) + width_bytes <= c.f.insts.items(.lhs)[addr.base])
@@ -1671,9 +1672,14 @@ fn resolveVecMem(c: anytype, addr: VecMemAddr, width_bytes: u32) !ResolvedMem {
         }
         return .{ .base = try c.regOr(addr.base, .r10), .disp = addr.disp };
     }
-    const base = try c.regOr(addr.base, .r10);
     const index = try c.regOr(addr.index, .r11);
     assert(index != .rsp);
+    if (loc.tag == .stack_obj and c.f.insts.items(.op)[addr.base] == .stack_alloc) {
+        if (math.cast(i32, @as(i64, loc.val) + addr.disp)) |total| {
+            return .{ .base = .rsp, .index = index, .scale = addr.scale, .disp = total };
+        }
+    }
+    const base = try c.regOr(addr.base, .r10);
     return .{ .base = base, .index = index, .scale = addr.scale, .disp = addr.disp };
 }
 

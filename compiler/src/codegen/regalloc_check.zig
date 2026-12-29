@@ -654,6 +654,7 @@ pub fn For(comptime Isa: type) type {
         stored: usize = 0,
         halves: u4 = 0,
         called: bool = false,
+        mem_alu_narrow32: bool = false,
         own_consts: bool = false,
         from_flags: bool = false,
         /// What the condition of the last member depends on.
@@ -1725,10 +1726,150 @@ pub fn For(comptime Isa: type) type {
             return .{ .tag = .temp, .deps = deps | c.s.guard, .val = c.pos * 2 + half };
         }
 
+        const IndexedStackExpect = struct { base: u32, disp: i64, scale: u2 };
+
+        fn constIdxOffset(c: *const Self, v: u32) i64 {
+            if (v >= c.ops.len or !c.deferred[v]) return 0;
+            if (c.in.f.insts.items(.ty)[v].byteWidth() != 8) return 0;
+            const op = c.ops[v];
+            if (op == .add) {
+                if (c.ops[c.rhs[v]] == .const_u64) {
+                    if (math.cast(i32, @as(i64, @bitCast(c.in.f.constValueAt(c.rhs[v]))))) |d| return d;
+                }
+                if (c.ops[c.lhs[v]] == .const_u64) {
+                    if (math.cast(i32, @as(i64, @bitCast(c.in.f.constValueAt(c.lhs[v]))))) |d| return d;
+                }
+            } else if (op == .sub and c.ops[c.rhs[v]] == .const_u64) {
+                if (math.cast(i32, @as(i64, @bitCast(c.in.f.constValueAt(c.rhs[v]))))) |d| return -@as(i64, d);
+            }
+
+            return 0;
+        }
+
+        fn stackBaseAddr(c: *const Self, v: u32) ?struct { base: u32, disp: i64 } {
+            if (v >= c.ops.len) return null;
+            if (!c.deferred[v]) {
+                const base_off = c.addrOfValue(v) orelse return null;
+                return .{ .base = v, .disp = base_off };
+            }
+            if (c.in.f.insts.items(.ty)[v].byteWidth() != 8) return null;
+            const op = c.ops[v];
+            if (op == .add) {
+                for ([_][2]u32{ .{ c.lhs[v], c.rhs[v] }, .{ c.rhs[v], c.lhs[v] } }) |p| {
+                    if (c.ops[p[1]] != .const_u64 or c.deferred[p[0]]) continue;
+                    const d = math.cast(i32, @as(i64, @bitCast(c.in.f.constValueAt(p[1])))) orelse continue;
+                    const base_off = c.addrOfValue(p[0]) orelse continue;
+                    return .{ .base = p[0], .disp = base_off + @as(i64, d) };
+                }
+            } else if (op == .sub and c.ops[c.rhs[v]] == .const_u64 and !c.deferred[c.lhs[v]]) {
+                const d = math.cast(i32, @as(i64, @bitCast(c.in.f.constValueAt(c.rhs[v])))) orelse return null;
+                const base_off = c.addrOfValue(c.lhs[v]) orelse return null;
+                return .{ .base = c.lhs[v], .disp = base_off - @as(i64, d) };
+            }
+
+            return null;
+        }
+
+        fn decomposeIndexedExpr(
+            c: *const Self,
+            ptr: u32,
+            extra_disp: i64,
+            depth: u8,
+            allow_root: bool,
+        ) ?IndexedStackExpect {
+            if (depth >= 4 or ptr >= c.ops.len or (!allow_root and !c.deferred[ptr])) return null;
+            const op = c.ops[ptr];
+            if (op == .gep) {
+                const stride = c.aux[ptr];
+                if (stride != 1 and stride != 2 and stride != 4 and stride != 8) return null;
+                const sb = c.stackBaseAddr(c.lhs[ptr]) orelse return null;
+                const idx_off = c.constIdxOffset(c.rhs[ptr]);
+                const scaled = math.mul(i64, idx_off, @as(i64, stride)) catch return null;
+                const total = math.add(i64, sb.disp, extra_disp) catch return null;
+                return .{
+                    .base = sb.base,
+                    .disp = math.add(i64, total, scaled) catch return null,
+                    .scale = @intCast(@ctz(stride)),
+                };
+            }
+            if (op == .add and c.in.f.insts.items(.ty)[ptr].byteWidth() == 8) {
+                for ([_][2]u32{ .{ c.lhs[ptr], c.rhs[ptr] }, .{ c.rhs[ptr], c.lhs[ptr] } }) |p| {
+                    if (c.ops[p[1]] == .const_u64 and c.deferred[p[0]]) {
+                        const d = math.cast(i32, @as(i64, @bitCast(c.in.f.constValueAt(p[1])))) orelse continue;
+                        const next_disp = math.add(i64, extra_disp, d) catch continue;
+                        if (c.decomposeIndexedExpr(p[0], next_disp, depth + 1, false)) |found| return found;
+                    }
+                }
+                for ([_][2]u32{ .{ c.lhs[ptr], c.rhs[ptr] }, .{ c.rhs[ptr], c.lhs[ptr] } }) |p| {
+                    const sb = c.stackBaseAddr(p[0]) orelse continue;
+                    const idx_node = p[1];
+                    var scale: u2 = 0;
+                    var idx_off: i64 = 0;
+                    if (idx_node < c.ops.len and c.deferred[idx_node] and c.ops[idx_node] == .shl and
+                        c.ops[c.rhs[idx_node]] == .const_u64)
+                    {
+                        const k = c.in.f.constValueAt(c.rhs[idx_node]);
+                        if (k < 1 or k > 3) continue;
+                        scale = @intCast(k);
+                        idx_off = c.constIdxOffset(c.lhs[idx_node]);
+                    } else {
+                        idx_off = c.constIdxOffset(idx_node);
+                    }
+                    const scaled = math.mul(i64, idx_off, @as(i64, 1) << scale) catch continue;
+                    const total = math.add(i64, sb.disp, extra_disp) catch continue;
+                    return .{
+                        .base = sb.base,
+                        .disp = math.add(i64, total, scaled) catch continue,
+                        .scale = scale,
+                    };
+                }
+            }
+            return null;
+        }
+
+        fn expectedIndexedStackAddr(c: *const Self, s: Step) ?IndexedStackExpect {
+            // `s.width` is in bytes (4/8 for scalar, 32/64 for 256/512-bit vector memory-operand ops).
+            if (s.mem_arith != .none and s.width >= 32) {
+                const vm = c.vec_mem orelse return null;
+                return c.decomposeIndexedExpr(vm.addr, 0, 0, false);
+            }
+            if (s.signed) {
+                if (!c.signedLoadOk(s.width)) return null;
+                const load_id = c.lhs[c.lhs[c.first]];
+                return c.decomposeIndexedExpr(c.lhs[load_id], c.rhs[load_id], 0, false);
+            }
+            const op = c.ops[c.first];
+            if (op.isLoad()) return c.decomposeIndexedExpr(c.lhs[c.first], c.rhs[c.first], 0, false);
+            if (op.isStore()) return c.decomposeIndexedExpr(c.lhs[c.first], c.aux[c.first], 0, false);
+            if (op == .vector) {
+                const vop = c.vectorOp(c.first) orelse return null;
+                const args = c.in.f.callArgsOf(c.first);
+                if (args.len != 2) return null;
+                const ptr = switch (vop) {
+                    .vload128, .load => args[0],
+                    .vstore128 => args[1],
+                    else => return null,
+                };
+                return c.decomposeIndexedExpr(ptr, 0, 0, false);
+            }
+            return null;
+        }
+
         /// For an indexed stack access the field displacement may be part
         /// of the base. Require exactly the original object and offset.
         fn readBase(c: *Self, s: Step) Error!u28 {
-            if (s.index == NO or s.base == NO or c.in.abi.x86 or c.block == NONE) return c.read(s.base);
+            if (s.index == NO or s.base == NO or c.block == NONE) return c.read(s.base);
+            if (c.in.abi.x86) {
+                const cell = try c.raw(s.base);
+                if (cell.tag != .addr) return c.read(s.base);
+                const expected = c.expectedIndexedStackAddr(s) orelse return c.read(s.base);
+                const bit = c.leaf(expected.base) orelse return c.read(s.base);
+                if (s.scale != expected.scale or @as(i64, cell.val) + s.disp != expected.disp) {
+                    return c.fail(.wrong_value, s.base, expected.base, cell);
+                }
+                c.seen |= bit;
+                return bit;
+            }
             const op = c.ops[c.first];
             if (!op.isLoad() and !op.isStore()) return c.read(s.base);
             const sum = c.lhs[c.first];
@@ -2090,7 +2231,23 @@ pub fn For(comptime Isa: type) type {
                     const is_vec_bcast_const = c.in.abi.x86 and s.a < FP and s.b == NO and s.c == NO and
                         s.rd >= FP and s.rd < FLAGS and
                         (if (c.constBits(c.s.regs[s.a])) |bits| c.reductionConstant(s.rd, bits) else false);
-                    const d0 = if (is_vec_bcast_const) @as(u28, 0) else try c.read(s.a);
+                    const d0 = if (is_vec_bcast_const)
+                        @as(u28, 0)
+                    else if (c.in.abi.x86 and s.a != NO and s.b != NO and s.c == NO and
+                        s.rd != NO and s.rd < FP and !s.flags_out and !s.flags_in and
+                        c.last == c.first + 1 and (c.ops[c.first] == .gep or c.ops[c.first] == .add))
+                    blk_lea: {
+                        const base_cell = try c.raw(s.a);
+                        if (base_cell.tag != .addr) break :blk_lea try c.read(s.a);
+                        const expected = c.decomposeIndexedExpr(c.first, 0, 0, true) orelse
+                            break :blk_lea try c.read(s.a);
+                        const bit = c.leaf(expected.base) orelse break :blk_lea try c.read(s.a);
+                        if (s.scale != expected.scale or @as(i64, base_cell.val) + s.disp != expected.disp) {
+                            return c.fail(.wrong_value, s.a, expected.base, base_cell);
+                        }
+                        c.seen |= bit;
+                        break :blk_lea bit;
+                    } else try c.read(s.a);
                     // An `fneg` sign-bit mask shares bits with `-0.0`; validate it via `b_const_bits`
                     // in `checkFpChainStep` without attributing a `-0.0` literal leaf to `fneg`'s result.
                     const d1 = if (is_fneg_step) @as(u28, 0) else try c.read(s.b);
@@ -2294,7 +2451,7 @@ pub fn For(comptime Isa: type) type {
             return false;
         }
 
-        /// Constant byte displacement accumulated across deferred `add` nodes feeding a folded vector load address.
+        /// Constant byte displacement accumulated across deferred address nodes feeding a folded vector load.
         fn expectedVecMemDisp(c: *const Self, v: u32, depth: u8) ?i64 {
             if (depth >= 6 or v >= c.ops.len) return null;
             if (!c.deferred[v]) return 0;
@@ -2314,7 +2471,28 @@ pub fn For(comptime Isa: type) type {
                 const dr = c.expectedVecMemDisp(r, depth + 1) orelse return null;
                 return math.add(i64, dl, dr) catch null;
             }
-            if (op == .gep or op == .shl) return 0;
+            if (op == .sub) {
+                const r = c.rhs[v];
+                if (c.ops[r] != .const_u64) return null;
+                const base = c.expectedVecMemDisp(c.lhs[v], depth + 1) orelse return null;
+                return math.sub(i64, base, @as(i64, @bitCast(c.in.f.constValueAt(r)))) catch null;
+            }
+            if (op == .gep) {
+                const stride = c.aux[v];
+                if (stride != 1 and stride != 2 and stride != 4 and stride != 8) return null;
+                const dl = c.expectedVecMemDisp(c.lhs[v], depth + 1) orelse return null;
+                const dr = c.expectedVecMemDisp(c.rhs[v], depth + 1) orelse return null;
+                const scaled = math.mul(i64, dr, @as(i64, stride)) catch return null;
+                return math.add(i64, dl, scaled) catch null;
+            }
+            if (op == .shl) {
+                const r = c.rhs[v];
+                if (c.ops[r] != .const_u64) return null;
+                const k = c.in.f.constValueAt(r);
+                if (k < 1 or k > 3) return null;
+                const dl = c.expectedVecMemDisp(c.lhs[v], depth + 1) orelse return null;
+                return math.mul(i64, dl, @as(i64, 1) << @intCast(k)) catch null;
+            }
             return null;
         }
 
@@ -2402,12 +2580,21 @@ pub fn For(comptime Isa: type) type {
                     return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
                 if (off != want_off) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
             } else {
-                const want_disp = c.expectedVecMemDisp(vm.addr, 0) orelse
-                    return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
-                if (s.disp != want_disp) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
-                const want_scale = c.expectedVecMemScale(vm.addr, 0) orelse
-                    return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
-                if (s.scale != want_scale) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                const base_cell = if (s.base != NO) try c.raw(s.base) else Cell.junk;
+                if (s.index != NO and base_cell.tag == .addr) {
+                    const expected = c.expectedIndexedStackAddr(s) orelse
+                        return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                    if (s.scale != expected.scale or @as(i64, base_cell.val) + s.disp != expected.disp) {
+                        return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                    }
+                } else {
+                    const want_disp = c.expectedVecMemDisp(vm.addr, 0) orelse
+                        return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                    if (s.disp != want_disp) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                    const want_scale = c.expectedVecMemScale(vm.addr, 0) orelse
+                        return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                    if (s.scale != want_scale) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                }
             }
             const vop = c.vectorOp(c.first) orelse return c.fail(.unsupported, s.base, c.first, .junk);
             if (vop == .vf32_to_f64_lo) {
@@ -2478,10 +2665,39 @@ pub fn For(comptime Isa: type) type {
                     {
                         return c.fail(.unsupported, s.base, user, .junk);
                     }
-                } else if (c.ops[c.first] != .load64 or load_val != c.first or s.width != 8 or
-                    tys[user].isFloat() or tys[user] == .u16)
-                {
-                    return c.fail(.unsupported, s.base, user, .junk);
+                } else {
+                    const want_load: Op = if (s.width == 4) .load32 else if (s.width == 8) .load64 else {
+                        return c.fail(.unsupported, s.base, NONE, .junk);
+                    };
+                    if (c.ops[c.first] != want_load or load_val != c.first or
+                        tys[user].isFloat() or tys[user] == .u16)
+                    {
+                        return c.fail(.unsupported, s.base, user, .junk);
+                    }
+                    const alu_ok = switch (c.ops[user]) {
+                        .add, .bit_and, .bit_or, .bit_xor => s.mem_arith == .any,
+                        .sub => s.mem_arith == .ordered,
+                        else => false,
+                    };
+                    if (!alu_ok) return c.fail(.unsupported, s.c, user, .junk);
+                    if (c.last == user + 2) {
+                        const mask_id = user + 1;
+                        if (s.width != 4 or c.ops[mask_id] != .bit_and or tys[mask_id] == .u16) {
+                            return c.fail(.unsupported, s.c, mask_id, .junk);
+                        }
+                        const mask_const = if (c.lhs[mask_id] == user and c.rhs[mask_id] != user)
+                            c.rhs[mask_id]
+                        else if (c.rhs[mask_id] == user and c.lhs[mask_id] != user)
+                            c.lhs[mask_id]
+                        else
+                            return c.fail(.unsupported, s.c, mask_id, .junk);
+                        if (c.ops[mask_const] != .const_u64 or c.in.f.constValueAt(mask_const) != 0xffff_ffff) {
+                            return c.fail(.unsupported, s.c, mask_id, .junk);
+                        }
+                        c.mem_alu_narrow32 = true;
+                    } else if (c.last != user + 1) {
+                        return c.fail(.unsupported, s.c, user, .junk);
+                    }
                 }
             }
             const load_is_rhs = c.rhs[user] == load_val and c.lhs[user] != load_val;
@@ -3849,6 +4065,7 @@ pub fn For(comptime Isa: type) type {
             c.stored = 0;
             c.halves = 0;
             c.called = false;
+            c.mem_alu_narrow32 = false;
             c.returned = false;
             c.s.guard = 0;
             const pair_call = (op == .call or op == .call_indirect) and c.in.f.insts.items(.ty)[first].isPair();
@@ -4205,8 +4422,8 @@ pub fn For(comptime Isa: type) type {
                     const result: ?u32 = if (cell.val > flags.val) c.last - 1 else ovf.value;
                     if (result == null or i != result.?) continue;
                 }
-                // Forwarded FP chains never certify intermediate values: only the final result is committed.
-                if (i < c.last - 1 and c.fp_chain_val != NONE) continue;
+                // Forwarded FP chains and narrow32-masked mem-ALU groups certify only the final result.
+                if (i < c.last - 1 and (c.fp_chain_val != NONE or c.mem_alu_narrow32)) continue;
                 if (i == c.last - 1 and c.fp_chain_val != NONE and
                     (cell.tag != .temp or cell.val != c.fp_chain_val))
                 {

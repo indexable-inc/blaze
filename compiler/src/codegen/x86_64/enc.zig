@@ -303,6 +303,56 @@ pub fn xorIndexed64(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale
     try memIndexed(b, a, 64, 0x33, dst, base, index, scale, d);
 }
 
+pub fn addBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x03, dst, base, d);
+}
+
+pub fn subBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x2b, dst, base, d);
+}
+
+pub fn andBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x23, dst, base, d);
+}
+
+pub fn orBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x0b, dst, base, d);
+}
+
+pub fn xorBase32(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    assert(dst != .rsp);
+    try mem(b, a, 32, 0x33, dst, base, d);
+}
+
+pub fn addIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x03, dst, base, index, scale, d);
+}
+
+pub fn subIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x2b, dst, base, index, scale, d);
+}
+
+pub fn andIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x23, dst, base, index, scale, d);
+}
+
+pub fn orIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x0b, dst, base, index, scale, d);
+}
+
+pub fn xorIndexed32(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(dst != .rsp);
+    try memIndexed(b, a, 32, 0x33, dst, base, index, scale, d);
+}
+
 pub fn cmpReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x39, num(src), dst);
 }
