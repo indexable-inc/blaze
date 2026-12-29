@@ -1,5 +1,7 @@
 const std = @import("std");
 const rust = @import("../mod.zig");
+const effect = @import("../effect.zig");
+const Edition = @import("../ids.zig").Edition;
 const mono = rust.mono;
 const debug = std.debug;
 const heap = std.heap;
@@ -83,7 +85,6 @@ test "rust.ext_effects instances and witnesses" {
 }
 
 test "rust.ext_effects all three-function graphs agree with transitive closure" {
-    const row = @import("../effect.zig");
     const graph = @import("../mono/effects/graph.zig");
     for (0..512) |pattern| {
         var arena = heap.ArenaAllocator.init(testing.allocator);
@@ -109,22 +110,22 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
                 }
             }
         }
-        const seeds = [_]row.Row{ row.bit(.io), row.bit(.alloc), row.bit(.panic) };
+        const seeds = [_]effect.Row{ effect.bit(.io), effect.bit(.alloc), effect.bit(.panic) };
         var local = seeds;
         const actual = try graph.settle(
-            @import("../effect.zig").Row,
+            effect.Row,
             arena.allocator(),
             &starts,
             edges[0..n],
             &local,
-            @import("../effect.zig").cycle,
+            effect.cycle,
         );
         for (0..3) |i| {
             var expected = seeds[i];
             for (0..3) |j| {
                 if (reach[i][j]) {
                     expected |= seeds[j];
-                    if (reach[j][j]) expected |= row.cycle;
+                    if (reach[j][j]) expected |= effect.cycle;
                 }
             }
             try testing.expectEqual(expected, actual[i]);
@@ -208,7 +209,6 @@ test "rust.ext_effects trust requires one nonempty reason" {
 }
 
 test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
-    const row = @import("../effect.zig");
     const graph = @import("../mono/effects/graph.zig");
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -216,29 +216,29 @@ test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
     // 0 calls both 1 and 2. 1 and 2 call each other and 3.
     const starts = [_]usize{ 0, 2, 4, 6, 6 };
     const edges = [_]u32{ 1, 2, 2, 3, 1, 3 };
-    const panic = row.bit(.panic);
-    const alloc = row.bit(.alloc);
-    var local = [_]row.Row{ 0, 0, 0, panic | alloc };
-    const rows = try graph.settleMasked(row.Row, a, &starts, &edges, &local, row.cycle, &.{ 0, panic, 0, 0 });
+    const panic = effect.bit(.panic);
+    const alloc = effect.bit(.alloc);
+    var local = [_]effect.Row{ 0, 0, 0, panic | alloc };
+    const rows = try graph.settleMasked(effect.Row, a, &starts, &edges, &local, effect.cycle, &.{ 0, panic, 0, 0 });
     try testing.expectEqualSlices(
-        row.Row,
-        &.{ panic | alloc | row.cycle, alloc | row.cycle, panic | alloc | row.cycle, panic | alloc },
+        effect.Row,
+        &.{ panic | alloc | effect.cycle, alloc | effect.cycle, panic | alloc | effect.cycle, panic | alloc },
         rows,
     );
     try testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, try graph.witness(a, &starts, &edges, &local, rows, 0, panic));
     // A panic that allocates and an allocation that panics are no cycle of the program, since both are trusted for the
     // rest.
-    var ends = [_]row.Row{ 0, panic, alloc };
+    var ends = [_]effect.Row{ 0, panic, alloc };
     const settled = try graph.settleMasked(
-        row.Row,
+        effect.Row,
         a,
         &.{ 0, 1, 2, 3 },
         &.{ 1, 2, 1 },
         &ends,
-        row.cycle,
+        effect.cycle,
         &.{ 0, ~panic, ~alloc },
     );
-    try testing.expectEqualSlices(row.Row, &.{ panic, panic, alloc }, settled);
+    try testing.expectEqualSlices(effect.Row, &.{ panic, panic, alloc }, settled);
 }
 
 test "rust.ext_effects pure pointers check targets and widen only to ordinary pointers" {
@@ -770,6 +770,59 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
     }
 }
 
+test "rust.ext_effects the limit of a file or a package leaves what a derive makes to its callers" {
+    const prefix = header ++
+        "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose { fn drop(&mut self); } " ++
+        "#[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] trait Clone { fn clone(&self)->Self; } " ++
+        "#[rustc_builtin_macro] macro Clone($i:item) {} unsafe extern \"C\" { fn leaf()->i32; } struct Deep(i32); " ++
+        // The name in front of `may` is a word, not a path that the crate can take.
+        "mod blaze { pub mod may {} } " ++
+        "impl Clone for Deep { #[blaze::may(alloc, block)] fn clone(&self)->Deep {Deep(unsafe {leaf()})} } ";
+    const by_hand = "impl Clone for S {fn clone(&self)->S {S(self.0.clone())}} ";
+    const calls = "#[blaze::may(alloc, block)] " ++ entry ++ "{S(Deep(1)).clone().0.0}";
+    const refused = "Forbidden effect alloc in clone -> clone -> leaf (limit at ";
+    const bits = effect.bit(.alloc) | effect.bit(.block);
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "#[derive(Clone)] struct S(Deep); " ++ calls, null },
+        // Nobody else gets the exception without a word: not who says that something derived an impl.
+        .{ "struct S(Deep); #[automatically_derived] " ++ by_hand ++ calls, refused },
+        .{
+            "macro_rules! made {($s:ident) => {#[automatically_derived] impl Clone for $s {fn clone(&self)->$s {$s(self.0.clone())}}}} struct S(Deep); made!(S); " ++ calls,
+            refused,
+        },
+        .{
+            "#[derive(Clone)] struct S(Deep); fn twice(s:&S)->S {s.clone().clone()} #[blaze::may(alloc, block)] " ++
+                entry ++
+                "{twice(&S(Deep(1))).0.0}",
+            "Forbidden effect alloc in twice -> clone -> clone -> leaf (limit at ",
+        },
+    }) |case| {
+        for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze }) |edition| {
+            for ([_]effect.PackageLimit{ .{}, .{ .bits = bits, .file = "package.bl", .line = 7 } }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const inner = if (limit.bits == 0) "#![blaze::limit(alloc, block)]\n" else "";
+                var src = try mem.concat(a, u8, &.{ inner, prefix, case[0] });
+                if (edition == .blaze) src = try mem.replaceOwned(u8, a, src, "unsafe {", "unsafe(ffi) {");
+                var out: mono.Product = .{ .limit = limit };
+                errdefer debug.print("{s} {d} {s}: {s}\n", .{
+                    @tagName(edition),
+                    limit.bits,
+                    case[0],
+                    out.fault orelse "",
+                });
+                const result = rust.compile.singleEdition(a, src, null, &out, edition);
+                if (case[1]) |expected| {
+                    try testing.expectError(error.EffectViolation, result);
+                    try testing.expect(mem.startsWith(u8, out.fault.?, expected));
+                    if (limit.bits != 0) try testing.expect(mem.endsWith(u8, out.fault.?, "package.bl:7)"));
+                } else try result;
+            }
+        }
+    }
+}
+
 test "rust.ext_effects a generic function answers for its walk and not for what its caller gave" {
     const fixture = @import("unwinding.zig");
     const far =
@@ -821,7 +874,6 @@ test "rust.ext_effects a generic function answers for its walk and not for what 
 
 test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
     const graph = @import("../mono/effects/graph.zig");
-    const effect = @import("../effect.zig");
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
