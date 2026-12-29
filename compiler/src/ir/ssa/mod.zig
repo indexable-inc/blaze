@@ -22,6 +22,7 @@ pub const DomInfo = dom.DomInfo;
 pub const computeDominators = dom.computeDominators;
 pub const computeRpo = dom.computeRpo;
 pub const loopDepths = dom.loopDepths;
+pub const loopForest = dom.loopForest;
 
 const validate = @import("validate.zig");
 pub const ValidateError = validate.ValidateError;

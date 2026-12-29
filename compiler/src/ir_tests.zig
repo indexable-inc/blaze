@@ -67,6 +67,7 @@ comptime {
     _ = @import("ir/opt/vector_rules.zig");
     _ = @import("ir/opt/wanted.zig");
     _ = @import("ir/passes.zig");
+    _ = @import("ir/ssa/dom.zig");
     _ = @import("ir/ssa/frequency.zig");
     _ = @import("ir/ssa/interp.zig");
     _ = @import("ir/ssa/jobs.zig");

@@ -40,6 +40,9 @@ pub fn run(
 pub const Profile = struct {
     often: []u32,
     depth: []const u32,
+    loop_head: []const u32,
+    loop_parent: []const u32,
+    max_depth: u32,
     cold: []const bool,
 };
 
@@ -61,7 +64,9 @@ pub fn profile(
     const number = try scratch.alloc(u32, n);
     const len = try ssa.computeRpo(scratch, f, order, number);
     const depth = try scratch.alloc(u32, n);
-    try ssa.loopDepths(scratch, f, try scratch.alloc(u32, n), depth);
+    const loop_head = try scratch.alloc(u32, n);
+    const loop_parent = try scratch.alloc(u32, n);
+    const max_depth = try ssa.loopForest(scratch, f, try scratch.alloc(u32, n), depth, loop_head, loop_parent);
     const cold = try scratch.alloc(bool, n);
     @memset(cold, false);
     const has_call = try scratch.alloc(bool, n);
@@ -100,7 +105,14 @@ pub fn profile(
         into[to[0]] += part;
         into[to[1]] += here - part;
     }
-    return .{ .often = often, .depth = depth, .cold = cold };
+    return .{
+        .often = often,
+        .depth = depth,
+        .loop_head = loop_head,
+        .loop_parent = loop_parent,
+        .max_depth = max_depth,
+        .cold = cold,
+    };
 }
 
 const Kind = enum { plain, calls, rare };
