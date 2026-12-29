@@ -10,6 +10,8 @@ const sources = @import("sources");
 const Crate = @import("../rust/names/crate.zig").Crate;
 const ids = @import("../rust/ids.zig");
 const format_mod = @import("../rust/names/format.zig");
+const Tokens = @import("../rust/syntax/tokens.zig").Tokens;
+const Origin = Tokens.Origin;
 const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -19,6 +21,7 @@ const Unit = @import("../rust/package/mod.zig").Unit;
 const debug = std.debug;
 const fs = std.fs;
 const heap = std.heap;
+const meta = std.meta;
 
 pub const Key = [32]u8;
 /// All zero, as in a new file, equals no key.
@@ -392,8 +395,16 @@ fn keysBelow(
 /// `Plan.asked` leaves that out, for the bodies that do not read it.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
-    h.update(&c.attributes_digest);
     c.unkeyed.hash(&h);
+    for (c.metadata.items, 0..) |m, d| {
+        for (m.names(), 0..) |name, i| {
+            const text = c.symbols.get(name orelse continue);
+            h.update(mem.asBytes(&[_]u64{ d, i, text.len }));
+            h.update(text);
+        }
+    }
+    // Ends the names, as no definition has this number.
+    h.update(mem.asBytes(&@as(u64, std.math.maxInt(u64))));
     const has_inputs = c.builtins.inputs.count() != 0;
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
@@ -405,10 +416,12 @@ pub fn content(c: *const Crate) Key {
                 const text = c.symbols.get(symbol);
                 h.update(mem.asBytes(&@as(u64, text.len)));
                 h.update(text);
-                // What a macro gave can have the same text and another meaning.
-                if (t.origin != .file) {
-                    h.update(mem.asBytes(&t.context(@intCast(i))));
-                    h.update(mem.asBytes(&t.editionAt(@intCast(i))));
+            }
+            // What a macro gave can have the same text and another meaning. Its place decides nothing.
+            if (t.origin != .file) {
+                const origin = t.origin.at(i);
+                inline for (comptime meta.fieldNames(Origin)) |name| {
+                    if (comptime !mem.eql(u8, name, "span")) hashValue(&h, c, @field(origin, name));
                 }
             }
             if (has_inputs) {
@@ -455,13 +468,13 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
                 h.update(mem.asBytes(&raw));
                 return;
             }
-            inline for (comptime std.meta.fieldNames(V)) |name| {
+            inline for (comptime meta.fieldNames(V)) |name| {
                 if (comptime V == format_mod.Input and mem.eql(u8, name, "literal")) continue;
                 hashValue(h, c, @field(v, name));
             }
         },
         .@"union" => {
-            h.update(mem.asBytes(&@as(u32, @backingInt(std.meta.activeTag(v)))));
+            h.update(mem.asBytes(&@as(u32, @backingInt(meta.activeTag(v)))));
             switch (v) {
                 inline else => |one| hashValue(h, c, one),
             }
@@ -658,7 +671,7 @@ test "rust.reuse a script that prints something else still finds what the last c
         try t.expectEqual(0, judged.status);
         try t.expectEqual(case[1], judged.checked);
         if (last) |l| {
-            try t.expectEqual(mem.eql(u8, case[0], "one") and n == 1, std.meta.eql(l.keys[1], plan_keys[1]));
+            try t.expectEqual(mem.eql(u8, case[0], "one") and n == 1, meta.eql(l.keys[1], plan_keys[1]));
             try t.expectEqual(l.place, judged.own.place.?);
         }
         last = .{ .keys = plan_keys, .place = judged.own.place.? };
@@ -900,18 +913,17 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
     try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
 }
 
-test "rust.reuse verdict content distinguishes names that only their macro tells apart" {
+test "rust.reuse verdict content distinguishes tokens that only their macro tells apart" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const names = @import("../rust/names/crate.zig");
-    const Origin = @import("../rust/syntax/tokens.zig").Tokens.Origin;
     const State = struct {
         fn read(_: A, _: []const u8) ![]const u8 {
             return
             \\#![no_core]
-            \\macro_rules! inner { ($x:ident) => { let x = 1; $x } }
+            \\macro_rules! inner { ($x:ident) => { let x = (1); $x } }
             \\pub fn f(x: bool) { inner!(x); }
             ;
         }
@@ -928,7 +940,7 @@ test "rust.reuse verdict content distinguishes names that only their macro tells
     });
     try t.expectEqual(0, c.faults().len);
     const before = content(&c);
-    // As a procedural macro gives the same word, but as a name of its caller or of an older edition.
+    // As a procedural macro gives the same text, but as a name of its caller, of an older edition or with other spaces.
     var changed: usize = 0;
     for (c.buffers.items) |*source| {
         if (source.tokens.origin == .file) continue;
@@ -938,15 +950,25 @@ test "rust.reuse verdict content distinguishes names that only their macro tells
         defer source.tokens.origin = kept;
         source.tokens.origin = .{ .loose = origins };
         try t.expectEqual(before, content(&c));
-        for (origins, source.tokens.tags) |*o, tag| {
-            if (tag != .ident) continue;
+        for (origins) |*o| {
             const was = o.*;
-            o.context = if (was.context == .root) @fromBackingInt(1) else .root;
-            try t.expect(!mem.eql(u8, &before, &content(&c)));
-            o.* = was;
-            o.edition = .rust2018;
-            try t.expect(!mem.eql(u8, &before, &content(&c)));
-            o.* = was;
+            defer o.* = was;
+            inline for (comptime meta.fieldNames(Origin)) |name| {
+                const field = &@field(o, name);
+                field.* = switch (@TypeOf(field.*)) {
+                    bool => !field.*,
+                    ids.Context => if (field.* == .root) @fromBackingInt(1) else .root,
+                    ids.Edition => if (field.* == .rust2018) .rust2021 else .rust2018,
+                    Tokens.Spacing => if (field.* == .alone) .joined else .alone,
+                    Tokens.Wrap => if (field.* == .syntax) .bare else .syntax,
+                    // Its place, which decides nothing.
+                    ids.Span => .{ .buffer = field.buffer, .token = field.token + 1 },
+                    else => @compileError("no other value for " ++ name),
+                };
+                const same = mem.eql(u8, &before, &content(&c));
+                try t.expectEqual(comptime mem.eql(u8, name, "span"), same);
+                field.* = @field(was, name);
+            }
             changed += 1;
         }
     }

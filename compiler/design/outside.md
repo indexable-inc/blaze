@@ -31,16 +31,18 @@ function that reads the hash, not the crate.
 There are three keys:
 
 - A crate that is read from an image needs equal *input*. `Plan.keys` has all of it, what the script printed too.
-- The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked`, the crate after its macros, and the
-  configuration, because `cfg` and `cfg_attr` leave the same tokens whatever they decide. It also names what is stored
-  about the bodies of a crate below the program.
+- The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked` and the crate after its macros. Three things
+  that decide about the crate are no text of a token, so the key names them too: the configuration, because `cfg` and
+  `cfg_attr` leave the same tokens whatever they decide, the names that attributes give, as in
+  `#[lang = env!("NAME")]`, and what a macro says of its tokens beside their text, such as whose name one is and its
+  edition. The key also names what is stored about the bodies of a crate below the program.
 - The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script
   printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
   read is equal.
 
 The last is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the later
-stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest, of which `Unkeyed.hash` gives the key of a
-verdict what no token shows. A test names the few files that may read `unkeyed`: they expand, link, show the configuration
+stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest. `Unkeyed.hash` puts the configuration in
+the key of a verdict. A test names the few files that may read `unkeyed`: they expand, link, show the configuration
 to a person, or put it in the key of a verdict. A stage that needs one more value gets it in `Settings`, and then the key
 has it by itself.
 

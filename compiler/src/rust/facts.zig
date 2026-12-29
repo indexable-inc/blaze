@@ -9,7 +9,6 @@ const ids = @import("ids.zig");
 const tree = @import("syntax/tree.zig");
 const defs = @import("names/defs.zig");
 const Crate = @import("names/crate.zig").Crate;
-const Attrs = @import("names/attrs.zig").Attrs;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
 const SelfKey = @import("types/query.zig").SelfKey;
@@ -233,14 +232,10 @@ pub const Facts = struct {
             .argument, .array_length, .repeat_count, .condition, .inline_body, .record_default => {},
             inline .parameter, .block => |p| try to.definition(out, around, p),
         }
-        // The names that attributes give. A macro can make one, and then no token of the attribute has it.
-        const m = f.db.crates.unkept[d.crate].metadata.items[d.index];
-        inline for (comptime meta.fieldNames(Attrs), 0..) |field, i| {
-            if (@FieldType(Attrs, field) == ?ids.Symbol) {
-                if (@field(m, field)) |s| {
-                    out.word(i + 1);
-                    out.bytes(f.db.symbols.get(s));
-                }
+        for (f.db.crates.unkept[d.crate].metadata.items[d.index].names(), 1..) |named, i| {
+            if (named) |s| {
+                out.word(@intCast(i));
+                out.bytes(f.db.symbols.get(s));
             }
         }
         out.word(0);
@@ -929,7 +924,7 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
 }
 
 // The text is the same here, and only what a build script printed is not. All that an answer can read of that is in
-// these digests, because no key of a body has it.
+// these digests, because no key of a body of the program's own crates has it.
 test "rust.facts another environment or configuration changes the parts that it made and nothing else" {
     const t = std.testing;
     const macros =

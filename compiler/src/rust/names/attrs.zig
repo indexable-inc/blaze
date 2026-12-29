@@ -139,6 +139,22 @@ pub const Attrs = struct {
 
     const single = .{ "places", path_word, "macro_names", "features", "procedural", "no_given" };
 
+    const symbol_fields = blk: {
+        var list: []const Str = &.{};
+        for (meta.fieldNames(Attrs)) |name| {
+            if (@FieldType(Attrs, name) == ?ids.Symbol) list = list ++ .{name};
+        }
+        break :blk list;
+    };
+
+    /// The names that attributes give, always in the same places. A macro can make one, as in
+    /// `#[lang = env!("NAME")]`, and then no token of the attribute has it.
+    pub fn names(m: *const Attrs) [symbol_fields.len]?ids.Symbol {
+        var out: [symbol_fields.len]?ids.Symbol = undefined;
+        inline for (symbol_fields, &out) |field, *name| name.* = @field(m, field);
+        return out;
+    }
+
     /// Whether other definitions can have the same but for `places`.
     fn common(m: *const Attrs) bool {
         return m.path == null and
@@ -1158,7 +1174,6 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
             try c.fault(at, .invalid_attribute, name);
             continue;
         }
-        c.noteAttribute(value);
         const sym = try c.intern(value);
         slot.* = sym;
         if (names != null) continue;

@@ -186,8 +186,6 @@ pub const Crate = struct {
     bytes: usize = 0,
     /// One of its files has no tree, so what else it seems to lack says nothing.
     lost: bool = false,
-    /// Names the values that macros gave to attributes, as in `#[lang = env!("NAME")]`. No buffer shows them.
-    attributes_digest: [32]u8 = @splat(0),
     /// Files whose very text an `include` macro gave.
     raw: List(Str) = .empty,
     total: usize = 0,
@@ -536,14 +534,6 @@ pub const Crate = struct {
 
     pub fn text(c: *const Crate, s: Symbol) Str {
         return c.symbols.get(s);
-    }
-
-    /// Notes what a macro gave as the value of an attribute.
-    pub fn noteAttribute(c: *Crate, value: Str) void {
-        var h = std.crypto.hash.Blake3.init(.{});
-        h.update(&c.attributes_digest);
-        h.update(value);
-        h.final(&c.attributes_digest);
     }
 
     pub fn langItems(c: *const Crate) []const Item {

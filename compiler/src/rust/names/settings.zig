@@ -95,7 +95,8 @@ pub const Settings = struct {
         return s;
     }
 
-    pub fn hash(s: *const Settings, h: *std.crypto.hash.Blake3) void {
+    /// By content, which is the same in the next run while no address is.
+    pub fn hash(s: *const Settings, h: anytype) void {
         hashed(s, h);
     }
 
@@ -110,15 +111,15 @@ pub const Settings = struct {
     }
 };
 
-/// The keys of the stored bodies and instances of the program's own crates lack it, so none of those may follow from
-/// it. `verdicts.keys` has `cfg`, and so has all that is named by it: the verdict on a whole crate, and what is stored
-/// for the crates below the program. The test below names who may read it.
+/// Named so because the keys of the stored bodies and instances of the program's own crates lack it, so none of those
+/// may follow from it. `verdicts.keys` has `cfg`, and so has all that is named by it: the verdict on a whole crate, and
+/// what is stored for the crates below the program. The test below names who may read it.
 pub const Unkeyed = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
     /// Not in the key of a verdict either. A new field is in it until it has a reason to be here.
     pub const elsewhere = .{
         // What the expansion took from these is in its tokens, the inputs of its builtins, its faults or
-        // `Crate.attributes_digest`.
+        // the names in `Attrs`.
         "source", "env",       "outputs", "without",
         // Only linking reads them, and no verdict is about that.
         "links",  "link_dirs",
@@ -152,7 +153,7 @@ pub const Unkeyed = struct {
     }
 };
 
-/// All of it but what is `elsewhere` or `unsaved`, by content, which is the same in the next run while no address is.
+/// All of it but what is `elsewhere` or `unsaved`, by content.
 fn hashed(s: anytype, h: anytype) void {
     const T = @TypeOf(s.*);
     inline for (comptime meta.fieldNames(T)) |name| {
