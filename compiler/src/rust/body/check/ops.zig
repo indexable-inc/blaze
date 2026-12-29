@@ -642,6 +642,7 @@ pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
             } else null;
             const v = try borrowedValue(checker, x.value, target);
             if (x.raw) {
+                if (v == T.err) return v;
                 if (!hasAddress(checker, x.value)) return checker.fault(x.value, .invalid_raw_place, .err, .err);
                 return pointer(checker.ts, v, x.mutability);
             }
