@@ -817,12 +817,12 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     // The guest holds more than it waited for and less than its limit. The machine keeps all for others, or nothing.
     const Hold = struct {
         fn some(_: *const Place) usize {
-            const words = heap.page_allocator.alloc(u8, 32 << 20) catch return refusal(1);
-            @memset(words, 1);
-            mem.doNotOptimizeAway(words.ptr);
+            const bytes = heap.page_allocator.alloc(u8, 32 << 20) catch return refusal(1);
+            @memset(bytes, 1);
+            mem.doNotOptimizeAway(bytes.ptr);
             // The worker looks several times meanwhile.
-            const pause_ns = linux.timespec{ .sec = 0, .nsec = 400 * time.ns_per_ms };
-            _ = linux.nanosleep(&pause_ns, null);
+            const rest = linux.timespec{ .sec = 0, .nsec = 400 * time.ns_per_ms };
+            _ = linux.nanosleep(&rest, null);
             return 0;
         }
     };
@@ -836,8 +836,10 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         const got = try attempt(a, &p, Hold.some, small);
         if (got.status != case.want or (case.want == .done and got.result != 0)) {
             failures += 1;
-            debug.print("WRONG a run past what it waited for ended with {t}, and shall end with {t}\n", .{
-                got.status, case.want,
+            debug.print("WRONG a run past what it waited for gave {?d} and ended with {t}, and shall end with {t}\n", .{
+                got.result,
+                got.status,
+                case.want,
             });
         }
     }
