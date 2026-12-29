@@ -228,7 +228,7 @@ fn propagateColdPreds(
 
 /// How much of 1024 goes the first way.
 fn share(a: Kind, b: Kind, a_leaves: bool, b_leaves: bool) u64 {
-    if ((a == .rare) != (b == .rare)) return if (a == .rare) 1 else 1023;
+    if ((a == .rare) != (b == .rare)) return if (a == .rare) 0 else 1024;
     if (a_leaves != b_leaves) return if (a_leaves) 1024 / turns else 1024 - 1024 / turns;
     if ((a == .calls) != (b == .calls)) return if (a == .calls) 256 else 768;
     return 512;

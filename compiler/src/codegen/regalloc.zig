@@ -488,6 +488,7 @@ pub fn For(comptime Config: type) type {
             often: []const u32,
             depth: []const u32,
             cold: []const bool,
+            folded: []const bool,
             alive: *const Alive,
             loose: []const bool,
             worth: []const u64,
@@ -524,8 +525,9 @@ pub fn For(comptime Config: type) type {
                 const often = profile.often;
                 const alive = try scratch.create(Alive);
                 alive.* = if (two_address) try Alive.initTwoAddress(scratch, func) else try Alive.init(scratch, func);
+                const folded = try computeFolded(scratch, func, mode, alive);
                 const loose = try scratch.alloc(bool, func.insts.len);
-                const worth = try worths(scratch, func, mode, alive, often, loose);
+                const worth = try worths(scratch, func, mode, alive, often, folded, loose);
                 const alone = try scratch.alloc(bool, func.insts.len);
                 for (alone, 0..) |*x, i| {
                     x.* = isRemat(func, mode, @intCast(i));
@@ -542,6 +544,7 @@ pub fn For(comptime Config: type) type {
                     .often = often,
                     .depth = profile.depth,
                     .cold = profile.cold,
+                    .folded = folded,
                     .alive = alive,
                     .loose = loose,
                     .worth = worth,
@@ -553,6 +556,7 @@ pub fn For(comptime Config: type) type {
                         alive,
                         often,
                         profile.cold,
+                        folded,
                         webs,
                         wishes.items,
                         callee_clobbers,
@@ -789,7 +793,7 @@ pub fn For(comptime Config: type) type {
                     cands.items.len = 0;
                     for (order) |w| {
                         if (has_fp_bank and tys[w].isFloat()) continue;
-                        if (p.isRematWeb(w)) continue;
+                        if (p.isRematWeb(w) or self.folded[w]) continue;
                         const loc = p.where[w];
                         if (loc.tag == .spill) {
                             const w2: i64 = @intCast(@min(2 *| p.webs.web[w].worth, Placing.never - 1));
@@ -1104,11 +1108,16 @@ pub fn For(comptime Config: type) type {
                                 continue;
                             },
                         }
-                        if (lives and self.at(v).tag == .spill) sum[3] += here;
+                        if (lives and self.at(v).tag == .spill) {
+                            sum[3] += if (self.folded[v]) frequency.cold_weight else here;
+                        }
                         var inputs = f.operands(i);
                         while (inputs.next()) |x| {
                             if (self.alive.of(x.value).len != 0 and self.at(x.value).tag == .spill) {
-                                sum[4] += self.often[x.block orelse b];
+                                sum[4] += if (self.folded[x.value])
+                                    frequency.cold_weight
+                                else
+                                    self.often[x.block orelse b];
                             }
                         }
                     }
@@ -1193,6 +1202,89 @@ pub fn For(comptime Config: type) type {
             }
         };
 
+        fn isScalarMem(op: Op) bool {
+            return switch (op) {
+                .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => true,
+                else => false,
+            };
+        }
+
+        /// Conservatively marks single-use, same-block, immediately-adjacent definitions that native instruction
+        /// selection folds into flags or indexed memory operands with zero destination register write.
+        /// They still receive valid register or spill homes for soundness, but rank after real webs and do not
+        /// distort spill cost models.
+        fn computeFolded(
+            scratch: Allocator,
+            func: *const Function,
+            mode: CodegenMode,
+            alive: *const Alive,
+        ) ![]const bool {
+            const n = func.insts.len;
+            const folded = try scratch.alloc(bool, n);
+            @memset(folded, false);
+            if (mode != .native) return folded;
+            const ops = func.insts.items(.op);
+            const lhs = func.insts.items(.lhs);
+            const rhs = func.insts.items(.rhs);
+            const aux = func.insts.items(.aux);
+            const tys = func.insts.items(.ty);
+            for (0..n) |i| {
+                if (alive.of(i).len == 0 or alive.count[i] != 1) continue;
+                const u = alive.user[i];
+                if (u != i + 1 or u >= n or alive.home[u] != alive.home[i]) continue;
+                switch (ops[i]) {
+                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
+                        folded[i] = (ops[u] == .branch and lhs[u] == i) or
+                            (ops[u] == .select and lhs[u] == i and rhs[u] != i and aux[u] != i and
+                                tys[u].isIntOrPtr() and tys[u] != .u16);
+                    },
+                    .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
+                        folded[i] = ops[u] == .branch and lhs[u] == i;
+                    },
+                    .add => {
+                        if (tys[i].byteWidth() != 8 or !isScalarMem(ops[u]) or lhs[u] != i) continue;
+                        if (ops[u].isStore() and rhs[u] == i) continue;
+                        const off = if (ops[u].isStore()) aux[u] else rhs[u];
+                        if (off != 0) continue;
+                        const lo = ops[lhs[i]];
+                        const ro = ops[rhs[i]];
+                        if (lo == .const_u64 or ro == .const_u64 or
+                            lo == .stack_alloc or ro == .stack_alloc or
+                            lo == .argument_area or ro == .argument_area) continue;
+                        if (!two_address and (lo == .shl or ro == .shl or
+                            lo == .lsr or ro == .lsr or lo == .asr or ro == .asr)) continue;
+                        folded[i] = true;
+                    },
+                    .gep => {
+                        if (!two_address or tys[i].byteWidth() != 8 or !isScalarMem(ops[u]) or lhs[u] != i) continue;
+                        if (ops[u].isStore() and rhs[u] == i) continue;
+                        if (aux[i] != 1 and aux[i] != 2 and aux[i] != 4 and aux[i] != 8) continue;
+                        const off = if (ops[u].isStore()) aux[u] else rhs[u];
+                        if (off != 0) continue;
+                        const ro = ops[rhs[i]];
+                        if (ro == .stack_alloc or ro == .argument_area) continue;
+                        folded[i] = true;
+                    },
+                    .umulh => {
+                        if (!two_address or tys[i] != .u64 or i == 0 or u + 1 >= n) continue;
+                        if (alive.home[i - 1] != alive.home[i]) continue;
+                        if (ops[i - 1] != .mul or lhs[i - 1] != lhs[i] or rhs[i - 1] != rhs[i]) continue;
+                        const lo = ops[lhs[i]];
+                        const ro = ops[rhs[i]];
+                        if (lo == .stack_alloc or ro == .stack_alloc or
+                            lo == .argument_area or ro == .argument_area or
+                            (lo == .const_u64 and ro == .const_u64)) continue;
+                        if (ops[u] != .cmp_ne or alive.count[u] != 1 or alive.user[u] != u + 1) continue;
+                        if (alive.home[u + 1] != alive.home[i] or ops[u + 1] != .branch or lhs[u + 1] != u) continue;
+                        const other = if (lhs[u] == i) rhs[u] else if (rhs[u] == i) lhs[u] else continue;
+                        if (ops[other] == .const_u64 and func.constValueAt(other) == 0) folded[i] = true;
+                    },
+                    else => {},
+                }
+            }
+            return folded;
+        }
+
         /// What each value costs in memory: a store where it is made, a load for each read. A constant costs what it
         /// takes to make it at each read that cannot have it in the instruction, less what it takes to make it once.
         /// Where that is nothing it is loose, and needs no place.
@@ -1202,6 +1294,7 @@ pub fn For(comptime Config: type) type {
             mode: CodegenMode,
             alive: *const Alive,
             often: []const u32,
+            folded: []const bool,
             loose: []bool,
         ) ![]u64 {
             const n = func.insts.len;
@@ -1233,7 +1326,7 @@ pub fn For(comptime Config: type) type {
                 if (alive.of(i).len == 0) continue;
                 const here = often[if (op == .param) 0 else alive.home[i]];
                 if (!isRemat(func, mode, @intCast(i))) {
-                    worth[i] += here;
+                    worth[i] = if (folded[i]) frequency.cold_weight else worth[i] + here;
                     continue;
                 }
                 if (op == .const_u64) {
@@ -1422,6 +1515,7 @@ pub fn For(comptime Config: type) type {
             alive: *const Alive,
             often: []const u32,
             cold: []const bool,
+            folded: []const bool,
             webs: webs_.Webs,
             /// Sorted by web, both ways for two values.
             wishes: []const webs_.Wish,
@@ -1457,6 +1551,7 @@ pub fn For(comptime Config: type) type {
                 alive: *const Alive,
                 often: []const u32,
                 cold: []const bool,
+                folded: []const bool,
                 webs: webs_.Webs,
                 moves: []const webs_.Wish,
                 masks: ?[]const u32,
@@ -1472,6 +1567,7 @@ pub fn For(comptime Config: type) type {
                     .alive = alive,
                     .often = often,
                     .cold = cold,
+                    .folded = folded,
                     .webs = webs,
                     .wishes = &.{},
                     .first_wish = &.{},
@@ -1763,7 +1859,7 @@ pub fn For(comptime Config: type) type {
                     try next.append(self.a, .{
                         .web = @intCast(v),
                         .rate = rate,
-                        .cold = metrics.cold_only,
+                        .cold = metrics.cold_only or self.folded[v],
                     });
                 }
                 mem.sort(Next, next.items, {}, Next.before);
@@ -1961,7 +2057,9 @@ pub fn For(comptime Config: type) type {
                     return true;
                 }
                 const r: u5 = @intCast(wanted);
-                if (!self.free(r, self.webs.web[web].spans)) return false;
+                const in_bank = mem.findScalar(u5, self.pool, r) != null or
+                    mem.findScalar(u5, self.kept, r) != null;
+                if (!in_bank or !self.free(r, self.webs.web[web].spans)) return false;
                 self.take(web, r);
                 return true;
             }
@@ -3452,4 +3550,227 @@ test "regalloc amortizes callee-saved register cost across disjoint branch-decay
     const nf = try nb.finish();
     const nplan = try arm.Splits.Plan.init(a, &nf, .native, null, &.{});
     try t.expectEqual(@as(u32, 0), (nplan.placing.used >> 19) & 1);
+}
+
+test "regalloc folds cmp and indexed add in bounds-checked hot loop without spilling invariants" {
+    const t = testing;
+    const x86 = @import("x86_64.zig");
+    const aarch64 = @import("aarch64.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    const builtin = @import("builtin");
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Bounds- and overflow-checked strided byte transform:
+    //   for i in 0..n { idx = i * stride (overflow -> trap); if idx >= src_len { trap };
+    //                   v = src[idx] ^ prev; dst[i] = v; prev = v; acc += v; }
+    var b = try ssa.SsaBuilder.init(a, "bounds_loop_folded", &.{ .ptr, .u64, .ptr, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const checked = try b.createBlock();
+    const trap_ovf = try b.createBlock();
+    const trap_oob = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const dst_ptr = try b.param(0);
+    const n = try b.param(1);
+    const src_ptr = try b.param(2);
+    const src_len = try b.param(3);
+    const stride = try b.param(4);
+    const init_prev = try b.param(5);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.declareVar(2, .u64);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, init_prev);
+    try b.writeVar(2, entry, zero);
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const prev = try b.readVar(1, head);
+    const acc = try b.readVar(2, head);
+    const keep = try b.cmp(.cmp_ult, i, n);
+    try b.branch(keep, body, exit);
+
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const idx = try b.mul(i, stride);
+    const hi = try b.umulh(i, stride);
+    const ovf = try b.cmp(.cmp_ne, hi, zero);
+    try b.branch(ovf, trap_ovf, checked);
+
+    b.switchToBlock(checked);
+    try b.sealBlock(checked);
+    const body_ok = try b.createBlock();
+    const in_bounds = try b.cmp(.cmp_ult, idx, src_len);
+    try b.branch(in_bounds, body_ok, trap_oob);
+
+    b.switchToBlock(body_ok);
+    try b.sealBlock(body_ok);
+    const src_addr = try b.add(src_ptr, idx);
+    const byte = try b.load8(src_addr, 0);
+    const v = try b.bitXor(byte, prev);
+    const dst_addr = try b.add(dst_ptr, i);
+    try b.store8(dst_addr, v, 0);
+    const acc_next = try b.add(acc, v);
+    const i_next = try b.add(i, one);
+    try b.writeVar(0, body_ok, i_next);
+    try b.writeVar(1, body_ok, v);
+    try b.writeVar(2, body_ok, acc_next);
+    try b.jump(head);
+    try b.sealBlock(head);
+
+    b.switchToBlock(trap_ovf);
+    try b.sealBlock(trap_ovf);
+    try b.trap();
+
+    b.switchToBlock(trap_oob);
+    try b.sealBlock(trap_oob);
+    try b.trap();
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(acc);
+
+    const f = try b.finish();
+    const X64LoopArch = For(struct {
+        pub const CodegenMode = x86.CodegenMode;
+        pub const CodegenError = x86.CodegenError;
+        pub const MAX_PARAMS = 16;
+        pub const row = ssa.convention.of(.sysv);
+        pub const LINK_REGISTER = false;
+        pub const THREAD_LOST: ?u16 = null;
+        pub const REMAT_CONSTANTS = true;
+        pub const SAVES = true;
+        pub const TWO_ADDRESS = true;
+        pub const MAX_REGS = 16;
+        pub const ARG_REGS: []const u5 = row.gp;
+        pub const RESULT_REGS: []const u5 = row.result_gp;
+        pub const CALLER_REGS: []const u5 = &.{ 7, 6, 2, 1, 8, 9 };
+        pub const NATIVE_CALLER_REGS = CALLER_REGS;
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+        pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3 };
+        pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+        pub const MAX_FRAME = math.maxInt(u24);
+
+        pub fn guardedFrame(_: CodegenMode) bool {
+            return false;
+        }
+
+        pub fn validAlignment(_: u32) bool {
+            return true;
+        }
+
+        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+            return true;
+        }
+
+        pub fn savedVector(_: u5) bool {
+            return false;
+        }
+
+        pub fn canFoldConst(_: *const Function, _: ValueId, _: u32, _: bool) bool {
+            return false;
+        }
+
+        pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+            return false;
+        }
+
+        pub fn constMaterializeCost(_: u64) u32 {
+            return 1;
+        }
+
+        pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+            return false;
+        }
+
+        pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+            return CALLEE_REGS_NATIVE;
+        }
+
+        pub fn fpClobbers(_: *const Function, _: usize, _: ?[]const u16) u16 {
+            return 0;
+        }
+    });
+    const plan = try X64LoopArch.Plan.init(a, &f, .native, null, &.{});
+    var folded_cmps: usize = 0;
+    var folded_adds: usize = 0;
+    var folded_umulh: usize = 0;
+    for (f.insts.items(.op), 0..) |op, v_idx| {
+        if (!plan.folded[v_idx]) continue;
+        switch (op) {
+            .cmp_ult, .cmp_ne => folded_cmps += 1,
+            .add => folded_adds += 1,
+            .umulh => folded_umulh += 1,
+            else => {},
+        }
+    }
+    try t.expectEqual(@as(usize, 3), folded_cmps);
+    try t.expectEqual(@as(usize, 2), folded_adds);
+    try t.expectEqual(@as(usize, 1), folded_umulh);
+    // Every live non-folded, non-remat value fits in x86-64 GPRs with zero spills once folded ops
+    // stop stealing registers (folded ops themselves may receive unused spill homes at zero cost).
+    for (0..f.insts.len) |v_idx| {
+        const vid: ValueId = @intCast(v_idx);
+        if (plan.alive.of(v_idx).len == 0 or plan.folded[v_idx] or plan.placing.isRematWeb(vid)) continue;
+        try t.expect(plan.at(vid).tag == .reg);
+    }
+
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var sysv = try x86.compileModule(a, &m, .native);
+    defer sysv.deinit(a);
+    var win64 = try x86.compileModule(a, &m, .native_windows);
+    defer win64.deinit(a);
+    var arm64 = try aarch64.compileModule(a, &m, .native, .{});
+    defer arm64.deinit(a);
+
+    // On AArch64 (`!two_address`), `load8(base + (idx << 2))` must NOT be marked folded because
+    // selection can fold `shl` into `add` and then reject indexed-memory fusion for mismatched scale.
+    {
+        const arm = @import("aarch64/regalloc.zig");
+        var ab = try ssa.SsaBuilder.init(a, "arm_shift_add_unfolded", &.{ .ptr, .u64 }, .u64);
+        defer ab.deinit();
+        ab.switchToBlock(try ab.createBlock());
+        const base = try ab.param(0);
+        const ix = try ab.param(1);
+        const sh = try ab.shl(ix, try ab.constU64(2));
+        const addr = try ab.add(base, sh);
+        const loaded = try ab.load8(addr, 0);
+        try ab.ret(loaded);
+        const af = try ab.finish();
+        const aplan = try arm.Splits.Plan.init(a, &af, .native, null, &.{});
+        for (af.insts.items(.op), 0..) |op, v_idx| {
+            if (op == .add) try t.expect(!aplan.folded[v_idx]);
+        }
+    }
+
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        var jit = try JitArena.load(a, &sysv);
+        defer jit.deinit();
+        const run = try jit.getFn(*const fn ([*]u8, u64, [*]const u8, u64, u64, u64) callconv(.c) u64, 0);
+        var src: [32]u8 = undefined;
+        var dst: [8]u8 = @splat(0);
+        for (&src, 0..) |*s, k| s.* = @intCast((k * 17 + 5) & 0xff);
+        const got = run(&dst, dst.len, &src, src.len, 3, 0x5a);
+        var exp_prev: u8 = 0x5a;
+        var exp_acc: u64 = 0;
+        for (0..dst.len) |k| {
+            const ev = src[k * 3] ^ exp_prev;
+            try t.expectEqual(ev, dst[k]);
+            exp_prev = ev;
+            exp_acc +%= ev;
+        }
+        try t.expectEqual(exp_acc, got);
+    }
 }
