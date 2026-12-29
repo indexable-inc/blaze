@@ -77,6 +77,8 @@ pub const Job = struct {
     stdin: ?Z = null,
     /// Where requests to the driver lie, which works for the guest meanwhile.
     ask: ?Z = null,
+    /// How much memory the machine has ready for runs. A test gives a machine of its own.
+    ready: *const fn () error{HostMemoryUnknown}!u64 = readyBytes,
     start: union(enum) {
         program: struct { image: Z, args: [:null]const ?[*:0]const u8, env: [:null]const ?[*:0]const u8 },
         /// For tests. It has the files that the test has.
@@ -708,7 +710,7 @@ pub fn run(a: A, job: Job) !Status {
     assert(job.limits.processes > 0);
     assert(job.limits.processes <= linux_tree.max);
     const parent = linux.getppid();
-    const share = try room(job.limits);
+    const share_bytes = try room(job);
     const subreaper = 36;
     if (linux.errno(linux.prctl(subreaper, 1, 0, 0, 0)) != .SUCCESS) return error.HostConfinement;
     const act: linux.Sigaction = .{ .handler = .{ .handler = stop }, .mask = linux.sigemptyset(), .flags = 0 };
@@ -739,7 +741,7 @@ pub fn run(a: A, job: Job) !Status {
     };
     const result = watch(
         job,
-        share,
+        share_bytes,
         .{ .grants = job.grants, .known = job.known, .listener = listener, .tree = &tree },
         pid,
         parent,
@@ -753,28 +755,28 @@ pub fn run(a: A, job: Job) !Status {
     return result;
 }
 
-/// The bytes that a run may take on a machine that has `all` bytes of memory, `free` of them ready. Null when it has to
-/// wait. So one run alone is ended before it takes what is kept for other programs, however far its limit goes.
-fn shareOf(l: Limits, all: u64, free: u64) ?u64 {
-    assert(l.ready_bytes <= l.memory);
-    // What the person's own programs keep, at most.
-    const spare = @min(4 << 30, all / 4);
-    if (free < l.ready_bytes + spare) return null;
-    const share = @min(l.memory, free - spare);
-    assert(share >= l.ready_bytes);
-    return share;
+/// Bytes that a machine has ready beyond what the person's own programs keep. It has `all_bytes` of memory,
+/// `free_bytes` of them ready.
+pub fn beyondSpare(all_bytes: u64, free_bytes: u64) u64 {
+    return free_bytes -| @min(4 << 30, all_bytes / 4);
 }
 
-/// Waits until a new run has room, as the system estimates it, and says how much. Every guest counts with what it holds
-/// now, whoever started it. Tools that start together do not see what the others will take, so together they can take
-/// more.
-fn room(l: Limits) !u64 {
+/// The same of this machine, as the system estimates it. Every guest counts with what it holds now, whoever started it.
+/// So tools that start together do not see what the others will take, and together they can take more.
+fn readyBytes() error{HostMemoryUnknown}!u64 {
+    var text: [4096]u8 = undefined;
+    const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
+    const all_bytes = number(said, "MemTotal:") orelse return error.HostMemoryUnknown;
+    const free_bytes = number(said, "MemAvailable:") orelse return error.HostMemoryUnknown;
+    return beyondSpare(all_bytes, free_bytes);
+}
+
+/// Waits until a new run has room, and says how much it may take before somebody looks again.
+fn room(job: Job) !u64 {
+    assert(job.limits.ready_bytes <= job.limits.memory);
     for (0..600) |_| {
-        var text: [4096]u8 = undefined;
-        const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
-        const all = number(said, "MemTotal:") orelse return error.HostMemoryUnknown;
-        const free = number(said, "MemAvailable:") orelse return error.HostMemoryUnknown;
-        if (shareOf(l, all, free)) |share| return share;
+        const ready_bytes = try job.ready();
+        if (ready_bytes >= job.limits.ready_bytes) return ready_bytes;
         const pause = linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
     }
@@ -863,17 +865,10 @@ fn now() u64 {
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 }
 
-/// How a run ends that holds this many bytes. Only its own limit is one to report: with a smaller share, the machine
-/// had no room for the rest.
-fn tooMuch(l: Limits, share: u64, held: u64) ?Status {
-    assert(share <= l.memory);
-    if (held > l.memory) return .memory;
-    return if (held > share) .busy else null;
-}
-
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
-fn watch(job: Job, share: u64, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
+fn watch(job: Job, given_bytes: u64, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
     const l = job.limits;
+    var share_bytes = given_bytes;
     assert(s.tree.?.most == l.processes);
     const ended = linux.pidfd_open(pid, 0);
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
@@ -906,7 +901,14 @@ fn watch(job: Job, share: u64, s: answers.Supervisor, pid: linux.pid_t, parent: 
         looked = time;
         const sum = try s.tree.?.look();
         if (sum.count > l.processes) return .processes;
-        if (tooMuch(l, share, sum.bytes -| sum.count * job.copied)) |status| return status;
+        const held_bytes = sum.bytes -| sum.count * job.copied;
+        if (held_bytes > l.memory) return .memory;
+        if (held_bytes > share_bytes) {
+            // Within its own limit, so only a machine that has no more ready ends it.
+            const more_bytes = try job.ready();
+            if (more_bytes == 0) return .busy;
+            share_bytes = held_bytes + more_bytes;
+        }
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);
@@ -989,41 +991,6 @@ test "rust.host a script on Linux sees the directories above what it may read, a
             parse(a, &.{ "worker", bad, "/x/image", "/ws/a", "/x/out", "+exec" }),
         );
     }
-}
-
-test "rust.host a run starts once its memory is ready, and alone it leaves what is kept for other programs" {
-    const host = @import("mod.zig").Limits;
-    const gb = 1 << 30;
-    // `least` has to be ready. The run may then take `share`, or `most` when all of the machine is ready.
-    const Case = struct { limits: host, all: u64, least: u64, share: u64, most: u64 };
-    for ([_]Case{
-        .{ .limits = .tool, .all = 64 * gb, .least = 6 * gb, .share = 2 * gb, .most = 4 * gb },
-        .{ .limits = .tool, .all = 16 * gb, .least = 6 * gb, .share = 2 * gb, .most = 4 * gb },
-        .{ .limits = .tool, .all = 4 * gb, .least = 3 * gb, .share = 2 * gb, .most = 3 * gb },
-        .{ .limits = .program, .all = 4 * gb, .least = 5 * gb / 4, .share = gb / 4, .most = gb / 4 },
-    }) |case| {
-        const l: Limits = .{
-            .cpu = 1,
-            .file = 1,
-            .wall = 1,
-            .all = 1,
-            .memory = case.limits.memory,
-            .ready_bytes = case.limits.readyBytes(),
-        };
-        try testing.expectEqual(null, shareOf(l, case.all, case.least - 1));
-        try testing.expectEqual(case.share, shareOf(l, case.all, case.least));
-        try testing.expectEqual(case.most, shareOf(l, case.all, case.all));
-    }
-}
-
-test "rust.host a run that fills its share meets a busy machine, and only its own limit is a limit" {
-    const l: Limits = .{ .cpu = 1, .file = 1, .wall = 1, .all = 1, .memory = 400, .ready_bytes = 150 };
-    try testing.expectEqual(null, tooMuch(l, 150, 150));
-    try testing.expectEqual(.busy, tooMuch(l, 150, 151));
-    try testing.expectEqual(.busy, tooMuch(l, 150, 400));
-    try testing.expectEqual(.memory, tooMuch(l, 150, 401));
-    try testing.expectEqual(null, tooMuch(l, 400, 400));
-    try testing.expectEqual(.memory, tooMuch(l, 400, 401));
 }
 
 test "rust.host linux worker accepts +stdin inside tool cache and rejects paths outside it" {

@@ -345,8 +345,14 @@ static uint64_t available(void) {
     int level;
     uint64_t all;
     size_t n = sizeof(level), m = sizeof(all);
-    if (sysctlbyname("kern.memorystatus_level", &level, &n, NULL, 0) || sysctlbyname("hw.memsize", &all, &m, NULL, 0)) return UINT64_MAX;
+    if (sysctlbyname("kern.memorystatus_level", &level, &n, NULL, 0) || sysctlbyname("hw.memsize", &all, &m, NULL, 0)) return UINT64_MAX / 2;
     return all / 100 * level;
+}
+
+// Beyond what the person's own programs keep. As in linux_worker.zig: every guest counts with what it holds now.
+static uint64_t ready_bytes(void) {
+    const uint64_t free_bytes = available();
+    return free_bytes > SPARE ? free_bytes - SPARE : 0;
 }
 
 // The driver takes a request away once its answer is there. A half-written one has no such name yet.
@@ -363,7 +369,7 @@ static volatile sig_atomic_t stopped;
 static void stop(int signal) { (void)signal; stopped = 1; }
 
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid, int most, int tool, const struct bounds *b, uint64_t share, const char *ask, const char *run, int *gone) {
+static int supervise(pid_t pid, int most, int tool, const struct bounds *b, uint64_t share_bytes, const char *ask, const char *run, int *gone) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
@@ -384,8 +390,12 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, uint
         if ((tool || ask) && sum.user + NEAR >= most) crowded = 1;
         if (sum.own > (int)b->processes) return 76;
         if (sum.memory > b->memory) return 74;
-        // The machine had less ready than the limit.
-        if (sum.memory > share) return 75;
+        if (sum.memory > share_bytes) {
+            // Within its own limit, so only a machine that has no more ready ends it.
+            const uint64_t more_bytes = ready_bytes();
+            if (!more_bytes) return 75;
+            share_bytes = sum.memory + more_bytes;
+        }
         if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu) return 78;
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
@@ -424,13 +434,11 @@ int main(int argc, char **argv) {
     argc--;
     if (confined) return guest(argc, argv, &limits);
     const int tool = is_tool(argc, argv);
-    // As in linux_worker.zig: every guest counts with what it holds now, whoever started it.
-    uint64_t free_bytes;
-    for (int waits = 0; (free_bytes = available()) < limits.ready_bytes + SPARE; waits++) {
+    uint64_t share_bytes;
+    for (int waits = 0; (share_bytes = ready_bytes()) < limits.ready_bytes; waits++) {
         if (waits == 600) return 75;
         usleep(100000);
     }
-    const uint64_t share = free_bytes - SPARE;
     const char *input = "/dev/null";
     int input_flags = O_RDONLY;
     if (tool) {
@@ -476,7 +484,7 @@ int main(int argc, char **argv) {
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, all, clean)) return 71;
     int gone = 0;
-    int code = supervise(pid, limit_procs, tool, &limits, share, asks ? ask : NULL, run + 4, &gone);
+    int code = supervise(pid, limit_procs, tool, &limits, share_bytes, asks ? ask : NULL, run + 4, &gone);
     // Once waited for, its id may be another process's.
     if (code && !gone) {
         kill(pid, SIGKILL);

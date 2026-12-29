@@ -84,7 +84,7 @@ pub const Limits = struct {
     /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
-    /// Resident bytes. The worker gives a run less when the machine has less ready.
+    /// Resident bytes. A run that holds less is ended too when the machine has no more ready.
     memory: u64 = 256 << 20,
     /// Living processes of the run.
     processes: u64 = default_processes,
@@ -93,11 +93,10 @@ pub const Limits = struct {
     pub const default_processes: u64 = 16;
     pub const builder_processes: u64 = 64;
     pub const max_processes: u64 = 1024;
-    /// A run waits until the machine has as much memory ready as its limit, but for no more than this.
-    /// So it is also the least that a tool gets, on a machine that has no more ready. The limit of a tool has room for one
-    /// large source file, and most runs take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first
-    /// C++ program that a script links, because Zig then compiles its C++ library, in one process for each core. All of
-    /// SQLite in one file takes 859.
+    /// A run waits until the machine has as much memory ready as its limit, but for no more than this. Most tools
+    /// take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first C++ program that a script
+    /// links, because Zig then compiles its C++ library, in one process for each core. All of SQLite in one file
+    /// takes 859 MiB.
     pub const ready_bytes_max: u64 = 2 << 30;
 
     comptime {
@@ -474,8 +473,8 @@ pub const Runner = struct {
                 71 => return error.HostSupervisorFailed,
                 73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
-                // This machine had no room for the guest's probes, or less memory ready than the guest took, which is
-                // within its limit. A later run can succeed, unless the machine is too small for it.
+                // This machine had no room for the guest's probes, or no more memory ready for a guest within its
+                // limit. A later run can succeed, unless the machine is too small for it.
                 75 => return error.HostMachineBusy,
                 76 => return error.HostProcessesExceeded,
                 77 => return error.HostToolKilled,
@@ -693,6 +692,25 @@ test "rust.host limits format, with the memory that a run waits for, and report 
         try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
         try t.expectEqual(@as(u64, tree.max), Limits.max_processes);
     }
+}
+
+test "rust.host a run starts once its memory is ready beyond what other programs keep" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const beyondSpare = @import("linux_worker.zig").beyondSpare;
+    const gb = 1 << 30;
+    // `least_bytes` of the machine have to be ready.
+    const Case = struct { limits: Limits, all_bytes: u64, least_bytes: u64 };
+    for ([_]Case{
+        .{ .limits = .tool, .all_bytes = 64 * gb, .least_bytes = 6 * gb },
+        .{ .limits = .tool, .all_bytes = 16 * gb, .least_bytes = 6 * gb },
+        .{ .limits = .tool, .all_bytes = 4 * gb, .least_bytes = 3 * gb },
+        .{ .limits = .program, .all_bytes = 4 * gb, .least_bytes = 5 * gb / 4 },
+    }) |case| {
+        const wanted_bytes = case.limits.readyBytes();
+        try std.testing.expectEqual(wanted_bytes, beyondSpare(case.all_bytes, case.least_bytes));
+        try std.testing.expect(beyondSpare(case.all_bytes, case.least_bytes - 1) < wanted_bytes);
+    }
+    try std.testing.expectEqual(0, beyondSpare(4 * gb, gb / 2));
 }
 
 test "rust.host confined home creates fresh cache directory, clears stale state, and cleans up" {

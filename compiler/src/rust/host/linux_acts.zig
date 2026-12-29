@@ -894,6 +894,44 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         }
     };
     job.forks = true;
+    // The guest holds 32 MiB, half of its limit. Its machine has 16 at first, and then nothing or as much again.
+    const Machine = struct {
+        /// Each worker is a new process, so it starts with its own.
+        var started = false;
+
+        fn full() error{HostMemoryUnknown}!u64 {
+            defer started = true;
+            return if (started) 0 else 16 << 20;
+        }
+
+        fn freed() error{HostMemoryUnknown}!u64 {
+            return 16 << 20;
+        }
+
+        fn hold(_: *const Place) usize {
+            const words = heap.page_allocator.alloc(u8, 32 << 20) catch return refusal(1);
+            @memset(words, 1);
+            mem.doNotOptimizeAway(words.ptr);
+            // Longer than the worker waits between two looks at the guest.
+            const pause_ns = linux.timespec{ .sec = 0, .nsec = 400 * time.ns_per_ms };
+            _ = linux.nanosleep(&pause_ns, null);
+            return 0;
+        }
+    };
+    for ([_]struct { ready: @FieldType(worker.Job, "ready"), want: worker.Status }{
+        .{ .ready = Machine.full, .want = .busy },
+        .{ .ready = Machine.freed, .want = .done },
+    }) |case| {
+        var small = job;
+        small.limits.ready_bytes = 16 << 20;
+        small.ready = case.ready;
+        const got = try attempt(a, &p, Machine.hold, small);
+        if (got.status == case.want) continue;
+        failures += 1;
+        debug.print("WRONG a run past what was ready ended with {t}, and shall end with {t}\n", .{
+            got.status, case.want,
+        });
+    }
     const ProcessCase = struct { limit: u64, children: usize, do: *const fn (*const Place) usize, want: worker.Status };
     for ([_]ProcessCase{
         .{ .limit = 1, .children = 1, .do = spawnMany.concurrently(1), .want = .processes },
