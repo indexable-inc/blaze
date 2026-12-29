@@ -2279,10 +2279,12 @@ fn selectScalar(c: *const Lower) !Selected {
                 else => {},
             }
             if (c.counts.len != 0 and c.counts[i] != .ordinary) continue;
+            if (c.pair_kind.len != 0 and c.pair_kind[i] != .none) continue;
             if (c.use_count[i] != 1) continue;
             const u = c.single_user[i];
             if (u <= i or u >= block.inst_end) continue;
             if (c.counts.len != 0 and c.counts[u] != .ordinary) continue;
+            if (c.pair_kind.len != 0 and c.pair_kind[u] != .none) continue;
             switch (m.op(u)) {
                 .folded,
                 .adds_adc,
@@ -4276,6 +4278,7 @@ const JumpTablePlan = struct {
     jmp_pos: u32 = 0,
     table_pos: u32 = 0,
 };
+const PairKind = enum(u8) { none, call, ret, member };
 const Lower = struct {
     a: Allocator,
     tmp: Allocator,
@@ -4322,6 +4325,9 @@ const Lower = struct {
     vector_saves: u16 = 0,
     /// Promoted 128-bit/256-bit stack slots kept in vector registers (`4..15`, or `4..31` with AVX-512VL).
     vec_regs: []const u5 = &.{},
+    /// Fused register-direct pair-call / pair-return fastpath roles (non-empty only when at least one slot is elided).
+    pair_kind: []const PairKind = &.{},
+    pair_skip: []const u8 = &.{},
     fuel: bool = false,
     real_loc: []const Loc = &.{},
     shrink_wrap: ?ShrinkWrapPlan = null,
@@ -4488,6 +4494,7 @@ const Lower = struct {
             );
             c.vec_regs = given.registers;
             if (given.registers.len != 0) try allocation.leaveOut(c.f, given.registers, 0);
+            try c.planPairFastpath(allocation);
         }
         // Home space precedes outgoing stack arguments. A SysV call or a syscall may change
         // registers that a Win64 function keeps for its caller. Compute outgoing space from each
@@ -5977,6 +5984,11 @@ const Lower = struct {
         if (ssa_inst.ty.isVector() or (lowering.strict and (ssa_inst.ty == .u16 or ssa_inst.ty.isFloat()))) {
             return error.UnsupportedOp;
         }
+        if (lowering.pair_kind.len != 0 and lowering.pair_kind[inst_index] == .ret) {
+            try lowering.emitFusedPairRet(inst_index);
+            skip.* = 2;
+            return;
+        }
         const selected = if (lowering.strict)
             arithmetic(lowering.f, @intCast(inst_index)) orelse mir.Inst{ .op = .expand }
         else
@@ -6175,7 +6187,7 @@ const Lower = struct {
                 .scale = @fromBackingInt(@intCast(selected.shift.amount)),
                 .disp = machine.dispAt(inst_index) orelse 0,
             };
-            if (!try lowering.emitCall(inst_index, ssa_inst, mem_addr, null)) return;
+            if (!try lowering.emitCall(inst_index, ssa_inst, mem_addr, null, skip)) return;
         } else if (selected.op != .expand) {
             result = try emitAlu(
                 lowering,
@@ -6293,7 +6305,7 @@ const Lower = struct {
                     if (machine.vecMemAt(inst_index)) |vm| .{ .arg_idx = vm.arg_idx, .addr = vm.addr } else null
                 else
                     null;
-                if (!try lowering.emitCall(inst_index, ssa_inst, null, mem_fold)) return;
+                if (!try lowering.emitCall(inst_index, ssa_inst, null, mem_fold, skip)) return;
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (!lowering.strict) {
                 const cc = try emitCompare(lowering, machine, inst_index, ssa_inst);
@@ -6461,6 +6473,191 @@ const Lower = struct {
         }
     }
 
+    fn planPairFastpath(c: *Lower, allocation: anytype) !void {
+        assert(!c.strict);
+        const f = c.f;
+        const n = f.insts.len;
+        const inst_ops = f.insts.items(.op);
+        const lhs = f.insts.items(.lhs);
+        const rhs = f.insts.items(.rhs);
+        const aux = f.insts.items(.aux);
+        const tys = f.insts.items(.ty);
+
+        var has_pair = f.ret_type.isPair() and f.ret_type.parts() == 2;
+        var has_slot = false;
+        for (inst_ops, tys) |op, ty| {
+            if (op == .stack_alloc) has_slot = true;
+            if ((op == .call or op == .call_indirect) and ty.isPair() and ty.parts() == 2) has_pair = true;
+        }
+        if (!has_pair or !has_slot) return;
+
+        const eligible = try c.tmp.alloc(bool, n);
+        const used_by_pair = try c.tmp.alloc(bool, n);
+        const kind = try c.tmp.alloc(PairKind, n);
+        const skip_cnt = try c.tmp.alloc(u8, n);
+        @memset(eligible, false);
+        @memset(used_by_pair, false);
+        @memset(kind, .none);
+        @memset(skip_cnt, 0);
+
+        for (inst_ops, 0..) |op, i| {
+            if (op == .stack_alloc and allocation.locs[i].tag == .stack_obj and
+                (c.register_save == null or c.register_save.? != i) and
+                (c.vec_regs.len == 0 or c.vec_regs[i] == 0))
+            {
+                eligible[i] = true;
+            }
+        }
+
+        const ret_ok = f.ret_type.isPair() and f.ret_type.parts() == 2 and
+            (f.ret_type == .pair64 or c.row().records != .integer);
+        for (f.blocks.items) |blk| {
+            var i: usize = blk.inst_start + 1;
+            while (i < blk.inst_end) : (i += 1) {
+                const op = inst_ops[i];
+                if ((op == .call or op == .call_indirect) and tys[i].isPair() and tys[i].parts() == 2 and
+                    !f.tailCall(i) and !f.unwinds(i))
+                {
+                    const called = c.callRow(i);
+                    if (tys[i] != .pair64 and called.records == .integer) continue;
+                    const all = f.callArgsOf(i);
+                    if (all.len == 0) continue;
+                    const slot = all[0];
+                    if (!f.pairSlot(slot, tys[i]) or !eligible[slot]) continue;
+                    const loads = c.matchPairCallLoads(allocation, i, blk.inst_end, slot);
+                    kind[i] = .call;
+                    skip_cnt[i] = loads;
+                    for (i + 1..i + 1 + loads) |j| kind[j] = .member;
+                    used_by_pair[slot] = true;
+                    i += loads;
+                } else if (ret_ok and op == .store64 and i + 2 == blk.inst_end - 1 and
+                    inst_ops[i + 1] == .store64 and inst_ops[i + 2] == .ret and rhs[i + 2] != ssa.TAIL)
+                {
+                    const slot = lhs[i + 2];
+                    if (!f.pairSlot(slot, f.ret_type) or !eligible[slot]) continue;
+                    if (lhs[i] != slot or lhs[i + 1] != slot) continue;
+                    if (!((aux[i] == 0 and aux[i + 1] == 8) or (aux[i] == 8 and aux[i + 1] == 0))) continue;
+                    if (rhs[i] == slot or rhs[i + 1] == slot) continue;
+                    if (tys[rhs[i]] == .f32 or tys[rhs[i + 1]] == .f32) continue;
+                    if (regalloc.Save.atInst(allocation.saves, @intCast(i)).len != 0 or
+                        regalloc.Save.atInst(allocation.saves, @intCast(i + 1)).len != 0 or
+                        regalloc.Save.atInst(allocation.saves, @intCast(i + 2)).len != 0) continue;
+                    kind[i] = .ret;
+                    skip_cnt[i] = 2;
+                    kind[i + 1] = .member;
+                    kind[i + 2] = .member;
+                    used_by_pair[slot] = true;
+                    i += 2;
+                }
+            }
+        }
+
+        // Disqualify any stack_alloc referenced anywhere outside its fused pair-call / pair-return groups.
+        for (inst_ops, 0..) |op, i| switch (kind[i]) {
+            .call => {
+                for (f.callArgsOf(i)[1..]) |v| {
+                    if (v < n) {
+                        eligible[v] = false;
+                    }
+                }
+                if (op == .call_indirect and aux[i] < n) eligible[aux[i]] = false;
+            },
+            .ret => {
+                if (rhs[i] < n) eligible[rhs[i]] = false;
+            },
+            .member => {
+                if (op == .store64 and rhs[i] < n) eligible[rhs[i]] = false;
+            },
+            .none => {
+                var it = f.operands(i);
+                while (it.next()) |ref| {
+                    if (ref.value < n) {
+                        eligible[ref.value] = false;
+                    }
+                }
+            },
+        };
+
+        var elided: u32 = 0;
+        for (inst_ops, 0..) |op, i| {
+            if (kind[i] == .call) {
+                const slot = f.callArgsOf(i)[0];
+                if (!eligible[slot]) {
+                    const cnt = skip_cnt[i];
+                    kind[i] = .none;
+                    skip_cnt[i] = 0;
+                    for (i + 1..i + 1 + cnt) |j| kind[j] = .none;
+                }
+            } else if (kind[i] == .ret) {
+                const slot = lhs[i + 2];
+                if (!eligible[slot]) {
+                    kind[i] = .none;
+                    skip_cnt[i] = 0;
+                    kind[i + 1] = .none;
+                    kind[i + 2] = .none;
+                }
+            } else if (op == .stack_alloc and eligible[i] and used_by_pair[i]) {
+                allocation.locs[i] = .{};
+                elided += 1;
+            }
+        }
+        if (elided == 0) return;
+        try allocation.compactStackObjects(f);
+        c.pair_kind = kind;
+        c.pair_skip = skip_cnt;
+    }
+
+    fn matchPairCallLoads(c: *const Lower, allocation: anytype, call_idx: usize, blk_end: u32, slot: u32) u8 {
+        const inst_ops = c.f.insts.items(.op);
+        const lhs = c.f.insts.items(.lhs);
+        const rhs = c.f.insts.items(.rhs);
+        const tys = c.f.insts.items(.ty);
+        const call_saves = regalloc.Save.atInst(allocation.saves, @intCast(call_idx));
+        var seen_locs: [4]Loc = undefined;
+        var seen_len: usize = 0;
+        var count: u8 = 0;
+        var j = call_idx + 1;
+        while (j < blk_end and count < 4) : (j += 1) {
+            if (regalloc.Save.atInst(allocation.saves, @intCast(j)).len != 0) break;
+            const jop = inst_ops[j];
+            switch (jop) {
+                .load8, .load16, .load32, .load64 => {},
+                else => break,
+            }
+            if (lhs[j] != slot or (rhs[j] != 0 and rhs[j] != 8)) break;
+            if ((jop == .load32 or jop == .load64) and tys[j] == .u16) break;
+            const loc = allocation.locs[j];
+            if (loc.tag == .remat or loc.tag == .stack_obj) break;
+            if (jop != .load64 and floats.xmmHome(loc) != null) break;
+            if (loc.tag == .reg and (loc.val == @backingInt(Reg.rax) or
+                loc.val == @backingInt(Reg.r10) or loc.val == @backingInt(Reg.r11))) break;
+            var collides = false;
+            if (loc.tag == .reg) {
+                for (call_saves) |save| {
+                    if (save.load and save.register == loc.val) {
+                        collides = true;
+                        break;
+                    }
+                }
+            }
+            if (loc.tag != .none) {
+                for (seen_locs[0..seen_len]) |prev| {
+                    if (prev.tag == loc.tag and prev.val == loc.val) {
+                        collides = true;
+                        break;
+                    }
+                }
+            }
+            if (collides) break;
+            if (loc.tag != .none) {
+                seen_locs[seen_len] = loc;
+                seen_len += 1;
+            }
+            count += 1;
+        }
+        return count;
+    }
+
     fn refSite(c: *const Lower, i: usize) u32 {
         return c.ref_sites.at(c.f, i);
     }
@@ -6472,6 +6669,7 @@ const Lower = struct {
         ssa_inst: ssa.Inst,
         mem_addr: ?floats.VecMemAddr,
         mem_fold: ?floats.VecMemFold,
+        skip: *u8,
     ) CodegenError!bool {
         const machine_code = lowering.b;
         const a = lowering.a;
@@ -6569,6 +6767,10 @@ const Lower = struct {
             );
         }
         if (pair) {
+            if (lowering.pair_kind.len != 0 and lowering.pair_kind[inst_index] == .call) {
+                try lowering.emitFusedPairCall(inst_index, ssa_inst, called, skip);
+                return false;
+            }
             const slot = lowering.loc[all[0]];
             if (slot.tag != .stack_obj) return error.UnsupportedOp;
             if (ssa_inst.ty != .pair64) {
@@ -6595,6 +6797,148 @@ const Lower = struct {
             try scalar.fromXmm(lowering, 0, ssa_inst.ty);
         }
         return true;
+    }
+
+    fn emitPairLoad(lowering: *Lower, op: ssa.Op, dst: Loc, src: Reg) CodegenError!void {
+        if (dst.tag == .none) return;
+        const b = lowering.b;
+        const a = lowering.a;
+        if (op == .load64) return lowering.emitMove(dst, register(src));
+        const target_reg: Reg = if (isGpReg(dst)) reg(dst) else .r11;
+        switch (op) {
+            .load32 => try enc.movReg32(b, a, target_reg, src),
+            .load16 => try enc.movzx16(b, a, target_reg, src),
+            .load8 => try enc.movzx8(b, a, target_reg, src),
+            else => unreachable,
+        }
+        if (dst.tag == .spill) try enc.storeRsp64(b, a, target_reg, @intCast(dst.val));
+    }
+
+    fn emitFusedPairCall(
+        lowering: *Lower,
+        call_idx: usize,
+        ssa_inst: ssa.Inst,
+        called: *const ssa.convention.Convention,
+        skip: *u8,
+    ) CodegenError!void {
+        assert(!lowering.strict);
+        assert(lowering.loc[lowering.f.callArgsOf(call_idx)[0]].tag == .none);
+        const n_loads = lowering.pair_skip[call_idx];
+        skip.* = n_loads;
+        if (n_loads == 0) return;
+
+        const inst_ops = lowering.f.insts.items(.op);
+        const rhs = lowering.f.insts.items(.rhs);
+        var need0 = false;
+        var need1 = false;
+        for (call_idx + 1..call_idx + 1 + n_loads) |j| {
+            if (lowering.loc[j].tag == .none) continue;
+            if (rhs[j] == 0) need0 = true else need1 = true;
+        }
+        if (!need0 and !need1) return;
+
+        var src0: Reg = .rax;
+        var src1: Reg = .rdx;
+        if (ssa_inst.ty == .pair64) {
+            if (called.wide_result == .vector) {
+                if (need0) try scalar.fromXmm(lowering, 0, .f64);
+                if (need1) {
+                    try floats.psrldq(lowering, 0, 8);
+                    try floats.movXmmToGpr(lowering, .r10, 0, false);
+                }
+                src1 = .r10;
+            }
+        } else {
+            assert(called.records != .integer);
+            switch (ssa_inst.ty) {
+                .pair_ff => {
+                    if (need0) try scalar.fromXmm(lowering, 0, .f64);
+                    if (need1) try floats.movXmmToGpr(lowering, .r10, 1, false);
+                    src1 = .r10;
+                },
+                .pair_if => {
+                    if (need1) try floats.movXmmToGpr(lowering, .r10, 0, false);
+                    src1 = .r10;
+                },
+                .pair_fi => {
+                    if (need1) try enc.movReg64(lowering.b, lowering.a, .r10, .rax);
+                    if (need0) try scalar.fromXmm(lowering, 0, .f64);
+                    src1 = .r10;
+                },
+                .pair_quad => {
+                    if (need0) try floats.movXmmToGpr(lowering, .r10, 0, false);
+                    if (need1) try scalar.fromHigh(lowering, 0);
+                    src0 = .r10;
+                    src1 = .rax;
+                },
+                else => unreachable,
+            }
+        }
+
+        // Emit loads whose destination cannot overwrite `src0`/`src1` first, then any load targeting `src1` (`rdx`).
+        for (0..2) |pass| {
+            for (call_idx + 1..call_idx + 1 + n_loads) |j| {
+                const dst = lowering.loc[j];
+                if (dst.tag == .none) continue;
+                const writes_src = dst.tag == .reg and (dst.val == @backingInt(src0) or dst.val == @backingInt(src1));
+                if (writes_src != (pass == 1)) continue;
+                try lowering.emitPairLoad(inst_ops[j], dst, if (rhs[j] == 0) src0 else src1);
+            }
+        }
+    }
+
+    fn emitFusedPairRet(lowering: *Lower, s0: usize) CodegenError!void {
+        assert(!lowering.strict);
+        assert(lowering.shrink_wrap == null);
+        const aux = lowering.f.insts.items(.aux);
+        const rhs = lowering.f.insts.items(.rhs);
+        const s1 = s0 + 1;
+        assert(lowering.f.insts.items(.op)[s0] == .store64);
+        assert(lowering.f.insts.items(.op)[s1] == .store64);
+        assert(lowering.f.insts.items(.op)[s0 + 2] == .ret);
+        const v0 = if (aux[s0] == 0) rhs[s0] else rhs[s1];
+        const v1 = if (aux[s0] == 0) rhs[s1] else rhs[s0];
+
+        try lowering.emitVzeroupperIfDirty();
+        const ty = lowering.f.ret_type;
+        if (ty == .pair64) {
+            // `rax` is never an allocated home, so reading `v0 -> rax` first preserves `rdx` if `v0` lived in `rdx`.
+            try lowering.read(v0, .rax);
+            try lowering.read(v1, .rdx);
+            if (lowering.row().wide_result == .vector) {
+                try scalar.toXmm(lowering, 0, .f64);
+                try floats.movGprToXmm(lowering, 1, .rdx, false);
+                try floats.punpcklqdq(lowering, 0, 1);
+            }
+        } else {
+            assert(lowering.row().records != .integer);
+            switch (ty) {
+                .pair_quad => {
+                    try lowering.read(v0, .rax);
+                    try scalar.toXmm(lowering, 0, .f64);
+                    try lowering.read(v1, .rax);
+                    try scalar.toHigh(lowering, 0);
+                },
+                .pair_ff => {
+                    try lowering.read(v0, .rax);
+                    try scalar.toXmm(lowering, 0, .f64);
+                    try lowering.read(v1, .rax);
+                    try scalar.toXmm(lowering, 1, .f64);
+                },
+                .pair_if => {
+                    try lowering.read(v1, .rax);
+                    try scalar.toXmm(lowering, 0, .f64);
+                    try lowering.read(v0, .rax);
+                },
+                .pair_fi => {
+                    try lowering.read(v0, .rax);
+                    try scalar.toXmm(lowering, 0, .f64);
+                    try lowering.read(v1, .rax);
+                },
+                else => unreachable,
+            }
+        }
+        try lowering.finish();
     }
 };
 
@@ -17565,5 +17909,426 @@ test "x86 rematerializes global_addr, str_ptr, fn_ptr, and stack-field adds acro
         try t.expectEqual(@as(u32, 1), nw.refused_shift);
         try t.expectEqual(@as(u32, 1), nw.checked_rd);
         try t.expectEqual(@as(u32, 1), nw.refused_rd);
+    }
+}
+
+test "x86 pair-return fastpath eliminates stack round-trips across SysV, Win64, narrow loads, float pairs, and keeps escaping slots" {
+    const t = testing;
+    const a = t.allocator;
+    const countRspMem = struct {
+        fn count(bytes: []const u8) struct { stores: usize, loads: usize } {
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var stores: usize = 0;
+            var loads: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                if (s.kind == .store and s.base == regalloc_check.SP) stores += 1;
+                if (s.kind == .load and s.base == regalloc_check.SP) loads += 1;
+                pos = s.next;
+            }
+            return .{ .stores = stores, .loads = loads };
+        }
+    }.count;
+
+    // 1. Pair64 callee + callers: both halves (normal + reversed + rdx-clobbering), single half, narrow tag+payload,
+    //    unused pair result, indirect pair call, and negative controls (escaping slot, cross-block load, intervening
+    //    store).
+    {
+        var m = ssa.Module{};
+        defer m.deinit(a);
+
+        // Callee 0: returns (x ^ 0x11223344_55667788, x * 3 + 7) via pair64.
+        const callee_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "make_pair", &.{.u64}, .pair64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const slot = try b.stackAlloc(16, 16);
+            const lo = try b.bitXor(x, try b.constU64(0x11223344_55667788));
+            const hi = try b.add(try b.mul(x, try b.constU64(3)), try b.constU64(7));
+            try b.store64(slot, lo, 0);
+            try b.store64(slot, hi, 8);
+            try b.ret(slot);
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // Helper 1: takes 3 args (rdi, rsi, rdx on SysV) so caller wants load(0) in rdx while load(8) lives in rsi.
+        const sink3_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "sink3", &.{ .u64, .u64, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const p0 = try b.param(0);
+            const p1 = try b.param(1);
+            const p2 = try b.param(2);
+            try b.ret(try b.add(try b.sub(p0, p1), try b.shl(p2, try b.constU64(1))));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // Caller 2: pair call where load(0) flows into arg2 (rdx) and load(8) flows into arg1 (rsi) + reversed second
+        // call.
+        const caller_clobber_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "call_clobber", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const s1 = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ s1, x });
+            const a0 = try b.load64(s1, 0);
+            const a1 = try b.load64(s1, 8);
+            const r1 = try b.call(sink3_id, .u64, &.{ x, a1, a0 });
+            const s2 = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ s2, r1 });
+            const b1 = try b.load64(s2, 8);
+            const b0 = try b.load64(s2, 0);
+            try b.ret(try b.sub(b1, b0));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // Caller 3: narrow loads (load8 @ 0, load16 @ 0, load32 @ 8) + single-half (load64 @ 8 only) + 0-load unused
+        // call.
+        const caller_narrow_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "call_narrow", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const s1 = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ s1, x });
+            const lo8 = try b.load8(s1, 0);
+            const lo16 = try b.load16(s1, 0);
+            const hi32 = try b.load32(s1, 8);
+            const s2 = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ s2, x });
+            const only_hi = try b.load64(s2, 8);
+            const s3 = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ s3, x }); // 0 loads (discarded)
+            const s4 = try b.stackAlloc(16, 16);
+            const fp = try b.fnPtr(callee_id);
+            _ = try b.callIndirect(fp, .pair64, &.{ s4, lo8 });
+            const ind_lo = try b.load64(s4, 0);
+            try b.ret(try b.add(try b.add(try b.add(lo8, lo16), try b.add(hi32, only_hi)), ind_lo));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // Negative controls:
+        // 4: cross-block load from pair slot -> MUST keep stack stores!
+        const neg_cross_blk_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "neg_cross_blk", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const then_b = try b.createBlock();
+            const else_b = try b.createBlock();
+            b.switchToBlock(entry);
+            try b.sealBlock(entry);
+            const x = try b.param(0);
+            const slot = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ slot, x });
+            const lo = try b.load64(slot, 0);
+            try b.branch(try b.cmp(.cmp_ne, lo, try b.constU64(0)), then_b, else_b);
+            b.switchToBlock(then_b);
+            try b.sealBlock(then_b);
+            try b.ret(try b.load64(slot, 8));
+            b.switchToBlock(else_b);
+            try b.sealBlock(else_b);
+            try b.ret(lo);
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // 5: escaping pair slot (address passed to helper) -> MUST keep stack stores!
+        const read_slot_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "read_slot", &.{.ptr}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const p = try b.param(0);
+            try b.ret(try b.add(try b.load64(p, 0), try b.load64(p, 8)));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        const neg_escape_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "neg_escape", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const slot = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ slot, x });
+            try b.ret(try b.call(read_slot_id, .u64, &.{slot}));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // 6: intervening store between pair call and load -> MUST keep stack stores!
+        const neg_intervene_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "neg_intervene", &.{ .u64, .ptr }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const p = try b.param(1);
+            const slot = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ slot, x });
+            try b.store64(p, x, 0);
+            const lo = try b.load64(slot, 0);
+            const hi = try b.load64(slot, 8);
+            try b.ret(try b.add(lo, hi));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // 7: high register pressure across fused pair call (forces call_saves + spilled pair loads including narrow
+        // load8).
+        const caller_pressure_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "call_pressure", &.{ .u64, .u64, .u64, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const p0 = try b.param(0);
+            const p1 = try b.param(1);
+            const p2 = try b.param(2);
+            const p3 = try b.param(3);
+            var live: [14]u32 = undefined;
+            live[0] = try b.add(p0, p1);
+            live[1] = try b.sub(p2, p3);
+            for (2..live.len) |k| {
+                live[k] = try b.bitXor(live[k - 1], try b.add(live[k - 2], try b.constU64(k)));
+            }
+            const s1 = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ s1, live[0] });
+            const lo8 = try b.load8(s1, 0);
+            const hi64 = try b.load64(s1, 8);
+            const s2 = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ s2, live[1] });
+            const lo64 = try b.load64(s2, 0);
+            const hi32 = try b.load32(s2, 8);
+            var acc = try b.add(try b.add(lo8, hi64), try b.add(lo64, hi32));
+            for (live) |v| acc = try b.add(acc, v);
+            try b.ret(acc);
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        // 8: reversed pair-return stores (`store64(8)` before `store64(0)`) + single reused slot across two calls and
+        //    return + realigned 32-byte frame with fused pair call!
+        const caller_reuse_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "call_reuse_realign", &.{.u64}, .pair64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const aligned32 = try b.stackAlloc(32, 32);
+            try b.store64(aligned32, x, 0);
+            const reused = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_id, .pair64, &.{ reused, x });
+            const a0 = try b.load64(reused, 0);
+            const a1 = try b.load64(reused, 8);
+            _ = try b.call(callee_id, .pair64, &.{ reused, a0 });
+            const b0 = try b.load64(reused, 0);
+            const b1 = try b.load64(reused, 8);
+            const keep = try b.load64(aligned32, 0);
+            const r_lo = try b.add(b0, keep);
+            const r_hi = try b.sub(b1, a1);
+            try b.store64(reused, r_hi, 8);
+            try b.store64(reused, r_lo, 0);
+            try b.ret(reused);
+            break :blk try m.addFunction(a, try b.finish());
+        };
+        const caller_reuse_wrap_id = blk: {
+            var b = try ssa.SsaBuilder.init(a, "call_reuse_wrap", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const slot = try b.stackAlloc(16, 16);
+            _ = try b.call(caller_reuse_id, .pair64, &.{ slot, x });
+            const lo = try b.load64(slot, 0);
+            const hi = try b.load64(slot, 8);
+            try b.ret(try b.bitXor(lo, hi));
+            break :blk try m.addFunction(a, try b.finish());
+        };
+
+        inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try compileModule(a, &m, mode);
+            defer code.deinit(a);
+            // Frameless leaf callee: 0 frame bytes, 0 RSP stores, 0 RSP loads!
+            try t.expectEqual(@as(u32, 0), code.fn_frame_sizes.items[callee_id]);
+            const callee_mem = countRspMem(code.functionBytes(callee_id));
+            try t.expectEqual(@as(usize, 0), callee_mem.stores);
+            try t.expectEqual(@as(usize, 0), callee_mem.loads);
+            // Fused callers: zero RSP stores/loads from pair slots!
+            const clobber_mem = countRspMem(code.functionBytes(caller_clobber_id));
+            try t.expectEqual(@as(usize, 0), clobber_mem.stores);
+            try t.expectEqual(@as(usize, 0), clobber_mem.loads);
+            const narrow_mem = countRspMem(code.functionBytes(caller_narrow_id));
+            try t.expectEqual(@as(usize, 0), narrow_mem.stores);
+            try t.expectEqual(@as(usize, 0), narrow_mem.loads);
+            const wrap_mem = countRspMem(code.functionBytes(caller_reuse_wrap_id));
+            try t.expectEqual(@as(usize, 0), wrap_mem.stores);
+            try t.expectEqual(@as(usize, 0), wrap_mem.loads);
+            // Negative controls MUST still store both halves to the stack slot.
+            try t.expect(countRspMem(code.functionBytes(neg_cross_blk_id)).stores >= 2);
+            try t.expect(countRspMem(code.functionBytes(neg_escape_id)).stores >= 2);
+            try t.expect(countRspMem(code.functionBytes(neg_intervene_id)).stores >= 2);
+
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var arena = try @import("jit.zig").JitArena.load(a, &code);
+                defer arena.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run_clobber = try arena.getFn(*const fn (u64) callconv(abi) u64, caller_clobber_id);
+                const run_narrow = try arena.getFn(*const fn (u64) callconv(abi) u64, caller_narrow_id);
+                const run_cross = try arena.getFn(*const fn (u64) callconv(abi) u64, neg_cross_blk_id);
+                const run_esc = try arena.getFn(*const fn (u64) callconv(abi) u64, neg_escape_id);
+                const run_int = try arena.getFn(*const fn (u64, *u64) callconv(abi) u64, neg_intervene_id);
+                const run_pres = try arena.getFn(*const fn (u64, u64, u64, u64) callconv(abi) u64, caller_pressure_id);
+                const run_reuse = try arena.getFn(*const fn (u64) callconv(abi) u64, caller_reuse_wrap_id);
+                for ([_]u64{ 0, 1, 0x11223344_55667788, 0xdeadbeef_cafebabe, math.maxInt(u64) }) |x| {
+                    const lo0 = x ^ 0x11223344_55667788;
+                    const hi0 = x *% 3 +% 7;
+                    const r1 = (x -% hi0) +% (lo0 << 1);
+                    const b0 = r1 ^ 0x11223344_55667788;
+                    const b1 = r1 *% 3 +% 7;
+                    try t.expectEqual(b1 -% b0, run_clobber(x));
+                    const lo8 = lo0 & 0xff;
+                    const lo16 = lo0 & 0xffff;
+                    const hi32 = hi0 & 0xffff_ffff;
+                    const ind_lo = lo8 ^ 0x11223344_55667788;
+                    try t.expectEqual(lo8 +% lo16 +% hi32 +% hi0 +% ind_lo, run_narrow(x));
+                    try t.expectEqual(if (lo0 != 0) hi0 else lo0, run_cross(x));
+                    try t.expectEqual(lo0 +% hi0, run_esc(x));
+                    var sink: u64 = 0;
+                    try t.expectEqual(lo0 +% hi0, run_int(x, &sink));
+                    try t.expectEqual(x, sink);
+                    var lv: [14]u64 = undefined;
+                    lv[0] = x +% 17;
+                    lv[1] = 99 -% 23;
+                    for (2..lv.len) |k| lv[k] = lv[k - 1] ^ (lv[k - 2] +% k);
+                    const p_lo8 = (lv[0] ^ 0x11223344_55667788) & 0xff;
+                    const p_hi64 = lv[0] *% 3 +% 7;
+                    const p_lo64 = lv[1] ^ 0x11223344_55667788;
+                    const p_hi32 = (lv[1] *% 3 +% 7) & 0xffff_ffff;
+                    var p_acc = p_lo8 +% p_hi64 +% p_lo64 +% p_hi32;
+                    for (lv) |v| p_acc +%= v;
+                    try t.expectEqual(p_acc, run_pres(x, 17, 99, 23));
+                    const rb0 = lo0 ^ 0x11223344_55667788;
+                    const rb1 = lo0 *% 3 +% 7;
+                    try t.expectEqual((rb0 +% x) ^ (rb1 -% hi0), run_reuse(x));
+                }
+            }
+        }
+    }
+
+    // 2. Negative control: unwinding pair call MUST still store both halves to stack.
+    {
+        var um = ssa.Module{ .personality = 0 };
+        defer um.deinit(a);
+        var pers = try ssa.SsaBuilder.init(a, "pers", &.{}, .u64);
+        defer pers.deinit();
+        pers.switchToBlock(try pers.createBlock());
+        try pers.sealBlock(0);
+        try pers.ret(try pers.constU64(0));
+        _ = try um.addFunction(a, try pers.finish());
+        const u_callee = blk: {
+            var b = try ssa.SsaBuilder.init(a, "u_callee", &.{.u64}, .pair64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const slot = try b.stackAlloc(16, 16);
+            try b.store64(slot, x, 0);
+            try b.store64(slot, x, 8);
+            try b.ret(slot);
+            break :blk try um.addFunction(a, try b.finish());
+        };
+        const u_caller = blk: {
+            var b = try ssa.SsaBuilder.init(a, "neg_unwind", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const normal = try b.createBlock();
+            const pad = try b.createBlock();
+            b.switchToBlock(entry);
+            try b.sealBlock(entry);
+            const x = try b.param(0);
+            const slot = try b.stackAlloc(16, 16);
+            _ = try b.call(u_callee, .pair64, &.{ slot, x });
+            try b.unwind(normal, pad);
+            b.switchToBlock(normal);
+            try b.sealBlock(normal);
+            // Call `pers` before reading `slot` so peephole cannot forward across the call.
+            const extra = try b.call(0, .u64, &.{});
+            try b.ret(try b.add(extra, try b.add(try b.load64(slot, 0), try b.load64(slot, 8))));
+            b.switchToBlock(pad);
+            try b.sealBlock(pad);
+            try b.ret(try b.caught(.cleanup));
+            break :blk try um.addFunction(a, try b.finish());
+        };
+        var ucode = try compileModule(a, &um, .native);
+        defer ucode.deinit(a);
+        try t.expect(ucode.fn_frame_sizes.items[u_caller] >= 16);
+        try t.expect(countRspMem(ucode.functionBytes(u_caller)).stores >= 2);
+    }
+
+    // 3. SysV float/mixed pair types (`.pair_ff`, `.pair_if`, `.pair_fi`, `.pair_quad`): zero RSP ops + exact JIT!
+    {
+        const pair_types = [_]ssa.IrType{ .pair_ff, .pair_if, .pair_fi, .pair_quad };
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        var caller_ids: [pair_types.len]u32 = undefined;
+        var callee_ids: [pair_types.len]u32 = undefined;
+        for (pair_types, 0..) |pty, idx| {
+            var cb = try ssa.SsaBuilder.init(a, "make_fp_pair", &.{ .u64, .u64 }, pty);
+            defer cb.deinit();
+            cb.switchToBlock(try cb.createBlock());
+            try cb.sealBlock(0);
+            const p0 = try cb.param(0);
+            const p1 = try cb.param(1);
+            const cslot = try cb.stackAlloc(16, 16);
+            const lo_v = try cb.add(p0, try cb.constU64(11));
+            const hi_v = try cb.bitXor(p1, try cb.constU64(0x55aa));
+            try cb.store64(cslot, lo_v, 0);
+            try cb.store64(cslot, hi_v, 8);
+            try cb.ret(cslot);
+            callee_ids[idx] = try m.addFunction(a, try cb.finish());
+
+            var b = try ssa.SsaBuilder.init(a, "call_fp_pair", &.{ .u64, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const y = try b.param(1);
+            const slot = try b.stackAlloc(16, 16);
+            _ = try b.call(callee_ids[idx], pty, &.{ slot, x, y });
+            const lo = try b.load64(slot, 0);
+            const hi = try b.load64(slot, 8);
+            try b.ret(try b.sub(try b.shl(lo, try b.constU64(3)), hi));
+            caller_ids[idx] = try m.addFunction(a, try b.finish());
+        }
+        var code = try compileModule(a, &m, .native);
+        defer code.deinit(a);
+        for (0..pair_types.len) |idx| {
+            try t.expectEqual(@as(u32, 0), code.fn_frame_sizes.items[callee_ids[idx]]);
+            const cm = countRspMem(code.functionBytes(callee_ids[idx]));
+            try t.expectEqual(@as(usize, 0), cm.stores);
+            try t.expectEqual(@as(usize, 0), cm.loads);
+            const km = countRspMem(code.functionBytes(caller_ids[idx]));
+            try t.expectEqual(@as(usize, 0), km.stores);
+            try t.expectEqual(@as(usize, 0), km.loads);
+        }
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            for (0..pair_types.len) |idx| {
+                const run = try arena.getFn(
+                    *const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                    caller_ids[idx],
+                );
+                for ([_][2]u64{ .{ 0, 0 }, .{ 7, 13 }, .{ 0x1234_5678, 0x9abc_def0 } }) |xy| {
+                    const want = ((xy[0] +% 11) << 3) -% (xy[1] ^ 0x55aa);
+                    try t.expectEqual(want, run(xy[0], xy[1]));
+                }
+            }
+        }
     }
 }

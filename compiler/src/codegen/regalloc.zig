@@ -381,13 +381,21 @@ pub fn For(comptime Config: type) type {
                     }
                 }
                 a.locals_base += alignUp(@popCount(a.saved_vectors) * @as(u32, 8), 16);
+                for (ops, a.locs, 0..) |op, *loc, i| {
+                    if (op == .stack_alloc and register.len != 0 and register[i] != 0) loc.* = .{};
+                }
+                try a.compactStackObjects(func);
+            }
+
+            /// Re-packs remaining `stack_alloc` objects (skipping any already cleared to `.none`),
+            /// shifts spill slots accordingly, and shrinks `frame_size`. Assumes `locals_base` is
+            /// already finalized for the active calling convention.
+            pub fn compactStackObjects(a: *@This(), func: *const Function) CodegenError!void {
+                const ops = func.insts.items(.op);
                 var bytes: u32 = 0;
                 for (ops, a.locs, 0..) |op, *loc, i| {
                     if (op == .stack_alloc) {
-                        if (register.len != 0 and register[i] != 0) {
-                            loc.* = .{};
-                            continue;
-                        }
+                        if (loc.tag == .none) continue;
                         loc.* = try stackObject(&bytes, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]);
                         loc.val += a.locals_base;
                     }
@@ -411,6 +419,8 @@ pub fn For(comptime Config: type) type {
                 a.spills_base = spills;
                 a.frame_size = alignUp(end, 16);
                 if (a.frame_size > Config.MAX_FRAME) return error.FrameTooLarge;
+                assert(a.locals_base <= a.spills_base);
+                assert(a.spills_base <= a.frame_size);
                 for (ops, func.insts.items(.aux), a.locs) |op, aux, *loc| {
                     if (op == .argument_area and aux == @backingInt(ssa.Area.incoming)) loc.val = a.frame_size;
                 }
