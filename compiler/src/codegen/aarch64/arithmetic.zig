@@ -675,6 +675,10 @@ fn reverse(p: Pattern, i: u32) ?Unary {
     if (p.reverseBits(i, u32)) |src| return .{ .kind = .rbit32, .src = src };
     if (p.reverseBytes(i, u64)) |src| return .{ .kind = .rev, .src = src };
     if (p.reverseBytes(i, u32)) |src| return .{ .kind = .rev32, .src = src };
+    if (p.reverseBytes(i, u16)) |src| return .{
+        .kind = if (p.knownZeroUpper16(src)) .rev16 else .rev16_mask,
+        .src = src,
+    };
     return null;
 }
 
@@ -708,17 +712,21 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         if (op == .bit_and) {
-            if (p.narrow(u32, i)) |inner| {
-                if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .rev32)) {
-                    if (!usedOutside(&lowered.*.?, inner, i)) {
-                        const src = lowered.*.?.insts.items(.lhs)[inner];
-                        lowered.*.?.insts.set(inner, f.insts.get(inner));
-                        kinds[i] = kinds[inner];
-                        kinds[inner] = .ordinary;
-                        lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = src });
-                    }
-                    continue;
+            const inner_match: ?u32 = if (p.narrow(u32, i)) |inner|
+                if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .rev32)) inner else null
+            else if (p.narrow(u16, i)) |inner|
+                if (kinds.len != 0 and (kinds[inner] == .rev16 or kinds[inner] == .rev16_mask)) inner else null
+            else
+                null;
+            if (inner_match) |inner| {
+                if (!usedOutside(&lowered.*.?, inner, i)) {
+                    const src = lowered.*.?.insts.items(.lhs)[inner];
+                    lowered.*.?.insts.set(inner, f.insts.get(inner));
+                    kinds[i] = kinds[inner];
+                    kinds[inner] = .ordinary;
+                    lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = src });
                 }
+                continue;
             }
         }
         const match = switch (op) {
@@ -726,6 +734,8 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
                 Unary{ .kind = .rbit32, .src = src }
             else if (p.reverseBytes(i, u32)) |src|
                 Unary{ .kind = .rev32, .src = src }
+            else if (p.reverseBytes(i, u16)) |src|
+                Unary{ .kind = if (p.knownZeroUpper16(src)) .rev16 else .rev16_mask, .src = src }
             else
                 null,
             .bit_or => reverse(p, i),

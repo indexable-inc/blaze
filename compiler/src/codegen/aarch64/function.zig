@@ -170,7 +170,20 @@ const Emitter = struct {
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .rev, .rev32, .abs => {
+                .cnt,
+                .ctz,
+                .clz,
+                .cnt32,
+                .ctz32,
+                .clz32,
+                .rbit,
+                .rbit32,
+                .rev,
+                .rev32,
+                .rev16,
+                .rev16_mask,
+                .abs,
+                => {
                     try emit.emitScalar(
                         e.allocator,
                         e.code,

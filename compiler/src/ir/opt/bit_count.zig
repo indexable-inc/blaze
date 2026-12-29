@@ -26,7 +26,7 @@ fn isWordOp(p: Pattern, v: u32, tag: ssa.Op) bool {
 }
 
 pub fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {
-    return if (Word == u32) p.with(v, .bit_and, math.maxInt(Word)) else v;
+    return if (Word == u64) v else p.with(v, .bit_and, math.maxInt(Word));
 }
 
 pub fn source(p: Pattern, i: u32, comptime Word: type) ?u32 {
@@ -60,6 +60,19 @@ pub fn sourceShifted(p: Pattern, i: u32, comptime Word: type, extra_shift: u6) ?
     const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555 & ones) orelse return null;
     if (p.with(half_bits, .lsr, 1) != x) return null;
     return x;
+}
+
+pub fn knownZeroUpper16(p: Pattern, v: u32) bool {
+    if (v >= p.ops.len) return false;
+    const ty = p.f.insts.items(.ty)[v];
+    return switch (p.ops[v]) {
+        .load8, .load16 => ty == .u64,
+        .const_u64 => p.f.constValueAt(v) <= math.maxInt(u16),
+        .bit_and => ty == .u64 and ((p.ops[p.l[v]] == .const_u64 and p.f.constValueAt(p.l[v]) <= math.maxInt(u16)) or
+            (p.ops[p.r[v]] == .const_u64 and p.f.constValueAt(p.r[v]) <= math.maxInt(u16))),
+        .lsr => ty == .u64 and p.ops[p.r[v]] == .const_u64 and (p.f.constValueAt(p.r[v]) & 63) >= 48,
+        else => p.ops[v].isCompare(),
+    };
 }
 
 fn knownZeroUpper32(p: Pattern, v: u32) bool {
@@ -194,42 +207,113 @@ fn swapMask(comptime Word: type, s: u6) u64 {
     };
 }
 
-fn unswapStage(p: Pattern, comptime Word: type, v: u32, s: u6) ?u32 {
-    const outer_masked = Word == u64 or p.narrow(u32, v) != null;
-    const join = if (Word == u32) (p.narrow(u32, v) orelse v) else v;
-    if (p.ops[join] != .bit_or) return null;
+const StageNodes = struct {
+    ids: *[64]u32,
+    len: u8 = 0,
+
+    fn add(self: *StageNodes, id: u32) void {
+        std.debug.assert(self.len < self.ids.len);
+        self.ids[self.len] = id;
+        self.len += 1;
+    }
+};
+
+/// True when `masked` is `bit_and(plain, M)` where `M` preserves every bit of `kept_mask`
+/// (and clears bits above `Word` whenever the arm itself did not apply a mask).
+fn maskedSource(
+    p: Pattern,
+    masked: u32,
+    plain: u32,
+    kept_mask: u64,
+    arm_masked: bool,
+    comptime Word: type,
+) bool {
+    if (!p.isWordOp(masked, .bit_and)) return false;
+    const other = if (p.l[masked] == plain) p.r[masked] else if (p.r[masked] == plain) p.l[masked] else return false;
+    if (p.ops[other] != .const_u64) return false;
+    const m = p.f.constValueAt(other);
+    return (m & kept_mask) == kept_mask and (arm_masked or m <= math.maxInt(Word));
+}
+
+fn unswapStage(p: Pattern, comptime Word: type, v: u32, s: u6, nodes: ?*StageNodes) ?u32 {
+    const outer_narrow = if (Word != u64) p.narrow(Word, v) else null;
+    const outer_masked = Word == u64 or outer_narrow != null;
+    const join = outer_narrow orelse v;
+    if (!p.isWordOp(join, .bit_or)) return null;
     const mask = swapMask(Word, s);
     const shifted_mask = mask << s;
     const half = s == @bitSizeOf(Word) / 2;
     for ([_]u32{ p.l[join], p.r[join] }, [_]u32{ p.r[join], p.l[join] }) |down_raw, up_raw| {
-        const down_0 = if (Word == u32) (p.narrow(u32, down_raw) orelse down_raw) else down_raw;
+        const down_narrow = if (Word != u64) p.narrow(Word, down_raw) else null;
+        const down_0 = down_narrow orelse down_raw;
+        var down_inner: u32 = ssa.NONE;
+        var down_masked = true;
         const src_d: u32 = blk: {
             if (p.with(down_0, .bit_and, mask)) |shifted| {
-                if (p.with(shifted, .lsr, s)) |x| break :blk x;
+                if (p.with(shifted, .lsr, s)) |x| {
+                    down_inner = shifted;
+                    break :blk x;
+                }
             }
             if (p.with(down_0, .lsr, s)) |inner| {
-                if (p.with(inner, .bit_and, shifted_mask)) |x| break :blk x;
-                // Stage s=16 on u32 reads stage s=8 whose upper 32 bits are zero.
-                if (half) break :blk inner;
+                if (p.with(inner, .bit_and, shifted_mask)) |x| {
+                    down_inner = inner;
+                    break :blk x;
+                }
+                // Half-width stage on u32/u64 reads the prior stage whose upper bits are zero;
+                // on u16 this is the only stage, so require a zero-upper-16 proof.
+                if (half and (Word != u16 or p.knownZeroUpper16(inner))) {
+                    down_masked = false;
+                    break :blk inner;
+                }
             }
             continue;
         };
-        const up_narrow = if (Word == u32) p.narrow(u32, up_raw) else null;
+        const up_narrow = if (Word != u64) p.narrow(Word, up_raw) else null;
         const up_0 = up_narrow orelse up_raw;
         const up_masked = outer_masked or up_narrow != null;
+        var up_inner: u32 = ssa.NONE;
+        var up_has_mask = true;
         const src_u: u32 = blk: {
             if (p.with(up_0, .shl, s)) |inner| {
-                if (p.with(inner, .bit_and, mask)) |x| break :blk x;
-                if (half and up_masked) break :blk inner;
+                if (p.with(inner, .bit_and, mask)) |x| {
+                    up_inner = inner;
+                    break :blk x;
+                }
+                if (half and up_masked) {
+                    up_has_mask = false;
+                    break :blk inner;
+                }
             }
             if (p.with(up_0, .bit_and, shifted_mask)) |shifted| {
-                if (p.with(shifted, .shl, s)) |x| break :blk x;
+                if (p.with(shifted, .shl, s)) |x| {
+                    up_inner = shifted;
+                    break :blk x;
+                }
             }
             continue;
         };
         const d_norm = p.narrow(Word, src_d) orelse src_d;
         const u_norm = p.narrow(Word, src_u) orelse src_u;
-        if (src_d == src_u or d_norm == u_norm) return d_norm;
+        const res: u32 = if (src_d == src_u or d_norm == u_norm)
+            d_norm
+        else if (p.maskedSource(src_d, u_norm, mask, down_masked, Word))
+            src_d
+        else if (p.maskedSource(src_u, d_norm, shifted_mask, up_has_mask and down_masked, Word))
+            src_u
+        else
+            continue;
+        if (nodes) |n| {
+            if (v != join) n.add(v);
+            n.add(join);
+            if (down_raw != down_0) n.add(down_raw);
+            n.add(down_0);
+            if (down_inner != ssa.NONE) n.add(down_inner);
+            if (up_raw != up_0) n.add(up_raw);
+            n.add(up_0);
+            if (up_inner != ssa.NONE) n.add(up_inner);
+        }
+        return res;
     }
     return null;
 }
@@ -250,8 +334,22 @@ pub fn reversed(p: Pattern, i: u32, comptime Word: type, half: u6, last: u6) ?u3
     var v = i;
     var s = half;
     while (true) {
-        v = unswapStage(p, Word, v, s) orelse return null;
+        v = unswapStage(p, Word, v, s, null) orelse return null;
         if (s == last) return v;
+        s >>= 1;
+    }
+}
+
+pub const SwapMatch = struct { src: u32, nodes: []const u32 };
+
+/// Collects every internal instruction of a matched swap network (excluding the source value) into `out`.
+pub fn collectSwap(p: Pattern, i: u32, comptime Word: type, half: u6, last: u6, out: *[64]u32) ?SwapMatch {
+    var nodes: StageNodes = .{ .ids = out };
+    var v = i;
+    var s = half;
+    while (true) {
+        v = unswapStage(p, Word, v, s, &nodes) orelse return null;
+        if (s == last) return .{ .src = v, .nodes = out[0..nodes.len] };
         s >>= 1;
     }
 }
@@ -448,5 +546,122 @@ test "bit_count recognizes u32 popcnt, ctz, and clz when intermediate 32-bit mas
         const res_id = f.insts.items(.lhs)[f.insts.len - 1];
         const c = init(&f).count(res_id) orelse return error.TestUnexpectedResult;
         try t.expectEqual(.ones, c.kind);
+    }
+}
+
+test "bit_count recognizes u16/u32/u64 reverseBytes, masked inputs, and rejects unsafe u16 forms" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Builder = ssa.SsaBuilder;
+
+    // 1. u16 byte-swap from load16 with elided `& 0xff` on the shifted-down arm.
+    {
+        var b = try Builder.init(a, "swap16_load", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const w = try b.load16(try b.param(0), 0);
+        const res = try b.bitOr(
+            try b.lsr(w, try b.constU64(8)),
+            try b.shl(try b.bitAnd(w, try b.constU64(0xff)), try b.constU64(8)),
+        );
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const src = init(&f).reverseBytes(res_id, u16) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(.load16, f.insts.items(.op)[src]);
+        try t.expect(init(&f).knownZeroUpper16(src));
+    }
+
+    // 2. u16 byte-swap from arbitrary u64 param with `x & 0xffff` on the right-shifted arm.
+    {
+        var b = try Builder.init(a, "swap16_param", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const down = try b.lsr(try b.bitAnd(p, try b.constU64(0xffff)), try b.constU64(8));
+        const up = try b.shl(try b.bitAnd(p, try b.constU64(0xff)), try b.constU64(8));
+        try b.ret(try b.bitOr(down, up));
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const src = init(&f).reverseBytes(res_id, u16) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(.param, f.insts.items(.op)[src]);
+        try t.expect(!init(&f).knownZeroUpper16(src));
+    }
+
+    // 3. Masked input `(x & 0x00ff_ffff).swap_bytes()` where scalar folded `((x & 0x00ff_ffff) & 0x00ff_00ff)`.
+    {
+        var b = try Builder.init(a, "swap32_masked24", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const m24 = try b.bitAnd(p, try b.constU64(0x00ff_ffff));
+        const s1 = try b.bitOr(
+            try b.bitAnd(try b.lsr(m24, try b.constU64(8)), try b.constU64(0x00ff_00ff)),
+            try b.shl(try b.bitAnd(p, try b.constU64(0x00ff_00ff)), try b.constU64(8)),
+        );
+        const s2 = try b.bitOr(
+            try b.lsr(s1, try b.constU64(16)),
+            try b.shl(try b.bitAnd(s1, try b.constU64(0xffff)), try b.constU64(16)),
+        );
+        try b.ret(s2);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const res_id = f.insts.items(.lhs)[f.insts.len - 1];
+        const src = init(&f).reverseBytes(res_id, u32) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(.bit_and, f.insts.items(.op)[src]);
+        var buf: [64]u32 = undefined;
+        const matched = init(&f).collectSwap(res_id, u32, 16, 8, &buf) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(src, matched.src);
+        try t.expect(matched.nodes.len >= 6);
+        try t.expectEqual(@as(?usize, null), std.mem.findScalar(u32, matched.nodes, src));
+    }
+
+    // 4. Negative controls: unmasked param >> 8 leaks upper bits; unmasked load16 << 8 leaks bits 16..23;
+    //    partial mask `0x00ff_fffe` does not preserve `0x00ff_00ff`.
+    {
+        var b = try Builder.init(a, "neg_u16_hi", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const res = try b.bitOr(
+            try b.lsr(p, try b.constU64(8)),
+            try b.shl(try b.bitAnd(p, try b.constU64(0xff)), try b.constU64(8)),
+        );
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expectEqual(@as(?u32, null), init(&f).reverseBytes(f.insts.items(.lhs)[f.insts.len - 1], u16));
+    }
+    {
+        var b = try Builder.init(a, "neg_u16_up", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const w = try b.load16(try b.param(0), 0);
+        const res = try b.bitOr(try b.lsr(w, try b.constU64(8)), try b.shl(w, try b.constU64(8)));
+        try b.ret(res);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expectEqual(@as(?u32, null), init(&f).reverseBytes(f.insts.items(.lhs)[f.insts.len - 1], u16));
+    }
+    {
+        var b = try Builder.init(a, "neg_masked_mismatch", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const bad = try b.bitAnd(p, try b.constU64(0x00ff_fffe));
+        const s1 = try b.bitOr(
+            try b.bitAnd(try b.lsr(bad, try b.constU64(8)), try b.constU64(0x00ff_00ff)),
+            try b.shl(try b.bitAnd(p, try b.constU64(0x00ff_00ff)), try b.constU64(8)),
+        );
+        const s2 = try b.bitOr(
+            try b.lsr(s1, try b.constU64(16)),
+            try b.shl(try b.bitAnd(s1, try b.constU64(0xffff)), try b.constU64(16)),
+        );
+        try b.ret(s2);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expectEqual(@as(?u32, null), init(&f).reverseBytes(f.insts.items(.lhs)[f.insts.len - 1], u32));
     }
 }

@@ -1008,6 +1008,10 @@ fn instruction(r: *Reader) ?Step {
             };
         },
         0xc1, 0xd3 => {
+            if (op == 0xc1 and prefix == .op16 and !r.wide and m.reg == 1) {
+                const eff = r.byte() & 31;
+                return .{ .kind = .op, .rd = rm, .a = rm, .flags_clobber = eff != 0 };
+            }
             if (prefix != .none) return null;
             const kind = m.reg & 7;
             if (kind != 1 and kind != 4 and kind != 5 and kind != 7) return null;
@@ -2344,6 +2348,19 @@ test "x86_64 decoder handles test imm, direct bit counts, bswap, immediate store
         const bs15 = (Decoder{ .code = "\x49\x0f\xcf" }).decode(0).?;
         try t.expectEqual(@as(u8, 15), bs15.rd);
         try t.expectEqual(@as(u8, 15), bs15.a);
+        // 16-bit ror imm8: ror ax, 8 (`66 C1 C8 08`), ror r12w, 8 (`66 41 C1 CC 08`), ror si, 0 (`66 C1 CE 00`).
+        const r16_ax = (Decoder{ .code = "\x66\xc1\xc8\x08" }).decode(0).?;
+        try t.expectEqual(.op, r16_ax.kind);
+        try t.expectEqual(@as(u8, 0), r16_ax.rd);
+        try t.expectEqual(@as(u8, 0), r16_ax.a);
+        try t.expect(r16_ax.flags_clobber);
+        const r16_r12 = (Decoder{ .code = "\x66\x41\xc1\xcc\x08" }).decode(0).?;
+        try t.expectEqual(@as(u8, 12), r16_r12.rd);
+        try t.expectEqual(@as(u8, 12), r16_r12.a);
+        try t.expect(r16_r12.flags_clobber);
+        const r16_zero = (Decoder{ .code = "\x66\xc1\xce\x00" }).decode(0).?;
+        try t.expectEqual(@as(u8, 6), r16_zero.rd);
+        try t.expect(!r16_zero.flags_clobber);
     }
     // Direct immediate stores: 8/16/32/64-bit with unsigned vs sign-extended 0x80000000.
     {
@@ -2408,6 +2425,12 @@ test "x86_64 decoder handles test imm, direct bit counts, bswap, immediate store
         "\x0f\xcc", // bswap esp
         "\x48\x0f\xcc", // bswap rsp
         "\x66\x0f\xc8", // 16-bit bswap (undefined)
+        "\x66\x48\xc1\xc8\x08", // 66 + REX.W ror
+        "\x66\x44\xc1\xc8\x08", // spurious REX.R on 16-bit ror
+        "\x66\xc1\xcc\x08", // 16-bit ror sp
+        "\x66\xc1\x08\x08", // 16-bit memory ror [rax]
+        "\x66\xc1\xe0\x08", // 16-bit shl (unsupported /4)
+        "\x66\xd3\xc8", // 16-bit variable ror cl
         "\xc6\xc0\x01", // reg-reg c6
         "\xc6\x4f\x00\x01", // c6 /1 (not /0)
         "\x48\xc6\x07\x01", // REX.W c6
