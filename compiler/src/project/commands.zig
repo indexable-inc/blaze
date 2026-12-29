@@ -7728,39 +7728,57 @@ test "project.commands profile.release check overrides control intrinsics and in
     const cases = [_]struct {
         dir: S,
         profile: S,
+        prefix: S,
         want: S,
+        overflows: bool,
     }{
         .{
             .dir = "default_speed",
             .profile = "",
+            .prefix = "const=true,true rt=true,false",
             .want = "const=true,true rt=true,false pow=err\n",
+            .overflows = true,
         },
         .{
             .dir = "no_overflow",
             .profile = "[profile.release]\noverflow-checks = false\n",
+            .prefix = "const=true,true rt=false,false",
             .want = "const=true,true rt=false,false pow=ok(2808348672)\n",
+            .overflows = false,
         },
         .{
             .dir = "with_debug",
             .profile = "[profile.release]\ndebug-assertions = true\n",
+            .prefix = "const=true,true rt=true,true",
             .want = "const=true,true rt=true,true pow=err\n",
+            .overflows = true,
         },
         .{
             .dir = "no_overflow_with_debug",
             .profile = "[profile.release]\noverflow-checks = false\ndebug-assertions = true\n",
+            .prefix = "const=true,true rt=false,true",
             .want = "const=true,true rt=false,true pow=ok(2808348672)\n",
+            .overflows = false,
         },
     };
     const main_rs =
         \\#![feature(core_intrinsics)]
-        \\use std::{hint::black_box, panic::catch_unwind};
+        \\use std::{hint::black_box, io::Write};
         \\const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks());
         \\fn main() {
         \\    let ov = core::intrinsics::overflow_checks();
         \\    let ub = core::intrinsics::ub_checks();
-        \\    match catch_unwind(|| black_box(1_000_000u32).pow(black_box(3))) {
-        \\        Ok(v) => println!("const={},{} rt={},{} pow=ok({v})", ON.0, ON.1, ov, ub),
-        \\        Err(_) => println!("const={},{} rt={},{} pow=err", ON.0, ON.1, ov, ub),
+        \\    print!("const={},{} rt={},{}", ON.0, ON.1, ov, ub);
+        \\    let _ = std::io::stdout().flush();
+        \\    #[cfg(panic = "unwind")]
+        \\    match std::panic::catch_unwind(|| black_box(1_000_000u32).pow(black_box(3))) {
+        \\        Ok(v) => println!(" pow=ok({v})"),
+        \\        Err(_) => println!(" pow=err"),
+        \\    }
+        \\    #[cfg(panic = "abort")]
+        \\    {
+        \\        let v = black_box(1_000_000u32).pow(black_box(3));
+        \\        println!(" pow=ok({v})");
         \\    }
         \\}
     ;
@@ -7794,6 +7812,13 @@ test "project.commands profile.release check overrides control intrinsics and in
         );
         try t.expectEqual(0, made.status);
         const got = try process.run(a, t.io, .{ .argv = &.{bin} });
-        try t.expectEqualStrings(c.want, got.stdout);
+        // A Windows target has no unwinding yet, so an overflow panic aborts after flushing the prefix.
+        if (builtin.os.tag == .windows and c.overflows) {
+            try t.expect(got.term != .exited or got.term.exited != 0);
+            try t.expectEqualStrings(c.prefix, got.stdout);
+        } else {
+            try t.expectEqual(process.Child.Term{ .exited = 0 }, got.term);
+            try t.expectEqualStrings(c.want, got.stdout);
+        }
     }
 }
