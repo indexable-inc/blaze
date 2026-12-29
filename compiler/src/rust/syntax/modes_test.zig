@@ -20,17 +20,40 @@ const Fixture = struct {
 
     fn read(self: Fixture, edition: Edition, entry: en.Entry, src: []const u8, refusal: ?[]const u8) !Sample {
         errdefer std.debug.print("{s} in {s}\n", .{ src, @tagName(edition) });
-        const a = self.a;
-        const syms = self.syms;
-        const tokens = try @import("source.zig").lex(a, syms, src, edition);
-        const result = try @import("parse.zig").parse(a, &tokens, entry, 0);
+        return self.parse(try @import("source.zig").lex(self.a, self.syms, src, edition), entry, refusal);
+    }
+
+    /// The tokens at `places` come from `other`, as those that a macro gets from its caller.
+    fn mixed(
+        self: Fixture,
+        edition: Edition,
+        other: Edition,
+        places: []const usize,
+        entry: en.Entry,
+        src: []const u8,
+        refusal: ?[]const u8,
+    ) !Sample {
+        errdefer std.debug.print("{s} in {t} with {t} at {any}\n", .{ src, edition, other, places });
+        var tokens = try @import("source.zig").lex(self.a, self.syms, src, edition);
+        const origins = try self.a.alloc(@import("tokens.zig").Tokens.Origin, tokens.tags.len);
+        for (origins, 0..) |*o, i| o.* = .{
+            .context = .root,
+            .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
+            .edition = if (std.mem.findScalar(usize, places, i) == null) edition else other,
+        };
+        tokens.origin = .{ .loose = origins };
+        return self.parse(tokens, entry, refusal);
+    }
+
+    fn parse(self: Fixture, tokens: @import("tokens.zig").Tokens, entry: en.Entry, refusal: ?[]const u8) !Sample {
+        const result = try @import("parse.zig").parse(self.a, &tokens, entry, 0);
         const faults = result.tree.faults();
         if (faults.len != 0) {
             errdefer std.debug.print("{s}\n", .{faults[0].message});
             const message = refusal orelse return error.UnexpectedFault;
             if (message.len != 0) try expect(std.mem.find(u8, faults[0].message, message) != null);
         } else if (refusal != null) return error.ExpectedFault;
-        return .{ .tree = result.tree, .node = result.node, .tokens = tokens, .syms = syms };
+        return .{ .tree = result.tree, .node = result.node, .tokens = tokens, .syms = self.syms };
     }
 };
 
@@ -295,19 +318,9 @@ test "rust.syntax modes diagnostics and edition boundaries" {
 test "rust.syntax modes follow each expansion token" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    const fixture = try Fixture.init(a);
-    var tokens = try @import("source.zig").lex(a, fixture.syms, "fn f(mut a: T, mut b: T) -> from from b;", .rust2024);
-    const origins = try a.alloc(@import("tokens.zig").Tokens.Origin, tokens.tags.len);
-    for (origins, 0..) |*o, i| o.* = .{
-        .context = .root,
-        .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
-        .edition = if (i == 8 or i == 15) .blaze2027 else .rust2024,
-    };
-    tokens.origin = .{ .loose = origins };
-    const parsed = try @import("parse.zig").parse(a, &tokens, .file, 0);
-    try equal(0, parsed.tree.faults().len);
-    const s: Sample = .{ .tree = parsed.tree, .node = parsed.node, .tokens = tokens, .syms = fixture.syms };
+    const fixture = try Fixture.init(arena.allocator());
+    const src = "fn f(mut a: T, mut b: T) -> from from b;";
+    const s = try fixture.mixed(.rust2024, .blaze2027, &.{ 8, 15 }, .file, src, null);
     const params = s.tree.list(s.item().params);
     try s.binding(params[0], .rust, true);
     try s.binding(params[1], .change, false);
@@ -403,6 +416,30 @@ test "rust.syntax names distinguish records from tuples and follow positional ar
     _ = try fixture.read(.blaze2027, .whole_expr, "open(create:, p)", "positional arguments");
     _ = try fixture.read(.blaze2027, .whole_expr, "{ a: 1 }", "parentheses");
     _ = try fixture.read(.rust2024, .whole_expr, "(a: 1)", "");
+}
+
+test "rust.syntax a const block is no pattern and no end of a range" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    // A fragment of a macro ends where the pattern does, so that a fault has to stop it.
+    for ([_][]const u8{
+        "const { 2 }",    "const { 2 }..=4", "0..=const { 2 }",   "0..const { 2 }",  "const X",
+        "..=const { 2 }", "&const { 2 }",    "C(0..const { 2 })", "x @ const { 2 }",
+    }) |src| _ = try fixture.read(.rust2024, .pat, src, "`const` begins no pattern");
+    // An end of a range that is a type can be one in our language, and not in Rust.
+    for ([_][]const u8{
+        "u32 is 0..=const { 9 }",                "u32 is const { 1 }..=9",
+        "u8 is (const { 1 }..=const { 9 })",     "i8 is (..const { 0 - 1 } | 5..)",
+        "i8 is ((..const { 0 - 1 }) | (5..=7))",
+    }) |src| {
+        _ = try fixture.read(.blaze2027, .whole_ty, src, null);
+        _ = try fixture.read(.rust2024, .whole_ty, src, "`const` begins no pattern");
+    }
+    // In a macro the first end can come from a caller in the other edition. The macro wrote `is`.
+    const src = "u32 is 0..=const { 9 }";
+    _ = try fixture.mixed(.blaze2027, .rust2024, &.{2}, .whole_ty, src, null);
+    _ = try fixture.mixed(.rust2024, .blaze2027, &.{2}, .whole_ty, src, "`const` begins no pattern");
 }
 
 test "rust.syntax record upgrade distinguishes blocks, fields and constructors" {
