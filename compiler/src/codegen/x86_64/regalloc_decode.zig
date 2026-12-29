@@ -694,6 +694,7 @@ const Operands = struct {
             .a = a,
             .base = m.base,
             .index = m.index,
+            .scale = m.scale,
             .disp = m.disp,
             .width = width,
             .order = if (m.scale != 0) .arith else .none,
@@ -880,6 +881,8 @@ fn instruction(r: *Reader) ?Step {
                     .rd = reg,
                     .a = m.base,
                     .b = m.index,
+                    .scale = m.scale,
+                    .disp = m.disp,
                     .order = if (m.scale != 0) .arith else .none,
                 };
             }
@@ -887,8 +890,8 @@ fn instruction(r: *Reader) ?Step {
             return .{ .kind = .add, .rd = reg, .a = m.base, .disp = m.disp };
         },
         0x03, 0x0b, 0x23, 0x2b, 0x33 => {
-            if (!r.wide or rm != NO) return null;
-            var s = m.load(reg, 8) orelse return null;
+            if (prefix != .none or rm != NO) return null;
+            var s = m.load(reg, width) orelse return null;
             s.c = reg;
             s.mem_arith = if (op == 0x2b) .ordered else .any;
             s.flags_out = true;
@@ -3604,4 +3607,79 @@ test "x86 canUseR15, hasSfiOps, moduleHasSfi, and input pinned mask" {
         .allow_nonleaf_r15 = true,
     });
     try t.expectEqual(regs(&.{ 14, 15 }), in_strict.abi.pinned);
+}
+
+test "x86_64 decoder handles 32-bit mem-ALU, RSP SIB scale/disp on store and lea, and rejects 16-bit mem-ALU" {
+    const t = std.testing;
+    const enc = @import("enc.zig");
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(t.allocator);
+
+    // 1. 32-bit base and RSP-indexed memory-operand ALU ops (`0x03`/`0x2b`/`0x23`/`0x0b`/`0x33`).
+    const p_add = buf.items.len;
+    try enc.addIndexed32(&buf, t.allocator, .r12, .rsp, .rdx, .x4, -60);
+    const p_sub = buf.items.len;
+    try enc.subBase32(&buf, t.allocator, .rcx, .rdi, 12);
+    const p_and = buf.items.len;
+    try enc.andBase32(&buf, t.allocator, .rax, .rsp, 32);
+    const p_or = buf.items.len;
+    try enc.orIndexed32(&buf, t.allocator, .rsi, .r13, .rdi, .x4, 0);
+    const p_xor = buf.items.len;
+    try enc.xorIndexed32(&buf, t.allocator, .r8, .r9, .rcx, .x4, 16);
+    const p_st = buf.items.len;
+    try enc.storeIndexed32(&buf, t.allocator, .rsi, .rsp, .rdx, .x4, 64);
+    const p_lea = buf.items.len;
+    try enc.leaIndexed64(&buf, t.allocator, .rdx, .rsp, .rdi, .x4, 0x400);
+
+    const dec = Decoder{ .code = buf.items };
+    const s_add = dec.decode(@intCast(p_add)).?;
+    try t.expectEqual(@as(@FieldType(Step, "kind"), .load), s_add.kind);
+    try t.expectEqual(@as(u8, 4), s_add.width);
+    try t.expectEqual(@as(u8, 12), s_add.rd);
+    try t.expectEqual(@as(u8, 12), s_add.c);
+    try t.expectEqual(SP, s_add.base);
+    try t.expectEqual(@as(u8, RDX), s_add.index);
+    try t.expectEqual(@as(u2, 2), s_add.scale);
+    try t.expectEqual(@as(i64, -60), s_add.disp);
+    try t.expectEqual(@FieldType(Step, "mem_arith").any, s_add.mem_arith);
+    try t.expect(s_add.flags_out);
+
+    const s_sub = dec.decode(@intCast(p_sub)).?;
+    try t.expectEqual(@as(u8, 4), s_sub.width);
+    try t.expectEqual(@FieldType(Step, "mem_arith").ordered, s_sub.mem_arith);
+    try t.expectEqual(@as(i64, 12), s_sub.disp);
+
+    const s_and = dec.decode(@intCast(p_and)).?;
+    try t.expectEqual(@as(u8, 4), s_and.width);
+    try t.expectEqual(SP, s_and.base);
+    try t.expectEqual(@as(i64, 32), s_and.disp);
+
+    const s_or = dec.decode(@intCast(p_or)).?;
+    try t.expectEqual(@as(u8, 4), s_or.width);
+    try t.expectEqual(@as(u8, 13), s_or.base);
+    try t.expectEqual(@as(u2, 2), s_or.scale);
+
+    const s_xor = dec.decode(@intCast(p_xor)).?;
+    try t.expectEqual(@as(u8, 4), s_xor.width);
+    try t.expectEqual(@as(u8, 8), s_xor.rd);
+    try t.expectEqual(@as(i64, 16), s_xor.disp);
+
+    const s_st = dec.decode(@intCast(p_st)).?;
+    try t.expectEqual(@as(@FieldType(Step, "kind"), .store), s_st.kind);
+    try t.expectEqual(SP, s_st.base);
+    try t.expectEqual(@as(u2, 2), s_st.scale);
+    try t.expectEqual(@as(i64, 64), s_st.disp);
+
+    const s_lea = dec.decode(@intCast(p_lea)).?;
+    try t.expectEqual(@as(@FieldType(Step, "kind"), .op), s_lea.kind);
+    try t.expectEqual(SP, s_lea.a);
+    try t.expectEqual(@as(u8, RDI), s_lea.b);
+    try t.expectEqual(@as(u2, 2), s_lea.scale);
+    try t.expectEqual(@as(i64, 0x400), s_lea.disp);
+
+    // 2. Reject 16-bit prefixed (`0x66`) memory-operand ALU ops.
+    for ([_]u8{ 0x03, 0x0b, 0x23, 0x2b, 0x33 }) |op| {
+        const bad = [_]u8{ 0x66, op, 0x07 };
+        try t.expectEqual(@as(?Step, null), (Decoder{ .code = &bad }).decode(0));
+    }
 }
