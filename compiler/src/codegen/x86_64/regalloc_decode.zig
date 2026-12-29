@@ -277,9 +277,9 @@ pub fn input(
             .value = p.sym_id,
         }),
     };
-    // Validate every jump table's normalization, unsigned bounds guard, 4-instruction dispatch sequence
-    // (`sub idx, min_val`, `cmp idx, span`, `ja default`, `lea base, [rip+disp]`,
-    // `movsxd idx, dword [base + idx*4]`, `add base, idx`, `jmp base`), and every `i32` target offset
+    // Validate every jump table's normalization, optional unsigned bounds guard, 4-instruction dispatch
+    // sequence (`sub idx, min_val`, `cmp idx, span`, `ja default`, `lea base, [rip+disp]`,
+    // `movsxd off, dword [base + idx*4]`, `add base, off`, `jmp base`), and every `i32` target offset
     // against `e.code`. Any mismatch sets `table_pos = maxInt(u32)` so `regalloc_check` rejects the function.
     const checked_tables = try a.alloc(check.Input.JumpTable, e.jump_tables.len);
     const dec = Decoder{ .code = e.code[0..e.exit] };
@@ -287,7 +287,10 @@ pub fn input(
         out_jt.* = jt;
         const validated_idx: ?u8 = blk: {
             if (jt.targets.len == 0 or jt.targets.len > 256) break :blk null;
-            if (jt.norm_pos > jt.cmp_pos or jt.cmp_pos >= jt.lea_pos) break :blk null;
+            if (jt.exhaustive) {
+                if (jt.min_val != 0 or jt.norm_pos != jt.lea_pos or jt.cmp_pos != jt.lea_pos) break :blk null;
+            } else if (jt.norm_pos > jt.cmp_pos or jt.cmp_pos >= jt.lea_pos) break :blk null;
+
             if (jt.lea_pos + 7 > e.exit or jt.table_pos < e.exit or jt.table_pos % 4 != 0) break :blk null;
             const table_bytes = math.mul(usize, jt.targets.len, 4) catch break :blk null;
             if (jt.table_pos > e.code.len or e.code.len - jt.table_pos < table_bytes) break :blk null;
@@ -298,7 +301,7 @@ pub fn input(
             if (base_reg == 4) break :blk null;
             const disp = mem.readInt(i32, b[3..7], .little);
             if (@as(i64, jt.lea_pos) + 7 + disp != jt.table_pos) break :blk null;
-            // 2. `movsxd idx, dword [base + idx*4]` (opcode 0x63, REX.W=1, SIB scale=2 (x4), disp=0).
+            // 2. `movsxd off, dword [base + idx*4]` (opcode 0x63, REX.W=1, SIB scale=2 (x4), disp=0).
             const load_pos = jt.lea_pos + 7;
             const s_load = dec.decode(load_pos) orelse break :blk null;
             if (s_load.kind != .load or
@@ -307,7 +310,8 @@ pub fn input(
                 s_load.base != base_reg or
                 s_load.index == NO or
                 s_load.index == base_reg or
-                s_load.rd != s_load.index or
+                s_load.rd == NO or
+                s_load.rd == base_reg or
                 s_load.disp != 0) break :blk null;
             // Verify SIB scale bits == 0b10 (x4) directly on the encoded bytes (`REX 63 ModRM SIB`).
             const lb = e.code[load_pos..s_load.next];
@@ -315,7 +319,8 @@ pub fn input(
                 break :blk null;
             }
             const idx_reg = s_load.index;
-            // 3. `add base, idx` (`4x 01/03 ModRM`).
+            const off_reg = s_load.rd;
+            // 3. `add base, off` (`4x 01/03 ModRM`).
             const s_add = dec.decode(s_load.next) orelse break :blk null;
             const ab = e.code[s_load.next..s_add.next];
             if (s_add.kind != .op or
@@ -323,7 +328,7 @@ pub fn input(
                 (ab[0] & 0xf8) != 0x48 or
                 (ab[1] != 0x01 and ab[1] != 0x03) or
                 s_add.rd != base_reg or
-                !((s_add.a == base_reg and s_add.b == idx_reg) or (s_add.a == idx_reg and s_add.b == base_reg)))
+                !((s_add.a == base_reg and s_add.b == off_reg) or (s_add.a == off_reg and s_add.b == base_reg)))
             {
                 break :blk null;
             }
@@ -357,24 +362,28 @@ pub fn input(
                 const sub_dst: u8 = ((sb[0] & 1) << 3) | (sb[2] & 7);
                 if (sub_src != tmp_reg or sub_dst != idx_reg) break :blk null;
             }
-            // 6. Unsigned bounds check (`cmp idx_reg, span; ja out_of_range`) immediately before `jt.lea_pos`.
-            const s_cmp = dec.decode(jt.cmp_pos) orelse break :blk null;
-            const cb = e.code[jt.cmp_pos..s_cmp.next];
-            if (cb.len < 4 or (cb[0] & 0xfe) != 0x48 or (cb[2] & 0xf8) != 0xf8) break :blk null;
-            if ((((cb[0] & 1) << 3) | (cb[2] & 7)) != idx_reg) break :blk null;
-            const span: i32 = @intCast(jt.targets.len - 1);
-            if (cb[1] == 0x83) {
-                if (cb.len != 4 or @as(i32, @as(i8, @bitCast(cb[3]))) != span) break :blk null;
-            } else if (cb[1] == 0x81) {
-                if (cb.len != 7 or mem.readInt(i32, cb[3..7], .little) != span) break :blk null;
-            } else {
-                break :blk null;
+            // 6. Unsigned bounds check (`cmp idx_reg, span; ja out_of_range`) immediately before `jt.lea_pos`
+            //    for non-exhaustive tables. Exhaustive tables prove `0 <= scrutinee < targets.len` in
+            //    `regalloc_check.validateJumpTables`.
+            if (!jt.exhaustive) {
+                const s_cmp = dec.decode(jt.cmp_pos) orelse break :blk null;
+                const cb = e.code[jt.cmp_pos..s_cmp.next];
+                if (cb.len < 4 or (cb[0] & 0xfe) != 0x48 or (cb[2] & 0xf8) != 0xf8) break :blk null;
+                if ((((cb[0] & 1) << 3) | (cb[2] & 7)) != idx_reg) break :blk null;
+                const span: i32 = @intCast(jt.targets.len - 1);
+                if (cb[1] == 0x83) {
+                    if (cb.len != 4 or @as(i32, @as(i8, @bitCast(cb[3]))) != span) break :blk null;
+                } else if (cb[1] == 0x81) {
+                    if (cb.len != 7 or mem.readInt(i32, cb[3..7], .little) != span) break :blk null;
+                } else {
+                    break :blk null;
+                }
+                const ja_pos = s_cmp.next;
+                if (ja_pos + 6 != jt.lea_pos) break :blk null;
+                if (e.code[ja_pos] != 0x0f or e.code[ja_pos + 1] != 0x87) break :blk null;
+                const ja_disp = mem.readInt(i32, e.code[ja_pos + 2 ..][0..4], .little);
+                if (@as(i64, jt.lea_pos) + ja_disp != s_jmp.next) break :blk null;
             }
-            const ja_pos = s_cmp.next;
-            if (ja_pos + 6 != jt.lea_pos) break :blk null;
-            if (e.code[ja_pos] != 0x0f or e.code[ja_pos + 1] != 0x87) break :blk null;
-            const ja_disp = mem.readInt(i32, e.code[ja_pos + 2 ..][0..4], .little);
-            if (@as(i64, jt.lea_pos) + ja_disp != s_jmp.next) break :blk null;
             // 7. Every `i32` table entry equals `starts[target] - jt.table_pos`.
             for (jt.targets, 0..) |target, k| {
                 if (target >= starts.len) break :blk null;

@@ -5188,6 +5188,67 @@ test "x86 peephole outlines marked cold blocks and preserves jump table offsets 
             try testing.expectEqual(@as(u64, 99), run_jt(math.maxInt(u64)));
         }
     }
+    // 5. Exhaustive jump table (no `cmp + ja` bounds guard, low and high SIB index regs) preserves table targets.
+    for ([_]x86.Reg{ .rdi, .r8, .r12 }) |idx_reg| {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        if (idx_reg == .r12) try x86.enc.pushReg(&code, a, .r12);
+        if (idx_reg != .rdi) try x86.enc.movReg64(&code, a, idx_reg, .rdi);
+        try x86.enc.andImm32(&code, a, idx_reg, 1);
+        try x86.enc.movReg64(&code, a, idx_reg, idx_reg); // identity move deleted by peephole!
+        const lea_off: u32 = @intCast(code.items.len);
+        try x86.enc.leaRipRel32(&code, a, .r10, 0);
+        try x86.enc.loadSextIndexed32(&code, a, .rax, .r10, idx_reg, .x4, 0);
+        try x86.enc.addReg64(&code, a, .r10, .rax);
+        const jmp_off: u32 = @intCast(code.items.len);
+        try x86.enc.jmpReg64(&code, a, .r10);
+        const arm0_off: u32 = @intCast(code.items.len);
+        try x86.enc.movImm32(&code, a, .rax, 31);
+        if (idx_reg == .r12) try x86.enc.popReg(&code, a, .r12);
+        try x86.enc.ret(&code, a);
+        const arm1_off: u32 = @intCast(code.items.len);
+        try x86.enc.movImm32(&code, a, .rax, 42);
+        if (idx_reg == .r12) try x86.enc.popReg(&code, a, .r12);
+        try x86.enc.ret(&code, a);
+        const code_end: u32 = @intCast(code.items.len);
+        while (code.items.len % 4 != 0) try code.append(a, 0xcc);
+        const table_off: u32 = @intCast(code.items.len);
+        try image.patch(&code, lea_off + 7, table_off);
+        const targets = [_]u32{ arm0_off, arm1_off };
+        for (targets) |t_off| {
+            var raw: [4]u8 = undefined;
+            mem.writeInt(i32, &raw, @intCast(@as(i64, t_off) - @as(i64, table_off)), .little);
+            try code.appendSlice(a, &raw);
+        }
+        const jts = [_]JumpTable{.{
+            .lea_off = lea_off,
+            .jmp_off = jmp_off,
+            .table_off = table_off,
+            .targets = &targets,
+        }};
+        const before_len = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .jump_tables = &jts,
+            .code_end = code_end,
+        });
+        try testing.expect(code.items.len < before_len);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const run_jt = try loaded.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try testing.expectEqual(@as(u64, 31), run_jt(0));
+            try testing.expectEqual(@as(u64, 42), run_jt(1));
+            try testing.expectEqual(@as(u64, 31), run_jt(100));
+            try testing.expectEqual(@as(u64, 42), run_jt(101));
+        }
+    }
 }
 
 test "x86 peephole redundantTestPass handles BMI1/BMI2 ZSF-only flags and adc/sbb flag reads" {
