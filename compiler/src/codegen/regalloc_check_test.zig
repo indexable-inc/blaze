@@ -978,6 +978,141 @@ test "an indexed stack load from an adjacent field is refused" {
     try testing.expect(probe.seen);
 }
 
+test "add and sub on rematerialized interior stack address pass exact offset and reject wrong offset or reversed sub" {
+    const x_decode = @import("x86_64/regalloc_decode.zig");
+    const regalloc = @import("regalloc.zig");
+    const Probe = struct {
+        witness: x_decode.Witness = .{ .see = see },
+        a: Allocator,
+        seen: bool = false,
+
+        fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            self.verify(in, isa) catch |err| debug.panic("checking remat interior addr: {t}", .{err});
+        }
+
+        fn verify(self: *@This(), in: check.Input, isa: x_decode.Decoder) !void {
+            const ops = in.f.insts.items(.op);
+            const lhs = in.f.insts.items(.lhs);
+            const rhs = in.f.insts.items(.rhs);
+            var remat_idx: ?u32 = null;
+            for (ops, 0..) |op, idx| {
+                if (op == .add and ops[lhs[idx]] == .stack_alloc and ops[rhs[idx]] == .const_u64) {
+                    remat_idx = @intCast(idx);
+                    break;
+                }
+            }
+            const p_idx = remat_idx orelse return;
+            var add0_idx: ?u32 = null;
+            var add_idx: ?u32 = null;
+            var add_rev_idx: ?u32 = null;
+            var sub_idx: ?u32 = null;
+            for (ops, 0..) |op, idx| {
+                if (op == .add and lhs[idx] == p_idx and ops[rhs[idx]] == .const_u64 and
+                    in.f.constValueAt(rhs[idx]) == 0)
+                {
+                    add0_idx = @intCast(idx);
+                } else if (op == .add and lhs[idx] == p_idx and ops[rhs[idx]] == .const_u64 and
+                    in.f.constValueAt(rhs[idx]) == 16)
+                {
+                    add_idx = @intCast(idx);
+                } else if (op == .add and rhs[idx] == p_idx and ops[lhs[idx]] == .const_u64 and
+                    in.f.constValueAt(lhs[idx]) == 24)
+                {
+                    add_rev_idx = @intCast(idx);
+                } else if (op == .sub and lhs[idx] == p_idx and ops[rhs[idx]] == .const_u64 and
+                    in.f.constValueAt(rhs[idx]) == 8)
+                {
+                    sub_idx = @intCast(idx);
+                }
+            }
+            const q_add0 = add0_idx orelse return error.TestUnexpectedResult;
+            const q_add = add_idx orelse return error.TestUnexpectedResult;
+            const q_add_rev = add_rev_idx orelse return error.TestUnexpectedResult;
+            const q_sub = sub_idx orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(.remat, in.locs[p_idx].tag);
+            try testing.expect(in.locs[q_add0].tag == .reg or in.locs[q_add0].tag == .spill);
+            try testing.expectEqual(.reg, in.locs[q_add].tag);
+            try testing.expect(in.locs[q_add_rev].tag == .reg or in.locs[q_add_rev].tag == .spill);
+            try testing.expectEqual(.reg, in.locs[q_sub].tag);
+
+            var fault: check.Fault = .{};
+            try check.For(x_decode.Decoder).run(self.a, in, isa, &fault);
+
+            // Wrong offset on `add(remat_addr, const)` must fail with `result_not_in_home`.
+            var bad_add = try in.f.clone(self.a);
+            const add_k = bad_add.insts.items(.rhs)[q_add];
+            bad_add.insts.items(.lhs)[add_k] = 24;
+            var add_in = in;
+            add_in.f = &bad_add;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, add_in, isa, &fault),
+            );
+            try testing.expectEqual(.result_not_in_home, fault.kind);
+            try testing.expectEqual(q_add, fault.inst);
+            try testing.expectEqual(.addr, fault.have.tag);
+
+            // Reversed `sub(const, remat_addr)` is not `base - const` and must fail.
+            var bad_sub = try in.f.clone(self.a);
+            const sub_lhs = bad_sub.insts.items(.lhs)[q_sub];
+            const sub_rhs = bad_sub.insts.items(.rhs)[q_sub];
+            bad_sub.insts.items(.lhs)[q_sub] = sub_rhs;
+            bad_sub.insts.items(.rhs)[q_sub] = sub_lhs;
+            var sub_in = in;
+            sub_in.f = &bad_sub;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, sub_in, isa, &fault),
+            );
+            try testing.expectEqual(.result_not_in_home, fault.kind);
+            try testing.expectEqual(q_sub, fault.inst);
+            try testing.expectEqual(.addr, fault.have.tag);
+
+            self.seen = true;
+        }
+    };
+
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "remat_addr_arith", &.{ .u64, .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const a0 = try b.param(0);
+    const a1 = try b.param(1);
+    const a2 = try b.param(2);
+    const slot = try b.stackAlloc(64, 8);
+    try b.store64(slot, a0, 8);
+    const p = try b.add(slot, try b.constU64(8));
+    // Keep `a0`, `a1`, `a2` live past the interior address so tight GPR pressure forces `p` to rematerialize.
+    const live = try b.add(try b.add(a0, a1), a2);
+    const q0 = try b.add(p, try b.constU64(0));
+    const q1 = try b.add(p, try b.constU64(16));
+    const q2 = try b.add(try b.constU64(24), p);
+    const q3 = try b.sub(p, try b.constU64(8));
+    const sum = try b.add(try b.add(q0, q1), try b.add(q2, q3));
+    try b.ret(try b.add(sum, live));
+    _ = try m.addFunction(a, try b.finish());
+
+    const prev_withheld = regalloc.withheld;
+    defer regalloc.withheld = prev_withheld;
+    regalloc.withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 6) | (@as(u32, 1) << 8));
+
+    var probe: Probe = .{ .a = a };
+    x_decode.witness = &probe.witness;
+    defer x_decode.witness = null;
+    var x_code = try x86.compileModule(a, &m, .native);
+    defer x_code.deinit(a);
+    try testing.expect(probe.seen);
+
+    regalloc.withheld = prev_withheld;
+    var arm_code = try arm.compileModule(a, &m, .native, .native());
+    defer arm_code.deinit(a);
+}
+
 test "a shift that stands where the whole word should be is refused, though both depend on one word" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
