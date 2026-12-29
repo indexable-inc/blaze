@@ -1180,6 +1180,32 @@ pub const Draft = struct {
             const last = level == @intFromBool(two);
             const end = if (last) small else large;
             const n = if (last) d.lanes() else d.most;
+            // When this level runs a compile-time constant 0 or 1 group (with no overflow checks),
+            // emit straight-line code so `turn` stays constant and exposes fixed-offset vector accesses.
+            if (!checks) {
+                if (d.constant(state.turn)) |start_c| {
+                    if (d.constant(end)) |end_c| {
+                        if (end_c == start_c) {
+                            if (last) {
+                                d.now = from;
+                                try ends.append(d.a, .{ .from = d.number(from), .state = state });
+                                try d.jump(NONE);
+                            }
+                            continue;
+                        }
+                        if (end_c > start_c and end_c - start_c == n) {
+                            d.now = from;
+                            state = try d.group(n, state);
+                            from = d.now;
+                            if (last) {
+                                try ends.append(d.a, .{ .from = d.number(from), .state = state });
+                                try d.jump(NONE);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             const top = d.block();
             const work = if (checks) d.block() else top;
             const after = if (last) NONE else d.block();
@@ -1236,6 +1262,8 @@ pub const Draft = struct {
             if (i.x.op == .branch) {
                 if (i.x.rhs == NONE) i.x.rhs = d.number(back);
                 if (i.x.aux == NONE) i.x.aux = d.number(back);
+            } else if (i.x.op == .jump and i.x.aux == NONE) {
+                i.x.aux = d.number(back);
             }
         }
         d.now = back;

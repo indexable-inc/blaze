@@ -474,6 +474,16 @@ const Passes = struct {
             try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
         try p.done("licm", moved);
         try p.scalar();
+        // Constant-trip vectorized inner loops collapse to straight-line fixed-offset vector accesses;
+        // simplify dead tails via `narrow` and promote newly-exposed local vector slots into enclosing loop phis.
+        if (laned) {
+            if (try p.blocks()) try p.scalar();
+            try p.narrow(2);
+            if (p.hasSlots() and try p.slots()) {
+                try p.scalar();
+                if (try p.blocks()) try p.scalar();
+            }
+        }
         // Unrolling exposes same-base disjoint offsets across iterations; forward redundant loads once.
         if (unrolled and try p.loads()) try p.scalar();
     }

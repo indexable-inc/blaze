@@ -1287,3 +1287,99 @@ test "loop lanes vectorize f32 and f64 element-wise saxpy/daxpy bit-exactly" {
         }
     }
 }
+
+test "constant single-group inner loop vectorizes straight-line and promotes outer stack accumulator" {
+    const a = testing.allocator;
+    const pipeline = @import("../pipeline.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "chunk16_dot", &.{ .ptr, .ptr, .u64 }, .f32);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    const entry = try b.createBlock();
+    const outer_head = try b.createBlock();
+    const inner_head = try b.createBlock();
+    const inner_body = try b.createBlock();
+    const outer_latch = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const pa = try b.param(0);
+    const pb = try b.param(1);
+    const n = try b.param(2);
+    const acc = try b.stackAlloc(64, 16);
+    const zero_u64 = try b.constU64(0);
+    const zero_v = try b.v128(.vsplat64, zero_u64, ssa.NONE);
+    for (0..4) |k| try b.store128(acc, zero_v, @intCast(k * 16));
+    try b.writeVar(0, entry, zero_u64);
+    try b.jump(outer_head);
+
+    b.switchToBlock(outer_head);
+    const i = try b.readVar(0, outer_head);
+    try b.writeVar(1, outer_head, zero_u64);
+    try b.branch(try b.cmp(.cmp_ult, i, n), inner_head, exit);
+
+    b.switchToBlock(inner_head);
+    const k = try b.readVar(1, inner_head);
+    try b.branch(try b.cmp(.cmp_ult, k, try b.constU64(16)), inner_body, outer_latch);
+
+    b.switchToBlock(inner_body);
+    const chunk_a = try b.gep(pa, i, 64);
+    const chunk_b = try b.gep(pb, i, 64);
+    const xa = try b.reinterpret(try b.load32(try b.gep(chunk_a, k, 4), 0), .f32);
+    const xb = try b.reinterpret(try b.load32(try b.gep(chunk_b, k, 4), 0), .f32);
+    const slot_p = try b.gep(acc, k, 4);
+    const cur = try b.reinterpret(try b.load32(slot_p, 0), .f32);
+    try b.store32(slot_p, try b.fadd(cur, try b.fmul(xa, xb)), 0);
+    try b.writeVar(1, inner_body, try b.add(k, try b.constU64(1)));
+    try b.jump(inner_head);
+    try b.sealBlock(inner_head);
+    try b.sealBlock(inner_body);
+
+    b.switchToBlock(outer_latch);
+    try b.sealBlock(outer_latch);
+    try b.writeVar(0, outer_latch, try b.add(i, try b.constU64(1)));
+    try b.jump(outer_head);
+    try b.sealBlock(outer_head);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    var sum = try b.reinterpret(try b.load32(acc, 0), .f32);
+    for (1..16) |lane| sum = try b.fadd(sum, try b.reinterpret(try b.load32(acc, @intCast(lane * 4)), .f32));
+    try b.ret(sum);
+
+    const before = try m.addFunction(a, try b.finish());
+    var opt_f = try m.functions.items[before].clone(a);
+    _ = try pipeline.optimizeFunc(a, &opt_f);
+    try ssa.validateFunc(a, &opt_f, null);
+    const ops = opt_f.insts.items(.op);
+    // Inner 0..16 loop collapses straight-line and all four 16-byte accumulator slices promote to outer-loop vector
+    // phis.
+    try testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+    try testing.expect(std.mem.findScalar(Op, ops, .store128) == null);
+    try testing.expect(std.mem.countScalar(Op, ops, .load128) >= 8);
+    var vec_phis: usize = 0;
+    for (ops, opt_f.insts.items(.ty)) |op, ty| {
+        if (op == .phi and ty.isVector()) vec_phis += 1;
+    }
+    try testing.expect(vec_phis >= 4);
+
+    const after = try m.addFunction(a, opt_f);
+    var run: ssa.Interp = .init(a, &m, .{});
+    const mem_a = try run.allocate(3 * 64, 16);
+    const mem_b = try run.allocate(3 * 64, 16);
+    for (0..3 * 16) |idx| {
+        const va: u32 = @bitCast(@as(f32, @floatFromInt(idx + 1)) * 0.25);
+        const vb: u32 = @bitCast(@as(f32, @floatFromInt(48 - idx)) * 0.5);
+        try run.store(.{ .slot = mem_a }, @intCast(idx * 4), 4, .{ .word = va });
+        try run.store(.{ .slot = mem_b }, @intCast(idx * 4), 4, .{ .word = vb });
+    }
+    for ([_]u64{ 0, 1, 3 }) |chunks| {
+        const args = [_]ssa.Interp.Value{ .{ .slot = mem_a }, .{ .slot = mem_b }, .{ .word = chunks } };
+        run.fuel = 200_000;
+        const want = (try run.call(before, &args)).word;
+        run.fuel = 200_000;
+        try testing.expectEqual(want, (try run.call(after, &args)).word);
+    }
+}
