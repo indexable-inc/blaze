@@ -6379,6 +6379,7 @@ const Lower = struct {
                     .fast_return_swap = fast_swap,
                     .code_end = @intCast(exit),
                     .split_cold = split_arg,
+                    .win = lowering.target() == .win64,
                 },
             );
             lowering.cold_split_offset = if (split_arg != null) cold_split.offset else 0;
@@ -20424,5 +20425,98 @@ test "x86 load32 memory-operand ALU folding and 32-bit soundness guards" {
             fn_neg_multi,
         );
         try t.expectEqual(@as(u64, (0xffff_ffff & 0x0f0f_0f0f) +% 0xffff_ffff), run_multi(&hi_buf, 0x0f0f_0f0f));
+    }
+}
+
+test "x86 SipHash rotate-xor rounds coalesce rorx into consuming xor with minimal moves" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    const fn_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sipround2", &.{ .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        var v0 = try b.param(0);
+        var v1 = try b.param(1);
+        var v2 = try b.param(2);
+        var v3 = try b.param(3);
+        const c51 = try b.constU64(51);
+        const c48 = try b.constU64(48);
+        const c32 = try b.constU64(32);
+        const c47 = try b.constU64(47);
+        const c43 = try b.constU64(43);
+        for (0..2) |_| {
+            v0 = try b.add(v0, v1);
+            v1 = try b.bitXor(try b.binop(.ror, .u64, v1, c51), v0);
+            v0 = try b.binop(.ror, .u64, v0, c32);
+            v2 = try b.add(v2, v3);
+            v3 = try b.bitXor(try b.binop(.ror, .u64, v3, c48), v2);
+            v0 = try b.add(v0, v3);
+            v3 = try b.bitXor(try b.binop(.ror, .u64, v3, c43), v0);
+            v2 = try b.add(v2, v1);
+            v1 = try b.bitXor(try b.binop(.ror, .u64, v1, c47), v2);
+            v2 = try b.binop(.ror, .u64, v2, c32);
+        }
+        try b.ret(try b.bitXor(try b.bitXor(v0, v1), try b.bitXor(v2, v3)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const bmi2_cpu = CpuFeatures{ .bmi2 = true };
+    var code = try compileModuleFor(a, &m, .native, bmi2_cpu);
+    defer code.deinit(a);
+    const bytes = code.functionBytes(fn_id);
+    const dec = check.Decoder{ .code = bytes };
+    var reg_movs: u32 = 0;
+    var rorx_followed_by_mov: u32 = 0;
+    var rorx_count: u32 = 0;
+    var pos: u32 = 0;
+    while (pos < bytes.len) {
+        const s = dec.decode(pos).?;
+        if (s.kind == .move and s.rd < 16 and s.a < 16) reg_movs += 1;
+        // VEX.LZ.F2.0F3A.W1 F0 = 64-bit `rorx r64, r/m64, imm8`.
+        if (pos + 6 <= bytes.len and bytes[pos] == 0xc4 and (bytes[pos + 1] & 0x1f) == 3 and bytes[pos + 3] == 0xf0) {
+            rorx_count += 1;
+            if (s.next < bytes.len) {
+                const next_s = dec.decode(s.next).?;
+                if (next_s.kind == .move and next_s.rd < 16 and next_s.a == s.rd) rorx_followed_by_mov += 1;
+            }
+        }
+        pos = s.next;
+    }
+    try t.expectEqual(@as(u32, 12), rorx_count);
+    // Every `rorx` feeds its consuming `xor` directly with zero intervening `mov`.
+    try t.expectEqual(@as(u32, 0), rorx_followed_by_mov);
+    try t.expect(reg_movs <= 3);
+
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        if (CpuFeatures.native().bmi2) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const run = try arena.getFn(
+                *const fn (u64, u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                fn_id,
+            );
+            var v0: u64 = 0x736f6d6570736575;
+            var v1: u64 = 0x646f72616e646f6d;
+            var v2: u64 = 0x6c7967656e657261;
+            var v3: u64 = 0x7465646279746573;
+            const got = run(v0, v1, v2, v3);
+            for (0..2) |_| {
+                v0 +%= v1;
+                v1 = math.rotr(u64, v1, 51) ^ v0;
+                v0 = math.rotr(u64, v0, 32);
+                v2 +%= v3;
+                v3 = math.rotr(u64, v3, 48) ^ v2;
+                v0 +%= v3;
+                v3 = math.rotr(u64, v3, 43) ^ v0;
+                v2 +%= v1;
+                v1 = math.rotr(u64, v1, 47) ^ v2;
+                v2 = math.rotr(u64, v2, 32);
+            }
+            try t.expectEqual((v0 ^ v1) ^ (v2 ^ v3), got);
+        }
     }
 }

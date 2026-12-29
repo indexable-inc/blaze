@@ -1344,7 +1344,9 @@ test "regalloc_check rejects swapped halves, missing narrow mask, missing upper 
         _ = try b.call(callee_id, .pair64, &.{ slot, p0, p1 });
         const lo8 = try b.load8(slot, 0);
         const hi = try b.load64(slot, 8);
-        try b.ret(try b.sub(hi, lo8));
+        const slot2 = try b.stackAlloc(16, 16);
+        _ = try b.call(callee_id, .pair64, &.{ slot2, hi, lo8 });
+        try b.ret(try b.load64(slot2, 0));
         break :blk try m.addFunction(a, try b.finish());
     };
     _ = caller_id;
@@ -1376,22 +1378,27 @@ test "regalloc_check rejects swapped halves, missing narrow mask, missing upper 
                     if (s.kind == .move and s.rd == 2) mv_rdx = pos;
                     pos = s.next;
                 }
-                if (mv_rax != null and mv_rdx != null) {
+                if (mv_rax != null) {
                     const SwapRet = struct {
                         isa: x_decode.Decoder,
                         p0: u32,
-                        p1: u32,
+                        p1: ?u32,
 
                         pub fn decode(s: @This(), p: u32) ?Step {
                             var step = s.isa.decode(p) orelse return null;
-                            if (p == s.p0) step.rd = 2 else if (p == s.p1) step.rd = 0;
+                            if (s.p1) |p1| {
+                                if (p == s.p0) step.rd = 2 else if (p == p1) step.rd = 0;
+                            } else if (p == s.p0) {
+                                // `hi` was computed directly in `rdx`; feed `rdx` into `rax` too -> `.wrong_return`.
+                                step.a = 2;
+                            }
                             return step;
                         }
                     };
                     var fault: check.Fault = .{};
                     try testing.expectError(
                         error.WrongAllocation,
-                        check.For(SwapRet).run(self.a, in, .{ .isa = isa, .p0 = mv_rax.?, .p1 = mv_rdx.? }, &fault),
+                        check.For(SwapRet).run(self.a, in, .{ .isa = isa, .p0 = mv_rax.?, .p1 = mv_rdx }, &fault),
                     );
                     try testing.expectEqual(.wrong_return, fault.kind);
                     self.checked_ret_swap = true;
