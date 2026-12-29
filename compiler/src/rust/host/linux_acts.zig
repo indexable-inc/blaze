@@ -764,6 +764,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             .wall = 3 * time.ns_per_s,
             .all = 60 * time.ns_per_s,
             .memory = 64 << 20,
+            .ready_bytes = 64 << 20,
         },
         .grants = &grants,
         .known = &.{ mem.span(p.source), mem.span(p.out) },
@@ -1246,7 +1247,7 @@ test "rust.host a script with tools may run programs in build dependencies, stil
     }.run, null);
     try t.expectEqual(@as(?usize, 10), free_probe.result);
 
-    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16";
+    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864";
     const tools_job = try worker.parse(a, &.{
         "worker", limits_arg, f.image, f.source, f.out,
         "+exec",  "+tools",   f.shims, f.priv,   "+exec-read",
@@ -1575,7 +1576,7 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     // Pick a real unrelated system file not granted by `target`'s transitive closure.
     const placeholder = try fmt.allocPrintSentinel(a, "{s}/work/placeholder", .{top}, 0);
     try writeDynamicProbeElf(a, temp.dir, t.io, "work/placeholder", loader, target.name, secret, secret);
-    const limits_arg: [:0]const u8 = "5,4194304,5000000000,60000000000,134217728,16";
+    const limits_arg: [:0]const u8 = "5,4194304,5000000000,60000000000,134217728,16,134217728";
     const probe_job = try worker.parse(a, &.{ "worker", limits_arg, placeholder, source, out, "+exec" });
     const unrelated: S = blk: {
         for ([_]S{
@@ -1689,7 +1690,7 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
     }.f, null);
     try t.expect(ok(free_secret.result.?));
 
-    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16";
+    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864";
     const jobs = [_]worker.Job{
         try worker.parse(a, &.{ "worker", limits_arg, image, source, out, "+exec", "+home", home }),
         try worker.parse(a, &.{

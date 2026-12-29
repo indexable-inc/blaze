@@ -30,9 +30,11 @@ be left. It samples, so processor time misses a process that lives under 2 ms. T
 no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
 nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
-Before a run starts, its worker waits up to a minute for memory: for the limit of the run or 1.5 GB (`takes_bytes_max`), whichever is
+Before a run starts, its worker waits up to a minute for memory: for the limit of the run or 2 GB (`Limits.ready_bytes_max`), whichever is
 less, and for what the person's own programs keep, which is 4 GB on macOS and a quarter of the machine, at most 4 GB, on Linux.
-After that the script is refused with `HostMachineBusy`.
+After that the script is refused with `HostMachineBusy`. A run that starts may take what was ready beyond that part, up to its limit.
+Past its limit it ends with `HostMemoryExceeded`, and past a smaller share with `HostMachineBusy`. The worker looks once, before the
+start, so tools that start together can still take more than the machine has.
 
 Only use these workers with compiler fixtures pending platform validation.
 On Windows nothing here runs yet: `Runner` says `UnsupportedHostProgram`. `windows_box.zig` confines what `blaze run` and

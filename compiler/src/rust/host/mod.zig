@@ -84,8 +84,7 @@ pub const Limits = struct {
     /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
-    /// Resident bytes. The worker waits until the machine has as many, but for no more than
-    /// `takes_bytes_max` in linux_worker.zig.
+    /// Resident bytes. The worker gives a run less when the machine has less ready.
     memory: u64 = 256 << 20,
     /// Living processes of the run.
     processes: u64 = default_processes,
@@ -94,11 +93,19 @@ pub const Limits = struct {
     pub const default_processes: u64 = 16;
     pub const builder_processes: u64 = 64;
     pub const max_processes: u64 = 1024;
+    /// A run waits until the machine has as much memory ready as its limit, but for no more than this.
+    /// So it is also the least that a tool gets, on a machine that has no more ready. The limit of a tool has room for one
+    /// large source file, and most runs take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first
+    /// C++ program that a script links, because Zig then compiles its C++ library, in one process for each core. All of
+    /// SQLite in one file takes 859.
+    pub const ready_bytes_max: u64 = 2 << 30;
 
     comptime {
         assert(default_processes > 0);
         assert(default_processes <= builder_processes);
         assert(builder_processes <= max_processes);
+        assert(ready_bytes_max > 0);
+        assert(ready_bytes_max <= tool.memory);
     }
 
     pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
@@ -120,13 +127,23 @@ pub const Limits = struct {
         .processes = 256,
     };
 
+    /// Bytes that the machine has ready before the run starts, beyond what it keeps for other programs.
+    pub fn readyBytes(l: Limits) u64 {
+        return @min(l.memory, ready_bytes_max);
+    }
+
     /// The worker's first argument.
     pub fn text(l: Limits, a: A) !S {
         assert(l.processes > 0);
         assert(l.processes <= max_processes);
-        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d}", .{
-            l.cpu,                     l.file,   l.wall * std.time.ns_per_s,
-            l.all * std.time.ns_per_s, l.memory, l.processes,
+        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d},{d}", .{
+            l.cpu,
+            l.file,
+            l.wall * std.time.ns_per_s,
+            l.all * std.time.ns_per_s,
+            l.memory,
+            l.processes,
+            l.readyBytes(),
         });
     }
 
@@ -457,7 +474,8 @@ pub const Runner = struct {
                 71 => return error.HostSupervisorFailed,
                 73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
-                // Other work on this machine left no room for the guest's probes. A later run can succeed.
+                // This machine had no room for the guest's probes, or less memory ready than the guest took, which is
+                // within its limit. A later run can succeed, unless the machine is too small for it.
                 75 => return error.HostMachineBusy,
                 76 => return error.HostProcessesExceeded,
                 77 => return error.HostToolKilled,
@@ -650,21 +668,21 @@ test "rust.host runner emits executable dependency grants only with tools and va
     try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, home, true));
 }
 
-test "rust.host limits format and report their process cap" {
+test "rust.host limits format, with the memory that a run waits for, and report their process cap" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try t.expectEqualStrings(
-        "120,67108864,180000000000,3600000000000,268435456,16",
+        "120,67108864,180000000000,3600000000000,268435456,16,268435456",
         try Limits.program.text(a),
     );
     try t.expectEqualStrings(
-        "600,67108864,180000000000,3600000000000,268435456,64",
+        "600,67108864,180000000000,3600000000000,268435456,64,268435456",
         try Limits.builder.text(a),
     );
     try t.expectEqualStrings(
-        "600,1073741824,600000000000,600000000000,4294967296,256",
+        "600,1073741824,600000000000,600000000000,4294967296,256,2147483648",
         try Limits.tool.text(a),
     );
     try t.expectEqualStrings("the limit of 16 processes", (try Limits.program.met(a, .{ .exited = 76 })).?);

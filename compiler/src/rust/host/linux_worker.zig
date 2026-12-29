@@ -50,6 +50,8 @@ pub const Limits = struct {
     all: u64,
     memory: u64,
     processes: u64 = linux_tree.most,
+    /// Bytes that the machine has ready before the run starts, beyond what it keeps for other programs.
+    ready_bytes: u64,
 };
 
 /// Only a script with tools reads these: libsodium aborts without them.
@@ -134,13 +136,15 @@ const host_machine: u16 = switch (builtin.cpu.arch) {
 pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
-    var numbers: [6]u64 = undefined;
+    var numbers: [7]u64 = undefined;
     var it = mem.splitScalar(u8, args[1], ',');
     for (&numbers) |*n| {
         n.* = fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
     }
     if (it.next() != null) return error.HostArguments;
     if (numbers[5] == 0 or numbers[5] > linux_tree.max) return error.HostArguments;
+    // More would end a run for the machine that is still within its own limit.
+    if (numbers[6] > numbers[4]) return error.HostArguments;
     const image, const source, const out = args[2..5].*;
     var grants: ArrayList(rules.Grant) = .empty;
     var env: ArrayList(?[*:0]const u8) = .empty;
@@ -153,6 +157,7 @@ pub fn parse(a: A, args: []const Z) !Job {
             .all = numbers[3],
             .memory = numbers[4],
             .processes = numbers[5],
+            .ready_bytes = numbers[6],
         },
         .grants = undefined,
         .known = undefined,
@@ -703,7 +708,7 @@ pub fn run(a: A, job: Job) !Status {
     assert(job.limits.processes > 0);
     assert(job.limits.processes <= linux_tree.max);
     const parent = linux.getppid();
-    try room(job.limits.memory);
+    const share = try room(job.limits);
     const subreaper = 36;
     if (linux.errno(linux.prctl(subreaper, 1, 0, 0, 0)) != .SUCCESS) return error.HostConfinement;
     const act: linux.Sigaction = .{ .handler = .{ .handler = stop }, .mask = linux.sigemptyset(), .flags = 0 };
@@ -734,6 +739,7 @@ pub fn run(a: A, job: Job) !Status {
     };
     const result = watch(
         job,
+        share,
         .{ .grants = job.grants, .known = job.known, .listener = listener, .tree = &tree },
         pid,
         parent,
@@ -747,28 +753,28 @@ pub fn run(a: A, job: Job) !Status {
     return result;
 }
 
-/// A run waits for as much memory as its limit, but for no more than this, as in worker.c. The limit of a tool has room
-/// for one large source file, and most runs take far less. The most that was measured, on 8 cores, is 1504 MiB, for the
-/// first C++ program that a script links, because Zig then compiles its C++ library. All of SQLite in one file takes 859.
-const takes_bytes_max = 3 << 29;
-
-/// Whether a run with this limit starts on a machine that has `all` bytes of memory, `free` of them ready.
-fn enough(limit: u64, all: u64, free: u64) bool {
+/// The bytes that a run may take on a machine that has `all` bytes of memory, `free` of them ready. Null when it has to
+/// wait. So one run alone is ended before it takes what is kept for other programs, however far its limit goes.
+fn shareOf(l: Limits, all: u64, free: u64) ?u64 {
+    assert(l.ready_bytes <= l.memory);
     // What the person's own programs keep, at most.
-    const spare = 4 << 30;
-    const takes: u64 = @min(limit, takes_bytes_max);
-    return free >= takes + @min(spare, all / 4);
+    const spare = @min(4 << 30, all / 4);
+    if (free < l.ready_bytes + spare) return null;
+    const share = @min(l.memory, free - spare);
+    assert(share >= l.ready_bytes);
+    return share;
 }
 
-/// Waits until a new run with this limit has room, as the system estimates it. Every guest counts with what it holds
-/// now, whoever started it, so tools that start together do not see what the others will take.
-fn room(limit: u64) !void {
+/// Waits until a new run has room, as the system estimates it, and says how much. Every guest counts with what it holds
+/// now, whoever started it. Tools that start together do not see what the others will take, so together they can take
+/// more.
+fn room(l: Limits) !u64 {
     for (0..600) |_| {
         var text: [4096]u8 = undefined;
         const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
         const all = number(said, "MemTotal:") orelse return error.HostMemoryUnknown;
         const free = number(said, "MemAvailable:") orelse return error.HostMemoryUnknown;
-        if (enough(limit, all, free)) return;
+        if (shareOf(l, all, free)) |share| return share;
         const pause = linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
     }
@@ -857,8 +863,16 @@ fn now() u64 {
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 }
 
+/// How a run ends that holds this many bytes. Only its own limit is one to report: with a smaller share, the machine
+/// had no room for the rest.
+fn tooMuch(l: Limits, share: u64, held: u64) ?Status {
+    assert(share <= l.memory);
+    if (held > l.memory) return .memory;
+    return if (held > share) .busy else null;
+}
+
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
-fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
+fn watch(job: Job, share: u64, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
     const l = job.limits;
     assert(s.tree.?.most == l.processes);
     const ended = linux.pidfd_open(pid, 0);
@@ -892,7 +906,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         looked = time;
         const sum = try s.tree.?.look();
         if (sum.count > l.processes) return .processes;
-        if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
+        if (tooMuch(l, share, sum.bytes -| sum.count * job.copied)) |status| return status;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);
@@ -943,7 +957,7 @@ test {
 }
 
 /// For tests of the other arguments.
-const any_limits: Z = "1,1,1,1,1,16";
+const any_limits: Z = "1,1,1,1,1,16,1";
 
 test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
@@ -952,7 +966,10 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     const a = arena.allocator();
     const job = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
+        &.{
+            "worker", "1,1,1,1,1,16,1",   "/x/image",  "/ws/a", "/x/out",
+            "+exec",  "/ws/b/Cargo.toml", "/ws/b/src", "A=1",
+        },
     );
     try testing.expectEqual(@as(u64, 16), job.limits.processes);
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
@@ -962,11 +979,11 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     }
     const tool = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,256", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
+        &.{ "worker", "1,1,1,1,1,256,1", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
     );
     try testing.expect(tool.tool);
     try testing.expectEqual(@as(u64, 256), tool.limits.processes);
-    for ([_]Z{ "1,1,1,1,1", "1,1,1,1,1,0", "1,1,1,1,1,1025" }) |bad| {
+    for ([_]Z{ "1,1,1,1,1,16", "1,1,1,1,1,0,1", "1,1,1,1,1,1025,1", "1,1,1,1,1,16,2" }) |bad| {
         try testing.expectError(
             error.HostArguments,
             parse(a, &.{ "worker", bad, "/x/image", "/ws/a", "/x/out", "+exec" }),
@@ -974,17 +991,39 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     }
 }
 
-test "rust.host with 16 GB or more a C compiler starts from 5.5 GB ready, and with 4 GB a script from 1.25" {
+test "rust.host a run starts once its memory is ready, and alone it leaves what is kept for other programs" {
+    const host = @import("mod.zig").Limits;
     const gb = 1 << 30;
-    // `Limits.tool` and `Limits.program` of the driver.
-    for ([_]struct { u64, u64, u64 }{
-        .{ 4 * gb, 16 * gb, 11 * gb / 2 },
-        .{ 4 * gb, 64 * gb, 11 * gb / 2 },
-        .{ gb / 4, 4 * gb, 5 * gb / 4 },
+    // `least` has to be ready. The run may then take `share`, or `most` when all of the machine is ready.
+    const Case = struct { limits: host, all: u64, least: u64, share: u64, most: u64 };
+    for ([_]Case{
+        .{ .limits = .tool, .all = 64 * gb, .least = 6 * gb, .share = 2 * gb, .most = 4 * gb },
+        .{ .limits = .tool, .all = 16 * gb, .least = 6 * gb, .share = 2 * gb, .most = 4 * gb },
+        .{ .limits = .tool, .all = 4 * gb, .least = 3 * gb, .share = 2 * gb, .most = 3 * gb },
+        .{ .limits = .program, .all = 4 * gb, .least = 5 * gb / 4, .share = gb / 4, .most = gb / 4 },
     }) |case| {
-        try testing.expect(enough(case[0], case[1], case[2]));
-        try testing.expect(!enough(case[0], case[1], case[2] - 1));
+        const l: Limits = .{
+            .cpu = 1,
+            .file = 1,
+            .wall = 1,
+            .all = 1,
+            .memory = case.limits.memory,
+            .ready_bytes = case.limits.readyBytes(),
+        };
+        try testing.expectEqual(null, shareOf(l, case.all, case.least - 1));
+        try testing.expectEqual(case.share, shareOf(l, case.all, case.least));
+        try testing.expectEqual(case.most, shareOf(l, case.all, case.all));
     }
+}
+
+test "rust.host a run that fills its share meets a busy machine, and only its own limit is a limit" {
+    const l: Limits = .{ .cpu = 1, .file = 1, .wall = 1, .all = 1, .memory = 400, .ready_bytes = 150 };
+    try testing.expectEqual(null, tooMuch(l, 150, 150));
+    try testing.expectEqual(.busy, tooMuch(l, 150, 151));
+    try testing.expectEqual(.busy, tooMuch(l, 150, 400));
+    try testing.expectEqual(.memory, tooMuch(l, 150, 401));
+    try testing.expectEqual(null, tooMuch(l, 400, 400));
+    try testing.expectEqual(.memory, tooMuch(l, 400, 401));
 }
 
 test "rust.host linux worker accepts +stdin inside tool cache and rejects paths outside it" {
@@ -1051,6 +1090,7 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
             .wall = 5 * std.time.ns_per_s,
             .all = 10 * std.time.ns_per_s,
             .memory = 256 << 20,
+            .ready_bytes = 256 << 20,
         },
         .grants = &.{
             .{ .path = root, .rights = rules.Rights.own, .required = true },
@@ -1095,6 +1135,7 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
             .wall = 5 * std.time.ns_per_s,
             .all = 10 * std.time.ns_per_s,
             .memory = 256 << 20,
+            .ready_bytes = 256 << 20,
         },
         .grants = &.{
             .{ .path = root, .rights = rules.Rights.own, .required = true },
