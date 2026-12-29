@@ -66,27 +66,28 @@ pub const Certain = struct {
                 if (y.op != .not or c.body.locals[@backingInt(place.local)].ty != T.bool) return null;
                 break :not 1 - (try c.settled(n, i, y.value, depth + 1) orelse return null);
             },
-            .binary => |y| looks: {
-                switch (y.op) {
-                    .eq, .ne, .lt, .le, .gt, .ge, .bit_and => {},
-                    else => return null,
-                }
-                const one = try c.settled(n, i, y.lhs, depth + 1);
-                const other = try c.settled(n, i, y.rhs, depth + 1);
+            .binary => |y| switch (y.op) {
                 // One zero is enough, whatever the other is.
-                if (y.op == .bit_and and (one == 0 or other == 0)) break :looks 0;
-                const left = one orelse return null;
-                const right = other orelse return null;
-                break :looks switch (y.op) {
-                    .eq => @intFromBool(left == right),
-                    .ne => @intFromBool(left != right),
-                    .lt => @intFromBool(left < right),
-                    .le => @intFromBool(left <= right),
-                    .gt => @intFromBool(left > right),
-                    .ge => @intFromBool(left >= right),
-                    .bit_and => left & right,
-                    else => unreachable,
-                };
+                .bit_and => both: {
+                    const left = try c.settled(n, i, y.lhs, depth + 1);
+                    const right = try c.settled(n, i, y.rhs, depth + 1);
+                    if (left == 0 or right == 0) break :both 0;
+                    break :both (left orelse return null) & (right orelse return null);
+                },
+                .eq, .ne, .lt, .le, .gt, .ge => looks: {
+                    const left = try c.settled(n, i, y.lhs, depth + 1) orelse return null;
+                    const right = try c.settled(n, i, y.rhs, depth + 1) orelse return null;
+                    break :looks @intFromBool(switch (y.op) {
+                        .eq => left == right,
+                        .ne => left != right,
+                        .lt => left < right,
+                        .le => left <= right,
+                        .gt => left > right,
+                        .ge => left >= right,
+                        else => unreachable,
+                    });
+                },
+                else => return null,
             },
             // Whether `x << 3` went over. What it gives is not known here, nor whether `x + 1` goes over.
             .checked => |y| over: {

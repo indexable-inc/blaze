@@ -671,27 +671,31 @@ test "rust.world associated types have refs, and the end of a type parameter is 
     try testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::two"), "? panics @}: call, the end of T") != null);
 }
 
+/// What `blaze world` writes of the checked bodies of `src`.
+fn graphs(a: Allocator, src: S) !S {
+    var s = try rustSession.init(a, &.{});
+    var out: rust.mono.Product = .{};
+    const c = try rust.compile.add(&s, try std.mem.concat(a, u8, &.{ header, src }), &out, .rust2024, &.{});
+    var db = try s.queries(1);
+    var to: Io.Writer.Allocating = .init(a);
+    var errors: Io.Writer.Allocating = .init(a);
+    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &errors.writer, &to.writer);
+    try testing.expectEqualStrings("", errors.written());
+    return to.written();
+}
+
 test "rust.world the checked bodies: one line each, with the types that they name" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var s = try @import("../session.zig").Session.init(a, &.{});
-    var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(
-        &s,
-        header ++
-            "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn kept() -> &'static i32 { &7 } fn run() -> i32 { 1 }",
-        &out,
-        .rust2024,
-        &.{},
+    const written = try graphs(
+        a,
+        "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn kept() -> &'static i32 { &7 } fn run() -> i32 { 1 }",
     );
-    var db = try s.queries(1);
-    var to: Io.Writer.Allocating = .init(a);
-    try @import("../world/graphs.zig").Graphs.write(a, c, &db, null, &to.writer);
     var body = false;
     var data = false;
     var kept = false;
-    var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
+    var it = std.mem.tokenizeScalar(u8, written, '\n');
     while (it.next()) |line| {
         const x = (try json.parseFromSliceLeaky(json.Value, a, line, .{})).object;
         if (x.get("body")) |id| {
@@ -725,19 +729,10 @@ test "rust.world the checked bodies say which trait an impl is for, where two ha
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var s = try @import("../session.zig").Session.init(a, &.{});
-    var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(
-        &s,
-        header ++
-            "mod a { pub trait T { fn f(&self) -> i32; } } mod b { pub trait T<X> { fn f(&self) -> X; } } struct P; impl a::T for P { fn f(&self) -> i32 { 1 } } mod other { use crate::b::T; impl T<i32> for crate::P { fn f(&self) -> i32 { 2 } } } impl P { fn g(&self) -> i32 { a::T::f(self) + b::T::f(self) } } fn run() -> i32 { P.g() }",
-        &out,
-        .rust2024,
-        &.{},
+    const written = try graphs(
+        a,
+        "mod a { pub trait T { fn f(&self) -> i32; } } mod b { pub trait T<X> { fn f(&self) -> X; } } struct P; impl a::T for P { fn f(&self) -> i32 { 1 } } mod other { use crate::b::T; impl T<i32> for crate::P { fn f(&self) -> i32 { 2 } } } impl P { fn g(&self) -> i32 { a::T::f(self) + b::T::f(self) } } fn run() -> i32 { P.g() }",
     );
-    var db = try s.queries(1);
-    var to: Io.Writer.Allocating = .init(a);
-    try @import("../world/graphs.zig").Graphs.write(a, c, &db, null, &to.writer);
     const wanted = [_]S{
         \\{"impl":"crate::<impl a::T for P>","trait":"crate::a::T","args":[{"adt":"crate::P","args":[]}],"for":{"adt":"crate::P","args":[]},"generics":[]}
         ,
@@ -746,8 +741,8 @@ test "rust.world the checked bodies say which trait an impl is for, where two ha
         \\{"impl":"crate::<impl P>","trait":null,"for":{"adt":"crate::P","args":[]},"generics":[]}
         ,
     };
-    for (wanted) |line| try testing.expectEqual(1, std.mem.count(u8, to.written(), line));
-    try testing.expectEqual(wanted.len, std.mem.count(u8, to.written(), "{\"impl\":"));
+    for (wanted) |line| try testing.expectEqual(1, std.mem.count(u8, written, line));
+    try testing.expectEqual(wanted.len, std.mem.count(u8, written, "{\"impl\":"));
 }
 
 test "rust.world global assembly is one call" {
@@ -1816,28 +1811,17 @@ test "rust.world a number has its sign, and all its digits, in a type of any siz
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var s = try @import("../session.zig").Session.init(a, &.{});
-    var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(
-        &s,
-        header ++
-            \\const LOW: i24 = -3;
-            \\fn low() -> i24 { LOW }
-            \\const HIGH: u128 = 170141183460469231731687303715884105728;
-            \\fn high() -> u128 { HIGH }
-            \\fn run() -> i32 { -7 }
+    const written = try graphs(
+        a,
+        \\const LOW: i24 = -3;
+        \\fn low() -> i24 { LOW }
+        \\const HIGH: u128 = 170141183460469231731687303715884105728;
+        \\fn high() -> u128 { HIGH }
+        \\fn run() -> i32 { -7 }
         ,
-        &out,
-        .rust2024,
-        &.{},
     );
-    var db = try s.queries(1);
-    var to: Io.Writer.Allocating = .init(a);
-    var errors: Io.Writer.Allocating = .init(a);
-    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &errors.writer, &to.writer);
-    try testing.expectEqualStrings("", errors.written());
-    errdefer debug.print("{s}\n", .{to.written()});
+    errdefer debug.print("{s}\n", .{written});
     for ([_]S{ "\"-3\"", "\"-7\"", "\"170141183460469231731687303715884105728\"" }) |number| {
-        try testing.expect(std.mem.indexOf(u8, to.written(), number) != null);
+        try testing.expect(std.mem.indexOf(u8, written, number) != null);
     }
 }
