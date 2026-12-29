@@ -897,39 +897,30 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     job.forks = true;
     // The guest holds more than it waited for and less than its limit. The machine keeps all for others, or nothing.
     const Hold = struct {
-        fn some() bool {
-            const words = heap.page_allocator.alloc(u8, 32 << 20) catch return false;
+        fn some(_: *const Place) usize {
+            const words = heap.page_allocator.alloc(u8, 32 << 20) catch return refusal(1);
             @memset(words, 1);
             mem.doNotOptimizeAway(words.ptr);
-            return true;
-        }
-
-        fn always(_: *const Place) usize {
-            if (some()) pause();
-            return refusal(1);
-        }
-
-        fn once(_: *const Place) usize {
-            if (!some()) return refusal(1);
             // The worker looks several times meanwhile.
             const pause_ns = linux.timespec{ .sec = 0, .nsec = 400 * time.ns_per_ms };
             _ = linux.nanosleep(&pause_ns, null);
             return 0;
         }
     };
-    for ([_]struct { spare_bytes: u64, do: *const fn (*const Place) usize, want: worker.Status }{
-        .{ .spare_bytes = std.math.maxInt(u64), .do = Hold.always, .want = .busy },
-        .{ .spare_bytes = 0, .do = Hold.once, .want = .done },
+    for ([_]struct { spare_bytes: u64, want: worker.Status }{
+        .{ .spare_bytes = std.math.maxInt(u64), .want = .busy },
+        .{ .spare_bytes = 0, .want = .done },
     }) |case| {
         var small = job;
         small.limits.awaited_bytes = 0;
         small.limits.spare_bytes = case.spare_bytes;
-        const got = try attempt(a, &p, case.do, small);
-        if (got.status == case.want and (got.status != .done or got.result == 0)) continue;
-        failures += 1;
-        debug.print("WRONG a run past what it waited for ended with {t}, and shall end with {t}\n", .{
-            got.status, case.want,
-        });
+        const got = try attempt(a, &p, Hold.some, small);
+        if (got.status != case.want or (case.want == .done and got.result != 0)) {
+            failures += 1;
+            debug.print("WRONG a run past what it waited for ended with {t}, and shall end with {t}\n", .{
+                got.status, case.want,
+            });
+        }
     }
     const ProcessCase = struct { limit: u64, children: usize, do: *const fn (*const Place) usize, want: worker.Status };
     for ([_]ProcessCase{

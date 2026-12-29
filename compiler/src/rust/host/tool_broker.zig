@@ -756,7 +756,7 @@ pub const Broker = struct {
         var args: ArrayList(S) = .empty;
         try args.appendSlice(
             a,
-            &.{ b.o.worker, try b.tool_limits.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd },
+            &.{ b.o.worker, try b.tool_limits.text(a, b.io), zig, b.o.source, b.o.out, "+tool", store, cwd },
         );
         if (stdin_path) |path| try args.appendSlice(a, &.{ "+stdin", path });
         try args.append(a, lib);
@@ -1487,7 +1487,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     var worker = try process.spawn(io, .{
         .argv = &.{
             f.runner.worker,
-            try host.Limits.program.text(a),
+            try host.Limits.program.text(a, io),
             try join(a, &.{ f.root, "tool_fixture" }),
             try join(a, &.{ f.root, "csrc" }),
             dir,
@@ -1505,6 +1505,30 @@ test "rust.host a supervisor that is stopped stops its script" {
     try posix.kill(worker.id.?, .TERM);
     try testing.expectEqual(process.Child.Term{ .exited = 71 }, try worker.wait(io));
     try testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+test "rust.host a script that holds more than it waited for ends once the machine keeps the rest for others" {
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const dir = try f.out("hold");
+    var clean = process.Environ.Map.init(a);
+    var worker = try process.spawn(testing.io, .{
+        .argv = &.{
+            f.runner.worker,
+            // It waits for nothing, so every byte is more, and the machine keeps all of its own.
+            "120,67108864,180000000000,3600000000000,268435456,16,0,18446744073709551615",
+            try join(a, &.{ f.root, "tool_fixture" }),
+            try join(a, &.{ f.root, "csrc" }),
+            dir,
+            "+exec",
+            "CASE=wait",
+            try mem.concat(a, u8, &.{ "OUT_DIR=", dir }),
+        },
+        .environ_map = &clean,
+    });
+    try testing.expectEqual(process.Child.Term{ .exited = 75 }, try worker.wait(testing.io));
 }
 
 test "rust.host a refused command or a limit fails the script by name" {

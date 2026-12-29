@@ -33,9 +33,28 @@ pub inline fn now() u64 {
     return @intCast(Io.Clock.awake.now(Io.Threaded.global_single_threaded.io()).toNanoseconds());
 }
 
+/// Bytes of memory of this machine, or of the container that has a `/proc/meminfo` of its own.
+pub fn memory(io: Io) !u64 {
+    return try memoryInfo(io, "MemTotal:") orelse std.process.totalSystemMemory();
+}
+
+/// What Linux says of its memory under this name. Null on other systems and where it does not say.
+fn memoryInfo(io: Io, name: []const u8) !?u64 {
+    if (@import("builtin").os.tag != .linux) return null;
+    var buffer: [4096]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch return null;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, name)) continue;
+        var words = std.mem.tokenizeScalar(u8, line[name.len..], ' ');
+        return try std.math.mul(u64, try std.fmt.parseInt(u64, words.next() orelse return null, 10), 1024);
+    }
+    return null;
+}
+
 /// Bytes that the system can give to programs without taking them from others. Half of all where it does not say.
 pub fn available(io: Io) !u64 {
-    const all = try std.process.totalSystemMemory();
+    const all = try memory(io);
     switch (@import("builtin").os.tag) {
         .macos => {
             var percent: c_int = 0;
@@ -48,15 +67,7 @@ pub fn available(io: Io) !u64 {
             }
         },
         .linux => {
-            var buffer: [4096]u8 = undefined;
-            const text = Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch "";
-            var lines = std.mem.tokenizeScalar(u8, text, '\n');
-            while (lines.next()) |line| {
-                if (std.mem.startsWith(u8, line, "MemAvailable:")) {
-                    var words = std.mem.tokenizeScalar(u8, line["MemAvailable:".len..], ' ');
-                    return try std.math.mul(u64, try std.fmt.parseInt(u64, words.next() orelse break, 10), 1024);
-                }
-            }
+            if (try memoryInfo(io, "MemAvailable:")) |free_bytes| return free_bytes;
         },
         else => {},
     }

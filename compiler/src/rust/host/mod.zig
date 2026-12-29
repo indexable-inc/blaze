@@ -13,6 +13,7 @@ const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
 const cache = @import("cache.zig");
+const platform = @import("../../accel/platform.zig");
 const Io = std.Io;
 const fmt = std.fmt;
 const fs = std.fs;
@@ -98,9 +99,9 @@ pub const Limits = struct {
     /// take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first C++ program that a script
     /// links, because Zig then compiles its C++ library, in one process for each core. All of SQLite in one file
     /// takes 859 MiB.
-    pub const awaited_bytes_max: u64 = 2 << 30;
+    const awaited_bytes_max: u64 = 2 << 30;
     /// What the machine keeps for the person's own programs, unless a quarter of it is less.
-    pub const spare_bytes_max: u64 = 4 << 30;
+    const spare_bytes_max: u64 = 4 << 30;
 
     comptime {
         assert(default_processes > 0);
@@ -130,7 +131,7 @@ pub const Limits = struct {
     };
 
     /// Bytes that the machine has to have ready before the run starts, beside those that it keeps for other programs.
-    pub fn awaitedBytes(l: Limits) u64 {
+    fn awaitedBytes(l: Limits) u64 {
         return @min(l.memory, awaited_bytes_max);
     }
 
@@ -139,8 +140,8 @@ pub const Limits = struct {
     }
 
     /// The worker's first argument on this machine.
-    pub fn text(l: Limits, a: A) !S {
-        return l.textFor(a, try process.totalSystemMemory());
+    pub fn text(l: Limits, a: A, io: Io) !S {
+        return l.textFor(a, try platform.memory(io));
     }
 
     fn textFor(l: Limits, a: A, all_bytes: u64) !S {
@@ -372,7 +373,7 @@ pub const Runner = struct {
             const real = try Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
             if (!mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
-            if (i == 0) try args.append(a, try limits.text(a));
+            if (i == 0) try args.append(a, try limits.text(a, self.io));
         }
         var broker: ?tool_broker.Broker = null;
         defer if (broker) |*b| b.deinit();
@@ -485,8 +486,9 @@ pub const Runner = struct {
                 71 => return error.HostSupervisorFailed,
                 73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
-                // This machine had no room for the guest's probes, or no more memory ready for a guest within its
-                // limit. A later run can succeed, unless the machine is too small for it.
+                // This machine had no room for the guest's probes, did not have the memory ready within a minute, or
+                // had no more once the guest held what it waited for. A later run can succeed, unless the machine is
+                // too small for it.
                 75 => return error.HostMachineBusy,
                 76 => return error.HostProcessesExceeded,
                 77 => return error.HostToolKilled,
@@ -710,8 +712,8 @@ test "rust.host a machine with little memory keeps less of it for other programs
     const gb = 1 << 30;
     // `needed_bytes` of the machine have to be ready before the run starts.
     for ([_]struct { limits: Limits, all_bytes: u64, needed_bytes: u64 }{
-        .{ .limits = .tool, .all_bytes = 64 * gb, .needed_bytes = 6 * gb },
         .{ .limits = .tool, .all_bytes = 16 * gb, .needed_bytes = 6 * gb },
+        .{ .limits = .tool, .all_bytes = 8 * gb, .needed_bytes = 4 * gb },
         .{ .limits = .tool, .all_bytes = 4 * gb, .needed_bytes = 3 * gb },
         .{ .limits = .program, .all_bytes = 4 * gb, .needed_bytes = 5 * gb / 4 },
     }) |case| {

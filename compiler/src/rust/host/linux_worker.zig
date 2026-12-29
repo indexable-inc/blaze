@@ -137,30 +137,22 @@ const host_machine: u16 = switch (builtin.cpu.arch) {
 pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
-    var numbers: [8]u64 = undefined;
+    // The driver gives them in the order of the fields.
+    var limits: Limits = undefined;
     var it = mem.splitScalar(u8, args[1], ',');
-    for (&numbers) |*n| {
-        n.* = fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
+    inline for (comptime std.meta.fieldNames(Limits)) |name| {
+        const text = it.next() orelse return error.HostArguments;
+        @field(limits, name) = fmt.parseInt(u64, text, 10) catch return error.HostArguments;
     }
     if (it.next() != null) return error.HostArguments;
-    if (numbers[5] == 0 or numbers[5] > linux_tree.max) return error.HostArguments;
-    // A run never waits for more than it may take.
-    if (numbers[6] > numbers[4]) return error.HostArguments;
+    if (limits.processes == 0 or limits.processes > linux_tree.max) return error.HostArguments;
+    if (limits.awaited_bytes > limits.memory) return error.HostArguments;
     const image, const source, const out = args[2..5].*;
     var grants: ArrayList(rules.Grant) = .empty;
     var env: ArrayList(?[*:0]const u8) = .empty;
     var rest = args[5..];
     var job: Job = .{
-        .limits = .{
-            .cpu = numbers[0],
-            .file = numbers[1],
-            .wall = numbers[2],
-            .all = numbers[3],
-            .memory = numbers[4],
-            .processes = numbers[5],
-            .awaited_bytes = numbers[6],
-            .spare_bytes = numbers[7],
-        },
+        .limits = limits,
         .grants = undefined,
         .known = undefined,
         .cwd = source,
@@ -756,7 +748,7 @@ pub fn run(a: A, job: Job) !Status {
 
 /// Bytes that the machine has ready beyond those that it keeps for other programs, as the system estimates it. Every
 /// guest counts with what it holds now, whoever started it. So tools that start together do not see what the others
-/// will take, and together they can take more.
+/// will take, and together they can use the reserve up.
 fn readyBytes(spare_bytes: u64) !u64 {
     var text: [4096]u8 = undefined;
     const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
@@ -772,6 +764,38 @@ fn room(l: Limits) !void {
         _ = linux.nanosleep(&pause, null);
     }
     return error.HostBusy;
+}
+
+/// How a run ends that holds this much, if it does. Past what it waited for, only a machine with more to give lets it go
+/// on.
+fn memoryEnd(l: Limits, held_bytes: u64, ready_bytes: u64) ?Status {
+    assert(l.awaited_bytes <= l.memory);
+    if (held_bytes > l.memory) return .memory;
+    if (held_bytes > l.awaited_bytes and ready_bytes == 0) return .busy;
+    return null;
+}
+
+test "rust.host a run keeps the memory that it waited for, and more while the machine has it" {
+    const limits: Limits = .{
+        .cpu = 1,
+        .file = 1,
+        .wall = 1,
+        .all = 1,
+        .memory = 20,
+        .processes = 1,
+        .awaited_bytes = 10,
+        .spare_bytes = 0,
+    };
+    for ([_]struct { held_bytes: u64, ready_bytes: u64, end: ?Status }{
+        .{ .held_bytes = 10, .ready_bytes = 0, .end = null },
+        .{ .held_bytes = 11, .ready_bytes = 0, .end = .busy },
+        .{ .held_bytes = 11, .ready_bytes = 1, .end = null },
+        .{ .held_bytes = 20, .ready_bytes = 1, .end = null },
+        .{ .held_bytes = 21, .ready_bytes = 1, .end = .memory },
+        .{ .held_bytes = 21, .ready_bytes = 0, .end = .memory },
+    }) |case| {
+        try std.testing.expectEqual(case.end, memoryEnd(limits, case.held_bytes, case.ready_bytes));
+    }
 }
 
 /// Bytes of this process that are in memory.
@@ -892,9 +916,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         const sum = try s.tree.?.look();
         if (sum.count > l.processes) return .processes;
         const held_bytes = sum.bytes -| sum.count * job.copied;
-        if (held_bytes > l.memory) return .memory;
-        // It has all that it waited for, so only a machine with more to give lets it go on.
-        if (held_bytes > l.awaited_bytes and try readyBytes(l.spare_bytes) == 0) return .busy;
+        if (memoryEnd(l, held_bytes, try readyBytes(l.spare_bytes))) |status| return status;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);
