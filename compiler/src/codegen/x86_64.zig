@@ -3783,12 +3783,12 @@ fn compileFunction(
         }
         const pre_join = if (lowered) |*l| l else c.f;
         var joined: ?ssa.Function = null;
-        try opt.joined_branches.lower(c.tmp, pre_join, &joined);
+        try opt.joined_branches.lower(c.tmp, pre_join, &joined, .collapsed_only);
         if (joined != null) {
             if (c.ref_sites.has_refs) {
                 const tagged = try c.ref_sites.tag(c.tmp, pre_join);
                 var tagged_joined: ?ssa.Function = null;
-                try opt.joined_branches.lower(c.tmp, &tagged, &tagged_joined);
+                try opt.joined_branches.lower(c.tmp, &tagged, &tagged_joined, .collapsed_only);
                 joined = tagged_joined.?;
                 try c.ref_sites.extract(c.tmp, &joined.?);
             }
@@ -8941,7 +8941,7 @@ test "x86 rotates top-tested loops to bottom-tested and lowers bitset and range 
     }
 }
 
-test "x86 lowers carry chains, adds_c/subs_b, and branchless joined branches on SysV and Win64" {
+test "x86 lowers carry chains, adds_c/subs_b, and branchless bitwise comparisons on SysV and Win64" {
     const t = testing;
     const a = t.allocator;
     var m: ssa.Module = .{};
@@ -9004,13 +9004,12 @@ test "x86 lowers carry chains, adds_c/subs_b, and branchless joined branches on 
         break :blk try m.addFunction(a, try b.finish());
     };
 
-    // 3. Joined short-circuit branches (`a < b && c < d` and `a == b || c < d`): 2 branches -> 1 via `setcc`.
+    // 3. Explicit bitwise comparison joins (`(a < b) & (c < d)` and `(a == b) | (c < d)`): 2 `setcc` + `and`/`or`.
     var join_ids: [2]u32 = undefined;
     for ([_]bool{ true, false }, 0..) |is_and, idx| {
         var b = try ssa.SsaBuilder.init(a, "joined_br", &.{ .u64, .u64, .u64, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
-        const second = try b.createBlock();
         const yes = try b.createBlock();
         const no = try b.createBlock();
         b.switchToBlock(entry);
@@ -9019,10 +9018,9 @@ test "x86 lowers carry chains, adds_c/subs_b, and branchless joined branches on 
         const p2 = try b.param(2);
         const p3 = try b.param(3);
         const c1 = try b.cmp(if (is_and) .cmp_lt else .cmp_eq, p0, p1);
-        if (is_and) try b.branch(c1, second, no) else try b.branch(c1, yes, second);
-        b.switchToBlock(second);
         const c2 = try b.cmp(.cmp_ult, p2, p3);
-        try b.branch(c2, yes, no);
+        const combined = if (is_and) try b.bitAnd(c1, c2) else try b.bitOr(c1, c2);
+        try b.branch(combined, yes, no);
         b.switchToBlock(yes);
         try b.ret(try b.constU64(111));
         b.switchToBlock(no);
@@ -9596,7 +9594,13 @@ test "x86 forwards cold-callee masks to vector_homes and preserves call-site ide
     }
 
     // 2. Native-store call-site rebinding after CFG rewrites (loop rotation + joined branches) and callee renumbering.
+    // Disable `.sets` so `joined_branches.lower(..., .collapsed_only)` (not `sets.ranges`) performs the range collapse
+    // and exercises its tagged `ref_sites` rerun.
     const saved = @import("native_store.zig");
+    const passes = @import("../ir/passes.zig");
+    const prev_left_out = passes.left_out;
+    defer passes.left_out = prev_left_out;
+    passes.left_out.insert(.sets);
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
     const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
@@ -9619,7 +9623,7 @@ test "x86 forwards cold-callee masks to vector_homes and preserves call-site ide
             const f_b = if (swap) ids[0] else ids[1];
             const f_c = ids[2];
 
-            var b = try ssa.SsaBuilder.init(alloc, "rewritten_caller", &.{ .u64, .u64, .u64 }, .u64);
+            var b = try ssa.SsaBuilder.init(alloc, "rewritten_caller", &.{ .u64, .u64 }, .u64);
             defer b.deinit();
             const entry = try b.createBlock();
             const head = try b.createBlock();
@@ -9631,7 +9635,6 @@ test "x86 forwards cold-callee masks to vector_homes and preserves call-site ide
             b.switchToBlock(entry);
             const n = try b.param(0);
             const x = try b.param(1);
-            const y = try b.param(2);
             try b.writeVar(0, entry, try b.constU64(0));
             try b.writeVar(1, entry, try b.constU64(0));
             try b.jump(head);
@@ -9645,11 +9648,11 @@ test "x86 forwards cold-callee masks to vector_homes and preserves call-site ide
             try b.writeVar(1, body, try b.add(acc, i));
             try b.jump(head);
             try b.sealBlock(head);
-            // Joined branch lowered by opt.joined_branches, followed by multiple distinct callees.
+            // Range check collapsed by opt.joined_branches, followed by multiple distinct callees.
             b.switchToBlock(after_loop);
-            try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(10)), check2, no);
+            try b.branch(try b.cmp(.cmp_ule, try b.constU64(1), x), check2, no);
             b.switchToBlock(check2);
-            try b.branch(try b.cmp(.cmp_ult, y, try b.constU64(10)), yes, no);
+            try b.branch(try b.cmp(.cmp_ule, x, try b.constU64(10)), yes, no);
             b.switchToBlock(yes);
             const r1 = try b.call(f_a, .u64, &.{acc});
             const r2 = try b.call(f_b, .u64, &.{r1});
@@ -9721,11 +9724,118 @@ test "x86 forwards cold-callee masks to vector_homes and preserves call-site ide
     if (comptime @import("builtin").cpu.arch == .x86_64) {
         var arena = try @import("jit.zig").JitArena.load(a, &cached2);
         defer arena.deinit();
-        const run = try arena.getFn(*const fn (u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, second.caller);
-        // n=4 -> acc=0+1+2+3=6; yes path (x=3,y=4): f_b(f_a(6)) + f_c(3) = (6+10+20) + (3+30) = 69.
-        try t.expectEqual(@as(u64, 69), run(4, 3, 4));
-        // no path (x=12,y=4): f_a(f_b(6)) = 6+20+10 = 36.
-        try t.expectEqual(@as(u64, 36), run(4, 12, 4));
+        const run = try arena.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, second.caller);
+        // n=4 -> acc=0+1+2+3=6; yes path (1<=x<=10, x=3): f_b(f_a(6)) + f_c(3) = (6+10+20) + (3+30) = 69.
+        try t.expectEqual(@as(u64, 69), run(4, 3));
+        // no paths (x=0 and x=12): f_a(f_b(6)) = 6+20+10 = 36.
+        try t.expectEqual(@as(u64, 36), run(4, 0));
+        try t.expectEqual(@as(u64, 36), run(4, 12));
+    }
+}
+
+test "x86 joined_branches collapses range checks without materializing unrelated comparisons" {
+    const t = testing;
+    const a = t.allocator;
+    const passes = @import("../ir/passes.zig");
+    const prev_left_out = passes.left_out;
+    defer passes.left_out = prev_left_out;
+    // Disable `.sets` so `joined_branches.lower(..., .collapsed_only)` is what collapses `range_check`.
+    passes.left_out.insert(.sets);
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    const range_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "range_check", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const check_hi = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(try b.cmp(.cmp_ule, try b.constU64(48), x), check_hi, no);
+        b.switchToBlock(check_hi);
+        try b.branch(try b.cmp(.cmp_ule, x, try b.constU64(57)), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(no);
+        try b.ret(try b.constU64(0));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const short_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "short_circuit", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const check_len = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        b.switchToBlock(entry);
+        const byte = try b.param(0);
+        const idx = try b.param(1);
+        const len = try b.param(2);
+        try b.branch(try b.cmp(.cmp_eq, byte, try b.constU64(92)), check_len, no);
+        b.switchToBlock(check_len);
+        try b.branch(try b.cmp(.cmp_ult, idx, len), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(no);
+        try b.ret(try b.constU64(0));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const countStats = struct {
+        fn run(bytes: []const u8) !struct { conds: usize, setccs: usize } {
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var conds: usize = 0;
+            var setccs: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos) orelse return error.Undecodable;
+                if (s.kind == .cond) conds += 1;
+                if (s.kind == .op and
+                    s.flags_in and
+                    !s.flags_out and
+                    s.b == regalloc_check.NO and
+                    s.rd != regalloc_check.NO)
+                {
+                    setccs += 1;
+                }
+                pos = s.next;
+            }
+            return .{ .conds = conds, .setccs = setccs };
+        }
+    }.run;
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+
+        const range_stats = try countStats(code.functionBytes(range_id));
+        try t.expectEqual(@as(usize, 1), range_stats.conds);
+        try t.expectEqual(@as(usize, 0), range_stats.setccs);
+
+        const short_stats = try countStats(code.functionBytes(short_id));
+        try t.expectEqual(@as(usize, 2), short_stats.conds);
+        try t.expectEqual(@as(usize, 0), short_stats.setccs);
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const runRange = try arena.getFn(*const fn (u64) callconv(abi) u64, range_id);
+            for ([_]u64{ 0, 47, 48, 49, 56, 57, 58, math.maxInt(u64) }) |x| {
+                try t.expectEqual(@as(u64, @intFromBool(x >= 48 and x <= 57)), runRange(x));
+            }
+            const runShort = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, short_id);
+            try t.expectEqual(@as(u64, 1), runShort(92, 3, 5));
+            try t.expectEqual(@as(u64, 0), runShort(92, 5, 5));
+            try t.expectEqual(@as(u64, 0), runShort(91, 3, 5));
+            try t.expectEqual(@as(u64, 0), runShort(91, 5, 5));
+        }
     }
 }
 

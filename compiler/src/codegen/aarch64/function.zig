@@ -1104,14 +1104,14 @@ pub fn compileFunction(
     if (mode == .native) {
         const pre_join = if (lowered) |*f| f else original;
         var joined: ?Function = null;
-        try opt.joined_branches.lower(scratch, pre_join, &joined);
+        try opt.joined_branches.lower(scratch, pre_join, &joined, .conditional_compare);
         if (joined != null) {
             if (ref_sites.has_refs) {
                 var tagged = try ref_sites.tag(scratch, pre_join);
                 defer tagged.deinit(scratch);
                 joined.?.deinit(scratch);
                 joined = null;
-                try opt.joined_branches.lower(scratch, &tagged, &joined);
+                try opt.joined_branches.lower(scratch, &tagged, &joined, .conditional_compare);
                 try ref_sites.extract(scratch, &joined.?);
             }
             if (lowered) |*old| old.deinit(scratch);
