@@ -744,6 +744,8 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             }
             break :shuf if (to == out_reg) null else enc.orr16B(out_reg, to, to);
         },
+        .vf32_to_f64_lo => 0x0e617800 | (@as(u32, n) << 5) | out_reg, // FCVTL Vd.2D, Vn.2S
+        .vf32_to_f64_hi => 0x4e617800 | (@as(u32, n) << 5) | out_reg, // FCVTL2 Vd.2D, Vn.4S
         .vpair256, .vlo128, .vhi128, .vpair512, .vlo256, .vhi256 => return error.UnsupportedOp,
     };
     if (inst) |word| try self.code.append(self.allocator, word);

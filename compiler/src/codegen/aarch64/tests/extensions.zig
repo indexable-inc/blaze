@@ -1340,3 +1340,31 @@ test "u16 byte swap emits rev16 alone for load16 and rev16 plus mask for arbitra
         try t.expectEqual(@as(usize, @intFromBool(!from_load)), mask16_count);
     }
 }
+
+test "vf32_to_f64_lo and vf32_to_f64_hi emit fcvtl and fcvtl2 and pass regalloc_check" {
+    const t = testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "widen_neon", &.{ .ptr, .ptr }, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const v = try b.load128(.f32x4, src, 0);
+    try b.store128(dst, try b.v128(.vf32_to_f64_lo, v, ssa.NONE), 0);
+    try b.store128(dst, try b.v128(.vf32_to_f64_hi, v, ssa.NONE), 16);
+    try b.ret(ssa.NONE);
+    _ = try module.addFunction(a, try b.finish());
+
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var fcvtl_count: usize = 0;
+    var fcvtl2_count: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xffff_fc00 == 0x0e61_7800) fcvtl_count += 1;
+        if (w & 0xffff_fc00 == 0x4e61_7800) fcvtl2_count += 1;
+    }
+    try t.expectEqual(@as(usize, 1), fcvtl_count);
+    try t.expectEqual(@as(usize, 1), fcvtl2_count);
+}

@@ -1255,7 +1255,8 @@ fn emitTwoOp(c: anytype, op: ssa.VectorOp, sse: BinarySse, args: []const u32) !v
             const rhs: u4 = @intCast(try operandXmm(c, args[1], 1));
             return xmmRR(c, sse.prefix, sse.opcode, out, rhs);
         }
-        if (ry == out and !op.ordered() and !self_xor) {
+        const fp_nan_ordered = op == .vadd_f32x4 or op == .vadd_f64x2 or op == .vmul_f32x4 or op == .vmul_f64x2;
+        if (ry == out and !op.ordered() and !fp_nan_ordered and !self_xor) {
             const lhs: u4 = @intCast(try operandXmm(c, args[0], 1));
             return xmmRR(c, sse.prefix, sse.opcode, out, lhs);
         }
@@ -1735,6 +1736,7 @@ pub fn supportsWideMemFold(cpu: anytype, op: ssa.VectorOp) bool {
     if (!cpu.avx) return false;
     return switch (op) {
         .vcode2 => true,
+        .vf32_to_f64_lo => cpu.avx2,
         .vmla_f32x4, .vmla_f64x2 => cpu.avx2 and cpu.fma,
         .vmul_u32x4 => cpu.avx2,
         else => cpu.avx2 and twoOp(op) != null,
@@ -1904,6 +1906,51 @@ fn vectorWide(
         return;
     }
     switch (op) {
+        .vf32_to_f64_lo => {
+            const out: u5 = c.vecReg(args[1]) orelse 0;
+            if (mem_fold) |mf| {
+                assert(vl == .v256);
+                assert(mf.arg_idx == 0);
+                const rm = try resolveVecMem(c, mf.addr, 16);
+                if (out < 16) {
+                    try emitVex256Mem(c, 1, 0, false, 0x5a, @intCast(out), 0, rm);
+                } else {
+                    assert(c.cpu.avx512f and c.cpu.avx512vl);
+                    if (rm.index) |idx| {
+                        try evex.memIndexed(
+                            b,
+                            a,
+                            1,
+                            0,
+                            false,
+                            .v256,
+                            0x5a,
+                            out,
+                            0,
+                            rm.base,
+                            idx,
+                            rm.scale,
+                            rm.disp,
+                            16,
+                        );
+                    } else {
+                        try evex.memDisp(b, a, 1, 0, false, .v256, 0x5a, out, 0, rm.base, rm.disp, 16);
+                    }
+                }
+            } else {
+                const src_vl: evex.VL = if (vl == .v512) .v256 else .v128;
+                const src = try operandVec(c, src_vl, args[0], 0);
+                if (vl == .v512 or out >= 16 or src >= 16) {
+                    assert(c.cpu.avx512f);
+                    if (vl != .v512) assert(c.cpu.avx512vl);
+                    try evex.rr(b, a, 1, 0, false, vl, 0x5a, out, 0, src);
+                } else {
+                    try vexRRW(c, 1, 0, false, true, 0x5a, @intCast(out), 0, @intCast(src));
+                }
+            }
+            if (c.vecReg(args[1]) == null) try storeVec(c, vl, args[1], 0);
+            return;
+        },
         .vsplat64, .vsplat32, .splat => {
             const out: u5 = c.vecReg(args[1]) orelse 0;
             try c.read(args[0], .rax);
@@ -2495,6 +2542,29 @@ pub fn vector(
                 try c.read(args[1], .rax);
                 try xmmStore(c, .rax, 0);
             }
+            return;
+        },
+        .vf32_to_f64_lo, .vf32_to_f64_hi => {
+            const src = try operandXmm(c, args[0], 0);
+            const out: u5 = c.vecReg(args[1]) orelse 0;
+            const in_reg: u5 = if (op == .vf32_to_f64_hi) blk: {
+                if (src >= 16) {
+                    assert(c.cpu.avx512f and c.cpu.avx512vl);
+                    try evex.rri(b, a, 1, 1, false, .v128, 0x70, 1, 0, src, 0xee);
+                } else {
+                    try xmmRRI(c, 0x66, 0x70, 1, @intCast(src), 0xee);
+                }
+                break :blk 1;
+            } else src;
+            if (out >= 16 or in_reg >= 16) {
+                assert(c.cpu.avx512f and c.cpu.avx512vl);
+                try evex.rr(b, a, 1, 0, false, .v128, 0x5a, out, 0, in_reg);
+            } else if (c.cpu.avx) {
+                try vexRR(c, 1, 0, false, 0x5a, @intCast(out), 0, @intCast(in_reg));
+            } else {
+                try xmmRR(c, null, 0x5a, @intCast(out), @intCast(in_reg));
+            }
+            if (c.vecReg(args[1]) == null) try storeXmm(c, args[1], 0);
             return;
         },
         .vcnt128 => {

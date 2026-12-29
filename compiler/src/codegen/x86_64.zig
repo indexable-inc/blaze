@@ -668,6 +668,7 @@ fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32)
                     const aux_g = c.f.insts.items(.aux)[g];
                     const vop_g = ssa.VectorOp.decode(aux_g);
                     const preserves_gpr = ssa.VectorOp.isWideAny(aux_g) or
+                        vop_g == .vload128 or vop_g == .load or vop_g == .vstore128 or
                         vop_g == .vpair256 or vop_g == .vlo128 or vop_g == .vhi128 or
                         vop_g == .vpair512 or vop_g == .vlo256 or vop_g == .vhi256;
                     if (!preserves_gpr) return false;
@@ -2155,7 +2156,8 @@ fn selectWideVecMemFold(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !
         if (!floats.supportsWideMemFold(c.cpu, vop)) continue;
         if (regalloc.Save.atInst(c.call_saves, u).len != 0) continue;
         const args = f.callArgsOf(u);
-        if (args.len < 3) continue;
+        const is_widen = vop == .vf32_to_f64_lo;
+        if (if (is_widen) args.len != 2 else args.len < 3) continue;
         if (vop == .vcode2) {
             if (args.len != 4 or inst_ops[args[2]] != .const_u64) continue;
             const raw = math.cast(u32, f.constValueAt(args[2])) orelse continue;
@@ -2163,19 +2165,24 @@ fn selectWideVecMemFold(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !
             if (!x86.isWide256() or x86.onto) continue;
         }
         const commutative = vop == .vmla_f32x4 or vop == .vmla_f64x2 or !vop.ordered();
-        const cand_indices: []const u8 = if (commutative) &.{ 1, 0 } else &.{1};
+        const cand_indices: []const u8 = if (is_widen) &.{0} else if (commutative) &.{ 1, 0 } else &.{1};
+        const want_slot_bytes: u32 = if (is_widen) 16 else 32;
 
         // Prune completed folded intervals whose user is strictly before the earliest candidate load.
         for (cand_indices) |arg_idx| {
             const slot = args[arg_idx];
-            if (slot >= inst_ops.len or inst_ops[slot] != .stack_alloc or lhs[slot] != 32) continue;
+            if (slot >= inst_ops.len or inst_ops[slot] != .stack_alloc or lhs[slot] != want_slot_bytes) continue;
             if (c.use_count[slot] != 2) continue;
 
             const floor = if (u > start + window_max) u - @as(u32, @intCast(window_max)) else start;
             var k = u;
             while (k > floor) {
                 k -= 1;
-                if (inst_ops[k] == .vector and ssa.VectorOp.isWide(aux[k])) {
+                const width_ok = if (is_widen)
+                    !ssa.VectorOp.isWideAny(aux[k])
+                else
+                    ssa.VectorOp.isWide(aux[k]);
+                if (inst_ops[k] == .vector and width_ok) {
                     if (ssa.VectorOp.decode(aux[k])) |vop_k| {
                         const k_args = f.callArgsOf(k);
                         if ((vop_k == .vload128 or vop_k == .load) and
@@ -15725,7 +15732,7 @@ test "x86 direct spill-operand folding handles GP ALU, both CMP orders, scalar f
                             },
                             .cmp_reg_mem => cmp_rm += 1,
                             .cmp_mem_reg => cmp_mr += 1,
-                            .none, .fma3_f32, .fma3_f64 => {},
+                            .none, .fma3_f32, .fma3_f64, .widen_f32_f64 => {},
                         }
                     }
                     pos = s.next;

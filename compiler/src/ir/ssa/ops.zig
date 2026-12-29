@@ -594,6 +594,13 @@ pub const VectorOp = enum(u8) {
     vlo256,
     /// Extract high 256-bit lane from a 512-bit vector (`(src512, dst256)`).
     vhi256,
+    /// Widen low two f32 lanes (`[0, 1]`) to two f64 lanes (`f64x2`).
+    /// In wide (256-bit) mode, widens all four f32 lanes of a 16-byte source into a 32-byte `f64x4` result.
+    /// In 512-bit mode, widens all eight f32 lanes of a 32-byte source into a 64-byte `f64x8` result
+    /// (supported by the IR, x86-64 encoder, and verifier; `avx2_pair` currently emits the 256-bit form).
+    vf32_to_f64_lo,
+    /// Widen high two f32 lanes (`[2, 3]`) to two f64 lanes (`f64x2`).
+    vf32_to_f64_hi,
 
     /// For the instruction with this number of operands.
     pub fn encoded(onto: bool, operands: usize) VectorOp {
@@ -749,6 +756,7 @@ pub const VectorOp = enum(u8) {
             .vshri,
             .vsari,
             .vroli,
+            .vf32_to_f64_lo,
             => true,
             else => false,
         };
@@ -768,6 +776,10 @@ pub const VectorOp = enum(u8) {
             .vlo128, .vhi128 => if (arg_index == 0) 32 else 16,
             .vpair512 => if (arg_index == 2) 64 else 32,
             .vlo256, .vhi256 => if (arg_index == 0) 64 else 32,
+            .vf32_to_f64_lo => if (arg_index == 0 and isWideAny(aux_val))
+                vectorBytes(aux_val) / 2
+            else
+                vectorBytes(aux_val),
             else => vectorBytes(aux_val),
         };
     }
@@ -938,7 +950,7 @@ pub const VectorOp = enum(u8) {
             .vshr_i64x2,
             => .u64x2,
             .vadd_f32x4, .vsub_f32x4, .vmul_f32x4, .vdiv_f32x4 => .f32x4,
-            .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 => .f64x2,
+            .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2, .vf32_to_f64_lo, .vf32_to_f64_hi => .f64x2,
             .load,
             .splat,
             .eq,
@@ -1090,6 +1102,8 @@ pub const VectorOp = enum(u8) {
             .vhi128,
             .vlo256,
             .vhi256,
+            .vf32_to_f64_lo,
+            .vf32_to_f64_hi,
             => false,
             .vadd_u64x2,
             .vmul_u64x2,
@@ -1212,6 +1226,8 @@ pub const VectorOp = enum(u8) {
             .vhi128,
             .vlo256,
             .vhi256,
+            .vf32_to_f64_lo,
+            .vf32_to_f64_hi,
             => false,
             else => unreachable,
         };
@@ -1278,6 +1294,8 @@ pub const VectorOp = enum(u8) {
             .vpairs_u8x16,
             .vpairs_u16x8,
             .vpairs_u32x4,
+            .vf32_to_f64_lo,
+            .vf32_to_f64_hi,
             => true,
             else => unreachable,
         };

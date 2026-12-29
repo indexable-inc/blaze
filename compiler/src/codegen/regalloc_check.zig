@@ -78,7 +78,7 @@ pub const Step = struct {
     /// vector ops, `.fma3_f32`/`.fma3_f64` checks 256-bit FMA3 accumulator (`a == rd`), multiplicand (`c`), lane
     /// element width (W=0/W=1), and memory, `.cmp_reg_mem` enforces `.compare` with `c` (LHS) vs memory (RHS),
     /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS).
-    mem_arith: enum(u3) { none, any, ordered, cmp_reg_mem, cmp_mem_reg, fma3_f32, fma3_f64 } = .none,
+    mem_arith: enum(u3) { none, any, ordered, cmp_reg_mem, cmp_mem_reg, fma3_f32, fma3_f64, widen_f32_f64 } = .none,
     /// A direct immediate-to-memory store (`s.imm` holds the exact stored value for `s.width`).
     store_imm: bool = false,
     /// The low words of `a` and `b` become the two words of vector register `rd`.
@@ -1533,7 +1533,12 @@ pub fn For(comptime Isa: type) type {
                     for (args, 0..) |v, j| {
                         const pending_load: ?u32 = if (op == .vector) c.findPendingVecLoad(v) else null;
                         const dep: u28 = if (pending_load) |load_inst| blk: {
-                            if (found_vec_mem != null or j >= 2 or !ssa.VectorOp.isWide(c.aux[i])) {
+                            const vop_i = c.vectorOp(i);
+                            const ok_fold = if (c.lhs[v] == 16)
+                                vop_i == .vf32_to_f64_lo and j == 0 and ssa.VectorOp.isWide(c.aux[i])
+                            else
+                                vop_i != .vf32_to_f64_lo and j < 2 and ssa.VectorOp.isWide(c.aux[i]);
+                            if (found_vec_mem != null or !ok_fold) {
                                 return c.fail(.unsupported, NONE, v, .junk);
                             }
                             const addr = c.in.f.callArgsOf(load_inst)[0];
@@ -1555,7 +1560,7 @@ pub fn For(comptime Isa: type) type {
                             .load_inst = vm.load_inst,
                             .addr = vm.addr,
                             .mem_deps = arg_deps[vm.arg_idx],
-                            .other_deps = arg_deps[1 - vm.arg_idx],
+                            .other_deps = if (args.len >= 3) arg_deps[1 - vm.arg_idx] else 0,
                             .arg_idx = vm.arg_idx,
                         };
                     }
@@ -2098,6 +2103,21 @@ pub fn For(comptime Isa: type) type {
                         if (vop == .vpair512 and s.width == 64) {
                             try c.checkVecWidth(s.a, 32);
                             try c.checkVecWidth(s.b, 32);
+                        } else if (vop == .vf32_to_f64_lo and (s.width == 32 or s.width == 64)) {
+                            const want_wide512 = s.width == 64;
+                            const ok_aux = if (want_wide512)
+                                ssa.VectorOp.isWide512(c.aux[c.first])
+                            else
+                                ssa.VectorOp.isWide(c.aux[c.first]);
+                            if (!ok_aux or s.a < FP or s.a >= FLAGS or s.b != NO or s.c != NO) {
+                                return c.fail(.unsupported, s.a, c.first, .junk);
+                            }
+                            const src_bytes: u8 = s.width / 2;
+                            try c.checkVecWidth(s.a, src_bytes);
+                            const src_cell = c.s.regs[s.a];
+                            if (src_cell.tag == .object and c.lhs[src_cell.val] != src_bytes) {
+                                return c.fail(.wrong_value, s.a, c.first, src_cell);
+                            }
                         } else if ((vop == .vlo256 or vop == .vhi256) and s.width == 32) {
                             try c.checkVecWidth(s.a, 64);
                         } else if ((vop == .vlo128 or vop == .vhi128) and s.width == 16) {
@@ -2360,15 +2380,14 @@ pub fn For(comptime Isa: type) type {
             frame_offset: ?i64,
         ) Error!void {
             const vm = &(c.vec_mem orelse return c.fail(.unsupported, s.base, NONE, .junk));
+            const is_widen_mem = s.mem_arith == .widen_f32_f64;
             if (vm.consumed or
                 s.width != 32 or
                 s.flags_out or
                 s.rd == NO or
                 s.rd < FP or
                 s.rd >= FLAGS or
-                s.c == NO or
-                s.c < FP or
-                s.c >= FLAGS or
+                (if (is_widen_mem) s.c != NO else (s.c == NO or s.c < FP or s.c >= FLAGS)) or
                 !c.inlineCall(c.first) or
                 c.ops[c.first] != .vector or
                 !ssa.VectorOp.isWide(c.aux[c.first]))
@@ -2391,7 +2410,11 @@ pub fn For(comptime Isa: type) type {
                 if (s.scale != want_scale) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
             }
             const vop = c.vectorOp(c.first) orelse return c.fail(.unsupported, s.base, c.first, .junk);
-            if (vop == .vmla_f32x4 or vop == .vmla_f64x2) {
+            if (vop == .vf32_to_f64_lo) {
+                if (s.mem_arith != .widen_f32_f64 or vm.arg_idx != 0) {
+                    return c.fail(.unsupported, s.base, c.first, .junk);
+                }
+            } else if (vop == .vmla_f32x4 or vop == .vmla_f64x2) {
                 const want_fma: @FieldType(Step, "mem_arith") = if (vop == .vmla_f64x2) .fma3_f64 else .fma3_f32;
                 if (s.mem_arith != want_fma or s.a != s.rd) return c.fail(.unsupported, s.c, c.first, .junk);
                 const fm = c.fma3 orelse return c.fail(.unsupported, s.c, c.first, .junk);
@@ -2420,7 +2443,7 @@ pub fn For(comptime Isa: type) type {
 
         fn checkMemArith(c: *Self, s: Step, old: u28, old_temp_val: u32, where: u28) Error!void {
             if (s.mem_arith == .none) return;
-            if (s.mem_arith == .fma3_f32 or s.mem_arith == .fma3_f64) {
+            if (s.mem_arith == .fma3_f32 or s.mem_arith == .fma3_f64 or s.mem_arith == .widen_f32_f64) {
                 return c.fail(.unsupported, s.base, NONE, .junk);
             }
             const tys = c.in.f.insts.items(.ty);
@@ -2469,7 +2492,7 @@ pub fn For(comptime Isa: type) type {
             switch (s.mem_arith) {
                 .none, .any => {},
                 .ordered => try c.ordered(.arith, old, where, false),
-                .fma3_f32, .fma3_f64 => unreachable,
+                .fma3_f32, .fma3_f64, .widen_f32_f64 => unreachable,
                 .cmp_reg_mem, .cmp_mem_reg => {
                     switch (c.ops[user]) {
                         .cmp_eq, .cmp_ne => {},
@@ -2628,7 +2651,7 @@ pub fn For(comptime Isa: type) type {
         ) Error!void {
             switch (s.mem_arith) {
                 .none => unreachable,
-                .fma3_f32, .fma3_f64 => return c.fail(.unsupported, slot_loc, NONE, .junk),
+                .fma3_f32, .fma3_f64, .widen_f32_f64 => return c.fail(.unsupported, slot_loc, NONE, .junk),
                 .cmp_reg_mem, .cmp_mem_reg => try c.checkSpillCmp(s, old, old_temp_val, mem_dep, slot_loc),
                 .any, .ordered => try c.checkSpillArith(s, old, old_temp_val, mem_dep, slot_loc),
             }
@@ -2679,13 +2702,22 @@ pub fn For(comptime Isa: type) type {
                 NONE;
             const old = try c.read(s.c);
             const is_fma_mem = s.mem_arith == .fma3_f32 or s.mem_arith == .fma3_f64;
+            const is_widen_mem = s.mem_arith == .widen_f32_f64;
             const acc_dep: u28 = if (is_fma_mem) try c.read(s.a) else 0;
             const vec_mem_op = s.mem_arith != .none and s.width >= 32;
+            const mem_width: u8 = if (is_widen_mem) s.width / 2 else s.width;
             if (vec_mem_op) {
-                if (s.c < FP or s.c >= FLAGS or s.rd < FP or s.rd >= FLAGS) {
+                if (s.rd < FP or s.rd >= FLAGS) {
                     return c.fail(.unsupported, s.base, NONE, .junk);
                 }
-                try c.checkVecWidth(s.c, s.width);
+                if (is_widen_mem) {
+                    if (s.c != NO) return c.fail(.unsupported, s.c, NONE, .junk);
+                } else {
+                    if (s.c < FP or s.c >= FLAGS) {
+                        return c.fail(.unsupported, s.base, NONE, .junk);
+                    }
+                    try c.checkVecWidth(s.c, s.width);
+                }
                 if (is_fma_mem) {
                     if (s.a != s.rd) return c.fail(.unsupported, s.a, NONE, .junk);
                     try c.checkVecWidth(s.a, s.width);
@@ -2718,7 +2750,7 @@ pub fn For(comptime Isa: type) type {
                     continue;
                 }
                 var oob_stack = false;
-                const obj_bit = c.object(o, s.width) orelse blk: {
+                const obj_bit = c.object(o, mem_width) orelse blk: {
                     if (c.outOfBoundsStackObject(s, o, k)) |bit| {
                         oob_stack = true;
                         break :blk bit;
@@ -3750,14 +3782,20 @@ pub fn For(comptime Isa: type) type {
                             return;
                         }
                     }
-                    // A private 256-bit memory load may fold into a later vector ALU/FMA/shuffle op in the same block.
+                    // A private 256-bit (or 128-bit widening-source) memory load may fold into a later wide vector op.
                     if (op == .vector and last == first + 1 and c.in.abi.x86) {
                         if (c.vectorOp(first)) |vop| {
-                            if ((vop == .vload128 or vop == .load) and ssa.VectorOp.isWide(c.aux[first])) {
+                            const fold_size: u32 = if (ssa.VectorOp.isWide(c.aux[first]))
+                                32
+                            else if (!ssa.VectorOp.isWideAny(c.aux[first]))
+                                16
+                            else
+                                0;
+                            if ((vop == .vload128 or vop == .load) and fold_size != 0) {
                                 const args = c.in.f.callArgsOf(first);
                                 if (args.len == 2 and
                                     c.ops[args[1]] == .stack_alloc and
-                                    c.lhs[args[1]] == 32 and
+                                    c.lhs[args[1]] == fold_size and
                                     (args[0] >= c.in.vectors.len or c.in.vectors[args[0]] == 0) and
                                     c.findPendingVecLoad(args[1]) == null and
                                     c.pending_vec_count < c.pending_vec_loads.len)
