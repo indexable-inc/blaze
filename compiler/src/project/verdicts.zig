@@ -71,7 +71,8 @@ pub const Verdicts = struct {
 };
 
 /// Where the verdicts lie, and the key of the library that the crates were checked on.
-/// `contents` has, by unit, that of the crates which come from an image: hashing a crate costs as much as reading it.
+/// `contents` has, by unit, `publishedContent` of the crates which come from an image: hashing a crate costs as much as
+/// reading it. Without that, a published crate counts as one that can change.
 pub const At = struct {
     home: []const u8,
     base: Key,

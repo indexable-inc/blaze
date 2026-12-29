@@ -565,12 +565,12 @@ test "rust.mono an image of the dependencies answers as they do" {
             var p = try project.Package.open(mem, &l, &cache, null, options);
             defer p.release();
             var db = try p.front.queries(2);
-            const team: Team = .{ .pool = pool };
-            const at: verdicts.At = .{ .home = root, .base = place.key };
-            const hashed = try verdicts.keys(mem, &p.plan, at, team);
-            var from = at;
-            if (l.dependencies) |d| from.contents = d.contents;
-            try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, from, team));
+            // The image has what the crates give now.
+            if (l.dependencies) |d| {
+                for (d.contents, p.plan.built) |kept, built| {
+                    if (kept) |k| try t.expectEqual(verdicts.publishedContent(built.?), k);
+                }
+            }
             const report = try checker.program(
                 mem,
                 t.allocator,
