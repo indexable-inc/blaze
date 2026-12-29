@@ -108,22 +108,26 @@ pub fn candidate(f: *const F) bool {
 
 /// The code is for a CPU with vector registers.
 pub fn run(a: A, f: *F, scratch: A) !bool {
+    return runWithFacts(a, f, &.{}, scratch);
+}
+
+pub fn runWithFacts(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A) !bool {
     if (!candidate(f)) return false;
-    const result = try arrange(a, f, scratch, runs(.temporary));
+    const result = try arrange(a, f, callees, scratch, runs(.temporary));
     // A stack address may have changed. Read the remaining loops afresh
     // before relying on any previously distinct addresses being apart.
-    if (result == .moved) _ = try arrange(a, f, scratch, false);
+    if (result == .moved) _ = try arrange(a, f, callees, scratch, false);
     return result != .same;
 }
 
 const Result = enum { same, moved, grouped };
 
-fn arrange(a: A, f: *F, scratch: A, move: bool) !Result {
+fn arrange(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A, move: bool) !Result {
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const s = arena.allocator();
     // What the values are is asked last, as it costs the most.
-    const r = try Reader.look(s, f, &.{}) orelse return .same;
+    const r = try Reader.look(s, f, callees) orelse return .same;
     const heads = try r.heads();
     var learned = false;
     var drafts: ArrayList(*Draft) = .empty;

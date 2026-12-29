@@ -516,7 +516,7 @@ pub const Private = struct {
                 switch (x.op) {
                     .load8, .load16, .load32, .load64, .load128 => continue,
                     .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
-                    .copy, .reinterpret, .add, .sub, .gep => {
+                    .copy, .reinterpret, .add, .sub, .gep, .phi => {
                         const next = Place.of(f, @intCast(i), true);
                         if (next.from == origin and
                             (from.op != .call_indirect or (next.known and next.at < ssa.smallest_page)))
@@ -1032,4 +1032,53 @@ test "Place.of recognizes scaled integer counter offsets and enclosing borrow sc
     // Inner borrow separated from `p_borrow` by `reinterpret -> add(8) -> reinterpret` must NOT inherit scope 1.
     const reint_acc = Access.init(&f, f_p_reint_inner, 0, 8);
     try t.expect(reint_acc.overlaps(q_acc, &f));
+}
+
+test "Private keeps single-root pointer-phi stack slots private and rejects mixed-root phis" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |mixed| {
+        var b = try ssa.SsaBuilder.init(a, "phi_private", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .ptr);
+
+        b.switchToBlock(entry);
+        const ext = try b.param(0);
+        const n = try b.param(1);
+        const slot = try b.stackAlloc(64, 8);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, slot);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const p = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        try b.store32(p, i, 0);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.writeVar(1, body, if (mixed) ext else try b.add(p, try b.constU64(4)));
+        try b.jump(head);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.load32(slot, 0));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        try ssa.validateFunc(a, &f, null);
+
+        var priv = try Private.init(a, &f, &.{});
+        defer priv.locals.deinit(a);
+        const slot_id: Id = @intCast(std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
+        try t.expectEqual(!mixed, priv.alone(&f, Access.init(&f, slot_id, 0, 4)));
+    }
 }

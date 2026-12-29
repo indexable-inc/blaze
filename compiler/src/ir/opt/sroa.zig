@@ -289,6 +289,19 @@ fn splitUniformVectorStores(a: Allocator, f: *Function, tracked: Bits, scratch: 
 
 pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var any = false;
+    // A second round promotes fields unblocked after Memory forwarding/DSE removes dead narrow stores.
+    for (0..2) |_| {
+        const res = try forwardSlotsRound(a, f, scratch, trace);
+        any = any or res.changed;
+        if (!res.retry) break;
+    }
+    return any;
+}
+
+const RoundResult = struct { changed: bool, retry: bool };
+
+fn forwardSlotsRound(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !RoundResult {
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
     const widened = runs(.halves) and try halves.widen(a, f, tracked, scratch);
@@ -314,7 +327,7 @@ pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Tra
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs)) |op, ptr| {
         if (op.accessWidth() != 0 and !op.isStore() and tracked.get(ptr)) break;
-    } else return Memory.sweep(f, tracked, null) or promoted;
+    } else return .{ .changed = Memory.sweep(f, tracked, null) or promoted, .retry = false };
     var memory = try Memory.init(scratch, f, tracked);
     defer memory.deinit();
     var bytes = try byteFacts(scratch, f);
@@ -345,12 +358,15 @@ pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Tra
             try plan.stage(i, .replace);
         }
     }
-    if (plan.edits.items.len == 0) return memory.discard() or promoted;
+    if (plan.edits.items.len == 0) {
+        const swept = memory.discard();
+        return .{ .changed = swept or promoted, .retry = swept };
+    }
     const prepared = try plan.prepare(a, f);
     defer prepared.deinit();
     _ = memory.discard();
     _ = prepared.apply();
-    return true;
+    return .{ .changed = true, .retry = true };
 }
 
 /// The eight bytes at `offset`, as their writers left them, or null when they are not one word of a value.
@@ -835,5 +851,82 @@ test "sroa splits uniform constant store128 fills on scalar stack slots and skip
         try t.expect(!try splitUniformVectorStores(a, &f, tracked, a));
         const want_stores: usize = if (case == .has_load128) 2 else 1;
         try t.expectEqual(want_stores, mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
+    }
+}
+
+test "sroa sweeps dead narrow stores and retries widening and mem2reg for vector accumulators" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "vec_acc_dead_narrow", &.{ .ptr, .u64 }, .f32);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const src = try b.param(0);
+    const n = try b.param(1);
+    const slot = try b.stackAlloc(32, 16);
+    const zero_v = try b.v128(.vsplat64, try b.constU64(0), NONE);
+    try b.store128(slot, zero_v, 0);
+    try b.store128(slot, zero_v, 16);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const p = try b.gep(src, i, 32);
+    const v0 = try b.v128(.vadd_f32x4, try b.load128(.u32x4, slot, 0), try b.load128(.u32x4, p, 0));
+    const v1 = try b.v128(.vadd_f32x4, try b.load128(.u32x4, slot, 16), try b.load128(.u32x4, p, 16));
+    try b.store128(slot, v0, 0);
+    try b.store128(slot, v1, 16);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    var sums: [4]Id = undefined;
+    for (0..4) |k| {
+        const lo = try b.reinterpret(try b.load32(slot, @intCast(k * 4)), .f32);
+        const hi = try b.reinterpret(try b.load32(slot, @intCast((k + 4) * 4)), .f32);
+        sums[k] = try b.fadd(lo, hi);
+        // Dead narrow stores left behind by an unrolled in-place tree reduction.
+        try b.store32(slot, sums[k], @intCast(k * 4));
+    }
+    try b.ret(try b.fadd(try b.fadd(sums[0], sums[1]), try b.fadd(sums[2], sums[3])));
+
+    const before = try m.addFunction(a, try b.finish());
+    var opt_f = try m.functions.items[before].clone(a);
+    try t.expect(try runSroa(a, &opt_f));
+    try ssa.validateFunc(a, &opt_f, null);
+    const ops = opt_f.insts.items(.op);
+    try t.expect(mem.findScalar(ssa.Op, ops, .store32) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .store128) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .load32) == null);
+    var vec_phis: usize = 0;
+    for (ops, opt_f.insts.items(.ty)) |op, ty| {
+        if (op == .phi and ty.isVector()) vec_phis += 1;
+    }
+    try t.expectEqual(@as(usize, 2), vec_phis);
+
+    const after = try m.addFunction(a, opt_f);
+    var run: ssa.Interp = .init(a, &m, .{});
+    const buf = try run.allocate(3 * 32, 16);
+    for (0..24) |idx| {
+        const val: u32 = @bitCast(@as(f32, @floatFromInt(idx + 1)) * 0.25);
+        try run.store(.{ .slot = buf }, @intCast(idx * 4), 4, .{ .word = val });
+    }
+    for ([_]u64{ 0, 1, 3 }) |cnt| {
+        const args = [_]ssa.Interp.Value{ .{ .slot = buf }, .{ .word = cnt } };
+        try t.expectEqual((try run.call(before, &args)).word, (try run.call(after, &args)).word);
     }
 }

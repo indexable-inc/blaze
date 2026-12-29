@@ -4474,31 +4474,34 @@ const Lower = struct {
         if (!c.strict) {
             const vector_homes = @import("vector_homes.zig");
             const x86_vecs = @import("x86_64/vector_registers.zig");
-            var fp_used: u16 = 0;
-            for (allocation.locs) |loc| {
-                if (floats.xmmHome(loc)) |r| fp_used |= @as(u16, 1) << r;
-            }
             const use_avx512_regs = c.cpu.avx and c.cpu.avx512f and c.cpu.avx512vl;
             const base_bank = if (use_avx512_regs)
                 (if (c.target() == .win64) x86_vecs.win64_avx512 else x86_vecs.sysv_avx512)
             else
                 (if (c.target() == .win64) x86_vecs.win64 else x86_vecs.sysv);
-            var avail_buf: [x86_vecs.order_avx512_sysv.len]u5 = undefined;
-            var avail_len: usize = 0;
-            for (base_bank.order) |r| {
-                if (r >= 16 or fp_used & (@as(u16, 1) << @intCast(r)) == 0) {
-                    avail_buf[avail_len] = r;
-                    avail_len += 1;
+            var occ_spans: std.ArrayList(vector_homes.Occupied.Live) = .empty;
+            var occ_insts: std.ArrayList(vector_homes.Occupied.Inst) = .empty;
+            const f_ops = c.f.insts.items(.op);
+            for (allocation.locs, 0..) |loc, i| {
+                const r = floats.xmmHome(loc) orelse continue;
+                const spans = allocation.alive.of(i);
+                if (spans.len != 0) try occ_spans.append(c.tmp, .{ .reg = r, .spans = spans });
+                if (f_ops[i] == .phi) {
+                    for (c.f.phiArgsOf(@intCast(i))) |inc| {
+                        assert(inc.block < c.f.blocks.items.len);
+                        const pred = c.f.blocks.items[inc.block];
+                        assert(pred.inst_end > pred.inst_start);
+                        try occ_insts.append(c.tmp, .{ .reg = r, .inst = pred.inst_end - 1 });
+                    }
                 }
             }
-            var vec_bank = base_bank;
-            vec_bank.order = avail_buf[0..avail_len];
-            const given = try vector_homes.registersFor(
-                vec_bank,
+            const given = try vector_homes.registersForWithOccupied(
+                base_bank,
                 c.tmp,
                 c.f,
                 allocation.use_count,
                 split.plan.often,
+                .{ .spans = occ_spans.items, .insts = occ_insts.items },
             );
             c.vec_regs = given.registers;
             if (given.registers.len != 0) try allocation.leaveOut(c.f, given.registers, 0);
@@ -11247,8 +11250,10 @@ test "x86 2-byte VEX compaction emits 0xC5 for compactable ops and 0xC4 only whe
         const sum_hi = try b.v128(.vadd_u32x4, a_hi, b_hi);
         const mul_lo = try b.v128(.vmul_u32x4, sum_lo, b_lo);
         const mul_hi = try b.v128(.vmul_u32x4, sum_hi, b_hi);
-        try b.store128(pa, mul_lo, 0);
-        try b.store128(pa, mul_hi, 16);
+        const out_lo = try b.v128(.vadd_u32x4, mul_lo, sum_lo);
+        const out_hi = try b.v128(.vadd_u32x4, mul_hi, sum_hi);
+        try b.store128(pa, out_lo, 0);
+        try b.store128(pa, out_hi, 16);
         // SIB scalar FP loads using high GPR args (r8/r9 on SysV/Win64) + 10 live scalar floats across ops.
         const off1 = try b.shl(idx1, try b.constU64(3));
         const off2 = try b.shl(idx2, try b.constU64(3));
@@ -11342,7 +11347,7 @@ test "x86 2-byte VEX compaction emits 0xC5 for compactable ops and 0xC4 only whe
                 for (0..8) |k| {
                     const ea: u32 = @intCast(k + 1);
                     const eb: u32 = @intCast((k + 1) * 10);
-                    try t.expectEqual((ea +% eb) *% eb, va[k]);
+                    try t.expectEqual((ea +% eb) *% eb +% (ea +% eb), va[k]);
                 }
                 const es0: f64 = 1.0 + 2.0;
                 const es1: f64 = 3.0 + 4.0;
