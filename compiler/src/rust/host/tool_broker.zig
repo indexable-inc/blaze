@@ -1360,6 +1360,25 @@ const Fixture = struct {
         return f.in(dir, try mem.concat(a, u8, &.{ "child-", case }));
     }
 
+    /// Starts the worker itself, with a script that waits for ever.
+    fn waiting(f: *Fixture, dir: S, limits: S) !process.Child {
+        const a = f.arena.allocator();
+        var clean = process.Environ.Map.init(a);
+        return process.spawn(testing.io, .{
+            .argv = &.{
+                f.runner.worker,
+                limits,
+                try join(a, &.{ f.root, "tool_fixture" }),
+                try join(a, &.{ f.root, "csrc" }),
+                dir,
+                "+exec",
+                "CASE=wait",
+                try mem.concat(a, u8, &.{ "OUT_DIR=", dir }),
+            },
+            .environ_map = &clean,
+        });
+    }
+
     fn script(f: *Fixture, case: S) !Ran {
         return f.in(try f.out(case), case);
     }
@@ -1483,20 +1502,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     const a = f.arena.allocator();
     const io = testing.io;
     const dir = try f.out("wait");
-    var clean = process.Environ.Map.init(a);
-    var worker = try process.spawn(io, .{
-        .argv = &.{
-            f.runner.worker,
-            try host.Limits.program.text(a, io),
-            try join(a, &.{ f.root, "tool_fixture" }),
-            try join(a, &.{ f.root, "csrc" }),
-            dir,
-            "+exec",
-            "CASE=wait",
-            try mem.concat(a, u8, &.{ "OUT_DIR=", dir }),
-        },
-        .environ_map = &clean,
-    });
+    var worker = try f.waiting(dir, try host.Limits.program.text(a, io));
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
         if (mem.endsWith(u8, text, "\n")) break try fmt.parseInt(posix.pid_t, text[0 .. text.len - 1], 10);
@@ -1511,23 +1517,9 @@ test "rust.host a script that holds more than it waited for ends once the machin
     var f: Fixture = undefined;
     try f.init("");
     defer f.arena.deinit();
-    const a = f.arena.allocator();
-    const dir = try f.out("hold");
-    var clean = process.Environ.Map.init(a);
-    var worker = try process.spawn(testing.io, .{
-        .argv = &.{
-            f.runner.worker,
-            // It waits for nothing, so every byte is more, and the machine keeps all of its own.
-            "120,67108864,180000000000,3600000000000,268435456,16,0,18446744073709551615",
-            try join(a, &.{ f.root, "tool_fixture" }),
-            try join(a, &.{ f.root, "csrc" }),
-            dir,
-            "+exec",
-            "CASE=wait",
-            try mem.concat(a, u8, &.{ "OUT_DIR=", dir }),
-        },
-        .environ_map = &clean,
-    });
+    // It waits for nothing, so every byte is more, and the machine keeps all of its own.
+    const limits = "120,67108864,180000000000,3600000000000,268435456,16,0,18446744073709551615";
+    var worker = try f.waiting(try f.out("hold"), limits);
     try testing.expectEqual(process.Child.Term{ .exited = 75 }, try worker.wait(testing.io));
 }
 

@@ -766,8 +766,8 @@ fn room(l: Limits) !void {
     return error.HostBusy;
 }
 
-/// How a run ends that holds this much, if it does. Past what it waited for, only a machine with more to give lets it go
-/// on.
+/// How a run ends that holds this much, if it does. Past what it waited for, only a machine with more to give lets it
+/// go on. Up to that `ready_bytes` does not count.
 fn memoryEnd(l: Limits, held_bytes: u64, ready_bytes: u64) ?Status {
     assert(l.awaited_bytes <= l.memory);
     if (held_bytes > l.memory) return .memory;
@@ -794,7 +794,7 @@ test "rust.host a run keeps the memory that it waited for, and more while the ma
         .{ .held_bytes = 21, .ready_bytes = 1, .end = .memory },
         .{ .held_bytes = 21, .ready_bytes = 0, .end = .memory },
     }) |case| {
-        try std.testing.expectEqual(case.end, memoryEnd(limits, case.held_bytes, case.ready_bytes));
+        try testing.expectEqual(case.end, memoryEnd(limits, case.held_bytes, case.ready_bytes));
     }
 }
 
@@ -916,7 +916,9 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         const sum = try s.tree.?.look();
         if (sum.count > l.processes) return .processes;
         const held_bytes = sum.bytes -| sum.count * job.copied;
-        if (memoryEnd(l, held_bytes, try readyBytes(l.spare_bytes))) |status| return status;
+        // Up to what it waited for, it goes on however little the machine has left.
+        const ready_bytes = if (held_bytes > l.awaited_bytes) try readyBytes(l.spare_bytes) else 0;
+        if (memoryEnd(l, held_bytes, ready_bytes)) |status| return status;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);

@@ -135,7 +135,8 @@ pub const Limits = struct {
         return @min(l.memory, awaited_bytes_max);
     }
 
-    fn spareOf(all_bytes: u64) u64 {
+    /// Bytes that a machine with this much memory keeps for other programs.
+    fn spareBytes(all_bytes: u64) u64 {
         return @min(spare_bytes_max, all_bytes / 4);
     }
 
@@ -155,7 +156,7 @@ pub const Limits = struct {
             l.memory,
             l.processes,
             l.awaitedBytes(),
-            spareOf(all_bytes),
+            spareBytes(all_bytes),
         });
     }
 
@@ -717,7 +718,7 @@ test "rust.host a machine with little memory keeps less of it for other programs
         .{ .limits = .tool, .all_bytes = 4 * gb, .needed_bytes = 3 * gb },
         .{ .limits = .program, .all_bytes = 4 * gb, .needed_bytes = 5 * gb / 4 },
     }) |case| {
-        const needed_bytes = case.limits.awaitedBytes() + Limits.spareOf(case.all_bytes);
+        const needed_bytes = case.limits.awaitedBytes() + Limits.spareBytes(case.all_bytes);
         try std.testing.expectEqual(case.needed_bytes, needed_bytes);
     }
 }

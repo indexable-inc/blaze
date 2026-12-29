@@ -54,6 +54,7 @@ fn memoryInfo(io: Io, name: []const u8) !?u64 {
 
 /// Bytes that the system can give to programs without taking them from others. Half of all where it does not say.
 pub fn available(io: Io) !u64 {
+    if (try memoryInfo(io, "MemAvailable:")) |free_bytes| return free_bytes;
     const all = try memory(io);
     switch (@import("builtin").os.tag) {
         .macos => {
@@ -65,9 +66,6 @@ pub fn available(io: Io) !u64 {
             {
                 return all / 100 * @as(u64, @intCast(percent));
             }
-        },
-        .linux => {
-            if (try memoryInfo(io, "MemAvailable:")) |free_bytes| return free_bytes;
         },
         else => {},
     }
