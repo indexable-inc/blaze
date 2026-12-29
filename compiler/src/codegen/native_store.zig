@@ -11,9 +11,18 @@ const S = []const u8;
 const Io = std.Io;
 
 const pack = @import("pack.zig");
+const opt = @import("../ir/opt.zig");
+const work_pool = @import("../fast/work_pool.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
 pub const TestFiles = pack.Files;
+
+/// Bit flags mixed into per-function native cache keys.
+pub const KeyFlags = struct {
+    pub const split_cold: u8 = 1 << 0;
+    pub const allow_nonleaf_r15: u8 = 1 << 1;
+    pub const build_local_opt: u8 = 1 << 2;
+};
 
 // The rest of Frame.saved is undefined.
 pub const Frame = struct {
@@ -74,6 +83,7 @@ pub const Inventory = struct {
 
 pub const Store = struct {
     inventory: ?*Inventory = null,
+    extern_syms: []const S = &.{},
     pack: pack.Store,
 
     pub fn open(
@@ -85,7 +95,13 @@ pub const Store = struct {
         cpu: @import("../cpu_features.zig").CpuFeatures,
         m: *const ssa.Module,
     ) !Store {
-        return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, .native) };
+        const lease = if (m.functions.items.len >= 16) work_pool.acquireSharedPool() catch null else null;
+        defer if (lease) |owned| owned.release();
+        const team = if (lease) |owned| owned.pool else null;
+        return .{
+            .extern_syms = m.extern_syms.items,
+            .pack = try .openPackWithTeam(a, io, home, options, @tagName(target), cpu, m, .native, team),
+        };
     }
 
     /// Once per group of functions with final masks. Install verified
@@ -128,21 +144,34 @@ pub const Store = struct {
         f: *const ssa.Function,
         masks: ?[]const u32,
         fp_masks: ?[]const u16,
-        flags: u8,
+        key_flags: u8,
     ) ?pack.Key {
         if (f.machine != null) return null;
         var h = KeyHash.init(.{});
         var body = f.*;
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
         ssa.digest.nativeBody(&h, body);
-        if (flags != 0) add(&h, flags);
-        if (masks) |table| {
-            if (fp_masks) |fp_table| std.debug.assert(fp_table.len == table.len);
-            for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
+        if (key_flags != 0) add(&h, key_flags);
+        const track_extern_lib = (key_flags & KeyFlags.build_local_opt) != 0 and s.extern_syms.len != 0;
+        if (masks != null or track_extern_lib) {
+            if (masks) |table| if (fp_masks) |fp_table| std.debug.assert(fp_table.len == table.len);
+            const ops = f.insts.items(.op);
+            const lhss = f.insts.items(.lhs);
+            const auxs = f.insts.items(.aux);
+            for (ops, lhss, auxs) |op, lhs, id| {
                 if (op == .call) {
-                    if (id >= table.len) return null;
-                    add(&h, table[id]);
-                    if (fp_masks) |fp_table| add(&h, fp_table[id]);
+                    if (masks) |table| {
+                        if (id >= table.len) return null;
+                        add(&h, table[id]);
+                        if (fp_masks) |fp_table| add(&h, fp_table[id]);
+                    }
+                } else if (track_extern_lib and op == .extern_addr) {
+                    // Deferred stack coloring classifies known C-library calls by extern symbol name.
+                    const lib: ?opt.Library = if (lhs < s.extern_syms.len)
+                        std.meta.stringToEnum(opt.Library, s.extern_syms[lhs])
+                    else
+                        null;
+                    add(&h, lib);
                 }
             }
         }

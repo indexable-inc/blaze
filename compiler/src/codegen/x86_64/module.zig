@@ -230,6 +230,13 @@ const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
 pub const CompileOpts = struct {
     split_cold: bool = false,
     allow_nonleaf_r15: bool = false,
+    build_local_opt: bool = false,
+    module: ?*const ssa.Module = null,
+};
+
+pub const BuildOptions = struct {
+    order_functions: bool = false,
+    build_local_opt: bool = false,
 };
 
 const CompileFn = *const fn (
@@ -249,6 +256,7 @@ const Batch = struct {
     cpu: CpuFeatures,
     split_cold: bool,
     allow_nonleaf_r15: bool,
+    build_local_opt: bool,
     full_abi: u32,
     full_fp_abi: u16,
     masks: ?[]const u32,
@@ -287,8 +295,9 @@ const Batch = struct {
             return;
         }
         if (self.store) |store| {
-            const flags: u8 = @as(u8, @intFromBool(self.split_cold)) |
-                (@as(u8, @intFromBool(self.allow_nonleaf_r15)) << 1);
+            const flags: u8 = (if (self.split_cold) saved.KeyFlags.split_cold else 0) |
+                (if (self.allow_nonleaf_r15) saved.KeyFlags.allow_nonleaf_r15 else 0) |
+                (if (self.build_local_opt) saved.KeyFlags.build_local_opt else 0);
             const found = store.takeWithFlags(a, i, f, self.masks, self.fp_masks, flags, result) catch |err| {
                 result.frame = err;
                 return;
@@ -305,6 +314,8 @@ const Batch = struct {
             .{
                 .split_cold = self.split_cold,
                 .allow_nonleaf_r15 = self.allow_nonleaf_r15,
+                .build_local_opt = self.build_local_opt,
+                .module = self.module,
             },
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
@@ -458,7 +469,7 @@ pub fn compile(
     lower: CompileFn,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
-    return compileImpl(true, a, m, mode, cpu, lower, store, false);
+    return compileImpl(true, a, m, mode, cpu, lower, store, .{});
 }
 
 pub fn compileWithLayout(
@@ -470,7 +481,19 @@ pub fn compileWithLayout(
     store: ?*saved.Store,
     order_functions: bool,
 ) CodegenError!CompiledModule {
-    return compileImpl(true, a, m, mode, cpu, lower, store, order_functions);
+    return compileImpl(true, a, m, mode, cpu, lower, store, .{ .order_functions = order_functions });
+}
+
+pub fn compileWithOptions(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    cpu: CpuFeatures,
+    lower: CompileFn,
+    store: ?*saved.Store,
+    options: BuildOptions,
+) CodegenError!CompiledModule {
+    return compileImpl(true, a, m, mode, cpu, lower, store, options);
 }
 
 pub fn compileFullAbi(
@@ -479,7 +502,7 @@ pub fn compileFullAbi(
     mode: CodegenMode,
     lower: CompileFn,
 ) CodegenError!CompiledModule {
-    return compileImpl(false, a, m, mode, .{}, lower, null, false);
+    return compileImpl(false, a, m, mode, .{}, lower, null, .{});
 }
 
 fn compileImpl(
@@ -490,8 +513,10 @@ fn compileImpl(
     cpu: CpuFeatures,
     lower: CompileFn,
     store: ?*saved.Store,
-    order_functions: bool,
+    options: BuildOptions,
 ) CodegenError!CompiledModule {
+    const order_functions = options.order_functions;
+    const build_local_opt = options.build_local_opt and !mode.isSfi();
     var out: CompiledModule = .{};
     errdefer out.deinit(a);
     out.owned_globals = try a.dupe(u8, m.globals.items);
@@ -545,6 +570,7 @@ fn compileImpl(
         .cpu = cpu,
         .split_cold = split_cold,
         .allow_nonleaf_r15 = allow_nonleaf_r15,
+        .build_local_opt = build_local_opt,
         .full_abi = full_abi,
         .full_fp_abi = full_fp_abi,
         .masks = masks,

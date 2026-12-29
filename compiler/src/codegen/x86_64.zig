@@ -23,6 +23,7 @@ const assert = std.debug.assert;
 const heap = std.heap;
 const lang = std.lang;
 const fmt = std.fmt;
+const native_store = @import("native_store.zig");
 
 /// The system the code is for: what C means there, and how its stack grows. A function or a call can
 /// name another convention.
@@ -4286,13 +4287,54 @@ fn compileFunction(
     else
         (if (fn_target == .win64) x86_vecs.win64 else x86_vecs.sysv);
     var ref_sites = common.RefSites.init(f);
-    var loops = if (!mode.isSfi()) try opt.lowerLoops(tmp, f) else null;
+    var mapped: ?ssa.Function = null;
+    if (!mode.isSfi() and opts.build_local_opt and opt.mayMap(f) and opt.canDeferMap(f)) {
+        if (ref_sites.has_refs) {
+            const tagged = try ref_sites.tag(tmp, f);
+            mapped = opt.mapFunc(tmp, tmp, &tagged) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SilentChange,
+                error.BrokenFunction,
+                error.No,
+                error.InvalidRewrite,
+                => return error.WrongAllocation,
+            };
+            if (mapped != null) try ref_sites.extract(tmp, &mapped.?);
+        } else {
+            mapped = opt.mapFunc(tmp, tmp, f) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SilentChange,
+                error.BrokenFunction,
+                error.No,
+                error.InvalidRewrite,
+                => return error.WrongAllocation,
+            };
+        }
+        if (mapped) |*m_fn| if (trace) |t| try t.record(m_fn, "vector");
+    }
+    const f_mapped = if (mapped) |*m_fn| m_fn else f;
+    var colored: ?ssa.Function = null;
+    if (!mode.isSfi() and
+        opts.build_local_opt and
+        opt.passes.runs(.stack_coloring) and
+        opt.stackColoringHasCandidates(f_mapped))
+    {
+        const seq = try ref_sites.snapshot(tmp, f_mapped);
+        var copy = try f_mapped.clone(tmp);
+        if (try opt.stackColoringFunc(tmp, &copy, opts.module, &.{}, tmp)) {
+            try ref_sites.restoreOrder(tmp, seq, &copy);
+            if (trace) |t| try t.record(&copy, "stack_coloring");
+            colored = copy;
+        }
+    }
+    const f_ready = if (colored) |*c_fn| c_fn else f_mapped;
+    var loops = if (!mode.isSfi()) try opt.lowerLoops(tmp, f_ready) else null;
     if (loops != null and ref_sites.has_refs) {
-        const tagged = try ref_sites.tag(tmp, f);
+        const tagged = try ref_sites.tag(tmp, f_ready);
         loops = (try opt.lowerLoops(tmp, &tagged)).?;
         try ref_sites.extract(tmp, &loops.?);
     }
-    const looped = if (loops) |*l| l else f;
+    const looped = if (loops) |*l| l else f_ready;
     var masked = if (!mode.isSfi()) try @import("x86_64/vec_masks.zig").lower(tmp, looped) else null;
     const pre_homes = if (masked) |*m| m else looped;
     var homes = if (!mode.isSfi() and cpu.avx and cpu.avx2)
@@ -4385,7 +4427,7 @@ pub fn compileStored(
     m: *const ssa.Module,
     mode: CodegenMode,
     cpu: CpuFeatures,
-    store: ?*@import("native_store.zig").Store,
+    store: ?*native_store.Store,
 ) CodegenError!CompiledModule {
     return compileStoredWithLayout(a, m, mode, cpu, store, false);
 }
@@ -4395,11 +4437,22 @@ pub fn compileStoredWithLayout(
     m: *const ssa.Module,
     mode: CodegenMode,
     cpu: CpuFeatures,
-    store: ?*@import("native_store.zig").Store,
+    store: ?*native_store.Store,
     order_functions: bool,
 ) CodegenError!CompiledModule {
+    return compileStoredWithOptions(a, m, mode, cpu, store, .{ .order_functions = order_functions });
+}
+
+pub fn compileStoredWithOptions(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    cpu: CpuFeatures,
+    store: ?*native_store.Store,
+    options: image.BuildOptions,
+) CodegenError!CompiledModule {
     try regalloc_check.signatures(m);
-    return image.compileWithLayout(a, m, mode, cpu, compileFunction, store, order_functions);
+    return image.compileWithOptions(a, m, mode, cpu, compileFunction, store, options);
 }
 
 const common = @import("common.zig");
@@ -10858,7 +10911,7 @@ test "x86 forwards cold-callee masks to vector_homes and preserves call-site ide
     // 2. Native-store call-site rebinding after CFG rewrites (loop rotation + joined branches) and callee renumbering.
     // Disable `.sets` so `joined_branches.lower(..., .collapsed_only)` (not `sets.ranges`) performs the range collapse
     // and exercises its tagged `ref_sites` rerun.
-    const saved = @import("native_store.zig");
+    const saved = native_store;
     const passes = @import("../ir/passes.zig");
     const prev_left_out = passes.left_out;
     defer passes.left_out = prev_left_out;
