@@ -2202,3 +2202,400 @@ test "trailing_zeros sentinel elides when nonzero and below sentinel, and stays 
         }
     }
 }
+
+test "coupled IV monotonicity kills underflow check only when non-wrapping is proved" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { symbolic_cap, range_half, unchecked_wrap, wrapping_sub };
+    for ([_]Mode{ .symbolic_cap, .range_half, .unchecked_wrap, .wrapping_sub }) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "coupled_mono", &.{ .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const ok_blk = try b.createBlock();
+        const panic = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const cap0 = try b.param(0);
+        const raw_len0 = try b.param(1);
+        const raw_n = try b.param(2);
+        const off = try b.param(3);
+        const half_max = try b.constU64(math.maxInt(i64));
+        const len0 = if (mode == .range_half) try b.bitAnd(raw_len0, half_max) else raw_len0;
+        const n = if (mode == .range_half) try b.bitAnd(raw_n, half_max) else raw_n;
+        const off_ok = try b.cmp(.cmp_ule, off, len0);
+        const guard_cond = switch (mode) {
+            .symbolic_cap => blk: {
+                const rem = try b.sub(cap0, len0);
+                const no_uf = try b.cmp(.cmp_ule, len0, cap0);
+                const room = try b.cmp(.cmp_ule, n, rem);
+                break :blk try b.bitAnd(off_ok, try b.bitAnd(no_uf, room));
+            },
+            .wrapping_sub => blk: {
+                const rem = try b.sub(cap0, len0);
+                break :blk try b.bitAnd(off_ok, try b.cmp(.cmp_ule, n, rem));
+            },
+            .range_half, .unchecked_wrap => off_ok,
+        };
+        try b.branch(guard_cond, pre, exit);
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, try b.constU64(0));
+        try b.writeVar(1, pre, len0);
+        try b.writeVar(2, pre, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const len = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const underflow = try b.cmp(.cmp_ult, len, off);
+        try b.branch(underflow, panic, ok_blk);
+        b.switchToBlock(ok_blk);
+        const idx = try b.sub(len, off);
+        try b.writeVar(2, ok_blk, try b.add(acc, idx));
+        try b.writeVar(1, ok_blk, try b.add(len, try b.constU64(1)));
+        try b.writeVar(0, ok_blk, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(panic);
+        try b.ret(try b.constU64(0xbad));
+        b.switchToBlock(exit);
+        try b.ret(try b.constU64(1));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try flow.run(a, f, a, false);
+        try ssa.validateFunc(a, f, null);
+
+        var has_bad = false;
+        for (f.insts.items(.op), 0..) |op, idx_i| {
+            if (op == .const_u64 and f.constValueAt(idx_i) == 0xbad) has_bad = true;
+        }
+        const expect_eliminated = mode == .symbolic_cap or mode == .range_half;
+        try t.expectEqual(!expect_eliminated, has_bad);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        const vectors = [_][4]u64{
+            .{ 16, 4, 0, 4 },
+            .{ 16, 4, 12, 4 },
+            .{ math.maxInt(u64), math.maxInt(u64) - 4, 4, 3 },
+            .{ math.maxInt(u64), math.maxInt(u64) - 1, 3, 2 },
+            .{ 2, math.maxInt(u64) - 1, 3, 2 },
+            .{ 5, 10, 4, 4 },
+        };
+        for (vectors) |v| {
+            const want = try (try vm.call(
+                orig_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] }, .{ .word = v[3] } },
+            )).bits();
+            const got = try (try vm.call(
+                opt_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] }, .{ .word = v[3] } },
+            )).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "conditional-invariant phi induction eliminates guarded cold path and rejects unsound variants" {
+    const t = testing;
+    const a = t.allocator;
+    const Case = enum {
+        sub_room,
+        checked_add_room,
+        zero_entry_room,
+        cold_mutates_len,
+        filtered_step,
+        neg_off_by_one,
+        neg_len_gt_cap,
+        neg_step_two,
+        neg_inc_before_guard,
+        neg_second_unguarded_mut,
+    };
+    const all_cases = [_]Case{
+        .sub_room,
+        .checked_add_room,
+        .zero_entry_room,
+        .cold_mutates_len,
+        .filtered_step,
+        .neg_off_by_one,
+        .neg_len_gt_cap,
+        .neg_step_two,
+        .neg_inc_before_guard,
+        .neg_second_unguarded_mut,
+    };
+    for (all_cases) |case| {
+        var b = try ssa.SsaBuilder.init(a, "cond_invar", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const push_blk = try b.createBlock();
+        const cold = try b.createBlock();
+        const after_grow = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        const early_ret = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const cap0 = try b.param(0);
+        const raw_len0 = try b.param(1);
+        const n = try b.param(2);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const len0 = if (case == .zero_entry_room) zero else raw_len0;
+        const enter_cond = switch (case) {
+            .checked_add_room => blk: {
+                const end_len = try b.add(len0, n);
+                const ovf = try b.addsC(len0, n);
+                const no_ovf = try b.cmp(.cmp_eq, ovf, zero);
+                const fits = try b.cmp(.cmp_ule, end_len, cap0);
+                break :blk try b.bitAnd(no_ovf, fits);
+            },
+            .zero_entry_room => try b.cmp(.cmp_ule, n, cap0),
+            .neg_off_by_one => blk: {
+                const n_pos = try b.cmp(.cmp_ne, n, zero);
+                const n_minus_1 = try b.sub(n, one);
+                const rem = try b.sub(cap0, len0);
+                const no_uf = try b.cmp(.cmp_ule, len0, cap0);
+                const room = try b.cmp(.cmp_ule, n_minus_1, rem);
+                break :blk try b.bitAnd(n_pos, try b.bitAnd(no_uf, room));
+            },
+            .neg_len_gt_cap => blk: {
+                const rem = try b.sub(cap0, len0);
+                break :blk try b.cmp(.cmp_ule, n, rem);
+            },
+            else => blk: {
+                const rem = try b.sub(cap0, len0);
+                const no_uf = try b.cmp(.cmp_ule, len0, cap0);
+                const room = try b.cmp(.cmp_ule, n, rem);
+                break :blk try b.bitAnd(no_uf, room);
+            },
+        };
+        try b.branch(enter_cond, pre, early_ret);
+
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, zero); // i
+        try b.writeVar(1, pre, len0); // len
+        try b.writeVar(2, pre, cap0); // cap
+        try b.writeVar(3, pre, zero); // grew_flag
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const len = try b.readVar(1, head);
+        const cap = try b.readVar(2, head);
+        const grew = try b.readVar(3, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+        b.switchToBlock(body);
+        if (case == .filtered_step) {
+            const take = try b.cmp(.cmp_ne, try b.bitAnd(i, one), zero);
+            try b.writeVar(1, body, len);
+            try b.writeVar(2, body, cap);
+            try b.writeVar(3, body, grew);
+            try b.branch(take, push_blk, latch);
+        } else if (case == .neg_second_unguarded_mut) {
+            const odd = try b.cmp(.cmp_ne, try b.bitAnd(i, one), zero);
+            try b.writeVar(1, body, try b.add(len, one));
+            try b.writeVar(2, body, try b.sub(cap, one)); // unguarded mutation of cap on skip edge
+            try b.writeVar(3, body, grew);
+            try b.branch(odd, push_blk, latch);
+        } else {
+            try b.jump(push_blk);
+        }
+
+        b.switchToBlock(push_blk);
+        const checked_len = if (case == .neg_inc_before_guard) try b.add(len, one) else len;
+        const need_grow = switch (case) {
+            .checked_add_room => try b.cmp(.cmp_ule, cap, checked_len),
+            .zero_entry_room => try b.cmp(.cmp_eq, try b.sub(cap, checked_len), zero),
+            else => try b.cmp(.cmp_eq, checked_len, cap),
+        };
+        try b.writeVar(1, push_blk, checked_len);
+        try b.writeVar(2, push_blk, cap);
+        try b.writeVar(3, push_blk, grew);
+        try b.branch(need_grow, cold, after_grow);
+
+        b.switchToBlock(cold);
+        try b.writeVar(2, cold, try b.add(cap, try b.constU64(8)));
+        try b.writeVar(3, cold, try b.constU64(0xdead));
+        if (case == .cold_mutates_len) {
+            try b.writeVar(1, cold, try b.add(checked_len, try b.constU64(3)));
+        } else {
+            try b.writeVar(1, cold, checked_len);
+        }
+        try b.jump(after_grow);
+
+        b.switchToBlock(after_grow);
+        try b.sealBlock(after_grow);
+        const cur_len = try b.readVar(1, after_grow);
+        const cur_cap = try b.readVar(2, after_grow);
+        const cur_grew = try b.readVar(3, after_grow);
+        const next_len = switch (case) {
+            .neg_step_two => try b.add(cur_len, try b.constU64(2)),
+            .neg_inc_before_guard => cur_len,
+            else => try b.add(cur_len, one),
+        };
+        try b.writeVar(1, after_grow, next_len);
+        try b.writeVar(2, after_grow, cur_cap);
+        try b.writeVar(3, after_grow, cur_grew);
+        try b.jump(latch);
+
+        b.switchToBlock(latch);
+        try b.sealBlock(latch);
+        const l_len = try b.readVar(1, latch);
+        const l_cap = try b.readVar(2, latch);
+        const l_grew = try b.readVar(3, latch);
+        try b.writeVar(0, latch, try b.add(i, one));
+        try b.writeVar(1, latch, l_len);
+        try b.writeVar(2, latch, l_cap);
+        try b.writeVar(3, latch, l_grew);
+        try b.jump(head);
+        try b.sealBlock(head);
+
+        // Return `(grew_flag << 1) | (len == cap0)` to verify both dead cold-path removal and
+        // sound post-loop boundary preservation (`len == cap0` must NOT fold to 0 at exit!).
+        b.switchToBlock(exit);
+        const at_cap = try b.cmp(.cmp_eq, len, cap0);
+        try b.ret(try b.bitOr(try b.shl(grew, one), at_cap));
+
+        b.switchToBlock(early_ret);
+        try b.ret(try b.constU64(0xff));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        var has_dead_marker = false;
+        for (f.insts.items(.op), 0..) |op, idx_i| {
+            if (op == .const_u64 and f.constValueAt(idx_i) == 0xdead) has_dead_marker = true;
+        }
+        const expect_eliminated = switch (case) {
+            .sub_room, .checked_add_room, .zero_entry_room, .cold_mutates_len, .filtered_step => true,
+            .neg_off_by_one, .neg_len_gt_cap, .neg_step_two, .neg_inc_before_guard, .neg_second_unguarded_mut => false,
+        };
+        try t.expectEqual(!expect_eliminated, has_dead_marker);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        const vectors = [_][3]u64{
+            .{ 10, 4, 0 },
+            .{ 10, 4, 6 }, // exact boundary: len0 + n == cap0
+            .{ 10, 4, 5 }, // strict slack: len0 + n < cap0
+            .{ 10, 4, 7 }, // off-by-1: triggers grow on last iteration
+            .{ 10, 10, 0 }, // zero-trip at cap
+            .{ 10, 10, 1 },
+            .{ 2, 5, 4 }, // len0 > cap0 wrapping sub
+            .{ math.maxInt(u64), math.maxInt(u64) - 4, 4 },
+        };
+        for (vectors) |v| {
+            const want = try (try vm.call(
+                orig_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } },
+            )).bits();
+            const got = try (try vm.call(opt_id, &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } })).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}
+
+test "latch-tested conditional-invariant phi requires nonzero trip proof" {
+    const t = testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |guard_nonzero| {
+        var b = try ssa.SsaBuilder.init(a, "latch_cond_invar", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const cold = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        const early_ret = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const cap0 = try b.param(0);
+        const len0 = try b.param(1);
+        const n = try b.param(2);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const rem = try b.sub(cap0, len0);
+        var ok = try b.bitAnd(try b.cmp(.cmp_ule, len0, cap0), try b.cmp(.cmp_ule, n, rem));
+        if (guard_nonzero) ok = try b.bitAnd(ok, try b.cmp(.cmp_ult, zero, n));
+        try b.branch(ok, pre, early_ret);
+
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, zero);
+        try b.writeVar(1, pre, len0);
+        try b.writeVar(2, pre, cap0);
+        try b.writeVar(3, pre, zero);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const len = try b.readVar(1, head);
+        const cap = try b.readVar(2, head);
+        const grew = try b.readVar(3, head);
+        try b.writeVar(2, head, cap);
+        try b.writeVar(3, head, grew);
+        try b.branch(try b.cmp(.cmp_eq, len, cap), cold, latch);
+
+        b.switchToBlock(cold);
+        try b.writeVar(2, cold, try b.add(cap, try b.constU64(8)));
+        try b.writeVar(3, cold, try b.constU64(0xdead));
+        try b.jump(latch);
+
+        b.switchToBlock(latch);
+        try b.sealBlock(latch);
+        const cur_cap = try b.readVar(2, latch);
+        const cur_grew = try b.readVar(3, latch);
+        const next_i = try b.add(i, one);
+        const next_len = try b.add(len, one);
+        try b.writeVar(0, latch, next_i);
+        try b.writeVar(1, latch, next_len);
+        try b.writeVar(2, latch, cur_cap);
+        try b.writeVar(3, latch, cur_grew);
+        try b.branch(try b.cmp(.cmp_ult, next_i, n), head, exit);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.ret(cur_grew);
+        b.switchToBlock(early_ret);
+        try b.ret(try b.constU64(0xff));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+
+        var has_dead_marker = false;
+        for (f.insts.items(.op), 0..) |op, idx_i| {
+            if (op == .const_u64 and f.constValueAt(idx_i) == 0xdead) has_dead_marker = true;
+        }
+        try t.expectEqual(!guard_nonzero, has_dead_marker);
+
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_][3]u64{ .{ 10, 10, 0 }, .{ 10, 4, 6 }, .{ 10, 4, 1 }, .{ 10, 4, 0 } }) |v| {
+            const want = try (try vm.call(
+                orig_id,
+                &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } },
+            )).bits();
+            const got = try (try vm.call(opt_id, &.{ .{ .word = v[0] }, .{ .word = v[1] }, .{ .word = v[2] } })).bits();
+            try t.expectEqual(want, got);
+        }
+    }
+}

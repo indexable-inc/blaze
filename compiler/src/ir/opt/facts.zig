@@ -483,12 +483,21 @@ pub fn settle(s: *Store, id: Id, r: Range, because: Because) !void {
 }
 
 pub fn precede(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
-    return s.order(x, y, gap, false, because);
+    return s.orderAt(x, y, gap, false, s.block, because);
+}
+
+pub fn precedeAt(s: *Store, x: Id, y: Id, gap: i128, at: Block, because: Because) !void {
+    assert(s.tree.dominates(s.block, at));
+    return s.orderAt(x, y, gap, false, at, because);
 }
 
 fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !void {
+    return s.orderAt(x, y, gap, signed, s.block, because);
+}
+
+fn orderAt(s: *Store, x: Id, y: Id, gap: i128, signed: bool, at: Block, because: Because) !void {
     if (x == y or !s.word(x) or !s.word(y)) return;
-    const place = if (s.supposing) null else s.block;
+    const place = if (s.supposing) null else at;
     try s.orders.append(s.a, .{
         .a = x,
         .b = y,
@@ -1619,7 +1628,7 @@ fn fits(s: *const Store, id: Id, v: ssa.Inst, at: ?Block) bool {
 }
 
 /// The greatest that `id` can be at the end of `at` or where the pass stands, also by what it is known to be below.
-fn most(s: *const Store, id: Id, at: ?Block) u64 {
+pub fn most(s: *const Store, id: Id, at: ?Block) u64 {
     var fuel: u8 = 24;
     return s.mostDepth(id, at, 3, &fuel);
 }
@@ -1674,7 +1683,7 @@ fn ordered(s: *const Store, x: Id, y: Id, gap: i128, signed: bool, at: ?Block) b
 }
 
 /// Whether the order was learned on every way to the end of `at`, or to where the pass stands.
-fn holds(s: *const Store, o: Order, at: ?Block) bool {
+pub fn holds(s: *const Store, o: Order, at: ?Block) bool {
     const block = o.block orelse return at == null;
     return s.tree.dominates(block, at orelse s.block);
 }
@@ -1777,7 +1786,10 @@ pub fn transfer(s: *const Store, id: Id) Range {
         }
     }
     if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
-    if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+    if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) {
+        r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+        if (s.bounded(x.rhs, x.lhs, -1)) r.umin = @max(r.umin, 1);
+    }
     // For any power-of-two mask M = 2^k - 1, `((p +% M) & ~M) -% p == (-%p) & M <= M` for all 64-bit `p`.
     if (x.op == .sub and (x.ty == .u64 or x.ty == .ptr)) {
         if (alignSlackMask(s, x.lhs, x.rhs)) |mask| r.umax = @min(r.umax, mask);
@@ -1983,7 +1995,7 @@ fn edge(s: *const Store, from: Block, to: Block) ?struct { a: Id, b: Id, gap: i1
 }
 
 /// The word that a copy is.
-fn plain(s: *const Store, id: Id) Id {
+pub fn plain(s: *const Store, id: Id) Id {
     var at = id;
     for (0..8) |_| {
         if (!s.word(at) or s.f.insts.items(.op)[at] != .copy) return at;
