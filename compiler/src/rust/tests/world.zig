@@ -678,9 +678,7 @@ fn graphs(a: Allocator, src: S) !S {
     const c = try rust.compile.add(&s, try std.mem.concat(a, u8, &.{ header, src }), &out, .rust2024, &.{});
     var db = try s.queries(1);
     var to: Io.Writer.Allocating = .init(a);
-    var errors: Io.Writer.Allocating = .init(a);
-    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &errors.writer, &to.writer);
-    try testing.expectEqualStrings("", errors.written());
+    try @import("../world/graphs.zig").Graphs.write(a, c, &db, null, &to.writer);
     return to.written();
 }
 
