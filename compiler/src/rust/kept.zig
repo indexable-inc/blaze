@@ -11,7 +11,6 @@ const reads = @import("types/reads.zig");
 const reuse = @import("reuse.zig");
 const record = @import("mono/record.zig");
 const defs = @import("names/defs.zig");
-const Printed = @import("names/crate.zig").Printed;
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
 const LockedAllocator = @import("../fast/sync.zig").LockedAllocator;
@@ -541,12 +540,7 @@ pub const Kept = struct {
         add(&h, .{ f.names, positions });
         for (k.db.crates.unkept[f.crates..]) |c| {
             add(&h, c.sources().len);
-            for (c.sources(), 0..) |src, i| {
-                const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
-                add(&h, i);
-                Printed.hash(c.options.printed, text.file, &h);
-                if (positions) if (src.tokens.starts) |starts| text.hashPlaces(starts, &h);
-            }
+            c.hashFiles(positions, &h);
         }
         return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
     }
@@ -754,21 +748,3 @@ pub const Kept = struct {
         }
     }
 };
-
-test "rust.reuse kept layout path hashing strips worktree prefix and preserves relative identity" {
-    const t = std.testing;
-    const hash = struct {
-        fn run(printed: ?Printed, file: S) [32]u8 {
-            var h = crypto.hash.sha2.Sha256.init(.{});
-            Printed.hash(printed, file, &h);
-            return h.finalResult();
-        }
-    }.run;
-    const wt_a = hash(.{ .dir = "/tmp/wt-a", .as = "" }, "/tmp/wt-a/src/lib.rs");
-    const wt_b = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/lib.rs");
-    const other_file = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/main.rs");
-    const prefixed = hash(.{ .dir = "/lib", .as = "/rustc/abc/library" }, "/lib/src/lib.rs");
-    try t.expectEqual(wt_a, wt_b);
-    try t.expect(!mem.eql(u8, &wt_a, &other_file));
-    try t.expect(!mem.eql(u8, &wt_a, &prefixed));
-}

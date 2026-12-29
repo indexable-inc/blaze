@@ -57,7 +57,8 @@ pub const Printed = struct {
         return mem.concat(a, u8, &.{ p.as, "/", rest });
     }
 
-    /// Hashes `path` as `file` gives it, or as it is without a `printed`.
+    /// Hashes what `file` puts together, `as` and the path below `dir`, or the whole path where it does not lie there.
+    /// The separator is `/` on every system.
     pub fn hash(printed: ?Printed, path: Str, h: anytype) void {
         const p = printed orelse return hashed(h, "", path);
         const below = paths.below(p.dir, path) orelse return hashed(h, "", path);
@@ -520,6 +521,16 @@ pub const Crate = struct {
 
     pub fn sources(c: *const Crate) []const defs.Source {
         return c.buffers.items;
+    }
+
+    /// Hashes the printed name of each file, and with `places` the line and column of each of its tokens.
+    pub fn hashFiles(c: *const Crate, places: bool, h: anytype) void {
+        for (c.sources(), 0..) |s, i| {
+            const file = c.texts.getPtr(@fromBackingInt(@intCast(i))) orelse continue;
+            h.update(mem.asBytes(&@as(u64, i)));
+            Printed.hash(c.options.printed, file.file, h);
+            if (places) file.hashPlaces(s.tokens.starts.?, h);
+        }
     }
 
     pub fn view(c: *const Crate, b: ids.Buffer) tt.View {
@@ -2002,6 +2013,24 @@ test "rust.names a printed path replaces only the directory it stands for" {
     const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
     defer t.allocator.free(own);
     try t.expectEqualStrings("src/main.rs", own);
+}
+
+test "rust.names the hash of a printed path has no directory that a name stands for" {
+    const t = testing;
+    const hash = struct {
+        fn run(printed: ?Printed, file: Str) [32]u8 {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            Printed.hash(printed, file, &h);
+            return h.finalResult();
+        }
+    }.run;
+    const wt_a = hash(.{ .dir = "/tmp/wt-a", .as = "" }, "/tmp/wt-a/src/lib.rs");
+    const wt_b = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/lib.rs");
+    const other_file = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/main.rs");
+    const prefixed = hash(.{ .dir = "/lib", .as = "/rustc/abc/library" }, "/lib/src/lib.rs");
+    try t.expectEqual(wt_a, wt_b);
+    try t.expect(!mem.eql(u8, &wt_a, &other_file));
+    try t.expect(!mem.eql(u8, &wt_a, &prefixed));
 }
 
 test "rust.names file!() is the printed path wherever it stands, and an include starts at the real one" {

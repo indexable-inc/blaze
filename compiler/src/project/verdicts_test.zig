@@ -11,6 +11,7 @@ const At = verdicts.At;
 const Key = verdicts.Key;
 const Own = verdicts.Own;
 const content = verdicts.content;
+const publishedContent = verdicts.publishedContent;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 const debug = std.debug;
@@ -155,7 +156,7 @@ test "rust.reuse a script that prints something else still finds what the last c
 test "rust.reuse a verdict counts only while the build script gives the crate the same" {
     const t = std.testing;
     const Directive = @import("../rust/host/directives.zig").Directive;
-    const Given = struct { printed: []const Directive, made: []const u8 = "" };
+    const Given = struct { printed: []const Directive = &.{}, made: []const u8 = "" };
     const Fixture = struct {
         threadlocal var source: []const u8 = "";
         threadlocal var made: []const u8 = "";
@@ -177,7 +178,8 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             plan.printed = .{ .dir = worktree, .as = "" };
             plan.scripts = &.{.{
                 .digest = @splat(0),
-                .out_dir = try fs.path.join(a, &.{ worktree, "out" }),
+                // The store has another one for each worktree.
+                .out_dir = try mem.concat(a, u8, &.{ "/store", worktree, "/out" }),
                 .ordered = given.printed,
                 .stdout = "",
                 .stderr = "",
@@ -224,8 +226,8 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
         },
         .{
             .source = copy ++ "pub fn f() -> u8 { include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")) }",
-            .right = .{ .printed = &.{.{ .cfg = "same" }}, .made = "1" },
-            .wrong = .{ .printed = &.{.{ .cfg = "same" }}, .made = "true" },
+            .right = .{ .made = "1" },
+            .wrong = .{ .made = "true" },
         },
         .{
             .source = copy ++ "pub fn f() -> u8 { include!(env!(\"MADE\")) }",
@@ -251,11 +253,11 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             .{ "/tmp/wt-a", case.wrong, 1, false },
             .{ "/tmp/wt-b", case.right, 0, true },
         }, 0..) |step, n| {
+            errdefer debug.print("step {d}\n", .{n});
             const worktree, const given, const status, const known = step;
             const run = try Fixture.run(a, at, worktree, given);
             const key = run.keys[1];
             if (first == null) first = key;
-            errdefer debug.print("step {d}\n", .{n});
             try t.expectEqual(status, run.status);
             try t.expectEqual(known, run.own.past == null);
             try t.expectEqual(status == 0, mem.eql(u8, &first.?, &key));
@@ -350,26 +352,19 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
 fn expanded(a: A, given: struct {
     read: @FieldType(names.Options, "read"),
     worktree: []const u8 = "/tmp/wt-a",
-    edition: ids.Edition = .rust2024,
-    /// The standard library that it is on, if any.
-    std: ?*const names.Crate = null,
     /// `env!("MADE")`.
     made: []const u8 = "",
 }) !names.Crate {
-    const symbols = if (given.std) |lib| lib.options.symbols else made: {
-        const symbols = try a.create(names.Symbols);
-        try symbols.init(a);
-        break :made symbols;
-    };
+    const symbols = try a.create(names.Symbols);
+    try symbols.init(a);
     const c = try names.build(a, .{
         .symbols = symbols,
-        .id = @fromBackingInt(@intFromBool(given.std != null)),
-        .libraries = if (given.std) |lib| &.{lib} else &.{},
+        .id = @fromBackingInt(0),
         .name = "demo",
         .file = try fs.path.join(a, &.{ given.worktree, "src", "lib.rs" }),
         .printed = .{ .dir = given.worktree, .as = "" },
         .read = given.read,
-        .edition = given.edition,
+        .edition = .rust2024,
         .env = &.{
             .{ .key = "CARGO_MANIFEST_DIR", .value = given.worktree },
             .{ .key = "MADE", .value = given.made },
@@ -404,86 +399,54 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
     try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
 }
 
-test "rust.reuse verdict content has the name and lines of a file that was made for the crate" {
+test "rust.reuse the verdict of a published crate has the names and lines of the files that its script gave it" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const item = "pub fn f() {}";
-    // All texts that a script can write have as many bytes.
-    const Files = struct {
-        root: []const u8 = "",
-        beside: []const u8 = "",
-        made: []const u8 = "/**/  mod below;",
-        below: []const u8 = "/**/  " ++ item,
-    };
+    // All texts have as many bytes, lines and characters.
+    const Files = struct { made: []const u8 = "/*é */\n mod below;", below: []const u8 = "/*é */\n " ++ item };
     const State = struct {
         threadlocal var files: Files = .{};
 
-        fn read(alloc: A, file: []const u8) ![]const u8 {
-            if (mem.endsWith(u8, file, "lib.rs")) return mem.concat(alloc, u8, &.{
-                files.root,
-                \\#![no_core]
-                \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
-                \\#[rustc_builtin_macro] macro_rules! include {()=>{}}
-                \\include!("beside.rs");
-                \\include!(env!("MADE"));
-            });
-            if (mem.endsWith(u8, file, "beside.rs")) return files.beside;
-            if (mem.endsWith(u8, file, "made.rs")) return files.made;
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.endsWith(u8, file, "lib.rs")) return
+            \\#![no_core]
+            \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+            \\#[rustc_builtin_macro] macro_rules! include {()=>{}}
+            \\include!(env!("MADE"));
+            ;
             if (mem.endsWith(u8, file, "below.rs")) return files.below;
-            return error.FileNotFound;
+            return if (mem.endsWith(u8, file, "mod.rs")) error.FileNotFound else files.made;
         }
     };
-    var first: ?Key = null;
-    for ([_]struct { files: Files = .{}, made: []const u8 = "/out/made.rs", same: bool }{
+    var first: ?[2]Key = null;
+    for ([_]struct {
+        worktree: []const u8 = "/tmp/wt-a",
+        made: []const u8 = "/out/made.rs",
+        files: Files = .{},
+        same: bool,
+    }{
         .{ .same = true },
-        .{ .files = .{ .root = "\n// Moved.\n" }, .same = true },
-        .{ .files = .{ .beside = "\n// Moved.\n" }, .same = true },
-        .{ .made = "/other/made.rs", .same = false },
-        // On another line, at another column by a character of two bytes, and one byte earlier.
-        .{ .files = .{ .made = "/**/ \nmod below;" }, .same = false },
-        .{ .files = .{ .made = "/*é*/mod below;" }, .same = false },
-        .{ .files = .{ .made = "/**/ mod below; " }, .same = false },
-        .{ .files = .{ .below = "/**/ \n" ++ item }, .same = false },
+        .{ .worktree = "/tmp/wt-b", .same = true },
+        // The script picks another file, one of its own or one of the crate.
+        .{ .made = "/out/other.rs", .same = false },
+        .{ .made = "/tmp/wt-a/src/other.rs", .same = false },
+        // The line, the character of two bytes, or the first token starts at another byte.
+        .{ .files = .{ .made = "/*é */ \nmod below;" }, .same = false },
+        .{ .files = .{ .made = "/* é*/\n mod below;" }, .same = false },
+        .{ .files = .{ .made = "/*é */\nmod below; " }, .same = false },
+        .{ .files = .{ .below = "/*é */ \n" ++ item }, .same = false },
     }, 0..) |case, n| {
         errdefer debug.print("case {d}\n", .{n});
         State.files = case.files;
-        const key = content(&try expanded(a, .{ .read = State.read, .made = case.made }));
-        if (first == null) first = key;
-        try t.expectEqual(case.same, mem.eql(u8, &first.?, &key));
+        const c = try expanded(a, .{ .read = State.read, .worktree = case.worktree, .made = case.made });
+        const got: [2]Key = .{ content(&c), publishedContent(&c) };
+        if (first == null) first = got;
+        try t.expectEqual(first.?[0], got[0]);
+        try t.expectEqual(case.same, mem.eql(u8, &first.?[1], &got[1]));
     }
-}
-
-test "rust.reuse verdict content does not have the lines around a text with holes" {
-    const t = std.testing;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const State = struct {
-        threadlocal var source: []const u8 = "";
-
-        fn read(_: A, _: []const u8) ![]const u8 {
-            return source;
-        }
-    };
-    State.source =
-        \\#![no_core] pub mod pre { pub mod rust_2024 {} }
-        \\#[prelude_import] use crate::pre::rust_2024::*;
-        \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
-        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
-        \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
-    ;
-    const lib = try expanded(a, .{ .read = State.read });
-    const item = "fn f(n: u8) { f\"{n}\"; }";
-    var digests: [2]Key = undefined;
-    for ([_][]const u8{ item, "// Moved.\n" ++ item ++ "\n// More.\n" }, &digests) |source, *out| {
-        State.source = source;
-        const c = try expanded(a, .{ .read = State.read, .edition = .blaze2027, .std = &lib });
-        try t.expectEqual(1, c.builtins.inputs.count());
-        out.* = content(&c);
-    }
-    try t.expectEqual(digests[0], digests[1]);
 }
 
 test "rust.reuse verdict content distinguishes tokens that only their macro tells apart" {
@@ -510,26 +473,30 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
         for (origins, 0..) |*o, i| o.* = source.tokens.origin.at(i);
         const kept = source.tokens.origin;
         defer source.tokens.origin = kept;
-        source.tokens.origin = .{ .loose = origins };
-        const before = content(&c);
-        for (origins) |*o| {
-            const was = o.*;
-            defer o.* = was;
-            inline for (comptime meta.fieldNames(Tokens.Origin)) |name| {
-                const field = &@field(o, name);
-                field.* = switch (@TypeOf(field.*)) {
-                    bool => !field.*,
-                    ids.Context => if (field.* == .root) @fromBackingInt(1) else .root,
-                    ids.Edition => if (field.* == .rust2018) .rust2021 else .rust2018,
-                    Tokens.Spacing => if (field.* == .alone) .joined else .alone,
-                    Tokens.Wrap => if (field.* == .syntax) .bare else .syntax,
-                    ids.Span => .{ .buffer = field.buffer, .token = field.token + 1 },
-                    else => @compileError("no other value for " ++ name),
-                };
-                try t.expect(!mem.eql(u8, &before, &content(&c)));
-                field.* = @field(was, name);
+        const loose: Tokens.Origins = .{ .loose = origins };
+        // As a buffer keeps them, and as it does where they do not fit.
+        for ([_]bool{ true, false }) |small| {
+            source.tokens.origin = if (small) try loose.keep(a) else loose;
+            const before = content(&c);
+            for (origins) |*o| {
+                const was = o.*;
+                inline for (comptime meta.fieldNames(Tokens.Origin)) |name| {
+                    const field = &@field(o, name);
+                    field.* = switch (@TypeOf(field.*)) {
+                        bool => !field.*,
+                        ids.Context => if (field.* == .root) @fromBackingInt(1) else .root,
+                        ids.Edition => if (field.* == .rust2018) .rust2021 else .rust2018,
+                        Tokens.Spacing => if (field.* == .alone) .joined else .alone,
+                        Tokens.Wrap => if (field.* == .syntax) .bare else .syntax,
+                        ids.Span => .{ .buffer = field.buffer, .token = field.token + 1 },
+                        else => @compileError("no other value for " ++ name),
+                    };
+                    source.tokens.origin = if (small) try loose.keep(a) else loose;
+                    try t.expect(!mem.eql(u8, &before, &content(&c)));
+                    field.* = @field(was, name);
+                }
+                changed += 1;
             }
-            changed += 1;
         }
     }
     try t.expect(changed != 0);

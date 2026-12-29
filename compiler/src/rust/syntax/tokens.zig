@@ -153,7 +153,8 @@ pub const Tokens = struct {
             };
         }
 
-        /// By content, which is the same in the next run while no address is.
+        /// By content, which is the same in the next run while no address is. Equal origins hash differently as `loose`
+        /// and as `kept`, but `keep` picks one of the two by their content alone.
         pub fn hash(o: Origins, h: anytype) void {
             std.hash.autoHash(h, std.meta.activeTag(o));
             switch (o) {
@@ -168,7 +169,7 @@ pub const Tokens = struct {
         }
 
         /// As small as they get. `a` keeps them.
-        fn keep(o: Origins, a: A) A.Error!Origins {
+        pub fn keep(o: Origins, a: A) A.Error!Origins {
             const from = switch (o) {
                 .loose => |x| x,
                 else => return o,

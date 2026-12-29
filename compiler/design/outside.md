@@ -35,9 +35,10 @@ There are three keys:
   decides about the crate and is no text of a token is in the key too: the configuration, because `cfg` and `cfg_attr`
   leave the same tokens whatever they decide, the names that attributes give, as in `#[lang = env!("NAME")]`, what a
   macro says of its tokens beside their text, such as whose name one is, its place and its edition, the decoded inputs
-  of builtin macros such as `format_args!`, the names and lines of files that do not lie beside the crate's root, as
-  those that a script wrote, and the errors of the expansion. The key also names what is stored about the bodies of a
-  crate below the program.
+  of builtin macros such as `format_args!`, and the errors of the expansion. A published crate also has the names and
+  lines of its files in it, for its script picks which ones it reads and can write some. For any other crate, a second
+  key with the whole text is used where an answer follows from a line. The key also names what is stored about the
+  bodies of a crate below the program.
 - The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script
   printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
   read is equal.

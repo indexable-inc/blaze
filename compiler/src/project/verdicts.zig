@@ -9,15 +9,12 @@ const publication = @import("../store/publication.zig");
 const sources = @import("sources");
 const names = @import("../rust/names/crate.zig");
 const Crate = names.Crate;
-const Printed = names.Printed;
-const paths = @import("../rust/paths.zig");
 const ids = @import("../rust/ids.zig");
 const format_mod = @import("../rust/names/format.zig");
 const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
-const fs = std.fs;
 const mem = std.mem;
 const debug = std.debug;
 const meta = std.meta;
@@ -261,8 +258,7 @@ const Bodies = struct {
 };
 
 /// By unit, whether an answer about it can follow from where a token stands, which `keys` do not say: somebody asked
-/// for a line of its text, or of one below it. The text of a published package never changes, so its lines do not
-/// either, and `keys` has those of a file that its script wrote.
+/// for a line of its text, or of one below it. `keys` has the lines of a published package.
 fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
     const out = try a.alloc(bool, plan.units.len);
     for (plan.units, plan.built, out, 0..) |unit, built, *yes, i| {
@@ -287,17 +283,16 @@ fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key
     @memset(out, @splat(0));
     for (plan.units, plan.built, all, out, 0..) |unit, built, *key, *to, i| {
         var h = Blake3.init(.{});
-        h.update("crate with its text 2");
+        h.update("crate with its text 3");
         h.update(key);
         if (built) |c| {
             if (!at.published(i)) {
                 for (c.sources(), 0..) |_, buffer| {
                     const x = c.texts.getPtr(@fromBackingInt(@intCast(buffer))) orelse continue;
-                    const file = if (c.options.printed) |p| try p.file(a, x.file) else x.file;
-                    for ([_][]const u8{ file, x.bytes orelse return error.CrateFromImage }) |bytes| {
-                        h.update(mem.asBytes(&@as(u64, bytes.len)));
-                        h.update(bytes);
-                    }
+                    const bytes = x.bytes orelse return error.CrateFromImage;
+                    names.Printed.hash(c.options.printed, x.file, &h);
+                    h.update(mem.asBytes(&@as(u64, bytes.len)));
+                    h.update(bytes);
                 }
             }
         }
@@ -392,18 +387,14 @@ fn keysBelow(
 
 /// The crate after all macros, and what decided about it and stands in no token. Comments do not count, nor spaces but
 /// those in the arguments of a macro. `Plan.asked` leaves all this out, for the bodies that do not read it.
-///
-/// A file that does not lie beside the root of the crate counts with its name and its lines: a script can have written
-/// it, for a published crate too.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
-    const beside = fs.path.dirname(c.options.file) orelse "";
     c.unkeyed.hash(&h);
     for (c.metadata.items, 0..) |m, d| {
         for (m.names(), 0..) |name, i| {
-            const text = c.symbols.get(name orelse continue);
-            h.update(mem.asBytes(&[_]u64{ d, i, text.len }));
-            h.update(text);
+            const symbol = name orelse continue;
+            h.update(mem.asBytes(&[_]u64{ d, i }));
+            h.text(c.symbols.get(symbol));
         }
     }
     // Ends the names, as no definition has this number.
@@ -415,22 +406,9 @@ pub fn content(c: *const Crate) Key {
         h.update(mem.sliceAsBytes(t.tags));
         // What a macro gave can have the same text and another meaning.
         t.origin.hash(&h);
-        // An `f"…"` has a text too, that of its file, and origins of its own.
-        if (t.origin == .file) {
-            if (c.texts.getPtr(@fromBackingInt(@intCast(buf_idx)))) |text| {
-                if (paths.below(beside, text.file) == null) {
-                    Printed.hash(c.options.printed, text.file, &h);
-                    text.hashPlaces(t.starts.?, &h);
-                }
-            }
-        }
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
-            if (symbol != .empty) {
-                const text = c.symbols.get(symbol);
-                h.update(mem.asBytes(&@as(u64, text.len)));
-                h.update(text);
-            }
+            if (symbol != .empty) h.text(c.symbols.get(symbol));
             if (has_inputs) {
                 if (c.builtins.inputs.get(.{
                     .buffer = @fromBackingInt(@intCast(buf_idx)),
@@ -445,23 +423,23 @@ pub fn content(c: *const Crate) Key {
     return h.end();
 }
 
+/// `content`, and the name and the lines of each file. A published crate has these in its key, for `exact` leaves it
+/// out. Its own files never change, but its build script picks which ones it reads, and can write some.
+pub fn publishedContent(c: *const Crate) Key {
+    var h: Gathered = .{};
+    h.update(&content(c));
+    c.hashFiles(true, &h);
+    return h.end();
+}
+
 /// Hashes decoded builtin macro inputs (`format!`, `asm!`) whose evaluated strings live outside token text.
 fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
     const V = @TypeOf(v);
-    if (V == ids.Symbol) {
-        const text = c.symbols.get(v);
-        h.update(mem.asBytes(&@as(u64, text.len)));
-        h.update(text);
-        return;
-    }
+    if (V == ids.Symbol) return h.text(c.symbols.get(v));
     if (V == @FieldType(format_mod.Input, "bindings")) return;
     switch (@typeInfo(V)) {
         .pointer => |x| {
-            if (x.child == u8) {
-                h.update(mem.asBytes(&@as(u64, v.len)));
-                h.update(v);
-                return;
-            }
+            if (x.child == u8) return h.text(v);
             h.update(mem.asBytes(&@as(u64, v.len)));
             for (v) |one| hashValue(h, c, one);
         },
@@ -508,6 +486,12 @@ const Gathered = struct {
         }
         @memcpy(g.held[g.len..][0..bytes.len], bytes);
         g.len += bytes.len;
+    }
+
+    /// With its length, so that it ends where the next one starts.
+    fn text(g: *Gathered, s: []const u8) void {
+        g.update(mem.asBytes(&@as(u64, s.len)));
+        g.update(s);
     }
 
     fn end(g: *Gathered) Key {

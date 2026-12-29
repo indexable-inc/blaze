@@ -34,7 +34,7 @@ const Names = struct {
     crates: []const *const Crate,
     /// The last number in the row of the library that has their symbols.
     on: u64,
-    /// `verdicts.content` of each.
+    /// `verdicts.publishedContent` of each.
     contents: []const verdicts.Key,
 };
 pub const NamesImage = heap_image.Image(Names, sources.names_errors || library_names.usual_errors, 2);
@@ -180,7 +180,7 @@ pub const Dependencies = struct {
                 out: []verdicts.Key,
 
                 fn one(s: @This(), _: usize, i: usize) void {
-                    s.out[i] = verdicts.content(s.crates[i]);
+                    s.out[i] = verdicts.publishedContent(s.crates[i]);
                 }
             };
             const hashed = try made.a.alloc(verdicts.Key, crates.len);
