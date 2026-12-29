@@ -7722,6 +7722,7 @@ test "project.commands profile.release check overrides control intrinsics and in
     const lease = try pool.acquirePool(t.io, try threads());
     defer lease.release();
     var lib = try Library.load(a, general, t.io, .to(host.triple()), lease.pool);
+    defer lib.close();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const cases = [_]struct {
