@@ -63,9 +63,9 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
     };
 }
 
-pub const Constant = @FieldType(ty.Kind, "ct_int");
+const Constant = @FieldType(ty.Kind, "ct_int");
 
-pub fn bitsOf(n: Constant) u128 {
+fn bitsOf(n: Constant) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
 }
 

@@ -119,11 +119,8 @@ pub const Certain = struct {
 
     /// A cast to `t` leaves the number as it is.
     fn fits(c: Certain, value: Wide, t: T) bool {
-        const bits = c.bitsIn(t) orelse return false;
-        const one: Wide = 1;
-        if (!isSigned(t)) return value >= 0 and (bits == 128 or value < one << @intCast(bits));
-        const most = one << @intCast(bits - 1);
-        return value >= -most and value < most;
+        const int = c.integer(t) orelse return false;
+        return numbers.span(int.bits, int.signed).has(value);
     }
 
     fn statements(c: Certain, n: usize) []const g.Statement {
@@ -173,32 +170,18 @@ pub const Certain = struct {
         return if (ty.floating(int.ty)) null else numbers.value(c.ts, int);
     }
 
-    fn width(c: Certain, x: g.Operand) ?u32 {
+    fn width(c: Certain, x: g.Operand) ?u8 {
         const t = switch (x) {
             .constant => |y| y.ty,
             .copy, .move => |y| if (y.path.len == 0) c.body.locals[@backingInt(y.local)].ty else return null,
         };
-        return c.bitsIn(t);
+        return (c.integer(t) orelse return null).bits;
     }
 
-    fn bitsIn(c: Certain, t: T) ?u32 {
-        if (c.ts.tag(t) != .prim) return null;
-        return switch (c.ts.get(t).prim) {
-            .i8, .u8 => 8,
-            .i16, .u16 => 16,
-            .i32, .u32 => 32,
-            .i64, .u64 => 64,
-            .i128, .u128 => 128,
-            // The least of all targets.
-            .isize, .usize => 16,
-            else => null,
-        };
+    /// `t` as each target has it, so a word has the bits of the least one.
+    fn integer(c: Certain, t: T) ?numbers.Integer {
+        var int = numbers.integer(c.ts, t) orelse return null;
+        if (t == T.prim(.usize) or t == T.prim(.isize)) int.bits = 16;
+        return int;
     }
 };
-
-fn isSigned(t: T) bool {
-    for ([_]T{ .prim(.i8), .prim(.i16), .prim(.i32), .prim(.i64), .prim(.i128), .prim(.isize) }) |s| {
-        if (t == s) return true;
-    }
-    return false;
-}
