@@ -215,3 +215,266 @@ test "rust.code coroutines of async closures borrow from the closure, or own wha
     for (rows) |row| all.check(programs.expectProgramIn(.rust2024, calls, row[0], row[1]));
     try all.end();
 }
+
+const overlap_prelude = prelude ++
+    \\ impl Copy for u8{} impl Copy for usize{}
+    \\ #[rustc_intrinsic] const fn size_of<T>() -> usize;
+    \\ fn size_of_val<T>(_: &T) -> usize { size_of::<T>() }
+    \\ fn opt_same_size<T>(_: &T) -> bool { size_of::<Option<T>>() == size_of::<T>() }
+    \\ struct BigDrop(*mut i32, u8, [u8; 4096]);
+    \\ impl Drop for BigDrop { fn drop(&mut self) { if self.2[0] == self.1 && self.2[4095] == self.1 { unsafe { *self.0 = *self.0 * 10 + self.1 as i32; } } } }
+;
+
+test "rust.code coroutine frames overlap non-conflicting saved locals" {
+    const rows = [_]struct { []const u8, i32 }{
+        // Sequential 4 x 4 KiB buffers in the same lexical scope overlap into ~4 KiB and preserve niche.
+        .{
+            \\async fn seq(s: u8) -> i32 {
+            \\    let a = [s + 1; 4096]; let _ = Tick(1).await; let s1 = a[0] as i32 + a[4095] as i32;
+            \\    let b = [s + 2; 4096]; let _ = Tick(1).await; let s2 = b[0] as i32 + b[4095] as i32;
+            \\    let c = [s + 3; 4096]; let _ = Tick(1).await; let s3 = c[0] as i32 + c[4095] as i32;
+            \\    let d = [s + 4; 4096]; let _ = Tick(1).await; let s4 = d[0] as i32 + d[4095] as i32;
+            \\    s1 + s2 + s3 + s4
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = seq(10);
+            \\    let sz = size_of_val(&fut);
+            \\    let niche = opt_same_size(&fut);
+            \\    if sz >= 4096 && sz < 4300 && niche { run(fut) } else { -(sz as i32) }
+            \\}
+            ,
+            100,
+        },
+        // Nested async fns: outer calling 4 sequential 4 KiB inner async fns stays ~4 KiB.
+        .{
+            \\async fn inner(tag: u8) -> i32 {
+            \\    let buf = [tag; 4096]; let _ = Tick(1).await;
+            \\    buf[0] as i32 + buf[2048] as i32 + buf[4095] as i32
+            \\}
+            \\async fn outer(s: u8) -> i32 {
+            \\    let r1 = inner(s + 1).await;
+            \\    let r2 = inner(s + 2).await;
+            \\    let r3 = inner(s + 3).await;
+            \\    let r4 = inner(s + 4).await;
+            \\    r1 + r2 + r3 + r4
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = outer(10);
+            \\    let sz = size_of_val(&fut);
+            \\    let niche = opt_same_size(&fut);
+            \\    if sz >= 4096 && sz < 4300 && niche { run(fut) } else { -(sz as i32) }
+            \\}
+            ,
+            150,
+        },
+        // Negative control: two locals simultaneously live across the same await must not overlap.
+        .{
+            \\async fn both() -> i32 {
+            \\    let a = [11u8; 64];
+            \\    let b = [22u8; 64];
+            \\    let _ = Tick(1).await;
+            \\    let mut i = 0usize;
+            \\    let mut s = 0i32;
+            \\    while i < 64 { if a[i] != 11 || b[i] != 22 { return -1; } s = s + a[i] as i32 + b[i] as i32; i = i + 1; }
+            \\    s
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = both();
+            \\    if size_of_val(&fut) >= 128 { run(fut) } else { -2 }
+            \\}
+            ,
+            2112,
+        },
+        // Negative control: two locals overlapping between awaits must not overlap.
+        .{
+            \\fn check(a: &[u8; 64], b: &[u8; 64]) -> i32 {
+            \\    let mut i = 0usize;
+            \\    let mut s = 0i32;
+            \\    while i < 64 { if a[i] != 33 || b[i] != 44 { return -1; } s = s + a[i] as i32 + b[i] as i32; i = i + 1; }
+            \\    s
+            \\}
+            \\async fn between() -> i32 {
+            \\    let a = [33u8; 64];
+            \\    let _ = Tick(1).await;
+            \\    let b = [44u8; 64];
+            \\    let s = check(&a, &b);
+            \\    end(a);
+            \\    let _ = Tick(1).await;
+            \\    if b[0] != 44 || b[63] != 44 { return -2; }
+            \\    s + b[0] as i32
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = between();
+            \\    if size_of_val(&fut) >= 128 { run(fut) } else { -3 }
+            \\}
+            ,
+            4972,
+        },
+        // Negative control: raw pointer taken before await keeps local conflicting until storage_dead.
+        .{
+            \\async fn raw_held() -> i32 {
+            \\    let a = [55u8; 64];
+            \\    let p = &raw const a;
+            \\    let _ = Tick(1).await;
+            \\    let b = [66u8; 64];
+            \\    let x = unsafe { (*p)[0] as i32 + (*p)[63] as i32 };
+            \\    let _ = Tick(1).await;
+            \\    x + b[0] as i32 + b[63] as i32
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = raw_held();
+            \\    if size_of_val(&fut) >= 128 { run(fut) } else { -1 }
+            \\}
+            ,
+            242,
+        },
+        // Copy/move from one saved local to another must conflict (no partial-overlap copy).
+        .{
+            \\async fn copy_saved() -> i32 {
+            \\    let a = [77u8; 64];
+            \\    let _ = Tick(1).await;
+            \\    let b = a;
+            \\    let _ = Tick(1).await;
+            \\    let mut i = 0usize;
+            \\    while i < 64 { if b[i] != 77 { return -1; } i = i + 1; }
+            \\    b[0] as i32
+            \\}
+            \\fn f() -> i32 { run(copy_saved()) }
+            ,
+            77,
+        },
+        // Drop-on-cancel and full drop ordering with large Drop buffers sharing overlapping storage.
+        .{
+            \\async fn drops(log: *mut i32) -> i32 {
+            \\    let mut sum = 0i32;
+            \\    { let a = BigDrop(log, 1, [1; 4096]); let _ = Tick(1).await; sum = sum + a.2[10] as i32; }
+            \\    { let b = BigDrop(log, 2, [2; 4096]); let _ = Tick(1).await; sum = sum + b.2[20] as i32; }
+            \\    { let c = BigDrop(log, 3, [3; 4096]); let _ = Tick(1).await; sum = sum + c.2[30] as i32; }
+            \\    sum
+            \\}
+            \\fn f() -> i32 {
+            \\    let mut full = 0;
+            \\    let fut = drops(&raw mut full);
+            \\    let sz = size_of_val(&fut);
+            \\    if sz >= 4300 { return -(sz as i32); }
+            \\    let sum = run(fut);
+            \\    let mut cancel1 = 0;
+            \\    { let mut g = drops(&raw mut cancel1); let _ = poll(&mut g); }
+            \\    let mut cancel2 = 0;
+            \\    { let mut g = drops(&raw mut cancel2); let _ = poll(&mut g); let _ = poll(&mut g); }
+            \\    sum * 1000000 + full * 1000 + cancel1 * 100 + cancel2
+            \\}
+            ,
+            6123112,
+        },
+        // Loop with sequential large buffers overlaps across stages within each iteration.
+        .{
+            \\async fn looped() -> i32 {
+            \\    let mut sum = 0i32;
+            \\    let mut i = 0u8;
+            \\    while i < 3 {
+            \\        let a = [i + 1; 4096];
+            \\        let _ = Tick(1).await;
+            \\        sum = sum + a[0] as i32;
+            \\        let b = [i + 10; 4096];
+            \\        let _ = Tick(1).await;
+            \\        sum = sum + b[4095] as i32;
+            \\        i = i + 1;
+            \\    }
+            \\    sum
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = looped();
+            \\    let sz = size_of_val(&fut);
+            \\    if sz >= 4096 && sz < 4300 { run(fut) } else { -(sz as i32) }
+            \\}
+            ,
+            39,
+        },
+        // Partial field writes across awaits preserve earlier fields alongside another live buffer.
+        .{
+            \\struct Pair([u8; 64], [u8; 64]);
+            \\async fn partial() -> i32 {
+            \\    let mut p = Pair([10u8; 64], [0u8; 64]);
+            \\    let _ = Tick(1).await;
+            \\    let c = [20u8; 64];
+            \\    p.1 = [30u8; 64];
+            \\    let _ = Tick(1).await;
+            \\    if p.0[0] != 10 || p.0[63] != 10 || p.1[0] != 30 || c[0] != 20 { return -1; }
+            \\    p.0[0] as i32 + p.1[63] as i32 + c[63] as i32
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = partial();
+            \\    if size_of_val(&fut) >= 192 { run(fut) } else { -2 }
+            \\}
+            ,
+            60,
+        },
+        // Call destination and borrowed argument across distinct awaits must not alias during the call.
+        .{
+            \\fn transform_ref(x: &[u8; 64]) -> [u8; 64] {
+            \\    let mut out = [0u8; 64];
+            \\    let mut i = 0usize;
+            \\    while i < 64 { out[i] = x[63 - i] + 1; i = i + 1; }
+            \\    out
+            \\}
+            \\async fn call_ref_alias() -> i32 {
+            \\    let a = [41u8; 64];
+            \\    let _ = Tick(1).await;
+            \\    let b = transform_ref(&a);
+            \\    let _ = Tick(1).await;
+            \\    if b[0] != 42 || b[63] != 42 { return -1; }
+            \\    b[0] as i32 + b[63] as i32
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = call_ref_alias();
+            \\    if size_of_val(&fut) >= 128 { run(fut) } else { -2 }
+            \\}
+            ,
+            84,
+        },
+        // Call taking a saved local by value through a stack temporary preserves all bytes cleanly.
+        .{
+            \\fn transform_val(x: [u8; 64]) -> [u8; 64] {
+            \\    let mut out = [0u8; 64];
+            \\    let mut i = 0usize;
+            \\    while i < 64 { out[i] = x[63 - i] + 1; i = i + 1; }
+            \\    out
+            \\}
+            \\async fn call_val() -> i32 {
+            \\    let a = [41u8; 64];
+            \\    let _ = Tick(1).await;
+            \\    let b = transform_val(a);
+            \\    let _ = Tick(1).await;
+            \\    if b[0] != 42 || b[63] != 42 { return -1; }
+            \\    b[0] as i32 + b[63] as i32
+            \\}
+            \\fn f() -> i32 { run(call_val()) }
+            ,
+            84,
+        },
+        // Raw pointer write via copy_nonoverlapping does not clobber a concurrently live local.
+        .{
+            \\#[rustc_intrinsic] unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize);
+            \\async fn raw_copy() -> i32 {
+            \\    let mut dst = [0u8; 64];
+            \\    let ptr = &raw mut dst as *mut u8;
+            \\    let _ = Tick(1).await;
+            \\    let src = [88u8; 64];
+            \\    unsafe { copy_nonoverlapping(&raw const src as *const u8, ptr, 64); }
+            \\    let _ = Tick(1).await;
+            \\    if dst[0] != 88 || dst[63] != 88 || src[0] != 88 { return -1; }
+            \\    dst[0] as i32 + src[63] as i32
+            \\}
+            \\fn f() -> i32 {
+            \\    let fut = raw_copy();
+            \\    if size_of_val(&fut) >= 128 { run(fut) } else { -2 }
+            \\}
+            ,
+            176,
+        },
+    };
+    var all: programs.Rows = .{};
+    for (rows) |row| all.check(programs.expectProgramIn(.rust2024, overlap_prelude, row[0], row[1]));
+    try all.end();
+}
