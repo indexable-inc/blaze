@@ -860,6 +860,29 @@ test "rust.items a convention has a name that Rust knows and a system that has i
     });
 }
 
+test "rust.items an auto trait says nothing about the size of its type" {
+    const more =
+        "auto trait Au{} trait N{} struct M<T:MetaSized>(*const T); unsafe extern \"C\"{type E;} impl Au for E{} ";
+    try table(&.{
+        .{ more ++ "struct S<T:N+PointeeSized>(M<T>);", null },
+        .{ more ++ "struct S<T:Au+PointeeSized>(M<T>);", "E0277" },
+        .{ more ++ "struct S<T:Au+?Sized>(M<T>);", null },
+        .{ more ++ "trait Al=Au; struct S<T:Al+PointeeSized>(M<T>);", null },
+        .{ more ++ "trait Al=; struct S<T:Al+PointeeSized>(M<T>);", null },
+        .{ more ++ "trait Al=Au+PointeeSized; struct S<T:Al+PointeeSized>(M<T>);", "E0277" },
+        .{ more ++ "trait K{type X:Au+PointeeSized;} impl K for u8{type X=E;}", null },
+        .{ more ++ "impl N for E{}", "E0277" },
+        .{ more ++ "impl<T:PointeeSized> N for T{}", "E0277" },
+        .{ more ++ "trait P:PointeeSized{} impl<T:PointeeSized> P for T{}", null },
+        .{ more ++ "impl<T:?Sized> N for T{}", null },
+        .{ more ++ "trait S:Au{} impl S for E{}", "E0277" },
+        .{ more ++ "trait S where Self:PointeeSized{} impl S for E{}", "E0277" },
+        .{ more ++ "trait Al=Au where Self:PointeeSized; struct S<T:Al+PointeeSized>(M<T>);", null },
+        .{ more ++ "trait S:Au+PointeeSized{} impl S for E{}", null },
+        .{ more ++ "trait Al=Au; trait S:Al+PointeeSized{} impl S for E{}", "E0277" },
+    });
+}
+
 test "rust.items the values of an enum's variants fit its tag and differ" {
     try table(&.{
         .{ "enum E{A=1,B,C=5}", null },
