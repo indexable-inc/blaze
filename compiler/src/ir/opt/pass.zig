@@ -36,7 +36,7 @@ pub fn optimizePass(
     hot_cold_layout: bool,
     trace: ?*explain.Trace,
 ) !OptStats {
-    return optimizePassWithProfile(level, allocator, func, scratch, callees, &.{}, hot_cold_layout, trace);
+    return optimizePassWithProfile(level, allocator, func, scratch, callees, null, &.{}, hot_cold_layout, trace);
 }
 
 pub fn optimizePassWithProfile(
@@ -45,17 +45,18 @@ pub fn optimizePassWithProfile(
     func: *Function,
     scratch: Allocator,
     callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
     callee_counts: []const u64,
     hot_cold_layout: bool,
     trace: ?*explain.Trace,
 ) !OptStats {
     if (trace) |t| {
         try t.record(func, "untracked");
-        const stats = try run(level, allocator, func, scratch, callees, callee_counts, hot_cold_layout, t);
+        const stats = try run(level, allocator, func, scratch, callees, module, callee_counts, hot_cold_layout, t);
         try t.record(func, "untracked");
         return stats;
     }
-    return run(level, allocator, func, scratch, callees, callee_counts, hot_cold_layout, {});
+    return run(level, allocator, func, scratch, callees, module, callee_counts, hot_cold_layout, {});
 }
 
 fn run(
@@ -64,6 +65,7 @@ fn run(
     func: *Function,
     scratch: Allocator,
     callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
     callee_counts: []const u64,
     hot_cold_layout: bool,
     trace: anytype,
@@ -191,7 +193,7 @@ fn run(
         EscapeScan.direct(func, local);
     }
     if (release and has_store) {
-        _ = @import("dse.zig").run(func, local, callees);
+        _ = @import("dse.zig").runWithModule(func, local, callees, module);
         if (tracing) try trace.record(func, "dse");
     }
     const slot_has_narrow = if (has_stack_alloc) try Bitset.init(scratch, orig_n) else empty;
@@ -259,7 +261,9 @@ fn run(
                 },
                 .call, .call_indirect, .syscall, .vector, .memchr, .peek128, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
-                    if (op != .call or !ssa.Attributes.movable(callees, func, i)) stores.invalidate();
+                    const readonly = (op == .call and ssa.Attributes.movable(callees, func, i)) or
+                        (op == .call_indirect and @import("memory_ssa.zig").isReadOnlyLibrary(module, func, i));
+                    if (!readonly) stores.invalidate();
                 },
                 else => {},
             }

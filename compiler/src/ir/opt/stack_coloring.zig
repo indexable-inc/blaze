@@ -345,7 +345,7 @@ const Analysis = struct {
                     }
                 } else if (op == .call_indirect) {
                     if (derived.library(self.module, self.f, i)) |kind| {
-                        if (kind != .memcmp) {
+                        if (kind.returnsDst()) {
                             const args = self.f.callArgsOf(i);
                             if (args.len != 0 and args[0] < n) {
                                 changed = maskOrChanged(dst, self.fromOf(args[0])) or changed;
@@ -375,7 +375,7 @@ const Analysis = struct {
                     const args = self.f.callArgsOf(i);
                     for (args, 0..) |arg, k| {
                         if (arg >= n) continue;
-                        const safe_arg = k == 0 or (k == 1 and kind != .memset);
+                        const safe_arg = k == 0 or (k == 1 and kind.readsSrc());
                         if (!safe_arg) maskOr(esc, self.fromOf(arg));
                     }
                     continue;

@@ -348,7 +348,7 @@ pub const Reader = struct {
     pub fn know(r: *Reader) !*Reader {
         r.store = try facts.init(r.a, r.f, &r.tree);
         try learn(&r.store);
-        r.private = try memory.Private.init(r.a, r.f, r.callees);
+        r.private = try memory.Private.init(r.a, r.f, r.callees, null);
         return r;
     }
 

@@ -8,6 +8,7 @@ const Id = ssa.ValueId;
 const Function = ssa.Function;
 
 const memory_ssa = @import("memory_ssa.zig");
+const derived = @import("derived.zig");
 const Access = memory_ssa.Access;
 const Private = memory_ssa.Private;
 const assert = std.debug.assert;
@@ -134,6 +135,41 @@ const Window = struct {
                 self.pending[kept] = w;
                 kept += 1;
             }
+        }
+        self.len = kept;
+        self.proven_len = 0;
+    }
+
+    /// Handle a non-unwinding C-library `call_indirect` (`memcpy`/`memmove`/`memset`/`memcmp`/`bcmp`/`strlen`).
+    /// Evicts any pending store whose bytes may be read or written by the call, clears `proven`, and marks
+    /// surviving non-private stores unkillable to preserve fault ordering before the call.
+    fn libraryCall(
+        self: *Window,
+        f: *const Function,
+        i: usize,
+        kind: derived.Library,
+        private: *const Private,
+        forwarding_local: Bits,
+    ) void {
+        const args = f.callArgsOf(i);
+        const len_id: ?Id = if (kind == .strlen) null else args[2];
+        const zero_len = if (len_id) |lid|
+            lid < f.insts.len and f.insts.items(.op)[lid] == .const_u64 and f.constValueAt(lid) == 0
+        else
+            false;
+        const a0 = if (!zero_len) Access.ofRange(f, args[0], len_id) else undefined;
+        const a1 = if (!zero_len and kind.readsSrc()) Access.ofRange(f, args[1], len_id) else null;
+
+        var kept: usize = 0;
+        for (self.pending[0..self.len]) |w| {
+            if (!zero_len) {
+                if (mayAlias(w.addr, a0, f, private)) continue;
+                if (a1) |src| if (mayAlias(w.addr, src, f, private)) continue;
+            }
+            var next = w;
+            if (!isPrivateSlot(forwarding_local, w.addr)) next.killable = false;
+            self.pending[kept] = next;
+            kept += 1;
         }
         self.len = kept;
         self.proven_len = 0;
@@ -362,10 +398,19 @@ fn deadAcrossBlocks(
 /// at return. Only a total, pure call can neither observe the pending
 /// store nor prevent the later overwrite from executing.
 pub fn run(f: *Function, forwarding_local: Bits, facts: []const ssa.Attributes) bool {
+    return runWithModule(f, forwarding_local, facts, null);
+}
+
+pub fn runWithModule(
+    f: *Function,
+    forwarding_local: Bits,
+    facts: []const ssa.Attributes,
+    module: ?*const ssa.Module,
+) bool {
     var window: Window = .{};
     const ops = f.insts.items(.op);
     const private: Private = .{
-        .params = Private.unsharedParams(f, facts),
+        .params = Private.unsharedParams(f, facts, module),
         .locals = forwarding_local,
     };
     var cross_budget: usize = 2048;
@@ -409,7 +454,13 @@ pub fn run(f: *Function, forwarding_local: Bits, facts: []const ssa.Attributes) 
                     if (!f.unwinds(i)) window.keepPrivateSlots(forwarding_local) else window.reset();
                 },
                 .call_indirect => {
-                    if (!f.unwinds(i)) window.keepPrivateSlots(forwarding_local) else window.reset();
+                    if (f.unwinds(i)) {
+                        window.reset();
+                    } else if (derived.library(module, f, i)) |kind| {
+                        window.libraryCall(f, i, kind, &private, forwarding_local);
+                    } else {
+                        window.keepPrivateSlots(forwarding_local);
+                    }
                 },
                 else => if (ops[i].isSideEffecting()) {
                     window.reset();
@@ -1345,5 +1396,183 @@ test "DSE forwards narrow zero-extended select and bitwise values and rejects hi
                 }
             }
         }
+    }
+}
+
+test "DSE handles C-library call_indirect observers, disjoint forwarding, private slots, and proven clearing" {
+    const a = testing.allocator;
+
+    // 1. Disjoint exclusive param forwards across memcpy/memset/memcmp, while fault-order keeps pre-call store alive.
+    for ([_][]const u8{ "memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen" }) |sym_name| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const sym = try m.internExternSym(a, sym_name);
+        var b = try ssa.SsaBuilder.init(a, "dse_lib_fwd", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const n = try b.param(2);
+        const slot = try b.stackAlloc(16, 8);
+        try b.store64(slot, n, 0);
+        try b.store64(p, n, 16);
+        const callee = try b.externAddr(sym);
+        if (mem.eql(u8, sym_name, "strlen")) {
+            _ = try b.callIndirect(callee, .u64, &.{q});
+        } else if (mem.eql(u8, sym_name, "memset")) {
+            _ = try b.callIndirect(callee, .void, &.{ q, try b.constU64(0), n });
+        } else {
+            _ = try b.callIndirect(callee, .void, &.{ q, try b.load64(p, 0), n });
+        }
+        const fwd_p = try b.load64(p, 16);
+        // Post-call overwrite of exclusive param `p` must NOT kill pre-call store (memcpy/etc. can fault),
+        // while direct private `slot` overwrite DOES kill pre-call slot store.
+        try b.store64(p, try b.constU64(99), 16);
+        try b.store64(slot, try b.constU64(77), 0);
+        try b.ret(fwd_p);
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.param_noalias_mask = 1;
+        var slots = try Bits.init(a, f.insts.len);
+        defer slots.deinit(a);
+        slots.set(mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
+
+        try testing.expect(runWithModule(&f, slots, &.{}, &m));
+        try ssa.validateFunc(a, &f, null);
+        // `load64(p, 16)` forwarded; only the optional `load64(p, 0)` remains.
+        const expect_loads: usize = if (mem.eql(u8, sym_name, "strlen") or mem.eql(u8, sym_name, "memset")) 0 else 1;
+        try testing.expectEqual(expect_loads, mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        // Both stores to `p` survive; both stores to private `slot` die (overwritten + dead at ret).
+        try testing.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
+    }
+
+    // 2. Observer & clobber soundness: stores to `src` of memcpy/memmove/memcmp/bcmp/strlen MUST NOT die;
+    //    stores to `dst` of memcpy/memset MUST NOT forward past the call.
+    const SoundCase = enum {
+        memcpy_reads_src,
+        memmove_reads_src,
+        memcmp_reads_arg0,
+        bcmp_reads_arg1,
+        strlen_reads_arg0,
+        memcpy_clobbers_dst,
+        memset_clobbers_dst,
+        memmove_self_overlap,
+        unknown_indirect_evicts_param,
+    };
+    for (std.enums.values(SoundCase)) |case| {
+        errdefer std.debug.print("sound case {t}\n", .{case});
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const sym_name: []const u8 = switch (case) {
+            .memcpy_reads_src, .memcpy_clobbers_dst => "memcpy",
+            .memmove_reads_src, .memmove_self_overlap => "memmove",
+            .memcmp_reads_arg0 => "memcmp",
+            .bcmp_reads_arg1 => "bcmp",
+            .strlen_reads_arg0 => "strlen",
+            .memset_clobbers_dst => "memset",
+            .unknown_indirect_evicts_param => "mystery_fn",
+        };
+        const sym = try m.internExternSym(a, sym_name);
+        var b = try ssa.SsaBuilder.init(a, "dse_lib_sound", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const n = try b.param(2);
+        const callee = try b.externAddr(sym);
+        const eight = try b.constU64(8);
+        const one = try b.constU64(1);
+        const two = try b.constU64(2);
+        var ret_v = n;
+        switch (case) {
+            .memcpy_reads_src, .memmove_reads_src => {
+                try b.store64(p, one, 0);
+                _ = try b.callIndirect(callee, .void, &.{ q, p, eight });
+                try b.store64(p, two, 0);
+            },
+            .memcmp_reads_arg0 => {
+                try b.store64(p, one, 0);
+                ret_v = try b.callIndirect(callee, .u64, &.{ p, q, eight });
+                try b.store64(p, two, 0);
+            },
+            .bcmp_reads_arg1 => {
+                try b.store64(p, one, 0);
+                ret_v = try b.callIndirect(callee, .u64, &.{ q, p, eight });
+                try b.store64(p, two, 0);
+            },
+            .strlen_reads_arg0 => {
+                try b.store64(p, one, 0);
+                ret_v = try b.callIndirect(callee, .u64, &.{p});
+                try b.store64(p, two, 0);
+            },
+            .memcpy_clobbers_dst => {
+                try b.store64(p, one, 0);
+                _ = try b.callIndirect(callee, .void, &.{ p, q, eight });
+                ret_v = try b.load64(p, 0);
+            },
+            .memset_clobbers_dst => {
+                try b.store64(p, one, 0);
+                _ = try b.callIndirect(callee, .void, &.{ p, try b.constU64(0), eight });
+                ret_v = try b.load64(p, 0);
+            },
+            .memmove_self_overlap => {
+                try b.store64(p, one, 0);
+                try b.store64(p, two, 8);
+                try b.store64(p, n, 16);
+                _ = try b.callIndirect(callee, .void, &.{ try b.add(p, eight), p, eight });
+                const v0 = try b.load64(p, 8);
+                const v1 = try b.load64(p, 16);
+                try b.store64(p, two, 0);
+                ret_v = try b.add(v0, v1);
+            },
+            .unknown_indirect_evicts_param => {
+                try b.store64(p, one, 0);
+                _ = try b.callIndirect(callee, .void, &.{ q, p, eight });
+                ret_v = try b.load64(p, 0);
+            },
+        }
+        try b.ret(ret_v);
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.param_noalias_mask = 1;
+        const changed = runWithModule(&f, empty, &.{}, &m);
+        try ssa.validateFunc(a, &f, null);
+        if (case == .memmove_self_overlap) {
+            // Only `load64(p, 16)` forwards; `load64(p, 8)` stays (clobbered) and `store64(p, one, 0)` survives (read).
+            try testing.expect(changed);
+            try testing.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+            try testing.expectEqual(@as(usize, 4), mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
+        } else {
+            try testing.expect(!changed);
+        }
+    }
+
+    // 3. `proven` is cleared across C-library `call_indirect`, so post-call stores are not killed across disjoint
+    //    stores.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const sym = try m.internExternSym(a, "memcpy");
+        var b = try ssa.SsaBuilder.init(a, "dse_lib_proven", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const x = try b.param(2);
+        // Prove p+0 and p+8 before `memcpy`.
+        try b.store64(p, x, 0);
+        try b.store64(p, x, 8);
+        try b.store64(p, x, 0);
+        _ = try b.callIndirect(try b.externAddr(sym), .void, &.{ q, q, try b.constU64(0) });
+        // After `memcpy`, p+0 and p+8 must no longer be treated as proven.
+        try b.store64(p, x, 0);
+        try b.store64(p, x, 8);
+        try b.store64(p, x, 0);
+        try b.ret(x);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = runWithModule(&f, empty, &.{}, &m);
+        try ssa.validateFunc(a, &f, null);
+        try testing.expectEqual(@as(usize, 6), mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
     }
 }

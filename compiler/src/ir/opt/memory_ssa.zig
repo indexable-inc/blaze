@@ -3,11 +3,13 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Address = @import("address.zig");
+const derived = @import("derived.zig");
 const Bits = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const mem = std.mem;
+const assert = std.debug.assert;
 pub const UNWRITTEN: Id = NONE - 1;
 const Memory = @This();
 
@@ -90,8 +92,8 @@ pub const Place = struct {
     /// Resolves single-root pointer phis (such as induction pointers `p = phi(base, p + stride)` or
     /// `gap = phi(base, p)`) to their unique common base when every non-cyclic incoming edge agrees.
     fn phiRoot(f: *const ssa.Function, start: Id, through: bool, allow_reinterpret: bool) ?Id {
-        std.debug.assert(start < f.insts.len);
-        std.debug.assert(f.insts.items(.op)[start] == .phi);
+        assert(start < f.insts.len);
+        assert(f.insts.items(.op)[start] == .phi);
         var seen: [16]Id = undefined;
         var seen_len: usize = 1;
         seen[0] = start;
@@ -235,6 +237,17 @@ pub const Place = struct {
     }
 };
 
+/// Whether `i` is a non-unwinding C-library `call_indirect` that writes no memory
+/// (`memcmp`, `bcmp`, `strlen`, or a zero-length `memcpy`/`memmove`/`memset`).
+pub fn isReadOnlyLibrary(module: ?*const ssa.Module, f: *const ssa.Function, i: usize) bool {
+    if (f.unwinds(i)) return false;
+    const kind = derived.library(module, f, i) orelse return false;
+    if (kind.isReadOnly()) return true;
+    const args = f.callArgsOf(i);
+    return args.len >= 3 and args[2] < f.insts.len and
+        f.insts.items(.op)[args[2]] == .const_u64 and f.constValueAt(args[2]) == 0;
+}
+
 const Base = enum { slot, parameter, scoped, global, literal, heap, unknown };
 
 pub const Access = struct {
@@ -297,11 +310,45 @@ pub const Access = struct {
             f.param_noalias_mask & (@as(u32, 1) << @intCast(x.aux)) != 0;
     }
 
-    /// What call `i` writes when its callee writes only through the first argument. Null: anything.
-    pub fn ofCall(f: *const ssa.Function, i: usize, callees: ssa.CalleeFacts) ?Access {
+    /// Byte range accessed behind `ptr` for an optional length operand. Positive constant lengths
+    /// within `u32` produce an exact span; dynamic, zero, or oversized lengths yield a whole-root access.
+    pub fn ofRange(f: *const ssa.Function, ptr: Id, len_id: ?Id) Access {
+        if (len_id) |lid| {
+            if (lid < f.insts.len and f.insts.items(.op)[lid] == .const_u64) {
+                const len = f.constValueAt(lid);
+                if (len > 0 and len <= std.math.maxInt(u32)) {
+                    return Access.init(f, ptr, 0, @intCast(len));
+                }
+            }
+        }
+        var access = Access.init(f, ptr, 0, 0);
+        access.ptr = NONE;
+        access.origin.known = false;
+        // Unknown-range accesses behind a nullable heap pointer may reach outside the null guard page.
+        if (access.base == .heap) access.base = .unknown;
+        return access;
+    }
+
+    /// What call `i` writes when its callee writes only through the first argument (direct `.call` with
+    /// `writes_only_arg0`, or mutating C-library `.call_indirect` such as `memcpy`/`memmove`/`memset`).
+    /// Null: anything.
+    pub fn ofCall(
+        f: *const ssa.Function,
+        i: usize,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) ?Access {
         const x = f.insts.get(i);
         // What a callee wrote before it unwinds is not among its facts.
-        if (x.op != .call or x.aux >= callees.len or x.ty.isPair() or x.rhs == 0 or f.unwinds(i)) return null;
+        if (x.ty.isPair() or x.rhs == 0 or f.unwinds(i)) return null;
+        if (x.op == .call_indirect) {
+            const kind = derived.library(module, f, i) orelse return null;
+            if (!kind.writesDst()) return null;
+            const args = f.callArgsOf(i);
+            assert(args.len >= 3);
+            return Access.ofRange(f, args[0], args[2]);
+        }
+        if (x.op != .call or x.aux >= callees.len) return null;
         const does = callees[x.aux];
         if (!does.writes_only_arg0) return null;
         const ptr = f.callArgsOf(i)[0];
@@ -459,7 +506,7 @@ const max_zero_ext_or_depth: u8 = 2;
 /// Uses a bounded, deduplicated worklist so shared `select` DAGs resolve without tree blowup.
 /// SSA shift counts wrap modulo 64, so `lsr` must test the effective 6-bit shift count.
 pub fn zeroExtended(f: *const ssa.Function, id: Id, width: u32) bool {
-    std.debug.assert(width == 1 or width == 2 or width == 4 or width == 8);
+    assert(width == 1 or width == 2 or width == 4 or width == 8);
     if (width >= 8) return true;
     return zeroExtendedWalk(f, id, width, max_zero_ext_or_depth);
 }
@@ -535,29 +582,75 @@ pub const Private = struct {
     params: u32 = 0,
     locals: Bits = .{ .words = &.{}, .bit_len = 0 },
 
-    pub fn init(a: Allocator, f: *const ssa.Function, callees: ssa.CalleeFacts) !Private {
+    pub fn init(
+        a: Allocator,
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) !Private {
         const n = f.insts.len;
         var params = f.param_noalias_mask;
         var locals = try Bits.init(a, n);
+        errdefer locals.deinit(a);
         var any_local = false;
-        for (f.insts.items(.op), 0..) |op, i| {
+        var need_uses = false;
+        for (f.insts.items(.op), f.insts.items(.ty), 0..) |op, ty, i| {
             if (op == .stack_alloc or (op == .call_indirect and Access.isFreshHeap(f, @intCast(i)))) {
                 locals.set(i);
                 any_local = true;
             }
+            if (op == .call_indirect and ty != .void and module != null) {
+                if (derived.library(module, f, i)) |kind| {
+                    if (kind.returnsDst()) need_uses = true;
+                }
+            }
         }
-        if (params != 0 or any_local) scanEscapes(f, callees, &params, if (any_local) locals else null);
+        if (params != 0 or any_local) {
+            var used: ?Bits = null;
+            defer if (used) |*u| u.deinit(a);
+            if (need_uses) {
+                var bits = try Bits.init(a, n);
+                for (0..n) |i| {
+                    var inputs = f.operands(i);
+                    while (inputs.next()) |use| if (use.value < n) bits.set(use.value);
+                }
+                used = bits;
+            }
+            scanEscapes(f, callees, module, &params, if (any_local) locals else null, used);
+        }
         return .{ .params = params, .locals = locals };
     }
 
     /// Zero-allocation parameter-only slice of `Private.init`.
-    pub fn unsharedParams(f: *const ssa.Function, callees: ssa.CalleeFacts) u32 {
+    pub fn unsharedParams(
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) u32 {
         var params = f.param_noalias_mask;
-        if (params != 0) scanEscapes(f, callees, &params, null);
+        if (params != 0) scanEscapes(f, callees, module, &params, null, null);
         return params;
     }
 
-    fn scanEscapes(f: *const ssa.Function, callees: ssa.CalleeFacts, params: *u32, locals: ?Bits) void {
+    fn hasUse(f: *const ssa.Function, id: Id, used: ?Bits) bool {
+        if (used) |bits| return bits.get(id);
+        const n = f.insts.len;
+        if (n > 2048) return true;
+        for (0..n) |j| {
+            var inputs = f.operands(j);
+            while (inputs.next()) |use| if (use.value == id) return true;
+        }
+        return false;
+    }
+
+    fn scanEscapes(
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+        params: *u32,
+        locals: ?Bits,
+        used: ?Bits,
+    ) void {
         const n = f.insts.len;
         for (0..n) |i| {
             const x = f.insts.get(i);
@@ -583,6 +676,16 @@ pub const Private = struct {
                     },
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
                     .call => if (callBorrows(f, callees, i, use.value)) continue,
+                    .call_indirect => if (use.kind == .argument and !f.unwinds(i)) {
+                        if (derived.library(module, f, i)) |kind| {
+                            assert(use.index >= x.lhs);
+                            const arg_idx = use.index - x.lhs;
+                            const dst_unused = x.ty == .void or !hasUse(f, @intCast(i), used);
+                            const safe_arg = (arg_idx == 0 and (kind.isReadOnly() or dst_unused)) or
+                                (arg_idx == 1 and kind.readsSrc());
+                            if (safe_arg) continue;
+                        }
+                    },
                     else => {},
                 }
                 if (is_param) params.* &= ~(@as(u32, 1) << @intCast(from.aux));
@@ -619,8 +722,23 @@ pub const Private = struct {
         return ops[a] == .param and ops[b] == .param and f.insts.items(.aux)[a] == f.insts.items(.aux)[b];
     }
 
-    /// Whether call `i` may write through an address derived from `access.origin.from`.
-    pub fn clobberedByCall(f: *const ssa.Function, callees: ssa.CalleeFacts, i: Id, access: Access) bool {
+    /// Whether call `i` (direct `.call` or C-library `.call_indirect`) may write through
+    /// an address derived from `access.origin.from`.
+    pub fn clobberedByCall(
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+        i: Id,
+        access: Access,
+    ) bool {
+        const op = f.insts.items(.op)[i];
+        if (op == .call_indirect) {
+            const kind = derived.library(module, f, i) orelse return false;
+            if (!kind.writesDst()) return false;
+            const args = f.callArgsOf(i);
+            return args.len != 0 and sameRoot(f, Place.of(f, args[0], true).from, access.origin.from);
+        }
+        assert(op == .call);
         for (f.callArgsOf(i), 0..) |arg, k| {
             if (sameRoot(f, Place.of(f, arg, true).from, access.origin.from) and
                 !ssa.Attributes.takes(callees, .unwritten, f, i, k))
@@ -811,7 +929,12 @@ pub const LoopWrites = struct {
         return writes.len == 0 and writes.call_len == 0 and !writes.opaque_writes and !writes.barrier;
     }
 
-    pub fn collect(f: *const ssa.Function, members: []const u32, callees: ssa.CalleeFacts) ?LoopWrites {
+    pub fn collect(
+        f: *const ssa.Function,
+        members: []const u32,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) ?LoopWrites {
         var writes = LoopWrites{};
         const ops = f.insts.items(.op);
         const auxs = f.insts.items(.aux);
@@ -825,7 +948,7 @@ pub const LoopWrites = struct {
                 if (op == .call) {
                     const target = auxs[i];
                     if (target < callees.len and (callees[target].readonly or callees[target].noreturn_)) continue;
-                    if (Access.ofCall(f, i, callees)) |addr| {
+                    if (Access.ofCall(f, i, callees, module)) |addr| {
                         writes.addDef(f, addr);
                     } else {
                         writes.opaque_writes = true;
@@ -839,8 +962,14 @@ pub const LoopWrites = struct {
                     continue;
                 }
                 if (op == .call_indirect) {
-                    // Private objects never escape to indirect calls, so they survive opaque indirect calls.
-                    writes.opaque_writes = true;
+                    if (isReadOnlyLibrary(module, f, i)) continue;
+                    if (Access.ofCall(f, i, callees, module)) |addr| {
+                        writes.addDef(f, addr);
+                    } else {
+                        // Private objects never escape to unknown indirect calls, so they survive opaque indirect
+                        // calls.
+                        writes.opaque_writes = true;
+                    }
                     continue;
                 }
                 if (!op.isStore()) return null;
@@ -883,7 +1012,7 @@ pub const LoopWrites = struct {
         if (writes.opaque_writes) {
             if (!is_alone) return false;
             for (writes.calls[0..writes.call_len]) |call| {
-                if (Private.clobberedByCall(f, callees, call, addr)) return false;
+                if (Private.clobberedByCall(f, callees, null, call, addr)) return false;
             }
         }
         for (writes.defs[0..writes.len]) |def| {
@@ -1133,7 +1262,7 @@ test "Private keeps single-root pointer-phi stack slots private and rejects mixe
         defer f.deinit(a);
         try ssa.validateFunc(a, &f, null);
 
-        var priv = try Private.init(a, &f, &.{});
+        var priv = try Private.init(a, &f, &.{}, null);
         defer priv.locals.deinit(a);
         const slot_id: Id = @intCast(mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
         try t.expectEqual(!mixed, priv.alone(&f, Access.init(&f, slot_id, 0, 4)));
@@ -1314,4 +1443,170 @@ test "zeroExtended recognizes comparisons and ror32" {
     try ssa.validateFunc(a, &f2, null);
     const ret_val = f2.insts.items(.lhs)[f2.insts.len - 1];
     try t.expect(!zeroExtended(&f2, ret_val, 1));
+}
+
+test "Access.ofCall, Private, and LoopWrites track C-library call_indirect ranges and non-escape" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. Private escape tracking for memcpy/memmove/memset/memcmp/bcmp/strlen and negative escape controls.
+    const EscCase = enum {
+        memcpy_src,
+        memcpy_dst_void,
+        memcpy_dst_unused_ptr,
+        memcpy_dst_ret_stored,
+        memcpy_dst_ret_loaded,
+        memmove_both_same,
+        memset_dst_void,
+        memset_val_ptr,
+        memcpy_len_ptr,
+        memcmp_args,
+        bcmp_args,
+        strlen_arg,
+        unknown_extern,
+    };
+    for (std.enums.values(EscCase)) |case| {
+        errdefer std.debug.print("esc case {t}\n", .{case});
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const sym_name: []const u8 = switch (case) {
+            .memcpy_src,
+            .memcpy_dst_void,
+            .memcpy_dst_unused_ptr,
+            .memcpy_dst_ret_stored,
+            .memcpy_dst_ret_loaded,
+            .memcpy_len_ptr,
+            => "memcpy",
+            .memmove_both_same => "memmove",
+            .memset_dst_void, .memset_val_ptr => "memset",
+            .memcmp_args => "memcmp",
+            .bcmp_args => "bcmp",
+            .strlen_arg => "strlen",
+            .unknown_extern => "custom_copy",
+        };
+        const sym = try m.internExternSym(a, sym_name);
+        var b = try ssa.SsaBuilder.init(a, "priv_lib", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ext = try b.param(0);
+        const n = try b.param(1);
+        const slot = try b.stackAlloc(32, 8);
+        const callee = try b.externAddr(sym);
+        const eight = try b.constU64(8);
+        var out_val = n;
+        switch (case) {
+            .memcpy_src => _ = try b.callIndirect(callee, .void, &.{ ext, slot, eight }),
+            .memcpy_dst_void => _ = try b.callIndirect(callee, .void, &.{ slot, ext, eight }),
+            .memcpy_dst_unused_ptr => _ = try b.callIndirect(callee, .ptr, &.{ slot, ext, eight }),
+            .memcpy_dst_ret_stored => {
+                const r = try b.callIndirect(callee, .ptr, &.{ slot, ext, eight });
+                try b.store64(ext, r, 0);
+            },
+            .memcpy_dst_ret_loaded => {
+                const r = try b.callIndirect(callee, .ptr, &.{ slot, ext, eight });
+                out_val = try b.load64(r, 0);
+            },
+            .memmove_both_same => _ = try b.callIndirect(
+                callee,
+                .void,
+                &.{ try b.add(slot, eight), slot, eight },
+            ),
+            .memset_dst_void => _ = try b.callIndirect(callee, .void, &.{ slot, try b.constU64(0), eight }),
+            .memset_val_ptr => _ = try b.callIndirect(callee, .void, &.{ ext, slot, eight }),
+            .memcpy_len_ptr => _ = try b.callIndirect(callee, .void, &.{ ext, ext, slot }),
+            .memcmp_args, .bcmp_args => out_val = try b.callIndirect(callee, .u64, &.{ slot, ext, eight }),
+            .strlen_arg => out_val = try b.callIndirect(callee, .u64, &.{slot}),
+            .unknown_extern => _ = try b.callIndirect(callee, .void, &.{ ext, slot, eight }),
+        }
+        try b.ret(out_val);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try ssa.validateFunc(a, &f, null);
+
+        var priv = try Private.init(a, &f, &.{}, &m);
+        defer priv.locals.deinit(a);
+        const slot_id: Id = @intCast(mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
+        const expect_private = switch (case) {
+            .memcpy_src,
+            .memcpy_dst_void,
+            .memcpy_dst_unused_ptr,
+            .memmove_both_same,
+            .memset_dst_void,
+            .memcmp_args,
+            .bcmp_args,
+            .strlen_arg,
+            => true,
+            .memcpy_dst_ret_stored,
+            .memcpy_dst_ret_loaded,
+            .memset_val_ptr,
+            .memcpy_len_ptr,
+            .unknown_extern,
+            => false,
+        };
+        try t.expectEqual(expect_private, priv.alone(&f, Access.init(&f, slot_id, 0, 8)));
+
+        // Verify `Access.ofCall` and `isReadOnlyLibrary` on the call_indirect instruction.
+        const ci: usize = mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect).?;
+        const want_ro = case == .memcmp_args or case == .bcmp_args or case == .strlen_arg;
+        try t.expectEqual(want_ro, isReadOnlyLibrary(&m, &f, ci));
+        const written = Access.ofCall(&f, ci, &.{}, &m);
+        if (want_ro or case == .unknown_extern) {
+            try t.expectEqual(@as(?Access, null), written);
+        } else {
+            try t.expect(written != null);
+            if (case == .memcpy_dst_void or case == .memset_dst_void) {
+                try t.expectEqual(@as(u32, 8), written.?.width);
+                try t.expect(!written.?.overlapsExact(Access.init(&f, slot_id, 8, 8), &f));
+                try t.expect(written.?.overlapsExact(Access.init(&f, slot_id, 0, 8), &f));
+            }
+        }
+    }
+
+    // 2. LoopWrites.collect recognizes read-only library calls and tracks write ranges of memcpy.
+    for ([_]enum { ro_memcmp, ro_strlen, ro_zero_memcpy, wr_const_disjoint, wr_const_overlap, wr_dyn }{
+        .ro_memcmp,
+        .ro_strlen,
+        .ro_zero_memcpy,
+        .wr_const_disjoint,
+        .wr_const_overlap,
+        .wr_dyn,
+    }) |case| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const sym_name: []const u8 = switch (case) {
+            .ro_memcmp => "memcmp",
+            .ro_strlen => "strlen",
+            else => "memcpy",
+        };
+        const sym = try m.internExternSym(a, sym_name);
+        var b = try ssa.SsaBuilder.init(a, "lw_lib", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        const ext = try b.param(0);
+        const n = try b.param(1);
+        const slot = try b.stackAlloc(32, 8);
+        const callee = try b.externAddr(sym);
+        switch (case) {
+            .ro_memcmp => _ = try b.callIndirect(callee, .u64, &.{ slot, ext, n }),
+            .ro_strlen => _ = try b.callIndirect(callee, .u64, &.{slot}),
+            .ro_zero_memcpy => _ = try b.callIndirect(callee, .void, &.{ slot, ext, try b.constU64(0) }),
+            .wr_const_disjoint => _ = try b.callIndirect(callee, .void, &.{ slot, ext, try b.constU64(8) }),
+            .wr_const_overlap => _ = try b.callIndirect(callee, .void, &.{ slot, ext, try b.constU64(24) }),
+            .wr_dyn => _ = try b.callIndirect(callee, .void, &.{ slot, ext, n }),
+        }
+        const loaded = try b.load64(slot, 16);
+        try b.ret(loaded);
+        var f = try b.finish();
+        defer f.deinit(a);
+        var priv = try Private.init(a, &f, &.{}, &m);
+        defer priv.locals.deinit(a);
+        const writes = LoopWrites.collect(&f, &.{0}, &.{}, &m).?;
+        const load_idx = mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
+        const load_inst = f.insts.get(load_idx);
+        const want_ro = case == .ro_memcmp or case == .ro_strlen or case == .ro_zero_memcpy;
+        try t.expectEqual(want_ro, writes.isReadOnly());
+        const want_unchanged = want_ro or case == .wr_const_disjoint;
+        try t.expectEqual(want_unchanged, writes.unchanged(&f, &.{}, &priv, load_inst));
+    }
 }

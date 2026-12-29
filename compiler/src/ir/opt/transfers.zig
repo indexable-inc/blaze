@@ -22,7 +22,7 @@ const Transfer = struct { kind: Kind, dest: Id, second: Id, size: u32 };
 
 fn transferAt(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?Transfer {
     const kind = library(m, f, i) orelse return null;
-    if (f.unwinds(i)) return null;
+    if (kind == .bcmp or kind == .strlen or f.unwinds(i)) return null;
     const args = f.callArgsOf(i);
     const n = f.insts.get(args[2]);
     if (n.op != .const_u64 or n.constVal() > @as(u64, if (kind == .memcmp) most_compared else most)) return null;
@@ -267,6 +267,7 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
                 .memcpy, .memmove => 2 * n,
                 // Two loads, what differs in them and in all so far. Zero before, and the answer behind.
                 .memcmp => 4 * n + 2,
+                .bcmp, .strlen => unreachable,
             };
         }
         // The copy of `dest` that stands last is what the call gave.
