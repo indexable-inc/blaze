@@ -1811,3 +1811,27 @@ test "rust.world duplicate candidates ignore labels and docs but keep constants"
     try testing.expect(std.mem.indexOf(u8, run.copies, "crate::right") != null);
     try testing.expect(std.mem.indexOf(u8, run.copies, "crate::different") == null);
 }
+
+test "rust.world a number has its sign, also in a type of 24 bits" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    var out: rust.mono.Product = .{};
+    const c = try rust.compile.add(
+        &s,
+        header ++ "const LOW: i24 = -3; fn low() -> i24 { LOW } fn run() -> i32 { -7 }",
+        &out,
+        .rust2024,
+        &.{},
+    );
+    var db = try s.queries(1);
+    var to: Io.Writer.Allocating = .init(a);
+    var errors: Io.Writer.Allocating = .init(a);
+    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &errors.writer, &to.writer);
+    try testing.expectEqualStrings("", errors.written());
+    errdefer debug.print("{s}\n", .{to.written()});
+    for ([_]S{ "\"-3\"", "\"-7\"" }) |number| {
+        try testing.expect(std.mem.indexOf(u8, to.written(), number) != null);
+    }
+}

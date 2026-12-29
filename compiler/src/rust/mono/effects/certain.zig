@@ -30,7 +30,7 @@ pub const Certain = struct {
     }
 
     /// Holds each value of 128 bits, with a sign or without.
-    const Wide = i129;
+    const Wide = i130;
 
     /// How many steps `settled` goes back. A division by a constant that went through three names takes nine: the
     /// comparison with zero, the divisor, two for each name, and the constant. Each step can ask for two operands, so
@@ -170,9 +170,7 @@ pub const Certain = struct {
         if (c.ts.tag(t) != .ct_int) return null;
         const int = c.ts.get(t).ct_int;
         // The bits of a float have another order than its numbers, and two zeros are equal.
-        if (ty.floating(int.ty)) return null;
-        const bits = bitsOf(int);
-        return @intCast((numbers.integer(c.ts, int.ty) orelse return bits).wrapped(bits, false));
+        return if (ty.floating(int.ty)) null else numbers.value(c.ts, int);
     }
 
     fn width(c: Certain, x: g.Operand) ?u32 {
@@ -203,8 +201,4 @@ fn isSigned(t: T) bool {
         if (t == s) return true;
     }
     return false;
-}
-
-pub fn bitsOf(n: anytype) u128 {
-    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
 }
