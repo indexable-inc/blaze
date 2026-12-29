@@ -193,7 +193,8 @@ pub const Crate = struct {
     buffers: List(defs.Source) = .empty,
     /// Of each buffer: where the other end of each delimiter is.
     mates: List(@FieldType(tt.View, "mates")) = .empty,
-    /// Of the buffers that were read from a file, by the crate or by `include!`.
+    /// Of the buffers that were read from a file, by the crate or by `include!`, and of each `f"…"`, which has a copy
+    /// of its file's.
     texts: Map(ids.Buffer, Text) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Without `places` once the crate is built: those are in `written`. Most definitions share one.

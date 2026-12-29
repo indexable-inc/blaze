@@ -19,7 +19,7 @@ const heap = std.heap;
 const mem = std.mem;
 const meta = std.meta;
 
-/// A library, a build script, and the library as unit 1 of a plan where that script is unit 0.
+/// A library without a build script.
 const library: Unit = .{
     .package = .{ .dir = "dep", .name = "dep", .version = "1.0.0" },
     .target = .{ .kind = .lib, .name = "dep", .path = "lib.rs" },
@@ -35,6 +35,7 @@ const library: Unit = .{
     .host = false,
     .harness = false,
 };
+/// The script of `built_by_script`.
 const script_unit: Unit = unit: {
     var unit = library;
     unit.target = .{ .kind = .build, .name = "build", .path = "build.rs" };
@@ -43,6 +44,7 @@ const script_unit: Unit = unit: {
     unit.host = true;
     break :unit unit;
 };
+/// Only for a plan whose unit 0 is `script_unit`.
 const built_by_script: Unit = unit: {
     var unit = library;
     unit.build_script = 0;
@@ -190,7 +192,6 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
         \\
     ;
     const copy = "#[lang=\"copy\"] pub trait Copy {} ";
-    var failed: usize = 0;
     for ([_]struct { source: []const u8, right: Given, wrong: Given }{
         .{
             .source = copy ++ "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn f() -> u8 { 256 }",
@@ -253,17 +254,13 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             const worktree, const given, const status, const known = step;
             const run = try Fixture.run(a, at, worktree, given);
             const key = run.keys[1];
-            const found = run.own.past == null;
-            const same = mem.eql(u8, &key, &(first orelse key));
             if (first == null) first = key;
-            if (run.status == status and found == known and same == (status == 0)) continue;
-            debug.print("{s}\nstep {d}: status {d}, known {}, the key of the first {}\n", .{
-                case.source, n, run.status, found, same,
-            });
-            failed += 1;
+            errdefer debug.print("step {d}\n", .{n});
+            try t.expectEqual(status, run.status);
+            try t.expectEqual(known, run.own.past == null);
+            try t.expectEqual(status == 0, mem.eql(u8, &first.?, &key));
         }
     }
-    try t.expectEqual(0, failed);
 }
 
 test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while isolating CARGO_MANIFEST_DIR" {
@@ -349,18 +346,35 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     try t.expectEqual(1, dir_b.checked);
 }
 
+const Reader = *const fn (A, []const u8) anyerror![]const u8;
+
 /// The crate of `worktree` after its macros.
-fn expanded(a: A, worktree: []const u8, read: *const fn (A, []const u8) anyerror![]const u8) !names.Crate {
-    const symbols = try a.create(names.Symbols);
-    try symbols.init(a);
+fn expanded(a: A, worktree: []const u8, read: Reader) !names.Crate {
+    return expandedOn(a, null, worktree, read, .rust2024);
+}
+
+/// The same on a standard library, or without one.
+fn expandedOn(
+    a: A,
+    library_crate: ?*const names.Crate,
+    worktree: []const u8,
+    read: Reader,
+    edition: ids.Edition,
+) !names.Crate {
+    const symbols = if (library_crate) |lib| lib.options.symbols else made: {
+        const symbols = try a.create(names.Symbols);
+        try symbols.init(a);
+        break :made symbols;
+    };
     const c = try names.build(a, .{
         .symbols = symbols,
-        .id = @fromBackingInt(0),
+        .id = @fromBackingInt(@intFromBool(library_crate != null)),
+        .libraries = if (library_crate) |lib| &.{lib} else &.{},
         .name = "demo",
         .file = try fs.path.join(a, &.{ worktree, "src", "lib.rs" }),
         .printed = .{ .dir = worktree, .as = "" },
         .read = read,
-        .edition = .rust2024,
+        .edition = edition,
         .env = &.{.{ .key = "CARGO_MANIFEST_DIR", .value = worktree }},
     });
     for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
@@ -411,13 +425,14 @@ test "rust.reuse verdict content has the lines of an included file, and none of 
     };
     const item = "pub fn f() {}";
     var first: ?Key = null;
-    for ([_]struct { before_source: []const u8, made: []const u8, same: bool }{
-        .{ .before_source = "", .made = "/**/ " ++ item, .same = true },
-        .{ .before_source = "\n// Moved.\n", .made = "/**/ " ++ item, .same = true },
-        .{ .before_source = "", .made = "\n" ++ item, .same = false },
-        // The same line in another column, by a comment of as many bytes.
-        .{ .before_source = "", .made = "/**/" ++ item ++ " ", .same = false },
-        .{ .before_source = "", .made = "/*é*/" ++ item, .same = false },
+    // All files that were made have as many bytes.
+    for ([_]struct { before_source: []const u8 = "", made: []const u8 = "/**/  " ++ item, same: bool }{
+        .{ .same = true },
+        .{ .before_source = "\n// Moved.\n", .same = true },
+        // On another line, at another column by a character of two bytes, and one byte earlier.
+        .{ .made = "/**/ \n" ++ item, .same = false },
+        .{ .made = "/*é*/" ++ item, .same = false },
+        .{ .made = "/**/ " ++ item ++ " ", .same = false },
     }, 0..) |case, n| {
         errdefer debug.print("case {d}\n", .{n});
         State.before_source = case.before_source;
@@ -426,6 +441,37 @@ test "rust.reuse verdict content has the lines of an included file, and none of 
         if (first == null) first = key;
         try t.expectEqual(case.same, mem.eql(u8, &first.?, &key));
     }
+}
+
+test "rust.reuse verdict content does not have the lines around a text with holes" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        threadlocal var source: []const u8 = "";
+
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return source;
+        }
+    };
+    State.source =
+        \\#![no_core] pub mod pre { pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
+        \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
+        \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
+    ;
+    const lib = try expanded(a, "/tmp/library", State.read);
+    const item = "fn f(n: u8) { f\"{n}\"; }";
+    var digests: [2]Key = undefined;
+    for ([_][]const u8{ item, "// Moved.\n" ++ item ++ "\n// More.\n" }, &digests) |source, *out| {
+        State.source = source;
+        const c = try expandedOn(a, &lib, "/tmp/wt-a", State.read, .blaze2027);
+        try t.expectEqual(1, c.builtins.inputs.count());
+        out.* = content(&c);
+    }
+    try t.expectEqual(digests[0], digests[1]);
 }
 
 test "rust.reuse verdict content distinguishes tokens that only their macro tells apart" {
@@ -443,7 +489,6 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
         }
     };
     const c = try expanded(a, "/tmp/wt-a", State.read);
-    const before = content(&c);
     // As a procedural macro gives the same text, but as a name of its caller, at another place, of an older edition or
     // with other spaces.
     var changed: usize = 0;
@@ -454,7 +499,7 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
         const kept = source.tokens.origin;
         defer source.tokens.origin = kept;
         source.tokens.origin = .{ .loose = origins };
-        try t.expectEqual(before, content(&c));
+        const before = content(&c);
         for (origins) |*o| {
             const was = o.*;
             defer o.* = was;

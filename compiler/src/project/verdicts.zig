@@ -406,14 +406,12 @@ pub fn content(c: *const Crate) Key {
         const t = source.tokens;
         h.update(mem.asBytes(&@as(u64, t.tags.len)));
         h.update(mem.sliceAsBytes(t.tags));
-        const included = if (source.from == .call) c.texts.getPtr(@fromBackingInt(@intCast(buf_idx))) else null;
-        if (included) |text| {
-            for ([_][]const u32{ text.lines, text.rest }) |offsets| {
-                h.update(mem.asBytes(&@as(u64, offsets.len)));
-                h.update(mem.sliceAsBytes(offsets));
-            }
+        // What a macro gave can have the same text and another meaning.
+        t.origin.hash(&h);
+        // An included file. An `f"…"` has a text too, that of its file, and origins of its own.
+        if (source.from == .call and t.origin == .file) {
+            if (c.texts.getPtr(@fromBackingInt(@intCast(buf_idx)))) |text| text.hashPlaces(t.starts.?, &h);
         }
-        const starts = if (included != null) t.starts else null;
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
             if (symbol != .empty) {
@@ -421,9 +419,6 @@ pub fn content(c: *const Crate) Key {
                 h.update(mem.asBytes(&@as(u64, text.len)));
                 h.update(text);
             }
-            if (starts) |offsets| h.update(mem.asBytes(&offsets.at(i)));
-            // What a macro gave can have the same text and another meaning.
-            if (t.origin != .file) hashValue(&h, c, t.origin.at(i));
             if (has_inputs) {
                 if (c.builtins.inputs.get(.{
                     .buffer = @fromBackingInt(@intCast(buf_idx)),
@@ -438,7 +433,7 @@ pub fn content(c: *const Crate) Key {
     return h.end();
 }
 
-/// Hashes a value by its content: the decoded input of a builtin macro, or what a macro said of a token.
+/// Hashes decoded builtin macro inputs (`format!`, `asm!`) whose evaluated strings live outside token text.
 fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
     const V = @TypeOf(v);
     if (V == ids.Symbol) {
@@ -479,7 +474,7 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
                 inline else => |one| hashValue(h, c, one),
             }
         },
-        .@"enum" => |x| h.update(mem.asBytes(&@as(std.math.ByteAlignedInt(x.tag_type), @backingInt(v)))),
+        .@"enum" => h.update(mem.asBytes(&@as(u64, @backingInt(v)))),
         .int => h.update(mem.asBytes(&v)),
         .bool => h.update(&.{@intFromBool(v)}),
         .void => {},

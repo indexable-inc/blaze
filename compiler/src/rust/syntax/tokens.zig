@@ -7,6 +7,7 @@ const lexer = @import("lexer.zig");
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
+const mem = std.mem;
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
@@ -57,7 +58,7 @@ pub const Tokens = struct {
 
         /// Whether a token here is written so.
         pub fn has(w: Words, s: ids.Symbol) bool {
-            return std.mem.findScalar(ids.Symbol, switch (w) {
+            return mem.findScalar(ids.Symbol, switch (w) {
                 .all => |x| x,
                 .few => |x| x.words.present(),
             }, s) != null;
@@ -150,6 +151,20 @@ pub const Tokens = struct {
                 .loose => |x| x[i],
                 .kept => |k| k.at(i),
             };
+        }
+
+        /// By content, which is the same in the next run while no address is.
+        pub fn hash(o: Origins, h: anytype) void {
+            std.hash.autoHash(h, std.meta.activeTag(o));
+            switch (o) {
+                .file => {},
+                .loose => |x| for (x) |origin| std.hash.autoHash(h, origin),
+                .kept => |k| {
+                    h.update(mem.asBytes(&@as(u64, k.runs.len)));
+                    h.update(mem.sliceAsBytes(k.runs));
+                    h.update(mem.sliceAsBytes(k.words));
+                },
+            }
         }
 
         /// As small as they get. `a` keeps them.

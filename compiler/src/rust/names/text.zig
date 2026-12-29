@@ -1,8 +1,10 @@
 //! What stays of a source file's text: enough for the line and column of each byte. The bytes themselves are read again
 //! by the few that show them.
 const std = @import("std");
+const Near = @import("../../store/near.zig").Near;
 const A = std.mem.Allocator;
 const Str = []const u8;
+const mem = std.mem;
 
 pub const Text = struct {
     pub const unsaved = .{ "bytes", "placed" };
@@ -28,7 +30,7 @@ pub const Text = struct {
         lines[0] = 0;
         var at: usize = 0;
         for (lines[1..]) |*start| {
-            at = std.mem.findScalarPos(u8, bytes, at, '\n').? + 1;
+            at = mem.findScalarPos(u8, bytes, at, '\n').? + 1;
             start.* = @intCast(at);
         }
         var rest: std.ArrayList(u32) = .empty;
@@ -55,6 +57,14 @@ pub const Text = struct {
             .rest = try rest.toOwnedSlice(a),
             .placed = placed,
         };
+    }
+
+    /// Hashes the line and column of each token, where `starts` has the first byte of each.
+    pub fn hashPlaces(t: *const Text, starts: *const Near, h: anytype) void {
+        h.update(mem.asBytes(&[_]u64{ t.len, t.lines.len, t.rest.len, starts.len() }));
+        h.update(mem.sliceAsBytes(t.lines));
+        h.update(mem.sliceAsBytes(t.rest));
+        for (0..starts.len()) |i| h.update(mem.asBytes(&starts.at(i)));
     }
 
     /// How many of `list`, which rises, are at most `at`.

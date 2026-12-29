@@ -570,12 +570,7 @@ pub const Kept = struct {
                 const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
                 add(&h, i);
                 hashPrinted(&h, c.options.printed, text.file);
-                if (!positions) continue;
-                add(&h, .{ text.lines, text.rest, text.len });
-                if (src.tokens.starts) |starts| {
-                    add(&h, starts.len());
-                    for (0..starts.len()) |j| add(&h, starts.at(@intCast(j)));
-                }
+                if (positions) if (src.tokens.starts) |starts| text.hashPlaces(starts, &h);
             }
         }
         return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
