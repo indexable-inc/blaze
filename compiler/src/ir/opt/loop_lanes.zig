@@ -406,6 +406,7 @@ pub const Draft = struct {
     /// The number of the first new block.
     start_block: Block,
     insts: ArrayList(struct { block: u32, x: ssa.Inst }) = .empty,
+    call_args: ArrayList(Id) = .empty,
     blocks: u32 = 0,
     /// The block that instructions go to.
     now: u32 = 0,
@@ -798,6 +799,15 @@ pub const Draft = struct {
     pub fn put(d: *Draft, x: ssa.Inst) Error!Id {
         try d.insts.append(d.a, .{ .block = d.now, .x = x });
         return d.base + @as(Id, @intCast(d.insts.items.len - 1));
+    }
+
+    pub fn putArgs(d: *Draft, x: ssa.Inst, args: []const Id) Error!Id {
+        assert(x.op.operands() == .arguments);
+        var copy = x;
+        copy.lhs = @intCast(d.call_args.items.len);
+        copy.rhs = @intCast(args.len);
+        try d.call_args.appendSlice(d.a, args);
+        return d.put(copy);
     }
 
     pub fn inst(d: *const Draft, v: Id) ssa.Inst {
@@ -1577,8 +1587,17 @@ pub const Draft = struct {
         }.of;
         for (d.insts.items, ids) |i, id| {
             var x = i.x;
-            var inputs = i.x.directOperands();
-            while (inputs.next()) |input| input.setDirect(&x, there(d, ids, input.value));
+            if (x.op.operands() == .arguments) {
+                const arg_start: u32 = @intCast(f.call_args.items.len);
+                for (d.call_args.items[x.lhs..][0..x.rhs]) |arg| {
+                    try f.call_args.append(a, there(d, ids, arg));
+                }
+                x.lhs = arg_start;
+            } else {
+                assert(x.op.operands() != .indirect);
+                var inputs = i.x.directOperands();
+                while (inputs.next()) |input| input.setDirect(&x, there(d, ids, input.value));
+            }
             for (x.targets()) |to| {
                 if (to) |t| {
                     if (t.* >= d.start_block) {

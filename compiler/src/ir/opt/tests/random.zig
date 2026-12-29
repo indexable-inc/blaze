@@ -73,6 +73,14 @@ test "rotated loops keep what random programs do" {
     }.pass));
 }
 
+test "unrolled loops keep what random programs do" {
+    try check(testing.allocator, 400, each(struct {
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            _ = try @import("../loop_unroll.zig").run(a, f, scratch);
+        }
+    }.pass));
+}
+
 test "one function optimized alone keeps what random programs do" {
     try check(testing.allocator, 400, each(struct {
         fn pass(a: Allocator, f: *ssa.Function, _: Allocator) !void {
