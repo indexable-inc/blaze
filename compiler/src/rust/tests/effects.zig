@@ -6,7 +6,6 @@ const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
 const effects = @import("../mono/effects/mod.zig");
-const S = []const u8;
 const header = mono.fixture[0..mem.indexOf(u8, mono.fixture, "fn leaf").?];
 /// With closures, and a block of assembly.
 const closures = mono.closure_fixture[0..mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
@@ -16,7 +15,7 @@ const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 const leaf = "unsafe extern \"C\" { fn leaf()->i32; } fn bridge()->i32 { unsafe(ffi) {leaf()} } ";
 
 test "rust.ext_effects instances and witnesses" {
-    const cases = [_]struct { S, ?S }{
+    const cases = [_]struct { []const u8, ?[]const u8 }{
         .{ "#[blaze::pure] " ++ entry ++ "{ 3 }", null },
         .{
             leaf ++ "#[blaze::noalloc] " ++ entry ++ "{ bridge() }",
@@ -134,7 +133,7 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
 }
 
 test "rust.ext_effects a bounds assertion panics, and what the panic does on its way does not count" {
-    for ([_]struct { S, ?S }{
+    for ([_]struct { []const u8, ?[]const u8 }{
         .{ "#[blaze::noalloc]", null },
         .{ "#[blaze::nonblocking] #[blaze::sans_io]", null },
         .{ "#[blaze::nopanic]", "Forbidden effect panic in get" },
@@ -160,7 +159,7 @@ test "rust.ext_effects a bounds assertion panics, and what the panic does on its
 }
 
 test "rust.ext_effects trust stops just the promised effects at the caller boundary" {
-    for ([_]S{ "nopanic", "nonblocking", "noalloc", "pure" }) |mark| {
+    for ([_][]const u8{ "nopanic", "nonblocking", "noalloc", "pure" }) |mark| {
         var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -195,7 +194,7 @@ test "rust.ext_effects trust stops just the promised effects at the caller bound
 }
 
 test "rust.ext_effects trust requires one nonempty reason" {
-    for ([_]S{
+    for ([_][]const u8{
         "",                "trusted",              "trusted = 1",   "trusted = \"\"",
         "trusted = r\"\"", "trusted = \"x\", foo", "other = \"x\"",
     }) |args| {
@@ -247,7 +246,7 @@ test "rust.ext_effects pure pointers check targets and widen only to ordinary po
         "#[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} " ++
         "fn apply(p:pure fn()->i32)->i32 / {} {p()} fn three()->i32{3} ";
     const Outcome = enum { accepted, effect, mismatch };
-    for ([_]struct { S, Outcome }{
+    for ([_]struct { []const u8, Outcome }{
         .{ entry ++ "/ {} {apply(three)}", .accepted },
         .{ "const P:pure fn()->i32=three; " ++ entry ++ "/ {} {apply(P)}", .accepted },
         .{ "static P:pure fn()->i32=three; " ++ entry ++ "{apply(P)}", .accepted },
@@ -302,7 +301,7 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         "impl Primitive for bool { type Storage = Align1<u8>; } impl<T> Primitive for *mut T { type Storage = Align8<*mut T>; } #[repr(C)] struct Atomic<T: Primitive> { v: Cell<T::Storage> } ";
     const turn = "#[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; ";
     const refined = "#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}} ";
-    for ([_]struct { S, ?S }{
+    for ([_]struct { []const u8, ?[]const u8 }{
         .{
             turn ++
                 refined ++
@@ -567,11 +566,80 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
     }
 }
 
+const Assembled = struct {
+    head: []const u8,
+    value: []const u8 = "x",
+    call: []const u8,
+
+    const plain: Assembled = .{ .head = "fn f()->u32", .call = "f()" };
+    /// The definition of a generic function has no code, so there the text is all that says what it does.
+    const generic: Assembled = .{
+        .head = "fn f<G:Fn()->u32>(g:G)->u32",
+        .value = "g() ^ x",
+        .call = "f(|| unsafe {leaf()})",
+    };
+    const with_number: Assembled = .{
+        .head = "fn f<G:Fn()->u32,const N:u32>(g:G)->u32",
+        .value = "g() ^ x",
+        .call = "f::<_,208>(|| unsafe {leaf()})",
+    };
+
+    /// Compiles this function with a `limit` and `text` as its block, and says whether the block broke it.
+    fn breaks(
+        f: Assembled,
+        a: mem.Allocator,
+        out: *mono.Product,
+        before: []const u8,
+        limit: []const u8,
+        text: []const u8,
+    ) !bool {
+        out.cfg = &.{.{ .key = "target_arch", .value = "x86_64" }};
+        errdefer debug.print("{s} {s} {s}\n", .{ f.head, text, out.fault orelse "" });
+        const source = try mem.concat(a, u8, &.{
+            closures, before, "#[blaze::limit(", limit, ")] ",         f.head, " { let x: u32; unsafe { ",
+            text,     " } ",  f.value,           " } ", entry ++ "{ ", f.call, " as i32 }",
+        });
+        rust.compile.single(a, source, null, out) catch |err| {
+            if (err != error.EffectViolation) return err;
+            const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", limit, " in f" });
+            try testing.expect(mem.startsWith(u8, out.fault.?, fault));
+            return true;
+        };
+        return false;
+    }
+};
+
+const Does = enum { moves, asks, declared, anything };
+
+/// Checks what a block of assembly counts as, alone and in a generic definition.
+fn does(before: []const u8, text: []const u8, want: Does) !void {
+    for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
+        for ([_]Assembled{ .plain, .generic }, 0..) |f, calls_leaf| {
+            for ([_][]const u8{ "io", "state" }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                var out: mono.Product = .{ .target = target, .audit_caps = true };
+                const broken = try f.breaks(arena.allocator(), &out, before, limit, text);
+                errdefer debug.print("{s} {s} {s}\n", .{ f.head, limit, text });
+                try testing.expectEqual(switch (want) {
+                    .asks => mem.eql(u8, limit, "state"),
+                    .moves, .declared => false,
+                    .anything => true,
+                }, broken);
+                if (broken) continue;
+                // Who asks what a program may reach hears of code that nobody checked. The closure calls such code too.
+                var unchecked = false;
+                for (out.capabilities) |x| unchecked = unchecked or x & effects.opaque_call != 0;
+                try testing.expectEqual(calls_leaf == 1 or want == .declared, unchecked);
+            }
+        }
+    }
+}
+
 test "rust.ext_effects assembly does what its bytes say, then what its author says, and else anything" {
-    const Does = enum { moves, asks, declared, anything };
-    const outside = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} " ++
-        "global_asm!(\".globl outside\", \"outside:\", \"syscall\", \"ret\"); #[unsafe(no_mangle)] extern \"C\" fn named()->u32 { unsafe {leaf()}; 3 } ";
-    const cases = [_]struct { S, Does }{
+    // The last byte of `xgetbv`.
+    const last = "const LAST: u32 = 208; ";
+    for ([_]struct { []const u8, Does }{
         // As in `core::arch`: rbx is not for a text to name as an operand.
         .{
             "asm!(\"mov {0:r}, rbx\", \"cpuid\", \"xchg {0:r}, rbx\", out(reg) x, inout(\"eax\") 7u32 => _, inout(\"ecx\") 0u32 => _, out(\"edx\") _);",
@@ -612,106 +680,49 @@ test "rust.ext_effects assembly does what its bytes say, then what its author sa
             "asm!(\".byte 0x0f, {n}\", n = const 5u32, inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);",
             .anything,
         },
-        // What it names can do more than its own text.
-        .{ "asm!(\"call {g}\", g = sym named, out(\"eax\") x, options(pure, nomem));", .anything },
-        .{ "asm!(\"call named\", out(\"eax\") x, options(pure, nomem));", .anything },
-        .{ "asm!(\"call outside\", out(\"eax\") x, options(pure, nomem));", .anything },
+        // One that may unwind does what its instructions say, but the author's word is not taken for it.
         .{
-            "asm!(\"lea {0:r}, [rip + named]\", \"call {0:r}\", out(reg) _, out(\"eax\") x, options(pure, nomem));",
+            "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _, options(may_unwind));",
+            .asks,
+        },
+        .{ "asm!(\"shl {0:e}, 3\", inout(reg) 39u32 => x, options(may_unwind));", .moves },
+        .{
+            "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, nomem, may_unwind));",
             .anything,
         },
-    };
-    for (cases) |case| {
-        for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
-            const names = mem.find(u8, case[0], "named") != null or mem.find(u8, case[0], "outside") != null;
-            // The definition of a generic function has no code, so there the text is all that says what it does.
-            for ([_][2]S{
-                .{ "fn f()->u32", "f()" },
-                .{ "fn f<G:Fn()->u32>(g:G)->u32", "f(|| unsafe {leaf()})" },
-            }) |shape| {
-                for ([_]S{ "io", "state" }) |effect| {
-                    var arena = heap.ArenaAllocator.init(testing.allocator);
-                    defer arena.deinit();
-                    const a = arena.allocator();
-                    const generic = mem.find(u8, shape[0], "g:G") != null;
-                    var out: mono.Product = .{
-                        .target = target,
-                        .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }},
-                        .audit_caps = true,
-                    };
-                    errdefer debug.print("{s} {s} {s}\n", .{ shape[0], case[0], out.fault orelse "" });
-                    const result = rust.compile.single(a, try mem.concat(a, u8, &.{
-                        closures,
-                        // The last byte of `xgetbv`.
-                        "const LAST: u32 = 208; ",
-                        // An exported function is part of every program, and so is what it calls.
-                        if (names) outside else "",
-                        "#[blaze::limit(",
-                        effect,
-                        ")] ",
-                        shape[0],
-                        " { let x: u32; unsafe { ",
-                        case[0],
-                        if (generic) " } g() ^ x } " else " } x } ",
-                        entry,
-                        "{ ",
-                        shape[1],
-                        " as i32 }",
-                    }), null, &out);
-                    const refused = switch (case[1]) {
-                        .asks => mem.eql(u8, effect, "state"),
-                        .moves, .declared => false,
-                        .anything => true,
-                    };
-                    if (refused) {
-                        try testing.expectError(error.EffectViolation, result);
-                        const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", effect, " in f" });
-                        try testing.expect(mem.startsWith(u8, out.fault.?, fault));
-                    } else {
-                        try result;
-                        // Who asks what a program may reach hears of code that nobody checked. The closure calls such
-                        // code too.
-                        var unchecked = false;
-                        for (out.capabilities) |x| unchecked = unchecked or x & effects.opaque_call != 0;
-                        try testing.expectEqual(generic or case[1] == .declared, unchecked);
-                    }
-                }
-            }
-        }
-    }
+    }) |case| try does(last, case[0], case[1]);
+}
+
+test "rust.ext_effects assembly that names a function or a static counts as anything" {
+    // An exported function is part of every program, and so is what it calls.
+    const outside = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} " ++
+        "global_asm!(\".globl outside\", \"outside:\", \"syscall\", \"ret\"); #[unsafe(no_mangle)] extern \"C\" fn named()->u32 { unsafe {leaf()}; 3 } ";
+    for ([_][]const u8{
+        "asm!(\"call {g}\", g = sym named, out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"call named\", out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"call outside\", out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"lea {0:r}, [rip + named]\", \"call {0:r}\", out(reg) _, out(\"eax\") x, options(pure, nomem));",
+    }) |text| try does(outside, text, .anything);
 }
 
 test "rust.ext_effects assembly with a number that only the instance knows counts as anything in the definition" {
     // `xgetbv`, and with another number `syscall`.
-    for ([_]S{ "N", "{ N + 1 - 1 }" }) |number| {
-        for ([_]S{ "", ", options(pure, nomem, nostack)" }) |options| {
-            for ([_]S{ "io", "state" }) |effect| {
+    inline for (.{ "N", "{ N + 1 - 1 }" }) |number| {
+        inline for (.{ "", ", options(pure, nomem, nostack)" }) |options| {
+            for ([_][]const u8{ "io", "state" }) |limit| {
                 var arena = heap.ArenaAllocator.init(testing.allocator);
                 defer arena.deinit();
-                const a = arena.allocator();
-                var out: mono.Product = .{ .target = .sysv, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
-                const result = rust.compile.single(a, try mem.concat(a, u8, &.{
-                    closures,
-                    "#[blaze::limit(",
-                    effect,
-                    ")] fn f<G:Fn()->u32,const N:u32>(g:G)->u32 { let x: u32; unsafe { asm!(\".byte 0x0f, 0x01, {n}\", n = const ",
-                    number,
-                    ", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _",
-                    options,
-                    "); } g() ^ x } ",
-                    entry,
-                    "{ f::<_,208>(|| unsafe {leaf()}) as i32 }",
-                }), null, &out);
-                try testing.expectError(error.EffectViolation, result);
-                const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", effect, " in f" });
-                try testing.expect(mem.startsWith(u8, out.fault.?, fault));
+                var out: mono.Product = .{ .target = .sysv };
+                const text = "asm!(\".byte 0x0f, 0x01, {n}\", n = const " ++ number ++
+                    ", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _" ++ options ++ ");";
+                try testing.expect(try Assembled.with_number.breaks(arena.allocator(), &out, "", limit, text));
             }
         }
     }
 }
 
 test "rust.ext_effects a test footprint requires one known fact and a reason" {
-    for ([_]S{
+    for ([_][]const u8{
         "#[blaze::footprint]",
         "#[blaze::footprint(hidden)]",
         "#[blaze::footprint(hidden, trusted = \"\")]",
@@ -729,7 +740,7 @@ test "rust.ext_effects a test footprint requires one known fact and a reason" {
 
 test "rust.ext_effects a module limits private functions and may only lifts inherited bits" {
     const prefix = "#![blaze::limit(alloc, block)]\n" ++ header ++ "unsafe extern \"C\" { fn leaf()->i32; } ";
-    for ([_]struct { S, ?S }{
+    for ([_]struct { []const u8, ?[]const u8 }{
         .{ "", "Forbidden effect alloc in bridge -> leaf" },
         .{ "#[blaze::may(alloc)]", "Forbidden effect block in bridge -> leaf" },
         .{ "#[blaze::may(alloc, block)]", null },
@@ -768,7 +779,7 @@ test "rust.ext_effects a generic function answers for its walk and not for what 
         "#[blaze::limit(io)] fn each<F:FnMut(i32)>(mut f:F) {let mut w=walk(); if let Option::Some(x)=w.next() {f(x)}} ";
     const holds = "#[blaze::limit(io)] fn each<F:FnMut(i32)>(mut f:F) {let w=walk(); f(1)} ";
     // The loop takes the walk in place, so the program has no function for it, and only its source says what it does.
-    for ([_]struct { S, S, bool }{
+    for ([_]struct { []const u8, []const u8, bool }{
         .{ "gen fn walk()->i32 {yield 1; yield 2;} ", each, true },
         .{ "gen fn walk()->i32 {far(3); yield 1;} ", each, false },
         .{ "gen fn walk()->i32 {let k=K(3); yield 1;} ", each, false },

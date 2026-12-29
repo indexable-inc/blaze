@@ -1,10 +1,11 @@
 //! Whether code only moves registers or asks the processor what it is, by the bytes of its instructions.
 const std = @import("std");
 
-/// What code reads beyond memory, the system and its own jumps, none of which it touches. Null where an instruction is
-/// not `cpuid`, `xgetbv` or one that changes only general registers from others: `mov`, `xchg`, `or` and `shl`, which
-/// the texts around those two need. Bytes that are not in this list are refused, whatever they do.
-pub fn reads(code: []const u8) ?enum { registers, processor } {
+pub const Reads = enum { registers, processor };
+
+/// What the code depends on besides its operands. Null for any instruction that is not in this list: `cpuid`, `xgetbv`,
+/// and what the texts around those two need, `mov`, `xchg`, `or` and `shl` between general registers.
+pub fn reads(code: []const u8) ?Reads {
     var asks = false;
     var i: usize = 0;
     while (i < code.len) {
@@ -51,7 +52,7 @@ test "codegen.x86_64 code that only moves registers or asks the processor is kno
     const x86 = @import("asm.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for ([_]struct { @TypeOf(reads("")), []const u8 }{
+    for ([_]struct { ?Reads, []const u8 }{
         .{ .processor, "cpuid" },
         .{ .processor, "xgetbv" },
         .{ .processor, "mov r10, rbx\ncpuid\nxchg r10, rbx" },
