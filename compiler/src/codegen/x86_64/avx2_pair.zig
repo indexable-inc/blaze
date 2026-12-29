@@ -14,6 +14,7 @@ const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
 const Function = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const lang = std.lang;
 
 const window_max: usize = 32;
 const chain_max: usize = 16;
@@ -2703,6 +2704,7 @@ const x86 = @import("../x86_64.zig");
 
 pub const Avx2Stats = struct {
     loads_256: usize = 0,
+    mem_ops_256: usize = 0,
     stores_256: usize = 0,
     loads_512: usize = 0,
     stores_512: usize = 0,
@@ -2763,7 +2765,10 @@ pub fn inspectAvx2(code: []const u8) Avx2Stats {
                 is_l1 = true;
                 if (ll == 1) {
                     stats.evex_256_total += 1;
-                    if (s.kind == .load and s.width == 32) stats.loads_256 += 1;
+                    if (s.kind == .load and s.width == 32) {
+                        stats.loads_256 += 1;
+                        if (s.mem_arith != .none) stats.mem_ops_256 += 1;
+                    }
                     if (s.kind == .store and s.width == 32) stats.stores_256 += 1;
                     if (map == 1 and pp == 1 and op == 0xd4) stats.vpaddq_256 += 1;
                     if (map == 1 and pp == 1 and op == 0x58) stats.vaddpd_256 += 1;
@@ -2815,7 +2820,10 @@ pub fn inspectAvx2(code: []const u8) Avx2Stats {
             if (l_bit) {
                 is_l1 = true;
                 stats.vex_l1_total += 1;
-                if (s.kind == .load and s.width == 32) stats.loads_256 += 1;
+                if (s.kind == .load and s.width == 32) {
+                    stats.loads_256 += 1;
+                    if (s.mem_arith != .none) stats.mem_ops_256 += 1;
+                }
                 if (s.kind == .store and s.width == 32) stats.stores_256 += 1;
                 if (map == 1 and pp == 1 and op == 0xd4) stats.vpaddq_256 += 1;
                 if (map == 1 and pp == 1 and op == 0x58) stats.vaddpd_256 += 1;
@@ -2939,7 +2947,7 @@ test "x86 AVX2 YMM pairs array_sum loop_lanes into 256-bit vmovdqu and vpaddq wi
             if (CpuFeatures.native().avx2) {
                 var arena = try @import("../jit.zig").JitArena.load(a, &avx2_img);
                 defer arena.deinit();
-                const abi: std.lang.CallingConvention = if (mode == .native)
+                const abi: lang.CallingConvention = if (mode == .native)
                     .{ .x86_64_sysv = .{} }
                 else
                     .{ .x86_64_win = .{} };
@@ -3079,7 +3087,7 @@ test "x86 AVX2 YMM pairs f64 dot product (vmulpd+vaddpd and vfmadd231pd) bit-exa
 
         if (comptime host.cpu.arch == .x86_64) {
             if (CpuFeatures.native().avx2 and CpuFeatures.native().fma) {
-                const abi: std.lang.CallingConvention = if (mode == .native)
+                const abi: lang.CallingConvention = if (mode == .native)
                     .{ .x86_64_sysv = .{} }
                 else
                     .{ .x86_64_win = .{} };
@@ -3235,7 +3243,7 @@ test "x86 AVX2 YMM vector map, shifts, calls, tail-calls, and Win64 callee-saved
             if (CpuFeatures.native().avx2) {
                 var arena = try @import("../jit.zig").JitArena.load(a, &avx2_img);
                 defer arena.deinit();
-                const abi: std.lang.CallingConvention = if (mode == .native)
+                const abi: lang.CallingConvention = if (mode == .native)
                     .{ .x86_64_sysv = .{} }
                 else
                     .{ .x86_64_win = .{} };
@@ -5118,5 +5126,637 @@ test "x86 AVX-512 quad-pick preserves intermediate feeding a paired vfma accumul
         defer img_231.deinit(a);
         try testing.expect(mf.checked_213);
         try testing.expect(mf.checked_231);
+    }
+}
+
+test "x86 AVX2 256-bit memory-operand folding across ALU, FMA, vpshufb, SIB, unaligned, pressure, and anti-aliasing" {
+    const a = testing.allocator;
+    const host = @import("builtin");
+    const avx2_cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .fma = true };
+    // AVX-512F+VL without BW/DQ keeps 256-bit YMM pairing while opening `ymm16..31` EVEX registers.
+    const avx512_vl_cpu: CpuFeatures = .{
+        .avx = true,
+        .avx2 = true,
+        .fma = true,
+        .avx512f = true,
+        .avx512vl = true,
+    };
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. 8x f32 FMA dot product with SIB-indexed addressing (`gep(base, idx, 4)` + `vfmadd231ps ymm, ymm,
+    //    [base+idx*4]`).
+    const fma_f32_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "dot_fma_f32", &.{ .ptr, .ptr, .u64, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const n = try b.param(2);
+        const out = try b.param(3);
+        const zero = try b.v128(.vsplat32, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .f32x4);
+        try b.declareVar(2, .f32x4);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, zero);
+        try b.writeVar(2, entry, zero);
+        try b.branch(try b.cmp(.cmp_ult, try b.constU64(0), n), head, exit);
+        b.switchToBlock(head);
+        const idx = try b.readVar(0, head);
+        const acc0 = try b.readVar(1, head);
+        const acc1 = try b.readVar(2, head);
+        const ptr_a = try b.gep(pa, idx, 4);
+        const ptr_b = try b.gep(pb, idx, 4);
+        const a0 = try b.load128(.f32x4, ptr_a, 0);
+        const a1 = try b.load128(.f32x4, ptr_a, 16);
+        const b0 = try b.load128(.f32x4, ptr_b, 0);
+        const b1 = try b.load128(.f32x4, ptr_b, 16);
+        const n0 = try b.vfma(.f32x4, a0, b0, acc0);
+        const n1 = try b.vfma(.f32x4, a1, b1, acc1);
+        const next_idx = try b.add(idx, try b.constU64(8));
+        try b.writeVar(0, head, next_idx);
+        try b.writeVar(1, head, n0);
+        try b.writeVar(2, head, n1);
+        try b.branch(try b.cmp(.cmp_ult, next_idx, n), head, exit);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.store128(out, try b.readVar(1, exit), 0);
+        try b.store128(out, try b.readVar(2, exit), 16);
+        try b.ret(NONE);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. Commutative + non-commutative + bitwise + vpmulld + vpshufb + unaligned offset checks:
+    //    - `acc = ((a + b) - c) ^ (d * e)` with folded RHS/LHS loads
+    //    - `lhs_sub = load(c) - acc` (LHS load MUST NOT fold into non-commutative `vpsubd`!)
+    //    - `shuf = vpshufb(tbl, load(mask))` (RHS folds into `vpshufb ymm, ymm, [mem]`)
+    const alu_ops_id = blk: {
+        const vpshufb_lo = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+        const vpshufb_hi = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = true }).encode();
+        var b = try ssa.SsaBuilder.init(a, "alu_memop", &.{ .ptr, .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const pc = try b.param(2);
+        const po = try b.param(3);
+        const a0 = try b.load128(.u32x4, pa, 0);
+        const a1 = try b.load128(.u32x4, pa, 16);
+        const b0 = try b.load128(.u32x4, pb, 0);
+        const b1 = try b.load128(.u32x4, pb, 16);
+        const sum0 = try b.v128(.vadd_u32x4, a0, b0);
+        const sum1 = try b.v128(.vadd_u32x4, a1, b1);
+        const c0 = try b.load128(.u32x4, pc, 0);
+        const c1 = try b.load128(.u32x4, pc, 16);
+        const sub0 = try b.v128(.vsub_u32x4, sum0, c0);
+        const sub1 = try b.v128(.vsub_u32x4, sum1, c1);
+        const d0 = try b.load128(.u32x4, pa, 32);
+        const d1 = try b.load128(.u32x4, pa, 48);
+        const mul0 = try b.v128(.vmul_u32x4, d0, sub0); // LHS folds (commutative)!
+        const mul1 = try b.v128(.vmul_u32x4, d1, sub1);
+        const e0 = try b.load128(.u32x4, pb, 32);
+        const e1 = try b.load128(.u32x4, pb, 48);
+        const xor0 = try b.v128(.vxor128, mul0, e0);
+        const xor1 = try b.v128(.vxor128, mul1, e1);
+        // Non-commutative LHS load: `load(pc+32) - xor` (must preserve exact operand order!).
+        const f0 = try b.load128(.u32x4, pc, 32);
+        const f1 = try b.load128(.u32x4, pc, 48);
+        const lsub0 = try b.v128(.vsub_u32x4, f0, xor0);
+        const lsub1 = try b.v128(.vsub_u32x4, f1, xor1);
+        try b.store128(po, lsub0, 0);
+        try b.store128(po, lsub1, 16);
+        // 256-bit `vpshufb(tbl, load(pb+64))` folds RHS mask load directly into `vpshufb ymm, ymm, [pb+64]`.
+        const m0 = try b.load128(.u8x16, pb, 64);
+        const m1 = try b.load128(.u8x16, pb, 80);
+        const sh0 = try b.encoded(vpshufb_lo, .u8x16, &.{ lsub0, lsub1, m0, m1 });
+        const sh1 = try b.encoded(vpshufb_hi, .u8x16, &.{ lsub0, lsub1, m0, m1 });
+        try b.store128(po, sh0, 32);
+        try b.store128(po, sh1, 48);
+        try b.ret(NONE);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 3. Anti-aliasing negative control: intervening store between `vload128` and `vadd_u32x4` MUST NOT fold.
+    const alias_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "alias_guard", &.{ .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const out = try b.param(1);
+        const old0 = try b.load128(.u32x4, p, 0);
+        const old1 = try b.load128(.u32x4, p, 16);
+        const k = try b.v128(.vsplat32, try b.constU64(100), NONE);
+        // Overwrite `p[0..32]` BEFORE consuming `old0`/`old1`.
+        try b.store128(p, k, 0);
+        try b.store128(p, k, 16);
+        const s0 = try b.v128(.vadd_u32x4, k, old0);
+        const s1 = try b.v128(.vadd_u32x4, k, old1);
+        try b.store128(out, s0, 0);
+        try b.store128(out, s1, 16);
+        try b.ret(NONE);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 4. High register pressure (14 live 256-bit accumulators on AVX2, forcing spills + folded memory ops).
+    const pressure_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "pressure_14", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const po = try b.param(2);
+        var lo_acc: [14]Id = undefined;
+        var hi_acc: [14]Id = undefined;
+        for (0..14) |k| {
+            const off: u32 = @intCast(k * 32);
+            lo_acc[k] = try b.load128(.u32x4, pa, off);
+            hi_acc[k] = try b.load128(.u32x4, pa, off + 16);
+        }
+        for (0..14) |k| {
+            const off: u32 = @intCast(k * 32);
+            const x0 = try b.load128(.u32x4, pb, off);
+            const x1 = try b.load128(.u32x4, pb, off + 16);
+            lo_acc[k] = try b.v128(.vadd_u32x4, lo_acc[k], x0);
+            hi_acc[k] = try b.v128(.vadd_u32x4, hi_acc[k], x1);
+        }
+        for (0..14) |k| {
+            const off: u32 = @intCast(k * 32);
+            try b.store128(po, lo_acc[k], off);
+            try b.store128(po, hi_acc[k], off + 16);
+        }
+        try b.ret(NONE);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    inline for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+        var img = try x86.compileModuleFor(a, &m, mode, avx2_cpu);
+        defer img.deinit(a);
+
+        const st_fma = inspectAvx2(img.functionBytes(fma_f32_id));
+        try testing.expect(st_fma.mem_ops_256 >= 1);
+        try testing.expect(st_fma.vzeroupper_before_all_exits);
+
+        const st_alu = inspectAvx2(img.functionBytes(alu_ops_id));
+        // `vadd`, `vsub` (RHS), `vmul` (LHS commutative), `vxor`, `vpshufb` (RHS) all fold -> >= 5 mem ops!
+        try testing.expect(st_alu.mem_ops_256 >= 5);
+        try testing.expect(st_alu.vzeroupper_before_all_exits);
+
+        const st_alias = inspectAvx2(img.functionBytes(alias_id));
+        try testing.expectEqual(@as(usize, 0), st_alias.mem_ops_256);
+
+        const st_pres = inspectAvx2(img.functionBytes(pressure_id));
+        try testing.expect(st_pres.mem_ops_256 >= 14);
+        try testing.expect(st_pres.vzeroupper_before_all_exits);
+
+        // Also compile under AVX-512F+VL so EVEX `ymm16..31` 256-bit memory ops are verified by `regalloc_check`.
+        var img512 = try x86.compileModuleFor(a, &m, mode, avx512_vl_cpu);
+        defer img512.deinit(a);
+        try testing.expect(inspectAvx2(img512.functionBytes(pressure_id)).mem_ops_256 >= 14);
+
+        if (comptime host.cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2 and CpuFeatures.native().fma) {
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var jit = try @import("../jit.zig").JitArena.load(a, &img);
+                defer jit.deinit();
+
+                // 1. Live JIT `dot_fma_f32` on deliberately UNALIGNED byte offsets (+1/+3 bytes).
+                const run_fma = try jit.getFn(
+                    *const fn ([*]const u8, [*]const u8, u64, [*]u8) callconv(abi) void,
+                    fma_f32_id,
+                );
+                var raw_a: [256 * 4 + 7]u8 = @splat(0);
+                var raw_b: [256 * 4 + 7]u8 = @splat(0);
+                var raw_out: [32 + 5]u8 = @splat(0);
+                var want_fma: [8]f32 = @splat(0.0);
+                for (0..64) |k| {
+                    const av: f32 = @as(f32, @floatFromInt(k + 1)) * 0.25 - 3.5;
+                    const bv: f32 = @as(f32, @floatFromInt(64 - k)) * 0.5 + 0.125;
+                    mem.writeInt(u32, raw_a[1 + k * 4 ..][0..4], @bitCast(av), .little);
+                    mem.writeInt(u32, raw_b[3 + k * 4 ..][0..4], @bitCast(bv), .little);
+                    want_fma[k % 8] = @mulAdd(f32, av, bv, want_fma[k % 8]);
+                }
+                run_fma(raw_a[1..].ptr, raw_b[3..].ptr, 64, raw_out[5..].ptr);
+                for (0..8) |lane| {
+                    const got_bits = mem.readInt(u32, raw_out[5 + lane * 4 ..][0..4], .little);
+                    try testing.expectEqual(@as(u32, @bitCast(want_fma[lane])), got_bits);
+                }
+
+                // 2. Live JIT `alu_memop` (unaligned +1/+2/+3 bytes) verifying exact ALU, LHS-sub, and vpshufb.
+                const run_alu = try jit.getFn(
+                    *const fn ([*]const u8, [*]const u8, [*]const u8, [*]u8) callconv(abi) void,
+                    alu_ops_id,
+                );
+                var ba: [96 + 3]u8 = @splat(0);
+                var bb: [96 + 3]u8 = @splat(0);
+                var bc: [96 + 3]u8 = @splat(0);
+                var bo: [64 + 3]u8 = @splat(0);
+                var ua: [16]u32 = undefined;
+                var ub: [16]u32 = undefined;
+                var uc: [16]u32 = undefined;
+                for (0..16) |k| {
+                    ua[k] = @as(u32, @intCast(k + 1)) *% 0x1020_3041;
+                    ub[k] = @as(u32, @intCast(k + 5)) *% 0x0103_0507;
+                    uc[k] = @as(u32, @intCast(k + 9)) *% 0x1113_1719;
+                    mem.writeInt(u32, ba[1 + k * 4 ..][0..4], ua[k], .little);
+                    mem.writeInt(u32, bb[2 + k * 4 ..][0..4], ub[k], .little);
+                    mem.writeInt(u32, bc[3 + k * 4 ..][0..4], uc[k], .little);
+                }
+                var mask_bytes: [32]u8 = undefined;
+                for (0..32) |k| {
+                    mask_bytes[k] = if (k % 5 == 0) 0x80 else @intCast((k * 7 + 3) & 15);
+                    bb[2 + 64 + k] = mask_bytes[k];
+                }
+                run_alu(ba[1..].ptr, bb[2..].ptr, bc[3..].ptr, bo[1..].ptr);
+                var want_lsub_bytes: [32]u8 = undefined;
+                for (0..8) |k| {
+                    const sum = ua[k] +% ub[k];
+                    const sub = sum -% uc[k];
+                    const prod = ua[k + 8] *% sub;
+                    const x = prod ^ ub[k + 8];
+                    const lsub = uc[k + 8] -% x;
+                    mem.writeInt(u32, want_lsub_bytes[k * 4 ..][0..4], lsub, .little);
+                    const got = mem.readInt(u32, bo[1 + k * 4 ..][0..4], .little);
+                    try testing.expectEqual(lsub, got);
+                }
+                for (0..32) |k| {
+                    const lane_base = k & ~@as(usize, 15);
+                    const want_shuf: u8 = if (mask_bytes[k] & 0x80 != 0)
+                        0
+                    else
+                        want_lsub_bytes[lane_base + (mask_bytes[k] & 15)];
+                    try testing.expectEqual(want_shuf, bo[1 + 32 + k]);
+                }
+
+                // 3. Live JIT `alias_guard` proves pre-store values are read despite subsequent overwrite.
+                const run_alias = try jit.getFn(*const fn ([*]u32, [*]u32) callconv(abi) void, alias_id);
+                var alias_buf = [8]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+                var alias_out: [8]u32 = @splat(0);
+                run_alias(&alias_buf, &alias_out);
+                for (0..8) |k| {
+                    try testing.expectEqual(@as(u32, @intCast(100 + k + 1)), alias_out[k]);
+                    try testing.expectEqual(@as(u32, 100), alias_buf[k]);
+                }
+
+                // 4. Live JIT `pressure_14` verifies 14 simultaneous 256-bit accumulators.
+                const run_pres = try jit.getFn(
+                    *const fn ([*]const u32, [*]const u32, [*]u32) callconv(abi) void,
+                    pressure_id,
+                );
+                var pa_buf: [14 * 8]u32 = undefined;
+                var pb_buf: [14 * 8]u32 = undefined;
+                var po_buf: [14 * 8]u32 = @splat(0);
+                for (0..pa_buf.len) |k| {
+                    pa_buf[k] = @as(u32, @intCast(k)) *% 17 +% 3;
+                    pb_buf[k] = @as(u32, @intCast(k)) *% 29 +% 11;
+                }
+                run_pres(&pa_buf, &pb_buf, &po_buf);
+                for (0..pa_buf.len) |k| {
+                    try testing.expectEqual(pa_buf[k] +% pb_buf[k], po_buf[k]);
+                }
+            }
+        }
+    }
+}
+
+test "x86 regalloc_check rejects corrupted 256-bit folded memory operands" {
+    const a = testing.allocator;
+    const checker = @import("../regalloc_check.zig");
+    const avx2_cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .fma = true };
+
+    const MutKind = enum {
+        wrong_disp,
+        wrong_base,
+        wrong_index,
+        wrong_scale,
+        narrow_width,
+        swap_fma_acc,
+        wrong_fma_elem_width,
+        wrong_mem_arith_ord_to_any,
+        wrong_mem_arith_any_to_ord,
+        wrong_mem_arith_fma_to_any,
+    };
+
+    const Dec = decode.Decoder;
+    const MutIsa = struct {
+        inner: Dec,
+        kind: MutKind,
+        target_pos: *?u32,
+
+        pub fn given(self: @This(), pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?checker.Step {
+            var s = self.inner.given(pos, code, sources, words) orelse return null;
+            self.mutate(pos, &s);
+            return s;
+        }
+
+        pub fn decode(self: @This(), pos: u32) ?checker.Step {
+            var s = self.inner.decode(pos) orelse return null;
+            self.mutate(pos, &s);
+            return s;
+        }
+
+        fn mutate(self: @This(), pos: u32, s: *checker.Step) void {
+            if (self.target_pos.*) |tp| {
+                if (pos != tp) return;
+            }
+            if (s.kind != .load or s.width != 32 or s.mem_arith == .none) return;
+            switch (self.kind) {
+                .wrong_disp => {
+                    s.disp += 32;
+                    self.target_pos.* = pos;
+                },
+                .wrong_base => {
+                    s.base = if (s.base == 7) 6 else 7;
+                    self.target_pos.* = pos;
+                },
+                .wrong_index => if (s.index != checker.NO) {
+                    s.index = if (s.index == 7) 6 else 7;
+                    self.target_pos.* = pos;
+                },
+                .wrong_scale => if (s.index != checker.NO) {
+                    s.scale = if (s.scale == 2) 3 else 2;
+                    self.target_pos.* = pos;
+                },
+                .narrow_width => {
+                    s.width = 16;
+                    self.target_pos.* = pos;
+                },
+                .swap_fma_acc => if (s.mem_arith == .fma3_f32 or s.mem_arith == .fma3_f64) {
+                    const tmp = s.a;
+                    s.a = s.c;
+                    s.c = tmp;
+                    self.target_pos.* = pos;
+                },
+                .wrong_fma_elem_width => if (s.mem_arith == .fma3_f32) {
+                    s.mem_arith = .fma3_f64;
+                    self.target_pos.* = pos;
+                },
+                .wrong_mem_arith_ord_to_any => if (s.mem_arith == .ordered) {
+                    s.mem_arith = .any;
+                    self.target_pos.* = pos;
+                },
+                .wrong_mem_arith_any_to_ord => if (s.mem_arith == .any) {
+                    s.mem_arith = .ordered;
+                    self.target_pos.* = pos;
+                },
+                .wrong_mem_arith_fma_to_any => if (s.mem_arith == .fma3_f32 or s.mem_arith == .fma3_f64) {
+                    s.mem_arith = .any;
+                    s.a = checker.NO;
+                    self.target_pos.* = pos;
+                },
+            }
+        }
+    };
+
+    const MutWitness = struct {
+        witness: decode.Witness = .{ .see = see },
+        a: Allocator,
+        kind: MutKind,
+        fired: bool = false,
+        rejected: bool = false,
+
+        fn see(w: *decode.Witness, in: checker.Input, isa: decode.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            var arena = heap.ArenaAllocator.init(self.a);
+            defer arena.deinit();
+            var target_pos: ?u32 = null;
+            const err = checker.For(MutIsa).prove(
+                arena.allocator(),
+                in,
+                .{ .inner = isa, .kind = self.kind, .target_pos = &target_pos },
+            );
+            if (target_pos != null) {
+                self.fired = true;
+                if (err) |_| unreachable else |e| {
+                    assert(e == error.WrongAllocation);
+                    self.rejected = true;
+                }
+            }
+        }
+    };
+
+    // Build 3 tiny modules: (1) SIB-indexed commutative add, (2) ordered sub with disp, (3) FMA3 with disp.
+    var m_add: ssa.Module = .{};
+    defer m_add.deinit(a);
+    {
+        var b = try ssa.SsaBuilder.init(a, "neg_add_sib", &.{ .ptr, .ptr, .u64, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const idx = try b.param(2);
+        const po = try b.param(3);
+        const p = try b.gep(pb, idx, 4);
+        const a0 = try b.load128(.u32x4, pa, 0);
+        const a1 = try b.load128(.u32x4, pa, 16);
+        const b0 = try b.load128(.u32x4, p, 0);
+        const b1 = try b.load128(.u32x4, p, 16);
+        try b.store128(po, try b.v128(.vadd_u32x4, a0, b0), 0);
+        try b.store128(po, try b.v128(.vadd_u32x4, a1, b1), 16);
+        try b.ret(NONE);
+        _ = try m_add.addFunction(a, try b.finish());
+    }
+    var m_sub: ssa.Module = .{};
+    defer m_sub.deinit(a);
+    {
+        var b = try ssa.SsaBuilder.init(a, "neg_sub", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const po = try b.param(2);
+        const a0 = try b.load128(.f32x4, pa, 0);
+        const a1 = try b.load128(.f32x4, pa, 16);
+        const b0 = try b.load128(.f32x4, pb, 32);
+        const b1 = try b.load128(.f32x4, pb, 48);
+        try b.store128(po, try b.v128(.vsub_f32x4, a0, b0), 0);
+        try b.store128(po, try b.v128(.vsub_f32x4, a1, b1), 16);
+        try b.ret(NONE);
+        _ = try m_sub.addFunction(a, try b.finish());
+    }
+    var m_fma: ssa.Module = .{};
+    defer m_fma.deinit(a);
+    {
+        var b = try ssa.SsaBuilder.init(a, "neg_fma", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const pc = try b.param(2);
+        const a0 = try b.load128(.f32x4, pa, 0);
+        const a1 = try b.load128(.f32x4, pa, 16);
+        const b0 = try b.load128(.f32x4, pb, 32);
+        const b1 = try b.load128(.f32x4, pb, 48);
+        const c0 = try b.load128(.f32x4, pc, 0);
+        const c1 = try b.load128(.f32x4, pc, 16);
+        try b.store128(pc, try b.vfma(.f32x4, a0, b0, c0), 0);
+        try b.store128(pc, try b.vfma(.f32x4, a1, b1, c1), 16);
+        try b.ret(NONE);
+        _ = try m_fma.addFunction(a, try b.finish());
+    }
+
+    const cases = [_]struct { m: *const ssa.Module, kind: MutKind }{
+        .{ .m = &m_add, .kind = .wrong_disp },
+        .{ .m = &m_add, .kind = .wrong_base },
+        .{ .m = &m_add, .kind = .wrong_index },
+        .{ .m = &m_add, .kind = .wrong_scale },
+        .{ .m = &m_add, .kind = .narrow_width },
+        .{ .m = &m_add, .kind = .wrong_mem_arith_any_to_ord },
+        .{ .m = &m_sub, .kind = .wrong_disp },
+        .{ .m = &m_sub, .kind = .wrong_mem_arith_ord_to_any },
+        .{ .m = &m_fma, .kind = .wrong_disp },
+        .{ .m = &m_fma, .kind = .swap_fma_acc },
+        .{ .m = &m_fma, .kind = .wrong_fma_elem_width },
+        .{ .m = &m_fma, .kind = .wrong_mem_arith_fma_to_any },
+    };
+    for (cases) |tc| {
+        var mw = MutWitness{ .a = a, .kind = tc.kind };
+        decode.witness = &mw.witness;
+        defer decode.witness = null;
+        var img = try x86.compileModuleFor(a, tc.m, .native, avx2_cpu);
+        defer img.deinit(a);
+        try testing.expect(mw.fired);
+        try testing.expect(mw.rejected);
+    }
+
+    // Negative controls for pending 256-bit load alias barriers: deferring a 256-bit load across
+    // an intervening frame `store_imm`, frame register `store`, or non-frame `store_imm` must be
+    // rejected directly at the intervening store instruction (including dynamic `stack_alloc` GEPs).
+    const StoreBarrierWitness = struct {
+        witness: decode.Witness = .{ .see = see },
+        a: Allocator,
+        rejected_at_store: bool = false,
+
+        fn see(w: *decode.Witness, in: checker.Input, isa: decode.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            var arena = heap.ArenaAllocator.init(self.a);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const ops_arr = in.f.insts.items(.op);
+            const aux_arr = in.f.insts.items(.aux);
+            // Locate the second wide `vload128` (immediately before the intervening store) and the store.
+            var store_inst: u32 = NONE;
+            var load_inst: u32 = NONE;
+            for (ops_arr, 0..) |op, idx| {
+                const i: u32 = @intCast(idx);
+                if (op == .store32) store_inst = i;
+                if (op == .vector and ssa.VectorOp.isWide(aux_arr[i])) {
+                    if (ssa.VectorOp.decode(aux_arr[i])) |vop| {
+                        if (vop == .vload128 and store_inst == NONE) load_inst = i;
+                    }
+                }
+            }
+            assert(load_inst != NONE and store_inst != NONE);
+            var load_mark: ?usize = null;
+            for (in.marks, 0..) |m, k| {
+                if (m.inst == load_inst) {
+                    load_mark = k;
+                    break;
+                }
+            }
+            const lm = load_mark orelse unreachable;
+            const load_start = in.marks[lm].pos;
+            const load_end = if (lm + 1 < in.marks.len) in.marks[lm + 1].pos else in.body_end;
+            assert(load_end > load_start);
+            const load_len = load_end - load_start;
+
+            // Splice out `load_inst`'s emitted bytes so `regalloc_check` defers the 256-bit load and reaches `store_inst`.
+            const mut_code = aa.alloc(u8, isa.code.len - load_len) catch unreachable;
+            @memcpy(mut_code[0..load_start], isa.code[0..load_start]);
+            @memcpy(mut_code[load_start..], isa.code[load_end..]);
+
+            const mut_marks = aa.dupe(checker.Mark, in.marks) catch unreachable;
+            for (mut_marks) |*m| {
+                if (m.pos >= load_end) m.pos -= load_len;
+            }
+            const mut_starts = aa.dupe(u32, in.starts) catch unreachable;
+            for (mut_starts) |*st| {
+                if (st.* >= load_end) st.* -= load_len;
+            }
+            var mut_in = in;
+            mut_in.marks = mut_marks;
+            mut_in.starts = mut_starts;
+            mut_in.body_end -= load_len;
+            mut_in.end -= load_len;
+
+            var fault: checker.Fault = undefined;
+            if (checker.For(Dec).run(aa, mut_in, .{ .code = mut_code }, &fault)) |_| {
+                unreachable;
+            } else |e| {
+                assert(e == error.WrongAllocation);
+                assert(fault.inst == store_inst);
+                assert(fault.kind == .unsupported);
+                self.rejected_at_store = true;
+            }
+        }
+    };
+
+    const StoreCase = enum {
+        stack_gep_store_imm,
+        stack_gep_store_reg,
+        stack_gep_dst_store_reg,
+        heap_store_imm,
+        heap_store_reg,
+    };
+    for ([_]StoreCase{
+        .stack_gep_store_imm,
+        .stack_gep_store_reg,
+        .stack_gep_dst_store_reg,
+        .heap_store_imm,
+        .heap_store_reg,
+    }) |sc| {
+        var m_sb: ssa.Module = .{};
+        defer m_sb.deinit(a);
+        {
+            var b = try ssa.SsaBuilder.init(a, "neg_store_barrier", &.{ .ptr, .ptr, .u64, .u32, .ptr }, .void);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const pa = try b.param(0);
+            const pb = try b.param(1);
+            const idx = try b.param(2);
+            const val = try b.param(3);
+            const po = try b.param(4);
+            const buf = try b.stackAlloc(64, 16);
+            // Initialize stack buffer so the load is well-formed.
+            const init_v = try b.load128(.u32x4, pb, 0);
+            try b.store128(buf, init_v, 0);
+            try b.store128(buf, init_v, 16);
+            try b.store128(buf, init_v, 32);
+            try b.store128(buf, init_v, 48);
+            const p_src = switch (sc) {
+                .heap_store_imm, .heap_store_reg => pb,
+                .stack_gep_dst_store_reg => buf,
+                .stack_gep_store_imm, .stack_gep_store_reg => try b.gep(buf, idx, 4),
+            };
+            const a0 = try b.load128(.u32x4, pa, 0);
+            const a1 = try b.load128(.u32x4, pa, 16);
+            const b0 = try b.load128(.u32x4, p_src, 0);
+            const b1 = try b.load128(.u32x4, p_src, 16);
+            switch (sc) {
+                .stack_gep_store_imm => try b.store32(buf, try b.constU64(7), 0),
+                .stack_gep_store_reg => try b.store32(buf, val, 0),
+                .stack_gep_dst_store_reg => try b.store32(try b.gep(buf, idx, 4), val, 0),
+                .heap_store_imm => try b.store32(pa, try b.constU64(7), 0),
+                .heap_store_reg => try b.store32(pa, val, 0),
+            }
+            try b.store128(po, try b.v128(.vadd_u32x4, a0, b0), 0);
+            try b.store128(po, try b.v128(.vadd_u32x4, a1, b1), 16);
+            try b.ret(NONE);
+            _ = try m_sb.addFunction(a, try b.finish());
+        }
+        var sw = StoreBarrierWitness{ .a = a };
+        decode.witness = &sw.witness;
+        defer decode.witness = null;
+        var img = try x86.compileModuleFor(a, &m_sb, .native, avx2_cpu);
+        defer img.deinit(a);
+        try testing.expect(sw.rejected_at_store);
     }
 }

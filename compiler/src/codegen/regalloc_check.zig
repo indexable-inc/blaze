@@ -67,15 +67,18 @@ pub const Step = struct {
     c: u8 = NO,
     base: u8 = NO,
     index: u8 = NO,
+    scale: u2 = 0,
     width: u8 = 8,
     /// A load that fills what is above the value with its sign.
     signed: bool = false,
     /// `a` and `b` cannot be exchanged.
     order: Order = .none,
-    /// A memory-operand arithmetic/compare load: `.any` checks the memory address against the group's load,
-    /// `.ordered` additionally enforces `c` (LHS) before memory (RHS) for `sub`/`fsub`/`fdiv`,
-    /// `.cmp_reg_mem` enforces `.compare` with `c` (LHS) vs memory (RHS), and `.cmp_mem_reg` memory (LHS) vs `c` (RHS).
-    mem_arith: enum(u3) { none, any, ordered, cmp_reg_mem, cmp_mem_reg } = .none,
+    /// A memory-operand arithmetic/compare/FMA load: `.any` checks the memory address against the group's load,
+    /// `.ordered` additionally enforces `c` (LHS) before memory (RHS) for `sub`/`fsub`/`fdiv` and ordered 256-bit
+    /// vector ops, `.fma3_f32`/`.fma3_f64` checks 256-bit FMA3 accumulator (`a == rd`), multiplicand (`c`), lane
+    /// element width (W=0/W=1), and memory, `.cmp_reg_mem` enforces `.compare` with `c` (LHS) vs memory (RHS),
+    /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS).
+    mem_arith: enum(u3) { none, any, ordered, cmp_reg_mem, cmp_mem_reg, fma3_f32, fma3_f64 } = .none,
     /// A direct immediate-to-memory store (`s.imm` holds the exact stored value for `s.width`).
     store_imm: bool = false,
     /// The low words of `a` and `b` become the two words of vector register `rd`.
@@ -524,6 +527,8 @@ pub fn For(comptime Isa: type) type {
         /// Words of the vector registers that calls, returns and entry code fill by halves.
         joined: List([2]Cell) = .empty,
         deferred: []bool,
+        pending_vec_loads: [8]struct { slot: u32, load_inst: u32 } = undefined,
+        pending_vec_count: u8 = 0,
         group_deps: []u28,
         absorbed: []bool,
         jt_by_head: []u32,
@@ -534,6 +539,15 @@ pub fn For(comptime Isa: type) type {
         last: u32 = 0,
         fp_chain_pos: u32 = 0,
         fp_chain_val: u32 = NONE,
+        vec_mem: ?struct {
+            slot: u32,
+            load_inst: u32,
+            addr: u32,
+            mem_deps: u28,
+            other_deps: u28,
+            arg_idx: u8,
+            consumed: bool = false,
+        } = null,
         begin: u32 = 0,
         const_begin: u32 = 0,
         /// Registers written since this operation began.
@@ -1314,34 +1328,63 @@ pub fn For(comptime Isa: type) type {
                         c.must |= c.group_deps[i];
                         return c.pair(.arith, l, r);
                     }
-                    for (args) |v| c.group_deps[i] |= try c.operand(v);
+                    var arg_deps: [4]u28 = .{ 0, 0, 0, 0 };
+                    var found_vec_mem: ?struct { slot: u32, load_inst: u32, addr: u32, arg_idx: u8 } = null;
+                    for (args, 0..) |v, j| {
+                        const pending_load: ?u32 = if (op == .vector) c.findPendingVecLoad(v) else null;
+                        const dep: u28 = if (pending_load) |load_inst| blk: {
+                            if (found_vec_mem != null or j >= 2 or !ssa.VectorOp.isWide(c.aux[i])) {
+                                return c.fail(.unsupported, NONE, v, .junk);
+                            }
+                            const addr = c.in.f.callArgsOf(load_inst)[0];
+                            found_vec_mem = .{
+                                .slot = v,
+                                .load_inst = load_inst,
+                                .addr = addr,
+                                .arg_idx = @intCast(j),
+                            };
+                            break :blk try c.operand(addr);
+                        } else try c.operand(v);
+                        if (j < arg_deps.len) arg_deps[j] = dep;
+                        c.group_deps[i] |= dep;
+                    }
                     c.must |= c.group_deps[i];
+                    if (found_vec_mem) |vm| {
+                        c.vec_mem = .{
+                            .slot = vm.slot,
+                            .load_inst = vm.load_inst,
+                            .addr = vm.addr,
+                            .mem_deps = arg_deps[vm.arg_idx],
+                            .other_deps = arg_deps[1 - vm.arg_idx],
+                            .arg_idx = vm.arg_idx,
+                        };
+                    }
                     if (op == .encoded and args.len > 1) {
-                        try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                        try c.pair(.arith, arg_deps[0], arg_deps[1]);
                     }
                     if (c.vectorOp(i)) |v| {
                         if (v == .vmla_f32x4 or v == .vmla_f64x2 or v == .vmla_u32x4) {
                             c.fma3 = .{
-                                .acc = try c.operand(args[2]),
-                                .mul0 = try c.operand(args[0]),
-                                .mul1 = try c.operand(args[1]),
+                                .acc = arg_deps[2],
+                                .mul0 = arg_deps[0],
+                                .mul1 = arg_deps[1],
                             };
                         } else if (v == .vonto1 and c.in.abi.x86) {
-                            try c.pair(.arith, try c.operand(args[0]), try c.operand(args[2]));
+                            try c.pair(.arith, arg_deps[0], arg_deps[2]);
                         } else if (v.ordered()) {
-                            const l = try c.operand(args[0]);
-                            const r = try c.operand(args[1]);
+                            const l = arg_deps[0];
+                            const r = arg_deps[1];
                             if (v == .vwords) c.words = .{ .data = .{ l, r }, .to = args[2] };
                             // Without a register that both other inputs share, a pick takes the second one by the mask
                             // first.
                             if (v == .cas128) {
                                 c.shared = r;
                             } else if (v == .vpick128) {
-                                const m = try c.operand(args[2]);
+                                const m = arg_deps[2];
                                 c.pick3 = .{ .mask = m, .yes = l, .no = r };
                                 try c.pair(.arith, l | m, r);
                             } else if (v == .vonto2 and c.in.abi.x86) {
-                                c.pick3 = .{ .mask = l, .no = r, .yes = try c.operand(args[3]) };
+                                c.pick3 = .{ .mask = l, .no = r, .yes = arg_deps[3] };
                             } else {
                                 try c.pair(.arith, l, r);
                             }
@@ -1985,8 +2028,173 @@ pub fn For(comptime Isa: type) type {
             return width == 8 and !ty.isFloat() and ty != .u16;
         }
 
+        fn findPendingVecLoad(c: *const Self, home_id: u32) ?u32 {
+            for (c.pending_vec_loads[0..c.pending_vec_count]) |entry| {
+                if (entry.slot == home_id) return entry.load_inst;
+            }
+            return null;
+        }
+
+        fn removePendingVecLoad(c: *Self, home_id: u32) bool {
+            for (c.pending_vec_loads[0..c.pending_vec_count], 0..) |entry, idx| {
+                if (entry.slot == home_id) {
+                    c.pending_vec_count -= 1;
+                    c.pending_vec_loads[idx] = c.pending_vec_loads[c.pending_vec_count];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// Constant byte displacement accumulated across deferred `add` nodes feeding a folded vector load address.
+        fn expectedVecMemDisp(c: *const Self, v: u32, depth: u8) ?i64 {
+            if (depth >= 6 or v >= c.ops.len) return null;
+            if (!c.deferred[v]) return 0;
+            const op = c.ops[v];
+            if (op == .add) {
+                const l = c.lhs[v];
+                const r = c.rhs[v];
+                if (c.ops[r] == .const_u64) {
+                    const base = c.expectedVecMemDisp(l, depth + 1) orelse return null;
+                    return math.add(i64, base, @as(i64, @bitCast(c.in.f.constValueAt(r)))) catch null;
+                }
+                if (c.ops[l] == .const_u64) {
+                    const base = c.expectedVecMemDisp(r, depth + 1) orelse return null;
+                    return math.add(i64, base, @as(i64, @bitCast(c.in.f.constValueAt(l)))) catch null;
+                }
+                const dl = c.expectedVecMemDisp(l, depth + 1) orelse return null;
+                const dr = c.expectedVecMemDisp(r, depth + 1) orelse return null;
+                return math.add(i64, dl, dr) catch null;
+            }
+            if (op == .gep or op == .shl) return 0;
+            return null;
+        }
+
+        /// Expected frame offset for a folded vector load targeting a `stack_alloc` (directly or via deferred `add`).
+        fn expectedVecFrameOffset(c: *const Self, v: u32, depth: u8) ?i64 {
+            if (depth >= 6 or v >= c.ops.len) return null;
+            if (c.addrOfValue(v)) |off| return off;
+            if (!c.deferred[v] or c.ops[v] != .add) return null;
+            const l = c.lhs[v];
+            const r = c.rhs[v];
+            if (c.ops[r] == .const_u64) {
+                const base = c.expectedVecFrameOffset(l, depth + 1) orelse return null;
+                return math.add(i64, base, @as(i64, @bitCast(c.in.f.constValueAt(r)))) catch null;
+            }
+            if (c.ops[l] == .const_u64) {
+                const base = c.expectedVecFrameOffset(r, depth + 1) orelse return null;
+                return math.add(i64, base, @as(i64, @bitCast(c.in.f.constValueAt(l)))) catch null;
+            }
+            return null;
+        }
+
+        /// Expected SIB index shift (`0..3` for `*1`/`*2`/`*4`/`*8`) across deferred address nodes.
+        fn expectedVecMemScale(c: *const Self, v: u32, depth: u8) ?u2 {
+            if (depth >= 6 or v >= c.ops.len) return null;
+            if (!c.deferred[v]) return 0;
+            const op = c.ops[v];
+            if (op == .gep) {
+                return switch (c.aux[v]) {
+                    1 => 0,
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    else => null,
+                };
+            }
+            if (op == .shl) {
+                const r = c.rhs[v];
+                if (c.ops[r] != .const_u64) return null;
+                const k = c.in.f.constValueAt(r);
+                return if (k >= 1 and k <= 3) @intCast(k) else null;
+            }
+            if (op == .add) {
+                const l = c.lhs[v];
+                const r = c.rhs[v];
+                if (c.ops[r] == .const_u64) return c.expectedVecMemScale(l, depth + 1);
+                if (c.ops[l] == .const_u64) return c.expectedVecMemScale(r, depth + 1);
+                const sl = c.expectedVecMemScale(l, depth + 1) orelse return null;
+                const sr = c.expectedVecMemScale(r, depth + 1) orelse return null;
+                if (sl != 0 and sr != 0) return null;
+                return sl | sr;
+            }
+            return null;
+        }
+
+        /// Verifies a folded 256-bit VEX/EVEX memory-operand vector ALU, FMA3, or `vcode2` instruction against its
+        /// deferred `vload128` producer and exact operand roles, width, SIB scale, and displacement/frame offset.
+        fn checkVecMemArith(
+            c: *Self,
+            s: Step,
+            acc_dep: u28,
+            old: u28,
+            where: u28,
+            frame_offset: ?i64,
+        ) Error!void {
+            const vm = &(c.vec_mem orelse return c.fail(.unsupported, s.base, NONE, .junk));
+            if (vm.consumed or
+                s.width != 32 or
+                s.flags_out or
+                s.rd == NO or
+                s.rd < FP or
+                s.rd >= FLAGS or
+                s.c == NO or
+                s.c < FP or
+                s.c >= FLAGS or
+                !c.inlineCall(c.first) or
+                c.ops[c.first] != .vector or
+                !ssa.VectorOp.isWide(c.aux[c.first]))
+            {
+                return c.fail(.unsupported, s.base, c.first, .junk);
+            }
+            if ((where & ~c.const_leaves) != (vm.mem_deps & ~c.const_leaves)) {
+                return c.fail(.operands_swapped, s.base, vm.load_inst, .junk);
+            }
+            if (frame_offset) |off| {
+                const want_off = c.expectedVecFrameOffset(vm.addr, 0) orelse
+                    return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                if (off != want_off) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+            } else {
+                const want_disp = c.expectedVecMemDisp(vm.addr, 0) orelse
+                    return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                if (s.disp != want_disp) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                const want_scale = c.expectedVecMemScale(vm.addr, 0) orelse
+                    return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+                if (s.scale != want_scale) return c.fail(.wrong_value, s.base, vm.load_inst, .junk);
+            }
+            const vop = c.vectorOp(c.first) orelse return c.fail(.unsupported, s.base, c.first, .junk);
+            if (vop == .vmla_f32x4 or vop == .vmla_f64x2) {
+                const want_fma: @FieldType(Step, "mem_arith") = if (vop == .vmla_f64x2) .fma3_f64 else .fma3_f32;
+                if (s.mem_arith != want_fma or s.a != s.rd) return c.fail(.unsupported, s.c, c.first, .junk);
+                const fm = c.fma3 orelse return c.fail(.unsupported, s.c, c.first, .junk);
+                if ((acc_dep & ~c.const_leaves) != (fm.acc & ~c.const_leaves)) {
+                    return c.fail(.operands_swapped, s.a, c.first, .junk);
+                }
+                if ((old & ~c.const_leaves) != (vm.other_deps & ~c.const_leaves)) {
+                    return c.fail(.operands_swapped, s.c, c.first, .junk);
+                }
+            } else if (vop.ordered()) {
+                if (s.mem_arith != .ordered or vm.arg_idx != 1) {
+                    return c.fail(.operands_swapped, s.c, c.first, .junk);
+                }
+                if ((old & ~c.const_leaves) != (vm.other_deps & ~c.const_leaves)) {
+                    return c.fail(.operands_swapped, s.c, c.first, .junk);
+                }
+            } else {
+                if (s.mem_arith != .any) return c.fail(.unsupported, s.c, c.first, .junk);
+                if ((old & ~c.const_leaves) != (vm.other_deps & ~c.const_leaves)) {
+                    return c.fail(.operands_swapped, s.c, c.first, .junk);
+                }
+            }
+            if (!c.removePendingVecLoad(vm.slot)) return c.fail(.unsupported, s.base, vm.load_inst, .junk);
+            vm.consumed = true;
+        }
+
         fn checkMemArith(c: *Self, s: Step, old: u28, old_temp_val: u32, where: u28) Error!void {
             if (s.mem_arith == .none) return;
+            if (s.mem_arith == .fma3_f32 or s.mem_arith == .fma3_f64) {
+                return c.fail(.unsupported, s.base, NONE, .junk);
+            }
             const tys = c.in.f.insts.items(.ty);
             const is_cmp = s.mem_arith == .cmp_reg_mem or s.mem_arith == .cmp_mem_reg;
             if (is_cmp) {
@@ -2033,6 +2241,7 @@ pub fn For(comptime Isa: type) type {
             switch (s.mem_arith) {
                 .none, .any => {},
                 .ordered => try c.ordered(.arith, old, where, false),
+                .fma3_f32, .fma3_f64 => unreachable,
                 .cmp_reg_mem, .cmp_mem_reg => {
                     switch (c.ops[user]) {
                         .cmp_eq, .cmp_ne => {},
@@ -2191,6 +2400,7 @@ pub fn For(comptime Isa: type) type {
         ) Error!void {
             switch (s.mem_arith) {
                 .none => unreachable,
+                .fma3_f32, .fma3_f64 => return c.fail(.unsupported, slot_loc, NONE, .junk),
                 .cmp_reg_mem, .cmp_mem_reg => try c.checkSpillCmp(s, old, old_temp_val, mem_dep, slot_loc),
                 .any, .ordered => try c.checkSpillArith(s, old, old_temp_val, mem_dep, slot_loc),
             }
@@ -2240,6 +2450,19 @@ pub fn For(comptime Isa: type) type {
             else
                 NONE;
             const old = try c.read(s.c);
+            const is_fma_mem = s.mem_arith == .fma3_f32 or s.mem_arith == .fma3_f64;
+            const acc_dep: u28 = if (is_fma_mem) try c.read(s.a) else 0;
+            const vec_mem_op = s.mem_arith != .none and s.width >= 32;
+            if (vec_mem_op) {
+                if (s.c < FP or s.c >= FLAGS or s.rd < FP or s.rd >= FLAGS) {
+                    return c.fail(.unsupported, s.base, NONE, .junk);
+                }
+                try c.checkVecWidth(s.c, s.width);
+                if (is_fma_mem) {
+                    if (s.a != s.rd) return c.fail(.unsupported, s.a, NONE, .junk);
+                    try c.checkVecWidth(s.a, s.width);
+                }
+            }
             defer if (s.flags_out) {
                 c.s.regs[FLAGS] = c.temp(c.seen, 1);
                 c.s.flags_ovf_only = false;
@@ -2248,9 +2471,13 @@ pub fn For(comptime Isa: type) type {
                 const d0 = try c.readBase(s);
                 const d1 = try c.read(s.index);
                 try c.ordered(s.order, d0, d1, false);
-                try c.checkMemArith(s, old, old_temp_val, d0 | d1);
+                if (vec_mem_op) {
+                    try c.checkVecMemArith(s, acc_dep, old, d0 | d1, null);
+                } else {
+                    try c.checkMemArith(s, old, old_temp_val, d0 | d1);
+                }
                 try c.addressed(s, d0 | d1);
-                c.write(s.rd, c.temp(d0 | d1 | old, 0));
+                c.write(s.rd, c.temp(d0 | d1 | old | acc_dep, 0));
                 if (s.rd2 != NO) c.write(s.rd2, c.temp(d0 | d1, 1));
                 return;
             };
@@ -2279,9 +2506,14 @@ pub fn For(comptime Isa: type) type {
                             }
                         }
                     }
-                    try c.checkMemArith(s, old, old_temp_val, bit);
+                    if (vec_mem_op) {
+                        if (k != 0) return c.fail(.unsupported, s.base, NONE, .junk);
+                        try c.checkVecMemArith(s, acc_dep, old, bit, o);
+                    } else {
+                        try c.checkMemArith(s, old, old_temp_val, bit);
+                    }
                     try c.addressed(s, bit);
-                    var cell = c.temp(bit | old, @intCast(k));
+                    var cell = c.temp(bit | old | acc_dep, @intCast(k));
                     if (!oob_stack and s.width == 8 and c.ops[c.last - 1] == .ret) {
                         cell = .{ .tag = .mem, .deps = bit, .val = @intCast(o) };
                     }
@@ -2290,7 +2522,7 @@ pub fn For(comptime Isa: type) type {
                     const at_slot = c.slotOf(o) orelse return c.fail(.wrong_value, @intCast(@max(o, 0)), NONE, .junk);
                     const cell = c.slot(at_slot);
                     if (s.mem_arith != .none) {
-                        if (s.signed or c.block == NONE or s.rd2 != NO or k != 0 or s.c == NO) {
+                        if (vec_mem_op or s.signed or c.block == NONE or s.rd2 != NO or k != 0 or s.c == NO) {
                             return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
                         }
                         const fp_dest = rd != NO and rd >= FP;
@@ -2352,11 +2584,13 @@ pub fn For(comptime Isa: type) type {
                         try c.setSlot(at_slot, try c.constant(s.imm));
                         return;
                     };
+                    if (c.pending_vec_count != 0) return c.fail(.unsupported, s.base, c.first, .junk);
                     if (!oob_stack) if (c.slotOf(base)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
                         return c.fail(.unsupported, NONE, NONE, .junk);
                     }
                 } else {
+                    if (c.pending_vec_count != 0) return c.fail(.unsupported, s.base, c.first, .junk);
                     const d0 = try c.readBase(s);
                     const d1 = try c.read(s.index);
                     try c.ordered(s.order, d0, d1, false);
@@ -2424,6 +2658,7 @@ pub fn For(comptime Isa: type) type {
                         try c.setSlot(at_slot, cell);
                         continue;
                     };
+                    if (c.pending_vec_count != 0) return c.fail(.unsupported, s.base, c.first, .junk);
                     // A store through an argument area ends what its slot held.
                     if (!oob_stack) if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
@@ -2431,6 +2666,7 @@ pub fn For(comptime Isa: type) type {
                         continue;
                     }
                 } else {
+                    if (c.pending_vec_count != 0) return c.fail(.unsupported, s.base, c.first, .junk);
                     const d0 = try c.readBase(s);
                     const d1 = try c.read(s.index);
                     try c.ordered(s.order, d0, d1, false);
@@ -2479,6 +2715,7 @@ pub fn For(comptime Isa: type) type {
         // ---- calls and returns ----
 
         fn call(c: *Self, s: Step) Error!void {
+            if (c.pending_vec_count != 0) return c.fail(.unsupported, NONE, c.first, .junk);
             const i = c.first;
             if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
             const tys = c.in.f.insts.items(.ty);
@@ -3042,6 +3279,7 @@ pub fn For(comptime Isa: type) type {
             c.touched.clearRetainingCapacity();
             c.undo.clearRetainingCapacity();
             c.in_edge = false;
+            c.pending_vec_count = 0;
         }
 
         fn prologue(c: *Self) Error!void {
@@ -3176,6 +3414,7 @@ pub fn For(comptime Isa: type) type {
                 try c.group(i, last, until, m.extra);
                 i = last;
             }
+            if (c.pending_vec_count != 0) return c.fail(.operand_not_read, NONE, b, .junk);
             if (c.pos != stop) return c.fail(.unsupported, NONE, NONE, .junk);
         }
 
@@ -3189,8 +3428,11 @@ pub fn For(comptime Isa: type) type {
                 .fn_ptr, .str_ptr, .global_addr => return if (c.in.locs[first].tag == .remat or
                     c.in.locs[first].tag == .none)
                 {} else c.fail(.result_not_in_home, NONE, first, .junk),
-                .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler })))
-                    c.fail(.operand_not_read, NONE, first, .junk),
+                .atomic_fence => {
+                    if (c.pending_vec_count != 0) return c.fail(.unsupported, NONE, first, .junk);
+                    return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler })))
+                        c.fail(.operand_not_read, NONE, first, .junk);
+                },
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
                 .shl, .lsr, .asr, .ror => {
                     const zero_shift = c.ops[c.rhs[first]] == .const_u64 and
@@ -3222,6 +3464,28 @@ pub fn For(comptime Isa: type) type {
                             return;
                         }
                     }
+                    // A private 256-bit memory load may fold into a later vector ALU/FMA/shuffle op in the same block.
+                    if (op == .vector and last == first + 1 and c.in.abi.x86) {
+                        if (c.vectorOp(first)) |vop| {
+                            if ((vop == .vload128 or vop == .load) and ssa.VectorOp.isWide(c.aux[first])) {
+                                const args = c.in.f.callArgsOf(first);
+                                if (args.len == 2 and
+                                    c.ops[args[1]] == .stack_alloc and
+                                    c.lhs[args[1]] == 32 and
+                                    (args[0] >= c.in.vectors.len or c.in.vectors[args[0]] == 0) and
+                                    c.findPendingVecLoad(args[1]) == null and
+                                    c.pending_vec_count < c.pending_vec_loads.len)
+                                {
+                                    c.pending_vec_loads[c.pending_vec_count] = .{
+                                        .slot = args[1],
+                                        .load_inst = first,
+                                    };
+                                    c.pending_vec_count += 1;
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     // A copy between two slots of one register: the register is the other slot from now on.
                     if (last == first + 1) {
                         if (c.copied()) |slots| {
@@ -3238,9 +3502,13 @@ pub fn For(comptime Isa: type) type {
                     return;
                 },
             };
+            if (op == .atomic_fence and c.pending_vec_count != 0) {
+                return c.fail(.unsupported, NONE, first, .junk);
+            }
             c.begin = c.pos;
             c.fp_chain_pos = first;
             c.fp_chain_val = NONE;
+            c.vec_mem = null;
             c.const_begin = @intCast(c.consts.items.len);
             c.n = 0;
             c.n_twins = 0;
@@ -3495,6 +3763,9 @@ pub fn For(comptime Isa: type) type {
                 }
             }
 
+            if (c.vec_mem) |vm| {
+                if (!vm.consumed) return c.fail(.operand_not_read, NONE, vm.load_inst, .junk);
+            }
             if (c.fp_chain_val != NONE and c.fp_chain_pos != c.last) {
                 return c.fail(.result_not_in_home, NONE, c.fp_chain_pos, .junk);
             }
