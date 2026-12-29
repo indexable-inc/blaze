@@ -35,6 +35,7 @@ comptime {
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/reach.zig");
+    _ = @import("ir/opt/repair.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rotate.zig");
     _ = @import("ir/opt/rule_text.zig");
