@@ -942,6 +942,9 @@ test {
     _ = @import("linux_acts.zig");
 }
 
+/// For tests of the other arguments.
+const any_limits: Z = "1,1,1,1,1,16";
+
 test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(testing.allocator);
@@ -992,32 +995,32 @@ test "rust.host linux worker accepts +stdin inside tool cache and rejects paths 
     const job = try parse(
         a,
         &.{
-            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_limits,       "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/stdin", "/x/lib", "--",    "cc",     "-E",    "-",
         },
     );
     try testing.expectEqualStrings("/x/cache/stdin", job.stdin.?);
     for ([_][]const Z{
-        &.{ "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
+        &.{ "worker", any_limits, "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
-            "+stdin", "/etc/passwd",  "--",     "cc",    "-E",     "-",
+            "worker", any_limits,    "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/etc/passwd", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16",       "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_limits,           "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/../secret", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16",         "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_limits,             "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache_other/stdin", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_limits,       "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/stdin", "+stdin", "/x/cache/stdin", "--",     "cc",    "-E",       "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
-            "+exec",  "--",           "cc",     "-E",    "-",
+            "worker", any_limits, "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+exec",  "--",       "cc",     "-E",    "-",
         },
     }) |bad| {
         try testing.expectError(error.HostArguments, parse(a, bad));
@@ -1124,9 +1127,9 @@ test "rust.host linux worker grants read+execute only to +exec-read under +tools
     defer arena.deinit();
     const a = arena.allocator();
     const job = try parse(a, &.{
-        "worker",    "1,1,1,1,1,16", "/x/image", "/ws/a",   "/x/out",
-        "+exec",     "+tools",       "/x/shims", "/x/priv", "+exec-read",
-        "/deps/bin", "/ws/docs",     "A=1",
+        "worker",    any_limits, "/x/image", "/ws/a",   "/x/out",
+        "+exec",     "+tools",   "/x/shims", "/x/priv", "+exec-read",
+        "/deps/bin", "/ws/docs", "A=1",
     });
     try t.expect(job.forks);
     const want_exec: rules.Rights = .{ .read_file = true, .read_dir = true, .execute = true };
@@ -1149,35 +1152,35 @@ test "rust.host linux worker grants read+execute only to +exec-read under +tools
         } else return error.TestExpectedEqual;
     }
     const invalid = [_][]const Z{
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+exec-read", "/deps/bin" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+exec-read", "/deps/bin" },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+exec", "+library",
-            "/x/lib", "+exec-read",   "/deps/bin",
+            "worker", any_limits,   "/x/image",  "/ws/a", "/x/out", "+exec", "+library",
+            "/x/lib", "+exec-read", "/deps/bin",
         },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+tool", "/x/cache",
-            "/ws/a",  "+exec-read",   "/deps/bin", "--",    "cc",
+            "worker", any_limits,   "/x/image",  "/ws/a", "/x/out", "+tool", "/x/cache",
+            "/ws/a",  "+exec-read", "/deps/bin", "--",    "cc",
         },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+tool",      "/x/cache",
-            "/ws/a",  "+exec",        "+tools",   "/x/s",  "/x/p",   "+exec-read", "/deps/bin",
+            "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+tool",      "/x/cache",
+            "/ws/a",  "+exec",    "+tools",   "/x/s",  "/x/p",   "+exec-read", "/deps/bin",
             "--",     "cc",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
-            "/x/shims", "/x/priv",      "+exec-read",
+            "worker",   any_limits, "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",  "+exec-read",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
-            "/x/shims", "/x/priv",      "+exec-read", "rel",
+            "worker",   any_limits, "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",  "+exec-read", "rel",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
-            "/x/shims", "/x/priv",      "+exec-read", "/",
+            "worker",   any_limits, "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",  "+exec-read", "/",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image", "/ws/a",      "/x/out",    "+exec", "+tools",
-            "/x/shims", "/x/priv",      "/ws/docs", "+exec-read", "/deps/bin",
+            "worker",   any_limits, "/x/image", "/ws/a",      "/x/out",    "+exec", "+tools",
+            "/x/shims", "/x/priv",  "/ws/docs", "+exec-read", "/deps/bin",
         },
     };
     for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
@@ -1635,7 +1638,7 @@ test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec 
     const img = try fs.path.joinZ(a, &.{ root_dir, "img" });
     const want_read_only: rules.Rights = .{ .read_file = true };
 
-    const exec_job = try parse(a, &.{ "worker", "1,1,1,1,1,16", img, "/ws/a", "/x/out", "+exec" });
+    const exec_job = try parse(a, &.{ "worker", any_limits, img, "/ws/a", "/x/out", "+exec" });
     var saw_ssl = false;
     var saw_crypto = false;
     var seen_lib_paths: SeenSet = .empty;
@@ -1659,7 +1662,7 @@ test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec 
     // +library root is also traced for transitive dependencies.
     const lib_job = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+library", ssl_path },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+library", ssl_path },
     );
     var saw_crypto_from_lib = false;
     for (lib_job.grants) |g| {
@@ -1673,7 +1676,7 @@ test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec 
     // +tool does not trace DT_NEEDED from image.
     const tool_job = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,16", img, "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
+        &.{ "worker", any_limits, img, "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
     );
     for (tool_job.grants) |g| {
         try t.expect(!mem.eql(u8, mem.span(g.path), ssl_path));
@@ -1690,17 +1693,17 @@ test "rust.host linux worker grants non-executable +home and injects HOME and XD
     const home = "/x/out.home";
     const cases = [_][]const Z{
         &.{
-            "worker",   "1,1,1,1,1,16",    "/x/image",            "/ws/a", "/x/out", "+exec", "+home", home,
+            "worker",   any_limits,        "/x/image",            "/ws/a", "/x/out", "+exec", "+home", home,
             "/ws/docs", "HOME=/host/home", "XDG_CACHE_HOME=/bad",
         },
         &.{
-            "worker",          "1,1,1,1,1,16", "/x/image", "/ws/a",    "/x/out",
-            "+exec",           "+tools",       "/x/shims", "/x/priv",  "+exec-read",
-            "/deps/bin",       "+home",        home,       "/ws/docs", "HOME=/host/home",
+            "worker",          any_limits, "/x/image", "/ws/a",    "/x/out",
+            "+exec",           "+tools",   "/x/shims", "/x/priv",  "+exec-read",
+            "/deps/bin",       "+home",    home,       "/ws/docs", "HOME=/host/home",
             "XDG_CACHE_HOME=",
         },
         &.{
-            "worker",   "1,1,1,1,1,16",    "/x/image", "/ws/a", "/x/out", "+exec", "+library", "/x/lib", "+home", home,
+            "worker",   any_limits,        "/x/image", "/ws/a", "/x/out", "+exec", "+library", "/x/lib", "+home", home,
             "/ws/docs", "HOME=/host/home",
         },
     };
@@ -1739,22 +1742,22 @@ test "rust.host linux worker grants non-executable +home and injects HOME and XD
         try t.expect(saw_xdg_env);
     }
     const invalid = [_][]const Z{
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "rel" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out.home/" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/../y" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/./y" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out/sub" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/a" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/image" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/a", "+home", "/x/b" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/docs", "+home", home },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/docs", "/ws/docs" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "rel" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out.home/" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/../y" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/./y" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out/sub" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/a" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/image" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/a", "+home", "/x/b" },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "/ws/docs", "+home", home },
+        &.{ "worker", any_limits, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/docs", "/ws/docs" },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+tool",
-            "/x/cache", "/ws/a",        "+home",    home,    "--",     "cc",
+            "worker",   any_limits, "/x/image", "/ws/a", "/x/out", "+tool",
+            "/x/cache", "/ws/a",    "+home",    home,    "--",     "cc",
         },
     };
     for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
