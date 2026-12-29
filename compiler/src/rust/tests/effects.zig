@@ -5,7 +5,12 @@ const debug = std.debug;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const effects = @import("../mono/effects/mod.zig");
 const header = mono.fixture[0..mem.indexOf(u8, mono.fixture, "fn leaf").?];
+/// With closures, and a block of assembly.
+const closures = mono.closure_fixture[0..mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+    "#[lang=\"drop\"] trait Dispose { fn drop(&mut self); } #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} " ++
+    "#[rustc_builtin_macro] macro_rules! asm{()=>{}} unsafe extern \"C\" { fn leaf()->u32; } ";
 const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 const leaf = "unsafe extern \"C\" { fn leaf()->i32; } fn bridge()->i32 { unsafe(ffi) {leaf()} } ";
 
@@ -561,41 +566,157 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
     }
 }
 
-test "rust.ext_effects assembly that only asks the processor does no io, and any other may do all" {
-    const io = "Forbidden effect io in f -> <assembly> (limit at entry.rs:7)";
-    for ([_]struct { []const u8, ?[]const u8 }{
+const Assembled = struct {
+    head: []const u8,
+    value: []const u8 = "x",
+    call: []const u8,
+
+    const plain: Assembled = .{ .head = "fn f()->u32", .call = "f()" };
+    /// The definition of a generic function has no code, so there the text is all that says what it does.
+    const generic: Assembled = .{
+        .head = "fn f<G:Fn()->u32>(g:G)->u32",
+        .value = "g() ^ x",
+        .call = "f(|| unsafe {leaf()})",
+    };
+    const with_number: Assembled = .{
+        .head = "fn f<G:Fn()->u32,const N:u32>(g:G)->u32",
+        .value = "g() ^ x",
+        .call = "f::<_,208>(|| unsafe {leaf()})",
+    };
+
+    /// Compiles this function with a `limit` and `text` as its block, and says whether the block broke it.
+    fn breaks(
+        f: Assembled,
+        a: mem.Allocator,
+        out: *mono.Product,
+        before: []const u8,
+        limit: []const u8,
+        text: []const u8,
+    ) !bool {
+        out.cfg = &.{.{ .key = "target_arch", .value = "x86_64" }};
+        errdefer debug.print("{s} {s} {s}\n", .{ f.head, text, out.fault orelse "" });
+        const source = try mem.concat(a, u8, &.{
+            closures, before, "#[blaze::limit(", limit, ")] ",         f.head, " { let x: u32; unsafe { ",
+            text,     " } ",  f.value,           " } ", entry ++ "{ ", f.call, " as i32 }",
+        });
+        rust.compile.single(a, source, null, out) catch |err| {
+            if (err != error.EffectViolation) return err;
+            const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", limit, " in f" });
+            try testing.expect(mem.startsWith(u8, out.fault.?, fault));
+            return true;
+        };
+        return false;
+    }
+};
+
+const Does = enum { moves, asks, declared, anything };
+
+/// Checks what a block of assembly counts as, alone and in a generic definition.
+fn does(before: []const u8, text: []const u8, want: Does) !void {
+    for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
+        for ([_]Assembled{ .plain, .generic }, 0..) |f, calls_leaf| {
+            for ([_][]const u8{ "io", "state" }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                var out: mono.Product = .{ .target = target, .audit_caps = true };
+                const broken = try f.breaks(arena.allocator(), &out, before, limit, text);
+                errdefer debug.print("{s} {s} {s}\n", .{ f.head, limit, text });
+                try testing.expectEqual(switch (want) {
+                    .asks => mem.eql(u8, limit, "state"),
+                    .moves, .declared => false,
+                    .anything => true,
+                }, broken);
+                if (broken) continue;
+                // Who asks what a program may reach hears of code that nobody checked. The closure calls such code too.
+                var unchecked = false;
+                for (out.capabilities) |x| unchecked = unchecked or x & effects.opaque_call != 0;
+                try testing.expectEqual(calls_leaf == 1 or want == .declared, unchecked);
+            }
+        }
+    }
+}
+
+test "rust.ext_effects assembly does what its bytes say, then what its author says, and else anything" {
+    // The last byte of `xgetbv`.
+    const last = "const LAST: u32 = 208; ";
+    for ([_]struct { []const u8, Does }{
         // As in `core::arch`: rbx is not for a text to name as an operand.
         .{
             "asm!(\"mov {0:r}, rbx\", \"cpuid\", \"xchg {0:r}, rbx\", out(reg) x, inout(\"eax\") 7u32 => _, inout(\"ecx\") 0u32 => _, out(\"edx\") _);",
-            null,
+            .asks,
         },
-        .{ "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", null },
-        .{ "asm!(\"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
-        .{ "asm!(\"cpuid\", \"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
-        .{ "asm!(\"rdtsc\", out(\"eax\") x, out(\"edx\") _);", io },
+        .{ "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", .asks },
+        .{ "asm!(\"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
+        .{ "asm!(\"cpuid\", \"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
+        .{ "asm!(\"rdtsc\", out(\"eax\") x, out(\"edx\") _);", .anything },
+        .{ "asm!(\"shl {0:e}, 3\", inout(reg) 39u32 => x, options(pure, nomem, nostack));", .moves },
+        .{ "asm!(\"mov {0:e}, {1:e}\", out(reg) x, in(reg) 39u32);", .moves },
         // The bytes decide, not the words of the text.
-        .{ "asm!(\".byte 0x0f, 0x01, 0xd0\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", null },
-        .{ "asm!(\".byte 0x0f, 0x05\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
-    }) |case| {
-        var arena = heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
-            var out: mono.Product = .{ .target = target, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
-            errdefer debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
-            const source = try mem.concat(a, u8, &.{
-                header,
-                "#[rustc_builtin_macro] macro_rules! asm{()=>{}} #[blaze::limit(io)] fn f()->u32{ let x: u32; unsafe { ",
-                case[0],
-                " } x } ",
-                entry,
-                "{ f() as i32 }",
-            });
-            const result = rust.compile.single(a, source, null, &out);
-            if (case[1]) |expected| {
-                try testing.expectError(error.EffectViolation, result);
-                try testing.expectEqualStrings(expected, out.fault.?);
-            } else try result;
+        .{ "asm!(\".byte 0x0f, 0x01, 0xd0\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", .asks },
+        .{ "asm!(\".byte 0x0f, 0x05\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
+        // Nor does the word of the author, where they answer.
+        .{
+            "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _, options(pure, nomem, nostack));",
+            .asks,
+        },
+        .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, nomem, nostack));", .declared },
+        .{
+            "asm!(\"2:\", \"dec {0:e}\", \"jnz 2b\", inout(reg) 39u32 => x, options(pure, nomem, nostack));",
+            .declared,
+        },
+        .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(nomem, nostack));", .anything },
+        .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, readonly, nostack));", .anything },
+        // A number that names no parameter is known in the definition too.
+        .{ "asm!(\"add {0:e}, {1}\", inout(reg) 39u32 => x, const 4, options(pure, nomem, nostack));", .declared },
+        .{
+            "asm!(\"add {0:e}, {1}\", inout(reg) 39u32 => x, const LAST - 5, options(pure, nomem, nostack));",
+            .declared,
+        },
+        .{
+            "asm!(\".byte 0x0f, 0x01, {n}\", n = const LAST, out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);",
+            .asks,
+        },
+        .{
+            "asm!(\".byte 0x0f, {n}\", n = const 5u32, inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);",
+            .anything,
+        },
+        // One that may unwind does what its instructions say, but the author's word is not taken for it.
+        .{
+            "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _, options(may_unwind));",
+            .asks,
+        },
+        .{ "asm!(\"shl {0:e}, 3\", inout(reg) 39u32 => x, options(may_unwind));", .moves },
+        .{
+            "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, nomem, may_unwind));",
+            .anything,
+        },
+    }) |case| try does(last, case[0], case[1]);
+}
+
+test "rust.ext_effects assembly that names a function or a static counts as anything" {
+    // An exported function is part of every program, and so is what it calls.
+    const outside = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} " ++
+        "global_asm!(\".globl outside\", \"outside:\", \"syscall\", \"ret\"); #[unsafe(no_mangle)] extern \"C\" fn named()->u32 { unsafe {leaf()}; 3 } ";
+    for ([_][]const u8{
+        "asm!(\"call {g}\", g = sym named, out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"call named\", out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"call outside\", out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"lea {0:r}, [rip + named]\", \"call {0:r}\", out(reg) _, out(\"eax\") x, options(pure, nomem));",
+    }) |text| try does(outside, text, .anything);
+}
+
+test "rust.ext_effects assembly with a number that only the instance knows counts as anything in the definition" {
+    // `xgetbv`, and with another number `syscall`.
+    inline for (.{ "N", "{ N + 1 - 1 }" }) |number| {
+        inline for (.{ "", ", options(pure, nomem, nostack)" }) |options| {
+            for ([_][]const u8{ "io", "state" }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                var out: mono.Product = .{ .target = .sysv };
+                const text = "asm!(\".byte 0x0f, 0x01, {n}\", n = const " ++ number ++
+                    ", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _" ++ options ++ ");";
+                try testing.expect(try Assembled.with_number.breaks(arena.allocator(), &out, "", limit, text));
+            }
         }
     }
 }
