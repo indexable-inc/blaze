@@ -535,48 +535,60 @@ fn braced(q: anytype, d: Def, n: Index) Index {
     return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
-/// The value of a literal, or of one behind a minus. Null for a number that is too large for its type, or for a minus
-/// where the type has none. The evaluation of the constant says so, and hears the lint `overflowing_literals`.
+/// The value of a literal, or of one behind a minus. Null if its type refuses it. The evaluation of the constant says
+/// why, and hears the lint `overflowing_literals`.
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!?ty.Const {
+    const found = bits(q, d, n, expected) catch |err| return switch (err) {
+        error.Overflow => q.fail(d, "overflowing integer constant"),
+        error.InvalidCharacter => q.fail(d, "invalid integer constant"),
+        error.InvalidLiteral => q.fail(d, "invalid character literal"),
+        error.Untyped => q.fail(d, "unresolved integer constant type"),
+        error.NotScalar => q.gap(d, "non-scalar const literal"),
+    };
+    return try numbers.integerTerm(q.types, expected, found orelse return null);
+}
+
+/// Whether `d` is a literal that its type refuses. False too for a text that `literal` refuses, and so its use.
+pub fn refused(q: anytype, d: Def) Error!bool {
+    const found = bits(q, d, q.column(d, .place).node, try q.typeOf(d)) catch return false;
+    return found == null;
+}
+
+/// What `literal` puts in the type. Null if `expected` cannot hold it or is another type.
+fn bits(
+    q: anytype,
+    d: Def,
+    n: Index,
+    expected: ty.Ty,
+) error{ Overflow, InvalidCharacter, InvalidLiteral, Untyped, NotScalar }!?u128 {
+    const scalar = q.types.tag(expected) == .prim;
     const src = q.source(d);
     const negative = src.tree.tag(n) == .expr_unary;
     const tok = @backingInt(src.tree.token(if (negative) src.tree.as(.expr_unary, n).value else n));
     const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
-    const counted = magnitude(tag, text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {
-        error.Overflow => "overflowing integer constant",
-        error.InvalidCharacter => "invalid integer constant",
-        error.Mismatch => mismatched_types,
-    });
-    var value: u128 = counted orelse switch (tag) {
+    const counted = magnitude(tag, text, q.types.get(expected)) catch |err| return switch (err) {
+        error.Mismatch => null,
+        else => |e| e,
+    };
+    if (counted) |value| {
+        if (!scalar) return error.Untyped;
+        const int = numbers.integer(q.types, expected) orelse return null;
+        if (negative and !int.signed or !int.fits(value, negative)) return null;
+        return if (negative) 0 -% value else value;
+    }
+    const own: ty.Prim = switch (tag) {
+        .kw_true, .kw_false => .bool,
+        .char_lit => .char,
+        .byte_lit => .u8,
+        else => return if (scalar) null else error.NotScalar,
+    };
+    if (negative or expected != ty.Term.prim(own)) return null;
+    return switch (tag) {
         .kw_true => 1,
         .kw_false => 0,
-        .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse
-            return q.fail(d, "invalid character literal"),
-        else => return q.gap(d, "non-scalar const literal"),
+        else => @import("../syntax/lexer.zig").charValue(text) orelse error.InvalidLiteral,
     };
-    if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, mismatched_types);
-    if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, mismatched_types);
-    if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, mismatched_types);
-    if (counted != null) {
-        if (q.types.tag(expected) != .prim) return q.fail(d, "unresolved integer constant type");
-        const int = numbers.integer(q.types, expected) orelse return q.fail(d, mismatched_types);
-        if (negative and !int.signed) return null;
-        if (!int.fits(value, negative)) return null;
-        if (negative) value = 0 -% value;
-    } else if (negative) return null;
-    return try numbers.integerTerm(q.types, expected, value);
-}
-
-/// Whether `d` is a literal that its type cannot hold. False too for a text that `literal` refuses, and so its use.
-pub fn tooLarge(q: anytype, d: Def) Error!bool {
-    const src = q.source(d);
-    const tok = @backingInt(src.tree.token(q.column(d, .place).node));
-    const t = try q.typeOf(d);
-    if (q.types.tag(t) != .prim) return false;
-    const int = numbers.integer(q.types, t) orelse return false;
-    const value = magnitude(src.tokens.tags[tok], q.text(src.tokens.text.at(tok)), q.types.get(t)) catch return false;
-    return !int.fits(value orelse return false, false);
 }
 
 /// The number that the text of a literal says, before a minus. Null for a literal that is no integer.

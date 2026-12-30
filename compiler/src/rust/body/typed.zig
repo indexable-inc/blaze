@@ -188,6 +188,9 @@ pub const Typed = struct {
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
 pub const Fault = struct {
     origin: hir.Origin,
+    /// The definition whose body has it: the one that is checked, or a constant that is checked with it. None for one
+    /// that a pass found.
+    body: Def = .none,
     code: Code,
     a: ty.Term = .err,
     b: ty.Term = .err,
