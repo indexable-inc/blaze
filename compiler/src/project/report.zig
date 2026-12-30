@@ -2,6 +2,7 @@
 const std = @import("std");
 const Rows = @import("rows.zig").Rows;
 const check = @import("../rust/check.zig");
+const typed_tree = @import("../rust/body/typed.zig");
 const names = @import("../rust/names/crate.zig");
 const files = @import("files.zig");
 const paths = @import("../rust/paths.zig");
@@ -13,6 +14,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const debug = std.debug;
 
 pub const Line = struct {
     fault: *const check.Fault,
@@ -599,17 +601,15 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     }
 }
 
-/// Whether `sentence` needs nothing more for this code. What it needs is with the fault of the body, and not with the
+/// Whether `sentence` says all of this code without the `reason`, which only the fault of the body has, and not the
 /// item that needs the body.
-fn complete(x: @import("../rust/body/typed.zig").Reason) bool {
-    return switch (x.code) {
+fn complete(code: typed_tree.Code) bool {
+    return switch (code) {
         .unproved, .counterexample, .literal_panic, .bad_code, .gap => false,
-        .newer_method, .no_object, .unsized_move, .fallible_static, .end_error => x.left.len != 0,
         else => true,
     };
 }
 
-/// A new code that prints more than `left`, or `left` without a look whether there is one, belongs in `complete` too.
 fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
     if (fault.record_hint.len != 0) return w.writeAll(fault.record_hint);
     switch (fault.cause) {
@@ -787,7 +787,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     w.print("`{s}` has no such method", .{l})
                 else
                     w.writeAll("there is no such method"),
-                .newer_method => return w.writeAll(l),
+                .newer_method => return w.writeAll(if (one)
+                    l
+                else
+                    "this method is newer than the crate's `rust-version`"),
                 .not_callable => return if (one)
                     w.print("a `{s}` cannot be called", .{l})
                 else
@@ -841,7 +844,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     w.print("a slice pattern needs an array or a slice, not `{s}`", .{l})
                 else
                     w.writeAll("a slice pattern needs an array or a slice"),
-                .no_object => return w.print("`{s}` is not dyn compatible", .{l}),
+                .no_object => return if (one)
+                    w.print("`{s}` is not dyn compatible", .{l})
+                else
+                    w.writeAll("this trait is not dyn compatible"),
                 .opaque_parameters => return w.writeAll(
                     "an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others",
                 ),
@@ -872,7 +878,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 .object_return => return w.writeAll(
                     "a function cannot return a trait object by value: its size is not known",
                 ),
-                .unsized_move => return w.print("a value of type `{s}` cannot be moved: its size is not known", .{l}),
+                .unsized_move => return if (one)
+                    w.print("a value of type `{s}` cannot be moved: its size is not known", .{l})
+                else
+                    w.writeAll("a value cannot be moved if its size is not known"),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
                 .yield_outside_walk => return w.writeAll(
@@ -899,15 +908,17 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 .named_destructor => return w.writeAll(
                     "a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`",
                 ),
-                .fallible_static => return w.print(
-                    "ending this static can return `{s}`. Keep the value in a function that handles the error or use a type with `End<Error = !>`",
-                    .{l},
-                ),
-                .end_error => {
-                    try w.print(
-                        "ending this value can return `{s}`. Include it in the return type or use `Result<T, _>`, or ",
-                        .{l},
+                .fallible_static => {
+                    try w.writeAll("ending this static can return ");
+                    try if (one) w.print("`{s}`", .{l}) else w.writeAll("an error");
+                    return w.writeAll(
+                        ". Keep the value in a function that handles the error or use a type with `End<Error = !>`",
                     );
+                },
+                .end_error => {
+                    try w.writeAll("ending this value can return ");
+                    try if (one) w.print("`{s}`", .{l}) else w.writeAll("an error");
+                    try w.writeAll(". Include it in the return type or use `Result<T, _>`, or ");
                     if (r.len == 0) return w.writeAll("name the value and handle `value.end()` here");
                     return w.print("handle `{s}.end()` before leaving this scope", .{r});
                 },
@@ -1066,7 +1077,7 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
         }),
         .item => {
             if (fault.within) |x| {
-                if (complete(x)) {
+                if (complete(x.code)) {
                     var body = fault;
                     body.cause = .{ .typed = x.code };
                     body.left = x.left;
@@ -1383,6 +1394,18 @@ test "project. a constant without a value is told with what its evaluation did" 
     try testing.expectEqualStrings("this cannot be evaluated: a division by zero", w.buffered());
 }
 
+test "project. the error of a body is told in full where only its code is known" {
+    for (std.enums.values(typed_tree.Code)) |code| {
+        var buffer: [400]u8 = undefined;
+        var w: Io.Writer = .fixed(&buffer);
+        errdefer debug.print("{t}: {s}\n", .{ code, w.buffered() });
+        try sentence(&w, .{ .cause = .{ .typed = code }, .state = .wrong, .reason = "REASON", .at = null });
+        if (!complete(code)) continue;
+        try testing.expect(w.buffered().len != 0);
+        for ([_]S{ "REASON", "``" }) |part| try testing.expectEqual(null, mem.find(u8, w.buffered(), part));
+    }
+}
+
 test "project. a failed field bound names the field and its type" {
     var buffer: [200]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
@@ -1543,7 +1566,7 @@ test "project one overlap names both impls across crates" {
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     try t.expectEqual(1, rows.items.items.len);
     const row = rows.items.items[0];
     try t.expectEqualStrings("E0119", row.code);
@@ -1598,7 +1621,7 @@ test "project a wrong field of a literal is reported at the field" {
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     try t.expectEqual(2, rows.items.items.len);
     for (rows.items.items, [_]usize{ 8, 17 }, [_]S{ "E0560", "E0062" }) |row, line, code| {
         try t.expectEqualStrings(code, row.code);
@@ -1632,7 +1655,7 @@ test "project a second definition is reported at its own place, and names the fi
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     // `Other` is a type and a constructor both times: one line for each place.
     try t.expectEqual(2, rows.items.items.len);
     for (rows.items.items, [_]usize{ 5, 6 }, [_]S{ "inner.rs:1", "inner.rs:3" }) |row, line, first| {
@@ -1674,7 +1697,7 @@ const Example = struct {
     left: S = "",
 };
 
-fn typed(code: @import("../rust/body/typed.zig").Code, source: S) Example {
+fn typed(code: typed_tree.Code, source: S) Example {
     return .{ .code = @backingInt(code), .cause = .{ .typed = code }, .source = source };
 }
 

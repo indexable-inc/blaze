@@ -113,7 +113,7 @@ pub const Fault = struct {
     related: ?Site = null,
     implied_by: ?Site = null,
     /// The body of a constant that an `item` needs was refused with this.
-    within: ?typed_tree.Reason = null,
+    within: ?typed_tree.Refusal = null,
     /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
@@ -362,7 +362,7 @@ const Lane = struct {
             if (f.node != .none) place.node = f.node;
             const other = f.other_impl;
             const reason = l.q.text(f.reason);
-            const within: ?typed_tree.Reason = .read(reason);
+            const within: ?typed_tree.Refusal = .read(reason);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
@@ -1337,7 +1337,7 @@ fn either(
 
 /// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
 /// which types can follow.
-fn numbered(a: A, within: ?typed_tree.Reason, reason: S) A.Error![]const u16 {
+fn numbered(a: A, within: ?typed_tree.Refusal, reason: S) A.Error![]const u16 {
     if (within) |x| return typedCodes(a, x.code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};

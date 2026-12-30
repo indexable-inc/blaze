@@ -5,10 +5,8 @@ const mono = @import("mod.zig");
 const DB = @import("../items/mod.zig").CrateDatabase;
 const query = @import("../types/query.zig");
 const Error = query.Error;
-const State = @import("../state.zig").State;
 const Def = @import("../ids.zig").Def;
 const T = @import("../types/ty.zig").Term;
-const refusals = @import("refusals.zig");
 const discriminants = @import("../items/discriminants.zig");
 
 pub fn judge(q: *DB.Worker, d: Def) Error!void {
@@ -45,7 +43,7 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
         return;
     }
     // Standalone constants get their own diagnostic. Associated constants are judged only at use.
-    var at = failure.at;
+    const at = failure.at;
     if (at != d and
         at != Def.none and
         (q.kind(at) == .const_ or q.kind(at) == .static) and
@@ -53,12 +51,8 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     {
         return;
     }
-    if (at == d or at == Def.none) {
-        if (failure.query) |f| at = f.def;
-    }
-    const reason = if (failure.query) |f| q.text(f.reason) else try refusals.words(q.a, err, failure.words);
-    const state: State = if (failure.query) |f| f.state else if (refusals.program(err) == null) .gap else .wrong;
-    return q.report(d, state, try mono.Queue.blaming(q, q.a, d, at, reason));
+    const told = try failure.told(q, q.a, d);
+    return q.report(d, told.state, told.text);
 }
 
 fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {
