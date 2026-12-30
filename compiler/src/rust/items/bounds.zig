@@ -740,6 +740,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         .around = c,
         .said = c.said,
         .said_depth = c.said_depth + 1,
+        .receiver = c.receiver,
     };
     for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) continue;

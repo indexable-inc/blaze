@@ -998,7 +998,7 @@ pub const Crate = struct {
 
     pub fn foundMacro(c: *Crate, module: Def, seg: []const Symbol, p: Place, sort: imports.Sort) A.Error!?defs.Res {
         const r = try discovery_mod.resolve(c, module, seg, .macros, p, sort) orelse return null;
-        return if (r.unresolved == 0) r.res else null;
+        return r.whole();
     }
 
     pub fn resolvePath(

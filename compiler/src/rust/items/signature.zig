@@ -3,17 +3,18 @@ const modes = @import("../names/modes.zig");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
-const fold = @import("../types/fold.zig");
 const query = @import("../types/query.zig");
 const Asked = @import("../types/asked.zig").Asked;
-const Context = @import("context.zig").Context;
-const Said = @import("context.zig").Said;
+const Context = context.Context;
+const Said = context.Said;
+const SelfBorrow = context.SelfBorrow;
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
 const error_set = @import("error_set.zig");
 const Def = ids.Def;
 const Error = query.Error;
 const mem = std.mem;
+const context = @import("context.zig");
 
 const no_source = "body source unavailable";
 
@@ -120,6 +121,7 @@ pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
         .generics = c.generics,
         .holes = c.holes,
         .around = c,
+        .receiver = c.receiver,
         .shut = true,
     };
     const result = try function(
@@ -180,23 +182,21 @@ pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!
     return if (mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
-fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_self: *bool, native: bool) Error!ty.Ty {
+fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, lent: *?Said, native: bool) Error!ty.Ty {
     const tr = &q.source(d).tree;
     return switch (tr.get(param)) {
         .param_self => |p| blk: {
             // Only an impl and a trait have a `Self` that it can lead to.
             if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
-            has_self.* = true;
-            const base = try lower.lower(q, d, c, p.ty);
-            if (p.by_ref == .yes) {
-                const region = try lower.lifetime(q, d, c, p.lifetime);
-                break :blk try q.types.make(.{ .ref = .{
-                    .ty = base,
-                    .region = region,
-                    .mutability = if (p.mutability == .mut) .mut else .not,
-                } });
-            }
-            break :blk base;
+            var borrow: SelfBorrow = .{};
+            c.receiver = &borrow;
+            defer c.receiver = null;
+            const input = if (p.by_ref == .yes)
+                try lower.reference(q, d, c, p.ty, p.lifetime, if (p.mutability == .mut) .mut else .not)
+            else
+                try lower.lower(q, d, c, p.ty);
+            lent.* = borrow.lent;
+            break :blk input;
         },
         .param => |p| blk: {
             if (p.ty == .none) return q.fail(d, "inferred closure parameter");
@@ -231,35 +231,33 @@ fn function(
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
-    var has_self = false;
+    var lent: ?Said = null;
     const first = c.regions;
     c.input = true;
-    var said: Said = .{};
+    var said: Said = .none;
     // With explicit sources even a moved tuple can name the sole borrow it carries.
     const carried = if (from != null and from.?.len != 0) try q.a.alloc(?ty.Region, count) else null;
     defer if (carried) |slots| q.a.free(slots);
     c.said = &said;
     c.said_depth = 0;
     for (params[0..count], 0..) |param, i| {
-        const input = try parameter(q, d, c, param, i, &has_self, abi == .empty);
+        const input = try parameter(q, d, c, param, i, &lent, abi == .empty);
         if (carried) |slots| {
             slots[i] = said.output();
-            said = .{};
+            said = .none;
         }
         // A receiver says what its reference to Self says, or nothing.
-        if (has_self and i == 0) said = .{};
+        if (lent != null and i == 0) said = .none;
         args[i] = .of(.ty, input);
     }
     c.input = false;
     c.said = null;
-    const receiver = if (has_self) try borrowed(q, d, args[0].term()) else null;
     const named_view = if (q.source(d).tree.lengthPath(ret)) |path|
         if (q.path(d, path)) |r| r.res == .local else false
     else
         false;
     if (from) |sources| {
         if (named_view or @import("generics.zig").leavesOut(q, d, ret)) {
-            const borrow = if (receiver) |r| r.output(.{}) else null;
             c.output = try @import("result_regions.zig").select(
                 q,
                 d,
@@ -268,13 +266,16 @@ fn function(
                 sources,
                 first,
                 &c.regions,
-                borrow,
+                if (lent) |x| x.output() else null,
                 said,
                 carried,
             );
             if (c.output == null) return q.fail(d, "E0106");
         } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
-    } else c.output = if (receiver) |r| r.output(said) else said.output();
+    } else {
+        const borrows = lent != null and lent.? != .none;
+        c.output = if (borrows) lent.?.output() else said.output();
+    }
     const result_ty = if (named_view)
         try lower.reference(q, d, c, ret, .none, .not)
     else if (ret != .none)
@@ -297,7 +298,7 @@ fn function(
         } }),
         .regions = c.regions,
         .constness = if (flags.is_const) .const_ else .not,
-        .has_self = has_self,
+        .has_self = lent != null,
         .elided = c.output,
         .is_async = flags.is_async,
         .is_gen = flags.is_gen,
@@ -428,57 +429,6 @@ fn record(q: anytype, d: Def, list: anytype) Error!@typeInfo(@TypeOf(list)).poin
         if (list[mid].def.raw() < d.raw()) lo = mid + 1 else hi = mid;
     }
     return q.fail(d, "closure absent from checked body");
-}
-
-/// The one reference to something that holds Self, as in `Pin<&mut Self>` and `&Box<Self>`.
-const SelfBorrow = struct {
-    ts: ty.Types,
-    self: ty.Ty,
-    region: ?ty.Region = null,
-    several: bool = false,
-    found: bool = false,
-    nesting: u32 = 0,
-
-    fn output(w: SelfBorrow, said: Said) ?ty.Region {
-        return if (w.several) null else w.region orelse said.output();
-    }
-
-    pub fn visit(w: *SelfBorrow, t: ty.Term) (ty.Error || error{TooDeep})!ty.Term {
-        if (t == w.self) {
-            w.found = true;
-            return t;
-        }
-        if (w.nesting == ty.nesting_limit) return error.TooDeep;
-        w.nesting += 1;
-        defer w.nesting -= 1;
-        switch (w.ts.get(t)) {
-            .ref => |r| {
-                const outside = w.found;
-                w.found = false;
-                _ = try w.visit(r.ty);
-                if (w.found) {
-                    w.several = w.several or (w.region != null and w.region.? != r.region);
-                    w.region = r.region;
-                }
-                w.found = w.found or outside;
-                return t;
-            },
-            // A region bound inside is not one of the signature's.
-            .fn_ptr, .dynamic => return t,
-            else => {},
-        }
-        return fold.mapChildren(w.ts, t, w);
-    }
-};
-
-/// The reference to Self counts, whatever else the inputs say.
-fn borrowed(q: anytype, d: Def, receiver: ty.Ty) Error!SelfBorrow {
-    var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
-    _ = borrow.visit(receiver) catch |err| switch (err) {
-        error.OutOfMemory, error.GapTermSpace => |e| return e,
-        error.TooDeep => return q.gap(d, "elision nesting"),
-    };
-    return borrow;
 }
 
 /// What a function says that it returns, which of an async one is what its future gives, and of one that yields what

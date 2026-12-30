@@ -1,6 +1,8 @@
 //! What a method's `self` can be: the type of the impl or trait, or a type that dereferences to it, step by step.
 //! Without `arbitrary_self_types` every step but the last is a pointer of the language's own list.
 const std = @import("std");
+const tree = @import("../syntax/tree.zig");
+const defs = @import("../names/defs.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const infer = @import("../types/infer.zig");
@@ -9,6 +11,36 @@ const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
 const bad_receiver = "E0307";
+
+/// Whether the path `n`, in the type of the receiver of `d`, names `Self`, or the type that the header of the impl
+/// names. Only what is written counts: an alias of the type does not lead to `Self`.
+pub fn namesSelf(q: anytype, d: Def, n: tree.Index) bool {
+    const partial = q.path(d, n) orelse return false;
+    const res = partial.whole() orelse return false;
+    return switch (res) {
+        .self_type => true,
+        .prim, .arbitrary_int => std.meta.eql(header(q, d), res),
+        .def => |def| switch (q.kind(def)) {
+            .struct_, .enum_, .union_ => std.meta.eql(header(q, d), res),
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// What the header of the impl around `d` names as its type, through macros but not through parentheses.
+fn header(q: anytype, d: Def) ?defs.Res {
+    const owner = q.parent(d) orelse return null;
+    if (q.kind(owner) != .impl) return null;
+    const crate = q.fact(owner, .shell);
+    var at: defs.Place = .{ .buffer = q.bufferOf(owner), .node = q.node(owner).item_impl.self };
+    while (q.src(owner, at).tree.tag(at.node) == .ty_macro) at = crate.output(at) orelse return null;
+    const t = q.src(owner, at).tree;
+    if (t.tag(at.node) != .ty_path) return null;
+    const path = t.as(.ty_path, at.node).path;
+    const partial = crate.path(.{ .buffer = at.buffer, .node = path }) orelse return null;
+    return partial.whole();
+}
 
 /// Which types a program can step through, by the features of its crate.
 const Steps = enum { listed, any, raw };

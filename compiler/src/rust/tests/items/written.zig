@@ -123,7 +123,6 @@ test "rust.items a Copy impl needs every field to be Copy" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
-// Every row was run through the pinned rustc.
 test "rust.items a Copy impl needs every field to be Copy for its lifetimes" {
     const defs = lang ++
         "struct F<'l>(&'l ()); impl Copy for F<'static>{} trait Q{} impl Q for &'static u8{} struct G<T>(T); impl<T:Q+Copy> Copy for G<T>{} struct T2<'a,'b>(&'a u8,&'b u8); impl<'a> Copy for T2<'a,'a>{} ";
@@ -403,6 +402,61 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
         "fn f(x:*const dyn for<'b> O<'b>)->&u8{loop{}}",
         "fn f(x:&W)->&u8{loop{}}",
         "impl<'a> W<'a>{fn f(self:W<'a>)->&u8{loop{}}}",
+    }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items a receiver lends its lifetime where its type is written as `Self` or as in the header" {
+    const defs = lang ++
+        receivers ++
+        "struct S; type A=S; type I<T>=T; trait As{type E;} struct M; impl As for M{type E=S;} " ++
+        "trait Q{fn q<'a>(&self,x:&'a u8)->&'a u8;} trait R{fn r<'a>(&'a self,x:&u8)->&'a u16;} " ++
+        "struct V<X:?Sized>(*const X); type J<X>=V<X>; trait Tr<X:?Sized>{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} ";
+    const macros =
+        "macro_rules! m{($t:ty)=>{$t}} macro_rules! i{($t:ty)=>{impl $t{fn f(self:&$t,x:&u8)->&$t{self}}}} ";
+    inline for (.{
+        .{ "impl S{fn f(self:&S,x:&u8)->&S{self}}", true },
+        .{ "impl A{fn f(self:&Self,x:&u8)->&S{self}}", true },
+        .{ "impl S{fn f(self:&I<S>,x:&u8)->&S{self}}", true },
+        .{ "impl S{fn f(self:&(S),x:&u8)->&S{self}}", true },
+        .{ "impl S{fn f(self:&m!(S),x:&u8)->&S{self}}", true },
+        .{ "impl m!(S){fn f(self:&S,x:&u8)->&S{self}}", true },
+        .{ "i!(S);", true },
+        .{ "impl R for u16{fn r(self:&u16,x:&u8)->&u16{self}}", true },
+        .{ "impl S{fn f(self:&A,x:&u8)->&A{self}}", false },
+        .{ "impl A{fn f(self:&A,x:&u8)->&A{self}}", false },
+        .{ "impl A{fn f(self:&S,x:&u8)->&S{self}}", false },
+        .{ "impl (S){fn f(self:&S,x:&u8)->&S{self}}", false },
+        .{ "impl S{fn f<'a>(self:&'a A,x:&u8)->&A{self}}", false },
+        .{ "impl V<fn(V<u8>)>{fn f(self:&J<fn(V<u8>)>,x:&u8)->&V<fn(V<u8>)>{self}}", true },
+        .{ "impl V<fn()->V<u8>>{fn f(self:&J<fn()->V<u8>>,x:&u8)->&V<fn()->V<u8>>{self}}", true },
+        .{ "impl V<dyn Tr<V<u8>>>{fn f(self:&J<dyn Tr<V<u8>>>,x:&u8)->&V<dyn Tr<V<u8>>>{self}}", true },
+        .{ "impl<'a> V<fn(&'a V<u8>)>{fn f(self:V<fn(&'a V<u8>)>,x:&'a u8,y:&u8)->&u8{x}}", true },
+        .{ "impl<'a> V<dyn Tr<&'a V<u8>>>{fn f(self:V<dyn Tr<&'a V<u8>>>,x:&'a u8,y:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&A,x:&u8)->&u8{x}}", true },
+        .{ "impl A{fn f(self:&S,x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f<'a>(self:&A,x:&'a u8)->&u8{x}}", true },
+        .{ "impl S{fn f<'a>(self:&'a A,x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&&A,x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&<M as As>::E,x:&u8)->&u8{x}}", true },
+        .{ "impl<T> Q for T{fn q(self:&T,x:&u8)->&u8{x}}", true },
+        .{ "impl Q for [u8]{fn q(self:&[u8],x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&S,x:&u8)->&u8{x}}", false },
+        .{ "impl A{fn f(self:&Self,x:&u8)->&u8{x}}", false },
+        .{ "impl Q for u16{fn q(self:&u16,x:&u8)->&u8{x}}", false },
+        .{ "impl V<fn(V<u8>)>{fn f(self:&J<fn(V<u8>)>,x:&u8)->&u8{x}}", false },
+        .{ "impl V<dyn Tr<V<u8>>>{fn f(self:&J<dyn Tr<V<u8>>>,x:&u8)->&u8{x}}", false },
+    }) |row| {
+        errdefer debug.print("{s}\n", .{row[0]});
+        try t.expectEqual(row[1], try source.acceptsIn(.rust2021, macros ++ row[0] ++ defs));
+    }
+    inline for (.{
+        "impl S{fn f(self:&A)->&A{self}}",
+        "impl S{fn f(self:&A,x:u8)->&A{self}}",
+        "impl S{fn f(self:&A,x:&u8,y:&u8)->&u8{x}}",
+        "impl S{fn f<'a>(self:&&'a S,x:&u8)->&S{self}}",
+        "impl V<fn(&V<u8>)>{fn f(self:&V<fn(&V<u8>)>,x:&u8)->&V<fn(&V<u8>)>{self}}",
+        "impl V<dyn for<'x> Tr<&'x V<u8>>>{fn f(self:&V<dyn for<'x> Tr<&'x V<u8>>>,x:&u8)->&u8{x}}",
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
 }
 

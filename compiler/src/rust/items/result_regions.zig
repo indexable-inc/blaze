@@ -25,18 +25,18 @@ pub fn select(
     const selected = if (count.* <= buf.len) buf[0..count.*] else try q.a.alloc(bool, count.*);
     defer if (selected.len > buf.len) q.a.free(selected);
     @memset(selected, false);
-    var fixed: Said = .{};
+    var fixed: Said = .none;
     if (from.len == 0) {
-        var outer: Said = .{};
+        var outer: Said = .none;
         for (args) |arg| {
             const k = q.types.get(arg.term());
             if (k != .ref) continue;
             try outer.add(q, k.ref.region, 0);
             if (fresh(q.types, first, k.ref.region)) |i| selected[i] = true;
         }
-        if (outer.only == null) @memset(selected[first..], true);
+        if (outer == .none) @memset(selected[first..], true);
         if (std.mem.findScalar(bool, selected, true) == null) {
-            return if (outer.only != null) outer.output() else said.output();
+            return if (outer != .none) outer.output() else said.output();
         }
     } else {
         const src = q.source(d);
@@ -68,9 +68,9 @@ pub fn select(
                 selected[index] = true;
             } else try fixed.add(q, region, 0);
         }
-        if (fixed.several) return q.fail(d, "give the parameters in `from` the same written lifetime");
+        if (fixed == .ambiguous) return q.fail(d, "give the parameters in `from` the same written lifetime");
     }
-    return merge(q, d, args, selected, count, fixed.only);
+    return merge(q, d, args, selected, count, fixed.output());
 }
 
 fn parameterName(q: anytype, d: Def, n: tree.Index) ?ids.Symbol {

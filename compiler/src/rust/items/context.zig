@@ -7,12 +7,13 @@ const Def = ids.Def;
 /// The lifetimes that the inputs of a function write or elide, for what its output elides. One that only a type's
 /// value shows is not among them: neither those of `Self`, nor of `Self::X`, nor of an alias. Nor is one inside
 /// a function pointer or `Fn(..)`, or bound by a `for<..>`.
-pub const Said = struct {
-    only: ?ty.Region = null,
-    several: bool = false,
+pub const Said = union(enum) {
+    none,
+    unique: ty.Region,
+    ambiguous,
 
     pub fn output(s: Said) ?ty.Region {
-        return if (s.several) null else s.only;
+        return if (s == .unique) s.unique else null;
     }
 
     pub fn add(s: *Said, q: anytype, r: ty.Region, depth: u32) !void {
@@ -25,8 +26,27 @@ pub const Said = struct {
             .re_param, .re_static => {},
             else => return,
         }
-        s.several = s.several or (s.only != null and s.only.? != at);
-        s.only = at;
+        switch (s.*) {
+            .none => s.* = .{ .unique = at },
+            .unique => |previous| if (previous != at) {
+                s.* = .ambiguous;
+            },
+            .ambiguous => {},
+        }
+    }
+};
+
+/// The references of a receiver with `Self` in them, as in `Pin<&mut Self>` and `&Box<Self>`.
+pub const SelfBorrow = struct {
+    /// How often the type has named `Self` so far: `receiver.namesSelf`.
+    mentions: u32 = 0,
+    lent: Said = .none,
+
+    /// Notes such a reference with the lifetime `r`, `depth` binders inside of the signature.
+    pub fn lend(b: *SelfBorrow, q: anytype, r: ty.Region, depth: u32) !void {
+        const region = q.types.get(r);
+        if (region == .re_bound and region.re_bound.depth < depth) b.lent = .ambiguous;
+        try b.lent.add(q, r, depth);
     }
 };
 
@@ -63,6 +83,8 @@ pub const Context = struct {
     /// Where to note each lifetime, and how many binders lie between.
     said: ?*Said = null,
     said_depth: u32 = 0,
+    /// Set in the type of a receiver.
+    receiver: ?*SelfBorrow = null,
     generics: ?*const query.Generics = null,
     /// Where `_` gets its variable. A declaration has none.
     holes: ?*@import("../types/infer.zig").Table = null,
