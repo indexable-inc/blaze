@@ -5,16 +5,15 @@ const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const Asked = @import("../types/asked.zig").Asked;
-const Context = context.Context;
-const Said = context.Said;
-const SelfBorrow = context.SelfBorrow;
+const Context = @import("context.zig").Context;
+const elision = @import("elision.zig");
+const Said = elision.Said;
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
 const error_set = @import("error_set.zig");
 const Def = ids.Def;
 const Error = query.Error;
 const mem = std.mem;
-const context = @import("context.zig");
 
 const no_source = "body source unavailable";
 
@@ -114,16 +113,10 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
 
 pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     const f = q.source(d).tree.as(.ty_fn, n);
-    var nested = Context{
-        .regions = f.binder.len,
-        .binder = .of(q, d, f.binder),
-        .depth = c.depth + 1,
-        .generics = c.generics,
-        .holes = c.holes,
-        .around = c,
-        .receiver = c.receiver,
-        .shut = true,
-    };
+    var nested = c.inside();
+    nested.regions = f.binder.len;
+    nested.binder = .of(q, d, f.binder);
+    nested.shut = true;
     const result = try function(
         q,
         d,
@@ -182,13 +175,13 @@ pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!
     return if (mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
-fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, lent: *?Said, native: bool) Error!ty.Ty {
+fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, lent: *Said, native: bool) Error!ty.Ty {
     const tr = &q.source(d).tree;
     return switch (tr.get(param)) {
         .param_self => |p| blk: {
             // Only an impl and a trait have a `Self` that it can lead to.
             if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
-            var borrow: SelfBorrow = .{};
+            var borrow: elision.SelfBorrow = .{};
             c.receiver = &borrow;
             defer c.receiver = null;
             const input = if (p.by_ref == .yes)
@@ -231,7 +224,8 @@ fn function(
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
-    var lent: ?Said = null;
+    const has_self = count != 0 and q.source(d).tree.tag(params[0]) == .param_self;
+    var lent: Said = .none;
     const first = c.regions;
     c.input = true;
     var said: Said = .none;
@@ -247,7 +241,7 @@ fn function(
             said = .none;
         }
         // A receiver says what its reference to Self says, or nothing.
-        if (lent != null and i == 0) said = .none;
+        if (has_self and i == 0) said = .none;
         args[i] = .of(.ty, input);
     }
     c.input = false;
@@ -266,16 +260,13 @@ fn function(
                 sources,
                 first,
                 &c.regions,
-                if (lent) |x| x.output() else null,
+                lent.output(),
                 said,
                 carried,
             );
             if (c.output == null) return q.fail(d, "E0106");
         } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
-    } else {
-        const borrows = lent != null and lent.? != .none;
-        c.output = if (borrows) lent.?.output() else said.output();
-    }
+    } else c.output = lent.orElse(said).output();
     const result_ty = if (named_view)
         try lower.reference(q, d, c, ret, .none, .not)
     else if (ret != .none)
@@ -298,7 +289,7 @@ fn function(
         } }),
         .regions = c.regions,
         .constness = if (flags.is_const) .const_ else .not,
-        .has_self = lent != null,
+        .has_self = has_self,
         .elided = c.output,
         .is_async = flags.is_async,
         .is_gen = flags.is_gen,

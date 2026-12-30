@@ -733,15 +733,9 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         }
     }
     var s: Set = .{};
-    const inner: Context = .{
-        .depth = c.depth + 1,
-        .generics = c.generics,
-        .holes = c.holes,
-        .around = c,
-        .said = c.said,
-        .said_depth = c.said_depth + 1,
-        .receiver = c.receiver,
-    };
+    var inner = c.inside();
+    inner.said = c.said;
+    inner.said_depth = c.said_depth + 1;
     for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) continue;
         const flags: tree.BoundFlags = switch (t.get(node)) {

@@ -6,7 +6,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
-const Said = @import("context.zig").Said;
+const Said = @import("elision.zig").Said;
 
 pub fn select(
     q: anytype,
@@ -36,7 +36,7 @@ pub fn select(
         }
         if (outer == .none) @memset(selected[first..], true);
         if (std.mem.findScalar(bool, selected, true) == null) {
-            return if (outer != .none) outer.output() else said.output();
+            return outer.orElse(said).output();
         }
     } else {
         const src = q.source(d);
@@ -68,7 +68,7 @@ pub fn select(
                 selected[index] = true;
             } else try fixed.add(q, region, 0);
         }
-        if (fixed == .ambiguous) return q.fail(d, "give the parameters in `from` the same written lifetime");
+        if (fixed == .unusable) return q.fail(d, "give the parameters in `from` the same written lifetime");
     }
     return merge(q, d, args, selected, count, fixed.output());
 }

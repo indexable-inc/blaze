@@ -7,7 +7,6 @@ const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
-const receiver = @import("receiver.zig");
 const query = @import("../types/query.zig");
 const Error = query.Error;
 const Def = ids.Def;
@@ -270,15 +269,10 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     if (paths.object(q, d, &n)) |nodes| return @import("bounds.zig").dynamic(q, d, c, nodes);
     // Only the directly enclosing type contributes an object lifetime.
     if (tr.tag(n) != .ty_paren) c.object = null;
+    if (c.receiver) |r| r.read(q, d, n);
     switch (tr.get(n)) {
-        .ty_path => |x| {
-            if (c.receiver) |r| r.mentions += @intFromBool(receiver.namesSelf(q, d, x.path));
-            return paths.path(q, d, c, x.path);
-        },
-        .ty_self_implicit => {
-            if (c.receiver) |r| r.mentions += 1;
-            return selfType(q, d);
-        },
+        .ty_path => |x| return paths.path(q, d, c, x.path),
+        .ty_self_implicit => return selfType(q, d),
         .ty_ref => |x| return reference(q, d, c, x.ty, x.lifetime, if (x.mutability == .mut) .mut else .not),
         .ty_ptr => |x| return q.types.make(.{ .ptr = .{
             .ty = try lower(q, d, c, x.ty),

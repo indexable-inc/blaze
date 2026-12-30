@@ -159,15 +159,7 @@ pub const Res = union(enum) {
 
 /// A path resolves as far as modules, enums and traits reach. Bodies resolve the
 /// remaining segments, such as `T::Item` and `Vec::new`, from types.
-pub const Partial = struct {
-    res: Res,
-    unresolved: u32 = 0,
-
-    /// Null where segments are left for the types.
-    pub fn whole(p: Partial) ?Res {
-        return if (p.unresolved == 0) p.res else null;
-    }
-};
+pub const Partial = struct { res: Res, unresolved: u32 = 0 };
 
 /// The ones of `nodes` that no `cfg` removes.
 pub fn active(
