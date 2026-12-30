@@ -322,14 +322,10 @@ pub fn Cache(comptime Q: type) type {
 
         fn interval(self: *Self, t: ty.Ty, base: Layout) !Range {
             const p = self.types.get(t).pattern;
-            const prim = self.types.get(p.ty).prim;
             const max = layout.mask(@intCast(base.size));
-            const signed = switch (prim) {
-                .i8, .i16, .i32, .i64, .i128, .isize => true,
-                else => false,
-            };
+            const signed = if (numbers.integer(self.types, p.ty)) |k| k.signed else false;
             const lowest: u128 = if (signed) (max >> 1) + 1 else 0;
-            const highest: u128 = if (signed) max >> 1 else if (prim == .char) 0x10ffff else max;
+            const highest: u128 = if (signed) max >> 1 else if (p.ty == ty.Ty.prim(.char)) 0x10ffff else max;
             const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start);
             if (p.end == ty.Term.no_args) return .{ .start = start, .end = highest };
             const end = try self.bits(p.end);
@@ -359,7 +355,7 @@ pub fn Cache(comptime Q: type) type {
             const value = try self.normal(term);
             if (self.types.tag(value) != .ct_int) return error.GapPatternBound;
             const n = self.types.get(value).ct_int;
-            return numbers.low(self.types, n.ty, numbers.bitsOf(n));
+            return numbers.lowBits(self.types, n.ty, numbers.bitsOf(n));
         }
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {

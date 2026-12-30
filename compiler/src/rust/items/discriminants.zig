@@ -14,16 +14,21 @@ const Error = query.Error;
 pub fn check(q: anytype, d: Def, adt: *const query.Adt) Error!void {
     const Written = struct {
         q: @TypeOf(q),
+        int: ty.Prim,
 
-        pub fn value(w: @This(), v: query.Adt.Variant, int: ty.Prim) Error!?ty.Const {
+        pub fn value(w: @This(), v: query.Adt.Variant) Error!?ty.Const {
             var c: Context = .{ .regions = 0 };
-            const term = try lower.constant(w.q, v.def, &c, w.q.node(v.def).variant.discriminant, .prim(int));
+            const term = try lower.constant(w.q, v.def, &c, w.q.node(v.def).variant.discriminant, .prim(w.int));
             if (w.q.types.tag(term) != .ct_unevaluated) return term;
             // Null without the parts that evaluate, or where the value waits for an argument that no variant may name.
             return constants.value(w.q, term, w.q.types) catch |err| return propagate(w.q, v.def, err);
         }
     };
-    return count(q, d, adt, Written{ .q = q });
+    return count(q, d, adt, Written{ .q = q, .int = tag(adt) });
+}
+
+fn tag(adt: *const query.Adt) ty.Prim {
+    return adt.repr.int orelse .isize;
 }
 
 /// `source.value` gives the number that a variant is written with, or null to leave the enum to a later check.
@@ -33,16 +38,15 @@ pub fn count(q: anytype, d: Def, adt: *const query.Adt, source: anytype) Error!v
     } else false;
     // Counting from zero repeats nothing, and needs a named type to end.
     if (!declared and adt.repr.int == null) return;
-    const int = adt.repr.int orelse .isize;
-    const tag = numbers.integer(q.types, .prim(int)) orelse return q.gap(d, "representation of an enum");
-    const last = tag.range().end - 1;
+    const int = numbers.integer(q.types, .prim(tag(adt))) orelse return q.gap(d, "representation of an enum");
+    const last = int.range().end - 1;
     const a = q.types.allocator();
     const seen = try a.alloc(i130, adt.variants.len);
     defer a.free(seen);
     var next: i130 = 0;
     for (adt.variants, seen) |v, *out| {
         if (v.discriminant == .explicit) {
-            const known = try source.value(v, int) orelse return;
+            const known = try source.value(v) orelse return;
             if (q.types.tag(known) != .ct_int) return q.gap(v.def, "value of a variant");
             next = numbers.value(q.types, q.types.get(known).ct_int);
         } else if (next > last) return q.fail(v.def, "E0370");

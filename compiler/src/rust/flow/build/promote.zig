@@ -10,7 +10,6 @@ const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
 const g = @import("../graph.zig");
 const patterns = @import("../../body/passes/patterns.zig");
-const layout = @import("../../layout/mod.zig");
 const adjust = @import("adjust.zig");
 const Facts = @import("facts.zig").Facts;
 const E = hir.Expr;
@@ -463,18 +462,13 @@ fn Search(comptime S: type) type {
             // Comparing addresses is no work for a constant.
             if (k != .prim or b.op == .and_ or b.op == .or_) return false;
             if (!try w.adjusted(b.lhs, depth) or !try w.adjusted(b.rhs, depth)) return false;
-            const signed = switch (k.prim) {
-                .i8, .i16, .i32, .i64, .i128, .isize => true,
-                .u8, .u16, .u32, .u64, .u128, .usize => false,
-                .f16, .f32, .f64, .f128, .bool, .char, .str, .never => return true,
-            };
+            const int = numbers.integer(ts, .prim(k.prim)) orelse return true;
             switch (b.op) {
                 .div, .rem => {
                     const by = try w.known(b.rhs) orelse return false;
                     if (by == 0) return false;
-                    if (signed and by == -1) {
-                        const least = -(@as(i130, 1) << @intCast(layout.primitive(k.prim, ts.word()).size * 8 - 1));
-                        if ((try w.known(b.lhs) orelse return false) == least) return false;
+                    if (int.signed and by == -1) {
+                        if ((try w.known(b.lhs) orelse return false) == int.range().lo) return false;
                     }
                 },
                 .add, .sub, .mul, .shl, .shr => w.traps = true,
@@ -490,12 +484,12 @@ fn Search(comptime S: type) type {
             const i = @backingInt(e);
             const node = w.h.exprs[i];
             if (node == .lit) {
-                return if (node.lit == .int) numbers.number(ts, w.t.expr_ty[i], node.lit.int.value) else null;
+                return if (node.lit == .int) numbers.numberOf(ts, w.t.expr_ty[i], node.lit.int.value) else null;
             }
             if (node == .unary and node.unary.op == .neg and w.t.resolution[i] == .builtin) {
                 const inner = w.h.exprs[@backingInt(node.unary.value)];
                 return if (inner == .lit and inner.lit == .int)
-                    numbers.number(ts, w.t.expr_ty[i], 0 -% inner.lit.int.value)
+                    numbers.numberOf(ts, w.t.expr_ty[i], 0 -% inner.lit.int.value)
                 else
                     null;
             }

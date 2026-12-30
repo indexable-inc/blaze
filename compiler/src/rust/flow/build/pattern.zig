@@ -1099,6 +1099,10 @@ const Matched = struct {
     }
 };
 
+fn literalNumber(s: anytype, t: ty.Ty, e: hir.Expr) !?i130 {
+    return numbers.numberOf(s.ts, t, try literal(s, e) orelse return null);
+}
+
 /// Whether at most one of these can match: numbers and texts that differ, ranges without a common number, or variants.
 fn separate(s: anytype, alts: []const hir.Pat) !bool {
     const std = @import("std");
@@ -1118,14 +1122,12 @@ fn separate(s: anytype, alts: []const hir.Pat) !bool {
                     },
                     else => {},
                 };
-                const v = numbers.number(s.ts, t, try literal(s, e) orelse return false);
+                const v = try literalNumber(s, t, e) orelse return false;
                 try ranges.append(s.a, .{ .lo = v, .hi = v });
             },
             .range => |x| {
-                const start = try literal(s, x.start.unwrap() orelse return false) orelse return false;
-                const end = try literal(s, x.end.unwrap() orelse return false) orelse return false;
-                const lo = numbers.number(s.ts, t, start);
-                const hi = numbers.number(s.ts, t, end);
+                const lo = try literalNumber(s, t, x.start.unwrap() orelse return false) orelse return false;
+                const hi = try literalNumber(s, t, x.end.unwrap() orelse return false) orelse return false;
                 if (lo > hi or !x.closed and lo == hi) return false;
                 try ranges.append(s.a, .{ .lo = lo, .hi = if (x.closed) hi else hi - 1 });
             },

@@ -1366,7 +1366,7 @@ fn Walk(comptime Q: type) type {
                     var rest: State = .{ .cells = w.now.cells, .facts = try w.now.facts.clone(w.a) };
                     var possible = true;
                     for (list) |to| {
-                        const n: N = numbers.number(w.ts, x.ty, to.value);
+                        const n: N = numbers.numberOf(w.ts, x.ty, to.value);
                         try w.edge(to.block, .{ .id = v, .value = n, .same = true });
                         w.t.ask();
                         possible = try w.t.assume(&rest.facts, v, n, false) and possible;

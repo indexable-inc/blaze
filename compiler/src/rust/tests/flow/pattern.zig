@@ -247,3 +247,23 @@ test "rust.flow a switch tests a constant's number as it tests a literal's" {
         } else return error.MissingSwitch;
     }
 }
+
+test "rust.flow a guard behind ranges that share no number is made once, also where one of them crosses zero" {
+    const std = @import("std");
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var guards: [3]usize = @splat(0);
+    for ([_][]const u8{ "0..=1|5", "-1..=1|5", "-1..=5|5" }, &guards) |pattern, *n| {
+        const text = try std.fmt.allocPrint(
+            a,
+            "fn f(x:i32)->u8{{match x {{{s} if g()=>1,_=>0}}}} fn g()->bool{{true}} " ++
+                "#[lang=\"sized\"] trait S{{}} #[lang=\"copy\"] trait C{{}}",
+            .{pattern},
+        );
+        const body = (try (try @import("../flow.zig").single(a, text)).out).body;
+        for (body.blocks) |block| n.* += @intFromBool(block.terminator == .call);
+    }
+    try t.expectEqualSlices(usize, &.{ 1, 1, 2 }, &guards);
+}

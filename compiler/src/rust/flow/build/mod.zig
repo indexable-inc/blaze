@@ -162,7 +162,7 @@ const Builder = struct {
 
     pub fn branch(s: *Builder, value: g.Operand, t: T, bits: u128, yes: g.Block, no: g.Block, o: O) !void {
         const i = std.math.cast(u32, s.targets.items.len) orelse return error.TooManyTargets;
-        try s.targets.append(s.a, .{ .value = numbers.low(s.ts, t, bits), .block = yes });
+        try s.targets.append(s.a, .{ .value = numbers.lowBits(s.ts, t, bits), .block = yes });
         s.finish(
             .{ .switch_int = .{ .value = value, .ty = t, .targets = .{ .start = i, .len = 1 }, .otherwise = no } },
             o,

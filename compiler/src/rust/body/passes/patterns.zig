@@ -26,30 +26,41 @@ const Piece = struct {
     arm: usize,
 };
 
+/// The values of a type, as numbers.
+pub const Domain = struct {
+    span: Span,
+    /// If the type is one of integers. A literal that is too large wraps in it.
+    int: ?numbers.Integer = null,
+};
+
 /// Zero to one stands for values that no pattern can list, as in `str`.
-const whole: Span = .{ .lo = 0, .end = 1 };
+pub const whole: Domain = .{ .span = .{ .lo = 0, .end = 1 } };
 
 /// `usize` and `isize` have one more cell at each open end: no bound a program writes is the last value.
-fn domain(ts: ty.Types, t: ty.Ty) ?Span {
+fn listable(ts: ty.Types, t: ty.Ty) ?Domain {
     if (t == ty.Term.unit) return whole;
     if (numbers.integer(ts, t)) |k| {
         const n = k.range();
-        if (t == ty.Ty.prim(.usize)) return .{ .lo = 0, .end = n.end + 1 };
-        if (t == ty.Ty.prim(.isize)) return .{ .lo = n.lo - 1, .end = n.end + 1 };
-        return n;
+        const span: Span = if (t == ty.Ty.prim(.usize))
+            .{ .lo = 0, .end = n.end + 1 }
+        else if (t == ty.Ty.prim(.isize))
+            .{ .lo = n.lo - 1, .end = n.end + 1 }
+        else
+            n;
+        return .{ .span = span, .int = k };
     }
     const k = ts.get(t);
     if (k != .prim) return null;
     return switch (k.prim) {
-        .bool => .{ .lo = 0, .end = 2 },
-        .char => .{ .lo = 0, .end = 0x110000 - 0x800 },
-        .never => .{ .lo = 0, .end = 0 },
+        .bool => .{ .span = .{ .lo = 0, .end = 2 } },
+        .char => .{ .span = .{ .lo = 0, .end = 0x110000 - 0x800 } },
+        .never => .{ .span = .{ .lo = 0, .end = 0 } },
         else => null,
     };
 }
 
 pub fn listed(ts: ty.Types, t: ty.Ty) bool {
-    return domain(ts, t) != null;
+    return listable(ts, t) != null;
 }
 
 /// Values of the constants that patterns name. A constant counts as matching nothing until its value
@@ -66,11 +77,9 @@ pub const Constants = struct {
     fn evaluate(x: *Constants, a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !void {
         for (x.missing.items) |e| {
             if (x.values.contains(e)) continue;
-            const t_ = t.expr_ty[@backingInt(e)];
-            var inner = t_;
-            while (ts.tag(inner) == .ref) inner = ts.field(inner, .ref, .ty);
+            const inner = peeled(ts, t.expr_ty[@backingInt(e)]);
             // No list of these covers the type.
-            if (ts.tag(inner) == .prim and domain(ts, inner) == null) continue;
+            if (ts.tag(inner) == .prim and listable(ts, inner) == null) continue;
             const v = try value(ts, b, t, q, e) orelse return error.GapOpenConstantPattern;
             try x.values.put(a, e, v);
         }
@@ -204,9 +213,7 @@ pub const Matrix = struct {
     a: A,
     ts: ty.Types,
     b: *const hir.Body,
-    bounds: Span,
-    /// The type of the value, if it is one of integers. A literal that is too large wraps in it.
-    int: ?numbers.Integer,
+    domain: Domain,
     constants: *Constants,
     /// Arms with a test that is not on a listed value, as of a string. They cover nothing.
     opaque_: ArrayList(usize) = .empty,
@@ -238,11 +245,11 @@ pub const Matrix = struct {
         };
         const written = if (negative) -v else v;
         if (x.lit != .int) return written;
-        return if (m.int) |int| int.wrap(written) else written;
+        return if (m.domain.int) |int| int.wrap(written) else written;
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {
-        const all = m.bounds;
+        const all = m.domain.span;
         if (all.lo == all.end) return;
         if (span.lo < all.lo or span.end > all.end or span.lo >= span.end) return error.InvalidPatternRange;
         try m.pieces.append(m.a, .{ .arm = arm, .span = span });
@@ -251,7 +258,7 @@ pub const Matrix = struct {
 
     fn add(m: *Matrix, p: hir.Pat, arm: usize, depth: u32) Error!void {
         if (depth > nesting.limit) return error.PatternDepth;
-        const all = m.bounds;
+        const all = m.domain.span;
         const span: Span = switch (m.b.pats[@backingInt(p)]) {
             .wild => all,
             .bind => |x| if (x.sub.unwrap()) |s| return m.add(s, arm, depth + 1) else all,
@@ -308,7 +315,7 @@ pub const Matrix = struct {
     fn solve(m: *Matrix, arms: []const hir.Arm, useful: []bool) Error!bool {
         @memset(useful, false);
         for (m.opaque_.items) |i| useful[i] = true;
-        const all = m.bounds;
+        const all = m.domain.span;
         try m.cuts.appendSlice(m.a, &.{ all.lo, all.end });
         std.mem.sortUnstable(i130, m.cuts.items, {}, std.sort.asc(i130));
         var n: usize = 0;
@@ -350,8 +357,7 @@ pub fn analyze(
         .a = a,
         .ts = ts,
         .b = b,
-        .bounds = domain(ts, scrutinee) orelse whole,
-        .int = numbers.integer(ts, scrutinee),
+        .domain = listable(ts, scrutinee) orelse whole,
         .constants = &constants,
     };
     defer m.deinit();
@@ -403,7 +409,7 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
                 if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
                 if (b.exprs[@backingInt(e)] != .path or
                     textual(ts, t.pat_ty[i]) or
-                    (ts.tag(t.pat_ty[i]) == .prim and domain(ts, t.pat_ty[i]) != null))
+                    (ts.tag(t.pat_ty[i]) == .prim and listable(ts, t.pat_ty[i]) != null))
                 {
                     continue;
                 }
@@ -462,23 +468,23 @@ pub fn peeled(ts: ty.Types, value: ty.Ty) ty.Ty {
     return t;
 }
 
-pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span {
+pub fn domain(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Domain {
     const t = peeled(ts, value);
     const borrowed = t != value;
-    if (domain(ts, t)) |s| {
-        if (borrowed and s.end == 0) return whole;
-        return s;
+    if (listable(ts, t)) |found| {
+        if (borrowed and found.span.end == 0) return whole;
+        return found;
     }
     return switch (ts.get(t)) {
         .adt => |x| blk: {
             const adt = try q.adt(x.def);
             const hidden = adt.kind == .enum_ and adt.flags.non_exhaustive and x.def.crate != b.owner.crate;
-            break :blk Span{
+            break :blk .{ .span = .{
                 .lo = 0,
                 .end = adt.variants.len + @as(usize, @intFromBool(hidden or (borrowed and adt.variants.len == 0))),
-            };
+            } };
         },
-        .slice => Span{ .lo = 0, .end = 1 << 64 },
+        .slice => .{ .span = .{ .lo = 0, .end = 1 << 64 } },
         else => whole,
     };
 }
@@ -538,7 +544,7 @@ pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usiz
                 }
             }
             if (ts.tag(t.pat_ty[index]) == .array) return m.emit(i, .{ .lo = 0, .end = 1 });
-            return m.emit(i, .{ .lo = len, .end = if (rest) m.bounds.end else len + 1 });
+            return m.emit(i, .{ .lo = len, .end = if (rest) m.domain.span.end else len + 1 });
         },
         else => {},
     }
@@ -580,8 +586,7 @@ fn cover(
         .a = a,
         .ts = ts,
         .b = b,
-        .bounds = try bounds(ts, b, q, scrutinee),
-        .int = numbers.integer(ts, peeled(ts, scrutinee)),
+        .domain = try domain(ts, b, q, scrutinee),
         .constants = constants,
     };
     defer m.deinit();
@@ -592,7 +597,7 @@ fn cover(
             .ts = ts,
             .b = b,
             .t = t,
-            .scratch = .{ .a = a, .ts = ts, .b = b, .bounds = whole, .int = null, .constants = constants },
+            .scratch = .{ .a = a, .ts = ts, .b = b, .domain = whole, .constants = constants },
         };
         return try z.solve(q, arms, useful, valid) or valid and try empty(ts, q, b.owner, scrutinee, 0);
     };

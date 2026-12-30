@@ -4,6 +4,7 @@ const reads = @import("../types/reads.zig");
 const interchangeable = @import("../types/relate.zig").interchangeable;
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const g = @import("../flow/graph.zig");
 const layout = @import("../layout/mod.zig");
 const lower = @import("lower.zig");
@@ -395,7 +396,7 @@ fn started(
     offsets[0] = rec.info.offsets[0];
     operands[0] = .{ .constant = .{
         .ty = fields[0],
-        .value = .{ .term = try ts.make(.{ .ct_int = .{ .ty = fields[0], .w0 = 0, .w1 = 0, .w2 = 0, .w3 = 0 } }) },
+        .value = .{ .term = try numbers.integerTerm(ts, fields[0], 0) },
     } };
     return .{ .operands = operands, .fields = fields, .offsets = offsets };
 }

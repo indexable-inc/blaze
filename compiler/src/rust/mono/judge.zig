@@ -10,7 +10,6 @@ const Def = @import("../ids.zig").Def;
 const T = @import("../types/ty.zig").Term;
 const refusals = @import("refusals.zig");
 const discriminants = @import("../items/discriminants.zig");
-const Prim = @import("../types/ty.zig").Prim;
 
 pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const kind = q.kind(d);
@@ -83,7 +82,7 @@ const Evaluated = struct {
     q: *DB.Worker,
     queue: *mono.Queue,
 
-    pub fn value(x: Evaluated, v: query.Adt.Variant, _: Prim) Error!?T {
+    pub fn value(x: Evaluated, v: query.Adt.Variant) Error!?T {
         return try answered(x.q, x.queue, v.discriminant.explicit);
     }
 };

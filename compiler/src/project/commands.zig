@@ -4046,6 +4046,11 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .code = 0,
             .text = "",
         },
+        .{
+            .src = "#[repr(u128)] pub enum E { A = 0xffffffff_ffffffff_ffffffff_ffffffff } pub fn f() {}",
+            .code = 0,
+            .text = "",
+        },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
