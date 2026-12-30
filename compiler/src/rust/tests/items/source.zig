@@ -232,6 +232,24 @@ test "rust.items modes parameter and result signatures" {
         .{ "impl X{fn f(self,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
         .{ "impl X{fn f(self:&X,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
         .{ "type Y=X; impl X{fn f(self:&Y,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
+        .{
+            "type Pin<T>(T) type Y=X; impl X{fn f(self:Pin<&mut Y>,x:X)->&X{loop{}}}",
+            "for<'a,'b> fn(Pin<&'a mut X>,&'b X)->&'a X",
+        },
+        .{
+            "type Pin<T>(T) type Y=X; impl X{fn f(self:Pin<&Y>,x:X)->&X from self{loop{}}}",
+            "for<'a,'b> fn(Pin<&'a X>,&'b X)->&'a X",
+        },
+        .{
+            "type Pin<T>(T) type Y<'a>=Pin<&'a X>; impl X{fn f(self:Y<'_>,x:X)->&X{loop{}}}",
+            "for<'a,'b> fn(Pin<&'a X>,&'b X)->&'a X",
+        },
+        .{
+            "type G<T>(t:T) impl G<&'static G<X>>{fn f(self:&G<&'static G<X>>,x:X)->&X{loop{}}}",
+            "for<'a,'b> fn(&'a G<&'static G<X>>,&'b X)->&'a X",
+        },
+        .{ "impl X{fn f(self:&&X,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a &'b X,&'a X)->&'a X" },
+        .{ "type Y=X; impl X{fn f(self:&&Y,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a &'b X,&'a X)->&'a X" },
         .{ "impl X{fn f(mut self,x:X)->&X from self{loop{}}}", "for<'a,'b> fn(&'a mut X,&'b X)->&'a X" },
         .{ "impl X{fn f(self,x:X)->&X from x{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'b X" },
         .{ "impl X{fn f(move self,x:X)->&X{loop{}}}", "fn(X,&X)->&X" },

@@ -54,6 +54,8 @@ pub const Context = struct {
             .holes = c.holes,
             .around = c,
             .receiver = c.receiver,
+            .said = c.said,
+            .said_depth = c.said_depth + 1,
         };
     }
 

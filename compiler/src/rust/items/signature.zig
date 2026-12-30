@@ -175,21 +175,26 @@ pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!
     return if (mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
-fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, lent: *Said, native: bool) Error!ty.Ty {
+fn parameter(
+    q: anytype,
+    d: Def,
+    c: *Context,
+    param: tree.Index,
+    i: usize,
+    written: ?*elision.SelfBorrow,
+    native: bool,
+) Error!ty.Ty {
     const tr = &q.source(d).tree;
     return switch (tr.get(param)) {
         .param_self => |p| blk: {
             // Only an impl and a trait have a `Self` that it can lead to.
             if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
-            var borrow: elision.SelfBorrow = .{};
-            c.receiver = &borrow;
+            c.receiver = written;
             defer c.receiver = null;
-            const input = if (p.by_ref == .yes)
+            break :blk if (p.by_ref == .yes)
                 try lower.reference(q, d, c, p.ty, p.lifetime, if (p.mutability == .mut) .mut else .not)
             else
                 try lower.lower(q, d, c, p.ty);
-            lent.* = borrow.lent;
-            break :blk input;
         },
         .param => |p| blk: {
             if (p.ty == .none) return q.fail(d, "inferred closure parameter");
@@ -225,7 +230,8 @@ fn function(
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
     const has_self = count != 0 and q.source(d).tree.tag(params[0]) == .param_self;
-    var lent: Said = .none;
+    // Rust goes by what the receiver says, Blaze 2027 by its type.
+    var written: elision.SelfBorrow = .{};
     const first = c.regions;
     c.input = true;
     var said: Said = .none;
@@ -235,7 +241,7 @@ fn function(
     c.said = &said;
     c.said_depth = 0;
     for (params[0..count], 0..) |param, i| {
-        const input = try parameter(q, d, c, param, i, &lent, abi == .empty);
+        const input = try parameter(q, d, c, param, i, if (from == null) &written else null, abi == .empty);
         if (carried) |slots| {
             slots[i] = said.output();
             said = .none;
@@ -246,6 +252,12 @@ fn function(
     }
     c.input = false;
     c.said = null;
+    const lent: Said = if (from == null)
+        written.lent
+    else if (has_self)
+        try elision.typeLends(q, d, args[0].term(), try lower.selfType(q, d))
+    else
+        .none;
     const named_view = if (q.source(d).tree.lengthPath(ret)) |path|
         if (q.path(d, path)) |r| r.res == .local else false
     else

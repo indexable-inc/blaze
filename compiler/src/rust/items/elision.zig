@@ -1,9 +1,11 @@
-//! Which lifetime the output of a function takes where it leaves one out.
+//! The lifetimes that the inputs of a function offer to an output that leaves its own out.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const defs = @import("../names/defs.zig");
 const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
+const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 
 /// The lifetimes that the inputs of a function write or elide, for what its output elides. One that only a type's
@@ -46,6 +48,7 @@ pub const Said = union(enum) {
 
 /// The references of a receiver with `Self` in them, as in `Pin<&mut Self>` and `&Box<Self>`. Only what is written
 /// counts: `Self`, or the type that the header of the impl names. An alias of that type does not lead to `Self`.
+/// Blaze 2027 goes by the type instead: `typeLends`.
 pub const SelfBorrow = struct {
     /// How often the type has named `Self` so far.
     mentions: u32 = 0,
@@ -79,10 +82,16 @@ fn writesSelf(q: anytype, d: Def, path: tree.Index) bool {
 }
 
 /// The struct, enum, union or primitive type that the header of the nearest impl around `d` names, through macros but
-/// not through parentheses. A trait inside of a method is in the impl of that method.
+/// not through parentheses. A trait inside of a method is in the impl of that method. One inside of the header of an
+/// impl is not in that impl.
 fn header(q: anytype, d: Def) ?defs.Res {
-    var owner = q.parent(d) orelse return null;
-    while (q.kind(owner) != .impl) owner = q.parent(owner) orelse return null;
+    var item = d;
+    const owner = while (q.parent(item)) |around| : (item = around) {
+        if (q.kind(around) == .impl) switch (q.kind(item)) {
+            .assoc_fn, .assoc_const, .assoc_type => break around,
+            else => {},
+        };
+    } else return null;
     const crate = q.fact(owner, .shell);
     var at: defs.Place = .{ .buffer = q.bufferOf(owner), .node = q.node(owner).item_impl.self };
     // Ends: a macro's output is a buffer of its own, and expansion has a depth limit.
@@ -98,5 +107,49 @@ fn header(q: anytype, d: Def) ?defs.Res {
             else => null,
         },
         else => null,
+    };
+}
+
+/// What a receiver of the type `receiver` lends in Blaze 2027: the lifetime of its references to something that holds
+/// `self`, however either is written.
+pub fn typeLends(q: anytype, d: Def, receiver: ty.Ty, self: ty.Ty) Error!Said {
+    var walk: Walk(@TypeOf(q)) = .{ .q = q, .self = self };
+    _ = walk.visit(receiver) catch |err| switch (err) {
+        error.TooDeep => return q.gap(d, "elision nesting"),
+        else => |e| return e,
+    };
+    return walk.lent;
+}
+
+fn Walk(Q: type) type {
+    return struct {
+        q: Q,
+        self: ty.Ty,
+        found: bool = false,
+        lent: Said = .none,
+        nesting: u32 = 0,
+
+        pub fn visit(w: *@This(), t: ty.Term) (ty.Error || error{TooDeep})!ty.Term {
+            if (t == w.self) {
+                w.found = true;
+                return t;
+            }
+            if (w.nesting == ty.nesting_limit) return error.TooDeep;
+            w.nesting += 1;
+            defer w.nesting -= 1;
+            switch (w.q.types.get(t)) {
+                .ref => |r| {
+                    const outside = w.found;
+                    w.found = false;
+                    _ = try w.visit(r.ty);
+                    if (w.found) try w.lent.add(w.q, r.region, 0);
+                    w.found = w.found or outside;
+                    return t;
+                },
+                // A region bound inside is not one of the signature's.
+                .fn_ptr, .dynamic => return t,
+                else => return fold.mapChildren(w.q.types, t, w),
+            }
+        }
     };
 }
