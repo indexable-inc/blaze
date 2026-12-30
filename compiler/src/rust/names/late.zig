@@ -361,7 +361,15 @@ pub const Walk = struct {
         }
     }
 
+    /// Without a body, what the parameters say of a lint counts for the whole signature, as in rustc.
+    fn heedSignature(w: *Walk, params: tree.List) !void {
+        for (w.ast().list(params)) |n| {
+            try w.heed(try w.enabled(.{ .buffer = w.at.buffer, .node = n }, w.ast().leveling(n)) orelse continue);
+        }
+    }
+
     fn function(w: *Walk, f: @FieldType(tree.Node, "item_fn")) !void {
+        if (f.body == .none) try w.heedSignature(f.params);
         // A lifetime used only in the output, or in a predicate, is early-bound.
         // Delay recording signature uses until the last constraint has been seen.
         if (f.generics != .none and w.ast().tag(f.generics) == .generics) {
@@ -1056,7 +1064,7 @@ pub const Walk = struct {
             else => &.{},
         };
         switch (node) {
-            // Those of a parameter are for its pattern.
+            // Those of a parameter are for its pattern, or for the whole signature if that has no body.
             .param, .param_self => {},
             else => if (t.leveling(node_index).len != 0) try walker.heed(attrs),
         }
@@ -1270,6 +1278,7 @@ pub const Walk = struct {
                 defer walker.restore(checkpoint);
                 walker.barrier += 1;
                 defer walker.barrier -= 1;
+                if (tag == .ty_fn) try walker.heedSignature(p.params);
                 try walker.binder(p.binder);
                 try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {
