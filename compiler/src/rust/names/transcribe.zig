@@ -347,9 +347,11 @@ const State = struct {
         }
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);
-            origin.joint = false;
             // A type ends before the rest of the token. A `tt` is that rest and is spaced as the token was.
-            if (f.kind != .tt) origin.spacing = .alone;
+            if (f.kind != .tt) {
+                origin.joint = false;
+                origin.spacing = .alone;
+            }
             try s.append(prefix, .empty, origin);
         }
         if (grouped) try s.append(.close_none, .empty, marker);
@@ -747,5 +749,8 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
         const view = try tt.index(a, symbols, out, @fromBackingInt(1));
         const text = try @import("builtin.zig").stringify(a, view, 0, @intCast(out.tags.len - 1));
         try t.expectEqualStrings(case[2], text);
+        // What a procedural macro reads as the spacing of the `=`.
+        if (mem.indexOfScalar(Tag, out.tags, .eq)) |at|
+            try t.expectEqual(mem.endsWith(u8, case[2], "=u8"), out.origin.at(at).joint);
     }
 }

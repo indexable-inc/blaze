@@ -914,6 +914,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         .{ "$t:ty = $e:expr", "u8 += 1", true },
         .{ "$t:ty : $e:expr", "dyn A + : 1", true },
         .{ "$t:ty [ $e:expr ]", "dyn A + [1]", true },
+        .{ "$t:ty [ const $b:block ]", "dyn A + [const { 1 }]", true },
         .{ "$($n:tt : $t:ty)*", "x: u8 += : u8", true },
         .{ "$($n:tt : $t:ty)*", "x: u8 += 1", false },
         .{ "$x:expr", "const { 1 }", false },

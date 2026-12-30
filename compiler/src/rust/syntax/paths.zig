@@ -290,7 +290,7 @@ fn beginsBound(p: *const P) bool {
         .kw_super,
         .kw_crate,
         => true,
-        .l_bracket => p.peek(1) == .kw_const,
+        .l_bracket => p.peek(1) == .kw_const and p.peek(2) == .r_bracket,
         else => lt(p.tag()) or p.ident(),
     };
 }
