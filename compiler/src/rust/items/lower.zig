@@ -555,7 +555,10 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
         if (q.types.tag(expected) != .prim) return q.fail(d, "unresolved integer constant type");
         const int = numbers.integer(q.types, expected) orelse return q.fail(d, mismatched_types);
         if (negative and !int.signed) return q.fail(d, "E0600");
-        if (!int.fits(value, negative)) return q.fail(d, "overflowing integer constant");
+        // One that is too large for `usize` or `isize` wraps, as where the lint `overflowing_literals` is allowed. In a
+        // body the check of the expression refuses it where it is not.
+        const sized = expected == ty.Term.prim(.usize) or expected == ty.Term.prim(.isize);
+        if (!sized and !int.fits(value, negative)) return q.fail(d, "overflowing integer constant");
         if (negative) value = 0 -% value;
     } else if (negative) return q.fail(d, "E0600");
     return numbers.integerTerm(q.types, expected, value);

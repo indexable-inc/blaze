@@ -4051,6 +4051,18 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .code = 0,
             .text = "",
         },
+        // Too large for the type: allowed, the number wraps.
+        .{
+            .src = "#[allow(overflowing_literals)] #[repr(usize)] pub enum E { A = 0x1_0000_0000_0000_0005 } " ++
+                "pub fn f() -> [u8; E::A as usize] { [0; 5] }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub fn f() { let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
+            .code = 1,
+            .text = "error: this number does not fit in `usize`",
+        },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
