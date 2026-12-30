@@ -64,6 +64,8 @@ pub const Context = struct {
     said: ?*Said = null,
     said_depth: u32 = 0,
     generics: ?*const query.Generics = null,
+    /// A number too large for its type wraps, where the check of a body hears the lint `overflowing_literals` for it.
+    wraps: bool = false,
     /// Where `_` gets its variable. A declaration has none.
     holes: ?*@import("../types/infer.zig").Table = null,
     /// The `_` that stands for the errors of a function, which read as `!` until its body says them.

@@ -198,7 +198,6 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
         .{ "same::<Num<-128>,Num<LOW>>()", null },
         .{ "same::<Wide<{-1}>,Wide<-1>>()", null },
         .{ "same::<Num<{-1}>,Num<1>>()", .unsatisfied_bound },
-        .{ "same::<Wide<0x1_0000_0000_0000_0005>,Wide<5>>()", null },
     };
     inline for (cases) |case| {
         errdefer debug.print("{s}\n", .{case[0]});

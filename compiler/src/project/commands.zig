@@ -4059,6 +4059,13 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .text = "",
         },
         .{
+            .src = "#[allow(overflowing_literals)] #[repr(u8)] pub enum E { A = 0x105 } " ++
+                "pub fn f() -> [u8; E::A as usize] { [0; 5] }",
+            .code = 0,
+            .text = "",
+        },
+        .{ .src = "#[repr(u8)] pub enum E { A = 0x105 } pub fn f() {}", .code = 1, .text = "does not fit in `u8`" },
+        .{
             .src = "pub fn f() { let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
             .code = 1,
             .text = "error: this number does not fit in `usize`",

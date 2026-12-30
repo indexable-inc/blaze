@@ -477,8 +477,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
-        .lit => return literal(q, d, value, expected, false),
-        .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
+        .lit => return literal(q, d, c, value, expected, false),
+        .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit)
+            return literal(q, d, c, x.value, expected, true),
         .ty_path, .expr_path, .path => {
             const p = switch (tr.get(value)) {
                 inline .ty_path, .expr_path => |x| x.path,
@@ -527,7 +528,7 @@ fn braced(q: anytype, d: Def, n: Index) Index {
     return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
-fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
+fn literal(q: anytype, d: Def, c: *const Context, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
     const src = q.source(d);
     const tok = @backingInt(src.tree.token(n));
     const text = q.text(src.tokens.text.at(tok));
@@ -555,10 +556,7 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
         if (q.types.tag(expected) != .prim) return q.fail(d, "unresolved integer constant type");
         const int = numbers.integer(q.types, expected) orelse return q.fail(d, mismatched_types);
         if (negative and !int.signed) return q.fail(d, "E0600");
-        // One that is too large for `usize` or `isize` wraps, as where the lint `overflowing_literals` is allowed. The
-        // check of a body refuses it where it is not. Nothing refuses a const argument in the header of an item yet.
-        const sized = expected == ty.Term.prim(.usize) or expected == ty.Term.prim(.isize);
-        if (!sized and !int.fits(value, negative)) return q.fail(d, "overflowing integer constant");
+        if (!c.wraps and !int.fits(value, negative)) return q.fail(d, "overflowing integer constant");
         if (negative) value = 0 -% value;
     } else if (negative) return q.fail(d, "E0600");
     return numbers.integerTerm(q.types, expected, value);
