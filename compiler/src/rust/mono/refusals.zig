@@ -306,9 +306,8 @@ pub const Failure = struct {
 
     /// `d`, or for a constant without a name what it is part of: the variant that it numbers, or else the item.
     fn withName(q: *DB.Worker, d: Def) Def {
-        var at = d;
-        while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
-        if (at == Def.none) return at;
+        if (d == Def.none) return d;
+        const at = @import("../names/bodies.zig").nearestNamed(q, d);
         switch (q.kind(at)) {
             .field, .param_const, .param_type => {},
             else => return at,

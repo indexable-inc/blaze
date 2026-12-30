@@ -191,8 +191,10 @@ test "rust.mono a constant of the wrong type in a type or an enum is told once" 
         .{ "fn f() { let _x = [0u8; -1]; S.m::<{ 2 + 3 }>(); }", &.{600} },
         .{ "fn f() { let _x = [0u8; S::X]; S.m::<{ 2 + 3 }>(); }", &.{80} },
         .{ "fn f() { const A: u8 = 1 / 0; S.m::<{ A }>(); S.m::<{ 2 + 3 }>(); }", &.{80} },
+        // What is wrong with the second is told once the first is right. rustc tells both.
+        .{ "fn f() { S.m::<{ 1 / 0 }>(); S.m::<{ 2 / 0 }>(); }", &.{80} },
     }) |case| try expectCodes(a, method, case[0], case[1]);
-    // Each error of its own is told.
+    // In lengths, each error of its own is told.
     try expectCodes(
         a,
         more,
