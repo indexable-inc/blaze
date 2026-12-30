@@ -9,6 +9,7 @@ const answers = @import("linux_answers.zig");
 const Bounds = @import("bounds.zig").Bounds;
 const Limits = @import("bounds.zig").Limits;
 const Status = @import("bounds.zig").Status;
+const protocol = @import("bounds.zig").protocol;
 const Tree = linux_tree.Tree;
 const read = linux_tree.read;
 const A = std.mem.Allocator;
@@ -22,6 +23,7 @@ const mem = std.mem;
 const fs = std.fs;
 const testing = std.testing;
 const math = std.math;
+const debug = std.debug;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
 
@@ -60,7 +62,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const a = arena.allocator();
     const args = init.args.toSlice(a) catch return @backingInt(Status.preparation);
     const job = parse(a, args) catch |err| {
-        std.debug.print("{t}\n", .{err});
+        debug.print("{t}\n", .{err});
+        if (err == error.HostArguments) debug.print("{s}\n", .{protocol});
         return @backingInt(switch (err) {
             error.HostArguments => Status.arguments,
             error.HostVariable => .variable,
@@ -70,7 +73,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         });
     };
     return @backingInt(run(a, job) catch |err| {
-        std.debug.print("{t}\n", .{err});
+        debug.print("{t}\n", .{err});
         return @backingInt(@as(Status, switch (err) {
             error.HostConfinement, error.NoListener => .confinement,
             error.HostBusy => .busy,
@@ -867,7 +870,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
     if (job.tool) return .tool_killed;
     // The system does this when memory runs out.
     if (signal == .KILL) return .busy;
-    std.debug.print("\nended by signal {d}\n", .{word & 0x7f});
+    debug.print("\nended by signal {d}\n", .{word & 0x7f});
     return .failed;
 }
 

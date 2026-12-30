@@ -243,19 +243,21 @@ pub const Command = struct {
         try swapPublished(making, target, ready, known);
     }
 
-    /// Ensures Zig is provisioned for live execution and swaps a populated corpus to `parts` in memory when its tools
-    /// differ.
+    /// Before a script runs: ensures Zig is provisioned for `shipped`, and swaps `target` to these in memory when its
+    /// tools differ. Without `shipped` it keeps its own tools, except a worker that another blaze brought.
     fn prepareLive(
         making: *const Making,
         target: *Replay,
-        parts: host.images.Parts,
+        shipped: ?host.images.Parts,
         known: ?*host.known.Known,
         comptime ensure: anytype,
     ) !void {
-        const ready = try ensure(making.a, making.io, parts, making.w) orelse return;
-        if (target.store.roots != 0 and !try ready.same(making.a, target.store)) {
-            try swapPublished(making, target, ready, known);
-        }
+        const found = if (shipped) |parts|
+            try ensure(making.a, making.io, parts, making.w)
+        else
+            try host.images.Parts.installed(making.a, target.store);
+        const ready = found orelse return;
+        if (!try ready.same(making.a, target.store)) try swapPublished(making, target, ready, known);
     }
 
     /// Null when nothing here can confine a script.
@@ -309,10 +311,7 @@ pub const Command = struct {
         if (try host.images.Store.open(a, io, try making.directory())) |found| {
             var store = madeBy(found, native);
             store.known = known;
-            if (store.runner == null) {
-                const shared = self.published.store;
-                try store.bring(a, try shared.macroLibrary(a), try shared.macroWorker(a));
-            }
+            if (store.macro_files == null) try store.bring(a, try self.published.store.macroFiles(a));
             if (try ownMatches(a, store, self.published.store, shipped)) self.own = try .open(a, store);
         }
         try known.keep();
@@ -429,9 +428,8 @@ pub const Command = struct {
             } else false;
             // Provision Zig before any live execution (even when tool identity matched offline replay),
             // and upgrade a populated corpus in memory when its tools differ without touching `ready`.
-            if (try find_beside(a, making.io, making.home)) |parts| {
-                try prepareLive(making, &self.published, parts, self.published.store.known, ensure);
-            }
+            const parts = try find_beside(a, making.io, making.home);
+            try prepareLive(making, &self.published, parts, self.published.store.known, ensure);
             if (mine) {
                 if (try making.install(
                     try making.directory(),
@@ -1011,12 +1009,13 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const protocol = @import("../rust/host/bounds.zig").protocol;
     for ([_]S{ "zig/lib", "ordinary/host", "ordinary/src/demo", "corpus", "own" }) |dir| {
         try tmp.dir.createDirPath(t.io, dir);
     }
     for ([_][2]S{
-        .{ "worker1", "w1" },
-        .{ "worker2", "w2" },
+        .{ "worker1", protocol ++ "1" },
+        .{ "worker2", protocol ++ "2" },
         .{ "shim", "s1" },
         .{ "parents", "p1" },
         .{ "lib", host.bridge.text ++ "1" },
@@ -1093,6 +1092,13 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try t.expectEqualStrings(upgraded_corpus.tools, replayed_corpus.store.tools);
     try t.expectEqual(@as(usize, 300), replayed_corpus.store.roots);
     try t.expectEqualStrings(ready_before, try (try host.images.Store.open(a, t.io, corpus.home)).?.readyText(a));
+    // The same where only the worker and the library for macros came with this program.
+    try t.expectEqualStrings(opened_corpus.tools, after_corpus.tools);
+    try t.expect(!try Command.ownMatches(a, after_corpus, after_corpus, null));
+    var partly: Replay = .{ .store = after_corpus, .cache = try after_corpus.cached(a, true) };
+    defer partly.close();
+    try Command.prepareLive(&making, &partly, null, null, Fixture.absent);
+    try t.expectEqualStrings(upgraded_corpus.tools, partly.store.tools);
 
     // 3. Committed workspace store (`own`): rejects stale tools and accepts matching tools.
     const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);

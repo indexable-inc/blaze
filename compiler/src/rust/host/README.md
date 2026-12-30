@@ -253,12 +253,13 @@ runs confined and opens one library, our bridge server (`src/macro_host_main.zig
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
 On macOS `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 The program only opens the library, so a change of how macros run compiles none of them again.
-`bridge-<hash>` in the store names the library and the worker that this checkout runs macros with. The hash is of the
-bridge's text and of the bounds that a worker reads (`Bounds.order`). The scheme has neither, so a checkout that changes
-one finds all outputs. If its two files are not there, a reader takes `libblaze-macro-host.dylib` and
+`bridge-<hash>` in the store names a library and a worker, with which each checkout of that hash runs macros. The hash is
+of the bridge's text and of what a worker reads (`protocol` in `bounds.zig`). The scheme has neither, so a checkout that
+changes one finds all outputs. If the store has no file of its hash, a reader brings `libblaze-macro-host.dylib` and
 `blaze-host-worker` from its own directory (`zig build host-macros` puts them there; `ladder-score` does too).
-`MissingMacroLibrary`, `MissingMacroWorker`: it is not there either. `MacroLibraryOfAnotherBridge`: it is from an older
-build. Scripts start only with the tools that are in their keys, so they never meet a worker of another checkout.
+`MissingMacroLibrary`, `MissingMacroWorker`: that file is not in its directory. `MacroLibraryOfAnotherBridge`,
+`MacroWorkerOfAnotherBlaze`: that file is there, but it is from an older build. A script that runs gets this worker too:
+if the one among the tools is another, the tools are installed again beside them, and the scripts of the plan run again.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
 the same answers start no script. `HOST/<asks>/answers` holds that digest. `asks` has `macros.answers`, not the
 library: raise it when the library could have given a wrong answer.

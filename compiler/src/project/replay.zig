@@ -139,7 +139,7 @@ pub const Replay = struct {
 
     pub fn open(a: A, io: Io, home: S, known: ?*host.known.Known) !?Replay {
         var store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse return null;
-        if (store.runner == null) try store.supply(a);
+        if (store.macro_files == null) try store.supply(a);
         store.known = known;
         return .{ .store = store, .cache = try store.cached(a, true) };
     }

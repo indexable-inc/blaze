@@ -34,6 +34,13 @@ struct bounds {
 };
 enum { FILES = 64, TOOL_FILES = 1024 };
 
+// `protocol` in bounds.zig.
+static const char protocol[] =
+    "blaze-host-worker 1 reads cpu_s file_bytes wall_s all_s memory_bytes processes awaited_bytes spare_bytes"
+    " +exec +exec-read +home +library +stdin +tool +tools and ends with done=0 arguments=64 preparation=65"
+    " directory=66 confinement=67 variable=68 image=69 entry=70 supervisor=71 failed=72 clock=73 memory=74 busy=75"
+    " processes=76 tool_killed=77 processor=78 file_size=79\n";
+
 static int bounded(const char *text, struct bounds *b) {
     int end = 0;
     return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu%n",
@@ -431,7 +438,10 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
 
 int main(int argc, char **argv) {
     struct bounds bounds;
-    if (argc < 5 || !bounded(argv[1], &bounds)) return ARGUMENTS;
+    if (argc < 5 || !bounded(argv[1], &bounds)) {
+        fputs(protocol, stderr);
+        return ARGUMENTS;
+    }
     const int confined = argv[0][0] == '@';
     char *path = argv[0], **all = argv;
     argv++;

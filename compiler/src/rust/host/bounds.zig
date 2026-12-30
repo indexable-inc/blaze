@@ -111,13 +111,6 @@ pub const Bounds = struct {
         return if (@hasField(Limits, name)) &@field(b.limits, name) else &@field(b, name);
     }
 
-    /// Which numbers a worker reads. `images.zig` keeps a worker by it, so a driver that writes others never starts it.
-    pub const order = blk: {
-        var all: []const u8 = "";
-        for (names) |name| all = all ++ name ++ ",";
-        break :blk all;
-    };
-
     pub fn valid(b: Bounds) bool {
         const l = b.limits;
         return l.processes >= 1 and l.processes <= Limits.processes_max and b.awaited_bytes <= l.memory_bytes;
@@ -180,6 +173,22 @@ pub const Bounds = struct {
     }
 };
 
+/// The options that a worker knows, in front of the roots.
+const options = [_][]const u8{ "+exec", "+exec-read", "+home", "+library", "+stdin", "+tool", "+tools" };
+
+/// What a worker reads, and how it ends. Each worker holds this text, and says it when it cannot read its arguments.
+/// `images.zig` keeps workers by it, so a driver never starts one that reads something else. The text does not say in
+/// which unit a number is, nor what follows an option: a change of those has to change the number in front.
+pub const protocol = blk: {
+    var all: []const u8 = "blaze-host-worker 1 reads";
+    for (Bounds.names ++ options) |name| all = all ++ " " ++ name;
+    all = all ++ " and ends with";
+    for (std.enums.values(Status)) |status| {
+        all = all ++ fmt.comptimePrint(" {t}={d}", .{ status, @backingInt(status) });
+    }
+    break :blk all;
+};
+
 test "rust.host.bounds a machine with little memory keeps less of it for other programs" {
     const gb = 1 << 30;
     for ([_]struct { limits: Limits, all_bytes: u64, awaited_bytes: u64, spare_bytes: u64 }{
@@ -232,6 +241,28 @@ test "rust.host.bounds worker.c has the same numbers, and reads the bounds in th
         try testing.expectEqual(1, mem.count(u8, all, says));
     }
     try testing.expectEqual(1, mem.count(u8, all, fmt.comptimePrint("MAX_PROCESSES = {d} ", .{Limits.processes_max})));
+    const joined = try mem.replaceOwned(u8, testing.allocator, all, "\"\n    \"", "");
+    defer testing.allocator.free(joined);
+    try testing.expectEqual(1, mem.count(u8, joined, "\"" ++ protocol ++ "\\n\""));
+}
+
+test "rust.host.bounds the protocol has every option that a worker knows" {
+    for ([_][]const u8{ @embedFile("worker.c"), @embedFile("linux_worker.zig") }) |all| {
+        var seen: [options.len]bool = @splat(false);
+        var parts = mem.splitSequence(u8, all, "\"+");
+        _ = parts.first();
+        while (parts.next()) |part| {
+            const name = mem.cutScalar(u8, part, '"').?[0];
+            const known = for (options, &seen) |option, *yes| {
+                if (mem.eql(u8, option[1..], name)) break yes;
+            } else {
+                std.debug.print("+{s}\n", .{name});
+                return error.TestUnexpectedResult;
+            };
+            known.* = true;
+        }
+        try testing.expectEqual(@as([options.len]bool, @splat(true)), seen);
+    }
 }
 
 test "rust.host.bounds a run that met one is told which" {

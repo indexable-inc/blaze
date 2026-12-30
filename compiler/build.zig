@@ -167,9 +167,9 @@ fn buildBlaze(b: *Build) void {
         _ = usable.addCopyFile(worker.getEmittedBin(), worker.out_filename);
         const fixture = b.step("host-fixture", "Install the command shim and macro library for dev host");
         const run_macros = b.step("host-macros", "Install the worker and the library that macro programs open");
-        for ([_]*Build.Step.Compile{ worker, shim }) |tool| {
+        for ([_]*Build.Step.Compile{ worker, shim }, [_]*Build.Step{ run_macros, fixture }) |tool, step| {
             const put = b.addInstallArtifact(tool, .{});
-            (if (tool == shim) fixture else run_macros).dependOn(&put.step);
+            step.dependOn(&put.step);
             tools.dependOn(&put.step);
             user_step.dependOn(&put.step);
         }
