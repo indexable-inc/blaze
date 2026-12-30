@@ -15,7 +15,7 @@ pub fn around(q: anytype, d: Def) ?Def {
 }
 
 /// `d`, or for a closure and a constant without a name the nearest definition around it that has one: an item, or the
-/// variant, field or parameter that the constant is for.
+/// variant, field or parameter that the constant is for. An `impl` is such an item too, and has no name.
 pub fn nearestNamed(q: anytype, d: Def) Def {
     var at = d;
     while (q.kind(at) == .closure or q.kind(at) == .anon_const) at = around(q, at) orelse break;

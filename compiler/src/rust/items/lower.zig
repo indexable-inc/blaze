@@ -486,6 +486,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
+        // One that the type refuses is evaluated below, which says why and hears the lint `overflowing_literals`.
         .lit => if (try literal(q, d, value, expected)) |term| return term else |_| {},
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) {
             if (try literal(q, d, value, expected)) |term| return term else |_| {}
@@ -541,8 +542,7 @@ fn braced(q: anytype, d: Def, n: Index) Index {
 /// Why a type refuses a literal. `NoMinus` is a minus for a type without one, or before what is no number.
 const Refused = error{ TooLarge, NoMinus, Mismatch };
 
-/// What a type makes of a literal, or of one behind a minus. If the type refuses it, the evaluation of the constant
-/// says why, and hears the lint `overflowing_literals`.
+/// What a type makes of a literal, or of one behind a minus, or why it refuses it.
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!(Refused!ty.Const) {
     const found = bits(q, d, n, expected) catch |err| return switch (err) {
         error.TooLarge, error.NoMinus, error.Mismatch => |why| @as(Refused!ty.Const, why),

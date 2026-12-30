@@ -304,7 +304,7 @@ pub const Failure = struct {
         };
     }
 
-    /// `d`, or for a constant without a name what it is part of: the variant that it numbers, or else the item.
+    /// What to call `d` in a message: `nearestNamed`, or for a field or a parameter the item that has it.
     fn withName(q: *DB.Worker, d: Def) Def {
         if (d == Def.none) return d;
         const at = @import("../names/bodies.zig").nearestNamed(q, d);
