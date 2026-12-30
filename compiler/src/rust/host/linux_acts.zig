@@ -562,12 +562,17 @@ fn attempt(
     return .{ .status = @fromBackingInt(@as(u8, @intCast(status >> 8 & 0xff))), .result = if (said) result else null };
 }
 
+/// The most that a run of the table below may hold.
+const run_memory_bytes: u64 = 64 << 20;
+
 /// How a run ends that passes a limit.
 const Ends = struct {
     name: S,
     do: *const fn (*const Place) usize,
     status: worker.Status,
-    awaited_bytes: u64 = 64 << 20,
+    /// What the run waits for, which is its whole limit unless a row says less.
+    awaited_bytes: u64 = run_memory_bytes,
+    /// What the machine keeps for others.
     spare_bytes: u64 = 0,
 };
 const endings = [_]Ends{
@@ -579,7 +584,7 @@ const endings = [_]Ends{
     }.f },
     .{ .name = "take too much memory", .status = .memory, .do = struct {
         fn f(_: *const Place) usize {
-            if (!fill(256 << 20)) return refusal(1);
+            fill(256 << 20);
             pause();
         }
     }.f },
@@ -590,7 +595,7 @@ const endings = [_]Ends{
         .spare_bytes = std.math.maxInt(u64),
         .do = struct {
             fn f(_: *const Place) usize {
-                if (!fill(32 << 20)) return refusal(1);
+                fill(32 << 20);
                 pause();
             }
         }.f,
@@ -601,7 +606,7 @@ const endings = [_]Ends{
         .awaited_bytes = 0,
         .do = struct {
             fn f(_: *const Place) usize {
-                if (!fill(32 << 20)) linux.exit_group(1);
+                fill(32 << 20);
                 // The worker looks several times meanwhile.
                 _ = linux.nanosleep(&.{ .sec = 0, .nsec = 400 * time.ns_per_ms }, null);
                 return 0;
@@ -636,7 +641,7 @@ const endings = [_]Ends{
                             );
                         }
                         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * time.ns_per_ms }, null);
-                        if (!fill(256 << 20)) linux.exit_group(1);
+                        fill(256 << 20);
                         pause();
                     }
                 };
@@ -726,12 +731,11 @@ fn pause() noreturn {
 /// Those of a run that waits for its whole limit and keeps nothing for others.
 const script_limits: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
 
-/// Holds this many bytes until the process ends.
-fn fill(size_bytes: usize) bool {
-    const bytes = heap.page_allocator.alloc(u8, size_bytes) catch return false;
+/// Holds this many bytes until the process ends. Without them the run ends as failed, which no row that fills expects.
+fn fill(size_bytes: usize) void {
+    const bytes = heap.page_allocator.alloc(u8, size_bytes) catch linux.exit_group(1);
     @memset(bytes, 1);
     mem.doNotOptimizeAway(bytes.ptr);
-    return true;
 }
 
 test "rust.host a confined process on Linux does what a script may and nothing else" {
@@ -806,8 +810,8 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             .file = 4 << 20,
             .wall = 3 * time.ns_per_s,
             .all = 60 * time.ns_per_s,
-            .memory = 64 << 20,
-            .awaited_bytes = 64 << 20,
+            .memory = run_memory_bytes,
+            .awaited_bytes = run_memory_bytes,
             .spare_bytes = 0,
         },
         .grants = &grants,
