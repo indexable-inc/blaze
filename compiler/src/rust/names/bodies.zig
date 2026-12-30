@@ -1,7 +1,18 @@
-//! Which definitions have a body to check.
+//! Which definitions have a body to check, and which body a definition stands in.
 const defs = @import("defs.zig");
 const Crate = @import("crate.zig").Crate;
 const Def = @import("../ids.zig").Def;
+
+/// The definition around `d`. A block that has items is none: what it holds is inside the body, closure or constant
+/// around it.
+pub fn around(q: anytype, d: Def) ?Def {
+    var at = q.parent(d) orelse return null;
+    while (q.kind(at) == .module and q.name(at) == .empty) at = switch (q.column(at, .const_context)) {
+        .block => |body| body,
+        else => q.parent(at) orelse return at,
+    };
+    return at;
+}
 
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
     const p = root.column(d, .place);

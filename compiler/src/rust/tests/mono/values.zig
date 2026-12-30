@@ -99,6 +99,16 @@ test "rust.mono an argument, a length and a number of a variant say what is wron
             &.{382},
         },
         .{ "const A: u8 = { let _k: [u8; " ++ moves ++ "] = [0; 1]; 1 }; fn f(_: K<A>) {}", &.{382} },
+        // One with a name inside such a constant, and a function.
+        .{ "fn f(_: K<{ const B: u8 = " ++ moves ++ "; B }>) {}", &.{382} },
+        .{ "fn f(_: K<{ const fn two(a: N) -> u8 { let _b = a; let _c = a; 1 } two(N) }>) {}", &.{382} },
+        .{ "const A: u8 = { const B: u8 = { const C: u8 = " ++ moves ++ "; C }; B };", &.{382} },
+        .{ "fn f(_: K<{ const B: u8 = " ++ moves ++ "; const Z: u8 = B; Z }>) {}", &.{382} },
+        // In each of these both constants have an error of their own, in the same words.
+        .{ "const A: N<u8> = { const B: N<u8> = N; N };", &.{ 107, 107 } },
+        .{ "const A: N<u8> = { impl N { fn a(_: N<u8>) {} } N };", &.{ 107, 107 } },
+        .{ "trait Of<T> {} const A: N<u8> = { impl Of<N<u8>> for N {} N };", &.{ 107, 107 } },
+        .{ "const A: u8 = { const B: u8 = { let z = 0u8; 1 / z }; let z = 0u8; 2 / z };", &.{ 80, 80 } },
     }) |case| try expectCodes(arena.allocator(), "struct N; struct K<const M: u8>;", case[0], case[1]);
 }
 

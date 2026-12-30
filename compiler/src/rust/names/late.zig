@@ -361,10 +361,15 @@ pub const Walk = struct {
         }
     }
 
-    /// Without a body, what the parameters say of a lint counts for the whole signature, as in rustc.
+    /// Reads the attributes of the parameters of a signature without a body. What they say of a lint counts for all of
+    /// it, as in rustc.
     fn heedSignature(w: *Walk, params: tree.List) !void {
-        for (w.ast().list(params)) |n| {
-            try w.heed(try w.enabled(.{ .buffer = w.at.buffer, .node = n }, w.ast().leveling(n)) orelse continue);
+        for (0..params.len) |i| {
+            // The attributes that a `cfg_attr` gives can move the lists.
+            const n = w.ast().list(params)[i];
+            const attrs = try w.enabled(.{ .buffer = w.at.buffer, .node = n }, w.ast().leveling(n)) orelse continue;
+            // rustc drops the `...` of a declaration.
+            if (w.ast().tag(n) != .param or w.ast().as(.param, n).ty != .none) try w.heed(attrs);
         }
     }
 
@@ -1050,9 +1055,14 @@ pub const Walk = struct {
             else => {},
         }
         const attrs: []const Place = switch (node) {
-            inline .param,
-            .param_self,
-            .stmt_let,
+            inline .param, .param_self => |x| if (walker.pattern != null)
+                try walker.enabled(walker.at, x.attrs) orelse return
+            else signature: {
+                // `heedSignature` has read them, and a `cfg_attr` has room for one time.
+                if (!walker.c.active(walker.at)) return;
+                break :signature &.{};
+            },
+            inline .stmt_let,
             .stmt_expr,
             .stmt_macro,
             .arm,
@@ -1063,10 +1073,9 @@ pub const Walk = struct {
             => |x| try walker.enabled(walker.at, x.attrs) orelse return,
             else => &.{},
         };
-        switch (node) {
-            // Those of a parameter are for its pattern, or for the whole signature if that has no body.
-            .param, .param_self => {},
-            else => if (t.leveling(node_index).len != 0) try walker.heed(attrs),
+        // Those of a parameter are for its pattern.
+        if (attrs.len != 0 and node != .param and node != .param_self and t.leveling(node_index).len != 0) {
+            try walker.heed(attrs);
         }
         if (node == .expr_attrs and t.tag(node.expr_attrs.value) == .expr_closure) walker.attrs = attrs;
         switch (node) {

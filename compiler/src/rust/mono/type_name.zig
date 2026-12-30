@@ -3,6 +3,7 @@ const std = @import("std");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const numbers = @import("../types/numbers.zig");
+const around = @import("../names/bodies.zig").around;
 const Def = @import("../ids.zig").Def;
 const T = ty.Term;
 const mem = std.mem;
@@ -27,18 +28,6 @@ pub fn Printer(comptime Queue: type) type {
 
         const Self = @This();
 
-        /// The definition around `d`. A block that has items is none: what it holds is inside the body, closure or
-        /// constant around it.
-        fn parent(p: *Self, d: Def) ?Def {
-            const q = p.queue.q;
-            var at = q.parent(d) orelse return null;
-            while (q.kind(at) == .module and q.name(at) == .empty) at = switch (q.column(at, .const_context)) {
-                .block => |body| body,
-                else => q.parent(at) orelse return at,
-            };
-            return at;
-        }
-
         /// Whether the body of `d` is a future's: that of an `async fn` or an async closure. An `async` block is one
         /// itself.
         fn deferred(p: *Self, d: Def) bool {
@@ -57,7 +46,7 @@ pub fn Printer(comptime Queue: type) type {
         pub fn path(p: *Self, d: Def, args: Args) anyerror!void {
             const q = p.queue.q;
             if (q.kind(d) == .impl) return p.impl(d, args);
-            const up = p.parent(d) orelse return p.w.writeAll(q.text(q.name(d)));
+            const up = around(p.queue.q, d) orelse return p.w.writeAll(q.text(q.name(d)));
             if (p.omit_arguments) return p.simple(d, up, &.{});
             const g = try q.generics(d);
             if (try p.own(g, args)) |shown| {
@@ -171,10 +160,10 @@ pub fn Printer(comptime Queue: type) type {
                 given = try p.queue.normalized(given, with);
             }
             const trait: ?Def = if (said.trait) |tr| tr.def else null;
-            const home = p.parent(d) orelse return error.ImplWithoutParent;
+            const home = around(p.queue.q, d) orelse return error.ImplWithoutParent;
             const near = blk: {
-                if (try p.characteristic(self)) |named| if (p.parent(named) == home) break :blk true;
-                if (trait) |tr| if (p.parent(tr) == home) break :blk true;
+                if (try p.characteristic(self)) |named| if (around(p.queue.q, named) == home) break :blk true;
+                if (trait) |tr| if (around(p.queue.q, tr) == home) break :blk true;
                 break :blk false;
             };
             if (near) return p.qualified(self, trait, p.ts.items(given));
