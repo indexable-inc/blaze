@@ -9,8 +9,7 @@ const assert = std.debug.assert;
 
 /// How many processes a run may have by default.
 pub const most = 16;
-/// Highest process limit accepted by the worker.
-pub const max = 1024;
+const max = @import("bounds.zig").Bounds.processes_max;
 /// Highest number of task entries inspected when a thread-group leader has exited.
 const max_tasks: u32 = 65536;
 /// Maximum milliseconds spent waiting for thread-group teardown across one `look()` scan.

@@ -12,6 +12,7 @@
 const std = @import("std");
 const host = @import("mod.zig");
 const native_tool = @import("native_tool.zig");
+const Bounds = @import("bounds.zig").Bounds;
 const cache = @import("cache.zig");
 const probes = @import("probes.zig");
 const libraries = @import("libraries.zig");
@@ -1520,8 +1521,17 @@ test "rust.host a script that holds more than it waited for ends once the machin
     try f.init("");
     defer f.arena.deinit();
     // It waits for nothing, so every byte is more, and the machine keeps all of its own.
-    const limits = "120,67108864,180000000000,3600000000000,268435456,16,0,18446744073709551615";
-    var worker = try f.waiting(try f.out("hold"), limits);
+    const bounds: Bounds = .{
+        .cpu = 120,
+        .file = 64 << 20,
+        .wall = 180 * std.time.ns_per_s,
+        .all = 3600 * std.time.ns_per_s,
+        .memory = 256 << 20,
+        .processes = 16,
+        .awaited_bytes = 0,
+        .spare_bytes = std.math.maxInt(u64),
+    };
+    var worker = try f.waiting(try f.out("hold"), try bounds.text(f.arena.allocator()));
     try testing.expectEqual(process.Child.Term{ .exited = 75 }, try worker.wait(testing.io));
 }
 

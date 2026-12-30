@@ -12,6 +12,7 @@ const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
+const Bounds = @import("bounds.zig").Bounds;
 const cache = @import("cache.zig");
 const platform = @import("../../accel/platform.zig");
 const Io = std.Io;
@@ -94,7 +95,6 @@ pub const Limits = struct {
     /// Default, `+tools` builder, and maximum process limits accepted by the workers.
     pub const default_processes: u64 = 16;
     pub const builder_processes: u64 = 64;
-    pub const max_processes: u64 = 1024;
     /// A run waits until the machine has as much memory ready as its limit, but for no more than this. Most tools
     /// take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first C++ program that a script
     /// links, because Zig then compiles its C++ library, in one process for each core. All of SQLite in one file
@@ -106,7 +106,7 @@ pub const Limits = struct {
     comptime {
         assert(default_processes > 0);
         assert(default_processes <= builder_processes);
-        assert(builder_processes <= max_processes);
+        assert(builder_processes <= Bounds.processes_max);
         assert(awaited_bytes_max > 0);
         assert(awaited_bytes_max <= tool.memory);
     }
@@ -146,18 +146,17 @@ pub const Limits = struct {
     }
 
     fn textFor(l: Limits, a: A, all_bytes: u64) !S {
-        assert(l.processes > 0);
-        assert(l.processes <= max_processes);
-        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d},{d},{d}", .{
-            l.cpu,
-            l.file,
-            l.wall * std.time.ns_per_s,
-            l.all * std.time.ns_per_s,
-            l.memory,
-            l.processes,
-            l.awaitedBytes(),
-            spareBytes(all_bytes),
-        });
+        const bounds: Bounds = .{
+            .cpu = l.cpu,
+            .file = l.file,
+            .wall = l.wall * std.time.ns_per_s,
+            .all = l.all * std.time.ns_per_s,
+            .memory = l.memory,
+            .processes = l.processes,
+            .awaited_bytes = l.awaitedBytes(),
+            .spare_bytes = spareBytes(all_bytes),
+        };
+        return bounds.text(a);
     }
 
     /// The limit that ended a run, with its size. Null when none did.
@@ -171,8 +170,8 @@ pub const Limits = struct {
                 74 => try fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
                 75 => try fmt.allocPrint(
                     a,
-                    "this machine had no room for more processes, or less than {d} MiB of memory ready beside " ++
-                        "what it keeps for other programs",
+                    "this machine had no room for more processes or memory; such a run waits for {d} MiB beside " ++
+                        "what the machine keeps for other programs",
                     .{l.awaitedBytes() >> 20},
                 ),
                 76 => try fmt.allocPrint(a, "the limit of {d} processes", .{l.processes}),
@@ -492,9 +491,9 @@ pub const Runner = struct {
                 71 => return error.HostSupervisorFailed,
                 73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
-                // This machine had no room for the guest's probes, did not have the memory ready within a minute, or
-                // had no more once the guest held what it waited for. A later run can succeed, unless the machine is
-                // too small for it.
+                // This machine had no room for the guest's probes, did not have the memory ready within a minute, had
+                // no more once the guest held what it waited for, or killed it, as a system does that runs out of
+                // memory. A later run can succeed, unless the machine is too small for it.
                 75 => return error.HostMachineBusy,
                 76 => return error.HostProcessesExceeded,
                 77 => return error.HostToolKilled,
@@ -708,14 +707,13 @@ test "rust.host limits format, and name the one that a run met" {
     try t.expectEqualStrings("the limit of 64 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
     try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
     try t.expectEqualStrings(
-        "this machine had no room for more processes, or less than 2048 MiB of memory ready beside what it keeps " ++
-            "for other programs",
+        "this machine had no room for more processes or memory; such a run waits for 2048 MiB beside what the " ++
+            "machine keeps for other programs",
         (try Limits.tool.met(a, .{ .exited = 75 })).?,
     );
     if (builtin.os.tag == .linux) {
         const tree = @import("linux_tree.zig");
         try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
-        try t.expectEqual(@as(u64, tree.max), Limits.max_processes);
     }
 }
 

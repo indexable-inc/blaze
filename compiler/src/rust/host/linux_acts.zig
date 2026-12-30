@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const worker = @import("linux_worker.zig");
+const Bounds = @import("bounds.zig").Bounds;
 const mode_at = @import("linux_answers.zig").mode_at;
 const S = []const u8;
 const debug = std.debug;
@@ -565,8 +566,17 @@ fn attempt(
 /// The most that a run of the table below may hold.
 const run_memory_bytes: u64 = 64 << 20;
 
-/// The worker's first argument for a script that waits for its whole limit and keeps nothing for others.
-const script_limits: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
+/// A script that waits for its whole limit and keeps nothing for others.
+const script_bounds: Bounds = .{
+    .cpu = 2,
+    .file = 4 << 20,
+    .wall = 3 * time.ns_per_s,
+    .all = 60 * time.ns_per_s,
+    .memory = run_memory_bytes,
+    .processes = 16,
+    .awaited_bytes = run_memory_bytes,
+    .spare_bytes = 0,
+};
 
 /// How a run ends that passes a limit, or what it waited for.
 const Ends = struct {
@@ -805,15 +815,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         .{ .path = "/etc/ld.so.cache", .rights = .{ .read_file = true } },
     };
     var job: worker.Job = .{
-        .limits = .{
-            .cpu = 2,
-            .file = 4 << 20,
-            .wall = 3 * time.ns_per_s,
-            .all = 60 * time.ns_per_s,
-            .memory = run_memory_bytes,
-            .awaited_bytes = run_memory_bytes,
-            .spare_bytes = 0,
-        },
+        .bounds = script_bounds,
         .grants = &grants,
         .known = &.{ mem.span(p.source), mem.span(p.out) },
         .cwd = mem.span(p.source),
@@ -853,8 +855,8 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     }
     for (endings) |end| {
         var limited = job;
-        limited.limits.awaited_bytes = end.awaited_bytes;
-        limited.limits.spare_bytes = end.spare_bytes;
+        limited.bounds.awaited_bytes = end.awaited_bytes;
+        limited.bounds.spare_bytes = end.spare_bytes;
         const got = try attempt(a, &p, end.do, limited);
         if (got.status == end.status) continue;
         failures += 1;
@@ -953,7 +955,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         .{ .limit = 24, .children = 23, .do = spawnMany.concurrently(23), .want = .done },
         .{ .limit = 24, .children = 24, .do = spawnMany.concurrently(24), .want = .processes },
     }) |case| {
-        job.limits.processes = case.limit;
+        job.bounds.processes = case.limit;
         const got = try attempt(a, &p, case.do, job);
         if (got.status != case.want or (case.want == .done and got.result != 0)) {
             failures += 1;
@@ -1299,8 +1301,8 @@ test "rust.host a script with tools may run programs in build dependencies, stil
     try t.expectEqual(@as(?usize, 10), free_probe.result);
 
     const tools_job = try worker.parse(a, &.{
-        "worker", script_limits, f.image, f.source, f.out,
-        "+exec",  "+tools",      f.shims, f.priv,   "+exec-read",
+        "worker", try script_bounds.text(a), f.image, f.source, f.out,
+        "+exec",  "+tools",                  f.shims, f.priv,   "+exec-read",
         f.dep,    f.docs,
     });
     // 1. Static binary in build-dependency succeeds (exact exit 0) and inherits full confinement.
@@ -1366,10 +1368,10 @@ test "rust.host a script with tools may run programs in build dependencies, stil
 
     // 4. Non-+tools script and proc-macro can read the dependency directory but cannot execve anything in it.
     const plain_script_job = try worker.parse(a, &.{
-        "worker", script_limits, f.image, f.source, f.out, "+exec", f.dep, f.docs,
+        "worker", try script_bounds.text(a), f.image, f.source, f.out, "+exec", f.dep, f.docs,
     });
     const macro_job = try worker.parse(a, &.{
-        "worker", script_limits, f.image, f.source, f.out, "+exec", "+library", f.lib, f.dep,
+        "worker", try script_bounds.text(a), f.image, f.source, f.out, "+exec", "+library", f.lib, f.dep,
     });
     for ([_]worker.Job{ plain_script_job, macro_job }) |no_tools_job| {
         const can_read = try attempt(a, p, struct {
@@ -1626,8 +1628,13 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     // Pick a real unrelated system file not granted by `target`'s transitive closure.
     const placeholder = try fmt.allocPrintSentinel(a, "{s}/work/placeholder", .{top}, 0);
     try writeDynamicProbeElf(a, temp.dir, t.io, "work/placeholder", loader, target.name, secret, secret);
-    const limits_arg: [:0]const u8 = "5,4194304,5000000000,60000000000,134217728,16,134217728,0";
-    const probe_job = try worker.parse(a, &.{ "worker", limits_arg, placeholder, source, out, "+exec" });
+    var bounds = script_bounds;
+    bounds.cpu = 5;
+    bounds.wall = 5 * time.ns_per_s;
+    bounds.memory = 128 << 20;
+    bounds.awaited_bytes = bounds.memory;
+    const bounds_text = try bounds.text(a);
+    const probe_job = try worker.parse(a, &.{ "worker", bounds_text, placeholder, source, out, "+exec" });
     const unrelated: S = blk: {
         for ([_]S{
             "libsqlite3.so.0",
@@ -1653,7 +1660,7 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     // Unconfined control: dynamic loader succeeds and the probe opens `unrelated`, exiting 20.
     try t.expectEqual(@as(usize, 20), tryExec(image.ptr));
 
-    const job = try worker.parse(a, &.{ "worker", limits_arg, image, source, out, "+exec" });
+    const job = try worker.parse(a, &.{ "worker", bounds_text, image, source, out, "+exec" });
     // Negative A/B control: removing the target library's grant causes the dynamic loader to fail under Landlock.
     var stripped: ArrayList(rules.Grant) = .empty;
     for (job.grants) |g| {
@@ -1741,9 +1748,9 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
     try t.expect(ok(free_secret.result.?));
 
     const jobs = [_]worker.Job{
-        try worker.parse(a, &.{ "worker", script_limits, image, source, out, "+exec", "+home", home }),
+        try worker.parse(a, &.{ "worker", try script_bounds.text(a), image, source, out, "+exec", "+home", home }),
         try worker.parse(a, &.{
-            "worker", script_limits, image, source, out, "+exec", "+tools", shims, priv, "+home", home,
+            "worker", try script_bounds.text(a), image, source, out, "+exec", "+tools", shims, priv, "+home", home,
         }),
     };
     for (jobs) |job| {

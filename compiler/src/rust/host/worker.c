@@ -19,9 +19,9 @@ enum { ROOM = 256, TOOL_ROOM = 256, NEAR = 64, MAX_PROCESSES = 1024 };
 
 enum { RUN_NAME = 64 };
 
-// The driver gives them as "CPU,FILE,WALL,ALL,MEMORY,PROCESSES,AWAITED_BYTES,SPARE_BYTES", because this file is
-// in the key of every answer and a run that ended well ends the same under any other limit. FILES is here, because a
-// guest that cannot open one more file goes on without it.
+// The driver gives them in the order of `Bounds` in bounds.zig, because this file is in the key of every answer and a
+// run that ended well ends the same under any other limit. FILES is here, because a guest that cannot open one more
+// file goes on without it.
 struct bounds { unsigned long long cpu, file, wall, all, memory, processes, awaited_bytes, spare_bytes; };
 enum { FILES = 64, TOOL_FILES = 1024 };
 
