@@ -1,8 +1,8 @@
 //! What a crate is given beside its text, in two parts. `Settings` is what the stages after its expansion read, and
-//! `reuse.zig` has all of it in the key of what it keeps. `Unkeyed` is what only the expansion reads, such as what a
-//! build script printed. All that it decided about one body stands in the expanded definitions, which are compared one
-//! by one: a script that prints another value changes what is made from that value, and nothing else. Not all of it is
-//! in a token, so the key of a verdict on a whole crate has `Unkeyed.hash` too.
+//! `reuse.zig` has all of it in the key of what it keeps. `ExpansionOnly` is what only the expansion reads, such as
+//! what a build script printed. All that it decided about one body stands in the expanded definitions, which are
+//! compared one by one: a script that prints another value changes what is made from that value, and nothing else. Not
+//! all of it is in a token, so the key of a verdict on a whole crate has `ExpansionOnly.hash` too.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
@@ -111,10 +111,10 @@ pub const Settings = struct {
     }
 };
 
-/// Named so because the keys of the stored bodies and instances of the program's own crates lack it, so none of those
-/// may follow from it. `verdicts.keys` has `cfg`, and so has all that is named by it: the verdict on a whole crate, and
-/// what is stored for the crates below the program. The test below names who may read it.
-pub const Unkeyed = struct {
+/// What only the expansion reads. The keys of the stored bodies and instances of the program's own crates lack it, so
+/// none of those may follow from it. `verdicts.keys` has `cfg`, and so has all that is named by it: the verdict on a
+/// whole crate, and what is stored for the crates below the program. The test below names who may read it.
+pub const ExpansionOnly = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
     /// Not in the key of a verdict either. A new field is in it until it has a reason to be here.
     pub const elsewhere = .{
@@ -140,15 +140,15 @@ pub const Unkeyed = struct {
     expander: Given("expander") = null,
     lane: Given("lane") = null,
 
-    pub fn of(o: Options) Unkeyed {
-        var u: Unkeyed = undefined;
-        inline for (comptime meta.fieldNames(Unkeyed)) |name| @field(u, name) = @field(o, name);
+    pub fn of(o: Options) ExpansionOnly {
+        var u: ExpansionOnly = undefined;
+        inline for (comptime meta.fieldNames(ExpansionOnly)) |name| @field(u, name) = @field(o, name);
         return u;
     }
 
     /// What decided about the expanded crate and stands in none of its tokens: `cfg` and `cfg_attr` leave the same ones
     /// whatever they decide.
-    pub fn hash(u: *const Unkeyed, h: anytype) void {
+    pub fn hash(u: *const ExpansionOnly, h: anytype) void {
         hashed(u, h);
     }
 };
@@ -173,9 +173,9 @@ fn apart(comptime T: type, comptime name: Str) bool {
 }
 
 comptime {
-    for (.{ Settings, Unkeyed }) |T| for (T.elsewhere ++ T.unsaved) |name| if (!@hasField(T, name))
+    for (.{ Settings, ExpansionOnly }) |T| for (T.elsewhere ++ T.unsaved) |name| if (!@hasField(T, name))
         @compileError("no such option: " ++ name);
-    for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(Unkeyed, name))
+    for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(ExpansionOnly, name))
         @compileError("an option is in the key of a body or it is not: " ++ name);
 }
 
@@ -183,7 +183,7 @@ comptime {
 pub fn options(c: *const crate.Crate) Options {
     var o: Options = undefined;
     inline for (comptime meta.fieldNames(Options)) |name| {
-        @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.unkeyed, name);
+        @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.expansion_only, name);
     }
     return o;
 }
@@ -281,7 +281,7 @@ test "rust.names only these files read what the key of a body lacks" {
         const path = try @import("../paths.zig").slashed(arena.allocator(), entry.path);
         if (mem.startsWith(u8, path, "rust/names/")) continue;
         const text = try dir.readFileAlloc(t.io, entry.path, arena.allocator(), .limited(4 << 20));
-        if (mem.find(u8, text, "unkeyed") == null and mem.find(u8, text, "settings.zig") == null) continue;
+        if (mem.find(u8, text, "expansion_only") == null and mem.find(u8, text, "settings.zig") == null) continue;
         errdefer std.debug.print(
             "{s} reads what a build script printed, and the key of a body does not say so\n",
             .{path},

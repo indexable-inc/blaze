@@ -624,8 +624,8 @@ pub const Plan = struct {
         const c = try a.create(Crate);
         c.* = try checked(a, o, p.units[index].triple);
         // It is the plan's.
-        c.unkeyed.expander = null;
-        c.unkeyed.lane = null;
+        c.expansion_only.expander = null;
+        c.expansion_only.lane = null;
         return c;
     }
 

@@ -54,19 +54,20 @@ pub fn associated(c: *const Crate, item: Def, at: defs.Place) ?Newer {
 
 /// The name of the method or associated item that an expression uses.
 fn associatedToken(t: *const tree.Tree, node: tree.Index) ?tree.Token {
-    switch (t.get(node)) {
-        .expr_method => |method| return method.name,
-        .expr_path => |expr| {
+    return switch (t.get(node)) {
+        .expr_method => |method| method.name,
+        .expr_path => |expr| blk: {
             const segments = t.list(t.as(.path, expr.path).segments);
-            return if (segments.len == 0) null else t.token(segments[segments.len - 1]);
+            break :blk if (segments.len == 0) null else t.token(segments[segments.len - 1]);
         },
-        else => return null,
-    }
+        else => null,
+    };
 }
 
 /// Whether an expression uses a method or associated item that the crate itself does not name, so that none is too new
-/// for its `rust_version`.
+/// for its `rust_version`. No matter without one.
 pub fn supplied(c: *const Crate, at: defs.Place) bool {
+    if (c.options.rust_version == null) return false;
     const token = associatedToken(c.ast(at.buffer), at.node) orelse return false;
     return !ownToken(c, at.buffer, token);
 }

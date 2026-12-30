@@ -395,7 +395,7 @@ pub fn into(
         .texts = .{ .kept = c.a },
         .symbols = c.symbols,
         .edition = c.options.edition,
-        .cfg = c.unkeyed.cfg,
+        .cfg = c.expansion_only.cfg,
         .read = unread,
     };
     c.files = &files;
@@ -403,11 +403,11 @@ pub fn into(
     c.raw = .empty;
     c.reader = .items;
     c.options.read = unread;
-    c.unkeyed.queue = null;
-    c.unkeyed.expander = macros;
-    c.unkeyed.lane = null;
+    c.expansion_only.queue = null;
+    c.expansion_only.expander = macros;
+    c.expansion_only.lane = null;
     defer {
-        c.unkeyed.expander = null;
+        c.expansion_only.expander = null;
         c.work = undefined;
         c.table.a = undefined;
         c.table.noting = false;

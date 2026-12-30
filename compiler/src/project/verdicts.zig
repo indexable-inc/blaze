@@ -14,6 +14,7 @@ const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
+const list = @import("../store/file_hash.zig").list;
 const mem = std.mem;
 const debug = std.debug;
 const meta = std.meta;
@@ -381,7 +382,7 @@ fn keysBelow(
 /// bodies that do not read it.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
-    c.unkeyed.hash(&h);
+    c.expansion_only.hash(&h);
     for (c.metadata.items, 0..) |m, d| {
         for (m.names(), 0..) |name, i| {
             const symbol = name orelse continue;
@@ -394,8 +395,7 @@ pub fn content(c: *const Crate) Key {
     const has_inputs = c.builtins.inputs.count() != 0;
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
-        h.update(mem.asBytes(&@as(u64, t.tags.len)));
-        h.update(mem.sliceAsBytes(t.tags));
+        list(&h, t.tags);
         // What a macro gave can have the same text and another meaning.
         t.origin.hash(&h);
         // So can the tokens of a file: `fail.a` is a field, and `fail .a` fails with a variant.
@@ -482,10 +482,8 @@ const Gathered = struct {
         g.len += bytes.len;
     }
 
-    /// With its length, so that it ends where the next one starts.
     fn text(g: *Gathered, s: []const u8) void {
-        g.update(mem.asBytes(&@as(u64, s.len)));
-        g.update(s);
+        list(g, s);
     }
 
     fn end(g: *Gathered) Key {

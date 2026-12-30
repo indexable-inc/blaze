@@ -28,7 +28,7 @@ After it, the text of each function says all that a check of that function needs
 the expanded function and not on what the script printed. A script that prints another hash at each edit then costs the
 function that reads the hash, not the crate.
 
-There are three keys:
+The keys, by what they find:
 
 - A crate that is read from an image needs equal *input*. `Plan.keys` has all of it, what the script printed too.
 - The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked` and the crate after its macros. The key
@@ -41,14 +41,18 @@ There are three keys:
   - the decoded inputs of builtin macros such as `format_args!`
   - the errors of the expansion
   - for a published crate, the names and lines of its files, for its script picks which ones it reads and can write
-    some. For any other crate, a second key with those is used where an answer follows from a line.
+    some.
+- Where an answer follows from a line, such as a constant that reads its own, `exact` has the names and lines of the
+  files of any other crate.
+- A program that was linked before is found by `Kept.layoutKey`: the names and lines of its files, and where each token of
+  a macro came from.
 - The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script
   printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
   read is equal.
 
 The last is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the later
-stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest. `Unkeyed.hash` puts the configuration in
-the key of a verdict. A test names the few files that may read `unkeyed`: they expand, link, show the configuration
+stages may read, each value of it in `Reuse.world`, and `expansion_only`, with the rest. `ExpansionOnly.hash` puts the configuration in
+the key of a verdict. A test names the few files that may read `expansion_only`: they expand, link, show the configuration
 to a person, or put it in the key of a verdict. A stage that needs one more value gets it in `Settings`, and then the key
 has it by itself.
 

@@ -266,7 +266,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                     v,
                     start,
                     @backingInt(attr.args.end),
-                    c.unkeyed.cfg,
+                    c.expansion_only.cfg,
                     &ranges,
                     &needs,
                 ) catch |err| {
@@ -303,7 +303,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                     v,
                     @backingInt(attr.args.start),
                     @backingInt(attr.args.end),
-                    c.unkeyed.cfg,
+                    c.expansion_only.cfg,
                     &needs,
                 ) catch |err| {
                     try c.fault(at, cfg.code(err), v.word(start));
@@ -706,7 +706,7 @@ fn inspect(
     if (eq(name, "link") and shapes.hostLink(token_view, start, end)) {
         if (place.node == .none or crate.ast(place.buffer).tag(place.node) != .item_foreign_mod)
             return crate.fault(attr_place, .invalid_attribute, "host symbols require an extern block");
-        for (crate.unkeyed.cfg.values) |fact| {
+        for (crate.expansion_only.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
         } else return crate.fault(attr_place, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
     } else if (shapes.check(token_view, name, start, end, &crate.unchecked_lints)) |code| {
@@ -901,7 +901,7 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
     const tag = c.ast(p.buffer).tag(p.node);
     if (tag == .item_struct or tag == .item_enum or tag == .item_union)
         return c.builtins.attributes.unresolved.put(c.a, at, name);
-    if (c.unkeyed.expander != null and
+    if (c.expansion_only.expander != null and
         (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
         return proc.candidate(c, p, at, name);
     if (tag == .item_foreign_mod) {

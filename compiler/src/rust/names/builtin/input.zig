@@ -404,7 +404,7 @@ pub const Variable = struct {
 
     pub fn required(v: Variable, c: *Crate, p: Place) !Str {
         if (v.value) |value| return value;
-        if (c.unkeyed.without.len != 0) return error.UndefinedEnvironmentVariable;
+        if (c.expansion_only.without.len != 0) return error.UndefinedEnvironmentVariable;
         const reason = v.diagnostic orelse
             try std.fmt.allocPrint(c.a, "environment variable `{s}` is not defined", .{v.key});
         try c.fault(p, .missing_env, reason);
@@ -431,7 +431,7 @@ pub fn variable(
         if (optional or try delimiter(v, stop + 1, last) != last) return error.ExpectedLiteral;
         diagnostic = try part(c, scope, p, v, stop + 1, last, depth, false);
     }
-    const value = for (c.unkeyed.env) |entry| {
+    const value = for (c.expansion_only.env) |entry| {
         if (mem.eql(u8, key, entry.key)) break entry.value;
     } else null;
     return .{ .key = key, .value = value, .diagnostic = diagnostic };
@@ -470,11 +470,11 @@ fn eager(
     if (name.len == 0 or mem.eql(u8, name, "cfg_select") or (scalar and mem.eql(u8, name, "cfg"))) {
         var needs: @import("../cfg.zig").Needs = .{};
         const out = if (name.len != 0)
-            try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.unkeyed.cfg, .needs = &needs })
+            try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.expansion_only.cfg, .needs = &needs })
         else if (proc.of(c, d, .function))
             try proc.nested(
                 c,
-                c.unkeyed.expander orelse return error.MissingMacroOutput,
+                c.expansion_only.expander orelse return error.MissingMacroOutput,
                 d,
                 p,
                 v,

@@ -11,7 +11,6 @@ test {
 
 const std = @import("std");
 const ids = @import("../ids.zig");
-const paths = @import("../paths.zig");
 const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
@@ -21,6 +20,7 @@ const modules = @import("modules.zig");
 const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
+pub const Printed = @import("printed.zig").Printed;
 const proc_mod = @import("proc.zig");
 const entry = @import("../syntax/entry.zig");
 const Lane = @import("../scratch.zig").Lane;
@@ -44,42 +44,6 @@ pub const Proc = struct {
     /// Non-null for additive derive outputs. Symbols belong to this session.
     derive_helpers: ?[]const Symbol = null,
 };
-pub const Printed = struct {
-    dir: Str,
-    /// Empty leaves the path below `dir`.
-    as: Str,
-
-    const Parts = struct {
-        as: Str = "",
-        path: Str,
-        /// `path` is below `dir`, and printed with `/` on every system. Any other path is printed as it is.
-        below: bool = false,
-    };
-
-    fn parts(printed: ?Printed, path: Str) Parts {
-        const p = printed orelse return .{ .path = path };
-        return .{ .as = p.as, .path = paths.below(p.dir, path) orelse return .{ .path = path }, .below = true };
-    }
-
-    pub fn file(p: Printed, a: A, path: Str) !Str {
-        const x = parts(p, path);
-        if (!x.below) return path;
-        const rest = try paths.slashed(a, x.path);
-        if (x.as.len == 0) return rest;
-        defer a.free(rest);
-        return mem.concat(a, u8, &.{ x.as, "/", rest });
-    }
-
-    /// Hashes what `file` gives.
-    pub fn hash(printed: ?Printed, path: Str, h: anytype) void {
-        const x = parts(printed, path);
-        h.update(mem.asBytes(&[_]u64{ x.as.len, x.path.len }));
-        h.update(x.as);
-        if (!x.below or std.fs.path.sep == '/') return h.update(x.path);
-        for (x.path) |c| h.update(&.{if (c == std.fs.path.sep) '/' else c});
-    }
-};
-
 /// All that a crate is given beside its text. `settings.zig` splits it into what the later stages read, which is in the
 /// key of what they answer, and what only the expansion reads.
 pub const Options = struct {
@@ -143,7 +107,7 @@ pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
         fn visit(w: *@This(), c: *const Crate) !void {
             if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
             for (c.options.deps) |dep| try w.visit(dep.crate);
-            for (c.unkeyed.without) |library| {
+            for (c.expansion_only.without) |library| {
                 const slot = try w.found.getOrPut(w.a, library);
                 if (!slot.found_existing) slot.value_ptr.* = c.options.name;
             }
@@ -194,7 +158,7 @@ pub const Crate = struct {
     files: *files_mod.Files,
     options: @import("settings.zig").Settings,
     /// Only for the stage that expands. `settings.zig` says which keys lack it and who else may read it.
-    unkeyed: @import("settings.zig").Unkeyed,
+    expansion_only: @import("settings.zig").ExpansionOnly,
     symbols: *Symbols,
     table: imports.Table,
     discovery: ?*discovery_mod.Cache = null,
@@ -309,7 +273,7 @@ pub const Crate = struct {
             .work = a,
             .files = undefined,
             .options = try .of(a, o),
-            .unkeyed = .of(o),
+            .expansion_only = .of(o),
             .symbols = symbols,
             .table = undefined,
         };
@@ -539,6 +503,7 @@ pub const Crate = struct {
             if (!places) continue;
             // An `f"…"` has the text of the file that it stands in, and that file has the lines already.
             if (s.tokens.origin == .file) file.hashLines(h);
+            // Each buffer in `texts` was read from a file: a call that is refused reads none.
             const starts = s.tokens.starts.?;
             h.update(mem.asBytes(&@as(u64, starts.len())));
             for (0..starts.len()) |t| h.update(mem.asBytes(&starts.at(t)));
@@ -1487,7 +1452,7 @@ pub fn build(a: A, o: Options) !Crate {
         .work = work,
         .files = files,
         .options = try .of(a, o),
-        .unkeyed = .of(o),
+        .expansion_only = .of(o),
         .symbols = o.symbols,
         .table = try .init(work, o.symbols, root),
     };
@@ -2021,91 +1986,6 @@ test "rust.names a path begins where the edition of the macro that wrote it says
             };
         }
     }
-}
-
-test "rust.names a call beyond the recursion limit leaves nothing to the next one" {
-    const t = testing;
-    const fixture = struct {
-        threadlocal var source: Str = "";
-
-        fn read(_: A, file: Str) !Str {
-            return if (mem.eql(u8, file, "lib.rs")) source else "include!(\"again.rs\");";
-        }
-    };
-    const include =
-        \\#![no_core] #![recursion_limit="4"] #[rustc_builtin_macro] macro_rules! include {()=>{}}
-        \\include!("again.rs");
-        \\
-    ;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_]struct { Str, []const defs.Code }{
-        .{ include, &.{.recursion_limit} },
-        .{ include ++ "macro_rules! item { () => { pub fn f() {} } } item!();", &.{.recursion_limit} },
-        .{
-            \\#![no_core] #![recursion_limit="4"]
-            \\#[lang="Option"] pub enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) }
-            \\#[rustc_builtin_macro] macro_rules! option_env {()=>{}} macro_rules! last { () => { option_env!("X"); } }
-            \\macro_rules! a { () => { b!(); } } macro_rules! b { () => { c!(); } } macro_rules! c { () => { last!(); } }
-            \\macro_rules! next { () => { absent } }
-            \\a!(); pub fn f() { let _ = next!(); }
-            ,
-            &.{ .recursion_limit, .unresolved_path },
-        },
-    }) |case| {
-        fixture.source, const codes = case;
-        errdefer debug.print("{s}\n", .{fixture.source});
-        const symbols = try a.create(Symbols);
-        try symbols.init(a);
-        const c = try build(a, .{
-            .symbols = symbols,
-            .id = @fromBackingInt(0),
-            .name = "demo",
-            .file = "lib.rs",
-            .read = fixture.read,
-            .edition = .rust2024,
-        });
-        try t.expectEqual(codes.len, c.faults().len);
-        for (codes, c.faults()) |code, fault| try t.expectEqual(code, fault.code);
-        var texts = c.texts.keyIterator();
-        while (texts.next()) |buffer| try t.expect(c.sources()[@backingInt(buffer.*)].tokens.starts != null);
-    }
-}
-
-test "rust.names a printed path replaces only the directory it stands for" {
-    const t = testing;
-    const p: Printed = .{ .dir = "/a/library", .as = "/rustc/c0/library" };
-    inline for (.{
-        .{ "/a/library/core/src/lib.rs", "/rustc/c0/library/core/src/lib.rs" },
-        .{ "/a/library2/core.rs", "/a/library2/core.rs" },
-        .{ "src/lib.rs", "src/lib.rs" },
-    }) |case| {
-        const got = try p.file(t.allocator, case[0]);
-        defer if (got.ptr != @as(Str, case[0]).ptr) t.allocator.free(got);
-        try t.expectEqualStrings(case[1], got);
-    }
-    const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
-    defer t.allocator.free(own);
-    try t.expectEqualStrings("src/main.rs", own);
-}
-
-test "rust.names the hash of a printed path has no directory that a name stands for" {
-    const t = testing;
-    const hash = struct {
-        fn run(printed: ?Printed, file: Str) [32]u8 {
-            var h = std.crypto.hash.sha2.Sha256.init(.{});
-            Printed.hash(printed, file, &h);
-            return h.finalResult();
-        }
-    }.run;
-    const wt_a = hash(.{ .dir = "/tmp/wt-a", .as = "" }, "/tmp/wt-a/src/lib.rs");
-    const wt_b = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/lib.rs");
-    const other_file = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/main.rs");
-    const prefixed = hash(.{ .dir = "/lib", .as = "/rustc/abc/library" }, "/lib/src/lib.rs");
-    try t.expectEqual(wt_a, wt_b);
-    try t.expect(!mem.eql(u8, &wt_a, &other_file));
-    try t.expect(!mem.eql(u8, &wt_a, &prefixed));
 }
 
 test "rust.names file!() is the printed path wherever it stands, and an include starts at the real one" {

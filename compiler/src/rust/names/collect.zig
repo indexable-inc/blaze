@@ -1067,7 +1067,7 @@ const Walk = struct {
         const x = bang(c, p);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
         if (try c.macroPathRefused(p, x.path, d, false)) return true;
-        if (c.unkeyed.expander != null and proc.of(c, d, .function)) {
+        if (c.expansion_only.expander != null and proc.of(c, d, .function)) {
             try w.calls.append(c.work, .{
                 .snapshot = call.snapshot,
                 .ctx = call.ctx,
@@ -1144,7 +1144,7 @@ const Walk = struct {
 
     fn batch(w: *Walk) anyerror!void {
         const c = w.c;
-        const x = c.unkeyed.expander.?;
+        const x = c.expansion_only.expander.?;
         const queued = w.calls.items;
         assert(queued.len != 0);
         w.calls = .empty;
@@ -1174,7 +1174,7 @@ const Walk = struct {
 };
 
 fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
-    if (c.unkeyed.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
+    if (c.expansion_only.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
     return invoke(c, d, p, args, scope) catch |err| {
         try rejected(c, d, p, err);
         return null;
@@ -1267,4 +1267,56 @@ pub fn expandBody(
     const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
         return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
+}
+
+test "rust.names a call beyond the recursion limit leaves nothing to the next one" {
+    const t = std.testing;
+    const names = @import("crate.zig");
+    const Str = []const u8;
+    const fixture = struct {
+        threadlocal var source: Str = "";
+
+        fn read(_: mem.Allocator, file: Str) !Str {
+            return if (mem.eql(u8, file, "lib.rs")) source else "include!(\"again.rs\");";
+        }
+    };
+    const include =
+        \\#![no_core] #![recursion_limit="4"] #[rustc_builtin_macro] macro_rules! include {()=>{}}
+        \\include!("again.rs");
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { Str, []const defs.Code }{
+        .{ include, &.{.recursion_limit} },
+        .{ include ++ "macro_rules! item { () => { pub fn f() {} } } item!();", &.{.recursion_limit} },
+        .{
+            \\#![no_core] #![recursion_limit="4"]
+            \\#[lang="Option"] pub enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) }
+            \\#[rustc_builtin_macro] macro_rules! option_env {()=>{}} macro_rules! last { () => { option_env!("X"); } }
+            \\macro_rules! a { () => { b!(); } } macro_rules! b { () => { c!(); } } macro_rules! c { () => { last!(); } }
+            \\macro_rules! next { () => { absent } }
+            \\a!(); pub fn f() { let _ = next!(); }
+            ,
+            &.{ .recursion_limit, .unresolved_path },
+        },
+    }) |case| {
+        fixture.source, const codes = case;
+        errdefer std.debug.print("{s}\n", .{fixture.source});
+        const symbols = try a.create(names.Symbols);
+        try symbols.init(a);
+        const c = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "demo",
+            .file = "lib.rs",
+            .read = fixture.read,
+            .edition = .rust2024,
+        });
+        try t.expectEqual(codes.len, c.faults().len);
+        for (codes, c.faults()) |code, fault| try t.expectEqual(code, fault.code);
+        var texts = c.texts.keyIterator();
+        while (texts.next()) |buffer| try t.expect(c.sources()[@backingInt(buffer.*)].tokens.starts != null);
+    }
 }

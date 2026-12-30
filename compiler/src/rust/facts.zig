@@ -540,8 +540,9 @@ fn Walk(comptime To: type) type {
                 w.out.word(marks.edition);
                 w.out.word(@backingInt(edition));
             }
-            // Which macro wrote it is a number that every call before it moves. So a later stage asks only this of it:
-            // `overflowing.zig` the first, and `paths.zig` the second. For what `stability.zig` asks see `node`.
+            // Which macro wrote it is a number that every call before it moves. Of that `overflowing.zig` asks only the
+            // first, `paths.zig` the second, and `stability.zig` what `node` marks. The spaces in the text of an
+            // `assert` or a `requires`, which its message quotes, are not in here yet.
             if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
             if (tokens.bareAt(t)) w.out.word(marks.bare);
         }
@@ -619,7 +620,7 @@ fn Walk(comptime To: type) type {
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
-            if (c.options.rust_version != null and stability.supplied(c, p)) w.out.word(marks.supplied);
+            if (stability.supplied(c, p)) w.out.word(marks.supplied);
             if (c.owners.path(p)) |x| try w.partial(x);
             if (c.found_paths.count() != 0) {
                 if (c.found_paths.get(p)) |paths| {

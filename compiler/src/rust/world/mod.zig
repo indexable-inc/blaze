@@ -317,7 +317,7 @@ pub const World = struct {
             try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         }
         try to.writeAll("],\"cfg\":");
-        try list(to, try active(a, o.c.unkeyed.cfg));
+        try list(to, try active(a, o.c.expansion_only.cfg));
         try to.writeAll(",\"files\":[");
         var before: S = "";
         for (o.files, 0..) |f, i| {

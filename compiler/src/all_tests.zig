@@ -274,6 +274,7 @@ comptime {
     _ = @import("rust/names/builtin/scope.zig");
     _ = @import("rust/names/builtin/special.zig");
     _ = @import("rust/names/cfg.zig");
+    _ = @import("rust/names/collect.zig");
     _ = @import("rust/names/crate.zig");
     _ = @import("rust/names/defs.zig");
     _ = @import("rust/names/files.zig");
@@ -284,6 +285,7 @@ comptime {
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modes.zig");
     _ = @import("rust/names/modules.zig");
+    _ = @import("rust/names/printed.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/settings.zig");

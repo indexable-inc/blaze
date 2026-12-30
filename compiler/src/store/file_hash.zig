@@ -4,10 +4,15 @@ pub const Digest = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 
 pub fn add(h: *Hash, bytes: []const u8) void {
+    list(h, bytes);
+}
+
+/// A slice with its length, so that it ends where the next one starts. `h` is a hasher with `update`.
+pub fn list(h: anytype, items: anytype) void {
     var n: [8]u8 = undefined;
-    std.mem.writeInt(u64, &n, bytes.len, .little);
+    std.mem.writeInt(u64, &n, items.len, .little);
     h.update(&n);
-    h.update(bytes);
+    h.update(std.mem.sliceAsBytes(items));
 }
 
 pub fn finish(h: *Hash) Digest {
