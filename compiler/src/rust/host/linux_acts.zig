@@ -568,11 +568,11 @@ const run_memory_bytes: u64 = 64 << 20;
 
 /// A script that waits for its whole limit and keeps nothing for others.
 const script_bounds: Bounds = .{
-    .cpu = 2,
-    .file = 4 << 20,
-    .wall = 3 * time.ns_per_s,
-    .all = 60 * time.ns_per_s,
-    .memory = run_memory_bytes,
+    .cpu_s = 2,
+    .file_bytes = 4 << 20,
+    .wall_ns = 3 * time.ns_per_s,
+    .all_ns = 60 * time.ns_per_s,
+    .memory_bytes = run_memory_bytes,
     .processes = 16,
     .awaited_bytes = run_memory_bytes,
     .spare_bytes = 0,
@@ -1300,9 +1300,10 @@ test "rust.host a script with tools may run programs in build dependencies, stil
     }.run, null);
     try t.expectEqual(@as(?usize, 10), free_probe.result);
 
+    const bounds_text = try script_bounds.text(a);
     const tools_job = try worker.parse(a, &.{
-        "worker", try script_bounds.text(a), f.image, f.source, f.out,
-        "+exec",  "+tools",                  f.shims, f.priv,   "+exec-read",
+        "worker", bounds_text, f.image, f.source, f.out,
+        "+exec",  "+tools",    f.shims, f.priv,   "+exec-read",
         f.dep,    f.docs,
     });
     // 1. Static binary in build-dependency succeeds (exact exit 0) and inherits full confinement.
@@ -1368,10 +1369,10 @@ test "rust.host a script with tools may run programs in build dependencies, stil
 
     // 4. Non-+tools script and proc-macro can read the dependency directory but cannot execve anything in it.
     const plain_script_job = try worker.parse(a, &.{
-        "worker", try script_bounds.text(a), f.image, f.source, f.out, "+exec", f.dep, f.docs,
+        "worker", bounds_text, f.image, f.source, f.out, "+exec", f.dep, f.docs,
     });
     const macro_job = try worker.parse(a, &.{
-        "worker", try script_bounds.text(a), f.image, f.source, f.out, "+exec", "+library", f.lib, f.dep,
+        "worker", bounds_text, f.image, f.source, f.out, "+exec", "+library", f.lib, f.dep,
     });
     for ([_]worker.Job{ plain_script_job, macro_job }) |no_tools_job| {
         const can_read = try attempt(a, p, struct {
@@ -1629,10 +1630,10 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     const placeholder = try fmt.allocPrintSentinel(a, "{s}/work/placeholder", .{top}, 0);
     try writeDynamicProbeElf(a, temp.dir, t.io, "work/placeholder", loader, target.name, secret, secret);
     var bounds = script_bounds;
-    bounds.cpu = 5;
-    bounds.wall = 5 * time.ns_per_s;
-    bounds.memory = 128 << 20;
-    bounds.awaited_bytes = bounds.memory;
+    bounds.cpu_s = 5;
+    bounds.wall_ns = 5 * time.ns_per_s;
+    bounds.memory_bytes = 128 << 20;
+    bounds.awaited_bytes = bounds.memory_bytes;
     const bounds_text = try bounds.text(a);
     const probe_job = try worker.parse(a, &.{ "worker", bounds_text, placeholder, source, out, "+exec" });
     const unrelated: S = blk: {
@@ -1747,10 +1748,11 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
     }.f, null);
     try t.expect(ok(free_secret.result.?));
 
+    const bounds_text = try script_bounds.text(a);
     const jobs = [_]worker.Job{
-        try worker.parse(a, &.{ "worker", try script_bounds.text(a), image, source, out, "+exec", "+home", home }),
+        try worker.parse(a, &.{ "worker", bounds_text, image, source, out, "+exec", "+home", home }),
         try worker.parse(a, &.{
-            "worker", try script_bounds.text(a), image, source, out, "+exec", "+tools", shims, priv, "+home", home,
+            "worker", bounds_text, image, source, out, "+exec", "+tools", shims, priv, "+home", home,
         }),
     };
     for (jobs) |job| {

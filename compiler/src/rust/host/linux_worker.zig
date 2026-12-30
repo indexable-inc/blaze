@@ -791,7 +791,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
         .CPU,
         .FSIZE,
         .NOFILE,
-    }, [_]u64{ 0, job.bounds.cpu + 1, job.bounds.file, files }) |kind, most| {
+    }, [_]u64{ 0, job.bounds.cpu_s + 1, job.bounds.file_bytes, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
     const input = linux.open(job.stdin orelse "/dev/null", .{ .CLOEXEC = true, .NOFOLLOW = job.stdin != null }, 0);
@@ -827,8 +827,8 @@ pub fn now() u64 {
 
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
 fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
-    const l = job.bounds;
-    assert(s.tree.?.most == l.processes);
+    const b = job.bounds;
+    assert(s.tree.?.most == b.processes);
     const ended = linux.pidfd_open(pid, 0);
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
     defer _ = linux.close(@intCast(ended));
@@ -859,13 +859,13 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         if (time - looked < look_each) continue;
         looked = time;
         const sum = try s.tree.?.look();
-        if (sum.count > l.processes) return .processes;
+        if (sum.count > b.processes) return .processes;
         const held_bytes = sum.bytes -| sum.count * job.copied;
-        if (held_bytes > l.memory) return .memory;
+        if (held_bytes > b.memory_bytes) return .memory;
         // It has all that it waited for, so only a machine with more to give lets it go on.
-        if (held_bytes > l.awaited_bytes and try readyBytes(l.spare_bytes) == 0) return .busy;
+        if (held_bytes > b.awaited_bytes and try readyBytes(b.spare_bytes) == 0) return .busy;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
-        if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
+        if (cpu / std.time.ns_per_s >= b.cpu_s) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);
         if (time - second >= std.time.ns_per_s) {
             if (!tools and cpu - used < (time - second) / 100) idle += time - second;
@@ -873,7 +873,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
             used = cpu;
             tools = false;
         }
-        if (idle > l.wall or time - start > l.all) return .clock;
+        if (idle > b.wall_ns or time - start > b.all_ns) return .clock;
     }
     var status: i32 = 0;
     if (linux.errno(linux.waitpid(pid, &status, 0)) != .SUCCESS) return error.HostSupervisor;
@@ -1000,11 +1000,11 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
     const ctx: Ctx = .{ .out = out_file, .want = expected };
     // Each run waits for its whole limit and keeps nothing for others.
     const bounds: Bounds = .{
-        .cpu = 5,
-        .file = 1 << 20,
-        .wall = 5 * std.time.ns_per_s,
-        .all = 10 * std.time.ns_per_s,
-        .memory = 256 << 20,
+        .cpu_s = 5,
+        .file_bytes = 1 << 20,
+        .wall_ns = 5 * std.time.ns_per_s,
+        .all_ns = 10 * std.time.ns_per_s,
+        .memory_bytes = 256 << 20,
         .processes = 16,
         .awaited_bytes = 256 << 20,
         .spare_bytes = 0,

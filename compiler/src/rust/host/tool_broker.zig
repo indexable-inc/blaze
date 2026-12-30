@@ -12,6 +12,7 @@
 const std = @import("std");
 const host = @import("mod.zig");
 const native_tool = @import("native_tool.zig");
+const platform = @import("../../accel/platform.zig");
 const Bounds = @import("bounds.zig").Bounds;
 const cache = @import("cache.zig");
 const probes = @import("probes.zig");
@@ -114,7 +115,7 @@ pub const Broker = struct {
     includes: ArrayList(S) = .empty,
     /// Holds state that outlives individual requests. Guarded by `lock` while workers run.
     kept: heap.ArenaAllocator,
-    tool_limits: host.Limits = host.Limits.tool,
+    tool_bounds: Bounds,
 
     pub const max_concurrent_limit: u32 = 8;
     const suffix = ".json";
@@ -143,6 +144,7 @@ pub const Broker = struct {
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
             .max_concurrent = max_concurrent,
+            .tool_bounds = host.Limits.tool.bounds(try platform.memoryBytes(io)),
             .kept = .init(heap.smp_allocator),
             .log = .init(heap.smp_allocator),
         };
@@ -544,7 +546,7 @@ pub const Broker = struct {
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
                 effective.program,
-                try b.tool_limits.met(a, ran.term) orelse ran.stderr,
+                try b.tool_bounds.met(a, ran.term) orelse ran.stderr,
             });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source. Linux refuses a file
@@ -759,7 +761,7 @@ pub const Broker = struct {
         var args: ArrayList(S) = .empty;
         try args.appendSlice(
             a,
-            &.{ b.o.worker, try b.tool_limits.text(a, b.io), zig, b.o.source, b.o.out, "+tool", store, cwd },
+            &.{ b.o.worker, try b.tool_bounds.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd },
         );
         if (stdin_path) |path| try args.appendSlice(a, &.{ "+stdin", path });
         try args.append(a, lib);
@@ -1505,7 +1507,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     const a = f.arena.allocator();
     const io = testing.io;
     const dir = try f.out("wait");
-    var worker = try f.waiting(dir, try host.Limits.program.text(a, io));
+    var worker = try f.waiting(dir, try host.Limits.program.bounds(0).text(a));
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
         if (mem.endsWith(u8, text, "\n")) break try fmt.parseInt(posix.pid_t, text[0 .. text.len - 1], 10);
@@ -1521,16 +1523,9 @@ test "rust.host a script that holds more than it waited for ends once the machin
     try f.init("");
     defer f.arena.deinit();
     // It waits for nothing, so every byte is more, and the machine keeps all of its own.
-    const bounds: Bounds = .{
-        .cpu = 120,
-        .file = 64 << 20,
-        .wall = 180 * std.time.ns_per_s,
-        .all = 3600 * std.time.ns_per_s,
-        .memory = 256 << 20,
-        .processes = 16,
-        .awaited_bytes = 0,
-        .spare_bytes = std.math.maxInt(u64),
-    };
+    var bounds = host.Limits.program.bounds(0);
+    bounds.awaited_bytes = 0;
+    bounds.spare_bytes = std.math.maxInt(u64);
     var worker = try f.waiting(try f.out("hold"), try bounds.text(f.arena.allocator()));
     try testing.expectEqual(process.Child.Term{ .exited = 75 }, try worker.wait(testing.io));
 }
@@ -1695,7 +1690,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         errdefer debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
         try testing.expectEqualStrings(try fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
-    b.tool_limits.processes = 16;
+    b.tool_bounds.processes = 16;
     try testing.expectError(
         error.HostProcessesExceeded,
         host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term),

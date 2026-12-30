@@ -8,7 +8,6 @@ const mem = std.mem;
 const assert = std.debug.assert;
 
 /// How many processes a run may have by default.
-pub const most = 16;
 const max = @import("bounds.zig").Bounds.processes_max;
 /// Highest number of task entries inspected when a thread-group leader has exited.
 const max_tasks: u32 = 65536;
@@ -17,8 +16,6 @@ const leaderless_wait_ms_max: u32 = 50;
 /// Maximum `EINTR` retries for a single `/proc` read or sleep.
 const max_eintr_retries: u32 = 4;
 comptime {
-    assert(most > 0);
-    assert(most <= max);
     assert(max_tasks > 0);
     assert(leaderless_wait_ms_max > 0);
     assert(max_eintr_retries > 0);
@@ -46,7 +43,7 @@ pub const Tree = struct {
     last: Sum = .{ .count = 1 },
     /// Forks that the guest asked for since `last`.
     forks: usize = 0,
-    most: usize = most,
+    most: usize,
 
     pub fn of(a: mem.Allocator, limit: usize) Tree {
         assert(limit > 0);
@@ -591,7 +588,7 @@ test "rust.host process tree accounts for leaderless thread groups and exiting m
     }
     try t.expect(saw_leaderless);
 
-    var tree: Tree = .of(t.allocator, most);
+    var tree: Tree = .of(t.allocator, 16);
     defer tree.all.deinit(t.allocator);
     const sum = try tree.look();
     try t.expectEqual(@as(usize, 1), sum.count);

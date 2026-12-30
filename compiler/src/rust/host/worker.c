@@ -19,18 +19,20 @@ enum { ROOM = 256, TOOL_ROOM = 256, NEAR = 64, MAX_PROCESSES = 1024 };
 
 enum { RUN_NAME = 64 };
 
-// The driver gives them in the order of `Bounds` in bounds.zig, because this file is in the key of every answer and a
-// run that ended well ends the same under any other limit. FILES is here, because a guest that cannot open one more
-// file goes on without it.
-struct bounds { unsigned long long cpu, file, wall, all, memory, processes, awaited_bytes, spare_bytes; };
+// The driver gives them, because this file is in the key of every answer and a run that ended well ends the same under
+// any other limit. Their order is that of `Bounds` in bounds.zig. FILES is here, because a guest that cannot open one
+// more file goes on without it.
+struct bounds {
+    unsigned long long cpu_s, file_bytes, wall_ns, all_ns, memory_bytes, processes, awaited_bytes, spare_bytes;
+};
 enum { FILES = 64, TOOL_FILES = 1024 };
 
 static int bounded(const char *text, struct bounds *b) {
     int end = 0;
     return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu%n",
-        &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &b->processes,
+        &b->cpu_s, &b->file_bytes, &b->wall_ns, &b->all_ns, &b->memory_bytes, &b->processes,
         &b->awaited_bytes, &b->spare_bytes, &end) == 8 &&
-        !text[end] && b->processes >= 1 && b->processes <= MAX_PROCESSES && b->awaited_bytes <= b->memory;
+        !text[end] && b->processes >= 1 && b->processes <= MAX_PROCESSES && b->awaited_bytes <= b->memory_bytes;
 }
 
 static pid_t pids[32768];
@@ -78,8 +80,8 @@ static int overlaps(const char *a, const char *b) {
 
 static int guest(int argc, char **argv, const struct bounds *b) {
     const int tool = is_tool(argc, argv);
-    if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu) ||
-        limit(RLIMIT_FSIZE, b->file) || limit(RLIMIT_NOFILE, tool ? TOOL_FILES : FILES)) {
+    if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu_s) ||
+        limit(RLIMIT_FSIZE, b->file_bytes) || limit(RLIMIT_NOFILE, tool ? TOOL_FILES : FILES)) {
         perror("setrlimit");
         return 65;
     }
@@ -387,10 +389,10 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
         if (failed) return failed;
         if ((tool || ask) && sum.user + NEAR >= most) crowded = 1;
         if (sum.own > (int)b->processes) return 76;
-        if (sum.memory > b->memory) return 74;
+        if (sum.memory > b->memory_bytes) return 74;
         // It has all that it waited for, so only a machine with more to give lets it go on.
         if (sum.memory > b->awaited_bytes && !ready_bytes(b->spare_bytes)) return 75;
-        if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu) return 78;
+        if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu_s) return 78;
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
         if (result == pid && crowded) return 75;
@@ -413,7 +415,7 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
             used = cpu;
             tools = 0;
         }
-        if (idle > b->wall || now - start > b->all) return 73;
+        if (idle > b->wall_ns || now - start > b->all_ns) return 73;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return 71;
     }

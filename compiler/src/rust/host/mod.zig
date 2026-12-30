@@ -92,7 +92,7 @@ pub const Limits = struct {
     /// Living processes of the run.
     processes: u64 = default_processes,
 
-    /// Default, `+tools` builder, and maximum process limits accepted by the workers.
+    /// Process limits of a program, and of one with tools.
     pub const default_processes: u64 = 16;
     pub const builder_processes: u64 = 64;
     /// A run waits until the machine has as much memory ready as its limit, but for no more than this. Most tools
@@ -130,56 +130,17 @@ pub const Limits = struct {
         .processes = 256,
     };
 
-    /// Bytes that the machine has to have ready before the run starts, beside those that it keeps for other programs.
-    fn awaitedBytes(l: Limits) u64 {
-        return @min(l.memory, awaited_bytes_max);
-    }
-
-    /// Bytes that a machine with this much memory keeps for other programs.
-    fn spareBytes(all_bytes: u64) u64 {
-        return @min(spare_bytes_max, all_bytes / 4);
-    }
-
-    /// The worker's first argument on this machine.
-    pub fn text(l: Limits, a: A, io: Io) !S {
-        return l.textFor(a, try platform.memoryBytes(io));
-    }
-
-    fn textFor(l: Limits, a: A, all_bytes: u64) !S {
-        const bounds: Bounds = .{
-            .cpu = l.cpu,
-            .file = l.file,
-            .wall = l.wall * std.time.ns_per_s,
-            .all = l.all * std.time.ns_per_s,
-            .memory = l.memory,
+    /// On a machine with this much memory.
+    pub fn bounds(l: Limits, all_bytes: u64) Bounds {
+        return .{
+            .cpu_s = l.cpu,
+            .file_bytes = l.file,
+            .wall_ns = l.wall * std.time.ns_per_s,
+            .all_ns = l.all * std.time.ns_per_s,
+            .memory_bytes = l.memory,
             .processes = l.processes,
-            .awaited_bytes = l.awaitedBytes(),
-            .spare_bytes = spareBytes(all_bytes),
-        };
-        return bounds.text(a);
-    }
-
-    /// The limit that ended a run, with its size. Null when none did.
-    pub fn met(l: Limits, a: A, term: process.Child.Term) !?S {
-        return switch (term) {
-            .exited => |code| switch (code) {
-                73 => try fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{
-                    l.wall,
-                    l.all,
-                }),
-                74 => try fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
-                75 => try fmt.allocPrint(
-                    a,
-                    "this machine had no room for more processes or memory; such a run waits for {d} MiB beside " ++
-                        "what the machine keeps for other programs",
-                    .{l.awaitedBytes() >> 20},
-                ),
-                76 => try fmt.allocPrint(a, "the limit of {d} processes", .{l.processes}),
-                78 => try fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
-                79 => try fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
-                else => null,
-            },
-            else => null,
+            .awaited_bytes = @min(l.memory, awaited_bytes_max),
+            .spare_bytes = @min(spare_bytes_max, all_bytes / 4),
         };
     }
 };
@@ -370,6 +331,7 @@ pub const Runner = struct {
         self.missing = &.{};
         var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
+        const bounds = limits.bounds(try platform.memoryBytes(self.io));
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
@@ -378,7 +340,7 @@ pub const Runner = struct {
             const real = try Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
             if (!mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
-            if (i == 0) try args.append(a, try limits.text(a, self.io));
+            if (i == 0) try args.append(a, try bounds.text(a));
         }
         var broker: ?tool_broker.Broker = null;
         defer if (broker) |*b| b.deinit();
@@ -473,7 +435,7 @@ pub const Runner = struct {
             .exited => |code| try fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
             else => "",
         };
-        if (try limits.met(a, result.term)) |limit| self.diagnostic = limit;
+        if (try bounds.met(a, result.term)) |limit| self.diagnostic = limit;
         ended(result.term) catch |err| {
             if (err == error.HostGuestFailed) try self.lacks(a);
             return err;
@@ -492,8 +454,8 @@ pub const Runner = struct {
                 73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
                 // This machine had no room for the guest's probes, did not have the memory ready within a minute, had
-                // no more once the guest held what it waited for, or killed it, as a system does that runs out of
-                // memory. A later run can succeed, unless the machine is too small for it.
+                // no more once the guest held what it waited for, or killed a guest that is no tool, as a system does
+                // that runs out of memory. A later run can succeed, unless the machine is too small for it.
                 75 => return error.HostMachineBusy,
                 76 => return error.HostProcessesExceeded,
                 77 => return error.HostToolKilled,
@@ -686,48 +648,18 @@ test "rust.host runner emits executable dependency grants only with tools and va
     try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, home, true));
 }
 
-test "rust.host limits format, and name the one that a run met" {
-    const t = std.testing;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try t.expectEqualStrings(
-        "120,67108864,180000000000,3600000000000,1073741824,16,1073741824,4294967296",
-        try Limits.program.textFor(a, 64 << 30),
-    );
-    try t.expectEqualStrings(
-        "600,67108864,180000000000,3600000000000,1073741824,64,1073741824,4294967296",
-        try Limits.builder.textFor(a, 64 << 30),
-    );
-    try t.expectEqualStrings(
-        "600,1073741824,600000000000,600000000000,4294967296,256,2147483648,1073741824",
-        try Limits.tool.textFor(a, 4 << 30),
-    );
-    try t.expectEqualStrings("the limit of 16 processes", (try Limits.program.met(a, .{ .exited = 76 })).?);
-    try t.expectEqualStrings("the limit of 64 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
-    try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
-    try t.expectEqualStrings(
-        "this machine had no room for more processes or memory; such a run waits for 2048 MiB beside what the " ++
-            "machine keeps for other programs",
-        (try Limits.tool.met(a, .{ .exited = 75 })).?,
-    );
-    if (builtin.os.tag == .linux) {
-        const tree = @import("linux_tree.zig");
-        try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
-    }
-}
-
 test "rust.host a machine with little memory keeps less of it for other programs" {
     const gb = 1 << 30;
-    // `needed_bytes` of the machine have to be ready before the run starts.
-    for ([_]struct { limits: Limits, all_bytes: u64, needed_bytes: u64 }{
-        .{ .limits = .tool, .all_bytes = 16 * gb, .needed_bytes = 6 * gb },
-        .{ .limits = .tool, .all_bytes = 8 * gb, .needed_bytes = 4 * gb },
-        .{ .limits = .tool, .all_bytes = 4 * gb, .needed_bytes = 3 * gb },
-        .{ .limits = .program, .all_bytes = 4 * gb, .needed_bytes = 2 * gb },
+    for ([_]struct { limits: Limits, all_bytes: u64, awaited_bytes: u64, spare_bytes: u64 }{
+        .{ .limits = .tool, .all_bytes = 16 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 4 * gb },
+        .{ .limits = .tool, .all_bytes = 8 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 2 * gb },
+        .{ .limits = .tool, .all_bytes = 4 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 1 * gb },
+        .{ .limits = .program, .all_bytes = 4 * gb, .awaited_bytes = 1 * gb, .spare_bytes = 1 * gb },
     }) |case| {
-        const needed_bytes = case.limits.awaitedBytes() + Limits.spareBytes(case.all_bytes);
-        try std.testing.expectEqual(case.needed_bytes, needed_bytes);
+        const bounds = case.limits.bounds(case.all_bytes);
+        try std.testing.expect(bounds.valid());
+        try std.testing.expectEqual(case.awaited_bytes, bounds.awaited_bytes);
+        try std.testing.expectEqual(case.spare_bytes, bounds.spare_bytes);
     }
 }
 
