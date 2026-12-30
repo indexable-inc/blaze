@@ -89,7 +89,7 @@ pub fn atFail(p: *const P) bool {
     return switch (p.peek(1)) {
         .kw_Self, .kw_self, .kw_crate, .kw_super, .kw_match, .kw_if, .kw_unsafe => true,
         // `fail .Missing` names a variant, and `fail.x` or a chain on the next line a field.
-        .dot => p.identAt(2) and p.tokens.blankAfter(p.pos),
+        .dot => p.identAt(2) and p.tokens.blankBeforeDot(p.pos),
         else => |next| P.isLiteral(next) or (p.identAt(1) and !p.wordAt(1, "is")),
     };
 }

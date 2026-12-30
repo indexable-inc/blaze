@@ -913,7 +913,7 @@ test "rust.names procedural macros run in batches, and see their input after cfg
             &.{},
         },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
-        .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
+        .{ "#![recursion_limit = \"3\"] m::again!{}", 3, &.{ "", "", "" }, &.{"item macro call"} },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(t.allocator);

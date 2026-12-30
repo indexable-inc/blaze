@@ -553,8 +553,8 @@ const Walk = struct {
                         .order = derive_order,
                     });
                 }
+                if (try walk.tooDeep(ctx, x.call.at)) return;
                 if (x.call.args == null) {
-                    if (try walk.tooDeep(ctx, x.call.at)) return;
                     const input = x.call.input;
                     const tokens = lexical.rules(
                         c,
@@ -631,10 +631,9 @@ const Walk = struct {
             .param_const => .param_const,
             .param_type => .param_type,
             inline .item_macro_call, .stmt_macro => |x| {
+                if (try walk.tooDeep(ctx, item_place)) return;
                 if (c.output(item_place)) |out| if (walk.statement(ctx)) return walk.expanded(ctx, out);
-                if (c.proc(item_place)) |tokens| {
-                    return if (try walk.tooDeep(ctx, item_place)) {} else walk.output(ctx, item_place, tokens);
-                }
+                if (c.proc(item_place)) |tokens| return walk.output(ctx, item_place, tokens);
                 // It failed before this walk, and that is reported.
                 if (walk.statement(ctx) and c.path(.{ .buffer = item_place.buffer, .node = x.path }) != null) return;
                 const path = c.ast(item_place.buffer).as(.path, x.path);
@@ -1008,8 +1007,9 @@ const Walk = struct {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
     }
 
-    /// Whether the call at `p` is beyond the recursion limit, which is reported. To ask before the call is expanded: a
-    /// builtin macro keeps what it knows under the number of the buffer that its tokens will make.
+    /// Whether the call at `p` is beyond the recursion limit, which is reported. To ask before the call is queued or
+    /// expanded: a procedural macro runs code of the user, and a builtin one keeps what it knows under the number of
+    /// the buffer that its tokens will make.
     fn tooDeep(w: *Walk, ctx: Context, p: Place) !bool {
         if (ctx.macro_depth < recursion.ofCrate(w.c)) return false;
         // The body walk counts the same calls and reports the limit.
@@ -1022,9 +1022,9 @@ const Walk = struct {
         return w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
     }
 
-    /// `tooDeep` was asked, or `ctx` is not in a macro.
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
+        assert(ctx.macro_depth == 0 or ctx.macro_depth < recursion.ofCrate(c));
         const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
             return c.fault(p, .syntax, @errorName(err));
         if (w.statementCall(ctx, p))
@@ -1053,7 +1053,6 @@ const Walk = struct {
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
         const c = w.c;
         if (c.ast(out.buffer).tag(out.node) != .block) return;
-        if (ctx.macro_depth >= recursion.ofCrate(c)) return;
         try w.statements(made(c, ctx, out.buffer), out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
     }
 
@@ -1073,7 +1072,6 @@ const Walk = struct {
             });
             return true;
         }
-        if (try w.tooDeep(call.ctx, p)) return true;
         const tokens = blk: {
             const previous = c.eager_discovery;
             c.eager_discovery = call.eager_discovery;
@@ -1107,6 +1105,15 @@ const Walk = struct {
         site: @import("../syntax/tokens.zig").Tokens.Origin,
     ) !void {
         const c = w.c;
+        const scope = c.scope(d);
+        const from = written(c, at.buffer);
+        const ctx: Context = .{
+            .parent = scope,
+            .scope = scope,
+            .dir = Dir.root(from.file),
+            .macro_depth = from.depth,
+        };
+        if (try w.tooDeep(ctx, at)) return;
         const input = proc.deriveInput(c, d, at) catch |err| {
             if (err == error.OutOfMemory) return err;
             return c.fault(
@@ -1115,12 +1122,10 @@ const Walk = struct {
                 try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(macro, .name)), @errorName(err) }),
             );
         };
-        const scope = c.scope(d);
-        const from = written(c, at.buffer);
         const parent = if (w.derive_order != 0) w.derive_order else w.item_orders.get(d) orelse 0;
         try w.calls.append(c.work, .{
             .snapshot = c.sites.items[d.index],
-            .ctx = .{ .parent = scope, .scope = scope, .dir = Dir.root(from.file), .macro_depth = from.depth },
+            .ctx = ctx,
             .call = .{
                 .macro = macro,
                 .kind = .derive,
@@ -1153,7 +1158,6 @@ const Walk = struct {
         const answers = try c.work.alloc(proc.Answer, queued.len);
         try x.run(x.context, c, calls, answers);
         for (queued, answers) |q, answer| {
-            if (try w.tooDeep(q.ctx, q.call.at)) continue;
             const tokens = try proc.accept(c, q.call, answer) orelse continue;
             const saved = c.current.parent;
             defer c.current.parent = saved;

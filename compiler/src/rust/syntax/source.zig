@@ -192,8 +192,8 @@ pub fn lexInto(
     };
 }
 
-/// Two files with one digest give the same tokens, which touch each other in the same places. Only where the tokens
-/// stand can differ. Null for a file that no crate can have.
+/// Two files with one digest give the same tokens, which touch each other and have one blank before a `.` in the same
+/// places. Only where the tokens stand can differ. Null for a file that no crate can have.
 pub fn digest(scratch: A, bytes: []const u8) A.Error!?[32]u8 {
     if (bytes.len >= std.math.maxInt(u32)) return null;
     var result = try lexer.lex(scratch, bytes);
@@ -219,12 +219,19 @@ pub fn digest(scratch: A, bytes: []const u8) A.Error!?[32]u8 {
                 h.update(text);
             },
         };
-        const Row = extern struct { len: u32, tag: u16, touches: u16 };
+        const Row = extern struct { len: u32, tag: u16, room: enum(u16) { touches, blank_before_dot, other } };
         h.update(&.{0});
         h.update(mem.asBytes(&Row{
             .len = len,
             .tag = @backingInt(tag),
-            .touches = @intFromBool(i != 0 and start == end),
+            .room = if (i == 0)
+                .other
+            else if (start == end)
+                .touches
+            else if (tag == .dot and start == end + 1)
+                .blank_before_dot
+            else
+                .other,
         }));
         h.update(bytes[start..][0..len]);
         end = start + len;
@@ -252,12 +259,13 @@ test "rust.syntax the digest of a file tells its tokens and nothing else" {
         "a",              "b",        "a a",      "aa",              "a + = b",       "a += b", "a +/**/= b",
         "/// a\na",       "/// b\na", "//! a\na", "/** a */a",       "a /// a",       "r#a",    "\"a\"",
         "b\"a\"",         "'a",       "'a'",      "/// a\n/// a\na", "/// a/// a\na", "// a\n", "#![a]",
-        "#!/a\n#![a]\na", "x.0.1",    "x.0. 1",
+        "#!/a\n#![a]\na", "x.0.1",    "x.0. 1",   "a.b",             "a .b",          "a  .b",  "a/**/.b",
     };
-    // `+ =` and `+/**/=` are the same two tokens.
+    // `+ =` and `+/**/=` are the same two tokens, and more room than one blank is one case.
     for (all, 0..) |x, i| {
         for (all[0..i]) |y| {
-            const equal = mem.eql(u8, x, "a +/**/= b") and mem.eql(u8, y, "a + = b");
+            const equal = (mem.eql(u8, x, "a +/**/= b") and mem.eql(u8, y, "a + = b")) or
+                (mem.eql(u8, x, "a/**/.b") and mem.eql(u8, y, "a  .b"));
             try t.expectEqual(equal, mem.eql(u8, &(try digest(t.allocator, x)).?, &(try digest(t.allocator, y)).?));
         }
     }

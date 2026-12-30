@@ -289,9 +289,11 @@ pub const Tokens = struct {
         return offsets.at(pos + 1) -% offsets.at(pos) == 1;
     }
 
-    /// Whether one blank separates the token from the next one, in a file. A macro's output keeps no spacing.
-    pub fn blankAfter(self: *const Tokens, pos: u32) bool {
-        if (self.origin != .file) return false;
+    /// Whether one blank separates the token from a `.` after it, in a file. A macro's output keeps no spacing. Of the
+    /// room between two tokens that do not touch, only this decides what they mean: `source.digest` and `splice.zig`
+    /// compare it too.
+    pub fn blankBeforeDot(self: *const Tokens, pos: u32) bool {
+        if (self.origin != .file or self.tags[pos + 1] != .dot) return false;
         const offsets = self.starts orelse return false;
         const symbols = self.symbols orelse return false;
         return offsets.at(pos + 1) -% offsets.at(pos) == symbols.get(self.text.at(pos)).len + 1;

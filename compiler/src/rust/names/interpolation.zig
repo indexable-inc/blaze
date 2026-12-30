@@ -2,7 +2,8 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tt = @import("tt.zig");
-const Crate = @import("crate.zig").Crate;
+const front = @import("crate.zig");
+const Crate = front.Crate;
 const Place = @import("defs.zig").Place;
 const Str = []const u8;
 const A = std.mem.Allocator;
@@ -248,8 +249,6 @@ const fixture = struct {
             .edition = .rust2024,
         });
     }
-
-    const front = @import("crate.zig");
 };
 
 test "rust.names the hash of the places in a file takes its lines once, however many texts have holes" {
@@ -269,7 +268,7 @@ test "rust.names the hash of the places in a file takes its lines once, however 
     for (&counts, [_]usize{ 100, 200 }) |*count, lines| {
         var source: std.ArrayList(u8) = .empty;
         for (0..lines) |i| try source.print(a, "fn f{d}(n: u8) {{ f\"{{n}}\"; }}\n", .{i});
-        const c = try fixture.front.build(a, .{
+        const c = try front.build(a, .{
             .symbols = lib.symbols,
             .id = @fromBackingInt(1),
             .name = "client",
@@ -316,7 +315,7 @@ test "rust.names text expands at the literal through the library macro and built
         .{ .source = "fn f(){f\"x\";}", .library = false, .edition = .rust2024, .code = .syntax },
         .{ .source = "fn f(){f\"x\";}", .library = false, .edition = .blaze, .code = .syntax },
     }) |case| {
-        const c = try fixture.front.build(a, .{
+        const c = try front.build(a, .{
             .symbols = lib.symbols,
             .id = @fromBackingInt(1),
             .name = "client",

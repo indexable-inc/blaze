@@ -762,6 +762,7 @@ fn Walk(comptime To: type) type {
 
 const Small = struct {
     threadlocal var text: []const u8 = "";
+    threadlocal var edition: ids.Edition = .rust2021;
     threadlocal var functions: []const Def = &.{};
     threadlocal var gone: []const Def = &.{};
     /// What the build script printed.
@@ -811,7 +812,7 @@ const Small = struct {
             .name = "small",
             .file = "file",
             .read = read,
-            .edition = .rust2021,
+            .edition = edition,
             .again = edited != null,
             .env = script.env,
             .cfg = script.cfg,
@@ -1049,6 +1050,24 @@ test "rust.facts an edited body with calls of procedural macros says the same as
             try t.expectEqual(x.code, y.code);
             try t.expectEqualStrings(x.text, y.text);
         }
+    }
+}
+
+test "rust.facts an edit of the room before a `.` counts where it decides what `fail` means" {
+    const t = std.testing;
+    Small.edition = .blaze2027;
+    defer Small.edition = .rust2021;
+    const before = "#![no_core] type E { a } fn f() -> u8 ! E { fail .a }";
+    // One blank makes it a variant that `f` fails with. Else it is a field of `fail`, which does not exist.
+    for ([_][]const u8{ "fail  .a", "fail\n    .a", "fail/* */.a", "fail.a" }) |body| {
+        errdefer debug.print("{s}\n", .{body});
+        var arena: heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const after = try mem.replaceOwned(u8, a, before, "fail .a", body);
+        const faults = (try Small.facts(a, before, after)).db.crates.unkept[0].faults();
+        try t.expectEqual(1, faults.len);
+        try t.expectEqualStrings("fail", faults[0].text);
     }
 }
 
