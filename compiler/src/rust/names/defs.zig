@@ -163,7 +163,7 @@ pub const Partial = struct {
     res: Res,
     unresolved: u32 = 0,
 
-    /// An answer recorded on the whole constant after expansion, shared by item and body lowering.
+    /// The const parameter that this path names, if it names one.
     pub fn constParameter(p: Partial, c: anytype) ?Def {
         if (p.res != .def or c.column(p.res.def, .kind) != .param_const) return null;
         assert(p.unresolved == 0);

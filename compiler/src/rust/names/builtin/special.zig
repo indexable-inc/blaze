@@ -7,6 +7,7 @@ const tt = @import("../tt.zig");
 const syntax = @import("../../syntax/parse.zig");
 const tokens = @import("../../syntax/tokens.zig");
 const Crate = @import("../crate.zig").Crate;
+const Sample = @import("../sample.zig").Sample;
 const Place = @import("../defs.zig").Place;
 const Tokens = tokens.Tokens;
 const Str = []const u8;
@@ -318,11 +319,6 @@ test "rust.builtin extern macro prelude is lexical and accepts selected exports"
 }
 
 test "rust.builtin 4497 crate limits count nested expansions independently of body syntax" {
-    const fixture = struct {
-        fn read(_: A, source: Str) !Str {
-            return source;
-        }
-    };
     const inputs: [160]u8 = @splat(',');
     const long = "macro_rules! fold { () => {0}; ($x:tt $($xs:tt)*) => {1+fold!($($xs)*)} } fn f()->u32 { fold!(" ++
         inputs ++
@@ -362,21 +358,11 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
         },
         .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
     }) |case| {
-        var arena = heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(tt.Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const c = try @import("../crate.zig").build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "sample",
-            .file = case[0],
-            .read = fixture.read,
-            .edition = .rust2021,
-        });
-        try testing.expectEqual(case[1], c.faults().len);
-        for (c.faults()) |f| try testing.expect(f.code == .recursion_limit);
+        var sample: Sample = undefined;
+        try sample.init(case[0], .rust2021);
+        defer sample.deinit();
+        errdefer sample.print();
+        try testing.expectEqual(case[1], sample.crate.faults().len);
+        for (sample.crate.faults()) |f| try testing.expect(f.code == .recursion_limit);
     }
 }

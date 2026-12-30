@@ -7,6 +7,8 @@ const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
 const collect = @import("collect.zig");
 const const_generics = @import("const_generics.zig");
+const Sample = @import("sample.zig").Sample;
+const expectCodes = @import("sample.zig").expectCodes;
 const Crate = @import("crate.zig").Crate;
 const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
@@ -19,7 +21,6 @@ const meta = std.meta;
 const testing = std.testing;
 const Str = []const u8;
 const debug = std.debug;
-const Sample = @import("sample.zig").Sample;
 
 pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const row = c.row(owner);
@@ -121,8 +122,9 @@ pub const Walk = struct {
     stack: ArrayList(Entry) = .empty,
     regions: ArrayList(Region) = .empty,
     pending: ArrayList(Pending) = .empty,
+    /// The generic parameters named so far in the constants that `const_generics.zig` judges, which it takes out again.
     parameter_uses: ArrayList(d.Origin) = .empty,
-    constant_scope: const_generics.Scope = .ordinary,
+    constant_scope: const_generics.Scope = .unchecked,
     phase: enum { bounds, input, projection, output, body } = .body,
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
@@ -132,6 +134,7 @@ pub const Walk = struct {
     constants: u32 = 0,
     /// In the type of a constant parameter, which names no other parameter.
     fixed: bool = false,
+    /// The parameter whose default this is, which names only the ones before it.
     defaulted: ?ids.Def = null,
     depth: u32 = 0,
     recursion: u32 = 0,
@@ -522,7 +525,7 @@ pub const Walk = struct {
     }
 
     fn useParameter(w: *Walk, name: Token) !void {
-        if (w.constants != 0) try w.parameter_uses.append(w.a, .{ .place = w.at, .token = name });
+        if (w.constant_scope != .unchecked) try w.parameter_uses.append(w.a, .{ .place = w.at, .token = name });
     }
 
     fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
@@ -586,7 +589,7 @@ pub const Walk = struct {
                 if (prim != .never) r.res = .{ .prim = prim };
             }
         }
-        if ((w.fixed or w.defaulted != null or w.constants != 0) and const_generics.isParameter(w.c, r.res)) {
+        if (const_generics.isParameter(w.c, r.res)) {
             const name = t.token(segments[0]);
             if (w.hiddenParameter(r.res)) |code| {
                 try w.c.fault(w.at, code, w.c.text(w.c.symbol(w.at, name)));
@@ -635,7 +638,10 @@ pub const Walk = struct {
                 const kind = w.c.column(r.def, .kind);
                 const constant_ = switch (kind) {
                     .const_, .assoc_const, .variant => true,
-                    .param_const => if (w.constant_scope != .ordinary or w.hiddenParameter(r) != null) null else true,
+                    .param_const => if (w.constant_scope.matchesParameters() and w.hiddenParameter(r) == null)
+                        true
+                    else
+                        null,
                     .constructor => w.c.unit(r.def),
                     .static => false,
                     else => null,
@@ -1637,13 +1643,7 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         },
         .{ "macro_rules! m { ($s:stmt) => { $s } } m!(fn a() {});", .syntax },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
-        var sample: Sample = undefined;
-        try sample.init(case[0], .rust2021);
-        defer sample.deinit();
-        const c = &sample.crate;
-        try testing.expectEqual(1, c.faults().len);
-        try testing.expectEqual(case[1], c.faults()[0].code);
+        try expectCodes(case[0], .rust2021, &.{case[1]});
     }
 }
 
@@ -1809,13 +1809,11 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "struct S; impl S { #[cfg(any())] const _: u8 = 1; } const _: u8 = 1; fn f() { const _: u8 = 1; }", 0 },
         .{ "macro_rules! m { ($i:item) => {} } struct S; m!(impl S { const _: u8 = 1; });", 0 },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
         var sample: Sample = undefined;
         try sample.init(case[0], .rust2021);
         defer sample.deinit();
-        const c = &sample.crate;
-        errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
-        try testing.expectEqual(case[1], c.faults().len);
+        errdefer sample.print();
+        try testing.expectEqual(case[1], sample.crate.faults().len);
     }
 }
 
@@ -1860,6 +1858,7 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
         var sample: Sample = undefined;
         try sample.init(case.source, case.edition);
         defer sample.deinit();
+        errdefer sample.print();
         const c = &sample.crate;
         try testing.expectEqual(@as(usize, @intFromBool(case.fault != null)), c.faults().len);
         if (case.fault) |code| try testing.expectEqual(code, c.faults()[0].code);

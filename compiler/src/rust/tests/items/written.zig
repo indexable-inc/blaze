@@ -90,7 +90,7 @@ test "rust.items a direct constant keeps the identity of its parameter" {
     const direct = "#![feature(gca_min_const_items)] #[rustc_builtin_macro(gca)] macro_rules! gca { () => {} } ";
     try expectItems(.rust2021, direct ++ "type B<const N:usize> = [u8;gca!(N)];" ++ lang, null);
     try expectItems(.rust2021, direct ++ "type B<const N:bool> = [u8;gca!(N)];" ++ lang, "mismatched_types");
-    inline for (.{ "N", "(N)", "{N}" }) |operand| {
+    inline for (.{ "N", "(N)", "{N}", "gca!(N)" }) |operand| {
         try t.expectEqual(null, try source.check(
             direct ++ "fn f<const N:usize>(x:[u8;gca!(" ++ operand ++ ")])->[u8;N]{x}" ++ lang,
         ));
@@ -103,6 +103,9 @@ test "rust.items a direct constant keeps the identity of its parameter" {
         .mismatched_types,
         try source.check(direct ++ "fn f<const N:bool>(){let _=[0u8;gca!(N)];}" ++ lang),
     );
+    // Only a constant can be `gca!`. rustc refuses it in an expression, which we do not judge yet.
+    try t.expectError(error.Reported, source.check(direct ++ "fn f()->usize{gca!(3)}" ++ lang));
+    try t.expectError(error.Reported, source.check(direct ++ "fn f(x:[u8;gca!(3)+1]){}" ++ lang));
 }
 
 test "rust.items a constant that is a const parameter can share a name with a local in an array length" {

@@ -1,3 +1,13 @@
+//! Which generic parameters a constant can name where the program is still being checked: the length of an array, an
+//! argument of a type, the default of a const parameter, the value of a variant. The rules are rustc's:
+//! - A const parameter alone is always right, `[u8; N]` or `[u8; { N }]`, also when a macro wrote it.
+//! - Without a feature nothing else in the constant names a generic parameter. Only a repeat count can name types.
+//! - `gca_min_const_items` adds `gca!(N)`. `gca_macroless_args` also reads the constant itself like what is in `gca!`.
+//! - `generic_const_exprs` and our own editions let a constant compute with parameters.
+//! - The value of a variant names none, whatever the features are.
+//!
+//! The walk over names records each use of a parameter in such a constant. When the constant ends, its uses are allowed
+//! or refused here, because only then every macro in it is expanded.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
@@ -6,19 +16,37 @@ const known = @import("../symbols.zig").known;
 const Crate = @import("crate.zig").Crate;
 const Walk = @import("late.zig").Walk;
 const Sample = @import("sample.zig").Sample;
+const expectCodes = @import("sample.zig").expectCodes;
 const ArrayList = std.ArrayList;
 const Place = defs.Place;
 const Str = []const u8;
 const testing = std.testing;
-const debug = std.debug;
 
-/// Only in ordinary scope can a bare name in a pattern stand for a const parameter.
-pub const Scope = enum { ordinary, standalone, discriminant };
+/// The constant around a place, as far as it decides about parameters.
+pub const Scope = enum {
+    /// No constant that is judged here, so nobody asks for the uses of parameters.
+    unchecked,
+    ordinary,
+    standalone,
+    discriminant,
+
+    /// Whether a bare name in a pattern can mean a const parameter. Elsewhere it binds a new local.
+    pub fn matchesParameters(s: Scope) bool {
+        return switch (s) {
+            .unchecked, .ordinary => true,
+            .standalone, .discriminant => false,
+        };
+    }
+};
 
 const Rule = enum {
+    /// No feature: a parameter alone, in at most one block.
     standalone,
+    /// `gca_min_const_items`: the same, or `gca!` with a direct constant.
     min_const_items,
+    /// `gca_macroless_args`, and inside `gca!`: any path, in any number of blocks and parentheses.
     direct,
+    /// `generic_const_exprs`, and our own editions.
     unrestricted,
 
     fn forType(c: *const Crate, at: Place) Rule {
@@ -42,29 +70,31 @@ pub fn inType(w: *Walk, n: tree.Index, context: defs.ConstContext) anyerror!void
     if (w.constant_scope == .discriminant) return w.constant(n, context);
     const at: Place = .{ .buffer = w.at.buffer, .node = n };
     const rule = Rule.forType(w.c, at);
-    const first = try walk(w, n, context, if (rule == .standalone) .standalone else .ordinary);
+    var first = w.parameter_uses.items.len;
+    try walk(w, n, context, if (rule == .standalone) .standalone else .ordinary);
     if (w.parameter_uses.items.len == first) return;
     if (try lone(w.c, at, rule)) |it| return switch (it) {
         .parameter => |param| w.c.record(at, .{ .res = .{ .def = param } }),
-        .direct => {},
+        .allowed_path => {},
     };
     if (rule == .unrestricted) return;
-    const keep_types = context == .repeat_count and rule == .standalone;
-    try refuseAndRetainForOuter(w, first, .generic_operation, if (keep_types) .type_parameters else .none);
+    // rustc only warns of a type in a repeat count (`const_evaluatable_unchecked`). A constant around it can still
+    // refuse the type, so its use stays in the list.
+    if (context == .repeat_count and rule == .standalone) first = typesFirst(w, first);
+    try refuse(w, first, .generic_operation);
 }
 
 pub fn discriminant(w: *Walk, n: tree.Index) anyerror!void {
-    const first = try walk(w, n, .argument, .discriminant);
-    try refuseAndRetainForOuter(w, first, .generic_discriminant, .none);
+    const first = w.parameter_uses.items.len;
+    try walk(w, n, .argument, .discriminant);
+    try refuse(w, first, .generic_discriminant);
 }
 
-fn walk(w: *Walk, n: tree.Index, context: defs.ConstContext, scope: Scope) anyerror!usize {
-    const first = w.parameter_uses.items.len;
+fn walk(w: *Walk, n: tree.Index, context: defs.ConstContext, scope: Scope) anyerror!void {
     const outer = w.constant_scope;
     defer w.constant_scope = outer;
-    if (scope != .ordinary) w.constant_scope = scope;
+    if (scope != .ordinary or outer == .unchecked) w.constant_scope = scope;
     try w.constant(n, context);
-    return first;
 }
 
 /// Whether `r` is a generic parameter that is no lifetime. `Self` is one in a trait.
@@ -82,24 +112,34 @@ pub fn isParameter(c: *const Crate, r: defs.Res) bool {
     };
 }
 
-fn refuseAndRetainForOuter(w: *Walk, first: usize, code: defs.Code, retain: enum { type_parameters, none }) !void {
-    var retained = first;
-    for (w.parameter_uses.items[first..]) |use| {
-        const p = use.place;
-        const res = w.c.path(p).?.res;
-        if (retain == .type_parameters and (res != .def or w.c.column(res.def, .kind) != .param_const)) {
-            w.parameter_uses.items[retained] = use;
-            retained += 1;
-            continue;
+/// Moves the uses of types before those of const parameters, and gives the first of the latter.
+fn typesFirst(w: *Walk, first: usize) usize {
+    const uses = w.parameter_uses.items[first..];
+    std.mem.sort(defs.Origin, uses, w, struct {
+        fn before(walker: *Walk, a: defs.Origin, b: defs.Origin) bool {
+            return !constUse(walker, a) and constUse(walker, b);
         }
-        try w.c.fault(p, code, w.c.text(w.c.symbol(p, use.token)));
-        try w.c.record(p, .{ .res = .err });
-    }
-    w.parameter_uses.shrinkRetainingCapacity(retained);
+    }.before);
+    for (uses, first..) |use, i| if (constUse(w, use)) return i;
+    return first + uses.len;
 }
 
-const Lone = union(enum) { parameter: ids.Def, direct };
+fn constUse(w: *const Walk, use: defs.Origin) bool {
+    return w.c.path(use.place).?.constParameter(w.c) != null;
+}
 
+fn refuse(w: *Walk, first: usize, code: defs.Code) !void {
+    for (w.parameter_uses.items[first..]) |use| {
+        try w.c.fault(use.place, code, w.c.text(w.c.symbol(use.place, use.token)));
+        try w.c.record(use.place, .{ .res = .err });
+    }
+    w.parameter_uses.shrinkRetainingCapacity(first);
+}
+
+/// `allowed_path` is one that `Rule.direct` allows and that is no const parameter.
+const Lone = union(enum) { parameter: ids.Def, allowed_path };
+
+/// What the whole constant is, if its rule allows that. Null: it computes something.
 fn lone(c: *Crate, start: Place, initial: Rule) !?Lone {
     var at = start;
     var rule = initial;
@@ -110,12 +150,12 @@ fn lone(c: *Crate, start: Place, initial: Rule) !?Lone {
         switch (t.get(at.node)) {
             .expr_path => |x| {
                 const path = t.as(.path, x.path);
-                const other: ?Lone = if (rule == .direct) .direct else null;
+                const other: ?Lone = if (rule == .direct) .allowed_path else null;
                 if (path.segments.len != 1) return other;
                 const r = c.path(.{ .buffer = at.buffer, .node = x.path }) orelse return null;
-                if (r.res != .def or c.column(r.res.def, .kind) != .param_const) return other;
+                const param = r.constParameter(c) orelse return other;
                 if (t.as(.segment, t.list(path.segments)[0]).args != .none) return null;
-                return .{ .parameter = r.res.def };
+                return .{ .parameter = param };
             },
             .expr_builtin => |x| {
                 const name: ids.Span = .{ .buffer = at.buffer, .token = @backingInt(x.name) };
@@ -317,20 +357,29 @@ test "rust.names a constant in a type can be a const parameter and cannot comput
             .generic_operation,
         },
         .{
-            gca ++ "fn f<const N: usize>(x: [u8; gca!(N)], y: [u8; { gca!(N) }], z: [u8; unsafe { gca!(N) }]) {}",
+            min ++
+                gca ++
+                "fn f<const N: usize>(x: [u8; gca!(N)], y: [u8; { gca!(N) }], z: [u8; unsafe { gca!(N) }]) {}",
             null,
         },
         .{
-            gca ++ "struct S<const N: usize>; fn f<const N: usize>(x: S<{ gca!(N) }>) { let _ = [0u8; gca!(N)]; }",
+            min ++
+                gca ++
+                "struct S<const N: usize>; fn f<const N: usize>(x: S<{ gca!(N) }>) { let _ = [0u8; gca!(N)]; }",
             null,
         },
-        .{ gca ++ "fn f<const N: usize>(x: [u8; (gca!(N))]) {}", .generic_operation },
+        .{ min ++ gca ++ "fn f<const N: usize>(x: [u8; (gca!(N))]) {}", .generic_operation },
         .{ min ++ gca ++ "fn f<const N: usize>(x: [u8; gca!(const { N + 1 })]) {}", .generic_operation },
         .{ min ++ gca ++ "type B<const N: usize> = [u8; gca!(N + 1)];", .generic_operation },
         .{ min ++ gca ++ "type B<const N: usize> = [u8; gca!(N::<u8>)];", .generic_operation },
-        .{ gca ++ "fn f<const N: usize>(x: [u8; gca!(N) + 1]) {}", .generic_operation },
-        .{ gca ++ "fn f<const N: usize>(x: [u8; { let _ = [0u8; gca!(N)]; 1 }]) {}", .generic_operation },
-        .{ gca ++ "enum E<const N: isize> { A = gca!(N) }", .generic_discriminant },
+        .{ min ++ gca ++ "fn f<const N: usize>(x: [u8; gca!(N) + 1]) {}", .generic_operation },
+        .{ min ++ gca ++ "fn f<const N: usize>(x: [u8; { let _ = [0u8; gca!(N)]; 1 }]) {}", .generic_operation },
+        .{ min ++ gca ++ "enum E<const N: isize> { A = gca!(N) }", .generic_discriminant },
+        .{ gca ++ "fn f<const N: usize>(x: [u8; gca!(N)]) {}", .feature_gate },
+        .{ gca ++ "struct S<const N: usize>; fn f<const N: usize>(x: S<{ gca!(N) }>) {}", .feature_gate },
+        .{ gca ++ "fn f<const N: usize>() { let _ = [0u8; gca!(N)]; }", .feature_gate },
+        .{ gca ++ "fn f() -> usize { gca!(3) }", .feature_gate },
+        .{ "#![feature(generic_const_exprs)] " ++ gca ++ "fn f<const N: usize>(x: [u8; gca!(N)]) {}", .feature_gate },
         .{
             "const fn size<T>() -> usize { 1 } trait B<const N: usize> {} trait A = B<{ size::<Self>() }>;",
             .generic_operation,
@@ -343,14 +392,7 @@ test "rust.names a constant in a type can be a const parameter and cannot comput
         .{ "#![feature(generic_const_exprs)] enum E<const N: isize> { A = N }", .generic_discriminant },
         .{ "fn f(x: [u8; { #[cfg_attr(all(), 1)] let x = 1; 2 }]) {}", .invalid_attribute },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
-        var sample: Sample = undefined;
-        try sample.init(case[0], .rust2021);
-        defer sample.deinit();
-        const faults = sample.crate.faults();
-        errdefer for (faults) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
-        try testing.expectEqual(@intFromBool(case[1] != null), faults.len);
-        if (case[1]) |code| try testing.expectEqual(code, faults[0].code);
+        try expectCodes(case[0], .rust2021, if (case[1]) |*code| code[0..1] else &.{});
     }
 }
 
@@ -360,16 +402,7 @@ test "rust.names a hidden parameter still leaves its path arguments to check" {
         .{ stop ++ "struct K<const N: usize = { T::f::<Missing, stop!(\"other\")>() }, T = ()>(T);", .later_parameter },
         .{ stop ++ "struct K<T, const N: T::Item<Missing, stop!(\"other\")>>(T);", .dependent_parameter },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
-        var sample: Sample = undefined;
-        try sample.init(case[0], .rust2021);
-        defer sample.deinit();
-        const faults = sample.crate.faults();
-        errdefer for (faults) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
-        try testing.expectEqual(3, faults.len);
-        try testing.expectEqual(case[1], faults[0].code);
-        try testing.expectEqual(.unresolved_path, faults[1].code);
-        try testing.expectEqual(.compile_error, faults[2].code);
+        try expectCodes(case[0], .rust2021, &.{ case[1], .unresolved_path, .compile_error });
     }
 }
 
@@ -378,13 +411,7 @@ test "rust.names our own editions have the rule for the value of a variant only"
         .{ "fn f<const N: usize>(x: [u8; N + 1]) {}", null },
         .{ "enum E<const N: isize> { A = N }", .generic_discriminant },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
-        var sample: Sample = undefined;
-        try sample.init(case[0], .blaze);
-        defer sample.deinit();
-        const faults = sample.crate.faults();
-        try testing.expectEqual(@intFromBool(case[1] != null), faults.len);
-        if (case[1]) |code| try testing.expectEqual(code, faults[0].code);
+        try expectCodes(case[0], .blaze, if (case[1]) |*code| code[0..1] else &.{});
     }
 }
 
@@ -400,10 +427,10 @@ test "rust.names each parameter that a constant in a type computes with is named
         },
         .{ "enum E<const N: isize, const M: isize> { A = M - N }", .generic_discriminant, &.{ "M", "N" } },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
         var sample: Sample = undefined;
         try sample.init(case[0], .rust2021);
         defer sample.deinit();
+        errdefer sample.print();
         const faults = sample.crate.faults();
         try testing.expectEqual(case[2].len, faults.len);
         for (case[2], faults) |name, fault| {

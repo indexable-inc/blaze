@@ -473,6 +473,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const outer = if (tr.tag(n) == .arg_const) tr.as(.arg_const, n).value else n;
     try q.expectConst(d, outer, expected);
     if (n != outer) try q.expectConst(d, n, expected);
+    // Names record the parameter that a whole constant is, such as `{ N }` or what a macro makes of it.
     if (q.path(d, outer)) |r| if (r.constParameter(q)) |param| return parameter(q, d, c, param);
     const value = unparen(tr, outer);
     switch (tr.get(value)) {

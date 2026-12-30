@@ -636,11 +636,11 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 .{fault.reason},
             ),
             .later_parameter => return w.print(
-                "this default uses `{s}`, a parameter that is declared later or is the one that it belongs to",
+                "a default can name only the parameters before its own, not `{s}`",
                 .{fault.reason},
             ),
             .generic_operation => return w.print(
-                "this constant cannot compute with the generic parameter `{s}`",
+                "a constant in a type can be a const parameter alone, but cannot use `{s}` in any other way",
                 .{fault.reason},
             ),
             .generic_discriminant => return w.print(

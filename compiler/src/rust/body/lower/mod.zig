@@ -181,12 +181,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
         }
     }
     b.scope.fails = b.success;
-    const resolved = if (row.kind == .anon_const) names.path(place) else null;
-    const direct = if (resolved) |r| r.constParameter(names) else null;
-    const whole = if (direct) |d|
-        try b.push(body, .{ .path = try b.resolvedPath(.{ .def = d }) })
-    else
-        try sugar.parameterBody(&b, body, deferred);
+    const whole = try sugar.parameterBody(&b, body, deferred);
     const value = if (b.success) try sugar.succeed(&b, body, whole) else whole;
     if (law) |origin| {
         try contracts.append(a, .{
@@ -434,7 +429,7 @@ fn Builder(comptime Names: type) type {
             return p;
         }
 
-        fn resolvedPath(b: *B, res: defs.Res) Error!*const h.Path {
+        pub fn resolvedPath(b: *B, res: defs.Res) Error!*const h.Path {
             return b.pathStore(.{ .base = .{ .res = res }, .args = &.{}, .rest = &.{} });
         }
 

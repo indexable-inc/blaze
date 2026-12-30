@@ -92,8 +92,8 @@ fn statement(p: *P, place: Place) E!I {
     // end of a block gives an expression, `m!() }`, and not statements.
     var called = value;
     if (semi) {
-        while (p.tree.tag(called) == .expr_paren and p.tokens.tags[@backingInt(p.tree.token(called))] == .open_none) {
-            called = p.tree.as(.expr_paren, called).value;
+        while (p.tree.captured(p.tokens.tags, called)) |inner| {
+            called = inner;
         }
     }
     if (p.tree.tag(called) == .expr_macro and

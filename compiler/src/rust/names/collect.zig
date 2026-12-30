@@ -1028,10 +1028,8 @@ const Walk = struct {
             else => .items,
         });
         const t = c.ast(out.buffer);
-        if (t.tag(out.node) == .invalid) {
-            assert(t.faults().len != 0);
-            return;
-        }
+        // The parser has said why. The number of the node tells nothing: a root is the first one, which is `.none`.
+        if (t.tag(out.node) == .invalid) return assert(t.faults().len != 0);
         try w.list(made(c, ctx, out.buffer), out.buffer, t.as(.root, out.node).items);
     }
 
