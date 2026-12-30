@@ -14,12 +14,9 @@ const Symbols = @import("../symbols.zig").Symbols;
 pub fn said(symbols: *const Symbols, tokens: *const Tokens, t: *const tree.Tree, attrs: []const tree.Index) ?Level {
     var out: ?Level = null;
     for (attrs) |n| {
-        if (t.tag(n) != .attr) continue;
+        const word = t.attributeWord(n) orelse continue;
+        const level = Level.of(symbols.get(tokens.text.at(@backingInt(word)))) orelse continue;
         const attr = t.as(.attr, n);
-        const path = t.as(.path, attr.path);
-        if (path.segments.len != 1 or path.global != .no) continue;
-        const name = symbols.get(tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))));
-        const level = Level.of(name) orelse continue;
         for (@backingInt(attr.args.start)..@backingInt(attr.args.end)) |i| {
             if (std.mem.eql(u8, symbols.get(tokens.text.at(i)), @import("../package/model.zig").overflowing_lint)) {
                 out = Level.scoped(out, level);

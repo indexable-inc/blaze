@@ -5,9 +5,11 @@ const std = @import("std");
 const Def = @import("../ids.zig").Def;
 const items = @import("../items/mod.zig");
 const DB = items.CrateDatabase;
-const Reason = @import("../state.zig").Reason;
-const Refusal = @import("../state.zig").Refusal;
+const Reason = state.Reason;
+const Kept = state.Kept;
+const Refusal = state.Refusal;
 const A = std.mem.Allocator;
+const state = @import("../state.zig");
 
 /// The program is wrong, and rustc says so too where it has what the program uses.
 pub const Program = error{
@@ -278,21 +280,30 @@ pub const Failure = struct {
     err: anyerror,
     at: Def,
     words: ?[]const u8,
+    /// The definition whose body `words` refuse, or none.
+    body: Def,
     query: ?items.Fault,
 
     /// What to say of `d`, which has no value for this reason. It names what failed if that is another item.
-    pub fn told(f: Failure, q: *DB.Worker, a: A, d: Def) A.Error!Reason {
+    pub fn told(f: Failure, q: *DB.Worker, a: A, d: Def) A.Error!Kept {
         const why: Reason, const own = if (f.query) |x|
             .{ .{ .state = x.state, .text = q.text(x.reason) }, x.def }
         else
             .{ .{ .state = if (program(f.err) == null) .gap else .wrong, .text = try words(a, f.err, f.words) }, f.at };
-        const failed = withName(q, if (f.at == d or f.at == Def.none) own else f.at);
-        if (failed == Def.none or failed == withName(q, d) or q.name(failed) == .empty) return why;
-        return .{ .state = why.state, .text = try Refusal.during(a, why.text, q.text(q.name(failed))) };
+        const inner = f.at != d and f.at != Def.none;
+        const failed = withName(q, if (inner) f.at else own);
+        // A fault of `d` repeats none, unless it is in the body.
+        const from = if (inner) f.at else if (f.body != Def.none) f.body else if (own != d) own else Def.none;
+        const named = failed != Def.none and failed != withName(q, d) and q.name(failed) != .empty;
+        return .{
+            .state = why.state,
+            .reason = try q.symbol(if (named) try Refusal.during(a, why.text, q.text(q.name(failed))) else why.text),
+            .from = from,
+        };
     }
 
     /// `d`, or for a constant without a name what it is part of: the variant that it numbers, or else the item.
-    pub fn withName(q: *DB.Worker, d: Def) Def {
+    fn withName(q: *DB.Worker, d: Def) Def {
         var at = d;
         while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
         if (at == Def.none) return at;

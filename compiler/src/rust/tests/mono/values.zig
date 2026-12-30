@@ -111,6 +111,13 @@ test "rust.mono an argument, a length and a number of a variant say what is wron
         .{ "const A: N<u8> = { impl N { fn a(_: N<u8>) {} } N };", &.{ 107, 107 } },
         .{ "trait Of<T> {} const A: N<u8> = { impl Of<N<u8>> for N {} N };", &.{ 107, 107 } },
         .{ "const A: u8 = { const B: u8 = { let z = 0u8; 1 / z }; let z = 0u8; 2 / z };", &.{ 80, 80 } },
+        .{ "impl N { const B: u8 = 1 / 0; } const A: u8 = { const B: u8 = 1 / 0; N::B };", &.{ 80, 80 } },
+        .{ "const A: N<u8> = { let _k: [u8; { let _v: N<u8> = N; 1 }] = [0; 1]; N };", &.{ 107, 107 } },
+        // What is inside fails because of the constant around it, which has to say so.
+        .{ "const A: N<u8> = { let _c = || { let _x = A; }; N };", &.{107} },
+        .{ "impl N { const A: N<u8> = { let _c = || { let _x = Self::A; }; N }; }", &.{107} },
+        .{ "static F: fn() -> N<u8> = || { let _g = F; N };", &.{107} },
+        .{ "const A: N<u8> = { let _k: [u8; { let _x = &A; 1 }] = [0; 1]; N };", &.{ 107, 107 } },
     }) |case| try expectCodes(arena.allocator(), "struct N; struct K<const M: u8>;", case[0], case[1]);
 }
 

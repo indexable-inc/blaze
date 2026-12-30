@@ -228,6 +228,8 @@ pub const Product = struct {
     capabilities: []const u16 = &.{},
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
+    /// The definition whose body `fault` refuses, if it is about one.
+    body: Def = Def.none,
     flow_site: ?code.constants.Site = null,
     /// The member of an `inline for` that causes the fault.
     member: S = "",
@@ -639,13 +641,24 @@ pub const Queue = struct {
         return queue;
     }
 
-    const Diagnostics = struct { fault: ?S, site: ?code.constants.Site, step: ?Step, at: Def, mark: DB.Worker.Mark };
+    const Diagnostics = struct {
+        fault: ?S,
+        body: Def,
+        site: ?code.constants.Site,
+        step: ?Step,
+        at: Def,
+        mark: DB.Worker.Mark,
+    };
 
     /// What was said so far, for `restore`. What fails from here on starts with nothing said.
     fn setAside(self: *Queue) Diagnostics {
-        defer self.out.fault, self.out.flow_site, self.out.step, self.out.constant = .{ null, null, null, .none };
+        defer {
+            self.out.fault, self.out.flow_site, self.out.step = .{ null, null, null };
+            self.out.body, self.out.constant = .{ .none, .none };
+        }
         return .{
             .fault = self.out.fault,
+            .body = self.out.body,
             .site = self.out.flow_site,
             .step = self.out.step,
             .at = self.out.constant,
@@ -656,6 +669,7 @@ pub const Queue = struct {
     fn restore(self: *Queue, saved: Diagnostics) void {
         self.q.forget(saved.mark);
         self.out.fault = saved.fault;
+        self.out.body = saved.body;
         self.out.flow_site = saved.site;
         self.out.step = saved.step;
         self.out.constant = saved.at;
@@ -696,8 +710,7 @@ pub const Queue = struct {
             },
             else => .{
                 .fault = fault: {
-                    const told = try self.failure(err).told(self.q, self.scratch, def);
-                    break :fault .{ .state = told.state, .reason = try self.q.symbol(told.text) };
+                    break :fault try self.failure(err).told(self.q, self.scratch, def);
                 },
             },
         };
@@ -711,7 +724,13 @@ pub const Queue = struct {
 
     /// Before `restore`, which forgets why a query failed, also one that another lane has reported.
     fn failure(self: *Queue, err: anyerror) refusals.Failure {
-        return .{ .err = err, .at = self.out.constant, .words = self.out.fault, .query = self.q.behind(err) };
+        return .{
+            .err = err,
+            .at = self.out.constant,
+            .words = self.out.fault,
+            .body = self.out.body,
+            .query = self.q.behind(err),
+        };
     }
 
     pub fn trial(self: *Queue, d: Def) A.Error!?refusals.Failure {
@@ -1692,18 +1711,19 @@ pub const Queue = struct {
         return &(try self.graph(try .closed(self, f.def, f.args))).body;
     }
 
-    /// `reason` why the body of `d` is refused. A constant that calls `d` is not wrong itself, so it names `d`.
-    /// `refusals.Failure` names the constants.
-    fn inBody(self: *Queue, d: Def, reason: []const u8) A.Error![]const u8 {
+    /// Keeps the `reason` why the body of `d` is refused. A constant that calls `d` is not wrong itself, so it names
+    /// `d`. `refusals.Failure` names the constants.
+    fn inBody(self: *Queue, d: Def, reason: []const u8) A.Error!void {
         const called = self.nested != 0 and switch (self.q.kind(d)) {
             .fn_, .assoc_fn => true,
             else => false,
         };
-        return if (called) Refusal.during(self.a, reason, self.q.text(self.q.name(d))) else reason;
+        self.out.fault = if (called) try Refusal.during(self.a, reason, self.q.text(self.q.name(d))) else reason;
+        self.out.body = d;
     }
 
     fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {
-        self.out.fault = self.inBody(d, @tagName(fault.code)) catch |err| return err;
+        self.inBody(d, @tagName(fault.code)) catch |err| return err;
         self.out.flow_site = .{ .crate = d.crate, .origin = fault.origin };
         return self.refused(.flow, if (fault.code.state() == .gap) error.GapFlow else error.FlowFault);
     }
@@ -1718,7 +1738,7 @@ pub const Queue = struct {
             .body => |*b| return b,
             .faults => |fs| {
                 const f = fs[0];
-                self.out.fault = try self.inBody(d, try f.reason(self.a));
+                try self.inBody(d, try f.reason(self.a));
                 if (f.member) self.out.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },

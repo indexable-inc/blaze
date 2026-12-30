@@ -183,7 +183,7 @@ pub fn Database(comptime Names: type) type {
                 if (self.store) |x| w.point(at + @offsetOf(Instances, "store"), try w.above.instances(w, x));
             }
         };
-        const Told = struct { def: u64, state: State, reason: ids.Symbol };
+        const Told = struct { def: u64, state: State, reason: ids.Symbol, from: u64 };
 
         /// `counts` are how many places each crate has.
         pub fn init(
@@ -455,7 +455,7 @@ pub fn Database(comptime Names: type) type {
             }
 
             fn among(list: []const cache.Fault, f: cache.Fault) bool {
-                for (list) |x| if (x.def == f.def and x.state == f.state and x.reason == f.reason) return true;
+                for (list) |x| if (x.same(f)) return true;
                 return false;
             }
 
@@ -466,7 +466,12 @@ pub fn Database(comptime Names: type) type {
                 q.db.lock.lock();
                 defer q.db.lock.unlock();
                 for (list) |f| {
-                    const key: Told = .{ .def = f.def.raw(), .state = f.state, .reason = f.reason };
+                    const key: Told = .{
+                        .def = f.def.raw(),
+                        .state = f.state,
+                        .reason = f.reason,
+                        .from = f.from.raw(),
+                    };
                     if (!(try q.db.told.getOrPut(q.db.a, key)).found_existing) try q.faults.append(q.a, f);
                 }
             }
@@ -555,8 +560,13 @@ pub fn Database(comptime Names: type) type {
 
             /// Reports for `d` what an answer kept.
             pub fn repeat(q: *Q, d: Def, kept: @import("../state.zig").Kept) Error {
-                try q.note(.{ .def = d, .state = kept.state, .reason = kept.reason });
+                try q.note(.{ .def = d, .state = kept.state, .reason = kept.reason, .from = kept.from });
                 return error.Reported;
+            }
+
+            /// Reports that the body of `d` has a fault, for an item that needs it.
+            pub fn inBody(q: *Q, d: Def, state: State, reason: []const u8) Error {
+                return q.repeat(d, .{ .state = state, .reason = try q.symbol(reason), .from = d });
             }
 
             pub fn generics(q: *Q, d: Def) Error!*const query.Generics {

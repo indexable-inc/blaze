@@ -736,6 +736,14 @@ pub const Tree = struct {
         };
     }
 
+    /// The path of the attribute `n`, if that is one word.
+    pub fn attributeWord(self: *const Tree, n: Index) ?Token {
+        if (self.tag(n) != .attr) return null;
+        const path = self.as(.path, self.as(.attr, n).path);
+        if (path.global == .yes or path.segments.len != 1) return null;
+        return self.token(self.list(path.segments)[0]);
+    }
+
     pub fn list(self: *const Tree, l: List) []const Index {
         return self.lists.items[l.start..][0..l.len];
     }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const Def = @import("ids.zig").Def;
 
 pub const State = enum(u8) {
     /// We say that we do not support the construct.
@@ -25,7 +26,12 @@ pub const Reason = struct { state: State, text: []const u8 };
 
 /// A refusal that an answer keeps. Answers outlive the lane, and in a library the program, that met the refusal, so
 /// the words are a symbol: every layer has the same symbols, and they outlive all layers.
-pub const Kept = struct { state: State, reason: @import("ids.zig").Symbol };
+pub const Kept = struct {
+    state: State,
+    reason: @import("ids.zig").Symbol,
+    /// The definition that failed first, if this says only what its fault already says.
+    from: Def = Def.none,
+};
 
 /// Why a body was refused, as text for an item that needs the body: "code left while evaluating `f`".
 pub const Refusal = struct {
