@@ -12,6 +12,7 @@ const ty = @import("types/ty.zig");
 const Def = @import("ids.zig").Def;
 const State = @import("state.zig").State;
 const Refusal = @import("state.zig").Refusal;
+const Failure = @import("mono/refusals.zig").Failure;
 const FlowCode = @import("flow/fault.zig").Code;
 const Database = @import("session.zig").Database;
 const reuse = @import("reuse.zig");
@@ -378,13 +379,15 @@ const Lane = struct {
         try l.queries();
         // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
         // drops this where the reason stands at the same place.
-        if (err == error.Reported or err == error.Cycle)
+        if (err == error.Reported or err == error.Cycle) {
+            if (l.q.why) |f| try l.toldAround(d, l.q.text(f.reason));
             return l.faults.append(l.keep, .{
                 .cause = .cut,
                 .state = .gap,
                 .reason = "uses a refused item",
                 .at = at,
             });
+        }
         try l.faults.append(l.keep, .{
             .cause = .{ .failed = err },
             .state = .of(err),
@@ -576,29 +579,32 @@ const Lane = struct {
     }
 
     /// `d` is told with `reason`. Each constant that it stands in has no value because of that, and does not tell it
-    /// again: in the same words, or if `d` stands in something with a name, with any name behind them.
+    /// again: in the same words, or if `d` stands in something with a name, with that name behind them.
     fn toldAround(l: *Lane, d: Def, reason: S) !void {
         const q = &l.q;
         var at = d;
-        var said = reason;
-        var named = false;
-        while (true) {
-            if (!named) {
-                if (q.name(at) != .empty) {
-                    said = try Refusal.repeated(l.keep, reason);
-                    named = true;
-                } else switch (q.kind(at)) {
-                    .anon_const, .closure => {},
-                    // What is wrong with the head of an impl says nothing of the constant around it.
-                    else => return,
-                }
+        // Nothing with a name yet: the constants around it say the same words.
+        while (q.name(at) == .empty) {
+            switch (q.kind(at)) {
+                .anon_const, .closure => {},
+                // What is wrong with the head of an impl says nothing of the constant around it.
+                else => return,
             }
             at = around(q, at) orelse return;
-            switch (q.kind(at)) {
-                .anon_const, .const_, .assoc_const, .static => try l.toldAt(at, said),
-                else => {},
-            }
+            if (hasValue(q.kind(at))) try l.toldAt(at, reason);
         }
+        const named = try Refusal.during(l.keep, reason, q.text(q.name(Failure.withName(q, at))));
+        while (around(q, at)) |outer| {
+            at = outer;
+            if (hasValue(q.kind(at))) try l.toldAt(at, named);
+        }
+    }
+
+    fn hasValue(kind: defs.Kind) bool {
+        return switch (kind) {
+            .anon_const, .const_, .assoc_const, .static => true,
+            else => false,
+        };
     }
 
     /// An item fault at `d` with this reason says nothing new.
@@ -1355,15 +1361,11 @@ fn either(
         report.typed_ns += lane.typed_ns;
         report.flow_ns += lane.flow_ns;
         for (lane.faults.items) |problem| {
-            if (problem.cause == .item) {
-                const at = problem.at.?;
-                const id = @backingInt(at.crate.options.id);
-                if (Refusal.opening(problem.reason)) |start| {
-                    if (told.contains(try toldKey(a, id, at.place, start))) continue;
-                }
-                if ((try told.getOrPut(a, try toldKey(a, id, at.place, problem.reason))).found_existing) continue;
-            }
             const site = problem.at.?;
+            if (problem.cause == .item) {
+                const key = try toldKey(a, @backingInt(site.crate.options.id), site.place, problem.reason);
+                if ((try told.getOrPut(a, key)).found_existing) continue;
+            }
             if (problem.watched) {
                 unsettled[@backingInt(site.crate.options.id)] = true;
             } else {

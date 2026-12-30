@@ -216,14 +216,8 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
     if (c.proc(at) != null) return .ordinary;
     const t = c.ast(at.buffer);
     const attr = t.as(.attr, at.node);
-    const q = t.as(.path, attr.path);
     if (try @import("extra.zig").helper(c, scope, place, at)) return .keep;
-    if (q.segments.len == 1 and
-        q.global == .no and
-        t.tag(place.node) == .variant and
-        c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(q.segments)[0]))) ==
-            @import("../../symbols.zig").known("default"))
-    {
+    if (t.tag(place.node) == .variant and wordOf(c, at) == @import("../../symbols.zig").known("default")) {
         try c.builtins.attributes.defaults.put(c.a, at, place);
         return .keep;
     }

@@ -46,16 +46,6 @@ pub const Refusal = struct {
         return mem.concat(a, u8, &.{ reason, behind, "`", name, "`" });
     }
 
-    /// The start of `reason`, up to the first name of what was evaluated. Null if it names nothing.
-    pub fn opening(reason: []const u8) ?[]const u8 {
-        return reason[0 .. (mem.find(u8, reason, behind) orelse return null) + behind.len];
-    }
-
-    /// The `opening` of every reason that repeats `reason` with one name or more behind it.
-    pub fn repeated(a: Allocator, reason: []const u8) Allocator.Error![]const u8 {
-        return opening(reason) orelse mem.concat(a, u8, &.{ reason, behind });
-    }
-
     pub fn read(reason: []const u8) Refusal {
         const code = mem.sliceTo(reason, ' ');
         const left, const evaluated = mem.cut(u8, reason[code.len..], behind) orelse .{ reason[code.len..], "" };
@@ -550,7 +540,5 @@ test "rust.check the reason that a body was refused for is read back" {
             Refusal{ .code = code, .left = left, .evaluated = evaluated },
             Refusal.read(text),
         );
-        const again = try Refusal.during(arena.allocator(), text, "Y");
-        try t.expectEqualStrings(Refusal.opening(again).?, try Refusal.repeated(arena.allocator(), text));
     }
 }

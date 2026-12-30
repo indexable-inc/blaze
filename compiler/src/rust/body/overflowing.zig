@@ -19,12 +19,7 @@ pub fn said(symbols: *const Symbols, tokens: *const Tokens, t: *const tree.Tree,
         const path = t.as(.path, attr.path);
         if (path.segments.len != 1 or path.global != .no) continue;
         const name = symbols.get(tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))));
-        const level: Level = switch (std.meta.stringToEnum(enum { allow, warn, expect, deny, forbid }, name) orelse
-            continue) {
-            .allow, .warn, .expect => .allowed,
-            .deny => .wrong,
-            .forbid => .forbidden,
-        };
+        const level = Level.of(name) orelse continue;
         for (@backingInt(attr.args.start)..@backingInt(attr.args.end)) |i| {
             if (std.mem.eql(u8, symbols.get(tokens.text.at(i)), @import("../package/model.zig").overflowing_lint)) {
                 out = Level.scoped(out, level);
