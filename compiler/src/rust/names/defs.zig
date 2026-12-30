@@ -159,7 +159,17 @@ pub const Res = union(enum) {
 
 /// A path resolves as far as modules, enums and traits reach. Bodies resolve the
 /// remaining segments, such as `T::Item` and `Vec::new`, from types.
-pub const Partial = struct { res: Res, unresolved: u32 = 0 };
+pub const Partial = struct {
+    res: Res,
+    unresolved: u32 = 0,
+
+    /// An answer recorded on the whole constant after expansion, shared by item and body lowering.
+    pub fn constParameter(p: Partial, c: anytype) ?Def {
+        if (p.res != .def or c.column(p.res.def, .kind) != .param_const) return null;
+        assert(p.unresolved == 0);
+        return p.res.def;
+    }
+};
 
 /// The ones of `nodes` that no `cfg` removes.
 pub fn active(
@@ -225,6 +235,12 @@ pub const Code = enum {
     unrelated_module,
     /// E0770: the type of a constant parameter names another parameter.
     dependent_parameter,
+    /// E0128: a parameter's default names that parameter or a later one.
+    later_parameter,
+    /// A constant in a type computes with a generic parameter.
+    generic_operation,
+    /// The value of an enum's variant names a generic parameter.
+    generic_discriminant,
     /// E0109: a module in a path has generic arguments.
     module_arguments,
     /// E0449: the item is as visible as the enum, the trait or the types that it belongs to.
@@ -287,6 +303,9 @@ pub const Code = enum {
             .no_module,
             .unrelated_module,
             .dependent_parameter,
+            .later_parameter,
+            .generic_operation,
+            .generic_discriminant,
             .module_arguments,
             .needless_visibility,
             .parameter_pattern,

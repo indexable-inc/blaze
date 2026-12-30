@@ -592,12 +592,9 @@ const Free = struct {
         }
     }
 
-    /// What a macro was given is in parentheses that nobody wrote.
     fn bare(t: *const tree.Tree, tags: []const Token, from: tree.Index) tree.Index {
         var n = from;
-        while (n != .none and t.tag(n) == .expr_paren and tags[@backingInt(t.token(n))] == .open_none) {
-            n = t.as(.expr_paren, n).value;
-        }
+        while (t.captured(tags, n)) |inner| n = inner;
         return n;
     }
 };

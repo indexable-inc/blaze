@@ -181,7 +181,12 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
         }
     }
     b.scope.fails = b.success;
-    const whole = try sugar.parameterBody(&b, body, deferred);
+    const resolved = if (row.kind == .anon_const) names.path(place) else null;
+    const direct = if (resolved) |r| r.constParameter(names) else null;
+    const whole = if (direct) |d|
+        try b.push(body, .{ .path = try b.resolvedPath(.{ .def = d }) })
+    else
+        try sugar.parameterBody(&b, body, deferred);
     const value = if (b.success) try sugar.succeed(&b, body, whole) else whole;
     if (law) |origin| {
         try contracts.append(a, .{
@@ -427,6 +432,10 @@ fn Builder(comptime Names: type) type {
             b.paths = b.paths[1..];
             p.* = data;
             return p;
+        }
+
+        fn resolvedPath(b: *B, res: defs.Res) Error!*const h.Path {
+            return b.pathStore(.{ .base = .{ .res = res }, .args = &.{}, .rest = &.{} });
         }
 
         pub fn lookup(b: *B, i: I) Error!defs.Partial {
@@ -954,12 +963,7 @@ fn Builder(comptime Names: type) type {
                 .pat_never => .never,
                 .pat_bind => |x| blk: {
                     const r = try b.lookup(i);
-                    if (r.res != .local) {
-                        break :blk try b.unit(
-                            i,
-                            try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }),
-                        );
-                    }
+                    if (r.res != .local) break :blk try b.unit(i, try b.resolvedPath(r.res));
                     if (context.look != .moves and x.flags.by_ref) {
                         return error.@"remove `ref` or `ref mut` because the pattern already borrows this binding";
                     }
