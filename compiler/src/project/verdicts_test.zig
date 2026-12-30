@@ -433,6 +433,16 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     try t.expectEqual(1, dir_b.checked);
 }
 
+/// A library whose `line` is the line of its caller.
+const with_line = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+    \\#[lang="copy"] pub trait Copy {} impl Copy for u32 {} impl Copy for &'static Location<'static> {}
+    \\#[lang="panic_location"] pub struct Location<'a> { filename: &'a str, line: u32, col: u32 }
+    \\#[rustc_intrinsic] pub const fn caller_location() -> &'static Location<'static>;
+    \\#[track_caller] pub const fn line() -> u32 { caller_location().line }
+    \\#[prelude_import] use crate::pre::rust_2024::*; pub mod pre { pub mod rust_2024 {} }
+    \\#[macro_export] #[rustc_diagnostic_item="format_macro"] macro_rules! format { ($($x:tt)*) => { 1 } }
+;
+
 test "rust.reuse a crate whose text has holes is judged again when a constant that reads its own line moves" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -443,17 +453,9 @@ test "rust.reuse a crate whose text has holes is judged again when a constant th
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const State = struct {
         threadlocal var source: []const u8 = "";
-        const below = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
-            \\#[lang="copy"] pub trait Copy {} impl Copy for u32 {} impl Copy for &'static Location<'static> {}
-            \\#[lang="panic_location"] pub struct Location<'a> { filename: &'a str, line: u32, col: u32 }
-            \\#[rustc_intrinsic] pub const fn caller_location() -> &'static Location<'static>;
-            \\#[track_caller] pub const fn line() -> u32 { caller_location().line }
-            \\#[prelude_import] use crate::pre::rust_2024::*; pub mod pre { pub mod rust_2024 {} }
-            \\#[macro_export] #[rustc_diagnostic_item="format_macro"] macro_rules! format { ($($x:tt)*) => { 1 } }
-        ;
 
         fn read(_: A, file: []const u8) ![]const u8 {
-            return if (mem.eql(u8, file, "app")) source else below;
+            return if (mem.eql(u8, file, "app")) source else with_line;
         }
     };
     // Right only on line 1.
@@ -484,6 +486,42 @@ test "rust.reuse a crate whose text has holes is judged again when a constant th
             try t.expectEqual(status, judged.status);
             try t.expectEqual(known, judged.own.past == null);
         }
+    }
+}
+
+test "rust.reuse a crate that reads no line is found again when one beside it was found by its lines" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        threadlocal var beside: []const u8 = "";
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "app")) return "pub const LINE: u32 = dep::line();";
+            return if (mem.eql(u8, file, "beside")) beside else with_line;
+        }
+    };
+    var app = app_unit;
+    app.edition = .blaze2027;
+    app.dependencies = &.{.{ .unit = 0, .extern_name = "dep" }};
+    var beside = app;
+    beside.crate_name = "beside";
+    beside.root = "beside";
+    const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
+    const stored = try verdicts.Verdicts.open(t.io, at.home);
+    defer stored.close();
+    // `beside` has another text each time, so it is checked, and `app` only the first time.
+    for ([_][]const u8{ "pub fn f() -> i32 { 1 }", "pub fn f() -> i32 { 2 }" }) |text| {
+        State.beside = text;
+        var plan = try session.Plan.init(a, &.{ library, app, beside }, &.{ 1, 2 });
+        const judged: Judged = try .of(a, at, &plan, State.read);
+        try t.expectEqual(0, judged.status);
+        // The key without the lines.
+        try t.expect(!try stored.has(verdicts.checkedKey(judged.keys[1])));
+        try t.expect(try stored.has(verdicts.checkedKey(judged.keys[2])));
     }
 }
 

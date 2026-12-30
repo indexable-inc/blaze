@@ -162,7 +162,6 @@ pub fn judge(
         root.known = try stored.has(checkedKey((try exact.keys())[i]));
         found_by_place[i] = root.known;
     }
-    notePlaces(plan, found_by_place);
     if (also) |extra| {
         if (extra.exact) |out| out.* = try exact.keys();
     }
@@ -182,7 +181,8 @@ pub fn judge(
         }
     }
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
-    const by_place = try placed(a, plan, place);
+    const by_place = try placed(a, plan, place, found_by_place);
+    notePlaces(plan, found_by_place);
     for (units, asked, found.clean) |i, root, clean| {
         if (clean and !root.known) {
             if (by_place[i]) try stored.put(placedKey(all[i]));
@@ -256,27 +256,13 @@ const Bodies = struct {
     }
 };
 
-/// A verdict that was found by a key of `Exact` follows from where tokens stand, and nobody asks for that again. So
-/// this says it, of those crates and of the ones below them, for `settled.zig` and `splice.zig`.
-fn notePlaces(plan: *const session.Plan, found: []bool) void {
-    var i = found.len;
-    while (i != 0) {
-        i -= 1;
-        if (!found[i]) continue;
-        for (plan.units[i].dependencies) |dep| found[dep.unit] = true;
-        const crate = plan.built[i] orelse continue;
-        var texts = crate.texts.keyIterator();
-        while (texts.next()) |file| crate.notePlaces(file.*);
-    }
-}
-
 /// By unit, whether an answer about it can follow from where a token stands, which `keys` do not say: somebody asked
 /// for a line or for the spaces of its text, or of the text of a crate below it. `keys` has the lines of a published
-/// package.
-fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
+/// package. The places of `found` count too, for a verdict was found by them.
+fn placed(a: A, plan: *const session.Plan, at: At, found: []const bool) ![]const bool {
     const out = try a.alloc(bool, plan.units.len);
     for (plan.units, plan.built, out, 0..) |unit, built, *yes, i| {
-        yes.* = for (unit.dependencies) |dep| {
+        yes.* = found[i] or for (unit.dependencies) |dep| {
             if (out[dep.unit]) break true;
         } else false;
         if (at.published(i)) continue;
@@ -289,6 +275,21 @@ fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
         }
     }
     return out;
+}
+
+/// Says of the crates of `found`, and of those below them, that an answer follows from where their tokens stand. Nobody
+/// asks for a line where a verdict was found, and `settled.zig` and `splice.zig` have to know. `found` has those below
+/// as well then, so `placed` comes before.
+fn notePlaces(plan: *const session.Plan, found: []bool) void {
+    var i = found.len;
+    while (i != 0) {
+        i -= 1;
+        if (!found[i]) continue;
+        for (plan.units[i].dependencies) |dep| found[dep.unit] = true;
+        const crate = plan.built[i] orelse continue;
+        var texts = crate.texts.valueIterator();
+        while (texts.next()) |text| text.notePlaces();
+    }
 }
 
 /// `all`, and for what is not published the names and lines of its files, so every line and column.
