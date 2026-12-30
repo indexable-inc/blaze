@@ -1,6 +1,8 @@
 //! What a refusal says. Every fault enum answers `state()`, item queries say it where they report,
 //! and an error is a gap when `Gap` lists it. Whatever nobody declared a gap counts as wrong.
 const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
 
 pub const State = enum(u8) {
     /// We say that we do not support the construct.
@@ -24,6 +26,32 @@ pub const Reason = struct { state: State, text: []const u8 };
 /// A refusal that an answer keeps. Answers outlive the lane, and in a library the program, that met the refusal, so
 /// the words are a symbol: every layer has the same symbols, and they outlive all layers.
 pub const Kept = struct { state: State, reason: @import("ids.zig").Symbol };
+
+/// Why a body was refused, as text for an item that needs the body: "code left while evaluating `f`".
+pub const Refusal = struct {
+    /// The name of a code, of the types or of the flow. For a reason that no body gave, any other word.
+    code: []const u8,
+    left: []const u8 = "",
+    /// The functions and constants that were evaluated then, the inner one first. Only `during` adds one.
+    evaluated: []const u8 = "",
+
+    const behind = " while evaluating ";
+
+    pub fn write(a: Allocator, code: []const u8, left: []const u8) Allocator.Error![]const u8 {
+        return if (left.len == 0) code else mem.concat(a, u8, &.{ code, " ", left });
+    }
+
+    /// `reason`, and the name of what was evaluated.
+    pub fn during(a: Allocator, reason: []const u8, name: []const u8) Allocator.Error![]const u8 {
+        return mem.concat(a, u8, &.{ reason, behind, "`", name, "`" });
+    }
+
+    pub fn read(reason: []const u8) Refusal {
+        const code = mem.sliceTo(reason, ' ');
+        const left, const evaluated = mem.cut(u8, reason[code.len..], behind) orelse .{ reason[code.len..], "" };
+        return .{ .code = code, .left = mem.trimStart(u8, left, " "), .evaluated = evaluated };
+    }
+};
 
 /// Errors that name a construct we do not support. The test below keeps the list complete.
 pub const Gap = error{
@@ -493,3 +521,24 @@ pub const Gap = error{
     UnsupportedVector,
     UnsupportedWorkspaceGlob,
 };
+
+test "rust.check the reason that a body was refused for is read back" {
+    const t = std.testing;
+    for ([_]struct { []const u8, []const u8, []const u8, []const []const u8 }{
+        .{ "mismatched_types", "", "", &.{} },
+        .{ "integer_out_of_range", "u8", "", &.{} },
+        .{ "mismatched_types", "&mut i64", "`X`", &.{"X"} },
+        .{ "no_method", "&str", "`f` while evaluating `X`", &.{ "f", "X" } },
+        .{ "no_method", "", "`f`", &.{"f"} },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const code, const left, const evaluated, const names = case;
+        var text = try Refusal.write(arena.allocator(), code, left);
+        for (names) |name| text = try Refusal.during(arena.allocator(), text, name);
+        try t.expectEqualDeep(
+            Refusal{ .code = code, .left = left, .evaluated = evaluated },
+            Refusal.read(text),
+        );
+    }
+}

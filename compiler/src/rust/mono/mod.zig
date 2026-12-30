@@ -6,6 +6,7 @@ const general = @import("../../fast/general.zig").general;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const refusals = @import("refusals.zig");
+const Refusal = @import("../state.zig").Refusal;
 const ids = @import("../ids.zig");
 const tys = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
@@ -1698,7 +1699,7 @@ pub const Queue = struct {
             .fn_, .assoc_fn => true,
             else => false,
         };
-        return if (called) typed_tree.Refusal.during(self.a, reason, self.q.text(self.q.name(d))) else reason;
+        return if (called) Refusal.during(self.a, reason, self.q.text(self.q.name(d))) else reason;
     }
 
     fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {

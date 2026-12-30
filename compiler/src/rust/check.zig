@@ -11,6 +11,8 @@ const items = @import("items/mod.zig");
 const ty = @import("types/ty.zig");
 const Def = @import("ids.zig").Def;
 const State = @import("state.zig").State;
+const Refusal = @import("state.zig").Refusal;
+const FlowCode = @import("flow/fault.zig").Code;
 const Database = @import("session.zig").Database;
 const reuse = @import("reuse.zig");
 const reads = @import("types/reads.zig");
@@ -39,7 +41,7 @@ pub const Cause = union(enum) {
     /// The reason is rustc's code or the name of an error.
     item,
     typed: typed_tree.Code,
-    flow: @import("flow/fault.zig").Code,
+    flow: FlowCode,
     /// The step failed without a fault of its own.
     failed: anyerror,
     /// The body or item uses something that was refused, and has no such fault of its own. Once for a definition.
@@ -108,21 +110,20 @@ pub const Within = struct {
 
     /// Null for a reason that no body gave.
     fn read(reason: S) ?Within {
-        const r: typed_tree.Refusal = .read(reason);
-        const code: BodyCode = if (std.meta.stringToEnum(@FieldType(BodyCode, "typed"), r.code)) |code|
+        const r: Refusal = .read(reason);
+        const code: BodyCode = if (std.meta.stringToEnum(typed_tree.Code, r.code)) |code|
             .{ .typed = code }
-        else if (std.meta.stringToEnum(@FieldType(BodyCode, "flow"), r.code)) |code|
-            // Flow leaves nothing but its code. An item can say "bound lifetimes of a trait".
-            if (r.left.len == 0) .{ .flow = code } else return null
         else
-            return null;
+            .{ .flow = std.meta.stringToEnum(FlowCode, r.code) orelse return null };
+        // Flow leaves nothing but its code. An item can say "bound lifetimes of a trait".
+        if (code == .flow and r.left.len != 0) return null;
         return .{ .code = code, .left = r.left, .evaluated = r.evaluated };
     }
 };
 
 pub const BodyCode = union(enum) {
     typed: typed_tree.Code,
-    flow: @import("flow/fault.zig").Code,
+    flow: FlowCode,
 
     pub fn cause(x: BodyCode) Cause {
         return switch (x) {
@@ -1456,7 +1457,7 @@ fn typedCodes(a: A, code: typed_tree.Code) A.Error![]const u16 {
     };
 }
 
-fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
+fn flowCodes(a: A, code: FlowCode) A.Error![]const u16 {
     return switch (code) {
         .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
         else => a.dupe(u16, &.{@backingInt(code)}),
@@ -1485,7 +1486,7 @@ test "rust.check the reason of an item says which step refused a body, if one di
         .{ "E0204", null },
     }) |case| try t.expectEqualDeep(case[1], if (Within.read(case[0])) |x| x.code else null);
     // Else one of them would be read as the other.
-    for (std.enums.values(@FieldType(BodyCode, "flow"))) |code| {
+    for (std.enums.values(FlowCode)) |code| {
         try t.expectEqual(null, std.meta.stringToEnum(typed_tree.Code, @tagName(code)));
     }
 }

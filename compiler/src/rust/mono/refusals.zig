@@ -6,7 +6,7 @@ const Def = @import("../ids.zig").Def;
 const items = @import("../items/mod.zig");
 const DB = items.CrateDatabase;
 const Reason = @import("../state.zig").Reason;
-const Refusal = @import("../body/typed.zig").Refusal;
+const Refusal = @import("../state.zig").Refusal;
 const A = std.mem.Allocator;
 
 /// The program is wrong, and rustc says so too where it has what the program uses.
@@ -294,16 +294,11 @@ pub const Failure = struct {
     /// `d`, or for a constant without a name what it is part of: the variant that it numbers, or else the item.
     fn withName(q: *DB.Worker, d: Def) Def {
         var at = d;
-        while (at != Def.none) {
-            const field = switch (q.kind(at)) {
-                .anon_const => false,
-                .field => true,
-                else => break,
-            };
-            at = q.parent(at) orelse Def.none;
-            if (field and at != Def.none and q.kind(at) == .variant) at = q.parent(at) orelse Def.none;
-        }
-        return at;
+        while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
+        if (at == Def.none or q.kind(at) != .field) return at;
+        // A field is part of its struct, or of the enum behind its variant.
+        const holder = q.parent(at) orelse return Def.none;
+        return if (q.kind(holder) == .variant) q.parent(holder) orelse Def.none else holder;
     }
 };
 
