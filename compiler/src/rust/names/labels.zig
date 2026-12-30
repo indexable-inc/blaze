@@ -62,9 +62,40 @@ pub fn named(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
             last = x.around;
         }
         const site = collect.localSite(c, context) orelse return null;
-        if (!w.follows(site)) return null;
+        if (!follows(w, site)) return null;
         last = c.labels.blocks.get(c.column(site.def, .parent)) orelse return null;
         assert(@backingInt(site.written) < @backingInt(context));
         context = site.written;
     }
+}
+
+/// Whether a local macro stands before a place of the walk, in the block there or in one around it.
+fn follows(w: *const Walk, site: collect.Site) bool {
+    const c = w.c;
+    if (w.declaredAt(site, w.stack.items.len) != null) return true;
+    // One in a block around the whole item.
+    const block = c.column(site.def, .parent);
+    var item = w.item;
+    while (item != c.table.root) {
+        const parent = c.column(item, .parent);
+        if (parent == block) return precedes(c, c.column(site.def, .place), c.column(item, .place));
+        item = parent;
+    }
+    return false;
+}
+
+/// Whether one place in a block stands before another, where each macro call is what it gave. `Crate.sites` cannot say
+/// this: what the walk of a body expands is collected after all that its block declares.
+fn precedes(c: *const Crate, x: Place, y: Place) bool {
+    var a = x;
+    var b = y;
+    while (a.buffer != b.buffer) {
+        const later = if (@backingInt(a.buffer) > @backingInt(b.buffer)) &a else &b;
+        const call = c.sources()[@backingInt(later.buffer)].from.call;
+        // Each buffer comes from an older one, so this ends.
+        assert(@backingInt(call.buffer) < @backingInt(later.buffer));
+        later.* = call;
+    }
+    const t = c.ast(a.buffer);
+    return @backingInt(t.token(a.node)) < @backingInt(t.token(b.node));
 }

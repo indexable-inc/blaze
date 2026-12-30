@@ -37,7 +37,6 @@ const debug = std.debug;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
-const late = @import("late.zig");
 pub const Dependency = struct { name: Str, crate: *const Crate };
 pub const Proc = struct {
     call: Place,
@@ -602,19 +601,6 @@ pub const Crate = struct {
         };
     }
 
-    /// Whether one place in a block stands before another, where each macro call is what it gave.
-    pub fn precedes(c: *const Crate, x: Place, y: Place) bool {
-        var a = x;
-        var b = y;
-        while (a.buffer != b.buffer) {
-            // Each buffer comes from an older one.
-            const later = if (@backingInt(a.buffer) > @backingInt(b.buffer)) &a else &b;
-            later.* = c.sources()[@backingInt(later.buffer)].from.call;
-        }
-        const t = c.ast(a.buffer);
-        return @backingInt(t.token(a.node)) < @backingInt(t.token(b.node));
-    }
-
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;
     }
@@ -732,12 +718,17 @@ pub const Crate = struct {
             @fromBackingInt(token)
         else
             c.ast(p.buffer).token(p.node);
-        try c.issues.append(c.a, .{ .place = p, .token = site, .code = .compile_error, .text = message });
+        try c.faultAt(p, site, .compile_error, message);
         return true;
     }
 
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
-        try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
+        try c.faultAt(p, c.ast(p.buffer).token(p.node), code, msg);
+    }
+
+    /// A fault at another token than the first of `p`.
+    pub fn faultAt(c: *Crate, p: Place, token: tree.Token, code: defs.Code, msg: Str) !void {
+        try c.issues.append(c.a, .{ .place = p, .token = token, .code = code, .text = msg });
     }
 
     /// Refuse the predicates that a `cfg` at `p` asked without the feature for them.
@@ -751,7 +742,7 @@ pub const Crate = struct {
             // An item's attributes can be read more than once.
             for (c.issues.items) |f| {
                 if (f.code == .feature_gate and std.meta.eql(f.place, p) and f.token == token) break;
-            } else try c.issues.append(c.a, .{ .place = p, .token = token, .code = .feature_gate, .text = name });
+            } else try c.faultAt(p, token, .feature_gate, name);
         }
     }
 
@@ -1252,9 +1243,7 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         c.lost = c.lost or parsed.lost;
-        for (kept.faults()) |e| {
-            try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
-        }
+        for (kept.faults()) |e| try c.faultAt(p, e.token, .syntax, e.message);
         if (from == .call) {
             try c.outputs.put(c.work, from.call, p);
             try c.called.put(c.a, from.call, {});
@@ -1346,7 +1335,7 @@ pub const Crate = struct {
         defer lexical.deinit();
         var next: usize = 0;
         while (next < c.rows.len) : (next += 1) {
-            try late.resolve(lexical.allocator(), c, try Def.init(c.options.id, @intCast(next)));
+            try @import("late.zig").resolve(lexical.allocator(), c, try Def.init(c.options.id, @intCast(next)));
             _ = lexical.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         }
         try c.endImports();

@@ -56,7 +56,14 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         .param_impl,
         => return,
     }
-    var w: Walk = .{ .a = a, .c = c, .item = owner, .owner = owner, .at = row.place };
+    var w: Walk = .{
+        .a = a,
+        .c = c,
+        .item = owner,
+        .owner = owner,
+        .here = .{ .innermost = labels.around(c, owner), .reach = c.labels.count() },
+        .at = row.place,
+    };
     defer {
         w.heads.deinit(a);
         w.stack.deinit(a);
@@ -66,7 +73,6 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const outer = c.reader;
     defer c.reader = outer;
     c.reader = .{ .body = &w };
-    w.here = .{ .innermost = labels.around(c, owner), .reach = c.labels.count() };
     try w.visit(row.place.node);
 }
 
@@ -77,10 +83,10 @@ const Here = struct {
     /// The closure, constant or `impl Trait` that a definition here belongs to.
     enclosing: ?ids.Def = null,
     /// The index in `Crate.labels` of the innermost label.
-    innermost: ?u32 = null,
+    innermost: ?u32,
     /// How many labels there were when the closure, async block, constant or item here began. No jump leaves it to
     /// one of them.
-    reach: u32 = 0,
+    reach: u32,
     /// Directly in the argument of a code parameter.
     in_code: bool = false,
     /// How many constants inside the body are around this place.
@@ -129,7 +135,7 @@ pub const Walk = struct {
     item: ids.Def,
     /// That, or the block with items around this place.
     owner: ids.Def,
-    here: Here = .{},
+    here: Here,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
     at: Place,
@@ -197,27 +203,13 @@ pub const Walk = struct {
     }
 
     /// Where the stack has a local macro, below `limit`. Also one that a later macro of the same name hides.
-    fn declaredAt(w: *const Walk, site: collect.Site, limit: usize) ?usize {
+    pub fn declaredAt(w: *const Walk, site: collect.Site, limit: usize) ?usize {
         const k: Key = .{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) };
         var macro = w.heads.get(k);
         while (macro) |i| : (macro = w.stack.items[i].prev) {
             if (i < limit and w.stack.items[i].res.def == site.def) return i;
         }
         return null;
-    }
-
-    /// Whether a local macro stands before this place, in this block or in one around it.
-    pub fn follows(w: *const Walk, site: collect.Site) bool {
-        if (w.declaredAt(site, w.stack.items.len) != null) return true;
-        // One in a block around the whole item.
-        const block = w.c.column(site.def, .parent);
-        var item = w.item;
-        while (item != w.c.table.root) {
-            const parent = w.c.column(item, .parent);
-            if (parent == block) return w.c.precedes(w.c.column(site.def, .place), w.c.column(item, .place));
-            item = parent;
-        }
-        return false;
     }
 
     fn set(w: *Walk, res: Res) !void {
@@ -495,12 +487,7 @@ pub const Walk = struct {
             if (w.c.symbol(at, param) == name)
                 return w.c.record(at, .{ .res = .{ .local = .{ .buffer = at.buffer, .node = binding } } });
         }
-        try w.c.issues.append(w.c.a, .{
-            .place = at,
-            .token = token,
-            .code = .unresolved_path,
-            .text = w.c.text(name),
-        });
+        try w.c.faultAt(at, token, .unresolved_path, w.c.text(name));
         try w.c.record(at, .{ .res = .err });
     }
 
@@ -741,12 +728,7 @@ pub const Walk = struct {
         const found = labels.named(w, name, w.contextOf(tok));
         assert(w.here.reach <= w.c.labels.count());
         if (found) |i| if (i >= w.here.reach) return w.set(.{ .label = w.c.labels.all.items[i].place });
-        try w.c.issues.append(w.c.a, .{
-            .place = w.at,
-            .token = tok,
-            .code = if (found == null) .unresolved_label else .outer_label,
-            .text = w.c.text(name),
-        });
+        try w.c.faultAt(w.at, tok, if (found == null) .unresolved_label else .outer_label, w.c.text(name));
         try w.set(.err);
     }
 
@@ -970,7 +952,7 @@ pub const Walk = struct {
         w.here.in_code = false;
     }
 
-    /// As `enterBody`.
+    /// Starts the body of a constant, with a definition of its own. The caller restores `here`.
     fn enterConstant(w: *Walk, n: Index, context: d.ConstContext) !void {
         const def = try w.nested(n, .anon_const);
         w.c.rows.items(.const_context)[def.index] = context;

@@ -27,19 +27,8 @@ pub const Line = struct {
         if (file != .eq) return file;
         const place = math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
         if (place != .eq) return place;
-        const cause = math.order(
-            @backingInt(std.meta.activeTag(x.fault.cause)),
-            @backingInt(std.meta.activeTag(y.fault.cause)),
-        );
-        if (cause != .eq) return cause;
-        const code = switch (x.fault.cause) {
-            inline .names, .typed, .flow => |own, tag| math.order(
-                @backingInt(own),
-                @backingInt(@field(y.fault.cause, @tagName(tag))),
-            ),
-            .script, .item, .failed, .cut => .eq,
-        };
-        return if (code != .eq) code else mem.order(u8, x.fault.reason, y.fault.reason);
+        const cause = x.fault.cause.order(y.fault.cause);
+        return if (cause != .eq) cause else mem.order(u8, x.fault.reason, y.fault.reason);
     }
 
     /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
