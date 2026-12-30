@@ -573,9 +573,7 @@ const endings = [_]Ends{
     }.f },
     .{ .name = "take too much memory", .status = .memory, .do = struct {
         fn f(_: *const Place) usize {
-            const words = heap.page_allocator.alloc(u8, 256 << 20) catch return refusal(1);
-            @memset(words, 1);
-            mem.doNotOptimizeAway(words.ptr);
+            if (!fill(256 << 20)) return refusal(1);
             pause();
         }
     }.f },
@@ -607,9 +605,7 @@ const endings = [_]Ends{
                             );
                         }
                         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * time.ns_per_ms }, null);
-                        const words = heap.page_allocator.alloc(u8, 256 << 20) catch linux.exit_group(1);
-                        @memset(words, 1);
-                        mem.doNotOptimizeAway(words.ptr);
+                        if (!fill(256 << 20)) linux.exit_group(1);
                         pause();
                     }
                 };
@@ -694,6 +690,14 @@ const endings = [_]Ends{
 
 fn pause() noreturn {
     while (true) _ = linux.nanosleep(&.{ .sec = 1000, .nsec = 0 }, null);
+}
+
+/// Holds this many bytes until the process ends.
+fn fill(size_bytes: usize) bool {
+    const bytes = heap.page_allocator.alloc(u8, size_bytes) catch return false;
+    @memset(bytes, 1);
+    mem.doNotOptimizeAway(bytes.ptr);
+    return true;
 }
 
 test "rust.host a confined process on Linux does what a script may and nothing else" {
@@ -821,27 +825,20 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     }
     // The guest holds more than it waited for and less than its limit. The machine keeps all for others, or nothing.
     const Hold = struct {
-        fn fill() bool {
-            const bytes = heap.page_allocator.alloc(u8, 32 << 20) catch return false;
-            @memset(bytes, 1);
-            mem.doNotOptimizeAway(bytes.ptr);
-            return true;
-        }
-
         fn forever(_: *const Place) usize {
-            if (!fill()) return refusal(1);
+            if (!fill(32 << 20)) return refusal(1);
             pause();
         }
 
         fn some(_: *const Place) usize {
-            if (!fill()) return refusal(1);
+            if (!fill(32 << 20)) return refusal(1);
             // The worker looks several times meanwhile.
             const rest = linux.timespec{ .sec = 0, .nsec = 400 * time.ns_per_ms };
             _ = linux.nanosleep(&rest, null);
             return 0;
         }
     };
-    for ([_]struct { do: @TypeOf(&Hold.some), spare_bytes: u64, want: worker.Status }{
+    for ([_]struct { do: *const fn (*const Place) usize, spare_bytes: u64, want: worker.Status }{
         .{ .do = Hold.forever, .spare_bytes = std.math.maxInt(u64), .want = .busy },
         .{ .do = Hold.some, .spare_bytes = 0, .want = .done },
     }) |case| {
