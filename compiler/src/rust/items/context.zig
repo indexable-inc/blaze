@@ -35,7 +35,9 @@ pub const Context = struct {
     /// An elided lifetime does not come from `around`, as in the output of `Fn(..)` and `fn(..)`.
     /// Otherwise it does: `&mut dyn Iterator<Item = &T>` elides both alike.
     shut: bool = false,
-    /// Where to note each lifetime, and how many binders lie between.
+    /// Where to note each lifetime that the inputs of a function write or elide, and how many binders lie between.
+    /// One that only a type's value shows is not among them: neither those of `Self`, nor of `Self::X`, nor of an
+    /// alias. Nor is one inside a function pointer or `Fn(..)`, or bound by a `for<..>`.
     said: ?*elision.Said = null,
     said_depth: u32 = 0,
     /// Set in the type of a receiver.

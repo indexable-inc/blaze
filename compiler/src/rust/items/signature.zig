@@ -14,6 +14,7 @@ const error_set = @import("error_set.zig");
 const Def = ids.Def;
 const Error = query.Error;
 const mem = std.mem;
+const generics = @import("generics.zig");
 
 const no_source = "body source unavailable";
 
@@ -64,7 +65,7 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
                 }
             }
             const call = try convention(q, owner, flags.is_extern, abi);
-            const enabled = call == .empty and @import("generics.zig").modes(q, d);
+            const enabled = call == .empty and generics.modes(q, d);
             var result = try function(q, d, &c, flags, call, f.params, f.ret, if (enabled) f.from else null);
             const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
             try constrained.check(q, d, .function, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
@@ -175,22 +176,12 @@ pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!
     return if (mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
-fn parameter(
-    q: anytype,
-    d: Def,
-    c: *Context,
-    param: tree.Index,
-    i: usize,
-    written: ?*elision.SelfBorrow,
-    native: bool,
-) Error!ty.Ty {
+fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, native: bool) Error!ty.Ty {
     const tr = &q.source(d).tree;
     return switch (tr.get(param)) {
         .param_self => |p| blk: {
             // Only an impl and a trait have a `Self` that it can lead to.
             if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
-            c.receiver = written;
-            defer c.receiver = null;
             break :blk if (p.by_ref == .yes)
                 try lower.reference(q, d, c, p.ty, p.lifetime, if (p.mutability == .mut) .mut else .not)
             else
@@ -214,6 +205,44 @@ fn parameter(
     };
 }
 
+/// Reads the parameters. Gives what a receiver lends, and in `said` what the others say.
+fn inputs(
+    q: anytype,
+    d: Def,
+    c: *Context,
+    params: []const tree.Index,
+    args: []ty.Arg,
+    has_self: bool,
+    native: bool,
+    said: *Said,
+    carried: ?[]?ty.Region,
+) Error!Said {
+    // Rust goes by what the receiver says, Blaze 2027 by its type, whatever the convention.
+    const by_type = has_self and generics.modes(q, d);
+    var written: elision.SelfBorrow = .{};
+    if (has_self and !by_type) c.receiver = &written;
+    c.input = true;
+    c.said = said;
+    c.said_depth = 0;
+    for (params, args, 0..) |param, *arg, i| {
+        const input = try parameter(q, d, c, param, i, native);
+        if (carried) |slots| {
+            slots[i] = said.output();
+            said.* = .none;
+        }
+        if (has_self and i == 0) {
+            // Of a receiver only what its reference to Self says counts.
+            said.* = .none;
+            c.receiver = null;
+        }
+        arg.* = .of(.ty, input);
+    }
+    c.input = false;
+    c.said = null;
+    if (!by_type) return written.lent;
+    return elision.typeLends(q, d, args[0].term(), try lower.selfType(q, d));
+}
+
 fn function(
     q: anytype,
     d: Def,
@@ -230,40 +259,18 @@ fn function(
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
     const has_self = count != 0 and q.source(d).tree.tag(params[0]) == .param_self;
-    // Rust goes by what the receiver says, Blaze 2027 by its type.
-    var written: elision.SelfBorrow = .{};
     const first = c.regions;
-    c.input = true;
     var said: Said = .none;
     // With explicit sources even a moved tuple can name the sole borrow it carries.
     const carried = if (from != null and from.?.len != 0) try q.a.alloc(?ty.Region, count) else null;
     defer if (carried) |slots| q.a.free(slots);
-    c.said = &said;
-    c.said_depth = 0;
-    for (params[0..count], 0..) |param, i| {
-        const input = try parameter(q, d, c, param, i, if (from == null) &written else null, abi == .empty);
-        if (carried) |slots| {
-            slots[i] = said.output();
-            said = .none;
-        }
-        // A receiver says what its reference to Self says, or nothing.
-        if (has_self and i == 0) said = .none;
-        args[i] = .of(.ty, input);
-    }
-    c.input = false;
-    c.said = null;
-    const lent: Said = if (from == null)
-        written.lent
-    else if (has_self)
-        try elision.typeLends(q, d, args[0].term(), try lower.selfType(q, d))
-    else
-        .none;
+    const lent = try inputs(q, d, c, params[0..count], args[0..count], has_self, abi == .empty, &said, carried);
     const named_view = if (q.source(d).tree.lengthPath(ret)) |path|
         if (q.path(d, path)) |r| r.res == .local else false
     else
         false;
     if (from) |sources| {
-        if (named_view or @import("generics.zig").leavesOut(q, d, ret)) {
+        if (named_view or generics.leavesOut(q, d, ret)) {
             c.output = try @import("result_regions.zig").select(
                 q,
                 d,
@@ -275,8 +282,7 @@ fn function(
                 lent,
                 said,
                 carried,
-            );
-            if (c.output == null) return q.fail(d, "E0106");
+            ) orelse return q.fail(d, "E0106");
         } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
     } else c.output = lent.orElse(said).output();
     const result_ty = if (named_view)

@@ -8,9 +8,7 @@ const fold = @import("../types/fold.zig");
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 
-/// The lifetimes that the inputs of a function write or elide, for what its output elides. One that only a type's
-/// value shows is not among them: neither those of `Self`, nor of `Self::X`, nor of an alias. Nor is one inside
-/// a function pointer or `Fn(..)`, or bound by a `for<..>`.
+/// The lifetime that some inputs of a function offer to its output.
 pub const Said = union(enum) {
     none,
     unique: ty.Region,
