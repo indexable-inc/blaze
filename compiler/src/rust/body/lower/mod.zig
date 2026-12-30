@@ -813,7 +813,8 @@ fn Builder(comptime Names: type) type {
             defer b.a.free(entries);
             for (nodes, entries[0..nodes.len], 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
-                const outside = b.heed(n);
+                // The field of a pattern sets no level here either: see `.pat_struct`.
+                const outside = if (T == P) b.wraps else b.heed(n);
                 defer b.wraps = outside;
                 const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
                 entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };

@@ -639,12 +639,8 @@ pub const Lane = struct {
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
-        l.out.fault = null;
-        l.out.body = ids.Def.none;
-        l.out.flow_site = null;
-        l.out.step = null;
+        _ = l.out.say(.{});
         l.out.member = "";
-        l.out.constant = ids.Def.none;
         queue.outside = false;
         queue.opened = null;
         var made: ?struct { id: u32, function: ssa.Function } = null;

@@ -29,7 +29,7 @@ pub const Reason = struct { state: State, text: []const u8 };
 pub const Kept = struct {
     state: State,
     reason: @import("ids.zig").Symbol,
-    /// The definition that failed first, if this says only what its fault already says.
+    /// As in `types/cache.Fault`.
     from: Def = Def.none,
 };
 

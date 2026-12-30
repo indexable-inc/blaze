@@ -96,9 +96,15 @@ pub const Fault = struct {
     node: @import("../syntax/tree.zig").Index = .none,
     other_impl: Def = Def.none,
 
-    /// Whether both say the same of one definition.
+    /// Two faults with one key say the same.
+    pub const Key = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, from: Def };
+
+    pub fn key(f: Fault) Key {
+        return .{ .def = f.def, .state = f.state, .reason = f.reason, .from = f.from };
+    }
+
     pub fn same(x: Fault, y: Fault) bool {
-        return x.def == y.def and x.state == y.state and x.reason == y.reason and x.from == y.from;
+        return std.meta.eql(x.key(), y.key());
     }
 };
 

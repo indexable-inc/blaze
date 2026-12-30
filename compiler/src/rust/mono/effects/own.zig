@@ -243,12 +243,8 @@ pub const Definitions = struct {
     fn find(context: *anyopaque, t: T) error{OutOfMemory}!?u32 {
         const queue: *Queue = @ptrCast(@alignCast(context));
         // A name that means nothing here is no fault of the program.
-        const fault = queue.out.fault;
-        const step = queue.out.step;
-        defer {
-            queue.out.fault = fault;
-            queue.out.step = step;
-        }
+        const prior = queue.out.say(.{});
+        defer _ = queue.out.say(prior);
         return numbered(queue, t) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
     }
 
