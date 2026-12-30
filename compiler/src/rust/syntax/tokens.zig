@@ -4,6 +4,7 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const lexer = @import("lexer.zig");
+const symbol_table = @import("../symbols.zig");
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
@@ -25,7 +26,7 @@ pub fn isIdentLike(tag: Tag) bool {
 /// same compare this.
 pub const Room = enum(u16) {
     touches,
-    /// One blank between `fail` and `.`: `fail .a` fails with a variant. The end of a line is a blank too.
+    /// One blank between `fail` and `.`: `fail .a` fails with a variant. A line feed is one too, and `\r\n` is two.
     fail_dot,
     other,
 
@@ -40,7 +41,7 @@ pub const Room = enum(u16) {
 pub const Tokens = struct {
     tags: []const Tag,
     /// Set by source lexing and token-tree indexing for spelling-dependent syntax.
-    symbols: ?*const @import("../symbols.zig").Symbols = null,
+    symbols: ?*const symbol_table.Symbols = null,
     /// Identifiers, lifetimes and literals: their exact text. Others: `.empty`.
     /// A raw identifier drops `r#` and keeps the tag `raw_ident`.
     text: Words,
@@ -306,9 +307,10 @@ pub const Tokens = struct {
 
     /// Whether `fail` at `pos` stands before the `.` of a variant. A macro's output keeps no spacing.
     pub fn failDot(self: *const Tokens, pos: u32) bool {
+        const word = "fail";
+        std.debug.assert(self.tags[pos] != .raw_ident and self.text.at(pos) == comptime symbol_table.known(word));
         if (self.origin != .file) return false;
         const offsets = self.starts orelse return false;
-        const word = "fail";
         const gap = offsets.at(pos + 1) -% offsets.at(pos) -% @as(u32, word.len);
         return Room.of(word, gap, self.tags[pos + 1]) == .fail_dot;
     }

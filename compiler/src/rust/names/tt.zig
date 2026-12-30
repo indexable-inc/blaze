@@ -117,10 +117,11 @@ pub const View = struct {
         const starts = self.tokens.starts orelse return .other;
         const tags = self.tokens.tags;
         if (i + 1 >= tags.len) return .other;
+        const raw = tags[i] == .raw_ident;
         const text = self.word(i);
-        const size = @as(u32, @intCast(text.len)) + @as(u32, if (tags[i] == .raw_ident) 2 else 0);
+        const size = @as(u32, @intCast(text.len)) + @as(u32, if (raw) 2 else 0);
         // A replaced body stands behind the end of its file, whose tokens then do not rise.
-        return .of(text, starts.at(i + 1) -% starts.at(i) -% size, tags[i + 1]);
+        return .of(if (raw) "" else text, starts.at(i + 1) -% starts.at(i) -% size, tags[i + 1]);
     }
 };
 
@@ -312,6 +313,31 @@ fn spelling(tag: Tag) []const u8 {
         .caret_eq => "^=",
         else => "",
     };
+}
+
+test "rust.names the room after a token is that after its spelling" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]struct { []const u8, Room }{
+        .{ "fail .a", .fail_dot },
+        .{ "fail\n.a", .fail_dot },
+        .{ "fail  .a", .other },
+        .{ "fail.a", .touches },
+        .{ "fail a", .other },
+        .{ "r#fail .a", .other },
+        .{ "r#fail.a", .touches },
+        .{ "abc .a", .other },
+        .{ "?.a", .touches },
+        .{ "? .a", .other },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], (try lex(a, syms, case[0], .blaze2027)).room(0));
+    }
 }
 
 test "rust.names token tree indexes both directions and keeps token provenance" {

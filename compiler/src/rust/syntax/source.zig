@@ -248,7 +248,8 @@ test "rust.syntax the digest of a file tells its tokens and nothing else" {
         },
         &.{ "a .b", "a  .b", "a\n.b" },
         &.{ "fail .b", "fail\n.b" },
-        &.{ "fail  .b", "fail/**/.b", "fail\n    .b" },
+        &.{ "r#fail .b", "r#fail  .b" },
+        &.{ "fail  .b", "fail/**/.b", "fail\n    .b", "fail\r\n.b" },
         &.{ "/// doc\nfn f() {}", "\n\n/// doc\n// plain\nfn f() {}", "/// doc\r\nfn f() {}" },
     };
     for (same) |list| {
