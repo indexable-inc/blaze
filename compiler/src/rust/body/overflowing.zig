@@ -54,6 +54,8 @@ pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
     // A definition lies in one with a lower number, up to the root of the crate.
     var d: ?ids.Def = owner;
     while (d) |at| : (d = q.parent(at)) {
+        // One of a type parameter sets no level for its default.
+        if (q.kind(at) == .param_type) continue;
         // Of two on one definition the last counts.
         var attrs = std.mem.reverseIterator(q.attrs(at));
         while (attrs.next()) |p| {

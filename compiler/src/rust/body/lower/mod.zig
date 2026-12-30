@@ -1151,7 +1151,11 @@ fn Builder(comptime Names: type) type {
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
-                        if (!is_macro) b.heed(tr.as(.stmt_expr, n).attrs);
+                        if (!is_macro) {
+                            const x = tr.as(.stmt_expr, n);
+                            // The attributes of a macro call set no level.
+                            if (tr.tag(x.value) != .expr_macro) b.heed(x.attrs);
+                        }
                         const semi = (last and r.terminated) or
                             (if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes);
                         const v = if (is_macro) expanded: {
@@ -1624,7 +1628,7 @@ fn Builder(comptime Names: type) type {
                 .expr_attrs => |x| {
                     const outside = b.wraps;
                     defer b.wraps = outside;
-                    b.heed(x.attrs);
+                    if (tr.tag(x.value) != .expr_macro) b.heed(x.attrs);
                     return b.expression(x.value, condition);
                 },
                 .expr_path => |x| try b.pathExpr(x.path),
