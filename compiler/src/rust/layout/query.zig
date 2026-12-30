@@ -42,11 +42,6 @@ pub const Normalizer = struct {
     }
 };
 
-/// The number of a variant that is written with one.
-pub fn discriminant(ts: ty.Types, n: numbers.Constant) !i128 {
-    return std.math.cast(i128, numbers.value(ts, n)) orelse error.GapWideDiscriminant;
-}
-
 pub fn Cache(comptime Q: type) type {
     return struct {
         arena: Allocator,
@@ -288,7 +283,8 @@ pub fn Cache(comptime Q: type) type {
         /// The declared value of each variant.
         pub fn discriminants(self: *Self, a: Allocator, def: *const Adt) anyerror![]const i128 {
             const values = try a.alloc(i128, def.variants.len);
-            var next: i128 = 0;
+            // One more than the last has to fit too.
+            var next: i130 = 0;
             for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
                     const term = try self.types.make(.{ .ct_unevaluated = .{
@@ -297,10 +293,10 @@ pub fn Cache(comptime Q: type) type {
                     } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
-                    next = try discriminant(self.types, self.types.get(value).ct_int);
+                    next = numbers.value(self.types, self.types.get(value).ct_int);
                 }
-                out.* = next;
-                next = try std.math.add(i128, next, 1);
+                out.* = std.math.cast(i128, next) orelse return error.GapWideDiscriminant;
+                next += 1;
             }
             return values;
         }

@@ -177,8 +177,8 @@ fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
 /// Where a number stands in the span of its type.
 pub fn position(ts: ty.Types, v: ty.Term) i130 {
     const n = ts.get(v).ct_int;
-    const x = numbers.value(ts, n);
-    return if (n.ty == ty.Ty.prim(.char)) scalar(@intCast(x)) else x;
+    const number = numbers.value(ts, n);
+    return if (n.ty == ty.Ty.prim(.char)) scalar(@intCast(number)) else number;
 }
 
 fn scalar(x: u21) i130 {

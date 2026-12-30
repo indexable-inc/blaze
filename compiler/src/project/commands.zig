@@ -4039,6 +4039,13 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         .{ .src = "pub fn f() { let x: u8; let y = x; }", .code = 1, .text = "error[E0381]: " },
         .{ .src = "pub enum E { A = 1isize, B = -2 } pub fn f() {}", .code = 0, .text = "" },
         .{ .src = "pub enum E { A = 1i64 } pub fn f() {}", .code = 1, .text = "error[E0308]: " },
+        // The greatest number of the type, with none after it.
+        .{
+            .src = "#[repr(i128)] pub enum E { A = 170141183460469231731687303715884105727 } " ++
+                "pub fn f() -> [u8; (E::A as i128 >> 126) as usize] { [0] }",
+            .code = 0,
+            .text = "",
+        },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });

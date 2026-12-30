@@ -13,6 +13,7 @@ const testing = std.testing;
 comptime {
     _ = @import("tests/allocation.zig");
     _ = @import("tests/peephole.zig");
+    _ = @import("tests/peephole_check.zig");
     _ = @import("tests/extensions.zig");
     _ = @import("tests/joined.zig");
     _ = @import("tests/operands.zig");
