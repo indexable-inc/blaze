@@ -181,6 +181,8 @@ pub fn judge(
         }
     }
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
+    // What was checked after all has asked for its places again.
+    for (units, asked) |i, root| found_by_place[i] = found_by_place[i] and root.known;
     const by_place = try placed(a, plan, place, found_by_place);
     notePlaces(plan, found_by_place);
     for (units, asked, found.clean) |i, root, clean| {
