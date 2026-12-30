@@ -50,11 +50,8 @@ fn replacement(a: A, word: S) !?S {
 
 fn active(a: A, t: *const tree.Tree, v: tt.View, attrs: tree.List, set: cfg.Set, path: *?S) !bool {
     for (t.list(attrs)) |n| {
-        if (t.tag(n) != .attr) continue;
+        const start = @backingInt(t.attributeWord(n) orelse continue);
         const attr = t.as(.attr, n);
-        const segments = t.list(t.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
-        const start = @backingInt(t.token(segments[0]));
         var needs: cfg.Needs = .{};
         const ranges = try cfg.expand(a, v, start, @backingInt(attr.args.end), set, &needs) orelse return false;
         for (ranges) |r| {

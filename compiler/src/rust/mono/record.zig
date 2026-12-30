@@ -139,11 +139,8 @@ pub const Code = struct {
 
 pub const Failure = struct {
     err: anyerror,
-    step: ?mono.Step,
-    text: ?S,
-    flow_site: ?constants.Site,
+    said: mono.Product.Said,
     member: S,
-    constant: ids.Def,
     fault: ?cache.Fault,
 };
 
@@ -674,11 +671,8 @@ pub const Lane = struct {
             w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
-                .step = l.out.step,
-                .text = l.out.fault,
-                .flow_site = l.out.flow_site,
+                .said = l.out.say(.{}),
                 .member = l.out.member,
-                .constant = l.out.constant,
                 .fault = q.behind(err),
             } } };
             const done = made.?;
