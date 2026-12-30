@@ -252,6 +252,11 @@ test "rust.kept a message quotes the source as it is now, also where only the sp
     for ([_][3]S{
         .{ "fn start(x: i32) -> i32 { assert(x+2 == 9); x }", "x+2", "x + 2" },
         .{
+            "fn start(x: i32) -> i32 { assert(x+2 == 9 && { /** said */ fn g() {} true }); x }",
+            "x+2",
+            "x + 2",
+        },
+        .{
             "macro_rules! pick { ($x:expr, $y:expr) => { assert($x) } } " ++
                 "fn start(x: i32) -> i32 { pick!(x+2 == 9, x + 2 == 9); x }",
             "assert($x)",

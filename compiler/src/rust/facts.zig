@@ -649,11 +649,7 @@ fn Walk(comptime To: type) type {
             // The node has each `cfg_attr` as it is written, and this what it gave.
             for (c.attrs(named)) |x| try w.node(x);
             w.to.stands(d, w.d, w.part);
-            // An `assert` quotes this text while a body is lowered. Any other text is quoted while instances are made,
-            // and `mono/quote.zig` lets no such instance be kept.
-            if (c.row(d).kind == .closure and extent.quotedArgument(t, p.node) != null) {
-                try w.quoted(extent.expressionText(w.a, t, c.view(p.buffer), p.node));
-            }
+            if (c.row(d).kind == .closure) try w.compared(p.buffer, p.node);
             return true;
         }
 
@@ -708,7 +704,20 @@ fn Walk(comptime To: type) type {
             }
         }
 
-        /// Text of the source that a message shows, with its spaces. Text that has none is refused before that.
+        /// The comparisons in the argument of a `code` parameter. An `assert` quotes each while a body is lowered. Any
+        /// other text is quoted while instances are made, and `mono/quote.zig` lets no such instance be kept.
+        fn compared(w: *Self, buffer: ids.Buffer, arg: tree.Index) A.Error!void {
+            const t = w.c.ast(buffer);
+            var left = arg;
+            while (extent.quotedArgument(t, left)) |n| {
+                const x = t.as(.expr_binary, n);
+                if (x.op != .and_) return w.quoted(extent.expressionText(w.a, t, w.c.view(buffer), left));
+                try w.compared(buffer, x.rhs);
+                left = x.lhs;
+            }
+        }
+
+        /// Text of the source that a message shows, with its spaces. Text that has none is refused where it is shown.
         fn quoted(w: *Self, text: (A.Error || error{MissingTokenSpelling})![]const u8) A.Error!void {
             w.out.word(marks.quoted);
             w.out.bytes(text catch |err| return switch (err) {

@@ -132,7 +132,7 @@ pub fn expressionText(a: A, t: *const tree.Tree, view: tt.View, body: tree.Index
 }
 
 /// The comparison or the `&&` in the argument of a `code` parameter, without the parentheses around it. The message of
-/// an `assert` quotes the text of such an argument, and of no other.
+/// an `assert` quotes the text of a comparison, also of each on a side of an `&&`, and of no other argument.
 pub fn quotedArgument(t: *const tree.Tree, arg: tree.Index) ?tree.Index {
     var node = arg;
     while (t.tag(node) == .expr_paren) node = t.as(.expr_paren, node).value;
