@@ -131,6 +131,18 @@ pub fn expressionText(a: A, t: *const tree.Tree, view: tt.View, body: tree.Index
     return @import("builtin.zig").stringify(a, view, extent.first, end);
 }
 
+/// The comparison or the `&&` in the argument of a `code` parameter, without the parentheses around it. The message of
+/// an `assert` quotes the text of such an argument, and of no other.
+pub fn quotedArgument(t: *const tree.Tree, arg: tree.Index) ?tree.Index {
+    var node = arg;
+    while (t.tag(node) == .expr_paren) node = t.as(.expr_paren, node).value;
+    if (t.tag(node) != .expr_binary) return null;
+    return switch (t.as(.expr_binary, node).op) {
+        .and_, .eq, .ne, .lt, .le, .gt, .ge => node,
+        .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .or_ => null,
+    };
+}
+
 /// The words of a `requires`, an `ensures` or the range of a parameter, for messages. `node` is the condition or the
 /// attribute.
 pub fn conditionText(a: A, t: *const tree.Tree, view: tt.View, node: tree.Index) ![]const u8 {

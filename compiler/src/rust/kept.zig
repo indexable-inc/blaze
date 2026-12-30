@@ -545,7 +545,7 @@ pub const Kept = struct {
             if (positions) {
                 for (c.sources()) |*source| {
                     source.tokens.origin.hash(&h);
-                    if (source.from == .call) add(&h, source.from.call);
+                    add(&h, if (source.from == .call) @as(?defs.Place, source.from.call) else null);
                 }
             }
         }

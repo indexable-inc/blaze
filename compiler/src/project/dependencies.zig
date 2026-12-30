@@ -567,9 +567,13 @@ test "rust.mono an image of the dependencies answers as they do" {
             var db = try p.front.queries(2);
             // The image has what the crates give now.
             if (l.dependencies) |d| {
+                var published: usize = 0;
                 for (d.contents, p.plan.built) |kept, built| {
-                    if (kept) |k| try t.expectEqual(verdicts.publishedContent(built.?), k);
+                    const k = kept orelse continue;
+                    try t.expectEqual(verdicts.publishedContent(built.?), k);
+                    published += 1;
                 }
+                try t.expect(published != 0);
             }
             const report = try checker.program(
                 mem,

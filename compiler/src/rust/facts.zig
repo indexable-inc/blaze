@@ -655,9 +655,9 @@ fn Walk(comptime To: type) type {
                     // The node has each `cfg_attr` as it is written, and this what it gave.
                     for (c.attrs(named)) |x| try w.node(x);
                     w.to.stands(d, w.d, w.part);
-                    // `body/lower/assert.zig` quotes a comparison that is the argument of a `code` parameter. Any other
-                    // text is quoted while instances are made, and `mono/quote.zig` lets no such instance be kept.
-                    if (c.row(d).kind == .closure and (kind == .expr_binary or kind == .expr_paren)) {
+                    // An `assert` quotes this text while a body is lowered. Any other text is quoted while instances
+                    // are made, and `mono/quote.zig` lets no such instance be kept.
+                    if (c.row(d).kind == .closure and extent.quotedArgument(t, p.node) != null) {
                         try w.quoted(extent.expressionText(w.a, t, c.view(p.buffer), p.node));
                     }
                 }
