@@ -793,9 +793,9 @@ fn parse(
         .tokens = &buffer.tokens,
         .tree = try buffer.tree.fork(keep),
         .pos = start,
-        .current = buffer.tokens.tags[start],
         .full = true,
     };
+    state.current = state.classify(start);
     const node = (switch (what) {
         .body => @import("../syntax/stmts.zig").block(&state, .plain, .none),
         .function => read(&state),
