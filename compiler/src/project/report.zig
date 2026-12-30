@@ -1650,7 +1650,7 @@ test "project rows share the report's deduplication and code selection" {
     try t.expect(row.message.len > 0 and mem.indexOf(u8, out.written(), row.message) != null);
 }
 
-test "project rows keep different errors for the same name at one macro call" {
+test "project rows keep errors with different codes for the same name at one place" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rows: Rows = .{ .a = arena.allocator() };

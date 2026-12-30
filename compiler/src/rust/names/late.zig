@@ -458,8 +458,7 @@ pub const Walk = struct {
 
     /// The name that the condition of an `ensures` has for what the function gives.
     fn answer(w: *Walk, n: Index) Key {
-        const token = @backingInt(w.ast().token(n));
-        return .{ .name = known("result"), .context = w.c.view(w.at.buffer).tokens.context(token), .space = .local };
+        return .{ .name = known("result"), .context = w.contextOf(w.ast().token(n)), .space = .local };
     }
 
     // Only a parameter can be a source, even in a declaration where names never enter the local scope.
@@ -1473,8 +1472,8 @@ pub const Walk = struct {
                     else
                         null;
                     try walker.visit(if (domain) |r| r.args else p.iter);
+                    try walker.whole(p.pat);
                 }
-                if (tag == .expr_for) try walker.whole(p.pat);
                 try walker.label(p.label);
                 if (tag == .expr_while) try walker.condition(p.cond);
                 try walker.visit(p.body);
