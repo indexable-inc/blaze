@@ -716,7 +716,7 @@ test "rust.host a machine with little memory keeps less of it for other programs
         .{ .limits = .tool, .all_bytes = 16 * gb, .needed_bytes = 6 * gb },
         .{ .limits = .tool, .all_bytes = 8 * gb, .needed_bytes = 4 * gb },
         .{ .limits = .tool, .all_bytes = 4 * gb, .needed_bytes = 3 * gb },
-        .{ .limits = .program, .all_bytes = 4 * gb, .needed_bytes = 5 * gb / 4 },
+        .{ .limits = .program, .all_bytes = 4 * gb, .needed_bytes = 2 * gb },
     }) |case| {
         const needed_bytes = case.limits.awaitedBytes() + Limits.spareBytes(case.all_bytes);
         try std.testing.expectEqual(case.needed_bytes, needed_bytes);
