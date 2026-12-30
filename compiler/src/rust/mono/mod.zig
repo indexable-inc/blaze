@@ -682,6 +682,7 @@ pub const Queue = struct {
         // What is not kept leaves the origin of what is, for one who asked without bounds.
         defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
         const saved = self.diagnostics();
+        self.out.constant = .none;
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -696,10 +697,12 @@ pub const Queue = struct {
                 else
                     .{
                         .state = .of(err),
-                        .reason = try self.q.symbol(try @import("refusals.zig").words(
+                        .reason = try self.q.symbol(try blaming(
+                            self.q,
                             self.scratch,
-                            err,
-                            self.out.fault,
+                            def,
+                            self.out.constant,
+                            try @import("refusals.zig").words(self.scratch, err, self.out.fault),
                         )),
                     },
             },
@@ -710,6 +713,18 @@ pub const Queue = struct {
             kept = true;
         }
         return answer;
+    }
+
+    /// `reason`, why `d` has no value, with the name of what failed if that is another item.
+    pub fn blaming(q: *DB.Worker, a: A, d: Def, at: Def, reason: []const u8) A.Error![]const u8 {
+        // One that has no name stands in an item that has.
+        var items_ = [2]Def{ d, at };
+        for (&items_) |*x| {
+            while (x.* != Def.none and q.kind(x.*) == .anon_const) x.* = q.parent(x.*) orelse Def.none;
+        }
+        const asked, const failed = items_;
+        if (failed == Def.none or failed == asked or q.name(failed) == .empty) return reason;
+        return typed_tree.Reason.during(a, reason, q.text(q.name(failed)));
     }
 
     /// Why a constant or static has no value: `at` is the one that failed first.
@@ -1719,8 +1734,8 @@ pub const Queue = struct {
             .faults => |fs| {
                 const f = fs[0];
                 const reason = try f.reason(self.a);
-                // A constant that calls `d` is not wrong itself. `judge.zig` names the constants.
-                const called = self.evaluating.count() != 0 and switch (q.kind(d)) {
+                // A constant that calls `d` is not wrong itself. `blaming` names the constants.
+                const called = self.nested != 0 and switch (q.kind(d)) {
                     .fn_, .assoc_fn => true,
                     else => false,
                 };

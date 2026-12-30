@@ -62,6 +62,18 @@ test "rust.mono a failed associated constant names the dependency and cause" {
     try testing.expect(mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
 }
 
+test "rust.mono a number that no type can hold is told once" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = try report(
+        arena.allocator(),
+        "",
+        "struct K<const N: u8>; type A = K<0x1_0000_0000_0000_0000_0000_0000_0000_0000>;",
+    );
+    try testing.expectEqual(1, found.faults.len);
+    try testing.expectEqualStrings("overflowing integer constant", found.faults[0].reason);
+}
+
 test "rust.mono every constant and static has a value, used or not" {
     const t = testing;
     var arena: heap.ArenaAllocator = .init(t.allocator);
