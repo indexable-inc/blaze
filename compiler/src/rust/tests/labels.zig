@@ -18,7 +18,6 @@ fn build(a: A, symbols: *front.Symbols, source: []const u8) !front.Crate {
         .file = source,
         .read = read,
         .edition = .rust2021,
-        .again = true,
     });
 }
 

@@ -1,4 +1,5 @@
-//! Lexical names are temporary. Only the places that introduce and use them survive.
+//! Lexical names are temporary. Only the places that introduce and use them survive, and the labels of a crate that is
+//! read `again`: an item in a body can be edited without the body around it.
 const std = @import("std");
 const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
@@ -16,6 +17,7 @@ const Res = d.Res;
 const ArrayList = std.ArrayList;
 const meta = std.meta;
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const row = c.row(owner);
@@ -63,21 +65,24 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const outer = c.reader;
     defer c.reader = outer;
     c.reader = .{ .body = &w };
-    w.reach = c.labels.items.len;
+    w.reach = @intCast(c.labels.items.len);
+    // Most crates have no item inside a label, and need not look for one around each definition.
     if (c.label_scopes.count() != 0) {
         var item = owner;
         while (item != c.table.root) : (item = c.column(item, .parent)) {
-            w.innermost = c.label_scopes.get(item) orelse continue;
-            break;
+            if (c.label_scopes.get(item)) |innermost| {
+                w.innermost = innermost;
+                break;
+            }
         }
     }
     try w.visit(row.place.node);
 }
 
-const Space = enum { local, label, lifetime, macro };
+const Space = enum { local, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
 /// A label of a body, and the one around it.
-pub const Label = struct { key: Key, place: Place, around: ?u32 };
+pub const Label = struct { name: ids.Symbol, context: ids.Context, place: Place, around: ?u32 };
 const Entry = struct { key: Key, res: Res, prev: ?usize, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
@@ -132,7 +137,7 @@ pub const Walk = struct {
     /// The innermost label here.
     innermost: ?u32 = null,
     /// How many labels there were when the closure, constant or item here began: no jump leaves it to one of them.
-    reach: usize = 0,
+    reach: u32 = 0,
     /// Directly in the argument of a code parameter.
     in_code: bool = false,
     /// How many constants inside the body are around this place.
@@ -155,11 +160,15 @@ pub const Walk = struct {
     }
 
     fn key(w: *Walk, tok: Token, space: Space) Key {
-        const ctx = w.c.view(w.at.buffer).tokens.context(@backingInt(tok));
+        const ctx = w.contextOf(tok);
         return .{ .name = w.c.symbol(w.at, tok), .context = switch (space) {
             .macro, .lifetime => w.macroContext(ctx),
-            .local, .label => ctx,
+            .local => ctx,
         }, .space = space };
+    }
+
+    fn contextOf(w: *const Walk, tok: Token) ids.Context {
+        return w.c.view(w.at.buffer).tokens.context(@backingInt(tok));
     }
 
     // Mixed-site hygiene resolves nested macro calls at the invocation,
@@ -229,7 +238,7 @@ pub const Walk = struct {
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
             const e = w.stack.pop().?;
-            if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else std.debug.assert(w.heads.remove(e.key));
+            if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else assert(w.heads.remove(e.key));
         }
     }
 
@@ -433,7 +442,7 @@ pub const Walk = struct {
     }
 
     fn promise(w: *Walk, at: Place) !void {
-        std.debug.assert(at.buffer == w.at.buffer);
+        assert(at.buffer == w.at.buffer);
         const x = w.ast().as(.condition, at.node);
         const unnamed_answer = w.ast().tag(x.value) == .expr_closure and
             w.ast().tag(w.ast().as(.expr_closure, x.value).body) == .expr_within;
@@ -700,45 +709,51 @@ pub const Walk = struct {
         }
     }
 
-    fn label(w: *Walk, t: tree.OptToken, introduce: bool) !void {
+    fn label(w: *Walk, t: tree.OptToken) !void {
         const tok = t.unwrap() orelse return;
-        const k = w.key(tok, .label);
-        if (introduce) {
-            const all = &w.c.labels;
-            try all.append(w.c.work, .{
-                .key = k,
-                .place = w.at,
-                .around = w.innermost,
-            });
-            w.innermost = @intCast(all.items.len - 1);
-            return w.set(.{ .label = w.at });
-        }
-        const found = w.labelNamed(k);
+        const all = &w.c.labels;
+        const i: u32 = @intCast(all.items.len);
+        try all.append(w.c.work, .{
+            .name = w.c.symbol(w.at, tok),
+            .context = w.contextOf(tok),
+            .place = w.at,
+            .around = w.innermost,
+        });
+        w.innermost = i;
+        try w.set(.{ .label = w.at });
+    }
+
+    fn jump(w: *Walk, t: tree.OptToken) !void {
+        const tok = t.unwrap() orelse return;
+        const name = w.c.symbol(w.at, tok);
+        const found = w.labelNamed(name, w.contextOf(tok));
+        assert(w.reach <= w.c.labels.items.len);
         if (found) |i| if (i >= w.reach) return w.set(.{ .label = w.c.labels.items[i].place });
         try w.c.issues.append(w.c.a, .{
             .place = w.at,
             .token = tok,
             .code = if (found == null) .unresolved_label else .outer_label,
-            .text = w.c.text(k.name),
+            .text = w.c.text(name),
         });
-        return w.set(.err);
+        try w.set(.err);
     }
 
     /// The label that a jump names, also where it cannot reach it. What a local macro wrote means what it would where
     /// the macro stands.
-    fn labelNamed(w: *const Walk, initial: Key) ?u32 {
-        var k = initial;
+    fn labelNamed(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
+        var context = written;
         var last = w.innermost;
         // Each round goes to an earlier context, so this ends.
         while (true) {
             while (last) |i| {
                 const x = w.c.labels.items[i];
-                if (meta.eql(x.key, k)) return i;
+                if (x.name == name and x.context == context) return i;
+                if (x.around) |around| assert(around < i);
                 last = x.around;
             }
-            const site = collect.localSite(w.c, k.context) orelse return null;
+            const site = collect.localSite(w.c, context) orelse return null;
             last = w.c.label_scopes.get(w.c.column(site.def, .parent)) orelse return null;
-            k.context = site.written;
+            context = site.written;
         }
     }
 
@@ -900,13 +915,9 @@ pub const Walk = struct {
         if (n == .none) return;
         const outer = w.enclosing;
         defer w.enclosing = outer;
-        w.enclosing = try w.nested(n, .anon_const);
-        w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
-        w.constants += 1;
-        defer w.constants -= 1;
-        const reach = w.reach;
-        defer w.reach = reach;
-        w.reach = w.c.labels.items.len;
+        const saved = .{ w.constants, w.reach, w.in_code };
+        defer w.constants, w.reach, w.in_code = saved;
+        try w.enterConstant(n, context);
         try w.visit(n);
     }
 
@@ -959,15 +970,24 @@ pub const Walk = struct {
         w.enclosing = try w.nested(arg, .closure);
         const saved = .{ w.reach, w.in_code };
         defer w.reach, w.in_code = saved;
-        w.closed();
+        w.enterBody();
         w.in_code = true;
         try w.visit(arg);
     }
 
-    /// What follows is the body of a function of its own, until `walk` or the caller puts these back.
-    fn closed(w: *Walk) void {
-        w.reach = w.c.labels.items.len;
+    /// Starts a body that no jump leaves. `walk` or the caller restores `reach` and `in_code`.
+    fn enterBody(w: *Walk) void {
+        w.reach = @intCast(w.c.labels.items.len);
         w.in_code = false;
+    }
+
+    /// As `enterBody`. `walk` or the caller restores `enclosing` and `constants` too.
+    fn enterConstant(w: *Walk, n: Index, context: d.ConstContext) !void {
+        const def = try w.nested(n, .anon_const);
+        w.c.rows.items(.const_context)[def.index] = context;
+        w.enclosing = def;
+        w.constants += 1;
+        w.enterBody();
     }
 
     fn visit(w: *Walk, n: Index) anyerror!void {
@@ -1053,14 +1073,11 @@ pub const Walk = struct {
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
                 .const_ => if (outer == null or !meta.eql(walker.c.column(outer.?, .place), walker.at)) {
-                    walker.enclosing = try walker.nested(node_index, .anon_const);
-                    walker.c.rows.items(.const_context)[walker.enclosing.?.index] = .inline_body;
-                    walker.constants += 1;
-                    walker.reach = walker.c.labels.items.len;
+                    try walker.enterConstant(node_index, .inline_body);
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
                     walker.enclosing = try walker.nested(node_index, .closure);
-                    walker.closed();
+                    walker.enterBody();
                 },
             },
             else => {},
@@ -1287,7 +1304,7 @@ pub const Walk = struct {
             inline .ty_impl, .ty_dyn => |p| try walker.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer walker.restore(checkpoint);
-                walker.closed();
+                walker.enterBody();
                 try walker.binder(p.binder);
                 try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {
@@ -1361,7 +1378,7 @@ pub const Walk = struct {
             },
             .block => |p| {
                 defer walker.restore(checkpoint);
-                try walker.label(p.label, true);
+                try walker.label(p.label);
                 const owner = walker.owner;
                 defer walker.owner = owner;
                 if (walker.enclosing == null) walker.enclosing = owner;
@@ -1395,7 +1412,7 @@ pub const Walk = struct {
             .expr_before => |p| {
                 // A closure in it belongs to the function and not to a closure of the condition.
                 walker.enclosing = null;
-                walker.closed();
+                walker.enterBody();
                 walker.later = .{ .start = walker.promised, .end = walker.stack.items.len };
                 defer walker.later = null;
                 try walker.visit(p.value);
@@ -1494,16 +1511,16 @@ pub const Walk = struct {
                         null;
                     try walker.visit(if (domain) |r| r.args else p.iter);
                 }
-                try walker.label(p.label, true);
+                try walker.label(p.label);
                 if (tag == .expr_while) try walker.condition(p.cond);
                 if (tag == .expr_for) try walker.whole(p.pat);
                 try walker.visit(p.body);
             },
             .expr_break => |p| {
-                try walker.label(p.label, false);
+                try walker.jump(p.label);
                 try walker.visit(p.value);
             },
-            .expr_continue => |p| try walker.label(p.label, false),
+            .expr_continue => |p| try walker.jump(p.label),
             .expr_repeat => |p| {
                 try walker.visit(p.value);
                 try walker.constant(p.len, .repeat_count);
@@ -1874,6 +1891,19 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
         .{ .source = run ++ "fn f() { loop { run(break); } }", .fault = .syntax },
         .{ .source = run ++ "fn f(v: bool) { run(v?); }", .fault = .syntax },
         .{ .source = run ++ "fn f() { run((|| return true)()); }" },
+        .{ .source = run ++ "fn f() { 'a: loop { run((|| loop { break true })()); break 'a; } }" },
+        .{ .source = run ++ "fn f() { 'a: loop { run(true && const { loop { break true } }); break 'a; } }" },
+        .{ .source = run ++ "fn f() { 'a: loop { run(run(true) && loop { break 'a }); } }", .fault = .syntax },
+        .{
+            .source = run ++ "fn f() { 'a: loop { run((|| break 'a)()); } }",
+            .fault = .outer_label,
+            .missing = "'a",
+        },
+        .{
+            .source = run ++ "fn f() { 'a: loop { run(true && const { loop { break 'a } }); } }",
+            .fault = .outer_label,
+            .missing = "'a",
+        },
         .{
             .source = "type S(u8) fn f(x: S) { if x is S(n) && n > 0 && n < 9 { n; } while x is S(m) && m > 0 { m; } match x { _ if x is S(k) && k > 0 => k, _ => 0 }; }",
         },

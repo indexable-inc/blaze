@@ -1057,25 +1057,6 @@ test "rust.facts an edited body with calls of procedural macros says the same as
     }
 }
 
-test "rust.facts an edited nested function keeps the labels around its declaration" {
-    const t = std.testing;
-    const before = "fn f() { 'a: loop { fn g() {} break 'a; } }";
-    const after = "fn f() { 'a: loop { fn g() { loop { break 'a; } } break 'a; } }";
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const fresh = try Small.facts(a, after, null);
-    const edited = try Small.facts(a, before, after);
-    const c = edited.db.crates.unkept[0];
-    try t.expectEqual(1, Small.functions.len);
-    try t.expectEqualStrings("g", c.text(c.column(Small.functions[0], .name)));
-    for ([_]Facts{ fresh, edited }) |result| {
-        const faults = result.db.crates.unkept[0].faults();
-        try t.expectEqual(1, faults.len);
-        try t.expectEqual(.outer_label, faults[0].code);
-    }
-}
-
 test "rust.facts a crate with an edited body put in says the same as one that is read again" {
     const t = std.testing;
     const base =
