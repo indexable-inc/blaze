@@ -1158,17 +1158,16 @@ fn divided(s: anytype, p: hir.Pat) bool {
 /// The bits of a literal as it is written, of which only the low ones count, as many as its type has. Null for a named
 /// constant and for a float.
 fn literal(s: anytype, e: hir.Expr) !?u128 {
+    if (hir.integerBits(s.h.exprs, e)) |bits| return bits;
     const node = s.h.exprs[@backingInt(e)];
     if (node == .unary and node.unary.op == .neg) {
         const v = s.h.exprs[@backingInt(node.unary.value)];
-        if (v == .lit and v.lit == .float) return null;
-        if (v != .lit or v.lit != .int) return error.GapPatternExpression;
-        return 0 -% v.lit.int.value;
+        return if (v == .lit and v.lit == .float) null else error.GapPatternExpression;
     }
     if (node == .path) return null;
     if (node != .lit) return error.GapPatternExpression;
     return switch (node.lit) {
-        .int => |v| v.value,
+        .int => unreachable,
         .byte => |v| v,
         .char => |v| v,
         .bool => |v| @intFromBool(v),

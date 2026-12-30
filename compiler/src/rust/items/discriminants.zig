@@ -24,15 +24,17 @@ pub fn check(q: anytype, d: Def, adt: *const query.Adt) Error!void {
             return constants.value(w.q, term, w.q.types) catch |err| return propagate(w.q, v.def, err);
         }
     };
-    return count(q, d, adt, Written{ .q = q, .int = tag(adt) });
+    return checkValues(q, d, adt, Written{ .q = q, .int = tag(adt) });
 }
 
 fn tag(adt: *const query.Adt) ty.Prim {
     return adt.repr.int orelse .isize;
 }
 
-/// `source.value` gives the number that a variant is written with, or null to leave the enum to a later check.
-pub fn count(q: anytype, d: Def, adt: *const query.Adt, source: anytype) Error!void {
+/// Refuses a variant after the last number of the type (E0370) and two of one number (E0081).
+/// `source.value(v: Adt.Variant) Error!?ty.Const` gives the number that a variant is written with, or null to leave the
+/// enum to a later check.
+pub fn checkValues(q: anytype, d: Def, adt: *const query.Adt, source: anytype) Error!void {
     const declared = for (adt.variants) |v| {
         if (v.discriminant == .explicit) break true;
     } else false;

@@ -1,14 +1,11 @@
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const g = @import("../graph.zig");
-const layout = @import("../../layout/mod.zig");
 
 fn signedMin(ts: ty.Types, t: ty.Ty) ?u128 {
-    const p = ts.get(t).prim;
-    return switch (p) {
-        .i8, .i16, .i32, .i64, .i128, .isize => @as(u128, 1) << @intCast(layout.primitive(p, ts.word()).size * 8 - 1),
-        .u8, .u16, .u32, .u64, .u128, .usize, .f16, .f32, .f64, .f128, .never, .str, .bool, .char => null,
-    };
+    const k = numbers.integer(ts, t) orelse return null;
+    return if (k.signed) numbers.lowBits(ts, t, numbers.bitsFrom(k.range().lo)) else null;
 }
 
 fn compare(s: anytype, o: hir.Origin, value: g.Operand, t: ty.Ty, bits: u128) anyerror!g.Operand {

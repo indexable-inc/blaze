@@ -13,6 +13,7 @@ const g = @import("../graph.zig");
 const Order = @import("../order.zig").Order;
 const Work = @import("../order.zig").Work;
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const types = @import("../../types/mod.zig");
 const paths = @import("../paths.zig");
 const Origin = @import("../../body/hir.zig").Origin;
@@ -671,7 +672,7 @@ fn Pass(comptime Q: type) type {
                 try s.ask(found.node);
             }
             for (&s.values, 0..) |*op, i| {
-                const v = try s.ts.make(.{ .ct_int = .{ .ty = .bool, .w0 = @intCast(i), .w1 = 0, .w2 = 0, .w3 = 0 } });
+                const v = try numbers.integerTerm(s.ts, .bool, i);
                 op.* = .{ .constant = .{ .ty = .bool, .value = .{ .term = v } } };
             }
         }

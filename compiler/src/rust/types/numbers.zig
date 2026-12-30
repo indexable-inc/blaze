@@ -1,4 +1,4 @@
-//! The types of integers, by the numbers they hold.
+//! The types of integers, by the numbers they hold, and the terms that constants of them are.
 const std = @import("std");
 const ty = @import("ty.zig");
 const assert = std.debug.assert;
@@ -33,11 +33,18 @@ pub const Integer = struct {
     }
 };
 
+/// Null for a type that is not one of integers. A pattern type is not one itself, but `ts.bare` of it can be.
 pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
-    const k = ts.get(t);
-    if (k == .arbitrary_int) return .{ .bits = k.arbitrary_int.value.bits, .signed = k.arbitrary_int.value.signed };
-    if (k != .prim) return null;
-    return switch (ts.fixed(k.prim)) {
+    return switch (ts.get(t)) {
+        .arbitrary_int => |x| .{ .bits = x.value.bits, .signed = x.value.signed },
+        .prim => |p| ofPrim(p, ts.word()),
+        else => null,
+    };
+}
+
+/// `word`: the bytes of a pointer.
+pub fn ofPrim(p: ty.Prim, word: u8) ?Integer {
+    return switch (p.fixed(word)) {
         .u8 => .{ .bits = 8, .signed = false },
         .u16 => .{ .bits = 16, .signed = false },
         .u32 => .{ .bits = 32, .signed = false },
@@ -55,6 +62,11 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
 
 const Constant = @FieldType(ty.Kind, "ct_int");
 
+/// A number in 128 bits, one below zero as two's complement.
+pub fn bitsFrom(n: i130) u128 {
+    return @truncate(@as(u130, @bitCast(n)));
+}
+
 pub fn bitsOf(n: Constant) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
 }
@@ -62,7 +74,7 @@ pub fn bitsOf(n: Constant) u128 {
 /// The one term of a number. For an integer type only the low bits of `given` count, as many as the type has, and its
 /// sign fills all bits above them.
 pub fn integerTerm(ts: ty.Types, t: ty.Ty, given: u128) !ty.Const {
-    const bits: u128 = @truncate(@as(u130, @bitCast(numberOf(ts, t, given))));
+    const bits = bitsFrom(numberOf(ts, t, given));
     return ts.make(.{ .ct_int = .{
         .ty = t,
         .w0 = @truncate(bits),
@@ -86,8 +98,7 @@ pub fn lowBits(ts: ty.Types, t: ty.Ty, bits: u128) u128 {
 /// The number that a constant is.
 pub fn value(ts: ty.Types, n: Constant) i130 {
     const found = numberOf(ts, n.ty, bitsOf(n));
-    // Two terms of one number would be two types where they are arguments, so each comes from `integerTerm` or is
-    // small.
-    assert(@as(u128, @truncate(@as(u130, @bitCast(found)))) == bitsOf(n));
+    // Two terms of one number would be two types where they are arguments, so each comes from `integerTerm`.
+    assert(bitsFrom(found) == bitsOf(n));
     return found;
 }

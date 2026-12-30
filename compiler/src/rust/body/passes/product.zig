@@ -191,7 +191,7 @@ pub const Product = struct {
         if (depth > nesting.limit) return error.PatternDepth;
         if (z.ts.tag(v) == .ct_int) {
             // As a literal of such a type, it covers nothing that can be listed.
-            if (!patterns.listed(z.ts, z.ts.field(v, .ct_int, .ty))) return z.code.append(z.a, .no);
+            if (!patterns.listable(z.ts, z.ts.field(v, .ct_int, .ty))) return z.code.append(z.a, .no);
             const n = patterns.position(z.ts, v);
             const all = try domain(z.ts, z.b, q, z.ts.field(v, .ct_int, .ty));
             return z.testField(col, all.span, .{ .lo = n, .end = n + 1 });

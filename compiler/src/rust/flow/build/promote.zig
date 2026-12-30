@@ -458,11 +458,11 @@ fn Search(comptime S: type) type {
 
         fn arithmetic(w: *W, b: @FieldType(hir.Node, "binary"), depth: usize) anyerror!bool {
             const ts = w.solver.ts;
-            const k = ts.get(adjust.resultType(w.t, b.lhs));
+            const t = adjust.resultType(w.t, b.lhs);
             // Comparing addresses is no work for a constant.
-            if (k != .prim or b.op == .and_ or b.op == .or_) return false;
+            if (ts.tag(t) != .prim or b.op == .and_ or b.op == .or_) return false;
             if (!try w.adjusted(b.lhs, depth) or !try w.adjusted(b.rhs, depth)) return false;
-            const int = numbers.integer(ts, .prim(k.prim)) orelse return true;
+            const int = numbers.integer(ts, t) orelse return true;
             switch (b.op) {
                 .div, .rem => {
                     const by = try w.known(b.rhs) orelse return false;
@@ -483,15 +483,8 @@ fn Search(comptime S: type) type {
             const ts = w.solver.ts;
             const i = @backingInt(e);
             const node = w.h.exprs[i];
-            if (node == .lit) {
-                return if (node.lit == .int) numbers.numberOf(ts, w.t.expr_ty[i], node.lit.int.value) else null;
-            }
-            if (node == .unary and node.unary.op == .neg and w.t.resolution[i] == .builtin) {
-                const inner = w.h.exprs[@backingInt(node.unary.value)];
-                return if (inner == .lit and inner.lit == .int)
-                    numbers.numberOf(ts, w.t.expr_ty[i], 0 -% inner.lit.int.value)
-                else
-                    null;
+            if (node == .lit or w.t.resolution[i] == .builtin) {
+                return numbers.numberOf(ts, w.t.expr_ty[i], hir.integerBits(w.h.exprs, e) orelse return null);
             }
             if (node != .path or
                 w.t.resolution[i] != .item or

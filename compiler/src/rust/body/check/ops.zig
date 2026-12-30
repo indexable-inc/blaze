@@ -2,6 +2,7 @@
 const literals = @import("literal.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const h = @import("../hir.zig");
@@ -445,7 +446,7 @@ fn element(hint: ?ty.Kind) ?T {
 }
 
 fn arrayLength(ts: ty.Types, n: u32) !T {
-    return ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    return numbers.integerTerm(ts, .usize, n);
 }
 
 fn array(ts: ty.Types, elem: T, n: u32) !T {

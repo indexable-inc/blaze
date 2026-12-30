@@ -896,11 +896,7 @@ pub const Rewrite = struct {
     }
 
     fn isInteger(ts: ty.Types, t: T) bool {
-        if (ts.tag(t) != .prim) return false;
-        return switch (ts.get(t).prim) {
-            .u8, .u16, .u32, .u64, .u128, .usize, .i8, .i16, .i32, .i64, .i128, .isize => true,
-            .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => false,
-        };
+        return ts.tag(t) == .prim and numbers.integer(ts, t) != null;
     }
 
     fn metadata(r: *Rewrite, queue: anytype, t: T) !?@FieldType(layouts.Layout, "metadata") {

@@ -33,14 +33,8 @@ pub fn size(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     }
 }
 
-pub fn signed(ts: ty.Types, t: ty.Term) !bool {
-    const k = ts.get(t);
-    if (k == .arbitrary_int) return k.arbitrary_int.value.signed;
-    if (k != .prim) return false;
-    return switch (k.prim) {
-        .i8, .i16, .i32, .i64, .i128, .isize => true,
-        .bool, .char, .str, .never, .u8, .u16, .u32, .u64, .u128, .usize, .f16, .f32, .f64, .f128 => false,
-    };
+pub fn signed(ts: ty.Types, t: ty.Term) bool {
+    return if (numbers.integer(ts, t)) |k| k.signed else false;
 }
 
 const Kind = enum(u32) {

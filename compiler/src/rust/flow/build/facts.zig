@@ -4,6 +4,7 @@ const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const typed = @import("../../body/typed.zig");
 const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
@@ -382,10 +383,7 @@ pub const Facts = struct {
             const text = solver.q.text(node.lit.byte_str);
             const bytes = try solver.table.a.alloc(ty.Arg, text.len);
             for (text, bytes) |c, *arg| {
-                arg.* = .of(
-                    .const_,
-                    try ts.make(.{ .ct_int = .{ .ty = .prim(.u8), .w0 = c, .w1 = 0, .w2 = 0, .w3 = 0 } }),
-                );
+                arg.* = .of(.const_, try numbers.integerTerm(ts, .prim(.u8), c));
             }
             const all = try ts.make(.{ .ct_tree = .{ .ty = ts.get(p).ref.ty, .fields = try ts.list(bytes) } });
             break :blk try ts.make(.{ .ct_tree = .{ .ty = p, .fields = try ts.list(&.{.of(.const_, all)}) } });
