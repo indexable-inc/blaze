@@ -61,6 +61,7 @@ const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
 const virtual = @import("../code/virtual.zig");
+const meta = std.meta;
 /// How many constants, or types with constants in them, may wait for each other: rustc has no limit of its own here.
 /// One takes the stack of eight steps of another stage at most.
 const constants_deep = @import("../nesting.zig").limit / 8;
@@ -238,6 +239,25 @@ pub const Product = struct {
     at: Def = Def.none,
     constant: Def = Def.none,
     bytes: u64 = 0,
+
+    /// What a failure leaves for whoever tells it. Each is explained above.
+    pub const Said = struct {
+        fault: ?S = null,
+        body: Def = Def.none,
+        flow_site: ?code.constants.Site = null,
+        step: ?Step = null,
+        constant: Def = Def.none,
+    };
+
+    /// Puts `next` in place of what was said, and returns that.
+    pub fn say(out: *Product, next: Said) Said {
+        var before: Said = undefined;
+        inline for (comptime meta.fieldNames(Said)) |name| {
+            @field(before, name) = @field(out, name);
+            @field(out, name) = @field(next, name);
+        }
+        return before;
+    }
 };
 
 /// A program has a million of these.
@@ -641,38 +661,16 @@ pub const Queue = struct {
         return queue;
     }
 
-    const Diagnostics = struct {
-        fault: ?S,
-        body: Def,
-        site: ?code.constants.Site,
-        step: ?Step,
-        at: Def,
-        mark: DB.Worker.Mark,
-    };
+    const Diagnostics = struct { said: Product.Said, mark: DB.Worker.Mark };
 
     /// What was said so far, for `restore`. What fails from here on starts with nothing said.
     fn setAside(self: *Queue) Diagnostics {
-        defer {
-            self.out.fault, self.out.flow_site, self.out.step = .{ null, null, null };
-            self.out.body, self.out.constant = .{ .none, .none };
-        }
-        return .{
-            .fault = self.out.fault,
-            .body = self.out.body,
-            .site = self.out.flow_site,
-            .step = self.out.step,
-            .at = self.out.constant,
-            .mark = self.q.mark(),
-        };
+        return .{ .said = self.out.say(.{}), .mark = self.q.mark() };
     }
 
     fn restore(self: *Queue, saved: Diagnostics) void {
         self.q.forget(saved.mark);
-        self.out.fault = saved.fault;
-        self.out.body = saved.body;
-        self.out.flow_site = saved.site;
-        self.out.step = saved.step;
-        self.out.constant = saved.at;
+        _ = self.out.say(saved.said);
         if (self.evaluating.count() == 0) {
             if (self.arena) |arena| {
                 _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
@@ -708,11 +706,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{
-                .fault = fault: {
-                    break :fault try self.failure(err).told(self.q, self.scratch, def);
-                },
-            },
+            else => .{ .fault = try self.failure(err).told(self.q, self.scratch, def) },
         };
         self.restore(saved);
         if (answer != .cycle and (bounds == null or answer == .value)) {
@@ -1963,14 +1957,14 @@ pub const Queue = struct {
         }
         var out = v;
         switch (@typeInfo(V)) {
-            .@"struct" => inline for (comptime std.meta.fieldNames(V)) |field| {
+            .@"struct" => inline for (comptime meta.fieldNames(V)) |field| {
                 @field(out, field) = try self.visit(@field(v, field), args);
             },
             .@"union" => switch (v) {
                 inline else => |payload, tag| out = @unionInit(V, @tagName(tag), try self.visit(payload, args)),
             },
             .pointer => {
-                const copy = try self.scratch.alloc(std.meta.Elem(V), v.len);
+                const copy = try self.scratch.alloc(meta.Elem(V), v.len);
                 for (v, copy) |x, *dest| dest.* = try self.visit(x, args);
                 return copy;
             },
@@ -2263,11 +2257,13 @@ pub const Queue = struct {
         switch (known.result) {
             .private => unreachable,
             .failed => |f| {
-                self.out.fault = f.text;
-                self.out.flow_site = f.flow_site;
-                self.out.step = f.step;
+                _ = self.out.say(.{
+                    .fault = f.text,
+                    .flow_site = f.flow_site,
+                    .step = f.step,
+                    .constant = f.constant,
+                });
                 self.out.member = f.member;
-                self.out.constant = f.constant;
                 if (f.fault) |fault| try self.q.note(fault);
                 return f.err;
             },
@@ -2636,7 +2632,7 @@ pub const Queue = struct {
                 self.out.step = null;
                 const prepared = self.prepare(i);
                 // One that is lowered next on this thread takes one reading, after that.
-                prices[count] = if (ready.len == 1 and self.workOf(i).linked == null and !std.meta.isError(prepared))
+                prices[count] = if (ready.len == 1 and self.workOf(i).linked == null and !meta.isError(prepared))
                     0
                 else
                     meter.lap();
@@ -2916,37 +2912,30 @@ pub const Coverage = struct {
 
     pub fn failed(c: *Coverage, q: *Queue, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        defer q.out.flow_site = null;
+        var said = q.out.say(.{});
         if (err == error.GapVendorIntrinsic or err == error.GapScalableVector) {
             // One cause, whatever the intrinsic or the vector.
-            q.out.fault = null;
+            said.fault = null;
             if (d.owner() == c.root) {
                 c.offered += 1;
-                q.out.step = null;
                 return;
             }
         }
         if (err == error.ConstantPanics and c.inlined) {
             c.panicking += 1;
-            q.out.fault = null;
-            q.out.step = null;
-            q.out.constant = Def.none;
             return;
         }
         const why = q.q.behind(err);
-        const reason = q.out.fault orelse if (why) |f| q.q.text(f.reason) else @errorName(err);
-        const step = q.out.step orelse if (err == error.Reported or err == error.Cycle) Step.items else .code;
+        const reason = said.fault orelse if (why) |f| q.q.text(f.reason) else @errorName(err);
+        const step = said.step orelse if (err == error.Reported or err == error.Cycle) Step.items else .code;
         try c.failures.append(q.a, .{
             .def = d,
-            .flow_site = if (err == error.FlowFault or err == error.GapFlow) q.out.flow_site else null,
+            .flow_site = if (err == error.FlowFault or err == error.GapFlow) said.flow_site else null,
             .step = step,
-            .state = if (q.out.fault != null) .of(err) else if (why) |f| f.state else .of(err),
+            .state = if (said.fault != null) .of(err) else if (why) |f| f.state else .of(err),
             .reason = reason,
             .why = why,
         });
-        q.out.fault = null;
-        q.out.step = null;
-        q.out.constant = Def.none;
     }
 };
 

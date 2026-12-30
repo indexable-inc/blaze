@@ -27,6 +27,7 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const mem = std.mem;
 const testing = std.testing;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 
 /// rustc gives this error no number: "lifetime may not live long enough".
 pub const lifetime = 1;
@@ -149,7 +150,7 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
-    /// Of an item and a cut: the definition that `at` is about, and the one whose fault this one comes from.
+    /// Of an item and a cut: the definition that `at` is about, and `from` as in `types/cache.Fault`.
     def: Def = Def.none,
     from: Def = Def.none,
     related: ?Site = null,
@@ -983,47 +984,41 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
     return fixes;
 }
 
-fn toldKey(a: A, crate: u32, place: defs.Place, reason: S) A.Error!S {
-    return fmt.allocPrint(a, "{d} {d} {d} {s}", .{ crate, place.buffer, place.node, reason });
-}
-
 /// Which definitions have a fault that the report shows. A constant that has no value because of one that stands in it
 /// says nothing new, and neither does an item about a fault that its body shows.
 const Repeats = struct {
     q: *Database.Worker,
-    in_body: std.AutoHashMapUnmanaged(Def, void) = .empty,
-    /// Those of `in_body` too.
-    known: std.AutoHashMapUnmanaged(Def, void) = .empty,
+    in_body: AutoHashMapUnmanaged(Def, void) = .empty,
+    /// Those with a fault at the item.
+    at_item: AutoHashMapUnmanaged(Def, void) = .empty,
+    /// Those that are cut because of one of the others. The report shows that one. If it stands around the cut, it can
+    /// come from the cut and has to stay, so such a cut is not here.
+    cut: AutoHashMapUnmanaged(Def, void) = .empty,
 
     /// All lanes are done.
     fn init(a: A, lanes: []Lane) A.Error!Repeats {
         var r: Repeats = .{ .q = &lanes[0].q };
         for (lanes) |*lane| {
-            for (lane.in_body.items) |d| {
-                try r.in_body.put(a, d, {});
-                try r.known.put(a, d, {});
-            }
-            for (lane.faults.items) |f| if (f.cause == .item) try r.known.put(a, f.def, {});
+            for (lane.in_body.items) |d| try r.in_body.put(a, d, {});
+            for (lane.faults.items) |f| if (f.cause == .item) try r.at_item.put(a, f.def, {});
         }
-        // Of a cut the report shows the cause. If that stands around it, it can come from the cut and has to stay.
         for (lanes) |*lane| {
             for (lane.faults.items) |f| {
-                if (f.cause == .cut and
-                    r.known.contains(f.from) and
-                    f.from != f.def and
-                    !encloses(r.q, f.from, f.def))
-                {
-                    try r.known.put(a, f.def, {});
-                }
+                if (f.cause != .cut or !r.shows(f.from) or f.from == f.def or encloses(r.q, f.from, f.def)) continue;
+                try r.cut.put(a, f.def, {});
             }
         }
         return r;
     }
 
+    fn shows(r: Repeats, d: Def) bool {
+        return r.in_body.contains(d) or r.at_item.contains(d);
+    }
+
     fn told(r: Repeats, f: Fault) bool {
         if (f.from == Def.none) return false;
         if (f.from == f.def) return r.in_body.contains(f.def);
-        return r.known.contains(f.from) and encloses(r.q, f.def, f.from);
+        return (r.shows(f.from) or r.cut.contains(f.from)) and encloses(r.q, f.def, f.from);
     }
 };
 
@@ -1341,14 +1336,11 @@ fn either(
             past.?.lanes = all_reads;
         }
     }
-    // A body that two lanes read gives its reason to both.
-    var told: std.StringHashMapUnmanaged(void) = .empty;
-    for (lanes) |*lane| {
-        try lane.queries();
-    }
+    for (lanes) |*lane| try lane.queries();
     const repeats: Repeats = try .init(a, lanes);
+    var told: std.StringHashMapUnmanaged(void) = .empty;
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
-    var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
+    var spots: AutoHashMapUnmanaged(Spot, void) = .empty;
     var cuts: ArrayList(Fault) = .empty;
     const unsettled = try a.alloc(bool, db.offsets.len);
     @memset(unsettled, false);
@@ -1361,7 +1353,13 @@ fn either(
             const site = problem.at.?;
             if (problem.cause == .item) {
                 if (repeats.told(problem)) continue;
-                const key = try toldKey(a, @backingInt(site.crate.options.id), site.place, problem.reason);
+                // A body that two lanes read gives its reason to both.
+                const key = try fmt.allocPrint(a, "{d} {d} {d} {s}", .{
+                    site.crate.options.id,
+                    site.place.buffer,
+                    site.place.node,
+                    problem.reason,
+                });
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
             if (problem.watched) {
@@ -1383,8 +1381,8 @@ fn either(
                 {},
             );
             var fault = problem;
-            const from = states[@backingInt(problem.at.?.crate.options.id)];
-            fault.certain = problem.state == .wrong and from.root and from.whole and switch (problem.cause) {
+            const crate = states[@backingInt(site.crate.options.id)];
+            fault.certain = problem.state == .wrong and crate.root and crate.whole and switch (problem.cause) {
                 .names, .typed, .flow => true,
                 // Without a number it can be a rule of our own that broke.
                 .item => problem.codes.len != 0,

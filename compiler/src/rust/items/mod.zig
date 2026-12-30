@@ -72,7 +72,7 @@ pub fn Database(comptime Names: type) type {
         /// The layer between `base` and this program, if one has no database: see `mono/record.zig`.
         common: ?*anyopaque = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
-        told: IdMap(Told, void) = .empty,
+        told: IdMap(cache.Fault.Key, void) = .empty,
         /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the
         /// library's.
         replays: bool = false,
@@ -183,7 +183,6 @@ pub fn Database(comptime Names: type) type {
                 if (self.store) |x| w.point(at + @offsetOf(Instances, "store"), try w.above.instances(w, x));
             }
         };
-        const Told = struct { def: u64, state: State, reason: ids.Symbol, from: u64 };
 
         /// `counts` are how many places each crate has.
         pub fn init(
@@ -466,13 +465,7 @@ pub fn Database(comptime Names: type) type {
                 q.db.lock.lock();
                 defer q.db.lock.unlock();
                 for (list) |f| {
-                    const key: Told = .{
-                        .def = f.def.raw(),
-                        .state = f.state,
-                        .reason = f.reason,
-                        .from = f.from.raw(),
-                    };
-                    if (!(try q.db.told.getOrPut(q.db.a, key)).found_existing) try q.faults.append(q.a, f);
+                    if (!(try q.db.told.getOrPut(q.db.a, f.key())).found_existing) try q.faults.append(q.a, f);
                 }
             }
 
