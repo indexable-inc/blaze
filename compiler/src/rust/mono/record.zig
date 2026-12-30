@@ -640,6 +640,7 @@ pub const Lane = struct {
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
         l.out.fault = null;
+        l.out.body = ids.Def.none;
         l.out.flow_site = null;
         l.out.step = null;
         l.out.member = "";

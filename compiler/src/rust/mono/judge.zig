@@ -50,8 +50,7 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     {
         return;
     }
-    const told = try failure.told(q, q.a, d);
-    return q.report(d, told.state, told.text);
+    return q.repeat(d, try failure.told(q, q.a, d));
 }
 
 fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {

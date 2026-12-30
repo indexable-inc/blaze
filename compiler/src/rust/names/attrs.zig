@@ -207,11 +207,7 @@ fn eq(a: Str, b: Str) bool {
 
 /// The path of an attribute, if that is one word.
 pub fn wordOf(c: *const Crate, at: Place) ?ids.Symbol {
-    const t = c.ast(at.buffer);
-    if (t.tag(at.node) != .attr) return null;
-    const path = t.as(.path, t.as(.attr, at.node).path);
-    if (path.global == .yes or path.segments.len != 1) return null;
-    return c.symbol(at, t.token(t.list(path.segments)[0]));
+    return c.symbol(at, c.ast(at.buffer).attributeWord(at.node) orelse return null);
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {

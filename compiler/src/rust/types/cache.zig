@@ -90,9 +90,16 @@ pub const Fault = struct {
     def: Def,
     state: @import("../state.zig").State,
     reason: Symbol,
+    /// The definition whose fault this one repeats: another, or `def` for a fault in its body.
+    from: Def = Def.none,
     path: []const Step = &.{},
     node: @import("../syntax/tree.zig").Index = .none,
     other_impl: Def = Def.none,
+
+    /// Whether both say the same of one definition.
+    pub fn same(x: Fault, y: Fault) bool {
+        return x.def == y.def and x.state == y.state and x.reason == y.reason and x.from == y.from;
+    }
 };
 
 const State = atomic.Value(u32);

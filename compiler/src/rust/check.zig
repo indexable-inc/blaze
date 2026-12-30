@@ -12,7 +12,6 @@ const ty = @import("types/ty.zig");
 const Def = @import("ids.zig").Def;
 const State = @import("state.zig").State;
 const Refusal = @import("state.zig").Refusal;
-const Failure = @import("mono/refusals.zig").Failure;
 const FlowCode = @import("flow/fault.zig").Code;
 const Database = @import("session.zig").Database;
 const reuse = @import("reuse.zig");
@@ -150,6 +149,9 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
+    /// Of an item and a cut: the definition that `at` is about, and the one whose fault this one comes from.
+    def: Def = Def.none,
+    from: Def = Def.none,
     related: ?Site = null,
     implied_by: ?Site = null,
     within: ?Within = null,
@@ -337,7 +339,7 @@ fn counted(q: *Database.Worker, d: Def) !void {
 pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable, counted };
 
 pub const hasBody = @import("names/bodies.zig").hasBody;
-const around = @import("names/bodies.zig").around;
+const encloses = @import("names/bodies.zig").encloses;
 
 /// A crate to check. It is not `whole` when a build script's output is missing for it, and `why` can say more.
 /// `known` when an earlier check of the same crate on the same crates was `Report.clean`.
@@ -355,8 +357,8 @@ const Lane = struct {
     tables: std.heap.ArenaAllocator,
     depth: Depth,
     faults: ArrayList(Fault) = .empty,
-    /// Definitions whose reason stands in `faults` at a better place. Who asks for one leaves the reason at it too.
-    told_elsewhere: ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
+    /// Definitions with a fault in their body.
+    in_body: ArrayList(Def) = .empty,
     checked: usize = 0,
     watched: usize = 0,
     typed_ns: u64 = 0,
@@ -380,13 +382,13 @@ const Lane = struct {
         // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
         // drops this where the reason stands at the same place.
         if (err == error.Reported or err == error.Cycle) {
-            // The reason is told elsewhere, and a constant around `d` that reads it has that reason too.
-            if (l.q.why) |f| try l.toldAround(d, l.q.text(f.reason));
             return l.faults.append(l.keep, .{
                 .cause = .cut,
                 .state = .gap,
                 .reason = "uses a refused item",
                 .at = at,
+                .def = d,
+                .from = if (l.q.behind(err)) |f| f.def else Def.none,
             });
         }
         try l.faults.append(l.keep, .{
@@ -406,7 +408,6 @@ const Lane = struct {
             const other = f.other_impl;
             const reason = l.q.text(f.reason);
             const within: ?Within = .read(reason);
-            try l.toldAround(f.def, reason);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
@@ -414,6 +415,8 @@ const Lane = struct {
                 .reason = reason,
                 .within = within,
                 .at = .{ .crate = c, .place = place },
+                .def = f.def,
+                .from = f.from,
                 .related = if (other == Def.none) null else .{
                     .crate = l.q.db.crates.forReport(other.crate),
                     .place = l.q.db.crates.forReport(other.crate).column(other, .place),
@@ -573,51 +576,6 @@ const Lane = struct {
         }
     }
 
-    /// The body of `d` has a fault of its own, so an item that needs it does not tell the same of it.
-    fn toldInBody(l: *Lane, d: Def, reason: S) !void {
-        try l.toldAt(d, reason);
-        try l.toldAround(d, reason);
-    }
-
-    /// `d` is told with `reason`. Each constant that it stands in has no value because of that, and does not tell it
-    /// again: in the same words, or if `d` stands in something with a name, with that name behind them.
-    fn toldAround(l: *Lane, d: Def, reason: S) !void {
-        const q = &l.q;
-        var at = d;
-        // Nothing with a name yet: the constants around it say the same words.
-        while (q.name(at) == .empty) {
-            switch (q.kind(at)) {
-                .anon_const, .closure => {},
-                // What is wrong with the head of an impl says nothing of the constant around it.
-                else => return,
-            }
-            at = around(q, at) orelse return;
-            if (hasValue(q.kind(at))) try l.toldAt(at, reason);
-        }
-        const named = try Refusal.during(l.keep, reason, q.text(q.name(Failure.withName(q, at))));
-        while (around(q, at)) |outer| {
-            at = outer;
-            if (hasValue(q.kind(at))) try l.toldAt(at, named);
-        }
-    }
-
-    fn hasValue(kind: defs.Kind) bool {
-        return switch (kind) {
-            .anon_const, .const_, .assoc_const, .static => true,
-            else => false,
-        };
-    }
-
-    /// An item fault at `d` with this reason says nothing new.
-    fn toldAt(l: *Lane, d: Def, reason: S) !void {
-        const c = l.q.db.crates.forReport(d.crate);
-        try l.told_elsewhere.append(l.keep, .{
-            .crate = @backingInt(c.options.id),
-            .place = c.column(d, .place),
-            .reason = reason,
-        });
-    }
-
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates.forReport(d.crate);
         l.q.current = d.owner();
@@ -667,7 +625,7 @@ const Lane = struct {
                 if (l.faults.items.len == before) l.checked += 1 else if (watched) l.watched += 1;
             },
             .typed => |fs| {
-                try l.toldInBody(d, try fs[0].reason(l.keep));
+                try l.in_body.append(l.keep, d);
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
                     .fixes = if (f.code == .end_error)
@@ -703,7 +661,7 @@ const Lane = struct {
                 });
             },
             .flow => |f| {
-                try l.toldInBody(d, @tagName(f.code));
+                try l.in_body.append(l.keep, d);
                 try l.faults.append(l.keep, .{
                     .cause = .{ .flow = f.code },
                     .field = try l.candidates(c, f),
@@ -1029,6 +987,46 @@ fn toldKey(a: A, crate: u32, place: defs.Place, reason: S) A.Error!S {
     return fmt.allocPrint(a, "{d} {d} {d} {s}", .{ crate, place.buffer, place.node, reason });
 }
 
+/// Which definitions have a fault that the report shows. A constant that has no value because of one that stands in it
+/// says nothing new, and neither does an item about a fault that its body shows.
+const Repeats = struct {
+    q: *Database.Worker,
+    in_body: std.AutoHashMapUnmanaged(Def, void) = .empty,
+    /// Those of `in_body` too.
+    known: std.AutoHashMapUnmanaged(Def, void) = .empty,
+
+    /// All lanes are done.
+    fn init(a: A, lanes: []Lane) A.Error!Repeats {
+        var r: Repeats = .{ .q = &lanes[0].q };
+        for (lanes) |*lane| {
+            for (lane.in_body.items) |d| {
+                try r.in_body.put(a, d, {});
+                try r.known.put(a, d, {});
+            }
+            for (lane.faults.items) |f| if (f.cause == .item) try r.known.put(a, f.def, {});
+        }
+        // Of a cut the report shows the cause. If that stands around it, it can come from the cut and has to stay.
+        for (lanes) |*lane| {
+            for (lane.faults.items) |f| {
+                if (f.cause == .cut and
+                    r.known.contains(f.from) and
+                    f.from != f.def and
+                    !encloses(r.q, f.from, f.def))
+                {
+                    try r.known.put(a, f.def, {});
+                }
+            }
+        }
+        return r;
+    }
+
+    fn told(r: Repeats, f: Fault) bool {
+        if (f.from == Def.none) return false;
+        if (f.from == f.def) return r.in_body.contains(f.def);
+        return r.known.contains(f.from) and encloses(r.q, f.def, f.from);
+    }
+};
+
 fn either(
     a: A,
     backing: A,
@@ -1347,10 +1345,8 @@ fn either(
     var told: std.StringHashMapUnmanaged(void) = .empty;
     for (lanes) |*lane| {
         try lane.queries();
-        for (lane.told_elsewhere.items) |r| {
-            try told.put(a, try toldKey(a, r.crate, r.place, r.reason), {});
-        }
     }
+    const repeats: Repeats = try .init(a, lanes);
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
     var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
     var cuts: ArrayList(Fault) = .empty;
@@ -1364,6 +1360,7 @@ fn either(
         for (lane.faults.items) |problem| {
             const site = problem.at.?;
             if (problem.cause == .item) {
+                if (repeats.told(problem)) continue;
                 const key = try toldKey(a, @backingInt(site.crate.options.id), site.place, problem.reason);
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }

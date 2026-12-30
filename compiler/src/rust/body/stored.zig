@@ -250,7 +250,7 @@ pub const Checked = union(enum) {
             q.why = r.blame();
             const cause = r.cause orelse return;
             for (q.faults.items) |f| {
-                if (f.def == cause.def and f.state == cause.state and f.reason == cause.reason) return;
+                if (f.same(cause)) return;
             }
             try q.note(cause);
         }
@@ -578,7 +578,7 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
         .errors => |list| list,
         .faults => |fs| {
             const code = fs[0].code;
-            return q.report(d, code.state(), try Refusal.write(q.a, @tagName(code), try leftText(q, at.ts, fs[0])));
+            return q.inBody(d, code.state(), try Refusal.write(q.a, @tagName(code), try leftText(q, at.ts, fs[0])));
         },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))
@@ -928,7 +928,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
-        .faults => |fs| q.report(owner, fs[0].code.state(), try fs[0].reason(q.a)),
+        .faults => |fs| q.inBody(owner, fs[0].code.state(), try fs[0].reason(q.a)),
         .refused => |r| r.answer(q, owner),
     };
 }
@@ -1033,7 +1033,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
-        .faults => |fs| return q.report(owner, fs[0].code.state(), try fs[0].reason(q.a)),
+        .faults => |fs| return q.inBody(owner, fs[0].code.state(), try fs[0].reason(q.a)),
         .refused => |r| return r.answer(q, owner),
     }
     return error.GapOpaqueDefinition;

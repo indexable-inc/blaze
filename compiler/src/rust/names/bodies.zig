@@ -14,6 +14,16 @@ pub fn around(q: anytype, d: Def) ?Def {
     return at;
 }
 
+/// Whether `inner` stands in `outer`.
+pub fn encloses(q: anytype, outer: Def, inner: Def) bool {
+    var at = inner;
+    while (around(q, at)) |next| {
+        if (next == outer) return true;
+        at = next;
+    }
+    return false;
+}
+
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
     const p = root.column(d, .place);
     return switch (kind) {
