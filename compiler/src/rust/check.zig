@@ -336,6 +336,7 @@ fn counted(q: *Database.Worker, d: Def) !void {
 pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable, counted };
 
 pub const hasBody = @import("names/bodies.zig").hasBody;
+const around = @import("names/bodies.zig").around;
 
 /// A crate to check. It is not `whole` when a build script's output is missing for it, and `why` can say more.
 /// `known` when an earlier check of the same crate on the same crates was `Report.clean`.
@@ -354,7 +355,7 @@ const Lane = struct {
     depth: Depth,
     faults: ArrayList(Fault) = .empty,
     /// Definitions whose reason stands in `faults` at a better place. Who asks for one leaves the reason at it too.
-    refused: ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
+    told_elsewhere: ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
     checked: usize = 0,
     watched: usize = 0,
     typed_ns: u64 = 0,
@@ -401,7 +402,7 @@ const Lane = struct {
             const other = f.other_impl;
             const reason = l.q.text(f.reason);
             const within: ?Within = .read(reason);
-            try l.covers(f.def, reason);
+            try l.toldAround(f.def, reason);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
@@ -569,26 +570,41 @@ const Lane = struct {
     }
 
     /// The body of `d` has a fault of its own, so an item that needs it does not tell the same of it.
-    fn refuses(l: *Lane, d: Def, reason: S) !void {
-        try l.repeats(d, reason);
-        try l.covers(d, reason);
+    fn toldInBody(l: *Lane, d: Def, reason: S) !void {
+        try l.toldAt(d, reason);
+        try l.toldAround(d, reason);
     }
 
-    /// `d` is told with `reason`. Each constant that it stands in has no value for the same reason, and does not tell
-    /// that again. Behind the first with a name another reason would start, as `mono.refusals.Failure` adds the name.
-    fn covers(l: *Lane, d: Def, reason: S) !void {
+    /// `d` is told with `reason`. Each constant that it stands in has no value because of that, and does not tell it
+    /// again: in the same words, or if `d` stands in something with a name, with any name behind them.
+    fn toldAround(l: *Lane, d: Def, reason: S) !void {
+        const q = &l.q;
         var at = d;
-        while (l.q.parent(at)) |outer| : (at = outer) switch (l.q.kind(outer)) {
-            .anon_const => try l.repeats(outer, reason),
-            .const_, .assoc_const, .static => return l.repeats(outer, reason),
-            else => if (l.q.name(outer) != .empty) return,
-        };
+        var said = reason;
+        var named = false;
+        while (true) {
+            if (!named) {
+                if (q.name(at) != .empty) {
+                    said = try Refusal.repeated(l.keep, reason);
+                    named = true;
+                } else switch (q.kind(at)) {
+                    .anon_const, .closure => {},
+                    // What is wrong with the head of an impl says nothing of the constant around it.
+                    else => return,
+                }
+            }
+            at = around(q, at) orelse return;
+            switch (q.kind(at)) {
+                .anon_const, .const_, .assoc_const, .static => try l.toldAt(at, said),
+                else => {},
+            }
+        }
     }
 
     /// An item fault at `d` with this reason says nothing new.
-    fn repeats(l: *Lane, d: Def, reason: S) !void {
+    fn toldAt(l: *Lane, d: Def, reason: S) !void {
         const c = l.q.db.crates.forReport(d.crate);
-        try l.refused.append(l.keep, .{
+        try l.told_elsewhere.append(l.keep, .{
             .crate = @backingInt(c.options.id),
             .place = c.column(d, .place),
             .reason = reason,
@@ -644,7 +660,7 @@ const Lane = struct {
                 if (l.faults.items.len == before) l.checked += 1 else if (watched) l.watched += 1;
             },
             .typed => |fs| {
-                try l.refuses(d, try fs[0].reason(l.keep));
+                try l.toldInBody(d, try fs[0].reason(l.keep));
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
                     .fixes = if (f.code == .end_error)
@@ -680,7 +696,7 @@ const Lane = struct {
                 });
             },
             .flow => |f| {
-                try l.refuses(d, @tagName(f.code));
+                try l.toldInBody(d, @tagName(f.code));
                 try l.faults.append(l.keep, .{
                     .cause = .{ .flow = f.code },
                     .field = try l.candidates(c, f),
@@ -1002,6 +1018,10 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
     return fixes;
 }
 
+fn toldKey(a: A, crate: u32, place: defs.Place, reason: S) A.Error!S {
+    return fmt.allocPrint(a, "{d} {d} {d} {s}", .{ crate, place.buffer, place.node, reason });
+}
+
 fn either(
     a: A,
     backing: A,
@@ -1320,12 +1340,8 @@ fn either(
     var told: std.StringHashMapUnmanaged(void) = .empty;
     for (lanes) |*lane| {
         try lane.queries();
-        for (lane.refused.items) |r| {
-            try told.put(
-                a,
-                try fmt.allocPrint(a, "{d} {d} {d} {s}", .{ r.crate, r.place.buffer, r.place.node, r.reason }),
-                {},
-            );
+        for (lane.told_elsewhere.items) |r| {
+            try told.put(a, try toldKey(a, r.crate, r.place, r.reason), {});
         }
     }
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
@@ -1340,14 +1356,12 @@ fn either(
         report.flow_ns += lane.flow_ns;
         for (lane.faults.items) |problem| {
             if (problem.cause == .item) {
-                const location = problem.at.?;
-                const key = try fmt.allocPrint(a, "{d} {d} {d} {s}", .{
-                    location.crate.options.id,
-                    location.place.buffer,
-                    location.place.node,
-                    problem.reason,
-                });
-                if ((try told.getOrPut(a, key)).found_existing) continue;
+                const at = problem.at.?;
+                const id = @backingInt(at.crate.options.id);
+                if (Refusal.opening(problem.reason)) |start| {
+                    if (told.contains(try toldKey(a, id, at.place, start))) continue;
+                }
+                if ((try told.getOrPut(a, try toldKey(a, id, at.place, problem.reason))).found_existing) continue;
             }
             const site = problem.at.?;
             if (problem.watched) {

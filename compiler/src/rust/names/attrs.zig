@@ -366,15 +366,7 @@ pub fn readIn(
                 if (given.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
                 continue;
             }
-            if (helpers.count() != 0) {
-                const path = t.as(.path, t.as(.attr, at.node).path);
-                if (path.global == .no and
-                    path.segments.len == 1 and
-                    helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0]))))
-                {
-                    continue;
-                }
-            }
+            if (wordOf(c, at)) |name| if (helpers.contains(name)) continue;
         }
         if (c.macros.refused_attrs.contains(at)) continue;
         if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {

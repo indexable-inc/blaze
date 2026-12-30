@@ -727,8 +727,7 @@ pub const Tree = struct {
         return n;
     }
 
-    /// The attributes of `n` that can set the level of a lint for what is in it. Those of a macro call set none. The
-    /// field of a struct pattern sets one for the constants in it, but not for its literals.
+    /// The attributes of `n` that can set the level of a lint for what is in it. Those of a macro call set none.
     pub fn leveling(self: *const Tree, n: Index) List {
         return switch (self.get(n)) {
             .stmt_macro => .{},
