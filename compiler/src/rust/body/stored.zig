@@ -19,6 +19,7 @@
 const std = @import("std");
 const hir = @import("hir.zig");
 const typed = @import("typed.zig");
+const Refusal = @import("../state.zig").Refusal;
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
@@ -216,7 +217,7 @@ pub const Checked = union(enum) {
 
         /// For who asks for the body and leaves this at its own definition.
         pub fn reason(f: Fault, a: A) A.Error!Str {
-            return typed.Refusal.write(a, f.code, f.left);
+            return Refusal.write(a, @tagName(f.code), f.left);
         }
     };
     pub const Refused = struct {
@@ -577,7 +578,7 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
         .errors => |list| list,
         .faults => |fs| {
             const code = fs[0].code;
-            return q.report(d, code.state(), try typed.Refusal.write(q.a, code, try leftText(q, at.ts, fs[0])));
+            return q.report(d, code.state(), try Refusal.write(q.a, @tagName(code), try leftText(q, at.ts, fs[0])));
         },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))

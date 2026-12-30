@@ -601,8 +601,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     }
 }
 
-/// Whether `sentence` says all of this code of a body without what only the fault of the body has, and not the item
-/// that needs the body.
+/// Whether `sentence` needs only the code and `left`. An item that needs a refused body keeps no more of its fault.
 fn complete(code: check.BodyCode) bool {
     return switch (code) {
         .typed => |t| switch (t) {

@@ -106,9 +106,9 @@ test "rust.mono the error of a length names the type that needs it, and not the 
     );
     var named: [2]bool = @splat(false);
     for (found.faults) |f| {
+        try testing.expect(!mem.endsWith(u8, f.reason, "`inner`"));
         for ([_]S{ "`T`", "`E`" }, &named) |name, *yes| {
             if (mem.endsWith(u8, f.reason, name)) yes.* = true;
-            try testing.expect(!mem.endsWith(u8, f.reason, "`inner`"));
         }
     }
     try testing.expectEqual(.{ true, true }, .{ named[0], named[1] });
