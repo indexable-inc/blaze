@@ -937,7 +937,8 @@ pub const Walk = struct {
         try w.visit(arg);
     }
 
-    /// Starts a body that no jump leaves, with the definition that those in it belong to. The caller restores `here`.
+    /// Starts a body that no jump leaves. The definitions in it belong to `def`, or to the owner of the walk if it is
+    /// null. The caller restores `here`.
     fn enterBody(w: *Walk, def: ?ids.Def) void {
         w.here.enclosing = def;
         w.here.reach = w.c.labels.count();
