@@ -73,6 +73,7 @@ test "rust.names a label that no code around the jump has does not exist" {
         "fn f() { 'a: loop {} break 'a; }",
         "fn f<'a>() { loop { continue 'a; } }",
         "fn f() { 'a: for _ in { break 'a; 0..1 } {} }",
+        "struct S<const N: usize>; fn f() { 'a: for S::<{ loop { break 'a; } }> in [S::<0>] {} }",
         "fn f() { 'a: loop {} fn g() { loop { break 'a; } } }",
         "fn f() { 'b: loop { fn g() { loop { break 'a; } } } }",
         "fn f() { { fn g() { loop { break 'a; } } } 'a: loop {} }",

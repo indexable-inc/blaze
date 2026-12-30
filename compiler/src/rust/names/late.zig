@@ -59,7 +59,6 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     var w: Walk = .{
         .a = a,
         .c = c,
-        .item = owner,
         .owner = owner,
         .here = .{ .innermost = labels.around(c, owner), .reach = c.labels.count() },
         .at = row.place,
@@ -131,9 +130,6 @@ pub fn quotes(c: *const Crate, target: ids.Def, i: usize) bool {
 pub const Walk = struct {
     a: A,
     c: *Crate,
-    /// Whose body this is.
-    item: ids.Def,
-    /// That, or the block with items around this place.
     owner: ids.Def,
     here: Here,
     /// Those before the closure that comes next.
@@ -177,7 +173,7 @@ pub const Walk = struct {
 
     // Mixed-site hygiene resolves nested macro calls at the invocation,
     // including recursive calls and helpers declared after the definition.
-    fn macroContext(w: *const Walk, ctx: ids.Context) ids.Context {
+    fn macroContext(w: *Walk, ctx: ids.Context) ids.Context {
         return if (collect.opaqueMark(w.c, collect.definition(w.c, ctx))) ctx else .root;
     }
 
@@ -197,19 +193,16 @@ pub const Walk = struct {
                 id = w.stack.items[i].prev;
             }
             const site = collect.localSite(w.c, k.context) orelse return null;
-            limit = w.declaredAt(site, limit) orelse return null;
-            k.context = site.written;
+            var macro = w.heads.get(.{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) });
+            while (macro) |i| {
+                if (i < limit and w.stack.items[i].res.def == site.def) {
+                    limit = i;
+                    k.context = site.written;
+                    break;
+                }
+                macro = w.stack.items[i].prev;
+            } else return null;
         }
-    }
-
-    /// Where the stack has a local macro, below `limit`. Also one that a later macro of the same name hides.
-    pub fn declaredAt(w: *const Walk, site: collect.Site, limit: usize) ?usize {
-        const k: Key = .{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) };
-        var macro = w.heads.get(k);
-        while (macro) |i| : (macro = w.stack.items[i].prev) {
-            if (i < limit and w.stack.items[i].res.def == site.def) return i;
-        }
-        return null;
     }
 
     fn set(w: *Walk, res: Res) !void {
@@ -725,10 +718,11 @@ pub const Walk = struct {
     fn jump(w: *Walk, t: tree.OptToken) !void {
         const tok = t.unwrap() orelse return;
         const name = w.c.symbol(w.at, tok);
-        const found = labels.named(w, name, w.contextOf(tok));
-        assert(w.here.reach <= w.c.labels.count());
-        if (found) |i| if (i >= w.here.reach) return w.set(.{ .label = w.c.labels.all.items[i].place });
-        try w.c.faultAt(w.at, tok, if (found == null) .unresolved_label else .outer_label, w.c.text(name));
+        const code: d.Code = if (labels.named(w, name, w.contextOf(tok))) |i| code: {
+            if (i >= w.here.reach) return w.set(.{ .label = w.c.labels.all.items[i].place });
+            break :code .outer_label;
+        } else .unresolved_label;
+        try w.c.faultAt(w.at, tok, code, w.c.text(name));
         try w.set(.err);
     }
 
@@ -1480,9 +1474,9 @@ pub const Walk = struct {
                         null;
                     try walker.visit(if (domain) |r| r.args else p.iter);
                 }
+                if (tag == .expr_for) try walker.whole(p.pat);
                 try walker.label(p.label);
                 if (tag == .expr_while) try walker.condition(p.cond);
-                if (tag == .expr_for) try walker.whole(p.pat);
                 try walker.visit(p.body);
             },
             .expr_break => |p| {

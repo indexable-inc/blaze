@@ -44,19 +44,6 @@ pub const Cause = union(enum) {
     failed: anyerror,
     /// The body or item uses something that was refused, and has no such fault of its own. Once for a definition.
     cut,
-
-    /// By the step and then by the code.
-    pub fn order(x: Cause, y: Cause) std.math.Order {
-        const step = std.math.order(@backingInt(std.meta.activeTag(x)), @backingInt(std.meta.activeTag(y)));
-        if (step != .eq) return step;
-        return switch (x) {
-            inline .names, .typed, .flow => |own, tag| std.math.order(
-                @backingInt(own),
-                @backingInt(@field(y, @tagName(tag))),
-            ),
-            .script, .item, .failed, .cut => .eq,
-        };
-    }
 };
 
 /// Half-open byte offsets into the unchanged source, in source order per file.

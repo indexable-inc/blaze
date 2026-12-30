@@ -38,12 +38,7 @@ pub fn checkPath(c: *Crate, at: defs.Place, names: []const ids.Symbol, route: []
         };
         const n = newer(c, item, at, token) orelse continue;
         if (!c.home(item).enables(try c.intern("staged_api"))) continue;
-        return c.issues.append(c.a, .{
-            .place = at,
-            .token = token,
-            .code = .compile_error,
-            .text = try n.message(c.a, c.text(name)),
-        });
+        return c.faultAt(at, token, .compile_error, try n.message(c.a, c.text(name)));
     }
 }
 

@@ -131,12 +131,8 @@ fn valid(c: *Crate, p: Place, args: @import("../syntax/tree.zig").Range) !bool {
         defer c.scratch.rewind(mark);
         const parsed = try @import("../syntax/parse.zig").parse(c.scratch.allocator(), &v.tokens, .expr, first);
         if (parsed.tree.faults().len != 0 or parsed.end != close or parsed.remainder != null) {
-            try c.issues.append(c.a, .{
-                .place = p,
-                .token = @fromBackingInt(first),
-                .code = .syntax,
-                .text = "write one complete expression inside the braces",
-            });
+            const message = "write one complete expression inside the braces";
+            try c.faultAt(p, @fromBackingInt(first), .syntax, message);
             return false;
         }
         comma = close + 1;

@@ -27,8 +27,13 @@ pub const Line = struct {
         if (file != .eq) return file;
         const place = math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
         if (place != .eq) return place;
-        const cause = x.fault.cause.order(y.fault.cause);
-        return if (cause != .eq) cause else mem.order(u8, x.fault.reason, y.fault.reason);
+        const step = math.order(
+            @backingInt(std.meta.activeTag(x.fault.cause)),
+            @backingInt(std.meta.activeTag(y.fault.cause)),
+        );
+        if (step != .eq) return step;
+        const codes = mem.order(u16, x.fault.codes, y.fault.codes);
+        return if (codes != .eq) codes else mem.order(u8, x.fault.reason, y.fault.reason);
     }
 
     /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
@@ -41,8 +46,6 @@ pub const Line = struct {
             const text = mem.order(u8, two[0], two[1]);
             if (text != .eq) return text == .lt;
         }
-        const codes = mem.order(u16, x.fault.codes, y.fault.codes);
-        if (codes != .eq) return codes == .lt;
         const a = x.spot orelse return false;
         const b = y.spot orelse return false;
         return if (a.len != b.len) a.len < b.len else !a.expanded and b.expanded;

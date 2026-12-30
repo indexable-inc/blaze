@@ -56,7 +56,9 @@ pub fn named(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
     const c = w.c;
     var context = written;
     var last = w.here.innermost;
-    var by: ?ids.Def = null;
+    // The innermost block with items around the place, and the place.
+    var block = w.owner;
+    var at = w.at;
     while (true) {
         while (last) |i| {
             const x = c.labels.all.items[i];
@@ -64,30 +66,19 @@ pub fn named(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
             last = x.around;
         }
         const site = collect.localSite(c, context) orelse return null;
-        const stands = if (by) |macro| precedes(c, site.def, macro) else follows(w, site);
-        if (!stands) return null;
-        by = site.def;
-        last = c.labels.blocks.get(c.column(site.def, .parent)) orelse return null;
+        const macro = c.row(site.def);
+        while (block != macro.parent) {
+            if (block == c.table.root) return null;
+            at = c.column(block, .place);
+            block = c.column(block, .parent);
+        }
+        if (!before(c, macro.place, at)) return null;
+        at = macro.place;
+        last = c.labels.blocks.get(block) orelse return null;
+        // Each context is older than the one before, so this ends.
         assert(@backingInt(site.written) < @backingInt(context));
         context = site.written;
     }
-}
-
-/// Whether a local macro stands before a place of the walk, in the block there or in one around it.
-fn follows(w: *const Walk, site: collect.Site) bool {
-    return w.declaredAt(site, w.stack.items.len) != null or precedes(w.c, site.def, w.item);
-}
-
-/// Whether a local macro stands before an item, in the block there or in one around it.
-fn precedes(c: *const Crate, macro: ids.Def, item: ids.Def) bool {
-    const block = c.column(macro, .parent);
-    var at = item;
-    while (at != c.table.root) {
-        const parent = c.column(at, .parent);
-        if (parent == block) return before(c, c.column(macro, .place), c.column(at, .place));
-        at = parent;
-    }
-    return false;
 }
 
 /// Whether one place in a block stands before another, where each macro call is what it gave. `Crate.sites` cannot say

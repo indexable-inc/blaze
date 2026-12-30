@@ -118,7 +118,7 @@ const attrs = @import("../attrs.zig");
 const Symbol = ids.Symbol;
 const Place = defs.Place;
 /// `context` is of the macro's name, `written` of the token before the expansion.
-pub const Site = struct { def: Def, name: Symbol, context: ids.Context, written: ids.Context };
+const Site = struct { def: Def, name: Symbol, context: ids.Context, written: ids.Context };
 
 pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
     if (ctx == .root or @backingInt(ctx) > c.contexts.items.len) return null;
