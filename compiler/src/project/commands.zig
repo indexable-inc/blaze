@@ -4181,6 +4181,11 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .text = "error: this number does not fit in `u8`",
         },
         .{
+            .src = "pub struct K<const N: u8>; pub fn g(#[allow(overflowing_literals)] K::<256> {}: &K<0>) {} pub fn f() {}",
+            .code = 0,
+            .text = "",
+        },
+        .{
             .src = "pub struct K<const N: u8>; pub struct P<#[allow(overflowing_literals)] T = K<256>>(T); pub fn f() {}",
             .code = 1,
             .text = "error: this number does not fit in `u8`",
