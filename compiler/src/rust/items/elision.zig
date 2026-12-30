@@ -78,11 +78,11 @@ fn writesSelf(q: anytype, d: Def, path: tree.Index) bool {
     return found.res == .self_type or std.meta.eql(header(q, d), found.res);
 }
 
-/// The struct, enum, union or primitive type that the header of the impl around `d` names, through macros but not
-/// through parentheses.
+/// The struct, enum, union or primitive type that the header of the nearest impl around `d` names, through macros but
+/// not through parentheses. A trait inside of a method is in the impl of that method.
 fn header(q: anytype, d: Def) ?defs.Res {
-    const owner = q.parent(d) orelse return null;
-    if (q.kind(owner) != .impl) return null;
+    var owner = q.parent(d) orelse return null;
+    while (q.kind(owner) != .impl) owner = q.parent(owner) orelse return null;
     const crate = q.fact(owner, .shell);
     var at: defs.Place = .{ .buffer = q.bufferOf(owner), .node = q.node(owner).item_impl.self };
     // Ends: a macro's output is a buffer of its own, and expansion has a depth limit.

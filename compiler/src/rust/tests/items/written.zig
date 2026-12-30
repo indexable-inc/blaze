@@ -459,6 +459,13 @@ test "rust.items a receiver lends its lifetime where its type is written as `Sel
         "impl V<fn(&V<u8>)>{fn f(self:&V<fn(&V<u8>)>,x:&u8)->&V<fn(&V<u8>)>{self}}",
         "impl V<dyn for<'x> Tr<&'x V<u8>>>{fn f(self:&V<dyn for<'x> Tr<&'x V<u8>>>,x:&u8)->&u8{x}}",
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
+    // A trait inside of a method reads the header of the impl around it.
+    try expectItems(
+        .rust2021,
+        defs ++
+            "trait First{type T;} impl<T,X> First for (T,X){type T=T;} type Fst<T,X>=<(T,X) as First>::T; impl S{fn g(){trait T:Sized{fn f<'a>(self:Fst<Self,&'a S>,x:&u8,y:&u8)->&u8;}}}",
+        null,
+    );
 }
 
 test "rust.items an async function and an impl may leave a lifetime out of a path in places" {

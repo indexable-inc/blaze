@@ -16,11 +16,18 @@ pub fn select(
     from: tree.List,
     first: u32,
     count: *u32,
-    receiver: ?ty.Region,
+    lent: Said,
     said: Said,
     carried: ?[]const ?ty.Region,
 ) Error!?ty.Region {
-    if (from.len == 0 and receiver != null) return receiver;
+    const has_self = params.len != 0 and q.source(d).tree.tag(params[0]) == .param_self;
+    if (from.len == 0) switch (lent) {
+        .unique => |region| return region,
+        // The borrow of the receiver is the default even where its type does not say `Self`.
+        .none => if (has_self and q.types.tag(args[0].term()) == .ref)
+            return q.types.field(args[0].term(), .ref, .region),
+        .unusable => {},
+    };
     var buf: [16]bool = undefined;
     const selected = if (count.* <= buf.len) buf[0..count.*] else try q.a.alloc(bool, count.*);
     defer if (selected.len > buf.len) q.a.free(selected);
@@ -47,7 +54,7 @@ pub fn select(
                 if (parameterName(q, d, p) == name) break i;
             } else return refuse(q, d, name, null, "Name a parameter of this function.");
             const input = args[i].term();
-            const self = src.tree.tag(params[i]) == .param_self;
+            const self = has_self and i == 0;
             const region = if (source.field.unwrap()) |token|
                 try held(
                     q,
@@ -56,8 +63,8 @@ pub fn select(
                     name,
                     src.tokens.text.at(@backingInt(token)),
                 )
-            else if (self and receiver != null)
-                receiver.?
+            else if (self and lent == .unique)
+                lent.unique
             else if (q.types.tag(input) == .ref)
                 q.types.field(input, .ref, .region)
             else if (carried.?[i]) |r|

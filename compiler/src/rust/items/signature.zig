@@ -260,7 +260,7 @@ fn function(
                 sources,
                 first,
                 &c.regions,
-                lent.output(),
+                lent,
                 said,
                 carried,
             );
