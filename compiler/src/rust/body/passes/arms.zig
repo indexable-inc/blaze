@@ -22,8 +22,7 @@ fn catchAll(b: *const hir.Body, p: hir.Pat, depth: u32) ?hir.Pat {
 pub fn check(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?typed.Fault {
     for (b.exprs, 0..) |node, i| {
         if (node != .match or node.match.source != .match) continue;
-        var scrutinee = t.expr_ty[@backingInt(node.match.value)];
-        while (ts.tag(scrutinee) == .ref) scrutinee = ts.field(scrutinee, .ref, .ty);
+        const scrutinee = @import("patterns.zig").peeled(ts, t.expr_ty[@backingInt(node.match.value)]);
         if (ts.tag(scrutinee) != .adt) continue;
         const d = ts.field(scrutinee, .adt, .def);
         const adt = try q.adt(d);

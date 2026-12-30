@@ -24,7 +24,7 @@ pub const Certain = struct {
         if (x.names == .variants) return null;
         const value = try c.settled(n, c.statements(n).len, x.value, 0) orelse return null;
         for (c.body.targets[x.targets.start..][0..x.targets.len]) |t| {
-            if (numbers.number(c.ts, x.ty, t.value) == value) return t.block;
+            if (numbers.numberOf(c.ts, x.ty, t.value) == value) return t.block;
         }
         return x.otherwise;
     }

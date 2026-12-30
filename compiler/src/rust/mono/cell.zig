@@ -3,6 +3,7 @@
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const Queue = @import("mod.zig").Queue;
 const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
@@ -259,6 +260,6 @@ fn assignment(local: g.Local, value: g.Operand) g.Statement {
 }
 
 fn zero(ts: ty.Types, t: ty.Ty) !g.Operand {
-    const k = try ts.make(.{ .ct_int = .{ .ty = t, .w0 = 0, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    const k = try numbers.integerTerm(ts, t, 0);
     return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
 }

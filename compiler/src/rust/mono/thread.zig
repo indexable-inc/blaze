@@ -287,7 +287,7 @@ const Threads = struct {
                 if (k.value != .term or t.h.ts.tag(k.value.term) != .ct_int) return .none;
                 const n = t.h.ts.get(k.value.term).ct_int;
                 // As a target has it.
-                const low = numbers.low(t.h.ts, n.ty, numbers.bitsOf(n));
+                const low = numbers.lowBits(t.h.ts, n.ty, numbers.bitsOf(n));
                 return .{ .kind = .number, .value = std.math.cast(u32, low) orelse return .none };
             },
         };

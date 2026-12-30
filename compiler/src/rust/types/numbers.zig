@@ -1,6 +1,7 @@
 //! The types of integers, by the numbers they hold.
 const std = @import("std");
 const ty = @import("ty.zig");
+const assert = std.debug.assert;
 
 pub const Span = struct {
     lo: i130,
@@ -52,7 +53,7 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
     };
 }
 
-pub const Constant = @FieldType(ty.Kind, "ct_int");
+const Constant = @FieldType(ty.Kind, "ct_int");
 
 pub fn bitsOf(n: Constant) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
@@ -61,7 +62,7 @@ pub fn bitsOf(n: Constant) u128 {
 /// The one term of a number. For an integer type only the low bits of `given` count, as many as the type has, and its
 /// sign fills all bits above them.
 pub fn integerTerm(ts: ty.Types, t: ty.Ty, given: u128) !ty.Const {
-    const bits: u128 = @truncate(@as(u130, @bitCast(number(ts, t, given))));
+    const bits: u128 = @truncate(@as(u130, @bitCast(numberOf(ts, t, given))));
     return ts.make(.{ .ct_int = .{
         .ty = t,
         .w0 = @truncate(bits),
@@ -72,17 +73,21 @@ pub fn integerTerm(ts: ty.Types, t: ty.Ty, given: u128) !ty.Const {
 }
 
 /// The number that these bits are in type `t`. For a type that is not of integers, that of the bits alone.
-pub fn number(ts: ty.Types, t: ty.Ty, bits: u128) i130 {
+pub fn numberOf(ts: ty.Types, t: ty.Ty, bits: u128) i130 {
     return if (integer(ts, ts.bare(t))) |k| k.wrap(bits) else bits;
 }
 
-/// As `number`, without the sign: zeros stand above the bits that the type has.
-pub fn low(ts: ty.Types, t: ty.Ty, bits: u128) u128 {
+/// As `numberOf`, without the sign: zeros stand above the bits that the type has.
+pub fn lowBits(ts: ty.Types, t: ty.Ty, bits: u128) u128 {
     const k = integer(ts, ts.bare(t)) orelse return bits;
     return bits & @as(u128, std.math.maxInt(u128)) >> @intCast(128 - k.bits);
 }
 
 /// The number that a constant is.
 pub fn value(ts: ty.Types, n: Constant) i130 {
-    return number(ts, n.ty, bitsOf(n));
+    const found = numberOf(ts, n.ty, bitsOf(n));
+    // Two terms of one number would be two types where they are arguments, so each comes from `integerTerm` or is
+    // small.
+    assert(@as(u128, @truncate(@as(u130, @bitCast(found)))) == bitsOf(n));
+    return found;
 }

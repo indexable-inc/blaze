@@ -899,6 +899,7 @@ test "rust.items the values of an enum's variants fit its tag and differ" {
         .{ "#[repr(i128)] enum E{A=9223372036854775807,B}", null },
         .{ "#[repr(i128)] enum E{A=170141183460469231731687303715884105727}", null },
         .{ "#[repr(i128)] enum E{A=170141183460469231731687303715884105727,B}", "E0370" },
+        .{ "#[repr(u128)] enum E{A=0xffffffff_ffffffff_ffffffff_ffffffff}", null },
         .{ "#[repr(u128)] enum E{A=0xffffffff_ffffffff_ffffffff_ffffffff,B}", "E0370" },
     });
 }

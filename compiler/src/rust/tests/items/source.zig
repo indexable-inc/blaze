@@ -46,6 +46,12 @@ test "rust.items overlap relies only on impls that no other crate may add" {
                 .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=T; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}",
                 .fault = "E0119",
             },
+            // Two ways to write one number.
+            .{
+                .source = "trait B {} struct K<const N:i8>; impl B for K<-1> {} impl B for K<{-1}> {}",
+                .fault = "E0119",
+            },
+            .{ .source = "trait B {} struct K<const N:i8>; impl B for K<-1> {} impl B for K<{1}> {}" },
             // One goal down it is the same rule.
             .{
                 .source = "trait B {} trait C {} impl<T:dep::A> C for T {} impl<T:C> B for T {} impl B for u8 {}",
