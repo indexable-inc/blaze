@@ -371,9 +371,10 @@ pub const Walk = struct {
             // The attributes that a `cfg_attr` gives can move the lists.
             const n = w.ast().list(params)[i];
             const written = w.ast().leveling(n);
+            if (written.len == 0) continue;
             const attrs = try w.enabled(.{ .buffer = w.at.buffer, .node = n }, written) orelse continue;
             // rustc drops the `...` of a declaration.
-            if (written.len == 0 or w.ast().tag(n) == .param and w.ast().as(.param, n).ty == .none) continue;
+            if (w.ast().tag(n) == .param and w.ast().as(.param, n).ty == .none) continue;
             w.levels.shrinkRetainingCapacity(around);
             try w.heed(attrs);
         }
