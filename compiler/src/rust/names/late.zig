@@ -136,7 +136,8 @@ pub const Walk = struct {
     impls: enum { opaque_, parameter, refused } = .opaque_,
     /// The innermost label here.
     innermost: ?u32 = null,
-    /// How many labels there were when the closure, constant or item here began: no jump leaves it to one of them.
+    /// How many labels there were when the closure, async block, constant or item here began. No jump leaves it to
+    /// one of them.
     reach: u32 = 0,
     /// Directly in the argument of a code parameter.
     in_code: bool = false,
