@@ -447,9 +447,9 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (tr.tag(n) == .pat_lit) {
         const value = tr.as(.pat_lit, n).value;
         if (tr.tag(value) == .block) return constant(q, d, c, value, base);
-        // A bound has no definition that could be evaluated, which would say this, and hear the lint for the other.
-        const int = numbers.integer(q.types, base);
-        if (tr.tag(value) == .expr_unary and (int == null or !int.?.signed)) return q.fail(d, "E0600");
+        // Nothing evaluates a bound, so it says here what the evaluation of a constant would say.
+        const signed = if (numbers.integer(q.types, base)) |k| k.signed else false;
+        if (tr.tag(value) == .expr_unary and !signed) return q.fail(d, "E0600");
         return try literal(q, d, value, base) orelse q.gap(d, "range bound that is too large for its type");
     }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");

@@ -5,13 +5,12 @@ const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const hir = @import("hir.zig");
 const Def = ids.Def;
-
-/// Applied to an expression in order, after it is evaluated.
 const Table = @import("../types/infer.zig").Table;
 const query = @import("../types/query.zig");
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 
+/// Applied to an expression in order, after it is evaluated.
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
     convert: Def,

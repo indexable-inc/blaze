@@ -73,8 +73,11 @@ test "rust.mono a called function whose value moves twice is named, and the cons
     );
     var reasons: [2]bool = @splat(false);
     for (found.faults) |f| {
-        if (mem.eql(u8, f.reason, "moved while evaluating `two`")) reasons[0] = true;
-        if (mem.eql(u8, f.reason, "moved while evaluating `two` while evaluating `X`")) reasons[1] = true;
+        const one = mem.eql(u8, f.reason, "moved while evaluating `two`");
+        const both = mem.eql(u8, f.reason, "moved while evaluating `two` while evaluating `X`");
+        if (one or both) try testing.expectEqual(.wrong, f.state);
+        if (one) reasons[0] = true;
+        if (both) reasons[1] = true;
     }
     try testing.expectEqual(.{ true, true }, .{ reasons[0], reasons[1] });
 }

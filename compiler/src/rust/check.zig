@@ -366,7 +366,7 @@ const Lane = struct {
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
-                .codes = try numbered(l.keep, within, reason),
+                .codes = if (within) |x| try typedCodes(l.keep, x.code) else try numbered(l.keep, reason),
                 .reason = reason,
                 .within = within,
                 .at = .{ .crate = c, .place = place },
@@ -1335,10 +1335,8 @@ fn either(
     return report;
 }
 
-/// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
-/// which types can follow.
-fn numbered(a: A, within: ?typed_tree.Refusal, reason: S) A.Error![]const u16 {
-    if (within) |x| return typedCodes(a, x.code);
+/// Item queries write rustc's code in the reason, unless a body they need gave it: see `typed.Refusal`.
+fn numbered(a: A, reason: S) A.Error![]const u16 {
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
@@ -1419,13 +1417,13 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
     };
 }
 
-test "rust.check a fault of an item has a number, also when it comes from a body" {
+test "rust.check a fault of an item has the number that its reason starts with" {
     const t = testing;
     for ([_]struct { S, []const u16 }{
-        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{308} },
+        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{} },
         .{ "GapOpenInstance", &.{} }, .{ "other", &.{} },         .{ "E02045", &.{} },
     }) |case| {
-        const got = try numbered(t.allocator, .read(case[0]), case[0]);
+        const got = try numbered(t.allocator, case[0]);
         defer t.allocator.free(got);
         try t.expectEqualSlices(u16, case[1], got);
     }

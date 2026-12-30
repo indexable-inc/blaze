@@ -646,7 +646,7 @@ pub fn run(table: []const Case, comptime generic: bool) !void {
         const actual = if (generic) blk: {
             break :blk if (rust.compile.single(a, source.?, null, &out))
                 null
-            else |err| if (err == error.FlowFault)
+            else |err| if (err == error.FlowFault or err == error.GapFlow)
                 out.fault.?
             else
                 @errorName(err);
