@@ -660,15 +660,26 @@ test "rust.items a number written as a const argument fits its type" {
             bound ++ "));",
         "range bound that is too large for its type",
     );
-    // One of another type is an error, as in rustc, which has E0600 for `-'a'`.
+    // One of another type is an error, and so is a minus on what has none, as in rustc.
     inline for (.{
-        "u32 is 'a'..",   "u32 is b'a'..", "u32 is true..", "u32 is 1.5..",    "u8 is 1u16..=9",
-        "u32 is 1u8..=5", "i32 is -1i8..", "i32 is -'a'..", "char is 1..='z'",
-    }) |bound| try expectItems(
+        .{ "u32 is 'a'..", "E0308" },
+        .{ "u32 is b'a'..", "E0308" },
+        .{ "u32 is true..", "E0308" },
+        .{ "u32 is 1.5..", "E0308" },
+        .{ "u8 is 1u16..=9", "E0308" },
+        .{ "u32 is 1u8..=5", "E0308" },
+        .{ "char is 1..='z'", "E0308" },
+        .{ "i32 is -1i8..", "E0308" },
+        .{ "u32 is -1i8..", "E0308" },
+        .{ "u32 is -1.5..", "E0308" },
+        .{ "u32 is -1..", "E0600" },
+        .{ "i32 is -'a'..", "E0600" },
+        .{ "i32 is -true..", "E0600" },
+    }) |row| try expectItems(
         .rust2024,
         lang ++ "#[rustc_builtin_macro(pattern_type)] macro_rules! refined{($($t:tt)*)=>{}} struct S(refined!(" ++
-            bound ++ "));",
-        "E0308",
+            row[0] ++ "));",
+        row[1],
     );
     // A suffix that scales a number does not hide its size.
     inline for (.{
