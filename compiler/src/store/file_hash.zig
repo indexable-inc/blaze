@@ -1,15 +1,15 @@
 //! Digests of values and of a file's bytes, read in parts.
 const std = @import("std");
+const dense = @import("dense.zig");
 pub const Digest = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 
 /// A slice with its length, so that it ends where the next one starts. `h` is a hasher with `update`.
 pub fn add(h: anytype, items: anytype) void {
-    comptime std.debug.assert(std.meta.hasUniqueRepresentation(std.meta.Elem(@TypeOf(items))));
     var n: [8]u8 = undefined;
     std.mem.writeInt(u64, &n, items.len, .little);
     h.update(&n);
-    h.update(std.mem.sliceAsBytes(items));
+    h.update(dense.bytes(items));
 }
 
 pub fn finish(h: *Hash) Digest {

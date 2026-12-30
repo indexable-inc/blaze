@@ -4,6 +4,7 @@
 const std = @import("std");
 const tokens = @import("tokens.zig");
 const A = std.mem.Allocator;
+const dense = @import("../../store/dense.zig");
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const Hazards = @import("hazard.zig").Set;
@@ -577,8 +578,8 @@ pub const Tree = struct {
     /// Hashes the kind of each node.
     pub fn hashTags(self: *const Tree, h: anytype) void {
         h.update(std.mem.asBytes(&@as(u64, self.len())));
-        h.update(std.mem.sliceAsBytes(self.kept.tags));
-        if (self.grown) |g| h.update(std.mem.sliceAsBytes(g.rows.items(.tag)));
+        h.update(dense.bytes(self.kept.tags));
+        if (self.grown) |g| h.update(dense.bytes(g.rows.items(.tag)));
     }
 
     /// How many nodes it can have before it moves.

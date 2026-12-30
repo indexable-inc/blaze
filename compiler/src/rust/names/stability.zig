@@ -338,5 +338,6 @@ test "rust.names the arguments of a call that are read once answer for each toke
         }
     }
     // Both occur beyond the tokens of the file itself, which no call gave.
-    try t.expect(answers[1] > 20 and answers[0] > c.sources()[0].tokens.tags.len + 20);
+    try t.expect(answers[1] > 20);
+    try t.expect(answers[0] > c.sources()[0].tokens.tags.len + 20);
 }

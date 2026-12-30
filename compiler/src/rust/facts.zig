@@ -628,6 +628,35 @@ fn Walk(comptime To: type) type {
             }
         }
 
+        /// The definition that stands at `p`. False if it has digests of its own, so that no more of it belongs here.
+        fn standing(w: *Self, p: Place, d: Def) A.Error!bool {
+            const c = w.c;
+            const t = c.ast(p.buffer);
+            w.out.word(marks.definition);
+            try w.to.definition(&w.out, w.d, d);
+            if (item(c, d)) {
+                // What is around it reads the flags of its methods.
+                w.out.word(marks.nested);
+                switch (t.get(p.node)) {
+                    inline else => |x| w.flags(x),
+                }
+                return false;
+            }
+            try w.f.scalars(&w.out, w.to, w.d, d);
+            // The node of a variant with a constructor is the constructor's, and the attributes are the variant's.
+            const named = if (c.row(d).kind == .constructor) c.row(d).parent else d;
+            if (named != d) try w.f.scalars(&w.out, w.to, w.d, named);
+            // The node has each `cfg_attr` as it is written, and this what it gave.
+            for (c.attrs(named)) |x| try w.node(x);
+            w.to.stands(d, w.d, w.part);
+            // An `assert` quotes this text while a body is lowered. Any other text is quoted while instances are made,
+            // and `mono/quote.zig` lets no such instance be kept.
+            if (c.row(d).kind == .closure and extent.quotedArgument(t, p.node) != null) {
+                try w.quoted(extent.expressionText(w.a, t, c.view(p.buffer), p.node));
+            }
+            return true;
+        }
+
         fn node(w: *Self, p: Place) A.Error!void {
             const c = w.c;
             // `Crate.active` looks through what is around an element; each of those comes here itself.
@@ -637,30 +666,7 @@ fn Walk(comptime To: type) type {
             if (kind == .doc) return;
             if (w.met) |m| try m.list.append(m.a, p);
             if (c.owners.get(p)) |d| {
-                if (d != w.d and d.owner() == c.options.id) {
-                    w.out.word(marks.definition);
-                    try w.to.definition(&w.out, w.d, d);
-                    if (item(c, d)) {
-                        // It has digests of its own. What is around it reads the flags of its methods.
-                        w.out.word(marks.nested);
-                        return switch (t.get(p.node)) {
-                            inline else => |x| w.flags(x),
-                        };
-                    }
-                    try w.f.scalars(&w.out, w.to, w.d, d);
-                    // The node of a variant with a constructor is the constructor's, and the attributes are the
-                    // variant's.
-                    const named = if (c.row(d).kind == .constructor) c.row(d).parent else d;
-                    if (named != d) try w.f.scalars(&w.out, w.to, w.d, named);
-                    // The node has each `cfg_attr` as it is written, and this what it gave.
-                    for (c.attrs(named)) |x| try w.node(x);
-                    w.to.stands(d, w.d, w.part);
-                    // An `assert` quotes this text while a body is lowered. Any other text is quoted while instances
-                    // are made, and `mono/quote.zig` lets no such instance be kept.
-                    if (c.row(d).kind == .closure and extent.quotedArgument(t, p.node) != null) {
-                        try w.quoted(extent.expressionText(w.a, t, c.view(p.buffer), p.node));
-                    }
-                }
+                if (d != w.d and d.owner() == c.options.id and !try w.standing(p, d)) return;
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
