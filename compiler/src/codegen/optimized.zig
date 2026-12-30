@@ -150,17 +150,18 @@ pub const Session = struct {
         };
     }
 
-    fn take(context: *anyopaque, a: A, scratch: A, i: usize, f: *F) !bool {
-        return of(context).round.?.take(a, scratch, i, f);
+    fn take(context: *anyopaque, a: A, scratch: A, i: usize, f: *F, borrowed: bool) !Kept.Hit {
+        return of(context).round.?.take(a, scratch, i, f, borrowed);
     }
 
-    fn close(context: *anyopaque, m: *const ssa.Module) !void {
+    fn close(context: *anyopaque, m: *const ssa.Module, unchanged: []const bool) !void {
         const s = of(context);
         const r = &s.round.?;
         defer {
             r.deinit();
             s.round = null;
         }
+        assert(unchanged.len == m.functions.items.len);
         const store = &s.store.?;
         const sa = s.arena.?.allocator();
         var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
@@ -182,9 +183,15 @@ pub const Session = struct {
             s.made += 1;
             s.outside += 1;
             if (store.rows.contains(key) or s.pending.contains(key)) continue;
+            // A 0-byte payload is the sentinel for an unchanged function (encoded bodies are >= 20 bytes).
+            if (unchanged[i]) {
+                try s.pending.put(sa, key, "");
+                continue;
+            }
             _ = scratch_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
             w = .{ .by = {}, .a = scratch_arena.allocator() };
             if (!try encode(&w, r, i, f)) continue;
+            assert(w.bytes.items.len != 0);
             const copy = try sa.dupe(u8, w.bytes.items);
             try s.pending.put(sa, key, copy);
             s.pending_payload_bytes += copy.len;
@@ -405,8 +412,8 @@ const Round = struct {
         smp.free(c.slots);
     }
 
-    fn take(c: *Round, a: A, scratch: A, i: usize, f: *F) !bool {
-        if (f.machine != null or f.insts.len == 0) return false;
+    fn take(c: *Round, a: A, scratch: A, i: usize, f: *F, borrowed: bool) !Kept.Hit {
+        if (f.machine != null or f.insts.len == 0) return .miss;
         var refs: Refs = .{};
 
         var h = Hash.init(.{});
@@ -414,7 +421,7 @@ const Round = struct {
         digest.add(&h, c.is_final);
         digest.add(&h, c.layout);
         digest.add(&h, if (c.settled) |s| s[i] else false);
-        if (!try c.hashModuleFacts(&h, scratch, i, f, &refs)) return false;
+        if (!try c.hashModuleFacts(&h, scratch, i, f, &refs)) return .miss;
 
         var key: pack.Key = undefined;
         h.final(&key);
@@ -423,14 +430,19 @@ const Round = struct {
         else
             c.session.pending.get(key);
         if (bytes) |payload| {
+            if (payload.len == 0) {
+                if (borrowed) f.* = try f.clone(a);
+                c.slots[i] = .{ .key = key, .hit = true };
+                return .unchanged;
+            }
             var reader: squeeze.Reader = .{ .by = {}, .bytes = payload };
             try restore(&reader, a, f, &refs);
             c.slots[i] = .{ .key = key, .hit = true };
-            return true;
+            return .changed;
         }
         c.slots[i] = .{ .key = key, .hit = false };
         c.refs[i] = try refs.save(heap.smp_allocator);
-        return false;
+        return .miss;
     }
 
     fn hashModuleFacts(c: *const Round, h: *Hash, scratch: A, fn_idx: usize, f: *const F, refs: *Refs) A.Error!bool {
