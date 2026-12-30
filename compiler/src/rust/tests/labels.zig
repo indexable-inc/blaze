@@ -57,6 +57,7 @@ test "rust.names a label that is in scope is reached" {
         .{ "fn f() { 'a: loop { macro_rules! m { () => { continue 'a } } m!(); } }", &.{} },
         .{ "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } { m!() } } }", &.{} },
         .{ "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } 'a: loop { m!() } } }", &.{} },
+        .{ "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } use m as k; { k!() } } }", &.{} },
         .{ "macro_rules! m { ($l:lifetime) => { loop { break $l; } } } fn f() { 'a: loop { m!('a); } }", &.{} },
         .{ "macro_rules! m { ($($t:tt)*) => { 'a: loop { $($t)* } } } fn f() { 'a: loop { m!(break 'a;); } }", &.{} },
     });
@@ -76,6 +77,12 @@ test "rust.names a label that no code around the jump has does not exist" {
         "macro_rules! m { ($e:expr) => { 'a: loop { $e } } } fn f() { m!(break 'a); }",
         "fn f() { macro_rules! m { () => { break 'a } } 'a: loop { m!(); } }",
         "fn f() { 'b: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
+        // A macro that is called by its path knows no label where its declaration is not around the call and before it.
+        "fn f() { 'a: loop { #[macro_export] macro_rules! m { () => { break 'a } } } loop { crate::m!(); } }",
+        "fn f() { 'a: loop { #[macro_export] macro_rules! m { () => { break 'a } } } } fn g() { 'a: loop { crate::m!(); } }",
+        "fn f() { 'a: { { #[macro_export] macro_rules! m { () => { break 'a } } } mod n { fn g() { loop { crate::m!(); } } } } }",
+        "fn f() { 'a: loop { k!(); macro_rules! m { () => { break 'a } } use m as k; } }",
+        "fn f() { 'a: loop { fn g() { loop { k!(); } } macro_rules! m { () => { break 'a } } use m as k; } }",
     });
 }
 
@@ -95,6 +102,7 @@ test "rust.names a jump does not leave its closure, async block, constant or ite
         "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } || m!(); } }",
         "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } { fn g() { loop { m!(); } } } } }",
         "macro_rules! m { () => { break 'b } } fn f() { 'a: loop { macro_rules! m { () => { break 'a } } { fn g() { loop { m!(); } } } } }",
+        "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } use m as k; { fn g() { loop { k!(); } } } } }",
         // The nearer label is not the one that the macro names.
         "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
         "fn f() { 'a: loop { macro_rules! m { () => { fn g() { loop { break 'a; } } } } m!(); } }",

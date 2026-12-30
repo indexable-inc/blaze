@@ -32,7 +32,8 @@ pub const Emitted = struct {
         return a.end < b.end;
     }
 
-    fn before(c: *const Crate, a: Def, b: Def) bool {
+    /// Whether one declaration stands before another in the text.
+    pub fn before(c: *const Crate, a: Def, b: Def) bool {
         return earlier(c, c.sites.items[a.index], c.sites.items[b.index]);
     }
 
@@ -118,7 +119,7 @@ const attrs = @import("../attrs.zig");
 const Symbol = ids.Symbol;
 const Place = defs.Place;
 /// `context` is of the macro's name, `written` of the token before the expansion.
-const Site = struct { def: Def, name: Symbol, context: ids.Context, written: ids.Context };
+pub const Site = struct { def: Def, name: Symbol, context: ids.Context, written: ids.Context };
 
 pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
     if (ctx == .root or @backingInt(ctx) > c.contexts.items.len) return null;

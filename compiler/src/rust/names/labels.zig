@@ -5,6 +5,7 @@ const ids = @import("../ids.zig");
 const Place = @import("defs.zig").Place;
 const collect = @import("collect.zig");
 const Crate = @import("crate.zig").Crate;
+const Walk = @import("late.zig").Walk;
 const A = std.mem.Allocator;
 const assert = std.debug.assert;
 
@@ -48,11 +49,12 @@ pub fn around(c: *const Crate, item: ids.Def) ?u32 {
     return null;
 }
 
-/// The index of the label that a jump names, also where it cannot reach it. `innermost` is the one around the jump.
-/// What a local macro wrote means what it would where the macro stands.
-pub fn named(c: *const Crate, innermost: ?u32, name: ids.Symbol, written: ids.Context) ?u32 {
+/// The index of the label that a jump here names, also where it cannot reach it. What a local macro wrote means what it
+/// would where the macro stands, if that is before the jump and in a block around it.
+pub fn named(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
+    const c = w.c;
     var context = written;
-    var last = innermost;
+    var last = w.here.innermost;
     while (true) {
         while (last) |i| {
             const x = c.labels.all.items[i];
@@ -60,6 +62,7 @@ pub fn named(c: *const Crate, innermost: ?u32, name: ids.Symbol, written: ids.Co
             last = x.around;
         }
         const site = collect.localSite(c, context) orelse return null;
+        if (!w.follows(site)) return null;
         last = c.labels.blocks.get(c.column(site.def, .parent)) orelse return null;
         assert(@backingInt(site.written) < @backingInt(context));
         context = site.written;

@@ -258,6 +258,8 @@ fn solve(w: *Walk) anyerror!void {
 }
 
 pub const localSite = lexical.localSite;
+pub const Site = lexical.Site;
+pub const declaredBefore = lexical.Emitted.before;
 
 pub fn declaration(tag: tree.Tag) bool {
     return switch (tag) {
