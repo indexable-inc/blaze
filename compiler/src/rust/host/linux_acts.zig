@@ -6,6 +6,7 @@ const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const worker = @import("linux_worker.zig");
 const Bounds = @import("bounds.zig").Bounds;
+const Status = @import("bounds.zig").Status;
 const mode_at = @import("linux_answers.zig").mode_at;
 const S = []const u8;
 const debug = std.debug;
@@ -533,7 +534,7 @@ fn attempt(
     p: *const Place,
     act: *const fn (*const Place) usize,
     job: ?worker.Job,
-) !struct { status: worker.Status, result: ?usize } {
+) !struct { status: Status, result: ?usize } {
     const say = try worker.pipe();
     defer _ = linux.close(say[0]);
     const x: Try = .{ .place = p, .act = act, .say = say[1] };
@@ -545,11 +546,11 @@ fn attempt(
             _ = linux.chdir(p.source);
             Try.run(&x);
         };
-        j.copied = worker.resident() catch linux.exit_group(@backingInt(worker.Status.supervisor));
+        j.copied = worker.resident() catch linux.exit_group(@backingInt(Status.supervisor));
         j.start = .{ .call = .{ .context = &x, .run = Try.run } };
         const status = worker.run(a, j) catch |err| {
             debug.print("worker: {t}\n", .{err});
-            linux.exit_group(@backingInt(worker.Status.supervisor));
+            linux.exit_group(@backingInt(Status.supervisor));
         };
         linux.exit_group(@backingInt(status));
     }
@@ -582,7 +583,7 @@ const script_bounds: Bounds = .{
 const Ends = struct {
     name: S,
     do: *const fn (*const Place) usize,
-    status: worker.Status,
+    status: Status,
     /// What the run waits for, which is its whole limit unless a row says less.
     awaited_bytes: u64 = run_memory_bytes,
     /// What the machine keeps for others.
@@ -947,7 +948,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         }
     };
     job.forks = true;
-    const ProcessCase = struct { limit: u64, children: usize, do: *const fn (*const Place) usize, want: worker.Status };
+    const ProcessCase = struct { limit: u64, children: usize, do: *const fn (*const Place) usize, want: Status };
     for ([_]ProcessCase{
         .{ .limit = 1, .children = 1, .do = spawnMany.concurrently(1), .want = .processes },
         .{ .limit = 16, .children = 15, .do = spawnMany.concurrently(15), .want = .done },
@@ -1312,7 +1313,7 @@ test "rust.host a script with tools may run programs in build dependencies, stil
             return tryExec(place.input);
         }
     }.run, tools_job);
-    try t.expectEqual(worker.Status.done, ran_probe.status);
+    try t.expectEqual(Status.done, ran_probe.status);
     try t.expectEqual(@as(?usize, 0), ran_probe.result);
     try temp.dir.access(t.io, "work/out/child_made", .{});
     try t.expectError(error.FileNotFound, temp.dir.access(t.io, "work/dep/new", .{}));
@@ -1323,7 +1324,7 @@ test "rust.host a script with tools may run programs in build dependencies, stil
             return tryExec(place.moved);
         }
     }.run, tools_job);
-    try t.expectEqual(worker.Status.done, ran_true.status);
+    try t.expectEqual(Status.done, ran_true.status);
     try t.expectEqual(@as(?usize, 0), ran_true.result);
     for ([_]*const fn (*const Place) usize{
         struct {
@@ -1338,7 +1339,7 @@ test "rust.host a script with tools may run programs in build dependencies, stil
         }.run,
     }) |mutate| {
         const res = try attempt(a, p, mutate, tools_job);
-        try t.expectEqual(worker.Status.done, res.status);
+        try t.expectEqual(Status.done, res.status);
         try t.expect(refuses(linux.errno(res.result.?)));
     }
 
@@ -1363,7 +1364,7 @@ test "rust.host a script with tools may run programs in build dependencies, stil
         const free = try attempt(a, p, act, null);
         try t.expectEqual(@as(?usize, 0), free.result);
         const bound = try attempt(a, p, act, tools_job);
-        try t.expectEqual(worker.Status.done, bound.status);
+        try t.expectEqual(Status.done, bound.status);
         try t.expect(refuses(linux.errno(bound.result.?)));
     }
 
@@ -1380,7 +1381,7 @@ test "rust.host a script with tools may run programs in build dependencies, stil
                 return reads(place.input);
             }
         }.run, no_tools_job);
-        try t.expectEqual(worker.Status.done, can_read.status);
+        try t.expectEqual(Status.done, can_read.status);
         try t.expect(ok(can_read.result.?));
         const direct_exec = try attempt(a, p, struct {
             fn run(place: *const Place) usize {
@@ -1389,20 +1390,20 @@ test "rust.host a script with tools may run programs in build dependencies, stil
                 return linux.execve(place.input, &argv, &env);
             }
         }.run, no_tools_job);
-        try t.expectEqual(worker.Status.done, direct_exec.status);
+        try t.expectEqual(Status.done, direct_exec.status);
         try t.expect(refuses(linux.errno(direct_exec.result.?)));
     }
 }
 
-/// Runs a `worker.Job` with `.program` start inside a forked supervisor process and returns its `worker.Status`.
-fn runProgram(a: mem.Allocator, job: worker.Job) !worker.Status {
+/// Runs a `worker.Job` with `.program` start inside a forked supervisor process and returns its `Status`.
+fn runProgram(a: mem.Allocator, job: worker.Job) !Status {
     const pid = linux.fork();
     if (pid == 0) {
         var j = job;
-        j.copied = worker.resident() catch linux.exit_group(@backingInt(worker.Status.supervisor));
+        j.copied = worker.resident() catch linux.exit_group(@backingInt(Status.supervisor));
         const status = worker.run(a, j) catch |err| {
             debug.print("worker: {t}\n", .{err});
-            linux.exit_group(@backingInt(worker.Status.supervisor));
+            linux.exit_group(@backingInt(Status.supervisor));
         };
         linux.exit_group(@backingInt(status));
     }
@@ -1669,11 +1670,11 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     }
     var without_target = job;
     without_target.grants = stripped.items;
-    try t.expectEqual(worker.Status.failed, try runProgram(a, without_target));
+    try t.expectEqual(Status.failed, try runProgram(a, without_target));
 
     // With `parse()`'s transitive DT_NEEDED grants, ld-linux loads `target` + all transitive deps cleanly, while
     // `unrelated` in `/usr/lib` and `other/secret` remain refused (exit 0 -> Status.done).
-    try t.expectEqual(worker.Status.done, try runProgram(a, job));
+    try t.expectEqual(Status.done, try runProgram(a, job));
 }
 
 test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME without exec or host HOME access" {
@@ -1774,7 +1775,7 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
                 return 0;
             }
         }.f, job);
-        try t.expectEqual(worker.Status.done, rw.status);
+        try t.expectEqual(Status.done, rw.status);
         try t.expectEqual(@as(?usize, 0), rw.result);
 
         // Setuid chmod inside HOME, reading simulated/real host HOME, and execve inside HOME are all refused.
@@ -1806,7 +1807,7 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
         };
         for (denied_acts) |act| {
             const bound = try attempt(a, &p, act, job);
-            try t.expectEqual(worker.Status.done, bound.status);
+            try t.expectEqual(Status.done, bound.status);
             try t.expect(refuses(linux.errno(bound.result.?)));
         }
         // Real host HOME cannot be opened as a directory either (when distinct from our tmpdir ancestor).
@@ -1816,7 +1817,7 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
                     return opened(pl.link, .{ .DIRECTORY = true });
                 }
             }.f, job);
-            try t.expectEqual(worker.Status.done, host_open.status);
+            try t.expectEqual(Status.done, host_open.status);
             try t.expect(refuses(linux.errno(host_open.result.?)));
         }
     }

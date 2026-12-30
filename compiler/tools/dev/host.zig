@@ -29,9 +29,18 @@ const tools = [_]S{
     "clang", "clang++",    "gcc",                  "g++",
     "ar",    "ranlib",     "x86_64-linux-gnu-gcc",
 };
-/// Processor seconds, bytes of a file, idle and total wall time in ns, bytes of memory, processes,
-/// bytes of memory that are ready before it starts, and those that stay for other programs: none, as this is a check.
-const limits = "5,67108864,5000000000,900000000000,268435456,16,268435456,0";
+
+/// It keeps nothing for other programs, as this is a check.
+const bounds: @import("host_bounds").Bounds = .{
+    .cpu_s = 5,
+    .file_bytes = 64 << 20,
+    .wall_ns = 5 * std.time.ns_per_s,
+    .all_ns = 900 * std.time.ns_per_s,
+    .memory_bytes = 256 << 20,
+    .processes = 16,
+    .awaited_bytes = 256 << 20,
+    .spare_bytes = 0,
+};
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (args.len != 0) return error.Usage;
@@ -71,7 +80,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     });
     try d.run(.{
         .argv = &.{
-            "/usr/bin/env",           "-i",          try f.at("worker"), limits,
+            "/usr/bin/env",           "-i",          try f.at("worker"), try bounds.text(d.a),
             try f.at("client.dylib"), try f.at(src), try f.at("macros"), try f.at("dependency"),
         },
         .log = try f.at("client.log"),
@@ -325,7 +334,7 @@ fn startup(d: *Dev, f: Fixture) !void {
         const start = Io.Clock.awake.now(d.io);
         var child = try process.spawn(d.io, .{
             .argv = &.{
-                try f.at("worker"), limits,       try f.at("script.dylib"), try f.at(src),
+                try f.at("worker"), try bounds.text(d.a), try f.at("script.dylib"), try f.at(src),
                 try f.at("out"),    "CASE=ready",
             },
             .environ_map = &env,

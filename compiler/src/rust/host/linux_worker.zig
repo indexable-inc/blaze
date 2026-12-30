@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const answers = @import("linux_answers.zig");
 const Bounds = @import("bounds.zig").Bounds;
+const Status = @import("bounds.zig").Status;
 const Tree = linux_tree.Tree;
 const read = linux_tree.read;
 const A = std.mem.Allocator;
@@ -22,27 +23,6 @@ const testing = std.testing;
 const math = std.math;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
-
-/// As in worker.c.
-pub const Status = enum(u8) {
-    done = 0,
-    arguments = 64,
-    preparation = 65,
-    directory = 66,
-    confinement = 67,
-    variable = 68,
-    image = 69,
-    entry = 70,
-    supervisor = 71,
-    failed = 72,
-    clock = 73,
-    memory = 74,
-    busy = 75,
-    processes = 76,
-    tool_killed = 77,
-    processor = 78,
-    file_size = 79,
-};
 
 /// Only a script with tools reads these: libsodium aborts without them.
 pub const random = [_]rules.Grant{

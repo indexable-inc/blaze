@@ -1366,13 +1366,13 @@ const Fixture = struct {
     }
 
     /// Starts the worker itself, with a script that waits for ever.
-    fn waiting(f: *Fixture, dir: S, limits: S) !process.Child {
+    fn waiting(f: *Fixture, dir: S, bounds: Bounds) !process.Child {
         const a = f.arena.allocator();
         var clean = process.Environ.Map.init(a);
         return process.spawn(testing.io, .{
             .argv = &.{
                 f.runner.worker,
-                limits,
+                try bounds.text(a),
                 try join(a, &.{ f.root, "tool_fixture" }),
                 try join(a, &.{ f.root, "csrc" }),
                 dir,
@@ -1507,7 +1507,8 @@ test "rust.host a supervisor that is stopped stops its script" {
     const a = f.arena.allocator();
     const io = testing.io;
     const dir = try f.out("wait");
-    var worker = try f.waiting(dir, try host.Limits.program.bounds(0).text(a));
+    // It keeps nothing for other programs.
+    var worker = try f.waiting(dir, host.Limits.program.bounds(0));
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
         if (mem.endsWith(u8, text, "\n")) break try fmt.parseInt(posix.pid_t, text[0 .. text.len - 1], 10);
@@ -1526,7 +1527,7 @@ test "rust.host a script that holds more than it waited for ends once the machin
     var bounds = host.Limits.program.bounds(0);
     bounds.awaited_bytes = 0;
     bounds.spare_bytes = std.math.maxInt(u64);
-    var worker = try f.waiting(try f.out("hold"), try bounds.text(f.arena.allocator()));
+    var worker = try f.waiting(try f.out("hold"), bounds);
     try testing.expectEqual(process.Child.Term{ .exited = 75 }, try worker.wait(testing.io));
 }
 
@@ -1609,16 +1610,16 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
     try testing.expectError(error.HostProcessesExceeded, f.child("swarm"));
     // Four processes, each below the limit that they exceed together.
     var small = host.Limits.program;
-    small.memory = 256 << 20;
+    small.memory_bytes = 256 << 20;
     f.runner.limits = small;
     try testing.expectError(error.HostMemoryExceeded, f.child("grow"));
     small = host.Limits.program;
-    small.cpu = 1;
+    small.cpu_s = 1;
     f.runner.limits = small;
     try testing.expectError(error.HostTimeExceeded, f.child("burn"));
     // Only the seconds that nothing works in count for this one.
     small = host.Limits.program;
-    small.wall = 1;
+    small.wall_s = 1;
     f.runner.limits = small;
     _ = try f.child("work");
     try testing.expectError(error.HostTimeExceeded, f.child("sleep"));

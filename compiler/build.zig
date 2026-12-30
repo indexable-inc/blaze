@@ -507,6 +507,17 @@ fn claim(step: *Build.Step.Compile, gigabytes: u64) void {
         step.step.max_rss = gigabytes * 1000 * 1000 * 1000;
 }
 
+/// The files of the compiler that the maintainer's tools use too.
+fn addShared(b: *Build, tools: *Build.Module, target: Build.ResolvedTarget) void {
+    for ([_][2][]const u8{
+        .{ "rust_lexer", "src/dev_lexer.zig" },
+        .{ "sample_report", "src/project/sample_report.zig" },
+        .{ "host_bounds", "src/rust/host/bounds.zig" },
+    }) |file| {
+        tools.addImport(file[0], b.createModule(.{ .root_source_file = b.path(file[1]), .target = target }));
+    }
+}
+
 /// The maintainer's tools, in compiler/tools/bin of the checkout. `users` bring them along, so that a new checkout has
 /// them after its first build. Returns the step that runs their tests.
 fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) *Build.Step {
@@ -517,14 +528,7 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
         .optimize = .safe,
         .link_libc = true,
     });
-    host.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }),
-    );
-    host.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = b.graph.host }),
-    );
+    addShared(b, host, b.graph.host);
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -549,14 +553,7 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
-    there.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }),
-    );
-    there.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = target }),
-    );
+    addShared(b, there, target);
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));

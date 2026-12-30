@@ -13,6 +13,7 @@ const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Bounds = @import("bounds.zig").Bounds;
+const Status = @import("bounds.zig").Status;
 const cache = @import("cache.zig");
 const platform = @import("../../accel/platform.zig");
 const Io = std.Io;
@@ -23,6 +24,8 @@ const process = std.process;
 const ArrayList = std.ArrayList;
 const assert = std.debug.assert;
 const heap = std.heap;
+const testing = std.testing;
+const time = std.time;
 
 pub const Output = struct {
     digest: [32]u8,
@@ -78,17 +81,16 @@ pub const Program = union(enum) {
 
 /// What one run may use. No answer depends on them, and none of a run that met one is stored: so they are in no key.
 pub const Limits = struct {
-    /// Seconds of the processor, of a program and of each that it starts.
-    cpu: u64,
-    /// Bytes of one written file.
-    file: u64 = 64 << 20,
-    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run
-    /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
-    wall: u64,
-    all: u64,
-    /// Resident bytes. A run that holds less, but more than it waited for, is ended too once the machine has no more
-    /// ready.
-    memory: u64 = 1 << 30,
+    /// Of the processor, of a program and of each that it starts.
+    cpu_s: u64,
+    /// Of one written file.
+    file_bytes: u64 = 64 << 20,
+    /// In which neither the program nor a tool worked, and of the clock in all. They only end a run that waits for
+    /// ever: on a loaded Mac, a build with 30 s of work took more than 180.
+    wall_s: u64,
+    all_s: u64,
+    /// Resident. A run that holds less, but more than it waited for, is ended too once the machine has no more ready.
+    memory_bytes: u64 = 1 << 30,
     /// Living processes of the run.
     processes: u64 = default_processes,
 
@@ -108,38 +110,38 @@ pub const Limits = struct {
         assert(default_processes <= builder_processes);
         assert(builder_processes <= Bounds.processes_max);
         assert(awaited_bytes_max > 0);
-        assert(awaited_bytes_max <= tool.memory);
+        assert(awaited_bytes_max <= tool.memory_bytes);
     }
 
-    pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900, .memory = 256 << 20 };
+    pub const library: Limits = .{ .cpu_s = 5, .wall_s = 5, .all_s = 900, .memory_bytes = 256 << 20 };
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
     /// from C++ waits for its tools for half an hour. One that parses a large crate with syn took 622 MiB.
-    pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
+    pub const program: Limits = .{ .cpu_s = 120, .wall_s = 180, .all_s = 3600 };
     /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
     /// Parallel builds (`NUM_JOBS` up to 8) may run a build driver, subshells, and tool shims concurrently.
-    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600, .processes = builder_processes };
+    pub const builder: Limits = .{ .cpu_s = 600, .wall_s = 180, .all_s = 3600, .processes = builder_processes };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
-    pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
+    pub const macros: Limits = .{ .cpu_s = 120, .wall_s = 180, .all_s = 3600, .memory_bytes = 512 << 20 };
     /// Has room for one large source file, and for Zig's parallel C/C++ runtime compiles on many-core machines.
     pub const tool: Limits = .{
-        .cpu = 600,
-        .file = 1 << 30,
-        .wall = 600,
-        .all = 600,
-        .memory = 4 << 30,
+        .cpu_s = 600,
+        .file_bytes = 1 << 30,
+        .wall_s = 600,
+        .all_s = 600,
+        .memory_bytes = 4 << 30,
         .processes = 256,
     };
 
     /// On a machine with this much memory.
     pub fn bounds(l: Limits, all_bytes: u64) Bounds {
         return .{
-            .cpu_s = l.cpu,
-            .file_bytes = l.file,
-            .wall_ns = l.wall * std.time.ns_per_s,
-            .all_ns = l.all * std.time.ns_per_s,
-            .memory_bytes = l.memory,
+            .cpu_s = l.cpu_s,
+            .file_bytes = l.file_bytes,
+            .wall_ns = l.wall_s * time.ns_per_s,
+            .all_ns = l.all_s * time.ns_per_s,
+            .memory_bytes = l.memory_bytes,
             .processes = l.processes,
-            .awaited_bytes = @min(l.memory, awaited_bytes_max),
+            .awaited_bytes = @min(l.memory_bytes, awaited_bytes_max),
             .spare_bytes = @min(spare_bytes_max, all_bytes / 4),
         };
     }
@@ -446,29 +448,27 @@ pub const Runner = struct {
 
     /// What the worker's status says about the guest.
     pub fn ended(term: process.Child.Term) !void {
-        switch (term) {
-            .exited => |code| switch (code) {
-                0 => {},
-                67 => return error.HostConfinementUnavailable,
-                71 => return error.HostSupervisorFailed,
-                73, 78 => return error.HostTimeExceeded,
-                74 => return error.HostMemoryExceeded,
-                // This machine had no room for the guest's probes, did not have the memory ready within a minute, had
-                // no more once the guest held what it waited for, or killed a guest that is no tool, as a system does
-                // that runs out of memory. A later run can succeed, unless the machine is too small for it.
-                75 => return error.HostMachineBusy,
-                76 => return error.HostProcessesExceeded,
-                77 => return error.HostToolKilled,
-                79 => return error.HostFileSizeExceeded,
-                else => return error.HostGuestFailed,
-            },
-            else => return error.HostSupervisorFailed,
+        if (term != .exited) return error.HostSupervisorFailed;
+        switch (Status.of(term) orelse return error.HostGuestFailed) {
+            .done => {},
+            .confinement => return error.HostConfinementUnavailable,
+            .supervisor => return error.HostSupervisorFailed,
+            .clock, .processor => return error.HostTimeExceeded,
+            .memory => return error.HostMemoryExceeded,
+            // This machine had no room for the guest's probes, did not have the memory ready within a minute, had no
+            // more once the guest held what it waited for, or killed a guest that is no tool, as a system does that
+            // runs out of memory. A later run can succeed, unless the machine is too small for it.
+            .busy => return error.HostMachineBusy,
+            .processes => return error.HostProcessesExceeded,
+            .tool_killed => return error.HostToolKilled,
+            .file_size => return error.HostFileSizeExceeded,
+            .arguments, .preparation, .directory, .variable, .image, .entry, .failed => return error.HostGuestFailed,
         }
     }
 };
 
 test "rust.host confined program runs only itself and the shims" {
-    const t = std.testing;
+    const t = testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -599,7 +599,7 @@ pub const expansion = @import("expansion.zig");
 pub const batch = @import("batch.zig");
 
 test "rust.host command authority belongs to the script runtime only" {
-    const t = std.testing;
+    const t = testing;
     var runner: Runner = .{ .io = t.io, .worker = "", .program = .{ .script = null } };
     try t.expectEqual(Limits.program, runner.program.?.defaults());
     try t.expectError(error.ExpectedMacroRuntime, runner.expand(t.allocator, "", "", "", &.{}, ""));
@@ -613,7 +613,7 @@ test "rust.host command authority belongs to the script runtime only" {
 
 test "rust.host runner emits executable dependency grants only with tools and validates all paths" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const t = std.testing;
+    const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -657,14 +657,28 @@ test "rust.host a machine with little memory keeps less of it for other programs
         .{ .limits = .program, .all_bytes = 4 * gb, .awaited_bytes = 1 * gb, .spare_bytes = 1 * gb },
     }) |case| {
         const bounds = case.limits.bounds(case.all_bytes);
-        try std.testing.expect(bounds.valid());
-        try std.testing.expectEqual(case.awaited_bytes, bounds.awaited_bytes);
-        try std.testing.expectEqual(case.spare_bytes, bounds.spare_bytes);
+        try testing.expect(bounds.valid());
+        try testing.expectEqual(case.awaited_bytes, bounds.awaited_bytes);
+        try testing.expectEqual(case.spare_bytes, bounds.spare_bytes);
     }
 }
 
+test "rust.host each limit is where the worker reads it" {
+    const gb = 1 << 30;
+    try testing.expectEqual(Bounds{
+        .cpu_s = 600,
+        .file_bytes = 64 << 20,
+        .wall_ns = 180 * time.ns_per_s,
+        .all_ns = 3600 * time.ns_per_s,
+        .memory_bytes = 1 * gb,
+        .processes = 64,
+        .awaited_bytes = 1 * gb,
+        .spare_bytes = 2 * gb,
+    }, Limits.builder.bounds(8 * gb));
+}
+
 test "rust.host confined home creates fresh cache directory, clears stale state, and cleans up" {
-    const t = std.testing;
+    const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -693,7 +707,7 @@ test "rust.host confined home creates fresh cache directory, clears stale state,
 
 test "rust.host confined script sees writable per-run HOME and XDG_CACHE_HOME without polluting OUT_DIR" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
-    const t = std.testing;
+    const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

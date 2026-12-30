@@ -29,7 +29,7 @@ supervisor knows them by a name in their profile, which nothing can leave (`ours
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
 no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
 nor a tool works end one that sleeps for ever, so a loaded machine ends no run for being idle. The clock alone ends a
-run only after `Limits.all`.
+run only after `Limits.all_s`.
 
 Before a run starts, its worker waits up to a minute for memory: for the limit of the run or
 `Limits.awaited_bytes_max`, whichever is less, beside the reserve for the person's own programs (`Limits.bounds`).
