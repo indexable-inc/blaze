@@ -541,8 +541,13 @@ pub const Kept = struct {
         for (k.db.crates.unkept[f.crates..]) |c| {
             add(&h, c.sources().len);
             c.hashFiles(if (positions) .names_and_lines else .names, &h);
-            // What a macro gave stands where it took it from.
-            if (positions) for (c.sources()) |*source| source.tokens.origin.hash(&h);
+            // What a macro passed on stands where it took it from, and what it wrote itself at its call.
+            if (positions) {
+                for (c.sources()) |*source| {
+                    source.tokens.origin.hash(&h);
+                    if (source.from == .call) add(&h, source.from.call);
+                }
+            }
         }
         return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
     }

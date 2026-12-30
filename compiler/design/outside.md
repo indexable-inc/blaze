@@ -44,8 +44,8 @@ The keys, by what they find:
     some.
 - Where an answer follows from a line, such as a constant that reads its own, `exact` has the names and lines of the
   files of any other crate.
-- A program that was linked before is found by `Kept.layoutKey`: the names and lines of its files, and where each token of
-  a macro came from.
+- A program that was linked before is found by `Kept.layoutKey`: the names and lines of its files, where each macro was
+  called and where each of its tokens came from.
 - The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script
   printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
   read is equal.
@@ -61,7 +61,7 @@ the text of `global_asm!`, and the attribute that a `cfg_attr` gave. Of each tok
 wrote it, because a number that is too large wraps there and is an error elsewhere, and whether a macro older than 2021
 took it for a path, where a trait is an object without `dyn`. Under `--rust-version` it is also whether the crate wrote
 the name of a method itself, because only then the method can be too new. The spaces of text that a message quotes count
-too: the argument of a `code` parameter, a `requires` and an `ensures`.
+too: a comparison that is the argument of a `code` parameter, a `requires` and an `ensures`.
 
 ## The name of code
 

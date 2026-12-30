@@ -579,9 +579,9 @@ fn Walk(comptime To: type) type {
                 w.out.word(marks.edition);
                 w.out.word(@backingInt(edition));
             }
-            // Which macro wrote it is a number that every call before it moves. Of that `overflowing.zig` asks only the
-            // first, `paths.zig` the second, and `stability.zig` what `node` marks. The spaces count where a message
-            // quotes them, which `quoted` hashes.
+            // The number of the macro that wrote it moves with every call before it, so only what a check asks is here:
+            // `overflowing.zig` whether another crate's macro wrote it, `paths.zig` whether an old macro took it for a
+            // path. `node` marks what `stability.zig` asks, and `quoted` hashes the spaces that a message shows.
             if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
             if (tokens.bareAt(t)) w.out.word(marks.bare);
         }
@@ -655,9 +655,9 @@ fn Walk(comptime To: type) type {
                     // The node has each `cfg_attr` as it is written, and this what it gave.
                     for (c.attrs(named)) |x| try w.node(x);
                     w.to.stands(d, w.d, w.part);
-                    // The argument of a `code` parameter has a definition, and is neither a closure nor a block. An
-                    // `assert` quotes it.
-                    if (c.row(d).kind == .closure and kind != .expr_closure and kind != .block) {
+                    // `body/lower/assert.zig` quotes a comparison that is the argument of a `code` parameter. Any other
+                    // text is quoted while instances are made, and `mono/quote.zig` lets no such instance be kept.
+                    if (c.row(d).kind == .closure and (kind == .expr_binary or kind == .expr_paren)) {
                         try w.quoted(extent.expressionText(w.a, t, c.view(p.buffer), p.node));
                     }
                 }

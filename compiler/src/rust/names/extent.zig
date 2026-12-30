@@ -132,13 +132,15 @@ pub fn expressionText(a: A, t: *const tree.Tree, view: tt.View, body: tree.Index
 }
 
 /// The words of a `requires`, an `ensures` or the range of a parameter, for messages. `node` is the condition or the
-/// attribute, which has something in its parentheses.
+/// attribute.
 pub fn conditionText(a: A, t: *const tree.Tree, view: tt.View, node: tree.Index) ![]const u8 {
     const start, const end = switch (t.get(node)) {
         .condition => |x| .{ @backingInt(t.token(node)), @backingInt(x.end) },
         .attr => |x| .{ @backingInt(x.args.start) + 1, @backingInt(x.args.end) - 1 },
         else => unreachable,
     };
+    // An attribute without a condition was refused.
+    std.debug.assert(start < end);
     return @import("builtin.zig").stringify(a, view, start, end);
 }
 

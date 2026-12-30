@@ -192,24 +192,45 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
     }
 }
 
-test "rust.kept a program with the places of its calls is made again when a macro takes another of its arguments" {
+test "rust.kept a program with the places of its calls is made again when a macro puts one of them elsewhere" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena: heap.ArenaAllocator = .init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const source = prelude ++
+    const head = prelude ++
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
         \\#[lang="panic_location"] struct Location<'a> { filename: &'a str, line: u32, col: u32 }
         \\#[rustc_intrinsic] fn caller_location() -> &'static Location<'static>;
         \\#[track_caller] fn column() -> u32 { caller_location().col }
-        \\macro_rules! pick { ($x:expr, $y:expr) => { $x } }
-        \\fn start(x: i32) -> i32 { x + pick!(column(), column()) as i32 }
+        \\
     ;
-    const other = try std.mem.replaceOwned(u8, a, source, "{ $x }", "{ $y }");
-    const first: Built = try .of(a, lease.pool, source, .{}, .asked);
-    try t.expect((try Built.of(a, lease.pool, source, first.left, .asked)).held);
-    try t.expect(!(try Built.of(a, lease.pool, other, first.left, .asked)).held);
+    // Neither edit moves a token of the file: one takes the other argument, one the other of two equal calls.
+    for ([_][2]S{
+        .{
+            \\macro_rules! pick { ($x:expr, $y:expr) => { $x } }
+            \\fn start(x: i32) -> i32 { x + pick!(column(), column()) as i32 }
+            ,
+            \\macro_rules! pick { ($x:expr, $y:expr) => { $y } }
+            \\fn start(x: i32) -> i32 { x + pick!(column(), column()) as i32 }
+        },
+        .{
+            \\macro_rules! own { () => { fn own() -> u32 { column() } } }
+            \\#[cfg(all())] own!(); #[cfg(any())] own!();
+            \\fn start(x: i32) -> i32 { x + own() as i32 }
+            ,
+            \\macro_rules! own { () => { fn own() -> u32 { column() } } }
+            \\#[cfg(any())] own!(); #[cfg(all())] own!();
+            \\fn start(x: i32) -> i32 { x + own() as i32 }
+        },
+    }) |case| {
+        errdefer debug.print("{s}\n", .{case[0]});
+        var arena: heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try std.mem.concat(a, u8, &.{ head, case[0] });
+        const other = try std.mem.concat(a, u8, &.{ head, case[1] });
+        const first: Built = try .of(a, lease.pool, source, .{}, .asked);
+        try t.expect((try Built.of(a, lease.pool, source, first.left, .asked)).held);
+        try t.expect(!(try Built.of(a, lease.pool, other, first.left, .asked)).held);
+    }
 }
 
 test "rust.kept a message quotes the source as it is now, also where only the spaces or a macro changed" {
