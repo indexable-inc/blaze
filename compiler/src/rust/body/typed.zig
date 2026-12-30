@@ -227,7 +227,8 @@ pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reaso
 
 /// Why a body was refused, as text for an item that needs the body: "code left while evaluating `f`".
 pub const Refusal = struct {
-    code: Code,
+    /// The name of a code, of the types or of the flow. For a reason that no body gave, any other word.
+    code: []const u8,
     left: []const u8 = "",
     /// The functions and constants that were evaluated then, the inner one first. Only `during` adds one.
     evaluated: []const u8 = "",
@@ -243,11 +244,9 @@ pub const Refusal = struct {
         return mem.concat(a, u8, &.{ reason, behind, "`", name, "`" });
     }
 
-    /// Null for a reason that no body gave.
-    pub fn read(reason: []const u8) ?Refusal {
-        const word = mem.sliceTo(reason, ' ');
-        const code = std.meta.stringToEnum(Code, word) orelse return null;
-        const left, const evaluated = mem.cut(u8, reason[word.len..], behind) orelse .{ reason[word.len..], "" };
+    pub fn read(reason: []const u8) Refusal {
+        const code = mem.sliceTo(reason, ' ');
+        const left, const evaluated = mem.cut(u8, reason[code.len..], behind) orelse .{ reason[code.len..], "" };
         return .{ .code = code, .left = mem.trimStart(u8, left, " "), .evaluated = evaluated };
     }
 };
@@ -512,19 +511,21 @@ pub const Code = enum(u16) {
 
 test "rust.check the reason that a body was refused for is read back" {
     const t = std.testing;
-    for ([_]struct { Refusal, []const []const u8 }{
-        .{ .{ .code = .mismatched_types }, &.{} },
-        .{ .{ .code = .integer_out_of_range, .left = "u8" }, &.{} },
-        .{ .{ .code = .mismatched_types, .left = "&mut i64", .evaluated = "`X`" }, &.{"X"} },
-        .{ .{ .code = .no_method, .left = "&str", .evaluated = "`f` while evaluating `X`" }, &.{ "f", "X" } },
-        .{ .{ .code = .no_method, .evaluated = "`f`" }, &.{"f"} },
+    for ([_]struct { Code, []const u8, []const u8, []const []const u8 }{
+        .{ .mismatched_types, "", "", &.{} },
+        .{ .integer_out_of_range, "u8", "", &.{} },
+        .{ .mismatched_types, "&mut i64", "`X`", &.{"X"} },
+        .{ .no_method, "&str", "`f` while evaluating `X`", &.{ "f", "X" } },
+        .{ .no_method, "", "`f`", &.{"f"} },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
-        const expected, const evaluated = case;
-        var text = try Refusal.write(arena.allocator(), expected.code, expected.left);
-        for (evaluated) |name| text = try Refusal.during(arena.allocator(), text, name);
-        try t.expectEqualDeep(expected, Refusal.read(text));
+        const code, const left, const evaluated, const names = case;
+        var text = try Refusal.write(arena.allocator(), code, left);
+        for (names) |name| text = try Refusal.during(arena.allocator(), text, name);
+        try t.expectEqualDeep(
+            Refusal{ .code = @tagName(code), .left = left, .evaluated = evaluated },
+            Refusal.read(text),
+        );
     }
-    try t.expectEqual(null, Refusal.read("E0204"));
 }

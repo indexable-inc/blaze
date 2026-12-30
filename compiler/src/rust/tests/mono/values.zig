@@ -82,6 +82,38 @@ test "rust.mono a called function whose value moves twice is named, and the cons
     try testing.expectEqual(.{ true, true }, .{ reasons[0], reasons[1] });
 }
 
+test "rust.mono an argument, a length and a number of a variant say what is wrong with a move in them, once" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const moves = "{ let a = N; let _b = a; let _c = a; 1 }";
+    for ([_]struct { S, []const u16 }{
+        .{ "fn f(_: K<" ++ moves ++ ">) {}", &.{382} },
+        .{ "struct B { x: K<" ++ moves ++ "> }", &.{382} },
+        .{ "struct B { x: [u8; " ++ moves ++ "] }", &.{382} },
+        .{ "#[repr(u8)] enum E { V = " ++ moves ++ " }", &.{382} },
+        .{ "const fn two(a: N) -> u8 { let _b = a; let _c = a; 1 } fn f(_: K<{ two(N) }>) {}", &.{ 382, 382 } },
+    }) |case| try expectCodes(arena.allocator(), "struct N; struct K<const M: u8>;", case[0], case[1]);
+}
+
+test "rust.mono the error of a length names the type that needs it, and not the field" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = try report(
+        arena.allocator(),
+        "#[rustc_intrinsic] const fn size_of<T>() -> usize;",
+        "struct T { inner: [u8; { let _v: u8 = 256; 3 }] } struct S { y: [u8; size_of::<T>()] } " ++
+            "enum E { V { inner: [u8; { let _v: u8 = 256; 3 }] } } struct Q { y: [u8; size_of::<E>()] }",
+    );
+    var named: [2]bool = @splat(false);
+    for (found.faults) |f| {
+        for ([_]S{ "`T`", "`E`" }, &named) |name, *yes| {
+            if (mem.endsWith(u8, f.reason, name)) yes.* = true;
+            try testing.expect(!mem.endsWith(u8, f.reason, "`inner`"));
+        }
+    }
+    try testing.expectEqual(.{ true, true }, .{ named[0], named[1] });
+}
+
 test "rust.mono a number that no type can hold is told once" {
     var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

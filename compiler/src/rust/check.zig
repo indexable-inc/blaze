@@ -100,6 +100,44 @@ pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file:
     return fixes;
 }
 
+/// What the body of a constant that an `item` needs was refused with.
+pub const Within = struct {
+    code: BodyCode,
+    left: S,
+    evaluated: S,
+
+    /// Null for a reason that no body gave.
+    fn read(reason: S) ?Within {
+        const r: typed_tree.Refusal = .read(reason);
+        const code: BodyCode = if (std.meta.stringToEnum(@FieldType(BodyCode, "typed"), r.code)) |code|
+            .{ .typed = code }
+        else if (std.meta.stringToEnum(@FieldType(BodyCode, "flow"), r.code)) |code|
+            // Flow leaves nothing but its code. An item can say "bound lifetimes of a trait".
+            if (r.left.len == 0) .{ .flow = code } else return null
+        else
+            return null;
+        return .{ .code = code, .left = r.left, .evaluated = r.evaluated };
+    }
+};
+
+pub const BodyCode = union(enum) {
+    typed: typed_tree.Code,
+    flow: @import("flow/fault.zig").Code,
+
+    pub fn cause(x: BodyCode) Cause {
+        return switch (x) {
+            inline else => |code, step| @unionInit(Cause, @tagName(step), code),
+        };
+    }
+
+    fn codes(x: BodyCode, a: A) A.Error![]const u16 {
+        return switch (x) {
+            .typed => |code| typedCodes(a, code),
+            .flow => |code| flowCodes(a, code),
+        };
+    }
+};
+
 pub const Fault = struct {
     copy: ?@import("flow/fault.zig").Copy = null,
     wrapper: bodies.stored.Wrapper = .none,
@@ -112,8 +150,7 @@ pub const Fault = struct {
     at: ?Site,
     related: ?Site = null,
     implied_by: ?Site = null,
-    /// The body of a constant that an `item` needs was refused with this.
-    within: ?typed_tree.Refusal = null,
+    within: ?Within = null,
     /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
@@ -362,11 +399,11 @@ const Lane = struct {
             if (f.node != .none) place.node = f.node;
             const other = f.other_impl;
             const reason = l.q.text(f.reason);
-            const within: ?typed_tree.Refusal = .read(reason);
+            const within: ?Within = .read(reason);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
-                .codes = if (within) |x| try typedCodes(l.keep, x.code) else try numbered(l.keep, reason),
+                .codes = if (within) |x| try x.code.codes(l.keep) else try numbered(l.keep, reason),
                 .reason = reason,
                 .within = within,
                 .at = .{ .crate = c, .place = place },
@@ -529,6 +566,16 @@ const Lane = struct {
         }
     }
 
+    /// The body of `d` has a fault of its own, so an item that needs it does not tell the same of it.
+    fn refuses(l: *Lane, d: Def, reason: S) !void {
+        const c = l.q.db.crates.forReport(d.crate);
+        try l.refused.append(l.keep, .{
+            .crate = @backingInt(c.options.id),
+            .place = c.column(d, .place),
+            .reason = reason,
+        });
+    }
+
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates.forReport(d.crate);
         l.q.current = d.owner();
@@ -578,11 +625,7 @@ const Lane = struct {
                 if (l.faults.items.len == before) l.checked += 1 else if (watched) l.watched += 1;
             },
             .typed => |fs| {
-                try l.refused.append(l.keep, .{
-                    .crate = @backingInt(c.options.id),
-                    .place = c.column(d, .place),
-                    .reason = try fs[0].reason(l.keep),
-                });
+                try l.refuses(d, try fs[0].reason(l.keep));
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
                     .fixes = if (f.code == .end_error)
@@ -617,50 +660,53 @@ const Lane = struct {
                         null,
                 });
             },
-            .flow => |f| try l.faults.append(l.keep, .{
-                .cause = .{ .flow = f.code },
-                .field = try l.candidates(c, f),
-                .copy = f.copy,
-                .state = f.code.state(),
-                .codes = try flowCodes(l.keep, f.code),
-                .left = if (f.code == .head_temporary)
-                    try headText(l.keep, c, f.origin)
-                else if (providerFault(f))
-                    try l.provider(c, f.related, f.through)
-                else
-                    "",
-                .right = if (f.lengths) |pair|
-                    try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right })
-                else if (f.code == .index_may_be_outside)
-                    try indexGuard(l.keep, c, f.origin)
-                else if (providerFault(f))
-                    try l.provider(c, f.taken, f.moved_name)
-                else
-                    "",
-                .through = if (f.through == .empty) "" else l.q.text(f.through),
-                .look_param = f.look_param,
-                .operation = f.operation,
-                .limit = if (f.code == .arithmetic_may_overflow or
-                    f.code == .divisor_may_be_zero or
-                    f.code == .index_may_be_outside)
-                blk: {
-                    var text: ArrayList(u8) = .empty;
-                    try @import("items/effects.zig").describeLimit(
-                        &l.q,
-                        d,
-                        @import("effect.zig").bit(.panic),
-                        &text,
-                        l.keep,
-                    );
-                    break :blk text.items;
-                } else "",
-                .related = if (f.related) |at|
-                    .{ .crate = c, .place = at.place, .token = @backingInt(at.token) }
-                else
-                    null,
-                .reason = @tagName(f.code),
-                .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
-            }),
+            .flow => |f| {
+                try l.refuses(d, @tagName(f.code));
+                try l.faults.append(l.keep, .{
+                    .cause = .{ .flow = f.code },
+                    .field = try l.candidates(c, f),
+                    .copy = f.copy,
+                    .state = f.code.state(),
+                    .codes = try flowCodes(l.keep, f.code),
+                    .left = if (f.code == .head_temporary)
+                        try headText(l.keep, c, f.origin)
+                    else if (providerFault(f))
+                        try l.provider(c, f.related, f.through)
+                    else
+                        "",
+                    .right = if (f.lengths) |pair|
+                        try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right })
+                    else if (f.code == .index_may_be_outside)
+                        try indexGuard(l.keep, c, f.origin)
+                    else if (providerFault(f))
+                        try l.provider(c, f.taken, f.moved_name)
+                    else
+                        "",
+                    .through = if (f.through == .empty) "" else l.q.text(f.through),
+                    .look_param = f.look_param,
+                    .operation = f.operation,
+                    .limit = if (f.code == .arithmetic_may_overflow or
+                        f.code == .divisor_may_be_zero or
+                        f.code == .index_may_be_outside)
+                    blk: {
+                        var text: ArrayList(u8) = .empty;
+                        try @import("items/effects.zig").describeLimit(
+                            &l.q,
+                            d,
+                            @import("effect.zig").bit(.panic),
+                            &text,
+                            l.keep,
+                        );
+                        break :blk text.items;
+                    } else "",
+                    .related = if (f.related) |at|
+                        .{ .crate = c, .place = at.place, .token = @backingInt(at.token) }
+                    else
+                        null,
+                    .reason = @tagName(f.code),
+                    .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                });
+            },
         }
     }
 };
@@ -1335,7 +1381,7 @@ fn either(
     return report;
 }
 
-/// Item queries write rustc's code in the reason, unless a body they need gave it: see `typed.Refusal`.
+/// Item queries write rustc's code in the reason, unless a body they need gave it: see `Within`.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
@@ -1426,6 +1472,21 @@ test "rust.check a fault of an item has the number that its reason starts with" 
         const got = try numbered(t.allocator, case[0]);
         defer t.allocator.free(got);
         try t.expectEqualSlices(u16, case[1], got);
+    }
+}
+
+test "rust.check the reason of an item says which step refused a body, if one did" {
+    const t = testing;
+    for ([_]struct { S, ?BodyCode }{
+        .{ "mismatched_types u8", .{ .typed = .mismatched_types } },
+        .{ "moved", .{ .flow = .moved } },
+        .{ "moved while evaluating `two`", .{ .flow = .moved } },
+        .{ "bound lifetimes of a trait", null },
+        .{ "E0204", null },
+    }) |case| try t.expectEqualDeep(case[1], if (Within.read(case[0])) |x| x.code else null);
+    // Else one of them would be read as the other.
+    for (std.enums.values(@FieldType(BodyCode, "flow"))) |code| {
+        try t.expectEqual(null, std.meta.stringToEnum(typed_tree.Code, @tagName(code)));
     }
 }
 

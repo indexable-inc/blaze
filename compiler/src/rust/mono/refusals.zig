@@ -291,10 +291,18 @@ pub const Failure = struct {
         return .{ .state = why.state, .text = try Refusal.during(a, why.text, q.text(q.name(failed))) };
     }
 
-    /// `d`, or the item around a constant that has no name.
+    /// `d`, or for a constant without a name what it is part of: the variant that it numbers, or else the item.
     fn withName(q: *DB.Worker, d: Def) Def {
         var at = d;
-        while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
+        while (at != Def.none) {
+            const field = switch (q.kind(at)) {
+                .anon_const => false,
+                .field => true,
+                else => break,
+            };
+            at = q.parent(at) orelse Def.none;
+            if (field and at != Def.none and q.kind(at) == .variant) at = q.parent(at) orelse Def.none;
+        }
         return at;
     }
 };

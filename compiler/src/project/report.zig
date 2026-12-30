@@ -601,12 +601,18 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     }
 }
 
-/// Whether `sentence` says all of this code without the `reason`, which only the fault of the body has, and not the
-/// item that needs the body.
-fn complete(code: typed_tree.Code) bool {
+/// Whether `sentence` says all of this code of a body without what only the fault of the body has, and not the item
+/// that needs the body.
+fn complete(code: check.BodyCode) bool {
     return switch (code) {
-        .unproved, .counterexample, .literal_panic, .bad_code, .gap => false,
-        else => true,
+        .typed => |t| switch (t) {
+            .unproved, .counterexample, .literal_panic, .bad_code, .gap => false,
+            else => true,
+        },
+        .flow => |f| switch (f) {
+            .arithmetic_may_overflow, .arithmetic_always_overflows => false,
+            else => true,
+        },
     };
 }
 
@@ -1079,7 +1085,7 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
             if (fault.within) |x| {
                 if (complete(x.code)) {
                     var body = fault;
-                    body.cause = .{ .typed = x.code };
+                    body.cause = x.code.cause();
                     body.left = x.left;
                     try sentence(w, body);
                     if (x.evaluated.len != 0) try w.print(", while evaluating {s}", .{x.evaluated});
@@ -1395,14 +1401,17 @@ test "project. a constant without a value is told with what its evaluation did" 
 }
 
 test "project. the error of a body is told in full where only its code is known" {
-    for (std.enums.values(typed_tree.Code)) |code| {
-        var buffer: [400]u8 = undefined;
-        var w: Io.Writer = .fixed(&buffer);
-        errdefer debug.print("{t}: {s}\n", .{ code, w.buffered() });
-        try sentence(&w, .{ .cause = .{ .typed = code }, .state = .wrong, .reason = "REASON", .at = null });
-        if (!complete(code)) continue;
-        try testing.expect(w.buffered().len != 0);
-        for ([_]S{ "REASON", "``" }) |part| try testing.expectEqual(null, mem.find(u8, w.buffered(), part));
+    inline for (.{ "typed", "flow" }) |step| {
+        for (std.enums.values(@FieldType(check.BodyCode, step))) |code| {
+            const body = @unionInit(check.BodyCode, step, code);
+            if (!complete(body)) continue;
+            var buffer: [400]u8 = undefined;
+            var w: Io.Writer = .fixed(&buffer);
+            errdefer debug.print("{t}: {s}\n", .{ code, w.buffered() });
+            try sentence(&w, .{ .cause = body.cause(), .state = .wrong, .reason = "REASON", .at = null });
+            try testing.expect(w.buffered().len != 0);
+            for ([_]S{ "REASON", "``" }) |part| try testing.expectEqual(null, mem.find(u8, w.buffered(), part));
+        }
     }
 }
 
