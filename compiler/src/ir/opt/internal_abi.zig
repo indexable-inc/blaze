@@ -30,6 +30,8 @@ const NONE = ssa.NONE;
 const assert = std.debug.assert;
 const math = std.math;
 const mem = std.mem;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const heap = std.heap;
 
 /// Maximum scalar fields promoted from a single by-reference parameter.
 const max_promoted_fields: usize = 4;
@@ -121,7 +123,7 @@ const CallIndex = struct {
         return self.sites[self.offsets[callee]..self.offsets[callee + 1]];
     }
 
-    fn build(scratch: A, module: *const Module) !CallIndex {
+    fn build(scratch: A, module: *const Module, team: ?*work_pool.WorkPool) !CallIndex {
         const funcs = module.functions.items;
         const n = funcs.len;
         const pinned = try scratch.alloc(bool, n);
@@ -132,7 +134,65 @@ const CallIndex = struct {
         @memset(counts, 0);
 
         pinModuleRoots(module, pinned);
-        for (funcs, 0..) |*f, fi| scanFunction(funcs, f, fi, pinned, result_used, counts);
+        var live: ArrayListUnmanaged(u32) = .empty;
+        try live.ensureTotalCapacity(scratch, n);
+        for (funcs, 0..) |*f, fi| {
+            if (f.absent()) {
+                pinned[fi] = true;
+                continue;
+            }
+            live.appendAssumeCapacity(@intCast(fi));
+        }
+
+        if (team != null and live.items.len >= 16) {
+            const threads = team.?.threadCount();
+            const lane_pinned = try scratch.alloc(bool, threads * n);
+            @memset(lane_pinned, false);
+            const lane_used = try scratch.alloc(bool, threads * n);
+            @memset(lane_used, false);
+            const lane_counts = try scratch.alloc(u32, threads * n);
+            @memset(lane_counts, 0);
+            const Batch = struct {
+                funcs: []const Function,
+                live: []const u32,
+                n: usize,
+                pinned: []bool,
+                used: []bool,
+                counts: []u32,
+
+                fn run(self: *const @This(), idx: usize, ctx: *work_pool.WorkerCtx) void {
+                    const fi = self.live[idx];
+                    const off = ctx.worker_id * self.n;
+                    scanFunction(
+                        self.funcs,
+                        &self.funcs[fi],
+                        fi,
+                        self.pinned[off..][0..self.n],
+                        self.used[off..][0..self.n],
+                        self.counts[off..][0..self.n],
+                    );
+                }
+            };
+            const batch: Batch = .{
+                .funcs = funcs,
+                .live = live.items,
+                .n = n,
+                .pinned = lane_pinned,
+                .used = lane_used,
+                .counts = lane_counts,
+            };
+            team.?.parallelFor(live.items.len, &batch, Batch.run);
+            for (0..threads) |tid| {
+                const off = tid * n;
+                for (0..n) |i| {
+                    if (lane_pinned[off + i]) pinned[i] = true;
+                    if (lane_used[off + i]) result_used[i] = true;
+                    counts[i] += lane_counts[off + i];
+                }
+            }
+        } else {
+            for (live.items) |fi| scanFunction(funcs, &funcs[fi], fi, pinned, result_used, counts);
+        }
 
         const offsets = try scratch.alloc(u32, n + 1);
         var total: u32 = 0;
@@ -144,13 +204,14 @@ const CallIndex = struct {
 
         const sites = try scratch.alloc(CallSite, total);
         const cursor = try scratch.dupe(u32, offsets[0..n]);
-        for (funcs, 0..) |*f, fi| {
-            if (f.absent() or f.machine != null) continue;
+        for (live.items) |fi| {
+            const f = &funcs[fi];
+            if (f.machine != null) continue;
             var edges = ssa.remap.Edges{ .ops = f.insts.items(.op) };
             while (edges.next(false)) |site| {
                 const target = f.insts.items(.aux)[site];
                 if (target >= n) continue;
-                sites[cursor[target]] = .{ .caller = @intCast(fi), .inst = @intCast(site) };
+                sites[cursor[target]] = .{ .caller = fi, .inst = @intCast(site) };
                 cursor[target] += 1;
             }
         }
@@ -239,13 +300,16 @@ fn scanFunction(
     const tys = f.insts.items(.ty);
     const rhss = f.insts.items(.rhs);
     const auxs = f.insts.items(.aux);
+    const has_call = mem.findScalar(Op, ops, .call) != null;
     for (ops, 0..) |op, i| {
         if (op == .nop) continue;
-        var inputs = f.operands(i);
-        while (inputs.next()) |u| {
-            if (u.value < ops.len and ops[u.value] == .call) {
-                const target = auxs[u.value];
-                if (target < n) result_used[target] = true;
+        if (has_call) {
+            var inputs = f.operands(i);
+            while (inputs.next()) |u| {
+                if (u.value < ops.len and ops[u.value] == .call) {
+                    const target = auxs[u.value];
+                    if (target < n) result_used[target] = true;
+                }
             }
         }
         if (op == .argument_area or (op == .ret and rhss[i] == ssa.TAIL)) {
@@ -300,7 +364,7 @@ pub fn runWith(
     if (funcs.len == 0) return .{};
     assert(dirty.len >= funcs.len);
 
-    var local_arena = std.heap.ArenaAllocator.init(scratch);
+    var local_arena = heap.ArenaAllocator.init(scratch);
     defer local_arena.deinit();
     var total: Stats = .{};
 
@@ -333,7 +397,7 @@ const CallerSlots = struct {
         const funcs = module.functions.items;
         const escaped = try s.alloc(?[]const bool, funcs.len);
         @memset(escaped, null);
-        var todo: std.ArrayListUnmanaged(u32) = .empty;
+        var todo: ArrayListUnmanaged(u32) = .empty;
         for (funcs, 0..) |*caller, ci| {
             if (!needed_callers[ci]) continue;
             if (caller.absent() or caller.machine != null or caller.insts.len > max_caller_alias_scan) continue;
@@ -343,29 +407,45 @@ const CallerSlots = struct {
         if (todo.items.len == 0) return .{ .escaped = escaped };
 
         // Allocate all escape bit-arrays up front on the main thread so workers write disjoint slices lock-free.
+        var max_insts: usize = 0;
         for (todo.items) |ci| {
-            const buf = try s.alloc(bool, funcs[ci].insts.len);
+            const len = funcs[ci].insts.len;
+            max_insts = @max(max_insts, len);
+            const buf = try s.alloc(bool, len);
             @memset(buf, false);
             escaped[ci] = buf;
         }
+        const threads = if (team != null and todo.items.len >= 8) team.?.threadCount() else 1;
+        const root_caches = try s.alloc(Id, threads * max_insts);
         const Batch = struct {
             funcs: []const Function,
             callees: ssa.CalleeFacts,
             todo: []const u32,
             escaped: []?[]const bool,
+            root_caches: []Id,
+            stride: usize,
 
-            fn compute(self: *const @This(), idx: usize, _: *work_pool.WorkerCtx) void {
+            fn compute(self: *const @This(), idx: usize, ctx: *work_pool.WorkerCtx) void {
                 const ci = self.todo[idx];
                 const caller = &self.funcs[ci];
                 const out = @constCast(self.escaped[ci].?);
-                computeCallerEscaped(caller, self.callees, out);
+                const cache = self.root_caches[ctx.worker_id * self.stride ..][0..caller.insts.len];
+                computeCallerEscaped(caller, self.callees, out, cache);
             }
         };
-        const batch: Batch = .{ .funcs = funcs, .callees = callees, .todo = todo.items, .escaped = escaped };
+        const batch: Batch = .{
+            .funcs = funcs,
+            .callees = callees,
+            .todo = todo.items,
+            .escaped = escaped,
+            .root_caches = root_caches,
+            .stride = max_insts,
+        };
         if (team != null and todo.items.len >= 8) {
             team.?.parallelFor(todo.items.len, &batch, Batch.compute);
         } else {
-            for (0..todo.items.len) |idx| batch.compute(idx, undefined);
+            var serial_ctx: work_pool.WorkerCtx = .{ .worker_id = 0 };
+            for (0..todo.items.len) |idx| batch.compute(idx, &serial_ctx);
         }
         return .{ .escaped = escaped };
     }
@@ -376,38 +456,60 @@ const CallerSlots = struct {
     }
 };
 
+const root_unset: Id = NONE - 1;
+
+/// Memoized stack-slot root lookup identical to `Place.of(caller, v, true).from` when that root is a `.stack_alloc`.
+fn stackRoot(caller: *const Function, ops: []const Op, tys: []const IrType, cache: []Id, v: Id) Id {
+    if (v >= ops.len) return NONE;
+    const op = ops[v];
+    if (op == .stack_alloc) return v;
+    if (tys[v] != .ptr and tys[v] != .u64) return NONE;
+    switch (op) {
+        .copy, .reinterpret, .add, .sub, .gep, .phi => {},
+        else => return NONE,
+    }
+    const cached = cache[v];
+    if (cached != root_unset) return cached;
+    const root = Place.of(caller, v, true).from;
+    const res = if (root < ops.len and ops[root] == .stack_alloc) root else NONE;
+    cache[v] = res;
+    return res;
+}
+
 /// Single O(N) pass over `caller` marking every `stack_alloc` slot that escapes `caller`
 /// (equivalent to the per-slot scan in `slotPrivateAtCall` for every `stack_alloc` simultaneously).
-fn computeCallerEscaped(caller: *const Function, callees: ssa.CalleeFacts, escaped: []bool) void {
+fn computeCallerEscaped(caller: *const Function, callees: ssa.CalleeFacts, escaped: []bool, cache: []Id) void {
     const ops = caller.insts.items(.op);
+    const tys = caller.insts.items(.ty);
     const n = ops.len;
+    @memset(cache, root_unset);
     for (0..n) |i| {
         const op = ops[i];
         if (op == .nop or op == .block or derived.compares(op)) continue;
         if (op == .copy or op == .reinterpret or op == .add or op == .sub or op == .gep) {
-            const root = Place.of(caller, @intCast(i), true).from;
-            if (root < n and ops[root] == .stack_alloc) {
+            const root = stackRoot(caller, ops, tys, cache, @intCast(i));
+            if (root != NONE) {
                 // Forwarding instruction carries `root` safely; check if any OTHER operand is a different stack_alloc.
                 var inputs = caller.operands(i);
                 while (inputs.next()) |u| {
-                    const ur = Place.of(caller, u.value, true).from;
-                    if (ur < n and ops[ur] == .stack_alloc and ur != root) escaped[ur] = true;
+                    const ur = stackRoot(caller, ops, tys, cache, u.value);
+                    if (ur != NONE and ur != root) escaped[ur] = true;
                 }
                 continue;
             }
         }
         if (derived.accesses(op)) {
             if (op.isStore()) {
-                const vr = Place.of(caller, caller.insts.items(.rhs)[i], true).from;
-                if (vr < n and ops[vr] == .stack_alloc) escaped[vr] = true;
+                const vr = stackRoot(caller, ops, tys, cache, caller.insts.items(.rhs)[i]);
+                if (vr != NONE) escaped[vr] = true;
             }
             continue;
         }
         var inputs = caller.operands(i);
         var k: usize = 0;
         while (inputs.next()) |u| : (k += 1) {
-            const ur = Place.of(caller, u.value, true).from;
-            if (ur >= n or ops[ur] != .stack_alloc) continue;
+            const ur = stackRoot(caller, ops, tys, cache, u.value);
+            if (ur == NONE) continue;
             if (op != .call or !ssa.Attributes.takes(callees, .lent, caller, i, k)) {
                 escaped[ur] = true;
             }
@@ -425,7 +527,7 @@ fn runOnce(
     team: ?*work_pool.WorkPool,
 ) !Stats {
     const funcs = module.functions.items;
-    const index = try CallIndex.build(s, module);
+    const index = try CallIndex.build(s, module, team);
     const callees = if (effects_cache) |ec| blk: {
         const res = try ec.refresh(module, effects_dirty, team);
         if (effects_dirty) |ed| @memset(ed[0..@min(ed.len, funcs.len)], false);
@@ -434,7 +536,7 @@ fn runOnce(
 
     const needed_callers = try s.alloc(bool, funcs.len);
     @memset(needed_callers, false);
-    var candidates: std.ArrayListUnmanaged(u32) = .empty;
+    var candidates: ArrayListUnmanaged(u32) = .empty;
     for (funcs, 0..) |_, id| {
         if (index.pinned[id]) continue;
         const sites = index.sitesOf(id);
@@ -460,7 +562,7 @@ fn runOnce(
 
             fn run(self: *const @This(), idx: usize, _: *work_pool.WorkerCtx) void {
                 const id = self.candidates[idx];
-                var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                var local = heap.ArenaAllocator.init(heap.smp_allocator);
                 defer local.deinit();
                 self.plans[id] = analyzeCallee(
                     local.allocator(),
@@ -501,30 +603,131 @@ fn runOnce(
     }
 
     var stats: Stats = .{};
+    var changed_callees: ArrayListUnmanaged(u32) = .empty;
+    var affected_callers: ArrayListUnmanaged(u32) = .empty;
+    const caller_seen = try s.alloc(bool, funcs.len);
+    @memset(caller_seen, false);
     for (candidates.items) |id| {
-        if (plans[id].changed) recordPlanStats(&stats, &plans[id]);
+        if (!plans[id].changed) continue;
+        recordPlanStats(&stats, &plans[id]);
+        try changed_callees.append(s, id);
+        for (index.sitesOf(id)) |site| {
+            const ci = site.caller;
+            if (caller_seen[ci]) continue;
+            const caller = &funcs[ci];
+            if (caller.absent() or caller.machine != null or choices.sleeps(ci)) continue;
+            caller_seen[ci] = true;
+            try affected_callers.append(s, ci);
+        }
     }
     if (stats.functions_changed == 0) return stats;
 
-    // Rewrite all call sites across callers before shifting callee parameter indices.
-    for (funcs, 0..) |*caller, ci| {
-        if (caller.absent() or caller.machine != null or choices.sleeps(ci)) continue;
-        const rewritten = try rewriteCaller(a, s, caller, plans);
-        if (rewritten != 0) {
-            stats.call_sites_rewritten += rewritten;
-            dirty[ci] = true;
-            if (effects_dirty) |ed| {
-                if (ci < ed.len) {
-                    ed[ci] = true;
+    // Rewrite all call sites across affected callers before shifting callee parameter indices.
+    if (team != null and affected_callers.items.len >= 8) {
+        const counts = try s.alloc(u32, affected_callers.items.len);
+        @memset(counts, 0);
+        var failed = try ssa.jobs.First(anyerror).init(s, team);
+        const CallerBatch = struct {
+            output: ssa.jobs.Output,
+            funcs: []Function,
+            plans: []const FnPlan,
+            ids: []const u32,
+            counts: []u32,
+            failed: *ssa.jobs.First(anyerror),
+
+            fn run(self: *@This(), idx: usize, ctx: *work_pool.WorkerCtx) void {
+                if (self.failed.skips(idx)) return;
+                const ci = self.ids[idx];
+                var local = heap.ArenaAllocator.init(heap.smp_allocator);
+                defer local.deinit();
+                self.counts[idx] = rewriteCaller(
+                    self.output.lane(ctx.worker_id),
+                    local.allocator(),
+                    &self.funcs[ci],
+                    self.plans,
+                ) catch |err| {
+                    self.failed.put(ctx.worker_id, idx, err);
+                    return;
+                };
+            }
+        };
+        var batch: CallerBatch = .{
+            .output = .{ .child = a },
+            .funcs = funcs,
+            .plans = plans,
+            .ids = affected_callers.items,
+            .counts = counts,
+            .failed = &failed,
+        };
+        team.?.parallelFor(affected_callers.items.len, &batch, CallerBatch.run);
+        try failed.check();
+        for (affected_callers.items, counts) |ci, rewritten| {
+            if (rewritten != 0) {
+                stats.call_sites_rewritten += rewritten;
+                dirty[ci] = true;
+                if (effects_dirty) |ed| {
+                    if (ci < ed.len) {
+                        ed[ci] = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for (affected_callers.items) |ci| {
+            const rewritten = try rewriteCaller(a, s, &funcs[ci], plans);
+            if (rewritten != 0) {
+                stats.call_sites_rewritten += rewritten;
+                dirty[ci] = true;
+                if (effects_dirty) |ed| {
+                    if (ci < ed.len) {
+                        ed[ci] = true;
+                    }
                 }
             }
         }
     }
 
     // Rewrite modified callees' bodies and physical signatures.
-    for (funcs, 0..) |*callee, id| {
-        if (!plans[id].changed) continue;
-        try rewriteCallee(a, s, callee, &plans[id]);
+    if (team != null and changed_callees.items.len >= 8) {
+        var failed = try ssa.jobs.First(anyerror).init(s, team);
+        const CalleeBatch = struct {
+            output: ssa.jobs.Output,
+            funcs: []Function,
+            plans: []const FnPlan,
+            ids: []const u32,
+            failed: *ssa.jobs.First(anyerror),
+
+            fn run(self: *@This(), idx: usize, ctx: *work_pool.WorkerCtx) void {
+                if (self.failed.skips(idx)) return;
+                const id = self.ids[idx];
+                var local = heap.ArenaAllocator.init(heap.smp_allocator);
+                defer local.deinit();
+                rewriteCallee(
+                    self.output.lane(ctx.worker_id),
+                    local.allocator(),
+                    &self.funcs[id],
+                    &self.plans[id],
+                ) catch |err| {
+                    self.failed.put(ctx.worker_id, idx, err);
+                    return;
+                };
+            }
+        };
+        var batch: CalleeBatch = .{
+            .output = .{ .child = a },
+            .funcs = funcs,
+            .plans = plans,
+            .ids = changed_callees.items,
+            .failed = &failed,
+        };
+        team.?.parallelFor(changed_callees.items.len, &batch, CalleeBatch.run);
+        try failed.check();
+    } else {
+        for (changed_callees.items) |id| {
+            try rewriteCallee(a, s, &funcs[id], &plans[id]);
+        }
+    }
+    for (changed_callees.items) |id| {
         dirty[id] = true;
         if (effects_dirty) |ed| {
             if (id < ed.len) {
@@ -700,16 +903,24 @@ fn traceParamOffsets(s: A, f: *const Function, param: usize) ![]DerivedOffset {
     const offsets = try s.alloc(DerivedOffset, n);
     @memset(offsets, .{});
     const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
     const auxs = f.insts.items(.aux);
-    for (ops, auxs, 0..) |op, aux, i| {
-        if (op == .param and aux == param) offsets[i] = .{ .valid = true, .offset = 0 };
+    var cands: ArrayListUnmanaged(u32) = .empty;
+    for (ops, tys, auxs, 0..) |op, ty, aux, i| {
+        if (op == .param and aux == param) {
+            offsets[i] = .{ .valid = true, .offset = 0 };
+        } else if (isPtrWord(ty)) {
+            switch (op) {
+                .copy, .reinterpret, .add, .sub, .gep => try cands.append(s, @intCast(i)),
+                else => {},
+            }
+        }
     }
     for (0..max_trace_rounds) |_| {
         var changed = false;
-        for (0..n) |i| {
+        for (cands.items) |i| {
             if (offsets[i].valid) continue;
             const inst = f.insts.get(i);
-            if (!isPtrWord(inst.ty)) continue;
             const next = stepOffset(f, ops, offsets, inst) orelse continue;
             offsets[i] = .{ .valid = true, .offset = next };
             changed = true;

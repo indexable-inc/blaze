@@ -23,6 +23,7 @@ const OptStats = pipeline.OptStats;
 /// passes would make of it, so its key has all that they read: the body, the facts on its callees and `layout`.
 pub const Kept = struct {
     pub const Stage = union(enum) { round: usize, final };
+    pub const Hit = enum { miss, unchanged, changed };
 
     context: *anyopaque,
     calls: *const struct {
@@ -37,10 +38,11 @@ pub const Kept = struct {
             settled: ?[]const bool,
             team: ?*ssa.jobs.Team,
         ) anyerror!void,
-        /// From any worker, once for each function. True if `f` now is the result.
-        take: *const fn (*anyopaque, Allocator, Allocator, function: usize, f: *Function) anyerror!bool,
-        /// After the last worker, unless one failed.
-        close: *const fn (*anyopaque, *const Module) anyerror!void,
+        /// From any worker, once for each function. Returns whether a cached result was applied and whether `f`
+        /// changed.
+        take: *const fn (*anyopaque, Allocator, Allocator, function: usize, f: *Function, borrowed: bool) anyerror!Hit,
+        /// After the last worker, unless one failed. `unchanged[i]` marks functions left identical by this round.
+        close: *const fn (*anyopaque, *const Module, unchanged: []const bool) anyerror!void,
     },
 };
 
@@ -85,6 +87,18 @@ fn sameBody(x: *const Function, y: *const Function) bool {
     return true;
 }
 
+/// Whether two functions have identical metadata and body columns.
+fn sameFunction(x: *const Function, y: *const Function) bool {
+    return x.param_noalias_mask == y.param_noalias_mask and
+        std.meta.eql(x.attrs, y.attrs) and
+        x.param_count == y.param_count and
+        mem.eql(ssa.IrType, x.param_types[0..x.param_count], y.param_types[0..y.param_count]) and
+        x.ret_type == y.ret_type and
+        x.convention == y.convention and
+        x.system_heap == y.system_heap and
+        sameBody(x, y);
+}
+
 /// One round over the functions that `modified` marks, each by itself.
 fn each(
     comptime goal: Goal,
@@ -101,6 +115,8 @@ fn each(
         output: ssa.jobs.Output,
         work_arenas: []heap.ArenaAllocator,
         stats: []OptStats,
+        body_changed: []bool,
+        unchanged: []bool,
         failed: ssa.jobs.First(anyerror),
         round: Round,
 
@@ -114,9 +130,19 @@ fn each(
             const output = self.output.lane(lane);
             const trace = Trace.at(self.module.traces, i);
             if (self.round.kept) |kept| {
-                if (try kept.calls.take(kept.context, output, scratch.allocator(), i, f)) return;
+                switch (try kept.calls.take(kept.context, output, scratch.allocator(), i, f, self.round.borrowed)) {
+                    .miss => {},
+                    .unchanged => return,
+                    .changed => {
+                        self.body_changed[i] = true;
+                        return;
+                    },
+                }
             }
-            if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
+            if (goal == .compact) {
+                self.body_changed[i] = true;
+                return pipeline.compact(output, f, scratch.allocator(), trace);
+            }
             if (f.insts.len == 0 or f.blocks.items.len == 0) return;
             // Isolate intermediate pass rebuilds in a per-lane arena so only the final function
             // body enters the module arena.
@@ -141,7 +167,13 @@ fn each(
                 },
                 trace,
             ));
-            if (!self.round.borrowed and sameBody(f, &copy)) {
+            if (sameFunction(f, &copy)) {
+                self.unchanged[i] = true;
+                if (self.round.borrowed) {
+                    f.* = try copy.clone(output);
+                }
+            } else if (!self.round.borrowed and sameBody(f, &copy)) {
+                self.body_changed[i] = true;
                 const kept_insts = f.insts;
                 const kept_blocks = f.blocks;
                 const kept_preds = f.block_preds;
@@ -154,6 +186,7 @@ fn each(
                 f.phi_incomings = kept_phis;
                 f.call_args = kept_args;
             } else {
+                self.body_changed[i] = true;
                 const fresh = try copy.clone(output);
                 if (!self.round.borrowed) f.deinit(output);
                 f.* = fresh;
@@ -215,6 +248,10 @@ fn each(
         round.settled,
         team,
     );
+    const body_changed = try arena.allocator().alloc(bool, module.functions.items.len);
+    @memset(body_changed, false);
+    const unchanged = try arena.allocator().alloc(bool, module.functions.items.len);
+    @memset(unchanged, false);
     var batch: Batch = .{
         .module = module,
         .callees = callees,
@@ -222,6 +259,8 @@ fn each(
         .output = .{ .child = allocator },
         .work_arenas = work_arenas,
         .stats = stats,
+        .body_changed = body_changed,
+        .unchanged = unchanged,
         .failed = try .init(arena.allocator(), workers),
         .round = round,
     };
@@ -229,12 +268,12 @@ fn each(
     try batch.failed.check();
     if (round.effects_dirty) |ed| {
         for (order[0..n]) |i| {
-            if (i < ed.len) {
+            if (body_changed[i] and i < ed.len) {
                 ed[i] = true;
             }
         }
     }
-    if (round.kept) |kept| try kept.calls.close(kept.context, module);
+    if (round.kept) |kept| try kept.calls.close(kept.context, module, unchanged);
     var total: OptStats = .{};
     for (stats) |s| total.merge(s);
     return total;
@@ -351,7 +390,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             }
         }
         if (work) |*w| {
-            try w.refresh(scratch, funcs, modified, round == 1);
+            try w.refresh(scratch, funcs, modified);
         } else {
             work = try Work.init(scratch, changes.len);
         }
