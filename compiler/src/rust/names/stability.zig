@@ -9,6 +9,7 @@ const Start = @import("imports.zig").Start;
 const Def = ids.Def;
 const ArrayList = std.ArrayList;
 const Allocator = std.mem.Allocator;
+const IdMap = @import("../map.zig").Map;
 
 pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
 
@@ -66,19 +67,19 @@ fn associatedToken(t: *const tree.Tree, node: tree.Index) ?tree.Token {
 
 /// Whether an expression uses a method or associated item that the crate itself does not name, so that none is too new
 /// for its `rust_version`. No matter without one.
-pub fn supplied(c: *const Crate, at: defs.Place) bool {
+pub fn supplied(c: *const Crate, at: defs.Place, arguments: *Arguments) !bool {
     if (c.options.rust_version == null) return false;
     const token = associatedToken(c.ast(at.buffer), at.node) orelse return false;
-    return !ownToken(c, at.buffer, token);
+    return !(marked(c, at.buffer, token) orelse try arguments.hold(c, at.buffer, token));
 }
 
-/// Whether the crate itself wrote a token. In `foreign!(x.m())` the method belongs to the caller, in `foreign!(x)` the
-/// macro can supply its own.
-fn ownToken(c: *const Crate, buffer: ids.Buffer, token: tree.Token) bool {
+/// Whether the crate itself wrote a token, as far as its marks say. In `foreign!(x.m())` the method belongs to the
+/// caller, in `foreign!(x)` the macro can supply its own. Null where only the arguments of the call tell the two apart.
+fn marked(c: *const Crate, buffer: ids.Buffer, token: tree.Token) ?bool {
     const source = &c.sources()[@backingInt(buffer)];
     if (source.from == .file) return true;
     if (c.fromOutside(buffer, @backingInt(token))) return false;
-    return source.tokens.context(@backingInt(token)) != .root or passed(c, source, token);
+    return if (source.tokens.context(@backingInt(token)) != .root) true else null;
 }
 
 fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
@@ -89,7 +90,7 @@ fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
         else => return null,
     };
     if (std.mem.order(u16, &since, &requested) != .gt) return null;
-    if (!ownToken(c, at.buffer, token)) return null;
+    if (!(marked(c, at.buffer, token) orelse passed(c, &c.sources()[@backingInt(at.buffer)], token))) return null;
     return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
 }
 
@@ -224,16 +225,56 @@ fn passed(c: *const Crate, source: *const defs.Source, token: tree.Token) bool {
     const i = @backingInt(token);
     if (source.tokens.origin == .file) return false;
     const span = source.tokens.origin.at(i).span;
-    const args = switch (c.ast(source.from.call.buffer).get(source.from.call.node)) {
-        inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.args,
-        else => return false,
-    };
+    const args = argumentsOf(c, source.from.call) orelse return false;
     const v = c.view(source.from.call.buffer);
     for (@backingInt(args.start)..@backingInt(args.end)) |n| {
         if (std.meta.eql(v.origin(@intCast(n)).span, span)) return v.tokens.text.at(n) == source.tokens.text.at(i);
     }
     return false;
 }
+
+fn argumentsOf(c: *const Crate, call: defs.Place) ?tree.Range {
+    return switch (c.ast(call.buffer).get(call.node)) {
+        inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.args,
+        else => null,
+    };
+}
+
+/// Answers as `passed` for many tokens: it reads the arguments of a call once, and not for each token.
+pub const Arguments = struct {
+    arena: std.heap.ArenaAllocator,
+    calls: IdMap(Call, IdMap(ids.Span, ids.Symbol)) = .empty,
+
+    const Call = struct { crate: ids.Crate, place: defs.Place };
+
+    pub fn init(backing: Allocator) Arguments {
+        return .{ .arena = .init(backing) };
+    }
+
+    pub fn deinit(x: *Arguments) void {
+        x.arena.deinit();
+    }
+
+    fn hold(x: *Arguments, c: *const Crate, buffer: ids.Buffer, token: tree.Token) !bool {
+        const source = &c.sources()[@backingInt(buffer)];
+        if (source.tokens.origin == .file) return false;
+        const call = source.from.call;
+        const a = x.arena.allocator();
+        const known = try x.calls.getOrPut(a, .{ .crate = c.options.id, .place = call });
+        if (!known.found_existing) {
+            known.value_ptr.* = .empty;
+            const v = c.view(call.buffer);
+            if (argumentsOf(c, call)) |args| {
+                for (@backingInt(args.start)..@backingInt(args.end)) |n| {
+                    const first = try known.value_ptr.getOrPut(a, v.origin(@intCast(n)).span);
+                    if (!first.found_existing) first.value_ptr.* = v.tokens.text.at(n);
+                }
+            }
+        }
+        const i = @backingInt(token);
+        return known.value_ptr.get(source.tokens.origin.at(i).span) == source.tokens.text.at(i);
+    }
+};
 
 fn allows(c: *const Crate, macro: Def, feature: ids.Symbol) bool {
     const p = attribute(c, macro, "allow_internal_unstable") orelse return false;

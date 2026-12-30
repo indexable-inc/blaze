@@ -8,7 +8,9 @@ const std = @import("std");
 const ids = @import("ids.zig");
 const tree = @import("syntax/tree.zig");
 const defs = @import("names/defs.zig");
+const extent = @import("names/extent.zig");
 const stability = @import("names/stability.zig");
+const stringify = @import("names/builtin.zig").stringify;
 const Crate = @import("names/crate.zig").Crate;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
@@ -56,6 +58,7 @@ pub const Facts = struct {
                 .f = &f,
                 .names = names,
                 .states = try arena.allocator().alloc(Naming.State, count),
+                .arguments = .init(arena.allocator()),
             };
             @memset(naming.states, .new);
             @memset(names, 0);
@@ -68,7 +71,7 @@ pub const Facts = struct {
         const homes = try backing.alloc(u32, count);
         defer backing.free(homes);
         @memset(homes, none);
-        const lanes = try backing.alloc(heap.ArenaAllocator, team.size());
+        const lanes = try backing.alloc(Lane, team.size());
         defer backing.free(lanes);
         for (lanes) |*l| l.* = .init(backing);
         defer for (lanes) |*l| l.deinit();
@@ -132,7 +135,7 @@ pub const Facts = struct {
         for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| {
             for (list, old[from..][0..list.len]) |d, *to| to.* = digests[f.position(d).? * parts ..][0..parts].*;
         }
-        var lane: [1]heap.ArenaAllocator = .{.init(backing)};
+        var lane: [1]Lane = .{.init(backing)};
         defer lane[0].deinit();
         var shared: Shared = .{ .f = f, .digests = digests, .homes = homes, .lanes = &lane };
         for ([_][]const Def{ edited, nested }) |list| for (list) |d| try shared.read(&lane[0], f.position(d).?);
@@ -363,6 +366,7 @@ const Naming = struct {
     names: []u128,
     states: []State,
     repeats: IdMap(u128, u32) = .empty,
+    arguments: stability.Arguments,
 
     const State = enum(u8) { new, open, done };
 
@@ -383,7 +387,15 @@ const Naming = struct {
             out = under(c, row, try n.name(row.parent) orelse return null);
             if (row.kind == .impl) {
                 n.states[at] = .open;
-                var walk: Walk(*Naming) = .{ .a = n.a, .f = n.f, .c = c, .d = d, .part = .shell, .to = n };
+                var walk: Walk(*Naming) = .{
+                    .a = n.a,
+                    .f = n.f,
+                    .c = c,
+                    .d = d,
+                    .part = .shell,
+                    .to = n,
+                    .arguments = &n.arguments,
+                };
                 try walk.shell();
                 out.wide(walk.out.end());
             }
@@ -415,19 +427,35 @@ const Naming = struct {
     fn stands(_: *Naming, _: Def, _: Def, _: Part) void {}
 };
 
+const Lane = struct {
+    /// For one item.
+    item: heap.ArenaAllocator,
+    /// Many items can stand in one macro call.
+    arguments: stability.Arguments,
+
+    fn init(backing: A) Lane {
+        return .{ .item = .init(backing), .arguments = .init(backing) };
+    }
+
+    fn deinit(l: *Lane) void {
+        l.item.deinit();
+        l.arguments.deinit();
+    }
+};
+
 const Shared = struct {
     f: *const Facts,
     digests: []u128,
     /// The digest that each definition without parts of its own is in. Its item is walked by one lane.
     homes: []u32,
-    lanes: []heap.ArenaAllocator,
+    lanes: []Lane,
     failed: std.atomic.Value(bool) = .init(false),
 
     fn one(s: *Shared, lane: usize, i: usize) void {
         s.read(&s.lanes[lane], i) catch s.failed.store(true, .monotonic);
     }
 
-    fn read(s: *Shared, arena: *heap.ArenaAllocator, i: usize) A.Error!void {
+    fn read(s: *Shared, lane: *Lane, i: usize) A.Error!void {
         const d = s.f.db.definitions[s.f.below + i];
         if (d == Def.none) return;
         const c = s.f.db.crates.unkept[d.crate];
@@ -440,8 +468,16 @@ const Shared = struct {
             own[@backingInt(Part.scope)] = out.end();
         }
         if (!item(c, d)) return;
-        _ = arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
-        var walk: Walk(*Shared) = .{ .a = arena.allocator(), .f = s.f, .c = c, .d = d, .part = .shell, .to = s };
+        _ = lane.item.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
+        var walk: Walk(*Shared) = .{
+            .a = lane.item.allocator(),
+            .f = s.f,
+            .c = c,
+            .d = d,
+            .part = .shell,
+            .to = s,
+            .arguments = &lane.arguments,
+        };
         try walk.shell();
         own[@backingInt(Part.shell)] = walk.out.end();
         // The body names what the declaration binds, so the numbers of these places go on.
@@ -468,6 +504,8 @@ fn Walk(comptime To: type) type {
         /// Says what a definition is called, and hears which ones stand here.
         to: To,
         out: Sink = .{},
+        /// Null where nobody reads the digest.
+        arguments: ?*stability.Arguments = null,
         stack: ArrayList(Place) = .empty,
         /// Bindings and labels, by their first mention.
         places: IdMap(Place, u32) = .empty,
@@ -524,6 +562,7 @@ fn Walk(comptime To: type) type {
             const outside = 11;
             const bare = 12;
             const supplied = 13;
+            const quoted = 14;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -541,8 +580,8 @@ fn Walk(comptime To: type) type {
                 w.out.word(@backingInt(edition));
             }
             // Which macro wrote it is a number that every call before it moves. Of that `overflowing.zig` asks only the
-            // first, `paths.zig` the second, and `stability.zig` what `node` marks. The spaces in the text of an
-            // `assert` or a `requires`, which its message quotes, are not in here yet.
+            // first, `paths.zig` the second, and `stability.zig` what `node` marks. The spaces count where a message
+            // quotes them, which `quoted` hashes.
             if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
             if (tokens.bareAt(t)) w.out.word(marks.bare);
         }
@@ -616,11 +655,16 @@ fn Walk(comptime To: type) type {
                     // The node has each `cfg_attr` as it is written, and this what it gave.
                     for (c.attrs(named)) |x| try w.node(x);
                     w.to.stands(d, w.d, w.part);
+                    // The argument of a `code` parameter has a definition, and is neither a closure nor a block. An
+                    // `assert` quotes it.
+                    if (c.row(d).kind == .closure and kind != .expr_closure and kind != .block) {
+                        try w.quoted(extent.expressionText(w.a, t, c.view(p.buffer), p.node));
+                    }
                 }
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
-            if (stability.supplied(c, p)) w.out.word(marks.supplied);
+            if (w.arguments) |x| if (try stability.supplied(c, p, x)) w.out.word(marks.supplied);
             if (c.owners.path(p)) |x| try w.partial(x);
             if (c.found_paths.count() != 0) {
                 if (c.found_paths.get(p)) |paths| {
@@ -639,7 +683,18 @@ fn Walk(comptime To: type) type {
                         inline for (comptime meta.fieldNames(@TypeOf(k))) |name| {
                             w.out.word(@intFromBool(@field(k, name)));
                         }
+                        try w.quoted(stringify(
+                            w.a,
+                            c.view(p.buffer),
+                            @backingInt(x.args.start),
+                            @backingInt(x.args.end),
+                        ));
                     }
+                    try w.payload(p, x, .none);
+                },
+                .condition => |x| {
+                    const start = @backingInt(t.token(p.node));
+                    try w.quoted(stringify(w.a, c.view(p.buffer), start, @backingInt(x.end)));
                     try w.payload(p, x, .none);
                 },
                 // What they bind is in the paths that use it.
@@ -650,6 +705,12 @@ fn Walk(comptime To: type) type {
                 },
                 inline else => |x| try w.payload(p, x, .none),
             }
+        }
+
+        /// Text of the source that a message shows, with its spaces. Text that has none is refused before that.
+        fn quoted(w: *Self, text: anyerror![]const u8) A.Error!void {
+            w.out.word(marks.quoted);
+            w.out.bytes(text catch |err| return if (err == error.OutOfMemory) error.OutOfMemory);
         }
 
         /// What the expansion of a builtin macro left beside its call.
@@ -1078,6 +1139,31 @@ test "rust.facts an edit of the room before a `.` counts where it decides what `
         const faults = (try Small.facts(a, before, after)).db.crates.unkept[0].faults();
         try t.expectEqual(1, faults.len);
         try t.expectEqualStrings("fail", faults[0].text);
+    }
+}
+
+test "rust.facts spaces count where a message quotes them" {
+    const t = std.testing;
+    defer Small.edition = .rust2021;
+    for ([_]struct { @TypeOf(Small.edition), [4][]const u8 }{
+        .{ .blaze2027, .{ "fn f(x: u8) -> u8 requires x>0 { x+1 }", "x>0", "x > 0", "s.f" } },
+        .{ .blaze2027, .{ "fn f(x: u8) -> u8 ensures result>0 { x+1 }", "result>0", "result > 0", "s.f" } },
+        .{ .blaze2027, .{ "fn f(x: u8) -> u8 requires x>0 { x+1 }", "x+1", "x + 1", "" } },
+        .{ .rust2021, .{ "#[blaze::requires(x>0)] fn f(x: u8) -> u8 { x+1 }", "x>0", "x > 0", "s.f" } },
+        .{ .rust2021, .{ "fn all(code x: bool) {} fn f(x: u8) { all(x>0) }", "x>0", "x > 0", "b.f" } },
+        .{ .rust2021, .{ "fn all(x: bool) {} fn f(x: u8) { all(x>0) }", "x>0", "x > 0", "" } },
+    }) |case| {
+        const source, const from, const to, const changes = case[1];
+        errdefer debug.print("{s}: {s} -> {s}\n", .{ source, from, to });
+        Small.edition = case[0];
+        var arena: heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const base = try mem.concat(a, u8, &.{ "#![no_core] #[lang=\"sized\"] trait Sized {} ", source });
+        const old = try Small.facts(a, base, null);
+        try t.expectEqual(0, old.db.crates.unkept[0].faults().len);
+        const new = try Small.facts(a, try mem.replaceOwned(u8, a, base, from, to), null);
+        try t.expectEqualStrings(changes, try Small.changes(a, old, new));
     }
 }
 
