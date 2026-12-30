@@ -932,14 +932,14 @@ pub const Walk = struct {
     fn codeArgument(w: *Walk, arg: Index) anyerror!void {
         const outer = w.here;
         defer w.here = outer;
-        w.here.enclosing = try w.nested(arg, .closure);
-        w.enterBody();
+        w.enterBody(try w.nested(arg, .closure));
         w.here.in_code = true;
         try w.visit(arg);
     }
 
-    /// Starts a body that no jump leaves. The caller restores `here`.
-    fn enterBody(w: *Walk) void {
+    /// Starts a body that no jump leaves, with the definition that those in it belong to. The caller restores `here`.
+    fn enterBody(w: *Walk, def: ?ids.Def) void {
+        w.here.enclosing = def;
         w.here.reach = w.c.labels.count();
         w.here.in_code = false;
     }
@@ -948,9 +948,8 @@ pub const Walk = struct {
     fn enterConstant(w: *Walk, n: Index, context: d.ConstContext) !void {
         const def = try w.nested(n, .anon_const);
         w.c.rows.items(.const_context)[def.index] = context;
-        w.here.enclosing = def;
         w.here.constants += 1;
-        w.enterBody();
+        w.enterBody(def);
     }
 
     fn visit(w: *Walk, n: Index) anyerror!void {
@@ -1006,7 +1005,7 @@ pub const Walk = struct {
                     !walker.c.enables(feature) and
                     !@import("stability.zig").allowed(walker.c, walker.at, token, feature))
                     try walker.c.fault(walker.at, .feature_gate, "const_closures");
-                walker.here.enclosing = try walker.attributed(node_index, .closure, .{ .places = walker.attrs });
+                walker.enterBody(try walker.attributed(node_index, .closure, .{ .places = walker.attrs }));
                 walker.attrs = &.{};
                 if (x.flags.is_async) {
                     // `call_once` can need a future of its own. The place still finds the closure.
@@ -1037,8 +1036,7 @@ pub const Walk = struct {
                     try walker.enterConstant(node_index, .inline_body);
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
-                    walker.here.enclosing = try walker.nested(node_index, .closure);
-                    walker.enterBody();
+                    walker.enterBody(try walker.nested(node_index, .closure));
                 },
             },
             else => {},
@@ -1265,7 +1263,6 @@ pub const Walk = struct {
             inline .ty_impl, .ty_dyn => |p| try walker.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer walker.restore(checkpoint);
-                walker.enterBody();
                 try walker.binder(p.binder);
                 try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {
@@ -1372,8 +1369,7 @@ pub const Walk = struct {
             .expr_within => {},
             .expr_before => |p| {
                 // A closure in it belongs to the function and not to a closure of the condition.
-                walker.here.enclosing = null;
-                walker.enterBody();
+                walker.enterBody(null);
                 walker.later = .{ .start = walker.promised, .end = walker.stack.items.len };
                 defer walker.later = null;
                 try walker.visit(p.value);
