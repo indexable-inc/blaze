@@ -515,7 +515,7 @@ const Flipper = struct {
                 self.tried += 1;
                 var fault: proof.Fault = .{};
                 if (proof.run(self.a, bad, &fault)) |_| {
-                    if (@import("aarch64/tests/peephole.zig").harmless(word, @intCast(bit))) continue;
+                    if (@import("aarch64/tests/peephole_check.zig").harmless(word, @intCast(bit))) continue;
                     words[k] = word;
                     if (aliasFlip(words, k, @intCast(bit))) continue;
                     self.passed += 1;

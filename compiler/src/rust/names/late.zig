@@ -1729,6 +1729,8 @@ test "rust.names given blocks end statements, and an import does not see itself"
         },
         .{ "fn f(v: u8) { match v { x if { let x = 1; true } => {} x => { let x = x; } } }", 0 },
         .{ "mod a { pub fn f() {} pub mod f {} } use a::f; use a::f as g; use a::*;", 0 },
+        .{ "fn f() { macro_rules! t { () => { u8 } } { type T = t!(); { struct S(t!()); } } }", 0 },
+        .{ "fn f() { { type T = t!(); } macro_rules! t { () => { u8 } } }", 1 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
         // `macro_rules!` keeps labels apart, and not lifetimes: rustc accepts this.
         .{

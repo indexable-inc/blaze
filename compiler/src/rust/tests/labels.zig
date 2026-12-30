@@ -97,6 +97,8 @@ test "rust.names a jump does not leave its closure, async block, constant or ite
         "fn f() { 'a: loop { struct S([u8; loop { break 'a; }]); } }",
         "fn f() { 'a: loop { struct S<const N: usize = { loop { break 'a; } }>; } }",
         "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } || m!(); } }",
+        "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } { fn g() { loop { m!(); } } } } }",
+        "macro_rules! m { () => { break 'b } } fn f() { 'a: loop { macro_rules! m { () => { break 'a } } { fn g() { loop { m!(); } } } } }",
         // The nearer label is not the one that the macro names.
         "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
         "fn f() { 'a: loop { macro_rules! m { () => { fn g() { loop { break 'a; } } } } m!(); } }",
