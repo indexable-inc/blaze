@@ -173,7 +173,7 @@ pub const Ready = struct {
         }
         // Only what a check reads is edited after it.
         plan.again = o.program != null;
-        // A verdict can need the exact source for line and column queries even without a settled record.
+        // A suggested fix is tried on the exact source, also without a settled record.
         plan.shown = if (o.kept != null or plan.again or witness != null) .kept else .read;
         const mapped = if (o.program) |p|
             try p.put(a, o.backing, o.kept.?.library, &plan, &front, from, o.pool.?.threadCount())

@@ -51,16 +51,17 @@ The keys, by what they find:
   read is equal.
 
 The last is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the later
-stages may read, each value of it in `Reuse.world`, and `expansion_only`, with the rest. `ExpansionOnly.hash` puts the configuration in
-the key of a verdict. A test names the few files that may read `expansion_only`: they expand, link, show the configuration
-to a person, or put it in the key of a verdict. A stage that needs one more value gets it in `Settings`, and then the key
-has it by itself.
+stages may read, each value of it in `Reuse.world`, and `expansion_only`, with the rest. `ExpansionOnly.hash` puts the
+configuration in the key of a verdict. A test names the few files that may read `expansion_only`: they expand, link, show
+the configuration to a person, or put it in the key of a verdict. A stage that needs one more value gets it in
+`Settings`, and then the key has it by itself.
 
 What a macro decided and no token of the item says is in the facts as well: a symbol from `#[export_name = env!(..)]`,
 the text of `global_asm!`, and the attribute that a `cfg_attr` gave. Of each token it is whether a macro of another crate
 wrote it, because a number that is too large wraps there and is an error elsewhere, and whether a macro older than 2021
 took it for a path, where a trait is an object without `dyn`. Under `--rust-version` it is also whether the crate wrote
-the name of a method itself, because only then the method can be too new.
+the name of a method itself, because only then the method can be too new. The spaces of text that a message quotes count
+too: the argument of a `code` parameter, a `requires` and an `ensures`.
 
 ## The name of code
 

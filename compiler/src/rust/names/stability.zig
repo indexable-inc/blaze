@@ -297,3 +297,46 @@ pub fn attribute(c: *const Crate, d: Def, name: []const u8) ?defs.Place {
     }
     return null;
 }
+
+test "rust.names the arguments of a call that are read once answer for each token as a look for that token does" {
+    const t = std.testing;
+    const names = @import("crate.zig");
+    const fixture = struct {
+        fn read(_: Allocator, _: []const u8) ![]const u8 {
+            return
+            \\#![no_core] #[rustc_builtin_macro] macro_rules! stringify {()=>{}}
+            \\#[rustc_builtin_macro] macro_rules! concat {()=>{}}
+            \\macro_rules! same { ($($x:tt)*) => { $($x)* } }
+            \\macro_rules! twice { ($e:expr) => { { let y = ($e, same!($e)); y.own() } } }
+            \\macro_rules! item { ($n:ident) => { fn $n(x: u8) { twice!(x.given()); same!(same!(x.$n())); } } }
+            \\item!(f); same! { item!(g); fn h(x: u8) { twice!(1); concat!("a", stringify!(x + 1)); } }
+            ;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(names.Symbols);
+    try symbols.init(a);
+    const c = try names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "demo",
+        .file = "lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
+    try t.expectEqual(0, c.faults().len);
+    var arguments: Arguments = .init(a);
+    var answers: [2]usize = @splat(0);
+    for (c.sources(), 0..) |*source, b| {
+        for (0..source.tokens.tags.len) |i| {
+            const token: tree.Token = @fromBackingInt(@as(u32, @intCast(i)));
+            const held = try arguments.hold(&c, @fromBackingInt(@as(u32, @intCast(b))), token);
+            try t.expectEqual(passed(&c, source, token), held);
+            answers[@intFromBool(held)] += 1;
+        }
+    }
+    // Both occur beyond the tokens of the file itself, which no call gave.
+    try t.expect(answers[1] > 20 and answers[0] > c.sources()[0].tokens.tags.len + 20);
+}

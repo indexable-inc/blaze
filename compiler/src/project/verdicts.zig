@@ -14,7 +14,7 @@ const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
-const list = @import("../store/file_hash.zig").list;
+const add = @import("../store/file_hash.zig").add;
 const mem = std.mem;
 const debug = std.debug;
 const meta = std.meta;
@@ -287,7 +287,7 @@ fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key
         var h: Gathered = .{};
         h.update("crate with its lines 1");
         h.update(key);
-        if (built) |c| if (!at.published(i)) c.hashFiles(true, &h);
+        if (built) |c| if (!at.published(i)) c.hashFiles(.names_and_lines, &h);
         for (unit.dependencies) |dep| h.update(&out[dep.unit]);
         to.* = h.end();
     }
@@ -387,7 +387,7 @@ pub fn content(c: *const Crate) Key {
         for (m.names(), 0..) |name, i| {
             const symbol = name orelse continue;
             h.update(mem.asBytes(&[_]u64{ d, i }));
-            h.text(c.symbols.get(symbol));
+            add(&h, c.symbols.get(symbol));
         }
     }
     // Ends the names, as no definition has this number.
@@ -395,14 +395,14 @@ pub fn content(c: *const Crate) Key {
     const has_inputs = c.builtins.inputs.count() != 0;
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
-        list(&h, t.tags);
+        add(&h, t.tags);
         // What a macro gave can have the same text and another meaning.
         t.origin.hash(&h);
         // So can the tokens of a file: `fail.a` is a field, and `fail .a` fails with a variant.
         source.tree.hashTags(&h);
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
-            if (symbol != .empty) h.text(c.symbols.get(symbol));
+            if (symbol != .empty) add(&h, c.symbols.get(symbol));
             if (has_inputs) {
                 if (c.builtins.inputs.get(.{
                     .buffer = @fromBackingInt(@intCast(buf_idx)),
@@ -422,18 +422,18 @@ pub fn content(c: *const Crate) Key {
 pub fn publishedContent(c: *const Crate) Key {
     var h: Gathered = .{};
     h.update(&content(c));
-    c.hashFiles(true, &h);
+    c.hashFiles(.names_and_lines, &h);
     return h.end();
 }
 
 /// Hashes decoded builtin macro inputs (`format!`, `asm!`) whose evaluated strings live outside token text.
 fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
     const V = @TypeOf(v);
-    if (V == ids.Symbol) return h.text(c.symbols.get(v));
+    if (V == ids.Symbol) return add(h, c.symbols.get(v));
     if (V == @FieldType(format_mod.Input, "bindings")) return;
     switch (@typeInfo(V)) {
         .pointer => |x| {
-            if (x.child == u8) return h.text(v);
+            if (x.child == u8) return add(h, v);
             h.update(mem.asBytes(&@as(u64, v.len)));
             for (v) |one| hashValue(h, c, one);
         },
@@ -480,10 +480,6 @@ const Gathered = struct {
         }
         @memcpy(g.held[g.len..][0..bytes.len], bytes);
         g.len += bytes.len;
-    }
-
-    fn text(g: *Gathered, s: []const u8) void {
-        list(g, s);
     }
 
     fn end(g: *Gathered) Key {

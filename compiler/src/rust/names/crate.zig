@@ -44,6 +44,7 @@ pub const Proc = struct {
     /// Non-null for additive derive outputs. Symbols belong to this session.
     derive_helpers: ?[]const Symbol = null,
 };
+
 /// All that a crate is given beside its text. `settings.zig` splits it into what the later stages read, which is in the
 /// key of what they answer, and what only the expansion reads.
 pub const Options = struct {
@@ -494,16 +495,16 @@ pub const Crate = struct {
         return c.buffers.items;
     }
 
-    /// Hashes the printed name of each file, and with `places` the line and column of each of its tokens.
-    pub fn hashFiles(c: *const Crate, places: bool, h: anytype) void {
+    /// Hashes the printed name of each file, and if asked the line and column of each of its tokens.
+    pub fn hashFiles(c: *const Crate, what: enum { names, names_and_lines }, h: anytype) void {
         for (c.sources(), 0..) |s, i| {
             const file = c.texts.getPtr(@fromBackingInt(@intCast(i))) orelse continue;
             h.update(mem.asBytes(&@as(u64, i)));
             Printed.hash(c.options.printed, file.file, h);
-            if (!places) continue;
+            if (what == .names) continue;
             // An `f"…"` has the text of the file that it stands in, and that file has the lines already.
             if (s.tokens.origin == .file) file.hashLines(h);
-            // Each buffer in `texts` was read from a file: a call that is refused reads none.
+            // Each buffer in `texts` has the offsets of its tokens: a call that is refused leaves none.
             const starts = s.tokens.starts.?;
             h.update(mem.asBytes(&@as(u64, starts.len())));
             for (0..starts.len()) |t| h.update(mem.asBytes(&starts.at(t)));

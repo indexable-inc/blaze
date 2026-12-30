@@ -192,7 +192,6 @@ comptime {
     _ = @import("rust/code/wide.zig");
     _ = @import("rust/code/width_test.zig");
     _ = @import("rust/edition.zig");
-    _ = @import("rust/facts.zig");
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
@@ -274,7 +273,6 @@ comptime {
     _ = @import("rust/names/builtin/scope.zig");
     _ = @import("rust/names/builtin/special.zig");
     _ = @import("rust/names/cfg.zig");
-    _ = @import("rust/names/collect.zig");
     _ = @import("rust/names/crate.zig");
     _ = @import("rust/names/defs.zig");
     _ = @import("rust/names/files.zig");
@@ -290,6 +288,7 @@ comptime {
     _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/settings.zig");
     _ = @import("rust/names/shapes.zig");
+    _ = @import("rust/names/stability.zig");
     _ = @import("rust/names/text.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
@@ -367,6 +366,7 @@ comptime {
     _ = @import("rust/tests/devirt.zig");
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/effects_own.zig");
+    _ = @import("rust/tests/facts.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
     _ = @import("rust/tests/flow/constant.zig");

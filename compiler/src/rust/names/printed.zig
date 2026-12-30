@@ -1,7 +1,7 @@
 //! The names of source files as a program and a message show them.
 const std = @import("std");
 const paths = @import("../paths.zig");
-const list = @import("../../store/file_hash.zig").list;
+const add = @import("../../store/file_hash.zig").add;
 const mem = std.mem;
 const testing = std.testing;
 const A = mem.Allocator;
@@ -37,8 +37,8 @@ pub const Printed = struct {
     /// Hashes what `file` gives.
     pub fn hash(printed: ?Printed, path: Str, h: anytype) void {
         const x = parts(printed, path);
-        list(h, x.as);
-        if (!x.below or std.fs.path.sep == '/') return list(h, x.path);
+        add(h, x.as);
+        if (!x.below or std.fs.path.sep == '/') return add(h, x.path);
         h.update(mem.asBytes(&@as(u64, x.path.len)));
         for (x.path) |c| h.update(&.{if (c == std.fs.path.sep) '/' else c});
     }

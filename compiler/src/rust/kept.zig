@@ -540,7 +540,7 @@ pub const Kept = struct {
         add(&h, .{ f.names, positions });
         for (k.db.crates.unkept[f.crates..]) |c| {
             add(&h, c.sources().len);
-            c.hashFiles(positions, &h);
+            c.hashFiles(if (positions) .names_and_lines else .names, &h);
             // What a macro gave stands where it took it from.
             if (positions) for (c.sources()) |*source| source.tokens.origin.hash(&h);
         }

@@ -279,7 +279,7 @@ test "rust.names the hash of the places in a file takes its lines once, however 
             .libraries = &.{&lib},
         });
         try t.expectEqual(0, c.faults().len);
-        c.hashFiles(true, count);
+        c.hashFiles(.names_and_lines, count);
     }
     try t.expect(counts[1].bytes < 3 * counts[0].bytes);
 }

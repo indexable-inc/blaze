@@ -9,7 +9,7 @@ const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
 const mem = std.mem;
-const hashList = @import("../../store/file_hash.zig").list;
+const add = @import("../../store/file_hash.zig").add;
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
@@ -181,8 +181,8 @@ pub const Tokens = struct {
                     for (x) |origin| std.hash.autoHash(h, origin);
                 },
                 .kept => |k| {
-                    hashList(h, k.runs);
-                    hashList(h, k.words);
+                    add(h, k.runs);
+                    add(h, k.words);
                 },
             }
         }
