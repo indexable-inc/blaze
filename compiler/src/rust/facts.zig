@@ -628,8 +628,9 @@ fn Walk(comptime To: type) type {
             }
         }
 
-        /// The definition that stands at `p`. False if it has digests of its own, so that no more of it belongs here.
-        fn standing(w: *Self, p: Place, d: Def) A.Error!bool {
+        /// Adds the definition that stands at `p`. False if it has digests of its own, so that no more of it belongs
+        /// here.
+        fn enter(w: *Self, p: Place, d: Def) A.Error!bool {
             const c = w.c;
             const t = c.ast(p.buffer);
             w.out.word(marks.definition);
@@ -662,7 +663,9 @@ fn Walk(comptime To: type) type {
             if (kind == .doc) return;
             if (w.met) |m| try m.list.append(m.a, p);
             if (c.owners.get(p)) |d| {
-                if (d != w.d and d.owner() == c.options.id and !try w.standing(p, d)) return;
+                if (d != w.d and d.owner() == c.options.id) {
+                    if (!try w.enter(p, d)) return;
+                }
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
@@ -704,16 +707,19 @@ fn Walk(comptime To: type) type {
             }
         }
 
-        /// The comparisons in the argument of a `code` parameter. An `assert` quotes each while a body is lowered. Any
-        /// other text is quoted while instances are made, and `mono/quote.zig` lets no such instance be kept.
+        /// The argument of a `code` parameter if it is a comparison, or each side of an `&&` there that is one. An
+        /// `assert` quotes these while a body is lowered. Any other text is quoted while instances are made, and
+        /// `mono/quote.zig` lets no such instance be kept.
         fn compared(w: *Self, buffer: ids.Buffer, arg: tree.Index) A.Error!void {
             const t = w.c.ast(buffer);
-            var left = arg;
-            while (extent.quotedArgument(t, left)) |n| {
-                const x = t.as(.expr_binary, n);
-                if (x.op != .and_) return w.quoted(extent.expressionText(w.a, t, w.c.view(buffer), left));
-                try w.compared(buffer, x.rhs);
-                left = x.lhs;
+            var sides: ArrayList(tree.Index) = .empty;
+            try sides.append(w.a, arg);
+            while (sides.pop()) |side| {
+                const x = t.as(.expr_binary, extent.comparisonOrAnd(t, side) orelse continue);
+                if (x.op == .and_)
+                    try sides.appendSlice(w.a, &.{ x.rhs, x.lhs })
+                else
+                    try w.quoted(extent.expressionText(w.a, t, w.c.view(buffer), side));
             }
         }
 

@@ -25,7 +25,7 @@ pub fn body(b: anytype, arg: I, target: ids.Def) Error!h.Expr {
 // failing the assertion. Leave its comparisons and short circuit intact.
 fn clause(b: anytype, arg: I, failed: ids.Def) Error!h.Expr {
     const tree = b.tree();
-    const i = extent.quotedArgument(tree, arg) orelse return b.expr(arg);
+    const i = extent.comparisonOrAnd(tree, arg) orelse return b.expr(arg);
     const x = tree.as(.expr_binary, i);
     if (x.op == .and_) {
         if (b.depth >= @import("../../nesting.zig").limit) return error.BodyDepth;

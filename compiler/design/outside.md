@@ -61,7 +61,8 @@ the text of `global_asm!`, and the attribute that a `cfg_attr` gave. Of each tok
 wrote it, because a number that is too large wraps there and is an error elsewhere, and whether a macro older than 2021
 took it for a path, where a trait is an object without `dyn`. Under `--rust-version` it is also whether the crate wrote
 the name of a method itself, because only then the method can be too new. The spaces of text that a message quotes count
-too: each comparison in the argument of a `code` parameter, a `requires` and an `ensures`.
+too: a `requires`, an `ensures`, and the argument of a `code` parameter if it is a comparison, or each side of an `&&`
+there that is one.
 
 ## The name of code
 

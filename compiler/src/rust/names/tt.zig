@@ -120,6 +120,7 @@ pub const View = struct {
         const raw = tags[i] == .raw_ident;
         const text = self.word(i);
         const size = @as(u32, @intCast(text.len)) + @as(u32, if (raw) 2 else 0);
+        // `r#fail` is a name, and never the word that `Room` asks for.
         // A replaced body stands behind the end of its file, whose tokens then do not rise.
         return .of(if (raw) "" else text, starts.at(i + 1) -% starts.at(i) -% size, tags[i + 1]);
     }

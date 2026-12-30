@@ -338,6 +338,11 @@ test "rust.facts spaces count where a message quotes them" {
         .{ .rust2021, .{ "fn all(code x: u8) {} fn f(x: u8) { all(x+1) }", "x+1", "x + 1", "" } },
         .{ .rust2021, .{ "fn all(code x: bool) {} fn f(x: u8) { all((x>0 && x<9)) }", "x>0", "x > 0", "b.f" } },
         .{ .rust2021, .{ "fn all(code x: bool) {} fn f(x: u8) { all(x>0 && !(x==9)) }", "!(x", "! (x", "" } },
+        .{ .rust2021, .{ "fn all(code x: bool) {} fn f(x: u8) { all(x>0 && x<9) }", "x<9", "x < 9", "b.f" } },
+        .{
+            .rust2021,
+            .{ "fn all(code x: bool) {} fn f(x: u8) { all(x>0 && (x<9 && x!=5)) }", "x!=5", "x != 5", "b.f" },
+        },
         // The words of a comment are not known here, and must not hide the comparison beside it.
         .{
             .rust2021,
