@@ -228,8 +228,8 @@ pub const Matrix = struct {
 
     /// Null when the value is not one of the listed ones, or not yet known.
     fn endpoint(m: *Matrix, e: hir.Expr) A.Error!?i130 {
-        if (hir.integerBits(m.b.exprs, e)) |bits| return (m.domain.int orelse return null).wrap(bits);
         const n = m.b.exprs[@backingInt(e)];
+        if (hir.integerBits(m.b.exprs, n)) |bits| return (m.domain.int orelse return null).wrap(bits);
         const x = if (n == .unary and n.unary.op == .neg) m.b.exprs[@backingInt(n.unary.value)] else n;
         if (x != .lit) {
             if (m.constants.values.get(e)) |v| return position(m.ts, v);

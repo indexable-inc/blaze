@@ -41,7 +41,7 @@ pub fn checkValues(q: anytype, d: Def, adt: *const query.Adt, source: anytype) E
     // Counting from zero repeats nothing, and needs a named type to end.
     if (!declared and adt.repr.int == null) return;
     const int = numbers.integer(q.types, .prim(tag(adt))) orelse return q.gap(d, "representation of an enum");
-    const last = int.range().end - 1;
+    const last = int.range().last();
     const a = q.types.allocator();
     const seen = try a.alloc(i130, adt.variants.len);
     defer a.free(seen);

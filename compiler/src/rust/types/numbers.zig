@@ -8,6 +8,10 @@ pub const Span = struct {
     lo: i130,
     end: i130,
 
+    pub fn last(s: Span) i130 {
+        return s.end - 1;
+    }
+
     pub fn has(s: Span, v: i130) bool {
         return v >= s.lo and v < s.end;
     }
@@ -119,7 +123,9 @@ test "rust.types a number of each width wraps, fits and becomes one term" {
         .{ .t = .prim(.i8), .bits = 128, .number = -128, .low = 128 },
         .{ .t = .prim(.i8), .bits = all, .number = -1, .low = 255 },
         .{ .t = .prim(.u8), .bits = 0x1ff, .number = 255, .low = 255 },
+        .{ .t = .prim(.i16), .bits = 0x1_8000, .number = -0x8000, .low = 0x8000 },
         .{ .t = signed24, .bits = 0x80_0000, .number = -0x80_0000, .low = 0x80_0000 },
+        .{ .t = .prim(.u32), .bits = 0x1_ffff_ffff, .number = 0xffff_ffff, .low = 0xffff_ffff },
         .{ .t = .prim(.usize), .bits = 0x1_0000_0000_0000_0005, .number = 5, .low = 5 },
         .{ .t = .prim(.isize), .bits = 1 << 63, .number = math.minInt(i64), .low = 1 << 63 },
         .{ .t = .prim(.i128), .bits = 1 << 127, .number = math.minInt(i128), .low = 1 << 127 },

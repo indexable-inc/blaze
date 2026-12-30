@@ -112,6 +112,8 @@ pub const Fault = struct {
     at: ?Site,
     related: ?Site = null,
     implied_by: ?Site = null,
+    /// The body of a constant that an `item` needs was refused with this.
+    within: ?Within = null,
     /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
@@ -126,6 +128,30 @@ pub const Fault = struct {
     certain: bool = false,
     /// A condition on a result that is neither proved nor disproved. Every exit of the function checks it.
     watched: bool = false,
+};
+
+/// What `Checked.Fault.reason` says, and the constant that `mono/judge.zig` names behind it.
+pub const Within = struct {
+    code: typed_tree.Code,
+    left: S,
+    constant: S,
+
+    fn read(reason: S) ?Within {
+        const word = mem.sliceTo(reason, ' ');
+        const code = std.meta.stringToEnum(typed_tree.Code, word) orelse return null;
+        const left, const constant = mem.cut(u8, reason[word.len..], " while evaluating ") orelse
+            .{ reason[word.len..], "" };
+        return .{ .code = code, .left = mem.trimStart(u8, left, " "), .constant = constant };
+    }
+
+    /// Whether the sentence for `code` says something without what only the body has.
+    pub fn told(x: Within) bool {
+        return switch (x.code) {
+            .unproved, .counterexample, .literal_panic, .bad_code, .gap => false,
+            .newer_method, .no_object, .unsized_move, .fallible_static, .end_error => x.left.len != 0,
+            else => true,
+        };
+    }
 };
 
 pub const Report = struct {
@@ -359,11 +385,13 @@ const Lane = struct {
             var place = c.column(f.def, .place);
             if (f.node != .none) place.node = f.node;
             const other = f.other_impl;
+            const reason = l.q.text(f.reason);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
-                .codes = try numbered(l.keep, l.q.text(f.reason)),
-                .reason = l.q.text(f.reason),
+                .codes = try numbered(l.keep, reason),
+                .reason = reason,
+                .within = .read(reason),
                 .at = .{ .crate = c, .place = place },
                 .related = if (other == Def.none) null else .{
                     .crate = l.q.db.crates.forReport(other.crate),
@@ -1333,7 +1361,7 @@ fn either(
 /// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
 /// which types can follow.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
-    if (std.meta.stringToEnum(typed_tree.Code, mem.sliceTo(reason, ' '))) |code| return typedCodes(a, code);
+    if (Within.read(reason)) |x| return typedCodes(a, x.code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
@@ -1423,6 +1451,28 @@ test "rust.check a fault of an item has a number, also when it comes from a body
         const got = try numbered(t.allocator, case[0]);
         defer t.allocator.free(got);
         try t.expectEqualSlices(u16, case[1], got);
+    }
+}
+
+test "rust.check what a constant's body was refused for is read back" {
+    const t = testing;
+    for ([_]struct { S, ?Within, bool }{
+        .{ "mismatched_types", .{ .code = .mismatched_types, .left = "", .constant = "" }, true },
+        .{ "integer_out_of_range u8", .{ .code = .integer_out_of_range, .left = "u8", .constant = "" }, true },
+        .{
+            "mismatched_types &mut i64 while evaluating `X`",
+            .{ .code = .mismatched_types, .left = "&mut i64", .constant = "`X`" },
+            true,
+        },
+        .{ "unsized_move str", .{ .code = .unsized_move, .left = "str", .constant = "" }, true },
+        .{ "unsized_move", .{ .code = .unsized_move, .left = "", .constant = "" }, false },
+        .{ "literal_panic", .{ .code = .literal_panic, .left = "", .constant = "" }, false },
+        .{ "E0204", null, false },
+    }) |case| {
+        const reason, const expected, const told = case;
+        const got = Within.read(reason);
+        try t.expectEqualDeep(expected, got);
+        if (got) |x| try t.expectEqual(told, x.told());
     }
 }
 

@@ -133,7 +133,7 @@ fn Walk(comptime Q: type) type {
 
         fn typeRange(w: *W, t: T) struct { lo: i130, hi: i130 } {
             if (w.ts.tag(t) == .prim) {
-                if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.end - 1 };
+                if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.last() };
             }
             // Pointers, records and floats have identity, not order.
             return .{ .lo = math.minInt(i130), .hi = math.maxInt(i130) };
@@ -909,9 +909,9 @@ fn Walk(comptime Q: type) type {
             else
                 0;
             const hi = if (least == 0)
-                primRange(.usize, w.ts.word()).?.end - 1
+                primRange(.usize, w.ts.word()).?.last()
             else
-                @divTrunc(primRange(.isize, w.ts.word()).?.end - 1, @as(i130, @intCast(least)));
+                @divTrunc(primRange(.isize, w.ts.word()).?.last(), @as(i130, @intCast(least)));
             return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = hi });
         }
 
@@ -966,7 +966,7 @@ fn Walk(comptime Q: type) type {
                 const high: Id = @fromBackingInt(k.b);
                 w.t.ask();
                 if (w.t.gap(&w.now.facts, low, high, terms.Terms.deep) <= 0)
-                    return try w.t.op(.sub, high, low, 0, primRange(.usize, w.ts.word()).?.end - 1);
+                    return try w.t.op(.sub, high, low, 0, primRange(.usize, w.ts.word()).?.last());
             }
             return null;
         }

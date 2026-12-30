@@ -13,7 +13,6 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
-const meta = std.meta;
 
 pub const Line = struct {
     fault: *const check.Fault,
@@ -28,8 +27,8 @@ pub const Line = struct {
         const place = std.math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
         if (place != .eq) return place;
         const cause = std.math.order(
-            @backingInt(meta.activeTag(x.fault.cause)),
-            @backingInt(meta.activeTag(y.fault.cause)),
+            @backingInt(std.meta.activeTag(x.fault.cause)),
+            @backingInt(std.meta.activeTag(y.fault.cause)),
         );
         return if (cause != .eq) cause else mem.order(u8, x.fault.reason, y.fault.reason);
     }
@@ -111,7 +110,7 @@ const Database = @import("../rust/session.zig").Database;
 // A fault inside replaced text can survive anywhere inside its replacement.
 fn survives(old: Line, new: Line, edits: []const check.Edit) bool {
     if (!mem.eql(u8, old.file, new.file) or
-        !meta.eql(old.fault.cause, new.fault.cause) or
+        !std.meta.eql(old.fault.cause, new.fault.cause) or
         !mem.eql(u8, old.fault.reason, new.fault.reason)) return false;
     const spot = old.spot orelse return new.spot == null;
     const now = new.spot orelse return false;
@@ -1055,18 +1054,16 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
             .code_effect => "call the code parameter before any other effect or loop",
         }),
         .item => {
-            // A constant in a type or a length that is wrong itself: the code of its body, and what `left` says there.
-            const word = mem.sliceTo(fault.reason, ' ');
-            if (meta.stringToEnum(@FieldType(check.Cause, "typed"), word)) |wrong| switch (wrong) {
-                // Each says nothing without a name.
-                .newer_method, .no_object, .unsized_move, .fallible_static, .end_error => {},
-                else => {
+            if (fault.within) |x| {
+                if (x.told()) {
                     var body = fault;
-                    body.cause = .{ .typed = wrong };
-                    body.left = mem.trimStart(u8, fault.reason[word.len..], " ");
-                    return sentence(w, body);
-                },
-            };
+                    body.cause = .{ .typed = x.code };
+                    body.left = x.left;
+                    try sentence(w, body);
+                    if (x.constant.len != 0) try w.print(", while evaluating {s}", .{x.constant});
+                    return;
+                }
+            }
             const code = if (fault.codes.len == 1) fault.codes[0] else 0;
             // The evaluator says why after the number.
             if (code == 38 and mem.eql(u8, fault.reason, "E0038 callback")) {

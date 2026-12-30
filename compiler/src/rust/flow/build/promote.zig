@@ -484,7 +484,7 @@ fn Search(comptime S: type) type {
             const i = @backingInt(e);
             const node = w.h.exprs[i];
             if (node == .lit or w.t.resolution[i] == .builtin) {
-                return numbers.numberOf(ts, w.t.expr_ty[i], hir.integerBits(w.h.exprs, e) orelse return null);
+                return numbers.numberOf(ts, w.t.expr_ty[i], hir.integerBits(w.h.exprs, node) orelse return null);
             }
             if (node != .path or
                 w.t.resolution[i] != .item or

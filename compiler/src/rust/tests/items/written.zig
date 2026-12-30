@@ -652,10 +652,12 @@ test "rust.items a number written as a const argument fits its type" {
         "fn f(_:[u8;0x1_0000_0000_0000_0005]){}",
         "type A=[u8;0x1_0000_0000_0000_0005]; fn f(_:A){}",
     }) |text| try expectItems(.rust2024, lang ++ text, "integer_out_of_range usize");
+    // A suffix that scales a number does not hide its size.
     inline for (.{
-        "fn f(){let x:[u8;0x1_0000_0000_0000_0005]=[0;5];}",
-        "fn f(){let x=K::<0x1_0000_0000_0000_0005>;} struct K<const N:usize>;",
-    }) |text| try t.expectEqual(.integer_out_of_range, try source.checkIn(.rust2024, text ++ lang));
+        "struct K<const N:u8>; fn f(_:K<1k>){}",
+        "struct K<const N:u8>; type A=K<1.5k>; fn f(_:A){}",
+    }) |text|
+        try expectItems(.rust2024, lang ++ text, "integer_out_of_range u8");
 }
 
 // Every row was run through rustc.

@@ -1445,7 +1445,7 @@ const Builder = struct {
             return s.assign(d, .{ .use = promoted }, o);
         }
         const value: @import("../../types/query.zig").Literal =
-            if (hir.integerBits(s.h.exprs, @fromBackingInt(@as(u32, @intCast(i))))) |bits|
+            if (hir.integerBits(s.h.exprs, node)) |bits|
                 .{ .number = bits }
             else
                 .{ .text = node.lit.str };
@@ -1549,7 +1549,7 @@ const Builder = struct {
                 switch (unary_expr.op) {
                     .deref => try builder.readInto(expression, expr_type, destination, expr_origin),
                     .neg => {
-                        if (hir.integerBits(builder.h.exprs, @fromBackingInt(expr_index))) |bits| {
+                        if (hir.integerBits(builder.h.exprs, .{ .unary = unary_expr })) |bits| {
                             return builder.assign(
                                 destination,
                                 .{ .use = try builder.integer(expr_type, bits) },

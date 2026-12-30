@@ -421,7 +421,7 @@ pub fn Printer(comptime Queue: type) type {
             }
             const int = numbers.integer(p.ts, t) orelse return error.GapNonInteger;
             const all = int.range();
-            const name = if (x == all.end - 1) "::MAX" else if (int.signed and x == all.lo) "::MIN" else {
+            const name = if (x == all.last()) "::MAX" else if (int.signed and x == all.lo) "::MIN" else {
                 return w.print("{d}", .{x});
             };
             try p.term(t);
