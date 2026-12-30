@@ -63,7 +63,7 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
         return q.report(
             d,
             state,
-            try std.fmt.allocPrint(q.a, "{s} while evaluating `{s}`", .{ reason, q.text(q.name(at)) }),
+            try @import("../body/typed.zig").Reason.during(q.a, reason, q.text(q.name(at))),
         );
     return q.report(d, state, reason);
 }

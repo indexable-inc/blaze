@@ -1,5 +1,6 @@
 //! The checker's answer for one body. Columns are indexed by the ids of
 //! `hir.Body`. No inference variable is left; regions are erased.
+const std = @import("std");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const hir = @import("hir.zig");
@@ -7,6 +8,9 @@ const Def = ids.Def;
 
 /// Applied to an expression in order, after it is evaluated.
 const Table = @import("../types/infer.zig").Table;
+const query = @import("../types/query.zig");
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
@@ -57,9 +61,9 @@ pub const Closure = struct {
     kind: ty.ClosureKind,
     signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not, bound: ty.List = .no_args },
     captures: []const Capture,
-    known: @import("../types/query.zig").Callable.Known = .all,
+    known: query.Callable.Known = .all,
     /// For coroutines.
-    coroutine: ?@import("../types/query.zig").Coroutine.Kind = null,
+    coroutine: ?query.Coroutine.Kind = null,
     yield_ty: ty.Ty = .unit,
     resume_ty: ty.Ty = .unit,
     return_ty: ty.Ty = .unit,
@@ -67,7 +71,7 @@ pub const Closure = struct {
     /// the arguments first and then what `taken` says.
     /// With `moved`, a second one is what `call_once` returns, under that name: it captured the closure's own captures.
     task: []const Closure = &.{},
-    taken: []const @import("../types/query.zig").Coroutine.Taken = &.{},
+    taken: []const query.Coroutine.Taken = &.{},
     moved: ?Def = null,
 
     /// Lets the solver call it.
@@ -204,7 +208,7 @@ pub const Fault = struct {
 
 /// The text exists only at instantiation. Keep its byte offset and the call site together in the instance refusal.
 pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reason: []const u8) anyerror {
-    const print = @import("std").fmt.allocPrint;
+    const print = std.fmt.allocPrint;
     if (queue.q.reads) |r| r.touch(.faulty);
     const home = queue.q.db.crates.forReport(owner.crate);
     const site = home.find(origin.place, @backingInt(origin.token)) catch |err| return err;
@@ -221,6 +225,53 @@ pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reaso
     queue.out.step = .bodies;
     return error.BodyFault;
 }
+
+/// Why a body was refused, as text for an item that needs the body: "code left while evaluating `f`".
+pub const Reason = struct {
+    code: Code,
+    left: []const u8 = "",
+    /// The functions and constants that were evaluated then, the inner one first. Only `during` adds one.
+    evaluated: []const u8 = "",
+
+    const behind = " while evaluating ";
+
+    pub fn write(r: Reason, a: Allocator) Allocator.Error![]const u8 {
+        std.debug.assert(r.evaluated.len == 0);
+        return if (r.left.len == 0) @tagName(r.code) else mem.concat(a, u8, &.{ @tagName(r.code), " ", r.left });
+    }
+
+    /// `reason`, and the name of what was evaluated.
+    pub fn during(a: Allocator, reason: []const u8, name: []const u8) Allocator.Error![]const u8 {
+        return mem.concat(a, u8, &.{ reason, behind, "`", name, "`" });
+    }
+
+    /// Null for a reason that no body gave.
+    pub fn read(reason: []const u8) ?Reason {
+        const word = mem.sliceTo(reason, ' ');
+        const code = std.meta.stringToEnum(Code, word) orelse return null;
+        const left, const evaluated = mem.cut(u8, reason[word.len..], behind) orelse .{ reason[word.len..], "" };
+        return .{ .code = code, .left = mem.trimStart(u8, left, " "), .evaluated = evaluated };
+    }
+
+    test "rust.check the reason that a body was refused for is read back" {
+        const t = std.testing;
+        for ([_]struct { Reason, []const []const u8 }{
+            .{ .{ .code = .mismatched_types }, &.{} },
+            .{ .{ .code = .integer_out_of_range, .left = "u8" }, &.{} },
+            .{ .{ .code = .mismatched_types, .left = "&mut i64", .evaluated = "`X`" }, &.{"X"} },
+            .{ .{ .code = .no_method, .left = "&str", .evaluated = "`f` while evaluating `X`" }, &.{ "f", "X" } },
+            .{ .{ .code = .no_method, .evaluated = "`f`" }, &.{"f"} },
+        }) |case| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const expected, const evaluated = case;
+            var text = try (Reason{ .code = expected.code, .left = expected.left }).write(arena.allocator());
+            for (evaluated) |name| text = try during(arena.allocator(), text, name);
+            try t.expectEqualDeep(expected, read(text));
+        }
+        try t.expectEqual(null, read("E0204"));
+    }
+};
 
 /// rustc's code where one exists. `gap` is legal Rust that blaze does not check yet.
 pub const Code = enum(u16) {
