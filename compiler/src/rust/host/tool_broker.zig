@@ -14,6 +14,7 @@ const host = @import("mod.zig");
 const native_tool = @import("native_tool.zig");
 const platform = @import("../../accel/platform.zig");
 const Bounds = @import("bounds.zig").Bounds;
+const Status = @import("bounds.zig").Status;
 const cache = @import("cache.zig");
 const probes = @import("probes.zig");
 const libraries = @import("libraries.zig");
@@ -1515,7 +1516,7 @@ test "rust.host a supervisor that is stopped stops its script" {
         try Io.sleep(io, .fromMilliseconds(1), .awake);
     } else return error.ScriptDidNotStart;
     try posix.kill(worker.id.?, .TERM);
-    try testing.expectEqual(process.Child.Term{ .exited = 71 }, try worker.wait(io));
+    try testing.expectEqual(process.Child.Term{ .exited = @backingInt(Status.supervisor) }, try worker.wait(io));
     try testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(@intCast(0))));
 }
 
@@ -1528,7 +1529,7 @@ test "rust.host a script that holds more than it waited for ends once the machin
     bounds.awaited_bytes = 0;
     bounds.spare_bytes = std.math.maxInt(u64);
     var worker = try f.waiting(try f.out("hold"), bounds);
-    try testing.expectEqual(process.Child.Term{ .exited = 75 }, try worker.wait(testing.io));
+    try testing.expectEqual(Status.busy, Status.of(try worker.wait(testing.io)));
 }
 
 test "rust.host a refused command or a limit fails the script by name" {
@@ -1691,7 +1692,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         errdefer debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
         try testing.expectEqualStrings(try fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
-    b.tool_bounds.processes = 16;
+    b.tool_bounds.limits.processes = 16;
     try testing.expectError(
         error.HostProcessesExceeded,
         host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term),

@@ -564,18 +564,10 @@ fn attempt(
     return .{ .status = @fromBackingInt(@as(u8, @intCast(status >> 8 & 0xff))), .result = if (said) result else null };
 }
 
-/// The most that a run of the table below may hold.
-const run_memory_bytes: u64 = 64 << 20;
-
 /// A script that waits for its whole limit and keeps nothing for others.
 const script_bounds: Bounds = .{
-    .cpu_s = 2,
-    .file_bytes = 4 << 20,
-    .wall_ns = 3 * time.ns_per_s,
-    .all_ns = 60 * time.ns_per_s,
-    .memory_bytes = run_memory_bytes,
-    .processes = 16,
-    .awaited_bytes = run_memory_bytes,
+    .limits = .{ .cpu_s = 2, .file_bytes = 4 << 20, .wall_s = 3, .all_s = 60, .memory_bytes = 64 << 20 },
+    .awaited_bytes = 64 << 20,
     .spare_bytes = 0,
 };
 
@@ -585,9 +577,9 @@ const Ends = struct {
     do: *const fn (*const Place) usize,
     status: Status,
     /// What the run waits for, which is its whole limit unless a row says less.
-    awaited_bytes: u64 = run_memory_bytes,
+    awaited_bytes: u64 = script_bounds.awaited_bytes,
     /// What the machine keeps for others.
-    spare_bytes: u64 = 0,
+    spare_bytes: u64 = script_bounds.spare_bytes,
 };
 const endings = [_]Ends{
     .{ .name = "start too many processes", .status = .processes, .do = struct {
@@ -956,7 +948,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         .{ .limit = 24, .children = 23, .do = spawnMany.concurrently(23), .want = .done },
         .{ .limit = 24, .children = 24, .do = spawnMany.concurrently(24), .want = .processes },
     }) |case| {
-        job.bounds.processes = case.limit;
+        job.bounds.limits.processes = case.limit;
         const got = try attempt(a, &p, case.do, job);
         if (got.status != case.want or (case.want == .done and got.result != 0)) {
             failures += 1;
@@ -1631,10 +1623,10 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     const placeholder = try fmt.allocPrintSentinel(a, "{s}/work/placeholder", .{top}, 0);
     try writeDynamicProbeElf(a, temp.dir, t.io, "work/placeholder", loader, target.name, secret, secret);
     var bounds = script_bounds;
-    bounds.cpu_s = 5;
-    bounds.wall_ns = 5 * time.ns_per_s;
-    bounds.memory_bytes = 128 << 20;
-    bounds.awaited_bytes = bounds.memory_bytes;
+    bounds.limits.cpu_s = 5;
+    bounds.limits.wall_s = 5;
+    bounds.limits.memory_bytes = 128 << 20;
+    bounds.awaited_bytes = bounds.limits.memory_bytes;
     const bounds_text = try bounds.text(a);
     const probe_job = try worker.parse(a, &.{ "worker", bounds_text, placeholder, source, out, "+exec" });
     const unrelated: S = blk: {

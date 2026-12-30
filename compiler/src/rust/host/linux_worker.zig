@@ -678,7 +678,7 @@ pub fn run(a: A, job: Job) !Status {
     _ = linux.close(up[1]);
     _ = linux.close(down[0]);
     if (linux.errno(forked) != .SUCCESS) return error.HostBusy;
-    var tree: Tree = .of(a, @intCast(job.bounds.processes));
+    var tree: Tree = .of(a, @intCast(job.bounds.limits.processes));
     const pid: linux.pid_t = @intCast(forked);
     const listener = switch (answers.take(pid, up[0], down[1]) catch |err| {
         try tree.clear();
@@ -771,7 +771,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
         .CPU,
         .FSIZE,
         .NOFILE,
-    }, [_]u64{ 0, job.bounds.cpu_s + 1, job.bounds.file_bytes, files }) |kind, most| {
+    }, [_]u64{ 0, job.bounds.limits.cpu_s + 1, job.bounds.limits.file_bytes, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
     const input = linux.open(job.stdin orelse "/dev/null", .{ .CLOEXEC = true, .NOFOLLOW = job.stdin != null }, 0);
@@ -808,7 +808,8 @@ pub fn now() u64 {
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
 fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
     const b = job.bounds;
-    assert(s.tree.?.most == b.processes);
+    const l = b.limits;
+    assert(s.tree.?.most == l.processes);
     const ended = linux.pidfd_open(pid, 0);
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
     defer _ = linux.close(@intCast(ended));
@@ -839,13 +840,13 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         if (time - looked < look_each) continue;
         looked = time;
         const sum = try s.tree.?.look();
-        if (sum.count > b.processes) return .processes;
+        if (sum.count > l.processes) return .processes;
         const held_bytes = sum.bytes -| sum.count * job.copied;
-        if (held_bytes > b.memory_bytes) return .memory;
+        if (held_bytes > l.memory_bytes) return .memory;
         // It has all that it waited for, so only a machine with more to give lets it go on.
         if (held_bytes > b.awaited_bytes and try readyBytes(b.spare_bytes) == 0) return .busy;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
-        if (cpu / std.time.ns_per_s >= b.cpu_s) return .processor;
+        if (cpu / std.time.ns_per_s >= l.cpu_s) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);
         if (time - second >= std.time.ns_per_s) {
             if (!tools and cpu - used < (time - second) / 100) idle += time - second;
@@ -853,7 +854,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
             used = cpu;
             tools = false;
         }
-        if (idle > b.wall_ns or time - start > b.all_ns) return .clock;
+        if (idle > l.wall_s * std.time.ns_per_s or time - start > l.all_s * std.time.ns_per_s) return .clock;
     }
     var status: i32 = 0;
     if (linux.errno(linux.waitpid(pid, &status, 0)) != .SUCCESS) return error.HostSupervisor;
@@ -918,7 +919,7 @@ test "rust.host a script on Linux sees the directories above what it may read, a
         &.{ "worker", "1,1,1,1,1,256,1,1", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
     );
     try testing.expect(tool.tool);
-    try testing.expectEqual(@as(u64, 256), tool.bounds.processes);
+    try testing.expectEqual(@as(u64, 256), tool.bounds.limits.processes);
 }
 
 test "rust.host linux worker accepts +stdin inside tool cache and rejects paths outside it" {
@@ -980,12 +981,7 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
     const ctx: Ctx = .{ .out = out_file, .want = expected };
     // Each run waits for its whole limit and keeps nothing for others.
     const bounds: Bounds = .{
-        .cpu_s = 5,
-        .file_bytes = 1 << 20,
-        .wall_ns = 5 * std.time.ns_per_s,
-        .all_ns = 10 * std.time.ns_per_s,
-        .memory_bytes = 256 << 20,
-        .processes = 16,
+        .limits = .{ .cpu_s = 5, .file_bytes = 1 << 20, .wall_s = 5, .all_s = 10, .memory_bytes = 256 << 20 },
         .awaited_bytes = 256 << 20,
         .spare_bytes = 0,
     };

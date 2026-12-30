@@ -176,7 +176,7 @@ The C toolchain: the driver checks the command (`native_tool.zig`) and runs the 
 - a list of dependencies (`-MD`, `-M`) leaves out the system headers, as `-MMD` does: the script cannot read them
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
-- it has its own limits (`Limits.tool` in `mod.zig`).
+- it has its own limits (`Limits.tool` in `bounds.zig`).
 - On Linux the broker runs the two jobs of `cc -c file.S -o file.o` separately under the same confinement.
   The preprocessor writes dependencies for the object and assembly in the tool cache. The assembler runs only
   after success. Clang then needs no child processes. The installed archive test covers both Linux targets.

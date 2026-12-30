@@ -31,16 +31,7 @@ const tools = [_]S{
 };
 
 /// It keeps nothing for other programs, as this is a check.
-const bounds: @import("host_bounds").Bounds = .{
-    .cpu_s = 5,
-    .file_bytes = 64 << 20,
-    .wall_ns = 5 * std.time.ns_per_s,
-    .all_ns = 900 * std.time.ns_per_s,
-    .memory_bytes = 256 << 20,
-    .processes = 16,
-    .awaited_bytes = 256 << 20,
-    .spare_bytes = 0,
-};
+const bounds = @import("host_bounds").Limits.library.bounds(0);
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (args.len != 0) return error.Usage;
@@ -330,11 +321,12 @@ const Fixture = struct {
 fn startup(d: *Dev, f: Fixture) !void {
     var samples: [21]i96 = undefined;
     var env: process.Environ.Map = .init(d.a);
+    const limits = try bounds.text(d.a);
     for (&samples) |*sample| {
         const start = Io.Clock.awake.now(d.io);
         var child = try process.spawn(d.io, .{
             .argv = &.{
-                try f.at("worker"), try bounds.text(d.a), try f.at("script.dylib"), try f.at(src),
+                try f.at("worker"), limits,       try f.at("script.dylib"), try f.at(src),
                 try f.at("out"),    "CASE=ready",
             },
             .environ_map = &env,

@@ -23,14 +23,14 @@ enum { RUN_NAME = 64 };
 // any other limit. Their order is that of `Bounds` in bounds.zig. FILES is here, because a guest that cannot open one
 // more file goes on without it.
 struct bounds {
-    unsigned long long cpu_s, file_bytes, wall_ns, all_ns, memory_bytes, processes, awaited_bytes, spare_bytes;
+    unsigned long long cpu_s, file_bytes, wall_s, all_s, memory_bytes, processes, awaited_bytes, spare_bytes;
 };
 enum { FILES = 64, TOOL_FILES = 1024 };
 
 static int bounded(const char *text, struct bounds *b) {
     int end = 0;
     return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu%n",
-        &b->cpu_s, &b->file_bytes, &b->wall_ns, &b->all_ns, &b->memory_bytes, &b->processes,
+        &b->cpu_s, &b->file_bytes, &b->wall_s, &b->all_s, &b->memory_bytes, &b->processes,
         &b->awaited_bytes, &b->spare_bytes, &end) == 8 &&
         !text[end] && b->processes >= 1 && b->processes <= MAX_PROCESSES && b->awaited_bytes <= b->memory_bytes;
 }
@@ -415,7 +415,7 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
             used = cpu;
             tools = 0;
         }
-        if (idle > b->wall_ns || now - start > b->all_ns) return 73;
+        if (idle > b->wall_s * 1000000000 || now - start > b->all_s * 1000000000) return 73;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return 71;
     }
