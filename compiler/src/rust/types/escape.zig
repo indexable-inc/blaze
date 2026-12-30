@@ -6,8 +6,8 @@ const W = *Io.Writer;
 
 /// Characters that cannot be seen or told from a space, that join the letter before them, or that turn the text around
 /// them. By the data of Unicode 17.0.0: Cc, Cf, Zs, Zl, Zp and Co without NUL and the space, what is ignorable by
-/// default, and each mark whose script is Inherited. rustc also escapes the other marks that extend a letter and what
-/// is not assigned.
+/// default, what never is a character, as `char::MAX`, and each mark whose script is Inherited. rustc also escapes the
+/// other marks that extend a letter and the rest of what is not assigned.
 const unseen = [_][2]u21{
     .{ 0x1, 0x1f },
     .{ 0x7f, 0xa0 },
@@ -45,11 +45,13 @@ const unseen = [_][2]u21{
     .{ 0x3099, 0x309a },
     .{ 0x3164, 0x3164 },
     .{ 0xe000, 0xf8ff },
+    .{ 0xfdd0, 0xfdef },
     .{ 0xfe00, 0xfe0f },
     .{ 0xfe20, 0xfe2d },
     .{ 0xfeff, 0xfeff },
     .{ 0xffa0, 0xffa0 },
     .{ 0xfff0, 0xfffb },
+    .{ 0xfffe, 0xffff },
     .{ 0x101fd, 0x101fd },
     .{ 0x102e0, 0x102e0 },
     .{ 0x110bd, 0x110bd },
@@ -63,9 +65,22 @@ const unseen = [_][2]u21{
     .{ 0x1d173, 0x1d182 },
     .{ 0x1d185, 0x1d18b },
     .{ 0x1d1aa, 0x1d1ad },
+    .{ 0x1fffe, 0x1ffff },
+    .{ 0x2fffe, 0x2ffff },
+    .{ 0x3fffe, 0x3ffff },
+    .{ 0x4fffe, 0x4ffff },
+    .{ 0x5fffe, 0x5ffff },
+    .{ 0x6fffe, 0x6ffff },
+    .{ 0x7fffe, 0x7ffff },
+    .{ 0x8fffe, 0x8ffff },
+    .{ 0x9fffe, 0x9ffff },
+    .{ 0xafffe, 0xaffff },
+    .{ 0xbfffe, 0xbffff },
+    .{ 0xcfffe, 0xcffff },
+    .{ 0xdfffe, 0xdffff },
     .{ 0xe0000, 0xe0fff },
-    .{ 0xf0000, 0xffffd },
-    .{ 0x100000, 0x10fffd },
+    .{ 0xefffe, 0xeffff },
+    .{ 0xf0000, 0x10ffff },
 };
 
 comptime {
@@ -125,6 +140,7 @@ test "rust.types.escape writes a character that a reader can tell from the other
         .{ 0x3099, "'\\u{3099}'" },
         .{ 0xe000, "'\\u{e000}'" },
         .{ 0xe0fff, "'\\u{e0fff}'" },
+        .{ 0x10ffff, "'\\u{10ffff}'" },
     }) |case| {
         const c, const expected = case;
         var w: Io.Writer = .fixed(&buffer);
@@ -133,7 +149,7 @@ test "rust.types.escape writes a character that a reader can tell from the other
     }
     var count: usize = 0;
     for (unseen) |run| count += run[1] - run[0] + 1;
-    try t.expectEqual(142181, count);
+    try t.expectEqual(142247, count);
 }
 
 test "rust.types.escape writes a text in one line" {
