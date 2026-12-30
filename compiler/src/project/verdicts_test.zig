@@ -487,6 +487,52 @@ test "rust.reuse a crate whose text has holes is judged again when a constant th
     }
 }
 
+test "rust.reuse a crate is judged again when only the spaces that a constant quotes change" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const State = struct {
+        threadlocal var source: []const u8 = "";
+        const own = "#![feature(no_core)] #![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+            \\#[lang="copy"] trait Copy {}
+            \\#[rustc_intrinsic] const fn blaze_source_of<F>() -> &'static str;
+            \\#[rustc_intrinsic] const fn blaze_function_digest<F>() -> &'static str;
+            \\#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B;
+            \\const fn size(text: &'static str) -> usize { let x: (*const u8, usize) = unsafe { transmute(text) }; x.1 }
+            \\const fn len<F: Copy>(_: F) -> usize { size(blaze_source_of::<F>()) }
+            \\const fn len_of<F: Copy>(_: F) -> usize { size(blaze_function_digest::<F>()) }
+            \\
+        ;
+
+        fn read(_: A, _: []const u8) ![]const u8 {
+            return source;
+        }
+    };
+    for ([_]struct { []const u8, u8, bool }{
+        .{ "pub const N: [u8; 3] = [0; len(|| 1+2)];", 0, false },
+        .{ "pub const N: [u8; 3] = [0; len(|| 1+2)];", 0, true },
+        .{ "pub const N: [u8; 3] = [0; len(|| 1 + 2)];", 1, false },
+        .{ "fn three() -> i32 { 1+2 } pub const D: [u8; 64] = [0; len_of(three)];", 0, false },
+        .{ "fn three() -> i32 { 1+2 } pub const D: [u8; 64] = [0; len_of(three)];", 0, true },
+        .{ "fn three() -> i32 { 1 + 2 } pub const D: [u8; 64] = [0; len_of(three)];", 0, false },
+    }, 0..) |step, n| {
+        errdefer debug.print("step {d}\n", .{n});
+        const text, const status, const known = step;
+        State.source = try mem.concat(a, u8, &.{ State.own, text });
+        var app = app_unit;
+        app.edition = .rust2024;
+        app.dependencies = &.{};
+        var plan = try session.Plan.init(a, &.{app}, &.{0});
+        const judged: Judged = try .of(a, .{ .home = home, .base = @splat(7) }, &plan, State.read);
+        try t.expectEqual(status, judged.status);
+        try t.expectEqual(known, judged.own.past == null);
+    }
+}
+
 /// The crate of `worktree` after its macros.
 fn expanded(a: A, given: struct {
     read: @FieldType(names.Options, "read"),

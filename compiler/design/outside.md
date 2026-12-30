@@ -42,8 +42,8 @@ The keys, by what they find:
   - the errors of the expansion
   - for a published crate, the names and lines of its files, for its script picks which ones it reads and can write
     some.
-- Where an answer follows from a line, such as a constant that reads its own, `exact` has the names and lines of the
-  files of any other crate.
+- Where an answer follows from where a token stands, such as a constant that reads its own line or quotes source text
+  with its spaces, `exact` has the names and lines of the files of any other crate.
 - A program that was linked before is found by `Kept.layoutKey`: the names of its files and, if it names the places of
   its calls, their lines, where each macro was called and where each of its tokens came from.
 - The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script

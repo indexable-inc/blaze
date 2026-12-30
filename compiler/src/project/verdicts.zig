@@ -260,7 +260,7 @@ const Bodies = struct {
 };
 
 /// By unit, whether an answer about it can follow from where a token stands, which `keys` do not say: somebody asked
-/// for a line of its text, or of one below it. `keys` has the lines of a published package.
+/// for a line of its text or for the spaces in it, or in one below it. `keys` has the lines of a published package.
 fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
     const out = try a.alloc(bool, plan.units.len);
     for (plan.units, plan.built, out, 0..) |unit, built, *yes, i| {
