@@ -602,6 +602,19 @@ pub const Crate = struct {
         };
     }
 
+    /// Whether one place in a block stands before another, where each macro call is what it gave.
+    pub fn precedes(c: *const Crate, x: Place, y: Place) bool {
+        var a = x;
+        var b = y;
+        while (a.buffer != b.buffer) {
+            // Each buffer comes from an older one.
+            const later = if (@backingInt(a.buffer) > @backingInt(b.buffer)) &a else &b;
+            later.* = c.sources()[@backingInt(later.buffer)].from.call;
+        }
+        const t = c.ast(a.buffer);
+        return @backingInt(t.token(a.node)) < @backingInt(t.token(b.node));
+    }
+
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;
     }

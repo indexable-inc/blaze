@@ -32,8 +32,7 @@ pub const Emitted = struct {
         return a.end < b.end;
     }
 
-    /// Whether one declaration stands before another in the text.
-    pub fn before(c: *const Crate, a: Def, b: Def) bool {
+    fn before(c: *const Crate, a: Def, b: Def) bool {
         return earlier(c, c.sites.items[a.index], c.sites.items[b.index]);
     }
 

@@ -214,7 +214,7 @@ pub const Walk = struct {
         var item = w.item;
         while (item != w.c.table.root) {
             const parent = w.c.column(item, .parent);
-            if (parent == block) return collect.declaredBefore(w.c, site.def, item);
+            if (parent == block) return w.c.precedes(w.c.column(site.def, .place), w.c.column(item, .place));
             item = parent;
         }
         return false;
