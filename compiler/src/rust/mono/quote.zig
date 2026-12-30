@@ -421,7 +421,7 @@ const Encoder = struct {
             .unary => |x| {
                 if (x.op == .deref and res == .builtin) return p.expr(x.value, depth);
                 if (res != .builtin) return p.call(res, x.value, &.{}, depth);
-                if (h.integerBits(p.body.exprs, e)) |bits| {
+                if (h.integerBits(p.body.exprs, value)) |bits| {
                     const t = try p.queue.normalized(p.info.expr_ty[i], p.args);
                     return w.print("(int {d} {s})", .{ try p.number(t, bits), try names.of(p.queue, t) });
                 }

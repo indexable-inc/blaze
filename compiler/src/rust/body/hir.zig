@@ -280,8 +280,7 @@ pub const LocalInfo = struct {
 };
 
 /// The low bits of an integer literal, or of one behind a minus, as it is written. Its type says how many count.
-pub fn integerBits(exprs: []const Node, e: Expr) ?u128 {
-    const n = exprs[@backingInt(e)];
+pub fn integerBits(exprs: []const Node, n: Node) ?u128 {
     if (n == .unary and n.unary.op == .neg) {
         const x = exprs[@backingInt(n.unary.value)];
         return if (x == .lit and x.lit == .int) 0 -% x.lit.int.value else null;

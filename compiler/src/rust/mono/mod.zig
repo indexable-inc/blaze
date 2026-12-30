@@ -1718,10 +1718,7 @@ pub const Queue = struct {
             .body => |*b| return b,
             .faults => |fs| {
                 const f = fs[0];
-                self.out.fault = if (f.left.len == 0)
-                    @tagName(f.code)
-                else
-                    try mem.concat(self.a, u8, &.{ @tagName(f.code), " ", f.left });
+                self.out.fault = try f.reason(self.a);
                 if (f.member) self.out.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },

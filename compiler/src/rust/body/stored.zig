@@ -213,6 +213,12 @@ pub const Checked = union(enum) {
         implied_by: Def = .none,
         wrapper: Wrapper = .none,
         capture: ?ty.Ty = null,
+
+        /// The code and `left`, for who asks for the body and leaves this at its own definition. `check.Within` reads
+        /// it.
+        pub fn reason(f: Fault, a: A) A.Error!Str {
+            return if (f.left.len == 0) @tagName(f.code) else mem.concat(a, u8, &.{ @tagName(f.code), " ", f.left });
+        }
     };
     pub const Refused = struct {
         err: anyerror,
@@ -570,7 +576,7 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
     };
     const list = switch (found) {
         .errors => |list| list,
-        .faults => |faults| return q.report(d, faults[0].code.state(), @tagName(faults[0].code)),
+        .faults => |fs| return q.report(d, fs[0].code.state(), @tagName(fs[0].code)),
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))
         return q.failAt(
@@ -919,7 +925,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
-        .faults => |fs| q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
+        .faults => |fs| q.report(owner, fs[0].code.state(), try fs[0].reason(q.a)),
         .refused => |r| r.answer(q, owner),
     };
 }
@@ -1024,7 +1030,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
-        .faults => |fs| return q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
+        .faults => |fs| return q.report(owner, fs[0].code.state(), try fs[0].reason(q.a)),
         .refused => |r| return r.answer(q, owner),
     }
     return error.GapOpaqueDefinition;

@@ -535,18 +535,14 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
     const tok = @backingInt(src.tree.token(n));
     const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
-    const scaled = if (tag == .int_lit or tag == .float_lit)
-        @import("../syntax/scale.zig").parse(text) catch return q.fail(d, "invalid integer constant")
-    else
-        null;
-    var value: u128 = scaled orelse switch (tag) {
+    const counted = magnitude(tag, text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {
+        error.Overflow => "overflowing integer constant",
+        error.InvalidCharacter => "invalid integer constant",
+        error.Mismatch => mismatched_types,
+    });
+    var value: u128 = counted orelse switch (tag) {
         .kw_true => 1,
         .kw_false => 0,
-        .int_lit => number(text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {
-            error.Overflow => "overflowing integer constant",
-            error.InvalidCharacter => "invalid integer constant",
-            error.Mismatch => mismatched_types,
-        }),
         .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse
             return q.fail(d, "invalid character literal"),
         else => return q.gap(d, "non-scalar const literal"),
@@ -554,7 +550,7 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
     if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, mismatched_types);
     if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, mismatched_types);
     if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, mismatched_types);
-    if (tag == .int_lit or scaled != null) {
+    if (counted != null) {
         if (q.types.tag(expected) != .prim) return q.fail(d, "unresolved integer constant type");
         const int = numbers.integer(q.types, expected) orelse return q.fail(d, mismatched_types);
         if (negative and !int.signed) return q.fail(d, "E0600");
@@ -568,12 +564,23 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
 pub fn tooLarge(q: anytype, d: Def) Error!bool {
     const src = q.source(d);
     const tok = @backingInt(src.tree.token(q.column(d, .place).node));
-    if (src.tokens.tags[tok] != .int_lit) return false;
     const t = try q.typeOf(d);
     const int = numbers.integer(q.types, t) orelse return false;
     // Its use refuses any other text.
-    const value = number(q.text(src.tokens.text.at(tok)), q.types.get(t)) catch return false;
-    return !int.fits(value, false);
+    const value = magnitude(src.tokens.tags[tok], q.text(src.tokens.text.at(tok)), q.types.get(t)) catch |err|
+        return err == error.Overflow;
+    return !int.fits(value orelse return false, false);
+}
+
+/// The number that the text of a literal says, before a minus. Null for a literal that is no integer.
+fn magnitude(
+    tag: @import("../syntax/tokens.zig").Tag,
+    text: []const u8,
+    expected: ty.Kind,
+) error{ Overflow, InvalidCharacter, Mismatch }!?u128 {
+    if (tag != .int_lit and tag != .float_lit) return null;
+    if (@import("../syntax/scale.zig").parse(text) catch return error.InvalidCharacter) |n| return n;
+    return if (tag == .int_lit) try number(text, expected) else null;
 }
 
 fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter, Mismatch }!u128 {

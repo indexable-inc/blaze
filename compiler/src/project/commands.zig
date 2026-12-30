@@ -4083,12 +4083,27 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         .{
             .src = "pub type A = [u8; 0x1_0000_0000_0000_0005]; pub fn f() {}",
             .code = 1,
-            .text = "error: this number does not fit in its type",
+            .text = "error: this number does not fit in `usize`",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; pub type A = K<256>; pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`",
+        },
+        .{
+            .src = "pub fn f() { let _: [u8; 0x1_0000_0000_0000_0005] = [0; 5]; }",
+            .code = 1,
+            .text = "error: this number does not fit in `usize`",
         },
         .{
             .src = "pub fn f() { let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
             .code = 1,
             .text = "error: this number does not fit in `usize`",
+        },
+        .{
+            .src = "struct R; impl R { const X: u8 = 256; } pub const A: u8 = R::X; pub fn f() {}",
+            .code = 1,
+            .text = "not checked: this number does not fit in `u8`, while evaluating `X`",
         },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
