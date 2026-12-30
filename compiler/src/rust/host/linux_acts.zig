@@ -565,7 +565,7 @@ fn attempt(
     return .{ .status = @fromBackingInt(@as(u8, @intCast(status >> 8 & 0xff))), .result = if (said) result else null };
 }
 
-/// Small, so that a run meets each of them soon.
+/// Small, so that a run in `endings` meets its limit soon. None of them meets `all_s`.
 const script_limits: Limits = .{
     .cpu_s = 2,
     .file_bytes = 4 << 20,
