@@ -621,8 +621,9 @@ test "rust.items a constant parameter has a type that values of it can be compar
     }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
 }
 
-// rustc refuses the same ones, the last row as too large and the others by the lint `overflowing_literals`. So does the
-// evaluation of the argument.
+// rustc refuses the same ones by the lint `overflowing_literals`, and so does the evaluation of the argument. The
+// number of the last row is too large for every type: rustc refuses it whatever the lint says, and here it is "not
+// checked".
 test "rust.items a number written as a const argument fits its type" {
     inline for (.{
         .{ "u8", "255", null },
@@ -652,6 +653,13 @@ test "rust.items a number written as a const argument fits its type" {
         "fn f(_:[u8;0x1_0000_0000_0000_0005]){}",
         "type A=[u8;0x1_0000_0000_0000_0005]; fn f(_:A){}",
     }) |text| try expectItems(.rust2024, lang ++ text, "integer_out_of_range usize");
+    // The bound of a range has no definition that could be evaluated.
+    inline for (.{ .{ "u8 is 0..=300", "u8" }, .{ "i8 is -129..=3", "i8" } }) |row| try expectItems(
+        .rust2024,
+        lang ++ "#[rustc_builtin_macro(pattern_type)] macro_rules! refined{($($t:tt)*)=>{}} struct S(refined!(" ++
+            row[0] ++ "));",
+        "integer_out_of_range " ++ row[1],
+    );
     // A suffix that scales a number does not hide its size.
     inline for (.{
         "struct K<const N:u8>; fn f(_:K<1k>){}",

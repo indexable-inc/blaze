@@ -1718,7 +1718,16 @@ pub const Queue = struct {
             .body => |*b| return b,
             .faults => |fs| {
                 const f = fs[0];
-                self.out.fault = try f.reason(self.a);
+                const reason = try f.reason(self.a);
+                // A constant that calls `d` is not wrong itself. `judge.zig` names the constants.
+                const called = self.evaluating.count() != 0 and switch (q.kind(d)) {
+                    .fn_, .assoc_fn => true,
+                    else => false,
+                };
+                self.out.fault = if (called)
+                    try fmt.allocPrint(self.a, "{s} while evaluating `{s}`", .{ reason, q.text(q.name(d)) })
+                else
+                    reason;
                 if (f.member) self.out.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },

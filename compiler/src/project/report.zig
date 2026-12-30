@@ -1060,7 +1060,7 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     body.cause = .{ .typed = x.code };
                     body.left = x.left;
                     try sentence(w, body);
-                    if (x.constant.len != 0) try w.print(", while evaluating {s}", .{x.constant});
+                    if (x.evaluated.len != 0) try w.print(", while evaluating {s}", .{x.evaluated});
                     return;
                 }
             }
