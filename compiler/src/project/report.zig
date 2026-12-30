@@ -13,6 +13,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const debug = std.debug;
 
 pub const Line = struct {
     fault: *const check.Fault,
@@ -1069,9 +1070,9 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     "the initializer does not determine the constant's type. Write `: Type` after its name",
                 );
             }
-            // `items/error_set.zig` says what to write.
+            // What follows these numbers says what to write.
             if (fault.reason.len > "E0121 ".len and
-                (code == 121 or code == 391 and !mem.eql(u8, fault.reason, "E0391 ConstantCycle")))
+                (code == 121 or code == 191 or code == 391 and !mem.eql(u8, fault.reason, "E0391 ConstantCycle")))
             {
                 return w.writeAll(fault.reason["E0121 ".len..]);
             }
@@ -1522,7 +1523,7 @@ test "project one overlap names both impls across crates" {
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     try t.expectEqual(1, rows.items.items.len);
     const row = rows.items.items[0];
     try t.expectEqualStrings("E0119", row.code);
@@ -1577,12 +1578,48 @@ test "project a wrong field of a literal is reported at the field" {
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     try t.expectEqual(2, rows.items.items.len);
     for (rows.items.items, [_]usize{ 8, 17 }, [_]S{ "E0560", "E0062" }) |row, line, code| {
         try t.expectEqualStrings(code, row.code);
         try t.expectEqual(line, row.line);
     }
+}
+
+test "project a bound on an associated type of an object is an error that says what to write" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, _: S) !S {
+            return error.FileNotFound;
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "app",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .source = "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\n" ++
+            "pub trait I { type X; }\npub fn f(_: &dyn I<X: 'static>) {}\n",
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    try t.expectEqual(1, report.status());
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, rows.items.items.len);
+    try t.expectEqualStrings("E0191", rows.items.items[0].code);
+    try t.expectEqualStrings(
+        "a trait object gives an associated type a value: `X = T`, not a bound",
+        rows.items.items[0].message,
+    );
 }
 
 test "project a second definition is reported at its own place, and names the first" {
@@ -1611,7 +1648,7 @@ test "project a second definition is reported at its own place, and names the fi
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     // `Other` is a type and a constructor both times: one line for each place.
     try t.expectEqual(2, rows.items.items.len);
     for (rows.items.items, [_]usize{ 5, 6 }, [_]S{ "inner.rs:1", "inner.rs:3" }) |row, line, first| {

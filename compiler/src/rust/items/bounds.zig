@@ -721,7 +721,7 @@ fn onlyValues(q: anytype, d: Def, path: tree.Index) Error!void {
     if (args == .none or t.tag(args) != .angle_args) return;
     for (t.list(t.as(.angle_args, args).args)) |n| {
         if (t.tag(n) == .assoc_bound)
-            return q.fail(d, "a trait object gives an associated type a value: `X = T`, not a bound");
+            return q.fail(d, "E0191 a trait object gives an associated type a value: `X = T`, not a bound");
     }
 }
 

@@ -373,7 +373,7 @@ test "rust.items a binder in a bound on an associated type joins the one around 
         try expectItems(
             .rust2021,
             pre ++ "fn g(x:&dyn " ++ object ++ "){}",
-            "a trait object gives an associated type a value: `X = T`, not a bound",
+            "E0191 a trait object gives an associated type a value: `X = T`, not a bound",
         );
     }
     inline for (.{
