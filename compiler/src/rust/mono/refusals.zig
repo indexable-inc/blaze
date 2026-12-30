@@ -295,8 +295,12 @@ pub const Failure = struct {
     fn withName(q: *DB.Worker, d: Def) Def {
         var at = d;
         while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
-        if (at == Def.none or q.kind(at) != .field) return at;
-        // A field is part of its struct, or of the enum behind its variant.
+        if (at == Def.none) return at;
+        switch (q.kind(at)) {
+            .field, .param_const, .param_type => {},
+            else => return at,
+        }
+        // Each is part of a type. That of a field can stand behind a variant.
         const holder = q.parent(at) orelse return Def.none;
         return if (q.kind(holder) == .variant) q.parent(holder) orelse Def.none else holder;
     }
