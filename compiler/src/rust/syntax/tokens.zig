@@ -308,7 +308,8 @@ pub const Tokens = struct {
     /// Whether `fail` at `pos` stands before the `.` of a variant. A macro's output keeps no spacing.
     pub fn failDot(self: *const Tokens, pos: u32) bool {
         const word = "fail";
-        std.debug.assert(self.tags[pos] != .raw_ident and self.text.at(pos) == comptime symbol_table.known(word));
+        std.debug.assert(self.tags[pos] != .raw_ident);
+        std.debug.assert(self.text.at(pos) == comptime symbol_table.known(word));
         if (self.origin != .file) return false;
         const offsets = self.starts orelse return false;
         const gap = offsets.at(pos + 1) -% offsets.at(pos) -% @as(u32, word.len);

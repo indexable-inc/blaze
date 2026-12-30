@@ -17,7 +17,7 @@
   decision for permission to rewrite.
 - [The saved answer](/compiler/src/project/bodies.zig#L258) keys the whole
   contract file by compiler stage, layout, options and a
-  [transitive crate digest](/compiler/src/project/verdicts.zig#L253).
+  [transitive crate digest](/compiler/src/project/verdicts.zig#L318).
   A changed helper invalidates the file even if the clause is unchanged.
 - [World](/compiler/src/rust/world/mod.zig#L198) knows each item's dependencies.
   [Body facts](/compiler/src/rust/world/bodies.zig#L394) locate unsafe
