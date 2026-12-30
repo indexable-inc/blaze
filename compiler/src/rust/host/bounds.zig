@@ -44,11 +44,8 @@ pub const Limits = struct {
     /// Resident. A run that holds less, but more than it waited for, is ended too once the machine has no more ready.
     memory_bytes: u64 = 1 << 30,
     /// Living processes of the run.
-    processes: u64 = default_processes,
+    processes: u64 = 16,
 
-    /// Process limits of a program, and of one with tools.
-    pub const default_processes: u64 = 16;
-    pub const builder_processes: u64 = 64;
     /// The most that a worker takes as `processes`.
     pub const processes_max: u64 = 1024;
     /// A run waits until the machine has as much memory ready as its limit, but for no more than this. Most tools
@@ -60,9 +57,7 @@ pub const Limits = struct {
     const spare_bytes_max: u64 = 4 << 30;
 
     comptime {
-        assert(default_processes > 0);
-        assert(default_processes <= builder_processes);
-        assert(builder_processes <= processes_max);
+        for ([_]Limits{ library, program, builder, macros, tool }) |l| assert(l.alone().valid());
         assert(awaited_bytes_max > 0);
         assert(awaited_bytes_max <= tool.memory_bytes);
     }
@@ -73,7 +68,7 @@ pub const Limits = struct {
     pub const program: Limits = .{ .cpu_s = 120, .wall_s = 180, .all_s = 3600 };
     /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
     /// Parallel builds (`NUM_JOBS` up to 8) may run a build driver, subshells, and tool shims concurrently.
-    pub const builder: Limits = .{ .cpu_s = 600, .wall_s = 180, .all_s = 3600, .processes = builder_processes };
+    pub const builder: Limits = .{ .cpu_s = 600, .wall_s = 180, .all_s = 3600, .processes = 64 };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
     pub const macros: Limits = .{ .cpu_s = 120, .wall_s = 180, .all_s = 3600, .memory_bytes = 512 << 20 };
     /// Has room for one large source file, and for Zig's parallel C/C++ runtime compiles on many-core machines.

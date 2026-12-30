@@ -283,6 +283,7 @@ static int guest(int argc, char **argv, const struct bounds *b) {
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <mach/clock_types.h>
 #include <mach/mach_time.h>
 
 // A process can leave its group and its parent, but never its profile, and that has the name of the run. A process
@@ -399,7 +400,7 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
         if (sum.memory > b->memory_bytes) return MEMORY;
         // It has all that it waited for, so only a machine with more to give lets it go on.
         if (sum.memory > b->awaited_bytes && !ready_bytes(b->spare_bytes)) return BUSY;
-        if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu_s) return PROCESSOR;
+        if (sum.cpu / base.denom * base.numer / NSEC_PER_SEC >= b->cpu_s) return PROCESSOR;
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
         if (result == pid && crowded) return BUSY;
@@ -415,14 +416,14 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
         if (result < 0 || stopped || getppid() == 1) return SUPERVISOR;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (ask && asking(ask)) tools = 1;
-        if (now - second >= 1000000000) {
+        if (now - second >= NSEC_PER_SEC) {
             const uint64_t cpu = sum.cpu / base.denom * base.numer;
             if (!tools && cpu - used < (now - second) / 100) idle += now - second;
             second = now;
             used = cpu;
             tools = 0;
         }
-        if (idle > b->wall_s * 1000000000 || now - start > b->all_s * 1000000000) return CLOCK;
+        if (idle > b->wall_s * NSEC_PER_SEC || now - start > b->all_s * NSEC_PER_SEC) return CLOCK;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return SUPERVISOR;
     }

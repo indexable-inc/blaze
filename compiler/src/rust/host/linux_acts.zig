@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const worker = @import("linux_worker.zig");
+const Bounds = @import("bounds.zig").Bounds;
 const Limits = @import("bounds.zig").Limits;
 const Status = @import("bounds.zig").Status;
 const mode_at = @import("linux_answers.zig").mode_at;
@@ -579,10 +580,7 @@ const Ends = struct {
     name: S,
     do: *const fn (*const Place) usize,
     status: Status,
-    /// What the run waits for, which is its whole limit unless a row says less.
-    awaited_bytes: u64 = script_bounds.awaited_bytes,
-    /// What the machine keeps for others.
-    spare_bytes: u64 = script_bounds.spare_bytes,
+    bounds: Bounds = script_bounds,
 };
 const endings = [_]Ends{
     .{ .name = "start too many processes", .status = .processes, .do = struct {
@@ -600,8 +598,7 @@ const endings = [_]Ends{
     .{
         .name = "hold more than it waited for, when the machine keeps all for others",
         .status = .busy,
-        .awaited_bytes = 0,
-        .spare_bytes = std.math.maxInt(u64),
+        .bounds = .{ .limits = script_limits, .awaited_bytes = 0, .spare_bytes = std.math.maxInt(u64) },
         .do = struct {
             fn f(_: *const Place) usize {
                 fill(32 << 20);
@@ -612,7 +609,7 @@ const endings = [_]Ends{
     .{
         .name = "hold more than it waited for, when the machine keeps nothing",
         .status = .done,
-        .awaited_bytes = 0,
+        .bounds = .{ .limits = script_limits, .awaited_bytes = 0, .spare_bytes = 0 },
         .do = struct {
             fn f(_: *const Place) usize {
                 fill(32 << 20);
@@ -851,8 +848,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     }
     for (endings) |end| {
         var limited = job;
-        limited.bounds.awaited_bytes = end.awaited_bytes;
-        limited.bounds.spare_bytes = end.spare_bytes;
+        limited.bounds = end.bounds;
         const got = try attempt(a, &p, end.do, limited);
         if (got.status == end.status) continue;
         failures += 1;

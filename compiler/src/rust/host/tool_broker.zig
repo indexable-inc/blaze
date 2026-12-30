@@ -1512,7 +1512,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     const a = f.arena.allocator();
     const io = testing.io;
     const dir = try f.out("wait");
-    // It keeps nothing for other programs.
+    // So that the test also starts on a machine with little ready.
     var worker = try f.waiting(dir, Limits.program.alone());
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";

@@ -1,13 +1,13 @@
 //! The processes of one run on Linux. The supervisor is the reaper of all that its guest starts, so none can leave.
 const std = @import("std");
 const linux = std.os.linux;
+const Limits = @import("bounds.zig").Limits;
 const S = []const u8;
 const Pid = linux.pid_t;
 const fmt = std.fmt;
 const mem = std.mem;
 const assert = std.debug.assert;
 
-const Limits = @import("bounds.zig").Limits;
 /// Highest number of task entries inspected when a thread-group leader has exited.
 const max_tasks: u32 = 65536;
 /// Maximum milliseconds spent waiting for thread-group teardown across one `look()` scan.
