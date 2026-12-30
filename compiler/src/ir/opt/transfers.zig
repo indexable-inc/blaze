@@ -66,32 +66,66 @@ fn onlyZero(f: *const ssa.Function, id: Id, depth: u32) bool {
     return true;
 }
 
+pub const ComparisonInfo = struct {
+    chosen_sig: ?u8 = null,
+    helper_id: u32 = ssa.NONE,
+    witnesses: [4]u32 = @splat(ssa.NONE),
+    witness_len: u8 = 0,
+};
+
+pub const comparison_signatures = [_][3]ssa.IrType{
+    .{ .u64, .u64, .u64 },
+    .{ .u64, .ptr, .u64 },
+    .{ .ptr, .u64, .u64 },
+    .{ .ptr, .ptr, .u64 },
+};
+
+/// Returns the comparison signature rank (0..3) if instruction `i` in `f` is an eligible dynamic `memcmp` site.
+pub fn comparisonSiteRank(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?u8 {
+    if (f.insts.items(.op)[i] != .call_indirect or library(m, f, i) != .memcmp or f.unwinds(i)) return null;
+    const args = f.callArgsOf(i);
+    const size = args[2];
+    if (f.insts.items(.op)[size] == .const_u64 and f.constValueAt(size) < group) return null;
+    const types = f.insts.items(.ty);
+    if (types[i] != .u64) return null;
+    const actual = [3]ssa.IrType{ types[args[0]], types[args[1]], types[size] };
+    const rank: u8 = for (comparison_signatures, 0..) |sig, r| {
+        if (mem.eql(ssa.IrType, &actual, &sig)) break @intCast(r);
+    } else return null;
+    if (!onlyZero(f, @intCast(i), 3)) return null;
+    return rank;
+}
+
+/// Rewrites all rank-`sig_rank` dynamic `memcmp` sites in function `caller` to call `helper_id`.
+pub fn rewriteComparisonsInFunc(m: *ssa.Module, caller: usize, sig_rank: u8, helper_id: u32) !bool {
+    const f = &m.functions.items[caller];
+    var changed = false;
+    const before = @import("honest.zig").Before.of(f);
+    for (0..f.insts.len) |i| {
+        if (comparisonSiteRank(m, f, i) == sig_rank) {
+            f.insts.items(.op)[i] = .call;
+            f.insts.items(.aux)[i] = helper_id;
+            changed = true;
+        }
+    }
+    if (changed) try before.check(f, "comparisons", true);
+    return changed;
+}
+
 /// Once all known lengths have had their turn, give the remaining equality tests
 /// one shared loop. Ordering still needs the first byte that differs.
 pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
-    // A load of an address has type u64. A computed address can have type ptr.
-    // Pick one exact signature, preferring loaded words regardless of function order.
-    const signatures = [_][3]ssa.IrType{
-        .{ .u64, .u64, .u64 },
-        .{ .u64, .ptr, .u64 },
-        .{ .ptr, .u64, .u64 },
-        .{ .ptr, .ptr, .u64 },
-    };
-    var chosen: usize = signatures.len;
+    return comparisonsTracked(a, m, changes, null);
+}
+
+pub fn comparisonsTracked(a: Allocator, m: *ssa.Module, changes: []bool, info: ?*ComparisonInfo) !void {
+    var chosen: usize = comparison_signatures.len;
     var sites: std.ArrayList(struct { caller: ssa.FnId, call: Id }) = .empty;
     defer sites.deinit(a);
     for (m.functions.items, 0..) |*f, id| {
-        for (f.insts.items(.op), 0..) |op, i| {
-            if (op != .call_indirect or library(m, f, i) != .memcmp or f.unwinds(i)) continue;
-            const args = f.callArgsOf(i);
-            const size = args[2];
-            if (f.insts.items(.op)[size] == .const_u64 and f.constValueAt(size) < group) continue;
-            const types = f.insts.items(.ty);
-            const actual = [3]ssa.IrType{ types[args[0]], types[args[1]], types[size] };
-            const rank = for (signatures, 0..) |sig, rank| {
-                if (mem.eql(ssa.IrType, &actual, &sig)) break rank;
-            } else continue;
-            if (rank > chosen or types[i] != .u64 or !onlyZero(f, @intCast(i), 3)) continue;
+        for (0..f.insts.len) |i| {
+            const rank = comparisonSiteRank(m, f, i) orelse continue;
+            if (rank > chosen) continue;
             if (rank < chosen) sites.clearRetainingCapacity();
             chosen = rank;
             try sites.append(a, .{ .caller = @intCast(id), .call = @intCast(i) });
@@ -99,12 +133,23 @@ pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
     }
     if (sites.items.len == 0) return;
     try m.functions.ensureUnusedCapacity(a, 1);
-    const helper = try m.addFunction(a, try compare(a, &signatures[chosen]));
+    const helper = try m.addFunction(a, try compare(a, &comparison_signatures[chosen]));
     assert(helper < changes.len);
     changes[helper] = true;
+    if (info) |out| {
+        out.chosen_sig = @intCast(chosen);
+        out.helper_id = helper;
+        out.witness_len = 0;
+    }
     var cursor: usize = 0;
     while (cursor < sites.items.len) {
         const caller = sites.items[cursor].caller;
+        if (info) |out| {
+            if (out.witness_len < out.witnesses.len) {
+                out.witnesses[out.witness_len] = caller;
+                out.witness_len += 1;
+            }
+        }
         const f = &m.functions.items[caller];
         const before = @import("honest.zig").Before.of(f);
         while (cursor < sites.items.len and sites.items[cursor].caller == caller) : (cursor += 1) {

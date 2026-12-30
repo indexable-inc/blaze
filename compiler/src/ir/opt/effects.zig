@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const heap = std.heap;
 const mem = std.mem;
+const math = std.math;
 
 fn baseAttr(f: *const ssa.Function) Attrs {
     return .{
@@ -41,6 +42,10 @@ pub const Cache = struct {
     was_residual: ArrayListUnmanaged(bool) = .empty,
     /// True if `u` was itself inside a cyclic SCC (size > 1 or self-loop) on the previous refresh.
     in_cycle: ArrayListUnmanaged(bool) = .empty,
+    /// Previous DFS entry node of `u`'s cyclic SCC (or `NONE_U32` when acyclic).
+    scc_entry: ArrayListUnmanaged(u32) = .empty,
+    /// Previous structural digest of `u`'s cyclic SCC members and intra-SCC edges.
+    scc_sig: ArrayListUnmanaged(u64) = .empty,
     callers_offsets: []usize = &.{},
     callers_data: []u32 = &.{},
     callers_dirty: bool = true,
@@ -65,6 +70,18 @@ pub const Cache = struct {
         dirty: ?[]const bool,
         team: ?*work_pool.WorkPool,
     ) !ssa.CalleeFacts {
+        return c.refreshRestricted(module, dirty, null, team);
+    }
+
+    /// Like `refresh`, but when `restrict` is non-null, only scans and evaluates functions in `restrict`
+    /// (which must be downward-closed under calls, or have pre-seeded `c.facts` for external callees).
+    pub fn refreshRestricted(
+        c: *Cache,
+        module: *const ssa.Module,
+        dirty: ?[]const bool,
+        restrict: ?[]const bool,
+        team: ?*work_pool.WorkPool,
+    ) !ssa.CalleeFacts {
         const funcs = module.functions.items;
         const n = funcs.len;
         const ca = c.arena.allocator();
@@ -74,13 +91,19 @@ pub const Cache = struct {
             try c.callees.ensureTotalCapacity(ca, n);
             try c.was_residual.ensureTotalCapacity(ca, n);
             try c.in_cycle.ensureTotalCapacity(ca, n);
+            try c.scc_entry.ensureTotalCapacity(ca, n);
+            try c.scc_sig.ensureTotalCapacity(ca, n);
             c.facts.items.len = n;
             c.callees.items.len = n;
             c.was_residual.items.len = n;
             c.in_cycle.items.len = n;
+            c.scc_entry.items.len = n;
+            c.scc_sig.items.len = n;
             @memset(c.callees.items[old_n..n], &.{});
             @memset(c.was_residual.items[old_n..n], false);
             @memset(c.in_cycle.items[old_n..n], false);
+            @memset(c.scc_entry.items[old_n..n], math.maxInt(u32));
+            @memset(c.scc_sig.items[old_n..n], 0);
             for (funcs[old_n..n], c.facts.items[old_n..n]) |*f, *out| out.* = baseAttr(f);
             c.callers_dirty = true;
         } else if (n < old_n) {
@@ -88,6 +111,8 @@ pub const Cache = struct {
             c.callees.items.len = n;
             c.was_residual.items.len = n;
             c.in_cycle.items.len = n;
+            c.scc_entry.items.len = n;
+            c.scc_sig.items.len = n;
             c.callers_dirty = true;
         }
         if (n == 0) {
@@ -103,17 +128,29 @@ pub const Cache = struct {
         const is_dirty = try s.alloc(bool, n);
         var any_dirty = false;
         if (full) {
-            @memset(is_dirty, true);
-            any_dirty = true;
+            if (restrict) |r| {
+                for (0..n) |i| {
+                    const ok = i < r.len and r[i];
+                    is_dirty[i] = ok;
+                    if (ok) any_dirty = true;
+                }
+            } else {
+                @memset(is_dirty, true);
+                any_dirty = true;
+            }
         } else {
             const mask = dirty.?;
             for (0..n) |i| {
-                const d = (i >= old_n) or (i < mask.len and mask[i]);
+                const in_r = if (restrict) |r| (i < r.len and r[i]) else true;
+                const d = in_r and ((i >= old_n) or (i < mask.len and mask[i]));
                 is_dirty[i] = d;
                 if (d) any_dirty = true;
             }
         }
-        if (!any_dirty) return c.facts.items;
+        if (!any_dirty) {
+            c.initialized = true;
+            return c.facts.items;
+        }
 
         // Refresh deduplicated direct callee lists for dirty functions.
         var seen_mark = try s.alloc(u32, n);
@@ -143,14 +180,15 @@ pub const Cache = struct {
                 }
             }
             if (!mem.eql(u32, c.callees.items[i], tmp_edges.items)) {
+                const old_edges = c.callees.items[i];
                 const next_edges = if (tmp_edges.items.len == 0) &.{} else try ca.dupe(u32, tmp_edges.items);
                 c.callees.items[i] = next_edges;
                 c.callers_dirty = true;
-                if (!full) {
+                if (!full and !residual_edge_changed) {
                     if (c.was_residual.items[i]) {
-                        residual_edge_changed = true;
+                        residual_edge_changed = residualEdgesDiffer(old_edges, next_edges, c.was_residual.items);
                     } else {
-                        for (tmp_edges.items) |v| {
+                        for (next_edges) |v| {
                             if (c.was_residual.items[v]) {
                                 residual_edge_changed = true;
                                 break;
@@ -171,13 +209,24 @@ pub const Cache = struct {
         const in_cand = try s.alloc(bool, n);
         var cand_list: ArrayListUnmanaged(u32) = .empty;
         if (full) {
-            @memset(in_cand, true);
-            try cand_list.ensureTotalCapacity(s, n);
-            for (0..n) |i| cand_list.appendAssumeCapacity(@intCast(i));
+            if (restrict) |r| {
+                @memset(in_cand, false);
+                for (0..n) |i| {
+                    if (i < r.len and r[i]) {
+                        in_cand[i] = true;
+                        try cand_list.append(s, @intCast(i));
+                    }
+                }
+            } else {
+                @memset(in_cand, true);
+                try cand_list.ensureTotalCapacity(s, n);
+                for (0..n) |i| cand_list.appendAssumeCapacity(@intCast(i));
+            }
         } else {
             @memset(in_cand, false);
             for (0..n) |i| {
                 if (!is_dirty[i] and !(residual_edge_changed and c.was_residual.items[i])) continue;
+                if (restrict) |r| if (i >= r.len or !r[i]) continue;
                 in_cand[i] = true;
                 try cand_list.append(s, @intCast(i));
             }
@@ -188,6 +237,7 @@ pub const Cache = struct {
                 const end = c.callers_offsets[u + 1];
                 for (c.callers_data[start..end]) |caller| {
                     if (in_cand[caller]) continue;
+                    if (restrict) |r| if (caller >= r.len or !r[caller]) continue;
                     in_cand[caller] = true;
                     try cand_list.append(s, caller);
                 }
@@ -205,7 +255,7 @@ pub const Cache = struct {
         try next_wave.ensureTotalCapacity(s, cand_list.items.len);
 
         for (cand_list.items) |u| {
-            if (is_dirty[u] or c.in_cycle.items[u]) need_eval[u] = true;
+            if (is_dirty[u]) need_eval[u] = true;
             var deg: u32 = 0;
             for (c.callees.items[u]) |v| {
                 if (in_cand[v]) deg += 1;
@@ -224,7 +274,12 @@ pub const Cache = struct {
         while (wave.items.len != 0) {
             var eval_count: usize = 0;
             for (wave.items) |u| {
-                c.in_cycle.items[u] = false;
+                if (c.in_cycle.items[u]) {
+                    need_eval[u] = true;
+                    c.in_cycle.items[u] = false;
+                    c.scc_entry.items[u] = math.maxInt(u32);
+                    c.scc_sig.items[u] = 0;
+                }
                 // Preserve full-graph cycle reachability: `u` still reaches a cycle iff any callee does.
                 var reaches_cycle = false;
                 for (c.callees.items[u]) |v| {
@@ -241,6 +296,7 @@ pub const Cache = struct {
             }
             if (eval_count != 0) {
                 try evalWave(
+                    s,
                     module,
                     c.facts.items,
                     eval_list[0..eval_count],
@@ -289,7 +345,6 @@ pub const Cache = struct {
                 eval_out,
                 serial_from,
                 full,
-                residual_edge_changed,
                 team,
             );
         }
@@ -298,7 +353,22 @@ pub const Cache = struct {
         return c.facts.items;
     }
 
+    fn residualEdgesDiffer(old: []const u32, new: []const u32, was_residual: []const bool) bool {
+        var oi: usize = 0;
+        var ni: usize = 0;
+        while (true) {
+            while (oi < old.len and !was_residual[old[oi]]) oi += 1;
+            while (ni < new.len and !was_residual[new[ni]]) ni += 1;
+            if (oi == old.len and ni == new.len) return false;
+            if (oi == old.len or ni == new.len) return true;
+            if (old[oi] != new[ni]) return true;
+            oi += 1;
+            ni += 1;
+        }
+    }
+
     fn evalWave(
+        s: Allocator,
         module: *const ssa.Module,
         facts: []const Attrs,
         ids: []const u32,
@@ -308,36 +378,43 @@ pub const Cache = struct {
     ) !void {
         const funcs = module.functions.items;
         if (team != null and ids.len >= 8) {
+            var wave_max: usize = 0;
+            for (ids) |id| {
+                const f = &funcs[id];
+                if (!f.absent() and f.machine == null and f.convention == .system) {
+                    wave_max = @max(wave_max, f.insts.len);
+                }
+            }
+            const threads = team.?.threadCount();
+            const worker_buf = try s.alloc(derived.Mask, threads * wave_max);
             const Batch = struct {
                 module: *const ssa.Module,
                 facts: ssa.CalleeFacts,
                 ids: []const u32,
                 out: []Attrs,
-                oom: std.atomic.Value(bool) = .init(false),
+                worker_buf: []derived.Mask,
+                stride: usize,
 
-                fn run(self: *const @This(), idx: usize, _: *work_pool.WorkerCtx) void {
+                fn run(self: *const @This(), idx: usize, ctx: *work_pool.WorkerCtx) void {
                     const id = self.ids[idx];
                     const f = &self.module.functions.items[id];
                     if (f.absent() or f.machine != null or f.convention != .system) {
                         self.out[idx] = baseAttr(f);
                         return;
                     }
-                    const from = heap.smp_allocator.alloc(derived.Mask, f.insts.len) catch {
-                        @constCast(&self.oom).store(true, .monotonic);
-                        return;
-                    };
-                    defer heap.smp_allocator.free(from);
+                    const from = self.worker_buf[ctx.worker_id * self.stride ..][0..f.insts.len];
                     self.out[idx] = computeOne(f, self.module, self.facts, from);
                 }
             };
-            var batch: Batch = .{
+            const batch: Batch = .{
                 .module = module,
                 .facts = facts,
                 .ids = ids,
                 .out = out,
+                .worker_buf = worker_buf,
+                .stride = wave_max,
             };
             team.?.parallelFor(ids.len, &batch, Batch.run);
-            if (batch.oom.load(.monotonic)) return error.OutOfMemory;
         } else {
             for (ids, 0..) |id, idx| {
                 const f = &funcs[id];
@@ -363,12 +440,11 @@ pub const Cache = struct {
         eval_out: []Attrs,
         serial_from: []derived.Mask,
         full: bool,
-        residual_edge_changed: bool,
         team: ?*work_pool.WorkPool,
     ) !void {
         const funcs = module.functions.items;
         const n = funcs.len;
-        const NONE_U32: u32 = std.math.maxInt(u32);
+        const NONE_U32: u32 = math.maxInt(u32);
 
         const in_res = try s.alloc(bool, n);
         @memset(in_res, false);
@@ -587,7 +663,12 @@ pub const Cache = struct {
                 const end = scc_offsets.items[cid + 1];
                 if (!scc_cyclic.items[cid]) {
                     const u = scc_members.items[start];
-                    c.in_cycle.items[u] = false;
+                    if (c.in_cycle.items[u]) {
+                        need_eval[u] = true;
+                        c.in_cycle.items[u] = false;
+                        c.scc_entry.items[u] = NONE_U32;
+                        c.scc_sig.items[u] = 0;
+                    }
                     if (need_eval[u]) {
                         eval_list[eval_count] = u;
                         eval_count += 1;
@@ -595,10 +676,31 @@ pub const Cache = struct {
                     continue;
                 }
                 const members = scc_members.items[start..end];
-                var eval_cyc = full or residual_edge_changed;
+                const entry = scc_entry.items[cid];
+                var h = std.hash.Wyhash.init(0);
+                h.update(mem.asBytes(&entry));
+                const mlen: u32 = @intCast(members.len);
+                h.update(mem.asBytes(&mlen));
                 for (members) |u| {
+                    h.update(mem.asBytes(&u));
+                    for (c.callees.items[u]) |v| {
+                        if (in_res[v] and scc_of[v] == cid) h.update(mem.asBytes(&v));
+                    }
+                    h.update(mem.asBytes(&NONE_U32));
+                }
+                const sig = h.final();
+                var eval_cyc = full;
+                for (members) |u| {
+                    if (need_eval[u] or
+                        !c.in_cycle.items[u] or
+                        c.scc_entry.items[u] != entry or
+                        c.scc_sig.items[u] != sig)
+                    {
+                        eval_cyc = true;
+                    }
                     c.in_cycle.items[u] = true;
-                    if (need_eval[u]) eval_cyc = true;
+                    c.scc_entry.items[u] = entry;
+                    c.scc_sig.items[u] = sig;
                 }
                 if (!eval_cyc) continue;
 
@@ -610,7 +712,6 @@ pub const Cache = struct {
                     dfs_seen[u] = false;
                 }
                 try cyc_stack.ensureTotalCapacity(s, members.len);
-                const entry = scc_entry.items[cid];
                 dfs_seen[entry] = true;
                 cyc_stack.clearRetainingCapacity();
                 cyc_stack.appendAssumeCapacity(.{ .id = entry });
@@ -644,6 +745,7 @@ pub const Cache = struct {
 
             if (eval_count != 0) {
                 try evalWave(
+                    s,
                     module,
                     c.facts.items,
                     eval_list[0..eval_count],
@@ -784,7 +886,7 @@ fn ptrOrigin(f: *const ssa.Function, ptr: Id) Origin {
 
 /// The bytes behind the first argument that a function writes.
 const Written = struct {
-    first: u64 = std.math.maxInt(u64),
+    first: u64 = math.maxInt(u64),
     end: u64 = 0,
     lost: bool = false,
 
@@ -1371,7 +1473,7 @@ test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/me
     // overflow).
     var m2: ssa.Module = .{};
     const s_set2 = try m2.internExternSym(a, "memset");
-    const lens = [_]u64{ 0, 247, 248, std.math.maxInt(u64) };
+    const lens = [_]u64{ 0, 247, 248, math.maxInt(u64) };
     for (lens) |len| {
         var b = try ssa.SsaBuilder.init(a, "len_bound", &.{.ptr}, .u64);
         b.switchToBlock(try b.createBlock());
@@ -1546,6 +1648,23 @@ test "effects.Cache matches fresh infer across acyclic, cyclic, and broken-cycle
         m.functions.items[0] = f0_win;
         dirty = .{ true, false, false, false, false, false };
         try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+
+        // Edit 7: residual caller f0 adds and removes a non-residual leaf callee (f4 -> f5) without touching
+        // its edge into cycle {1, 2}; `residualEdgesDiffer` stays false and cached cyclic facts match `infer()`.
+        var b0_leaf = try ssa.SsaBuilder.init(a, "f0_add_leaf", &.{ .ptr, .u64 }, .u64);
+        b0_leaf.switchToBlock(try b0_leaf.createBlock());
+        const rc = try b0_leaf.call(2, .u64, &.{ try b0_leaf.param(0), try b0_leaf.param(1) });
+        const rl = try b0_leaf.call(4, .u64, &.{ try b0_leaf.param(0), rc });
+        try b0_leaf.ret(rl);
+        const f0_add_leaf = try b0_leaf.finish();
+        m.functions.items[0] = f0_add_leaf;
+        dirty = .{ true, false, false, false, false, false };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+        const f0_only_cyc = try makeFn(a, "f0_only_cyc", 2, false, false);
+        m.functions.items[0] = f0_only_cyc;
+        dirty = .{ true, false, false, false, false, false };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+
         var cache_fresh = Cache.init();
         defer cache_fresh.deinit();
         try t.expectEqualSlices(Attrs, try infer(a, &m), try cache_fresh.refresh(&m, null, null));

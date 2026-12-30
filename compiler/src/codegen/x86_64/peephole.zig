@@ -58,6 +58,7 @@ pub const Patches = struct {
     fast_return_swap: ?FastReturnSwap = null,
     code_end: u32 = 0,
     split_cold: ?*ColdSplit = null,
+    align_loops: bool = true,
     win: bool = true,
 };
 
@@ -2847,7 +2848,12 @@ fn findColdSplitIdx(
     return @intCast(cand);
 }
 
-fn layoutAndRelax(items: []Inst, tables: []DecodedTable, split_idx: u32) x86.CodegenError!LayoutSizes {
+fn layoutAndRelax(
+    items: []Inst,
+    tables: []DecodedTable,
+    split_idx: u32,
+    align_loops: bool,
+) x86.CodegenError!LayoutSizes {
     var branch_count: usize = 0;
     for (items, 0..) |*it, i| {
         if (it.dead) continue;
@@ -2855,8 +2861,10 @@ fn layoutAndRelax(items: []Inst, tables: []DecodedTable, split_idx: u32) x86.Cod
             const crosses_split = split_idx != NONE and ((i < split_idx) != (it.target_idx < split_idx));
             it.is_short = !crosses_split;
             branch_count += 1;
-            // Align only hot loop headers; cold tails stay dense and 1-byte packed.
-            if (it.target_idx <= i and !crosses_split and (split_idx == NONE or it.target_idx < split_idx)) {
+            // Align only hot loop headers; cold blocks and cold functions stay dense and 1-byte packed.
+            if (align_loops and it.target_idx <= i and !crosses_split and
+                !items[it.target_idx].cold and (split_idx == NONE or it.target_idx < split_idx))
+            {
                 items[it.target_idx].align16 = true;
             }
         }
@@ -3194,7 +3202,7 @@ pub fn optimize(
         findColdSplitIdx(live, landing_calls, landing_pads, tables)
     else
         NONE;
-    const sizes = try layoutAndRelax(live, tables, split_idx);
+    const sizes = try layoutAndRelax(live, tables, split_idx, patches.align_loops);
     try emitBytes(out_alloc, code, original, live, tables, sizes);
     if (patches.split_cold) |split| {
         split.offset = 0;

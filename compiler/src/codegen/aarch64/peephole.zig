@@ -5,6 +5,8 @@ const enc = @import("enc.zig");
 const types = @import("types.zig");
 const math = std.math;
 pub const Rounding = enum { strict, contract };
+/// The place of an old word that has none.
+pub const NONE = @import("../../ir/ssa/mod.zig").NONE;
 pub const Patches = struct {
     /// Producer PCs with a sole use in the next instruction, proved by SSA.
     last_use: []const u32 = &.{},
@@ -14,8 +16,9 @@ pub const Patches = struct {
     globals: []types.GlobalPatch = &.{},
     externs: []types.ExternPatch = &.{},
     landings: []types.Landing = &.{},
-    /// Filled when as long as the words: where each old word went, NONE inside
-    /// a rewrite whose middle has no counterpart. `peephole_check` reads it.
+    /// Empty, or as long as the words: for each old word the new place with the state from before it. NONE where there
+    /// may be no such place, because a rewrite that began earlier moved the word or took it along. `peephole_check`
+    /// ends paths at these places, and the listings of loops and of homes find old words by them.
     cuts: []u32 = &.{},
     /// How many of the returned words are literals behind the code.
     literals: ?*u32 = null,
@@ -584,9 +587,11 @@ pub fn optimize(
     rounding: Rounding,
     patches: Patches,
 ) types.CodegenError!usize {
+    std.debug.assert(patches.cuts.len == 0 or patches.cuts.len == words.len);
+    // For the returns below that change nothing.
     for (patches.cuts, 0..) |*to, i| to.* = @intCast(i);
     if (words.len < 2) return words.len;
-    const Entry = packed struct { incoming: u2 = 0, last_use: bool = false, inside: bool = false };
+    const Entry = packed struct { incoming: u2 = 0, last_use: bool = false };
     const entries = try allocator.alloc(Entry, words.len + 1);
     defer allocator.free(entries);
     @memset(entries, .{});
@@ -609,10 +614,34 @@ pub fn optimize(
     defer literals.deinit(allocator);
     var loads: std.ArrayListUnmanaged(struct { at: u32, literal: u32 }) = .empty;
     defer loads.deinit(allocator);
+    @memset(patches.cuts, NONE);
+    // Words below this one may have changed places.
+    var moved_end: usize = 0;
     var out: u32 = 0;
     var i: usize = 0;
     while (i < words.len) {
         const w = words[i..];
+        map[i] = out;
+        // The preceding word can itself be a fused bit test. The jump owns
+        // the retained word for relocation, but cannot be entered separately.
+        // Two consecutive jumps are the full-range edges of a long branch.
+        // Only shorten a diamond with a real fallthrough.
+        if (w[0] >> 26 == 5 and
+            w.len >= 2 and
+            w[1] >> 26 != 5 and
+            entries[i].incoming == 0 and
+            out != 0 and
+            map[i - 1] == out - 1)
+        {
+            if (branchOverJump(words[out - 1], w[0])) |reversed| {
+                words[out - 1] = reversed;
+                map[i] = out - 1;
+                i += 1;
+                continue;
+            }
+        }
+        // What a rewrite took along is never reached here, so it keeps no place.
+        if (i >= moved_end and patches.cuts.len != 0) patches.cuts[i] = out;
         const last = lastReload(w, entries[i..]);
         if (last != 0) {
             const load = w[0];
@@ -637,35 +666,14 @@ pub fn optimize(
             for (last_use, entries[moved[0]..moved[1]]) |*to, entry| to.* = entry.last_use;
             std.mem.rotate(bool, last_use, by);
             for (last_use, entries[moved[0]..moved[1]]) |from, *entry| entry.last_use = from;
-            for (entries[i + 1 .. i + k + 1]) |*entry| entry.inside = true;
+            moved_end = @max(moved_end, i + k + 1);
         }
         const a = w[0];
-        map[i] = out;
-        // The preceding word can itself be a fused bit test. The jump owns
-        // the retained word for relocation, but cannot be entered separately.
-        // Two consecutive jumps are the full-range edges of a long branch.
-        // Only shorten a diamond with a real fallthrough.
-        if (a >> 26 == 5 and
-            w.len >= 2 and
-            w[1] >> 26 != 5 and
-            entries[i].incoming == 0 and
-            out != 0 and
-            map[i - 1] == out - 1)
-        {
-            if (branchOverJump(words[out - 1], a)) |reversed| {
-                words[out - 1] = reversed;
-                map[i] = out - 1;
-                entries[i].inside = true;
-                i += 1;
-                continue;
-            }
-        }
         if (Constant.init(w, entries[i..])) |c| {
             const known = std.mem.findScalar(u64, literals.items, c.value) orelse literals.items.len;
             if (known == literals.items.len) try literals.append(allocator, c.value);
             try loads.append(allocator, .{ .at = out, .literal = @intCast(known) });
             @memset(map[i..][0..c.words], out);
-            for (entries[i + 1 ..][0 .. c.words - 1]) |*entry| entry.inside = true;
             words[out] = 0x58000000 | @as(u32, rd(a));
             out += 1;
             i += c.words;
@@ -681,7 +689,6 @@ pub fn optimize(
                     out += 1;
                 }
                 @memset(map[i + 6 ..][0..2], out);
-                for (entries[i + 1 ..][0..7]) |*entry| entry.inside = true;
                 i += 8;
                 continue;
             }
@@ -695,10 +702,7 @@ pub fn optimize(
                 for (0..cs.out_len) |j| {
                     words[out + j] = cs.words[j];
                 }
-                for (0..cs.consumed) |j| {
-                    map[i + j] = out;
-                    if (j > 0) entries[i + j].inside = true;
-                }
+                @memset(map[i..][0..cs.consumed], out);
                 out += @intCast(cs.out_len);
                 i += cs.consumed;
                 continue;
@@ -711,7 +715,6 @@ pub fn optimize(
         {
             if (diamond(w)) |sel| {
                 @memset(map[i..][0..4], out);
-                for (entries[i + 1 ..][0..3]) |*entry| entry.inside = true;
                 words[out] = sel;
                 out += 1;
                 i += 4;
@@ -742,8 +745,6 @@ pub fn optimize(
                         words[out + 1] = seq[1];
                         map[i + 1] = out + 1;
                         map[i + 2] = out + 1;
-                        entries[i + 1].inside = true;
-                        entries[i + 2].inside = true;
                         out += 2;
                         i += 3;
                         continue;
@@ -767,8 +768,6 @@ pub fn optimize(
                     if (narrow32(fused, w[2], w[3..], entries[i + 1].last_use)) |w32| {
                         map[i + 1] = out;
                         map[i + 2] = out;
-                        entries[i + 1].inside = true;
-                        entries[i + 2].inside = true;
                         words[out] = w32;
                         out += 1;
                         i += 3;
@@ -787,8 +786,6 @@ pub fn optimize(
                     words[out + 1] = b;
                     map[i + 1] = out + 1;
                     map[i + 2] = out + 1;
-                    entries[i + 1].inside = true;
-                    entries[i + 2].inside = true;
                     out += 2;
                     i += 3;
                     continue;
@@ -834,9 +831,6 @@ pub fn optimize(
         i += 1;
     }
     map[words.len] = out;
-    for (patches.cuts, map[0..patches.cuts.len], entries[0..patches.cuts.len]) |*to, pc, entry| {
-        to.* = if (entry.inside) math.maxInt(u32) else pc;
-    }
     if (out == words.len) return out;
     // A consumed run maps to a single PC. The last input index owns the
     // retained word (including the branch in a CMP+B.cond rewrite).
