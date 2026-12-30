@@ -368,12 +368,14 @@ test "rust.items a binder in a bound on an associated type joins the one around 
         .{ "fn g(x:impl for<'a> A<'a,X:for<'b> B<'a,'b>>){}", null },
         .{ "fn g<T>() where for<'a> T:for<'b> B<'a,'b>{}", "E0316" },
         .{ "fn g<T>() where for<'a> T:I<X:'a>+for<'b> P<'b>{}", "E0316" },
-        .{
-            "fn g(x:&dyn for<'a> A<'a,X:for<'b> B<'a,'b>>){}",
-            "a trait object gives an associated type a value: `X = T`, not a bound",
-        },
-        .{ "fn g(x:&dyn I<X:'static>){}", "a trait object gives an associated type a value: `X = T`, not a bound" },
     }) |row| try expectItems(.rust2021, pre ++ row[0], row[1]);
+    inline for (.{ "for<'a> A<'a,X:for<'b> B<'a,'b>>", "I<X:'static>", "I<X:?Sized>", "I<X:>" }) |object| {
+        try expectItems(
+            .rust2021,
+            pre ++ "fn g(x:&dyn " ++ object ++ "){}",
+            "a trait object gives an associated type a value: `X = T`, not a bound",
+        );
+    }
     inline for (.{
         .{ "fn g(){f::<S>()} impl<'a,'b> B<'a,'b> for S{type Y=u8;}", null },
         .{ "fn g(){f::<S>()} impl<'a> B<'a,'static> for S{type Y=u8;}", .unsatisfied_bound },
@@ -398,7 +400,7 @@ test "rust.items a binder in a bound on an associated type joins the one around 
     }) |row| {
         errdefer debug.print("{s}\n", .{row[0]});
         try t.expectEqual(
-            @as(?@import("../../body/typed.zig").Code, row[1]),
+            @as(?Code, row[1]),
             try source.checkIn(.rust2021, row[0] ++ pre),
         );
     }

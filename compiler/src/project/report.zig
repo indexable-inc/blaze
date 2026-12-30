@@ -1229,7 +1229,7 @@ fn rule(code: u16) ?Rule {
             .example = "Storing &'static T without requiring T: 'static.",
         },
         316 => .{
-            .text = "a bound under a `for<..>` cannot have a second one: write both lifetimes in one, `for<'a, 'b>`",
+            .text = "this `where` clause has a `for<..>`, so its bounds cannot have their own: write all lifetimes in the first, `for<'a, 'b>`",
             .example = "for<'a> F: for<'b> Fn(&'a str, &'b str)",
         },
         321 => .{

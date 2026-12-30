@@ -35,7 +35,7 @@ pub const Said = struct {
 pub const Binder = struct {
     names: tree.List = .{},
     buffer: ids.Buffer = @fromBackingInt(0),
-    /// The number of the first name.
+    /// The number of the first name. Those of a supertrait's `for<..>` can lie between it and what this joins.
     first: u32 = 0,
     /// The one that this extends, at the same depth: a binder in a bound on an associated type joins the one around
     /// that bound. It lives in the caller's frame.
@@ -58,15 +58,6 @@ pub const Binder = struct {
             }
         }
         return null;
-    }
-
-    /// Refuses `bounds` with a `for<..>` of their own in a `where` clause that has the `for<..>` `outer`.
-    pub fn single(q: anytype, d: Def, outer: tree.List, bounds: tree.List) query.Error!void {
-        if (outer.len == 0) return;
-        const t = &q.source(d).tree;
-        for (t.list(bounds)) |bound| {
-            if (t.tag(bound) == .bound_trait and t.as(.bound_trait, bound).binder.len != 0) return q.fail(d, "E0316");
-        }
     }
 };
 
@@ -99,13 +90,23 @@ pub const Context = struct {
     /// The `_` that stands for the errors of a function, which read as `!` until its body says them.
     errors: tree.Index = .none,
 
+    /// The context of a `where` clause under `for<names..>`. None of its `bounds` can have a `for<..>` too.
+    pub fn clause(q: anytype, d: Def, names: tree.List, bounds: tree.List) query.Error!Context {
+        if (names.len != 0) {
+            const t = &q.source(d).tree;
+            for (t.list(bounds)) |n| {
+                if (t.tag(n) == .bound_trait and t.as(.bound_trait, n).binder.len != 0) return q.fail(d, "E0316");
+            }
+        }
+        return .{ .regions = names.len, .binder = .of(q, d, names), .named = true };
+    }
+
     /// The context under the `for<names..>` of a bound, which joins the one of `base`. It points into `base`.
     pub fn under(base: *const Context, q: anytype, d: Def, names: tree.List) query.Error!Context {
         var c = base.*;
         if (names.len == 0) return c;
-        c.binder = .of(q, d, names);
-        c.binder.first = base.regions;
-        c.binder.joins = &base.binder;
+        std.debug.assert(base.regions >= base.binder.first + base.binder.names.len);
+        c.binder = .{ .names = names, .buffer = q.bufferOf(d), .first = base.regions, .joins = &base.binder };
         c.regions = std.math.add(u32, base.regions, names.len) catch return q.gap(d, "region count overflow");
         return c;
     }
