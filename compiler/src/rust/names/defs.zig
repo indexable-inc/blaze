@@ -212,7 +212,7 @@ pub const Code = enum {
     /// The name is a parameter, or `Self`, of an item around this one.
     outer_parameter,
     unresolved_label,
-    /// A jump cannot leave its item, closure or constant.
+    /// A jump cannot leave its closure, async block, constant or item.
     outer_label,
     /// The name is a local of a function around this item.
     outer_local,

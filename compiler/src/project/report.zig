@@ -659,7 +659,7 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
             ),
             .unresolved_label => return w.print("no label named `{s}` is in scope", .{fault.reason}),
             .outer_label => return w.print(
-                "the label `{s}` is outside the closure, constant or item that this jump is in",
+                "the label `{s}` is outside the closure, async block, constant or item that this jump is in",
                 .{fault.reason},
             ),
             .unresolved_macro => return if (fault.right.len != 0)

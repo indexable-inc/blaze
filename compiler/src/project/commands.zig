@@ -4050,7 +4050,7 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         .{
             .src = "pub fn f() { 'a: loop { fn g() { loop { break 'a; } } } }",
             .code = 1,
-            .text = "error[E0767]: the label `'a` is outside the closure, constant or item that this jump is in\n" ++
+            .text = "error[E0767]: the label `'a` is outside the closure, async block, constant or item that this jump is in\n" ++
                 " --> dep/src/lib.rs:1:47\n",
         },
         .{ .src = "pub enum E { A = 1isize, B = -2 } pub fn f() {}", .code = 0, .text = "" },

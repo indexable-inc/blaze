@@ -253,7 +253,7 @@ pub const Crate = struct {
     ends: Map(Def, Snapshot) = .empty,
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
-    /// The innermost of `labels` around each item and `macro_rules!` that a body declares.
+    /// The innermost of `labels` around each block with items.
     label_scopes: Map(Def, u32) = .empty,
     labels: List(late.Label) = .empty,
     history: Map(Key, List(Change)) = .empty,

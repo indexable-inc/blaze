@@ -63,11 +63,11 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const outer = c.reader;
     defer c.reader = outer;
     c.reader = .{ .body = &w };
+    w.reach = c.labels.items.len;
     if (c.label_scopes.count() != 0) {
         var item = owner;
         while (item != c.table.root) : (item = c.column(item, .parent)) {
-            w.labels = c.label_scopes.get(item) orelse continue;
-            w.barrier = c.labels.items[w.labels.?].barrier + 1;
+            w.innermost = c.label_scopes.get(item) orelse continue;
             break;
         }
     }
@@ -77,7 +77,7 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
 const Space = enum { local, label, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
 /// A label of a body, and the one around it.
-pub const Label = struct { key: Key, place: Place, around: ?u32, barrier: u32, constants: u32 };
+pub const Label = struct { key: Key, place: Place, around: ?u32 };
 const Entry = struct { key: Key, res: Res, prev: ?usize, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
@@ -130,10 +130,11 @@ pub const Walk = struct {
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
     /// The innermost label here.
-    labels: ?u32 = null,
-    /// More in a closure, and in an item, than around it: no jump leaves either.
-    barrier: u32 = 0,
-    code_barrier: ?u32 = null,
+    innermost: ?u32 = null,
+    /// How many labels there were when the closure, constant or item here began: no jump leaves it to one of them.
+    reach: usize = 0,
+    /// Directly in the argument of a code parameter.
+    in_code: bool = false,
     /// How many constants inside the body are around this place.
     constants: u32 = 0,
     /// In the type of a constant parameter, which names no other parameter.
@@ -707,15 +708,13 @@ pub const Walk = struct {
             try all.append(w.c.work, .{
                 .key = k,
                 .place = w.at,
-                .around = w.labels,
-                .barrier = w.barrier,
-                .constants = w.constants,
+                .around = w.innermost,
             });
-            w.labels = @intCast(all.items.len - 1);
+            w.innermost = @intCast(all.items.len - 1);
             return w.set(.{ .label = w.at });
         }
         const found = w.labelNamed(k);
-        if (found) |x| if (x.barrier == w.barrier and x.constants == w.constants) return w.set(.{ .label = x.place });
+        if (found) |i| if (i >= w.reach) return w.set(.{ .label = w.c.labels.items[i].place });
         try w.c.issues.append(w.c.a, .{
             .place = w.at,
             .token = tok,
@@ -727,18 +726,18 @@ pub const Walk = struct {
 
     /// The label that a jump names, also where it cannot reach it. What a local macro wrote means what it would where
     /// the macro stands.
-    fn labelNamed(w: *const Walk, initial: Key) ?Label {
+    fn labelNamed(w: *const Walk, initial: Key) ?u32 {
         var k = initial;
-        var last = w.labels;
+        var last = w.innermost;
         // Each round goes to an earlier context, so this ends.
         while (true) {
             while (last) |i| {
                 const x = w.c.labels.items[i];
-                if (meta.eql(x.key, k)) return x;
+                if (meta.eql(x.key, k)) return i;
                 last = x.around;
             }
             const site = collect.localSite(w.c, k.context) orelse return null;
-            last = w.c.label_scopes.get(site.def) orelse return null;
+            last = w.c.label_scopes.get(w.c.column(site.def, .parent)) orelse return null;
             k.context = site.written;
         }
     }
@@ -839,6 +838,7 @@ pub const Walk = struct {
             w.owner = try collect.block(w.c, outer, w.at, list, w);
             if (w.owner != outer) {
                 w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
+                if (w.innermost) |i| try w.c.label_scopes.put(w.c.work, w.owner, i);
             }
         }
         try w.sequence(list);
@@ -865,7 +865,6 @@ pub const Walk = struct {
                 if (c.replaced.get(at)) |list| {
                     for (list) |own| if (c.output(own)) |given| try w.declared(given);
                 } else if (c.owners.get(at)) |def| {
-                    if (w.labels) |last| try c.label_scopes.put(c.work, def, last);
                     if (@TypeOf(x) == @FieldType(tree.Node, "item_macro_rules")) {
                         const outer = w.at;
                         defer w.at = outer;
@@ -905,6 +904,9 @@ pub const Walk = struct {
         w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
         w.constants += 1;
         defer w.constants -= 1;
+        const reach = w.reach;
+        defer w.reach = reach;
+        w.reach = w.c.labels.items.len;
         try w.visit(n);
     }
 
@@ -955,12 +957,17 @@ pub const Walk = struct {
         const outer = w.enclosing;
         defer w.enclosing = outer;
         w.enclosing = try w.nested(arg, .closure);
-        const saved = w.code_barrier;
-        defer w.code_barrier = saved;
-        w.barrier += 1;
-        defer w.barrier -= 1;
-        w.code_barrier = w.barrier;
+        const saved = .{ w.reach, w.in_code };
+        defer w.reach, w.in_code = saved;
+        w.closed();
+        w.in_code = true;
         try w.visit(arg);
+    }
+
+    /// What follows is the body of a function of its own, until `walk` or the caller puts these back.
+    fn closed(w: *Walk) void {
+        w.reach = w.c.labels.items.len;
+        w.in_code = false;
     }
 
     fn visit(w: *Walk, n: Index) anyerror!void {
@@ -982,7 +989,7 @@ pub const Walk = struct {
         const depth = walker.depth;
         defer walker.depth = depth;
         const node = t.get(node_index);
-        if (walker.code_barrier == walker.barrier and
+        if (walker.in_code and
             (node == .expr_try or
                 (node == .expr_handle and node.expr_handle.rest == .yes) or
                 node == .expr_return or
@@ -996,12 +1003,10 @@ pub const Walk = struct {
             );
         const outer = walker.enclosing;
         defer walker.enclosing = outer;
-        const barrier = walker.barrier;
-        defer walker.barrier = barrier;
+        const jumps = .{ walker.innermost, walker.reach, walker.in_code };
+        defer walker.innermost, walker.reach, walker.in_code = jumps;
         const constants = walker.constants;
         defer walker.constants = constants;
-        const labels = walker.labels;
-        defer walker.labels = labels;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1051,10 +1056,11 @@ pub const Walk = struct {
                     walker.enclosing = try walker.nested(node_index, .anon_const);
                     walker.c.rows.items(.const_context)[walker.enclosing.?.index] = .inline_body;
                     walker.constants += 1;
+                    walker.reach = walker.c.labels.items.len;
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
                     walker.enclosing = try walker.nested(node_index, .closure);
-                    walker.barrier += 1;
+                    walker.closed();
                 },
             },
             else => {},
@@ -1281,8 +1287,7 @@ pub const Walk = struct {
             inline .ty_impl, .ty_dyn => |p| try walker.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer walker.restore(checkpoint);
-                walker.barrier += 1;
-                defer walker.barrier -= 1;
+                walker.closed();
                 try walker.binder(p.binder);
                 try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {
@@ -1390,7 +1395,7 @@ pub const Walk = struct {
             .expr_before => |p| {
                 // A closure in it belongs to the function and not to a closure of the condition.
                 walker.enclosing = null;
-                walker.barrier += 1;
+                walker.closed();
                 walker.later = .{ .start = walker.promised, .end = walker.stack.items.len };
                 defer walker.later = null;
                 try walker.visit(p.value);
@@ -1555,7 +1560,7 @@ pub const Walk = struct {
     }
 };
 
-test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+test "rust.names a name of the item around is refused as such" {
     const front = @import("crate.zig");
     const Str = []const u8;
     const fixture = struct {

@@ -84,7 +84,7 @@ test "rust.names a label that no code around the jump has does not exist" {
     });
 }
 
-test "rust.names a jump does not leave its closure, constant or item" {
+test "rust.names a jump does not leave its closure, async block, constant or item" {
     try expectOne(.outer_label, &.{
         "fn f() { 'a: loop { || { break 'a }; } }",
         "fn f() { 'a: loop { async { break 'a }; } }",
@@ -95,6 +95,8 @@ test "rust.names a jump does not leave its closure, constant or item" {
         "fn f() { 'a: { { fn g() { fn h() { loop { break 'a; } } } } } }",
         "fn f() { 'a: loop { struct S; impl S { fn g() { loop { continue 'a; } } } } }",
         "fn f() { 'a: loop { mod n { pub fn g() { loop { break 'a; } } } } }",
+        "fn f() { 'a: loop { struct S([u8; loop { break 'a; }]); } }",
+        "fn f() { 'a: loop { struct S<const N: usize = { loop { break 'a; } }>; } }",
         "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } || m!(); } }",
         // The nearer label is not the one that the macro names.
         "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
