@@ -130,7 +130,7 @@ fn valid(c: *Crate, p: Place, args: @import("../syntax/tree.zig").Range) !bool {
         const mark = c.scratch.mark();
         defer c.scratch.rewind(mark);
         const parsed = try @import("../syntax/parse.zig").parse(c.scratch.allocator(), &v.tokens, .expr, first);
-        if (parsed.tree.faults().len != 0 or parsed.end != close or parsed.remainder != null) {
+        if (parsed.tree.faults().len != 0 or parsed.end != close or parsed.split != null) {
             try c.issues.append(c.a, .{
                 .place = p,
                 .token = @fromBackingInt(first),

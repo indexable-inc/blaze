@@ -9,6 +9,7 @@ const attrs = @import("attrs.zig").attrs;
 
 pub const Mode = enum { ty, expr, simple };
 
+/// Not `begins(.lt)`: after a type `<=` compares, as in `x as u8 <= y`.
 fn lt(tag: Tag) bool {
     return tag == .lt or tag == .shl or tag == .l_arrow;
 }

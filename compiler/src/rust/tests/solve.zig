@@ -2402,7 +2402,6 @@ test "rust.body a list of bounds takes the `+` of a `+=`" {
     t.row("fn f(x:P<dyn A>){put!(dyn A+ =x)}", null);
     t.row("fn f(){put!(&u8+=1)}", error.NameFault);
     t.row("fn f(x:S)->u8{x.0} struct S<T:A+=u8>(T);", null);
-    t.row("fn f(){let x:u8+=1;}", error.Reported);
     try t.end();
 }
 

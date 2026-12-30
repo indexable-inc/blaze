@@ -282,8 +282,8 @@ const Projections = struct {
             defer path.tree.deinit(e.a);
             if (path.tree.faults().len != 0) return error.DeriveProjectionPath;
             try e.range(start, path.end);
-            if (path.remainder) |rest| {
-                if (rest != .gt) return error.DeriveProjectionDelimiter;
+            if (path.split) |split| {
+                if (split.left != .gt) return error.DeriveProjectionDelimiter;
                 try e.out.append(e.a, '>');
             }
         }

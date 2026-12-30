@@ -607,7 +607,7 @@ pub const Input = struct {
     first: u32,
     last: u32,
     caller: ?*const @import("crate.zig").Crate = null,
-    remainder: ?Tag = null,
+    split: ?entry.Split = null,
     projection: ?Projection = null,
 
     fn projected(self: *Input, a: A) !*Projection {
@@ -721,20 +721,20 @@ fn take(
     parse: ?Parser,
 ) !?Taken {
     if (rest) |part| {
+        std.debug.assert(at < whole.last);
         // What is left of a token that the fragment before it split is a token tree of its own.
         return if (kind == .tt) .{ .end = at, .tail = part, .next = at + 1 } else error.SplitFragmentStart;
     }
-    whole.remainder = null;
-    const end = try consume(whole, a, kind, edition, at, whole.last, parse) orelse return null;
-    const left = whole.remainder orelse return .{ .end = end, .next = end };
+    whole.split = null;
+    const end = try consume(whole, a, kind, edition, at, parse) orelse return null;
+    const split = whole.split orelse return .{ .end = end, .next = end };
     if (end >= whole.last) return error.InvalidFragment;
-    const tail = @import("../syntax/parse.zig").Parser.takenBeforeSplit(whole.view.tokens.tags[end], left) orelse
-        return error.SplitFragmentEnd;
-    return .{ .end = end, .tail = tail, .next = end, .rest = left };
+    return .{ .end = end, .tail = split.taken, .next = end, .rest = split.left };
 }
 
-fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, parse: ?Parser) !?u32 {
     const input = whole.view;
+    const last = whole.last;
     if ((kind == .item or kind == .stmt) and Projection.wrapper(input, at))
         return consumePlain(whole, a, kind, edition, at, last, parse);
     if (input.tokens.tags[at] == .open_none) switch (kind) {
@@ -782,7 +782,7 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     };
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
-    whole.remainder = parsed.remainder;
+    whole.split = parsed.split;
     if (parsed.tree.faults().len != 0 or parsed.end <= start) return error.InvalidFragment;
     const end = if (projection.back.len == 0)
         parsed.end

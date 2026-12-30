@@ -231,11 +231,10 @@ pub fn resolved(q: anytype, d: Def, n: Index, what: []const u8) Error!@import(".
 }
 
 pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!TraitRef {
-    const tr = &q.source(d).tree;
-    const segments = tr.list(tr.as(.path, n).segments);
+    const name = lastSegment(q, d, n);
     const r = try resolved(q, d, n, "unresolved trait");
-    if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.failAt(d, lastSegment(q, d, n), not_a_trait);
-    return makeRef(q, d, c, r.res.def, segments[segments.len - 1], subject);
+    if (name == n or r.unresolved != 0 or r.res != .def) return q.failAt(d, name, not_a_trait);
+    return makeRef(q, d, c, r.res.def, name, subject);
 }
 
 /// `list` without the binder around it, whose lifetimes join another binder after its first `into`.
@@ -437,12 +436,11 @@ pub const Search = struct {
     // Decide whether the trait contributes before lowering any argument.
     // Otherwise T: A<T::X> + B recurses into A while searching B for X.
     fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
+        const name = lastSegment(q, d, n);
         const r = try resolved(q, d, n, "unresolved projection bound");
-        if (r.res != .def or r.unresolved != 0) return q.failAt(d, lastSegment(q, d, n), not_a_trait);
+        if (r.res != .def or r.unresolved != 0) return q.failAt(d, name, not_a_trait);
         const target = r.res.def;
-        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) {
-            return q.failAt(d, lastSegment(q, d, n), not_a_trait);
-        }
+        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.failAt(d, name, not_a_trait);
         var probe: Search = .{ .name = s.name };
         try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
         if (probe.found == null) return;
@@ -450,8 +448,7 @@ pub const Search = struct {
         // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a
         // cycle.
         const tr = &q.source(d).tree;
-        const segments = tr.list(tr.as(.path, n).segments);
-        const given = tr.as(.segment, segments[segments.len - 1]).args;
+        const given = tr.as(.segment, name).args;
         if (given != .none and tr.tag(given) == .angle_args) {
             for (tr.list(tr.as(.angle_args, given).args)) |child| {
                 if (tr.tag(child) != .assoc_eq) continue;

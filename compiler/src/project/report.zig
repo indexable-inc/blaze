@@ -1574,6 +1574,12 @@ test "project a wrong field of a literal, and a type where a trait belongs, are 
         \\    let _x:
         \\        u32 += 1;
         \\}
+        \\pub fn bound<T:
+        \\    P>() {}
+        \\pub fn projection() {
+        \\    let _x: <u8 as
+        \\        P>::X;
+        \\}
         ,
     });
     var db = try front.queries(1);
@@ -1582,8 +1588,9 @@ test "project a wrong field of a literal, and a type where a trait belongs, are 
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
     errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(3, rows.items.items.len);
-    for (rows.items.items, [_]usize{ 8, 17, 22 }, [_]S{ "E0560", "E0062", "E0404" }) |row, line, code| {
+    const E = "E0404";
+    try t.expectEqual(5, rows.items.items.len);
+    for (rows.items.items, [_]usize{ 8, 17, 22, 25, 28 }, [_]S{ "E0560", "E0062", E, E, E }) |row, line, code| {
         try t.expectEqualStrings(code, row.code);
         try t.expectEqual(line, row.line);
     }

@@ -348,7 +348,7 @@ fn extent(c: *Crate, v: tt.View, first: u32) !u32 {
     const keep = c.scratch.mark();
     defer c.scratch.rewind(keep);
     const parsed = try @import("../syntax/parse.zig").parse(c.scratch.allocator(), &v.tokens, .item, first);
-    if (parsed.node == .none or parsed.remainder != null) return error.MacroInputItem;
+    if (parsed.node == .none or parsed.split != null) return error.MacroInputItem;
     return parsed.end;
 }
 

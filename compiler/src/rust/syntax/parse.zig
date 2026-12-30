@@ -83,7 +83,12 @@ fn run(
         },
     };
     const split = node != .none and p.pos < tokens.tags.len and p.current != p.classify(p.pos);
-    return .{ .tree = p.tree, .node = node, .end = p.pos, .remainder = if (split) p.current else null };
+    return .{
+        .tree = p.tree,
+        .node = node,
+        .end = p.pos,
+        .split = if (split) .{ .taken = Parser.taken(tokens.tags[p.pos], p.current), .left = p.current } else null,
+    };
 }
 
 pub const Parser = struct {
@@ -286,12 +291,16 @@ pub const Parser = struct {
         };
     }
 
-    /// The part of `got` that `eat` took when `left` is what remains of it.
-    pub fn takenBeforeSplit(got: Tag, left: Tag) ?Tag {
-        for ([_]Tag{ .gt, .plus }) |k| {
-            if (remainderAfterSplit(got, k) == left) return k;
-        }
-        return if (got == .shr_eq and left == .eq) .shr else null;
+    /// What was eaten of `got` where `left` remains of it.
+    fn taken(got: Tag, left: Tag) Tag {
+        for ([_]Tag{ .lt, .gt, .amp, .pipe, .eq, .plus }) |k| if (remainderAfterSplit(got, k) == left) return k;
+        // Eaten in two steps.
+        std.debug.assert(left == .eq);
+        return switch (got) {
+            .shl_eq => .shl,
+            .shr_eq => .shr,
+            else => unreachable,
+        };
     }
 
     /// Whether `eat` takes `k` here.

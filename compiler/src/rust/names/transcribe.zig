@@ -706,3 +706,46 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
         }
     }
 }
+
+test "rust.names a capture that ends inside of a token prints as rustc prints it" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const parse = @import("../syntax/parse.zig").parse;
+    const one = .{ "$t:ty = $e:expr", "$t" };
+    const many = .{ "$($n:tt : $t:ty)*", "$($n$t)*" };
+    // Every text is rustc's.
+    inline for (.{
+        .{ one, "dyn Send+=1", "dyn Send+" },
+        .{ one, "dyn Send + = 1", "dyn Send +" },
+        .{ one, "Vec<u8>=1", "Vec<u8>" },
+        .{ one, "Vec<Vec<u8>>= 1", "Vec<Vec<u8>>" },
+        .{ many, "x : Vec<u8>=:u8", "x Vec<u8> =u8" },
+        .{ many, "x : dyn Send+=:u8", "x dyn Send+ =u8" },
+        .{ many, "x : Vec<Vec<u8>>= : u8", "x Vec<Vec<u8>> = u8" },
+        .{ many, "x : u8 =:u8", "x u8 =u8" },
+    }) |case| {
+        const pattern = try tt.lex(a, symbols, case[0][0], .rust2021);
+        const input = try tt.lex(a, symbols, case[1], .rust2021);
+        const captures = (try matching.run(
+            a,
+            pattern,
+            0,
+            @intCast(pattern.tokens.tags.len - 1),
+            input,
+            0,
+            @intCast(input.tokens.tags.len - 1),
+            parse,
+        )).?;
+        const template = try tt.lex(a, symbols, case[0][1], .rust2021);
+        const end: u32 = @intCast(template.tokens.tags.len - 1);
+        const out = try run(a, a, template, 0, end, input, captures, @fromBackingInt(1));
+        const view = try tt.index(a, symbols, out, @fromBackingInt(1));
+        const text = try @import("builtin.zig").stringify(a, view, 0, @intCast(out.tags.len - 1));
+        try t.expectEqualStrings(case[2], text);
+    }
+}

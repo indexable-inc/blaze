@@ -132,7 +132,7 @@ fn declaration(
             var first = @backingInt(tree.token(n));
             if (node.attrs.len != 0) first = @min(first, @backingInt(tree.token(tree.list(node.attrs)[0])));
             const item = try parse(a, tokens, .item, first);
-            if (item.node == .none or item.remainder != null) return error.InvalidCellSyntax;
+            if (item.node == .none or item.split != null) return error.InvalidCellSyntax;
             const key: Key = if (tag == .item_impl)
                 try implementation(a, symbols, tree, tokens, n, item.end) orelse return null
             else
