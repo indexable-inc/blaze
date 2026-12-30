@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const answers = @import("linux_answers.zig");
 const Bounds = @import("bounds.zig").Bounds;
+const Limits = @import("bounds.zig").Limits;
 const Status = @import("bounds.zig").Status;
 const Tree = linux_tree.Tree;
 const read = linux_tree.read;
@@ -979,12 +980,14 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
     const out_file = try fs.path.joinZ(a, &.{ root, "out.txt" });
     const Ctx = struct { out: Z, want: S };
     const ctx: Ctx = .{ .out = out_file, .want = expected };
-    // Each run waits for its whole limit and keeps nothing for others.
-    const bounds: Bounds = .{
-        .limits = .{ .cpu_s = 5, .file_bytes = 1 << 20, .wall_s = 5, .all_s = 10, .memory_bytes = 256 << 20 },
-        .awaited_bytes = 256 << 20,
-        .spare_bytes = 0,
+    const limits: Limits = .{
+        .cpu_s = 5,
+        .file_bytes = 1 << 20,
+        .wall_s = 5,
+        .all_s = 10,
+        .memory_bytes = 256 << 20,
     };
+    const bounds = limits.alone();
     const status = try run(a, .{
         .bounds = bounds,
         .grants = &.{

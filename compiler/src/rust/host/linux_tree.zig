@@ -7,7 +7,7 @@ const fmt = std.fmt;
 const mem = std.mem;
 const assert = std.debug.assert;
 
-const Bounds = @import("bounds.zig").Bounds;
+const Limits = @import("bounds.zig").Limits;
 /// Highest number of task entries inspected when a thread-group leader has exited.
 const max_tasks: u32 = 65536;
 /// Maximum milliseconds spent waiting for thread-group teardown across one `look()` scan.
@@ -46,7 +46,7 @@ pub const Tree = struct {
 
     pub fn of(a: mem.Allocator, limit: usize) Tree {
         assert(limit > 0);
-        assert(limit <= Bounds.processes_max);
+        assert(limit <= Limits.processes_max);
         return .{ .self = linux.getpid(), .a = a, .most = limit };
     }
 
@@ -249,7 +249,7 @@ pub const Tree = struct {
     /// Whether one more process is within the limit.
     pub fn room(t: *Tree) !bool {
         assert(t.most > 0);
-        assert(t.most <= Bounds.processes_max);
+        assert(t.most <= Limits.processes_max);
         if (t.last.count + t.forks >= t.most) _ = try t.look();
         t.forks += 1;
         return t.last.count + t.forks <= t.most;

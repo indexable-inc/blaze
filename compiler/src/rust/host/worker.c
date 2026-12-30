@@ -19,6 +19,13 @@ enum { ROOM = 256, TOOL_ROOM = 256, NEAR = 64, MAX_PROCESSES = 1024 };
 
 enum { RUN_NAME = 64 };
 
+// How a worker ends: `Status` in bounds.zig.
+enum {
+    DONE = 0, ARGUMENTS = 64, PREPARATION = 65, DIRECTORY = 66, CONFINEMENT = 67, VARIABLE = 68, IMAGE = 69,
+    ENTRY = 70, SUPERVISOR = 71, FAILED = 72, CLOCK = 73, MEMORY = 74, BUSY = 75, PROCESSES = 76,
+    TOOL_KILLED = 77, PROCESSOR = 78, FILE_SIZE = 79,
+};
+
 // The driver gives them, because this file is in the key of every answer and a run that ended well ends the same under
 // any other limit. Their order is that of `Bounds` in bounds.zig. FILES is here, because a guest that cannot open one
 // more file goes on without it.
@@ -83,12 +90,12 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu_s) ||
         limit(RLIMIT_FSIZE, b->file_bytes) || limit(RLIMIT_NOFILE, tool ? TOOL_FILES : FILES)) {
         perror("setrlimit");
-        return 65;
+        return PREPARATION;
     }
     const char *cwd = tool ? argv[6] : argv[2];
     if (chdir(cwd)) {
         perror(cwd);
-        return 66;
+        return DIRECTORY;
     }
     // Options come before the roots. "+exec" runs IMAGE as a program,
     // "+library" also lets it open one named library. "+tools SHIMS PRIVATE" also lets it start the programs
@@ -103,17 +110,17 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         store = argv[5];
         first = 7;
         if (first < argc && !strcmp(argv[first], "+stdin")) {
-            if (first + 1 >= argc || !inside_store(store, argv[first + 1])) return 64;
+            if (first + 1 >= argc || !inside_store(store, argv[first + 1])) return ARGUMENTS;
             first += 2;
         }
-        if (first < argc && argv[first][0] == '+') return 64;
+        if (first < argc && argv[first][0] == '+') return ARGUMENTS;
     } else if (first < argc && !strcmp(argv[first], "+exec")) {
         program = 1;
         first++;
         if (first + 1 < argc && !strcmp(argv[first], "+library")) {
             library = argv[first+1];
             first += 2;
-            if (first < argc && !strcmp(argv[first], "+tools")) return 64;
+            if (first < argc && !strcmp(argv[first], "+tools")) return ARGUMENTS;
         }
         if (first + 2 < argc && !strcmp(argv[first], "+tools")) {
             shims = argv[first+1];
@@ -125,14 +132,14 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     const char *none = argv[1];
     enum { FIXED = 18 };
     char ask[4096], run[RUN_NAME];
-    if (!getenv("RUN") || snprintf(run, sizeof(run), "%s", getenv("RUN")) >= (int)sizeof(run) || unsetenv("RUN")) return 65;
-    if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return 64;
+    if (!getenv("RUN") || snprintf(run, sizeof(run), "%s", getenv("RUN")) >= (int)sizeof(run) || unsetenv("RUN")) return PREPARATION;
+    if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return ARGUMENTS;
     // Every root is an argument, so no fixed number bounds them. The guest is replaced before it could free this.
     enum { ROOT = 256, RULES = 4096 };
     const size_t room = RULES + (size_t)argc * ROOT;
     const char **params = calloc(FIXED+1+2*(size_t)argc, sizeof(*params));
     char (*names)[16] = calloc(argc, sizeof(*names)), *profile = malloc(room);
-    if (!params || !names || !profile) return 65;
+    if (!params || !names || !profile) return PREPARATION;
     const char *fixed[FIXED] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "LIBRARY", library,
         "SHIMS", shims ? shims : none, "PRIVATE", private ? private : none, "CACHE", store ? store : none, "ASK", ask, "RUN", run};
     memcpy(params, fixed, sizeof(fixed));
@@ -171,7 +178,7 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     int dep = 0;
     if (shims) {
         while (first < argc && !strcmp(argv[first], "+exec-read")) {
-            if (first + 1 >= argc || argv[first+1][0] != '/' || !argv[first+1][1]) return 64;
+            if (first + 1 >= argc || argv[first+1][0] != '/' || !argv[first+1][1]) return ARGUMENTS;
             snprintf(names[dep], sizeof(names[dep]), "EXEC%d", dep);
             params[FIXED+2*dep] = names[dep];
             params[FIXED+1+2*dep] = argv[first+1];
@@ -179,91 +186,91 @@ static int guest(int argc, char **argv, const struct bounds *b) {
                              "(allow file-read* process-exec file-map-executable (subpath (param \"%s\")))"
                              "(deny process-exec (require-all (subpath (param \"%s\")) (require-any (file-mode #o4000) (file-mode #o2000))))",
                              names[dep], names[dep]);
-            if (n < 0 || (size_t)n >= room-pos) return 64;
+            if (n < 0 || (size_t)n >= room-pos) return ARGUMENTS;
             pos += n;
             dep++;
             first += 2;
         }
     } else if (first < argc && !strcmp(argv[first], "+exec-read")) {
-        return 64;
+        return ARGUMENTS;
     }
     if (!tool && first < argc && !strcmp(argv[first], "+home")) {
-        if (first + 1 >= argc || !valid_home(argv[first+1])) return 64;
+        if (first + 1 >= argc || !valid_home(argv[first+1])) return ARGUMENTS;
         home = argv[first+1];
-        if (overlaps(home, argv[1]) || overlaps(home, argv[2]) || overlaps(home, argv[3])) return 64;
-        if (library != argv[1] && overlaps(home, library)) return 64;
-        if (shims && overlaps(home, shims)) return 64;
-        if (private && overlaps(home, private)) return 64;
-        for (int i = 0; i < dep; i++) if (overlaps(home, params[FIXED+1+2*i])) return 64;
+        if (overlaps(home, argv[1]) || overlaps(home, argv[2]) || overlaps(home, argv[3])) return ARGUMENTS;
+        if (library != argv[1] && overlaps(home, library)) return ARGUMENTS;
+        if (shims && overlaps(home, shims)) return ARGUMENTS;
+        if (private && overlaps(home, private)) return ARGUMENTS;
+        for (int i = 0; i < dep; i++) if (overlaps(home, params[FIXED+1+2*i])) return ARGUMENTS;
         params[FIXED+2*dep] = "HOME";
         params[FIXED+1+2*dep] = home;
         int n = snprintf(profile+pos, room-pos, "(allow file-read* file-write* (subpath (param \"HOME\")))");
-        if (n < 0 || (size_t)n >= room-pos) return 64;
+        if (n < 0 || (size_t)n >= room-pos) return ARGUMENTS;
         pos += n;
         dep++;
         first += 2;
     }
     if (!tool && first < argc && (!strcmp(argv[first], "+exec") || !strcmp(argv[first], "+tools") ||
         !strcmp(argv[first], "+library") || !strcmp(argv[first], "+exec-read") || !strcmp(argv[first], "+home"))) {
-        return 64;
+        return ARGUMENTS;
     }
     while (first < argc && argv[first][0] == '/') {
-        if (home && overlaps(home, argv[first])) return 64;
+        if (home && overlaps(home, argv[first])) return ARGUMENTS;
         snprintf(names[dep], sizeof(names[dep]), "DEP%d", dep);
         params[FIXED+2*dep] = names[dep];
         params[FIXED+1+2*dep] = argv[first++];
         int n = snprintf(profile+pos, room-pos,
                          "(allow file-read* (subpath (param \"%s\")))", names[dep]);
-        if (n < 0 || (size_t)n >= room-pos) return 64;
+        if (n < 0 || (size_t)n >= room-pos) return ARGUMENTS;
         pos += n;
         dep++;
     }
-    if (first < argc && (!strcmp(argv[first], "+exec-read") || !strcmp(argv[first], "+home"))) return 64;
+    if (first < argc && (!strcmp(argv[first], "+exec-read") || !strcmp(argv[first], "+home"))) return ARGUMENTS;
     // The last rule that fits decides, so this one stands after all that allow writing.
     int denied = snprintf(profile+pos, room-pos, "(deny file-write-setugid)");
-    if (denied < 0 || (size_t)denied >= room-pos) return 64;
+    if (denied < 0 || (size_t)denied >= room-pos) return ARGUMENTS;
     // The guest shall not see this variable, with or without tools.
     const char *most = getenv("MOST");
-    if (!most || ((shims || tool) && limit(RLIMIT_NPROC, atoi(most))) || unsetenv("MOST")) return 65;
+    if (!most || ((shims || tool) && limit(RLIMIT_NPROC, atoi(most))) || unsetenv("MOST")) return PREPARATION;
     char *reason = NULL;
     if (sandbox_init_with_parameters(profile, 0, params, &reason)) {
         fprintf(stderr, "sandbox_init: %s\n", reason ? reason : "failed");
-        return 67;
+        return CONFINEMENT;
     }
     int last = first;
     for (; last < argc && !(tool && !strcmp(argv[last], "--")); last++) {
-        if (putenv(argv[last])) return 68;
+        if (putenv(argv[last])) return VARIABLE;
     }
-    if (!tool && (setenv("CARGO_MANIFEST_DIR", argv[2], 1) || setenv("OUT_DIR", argv[3], 1))) return 68;
+    if (!tool && (setenv("CARGO_MANIFEST_DIR", argv[2], 1) || setenv("OUT_DIR", argv[3], 1))) return VARIABLE;
     if (!tool && home) {
         char cache[4096];
         if (snprintf(cache, sizeof(cache), "%s/cache", home) >= (int)sizeof(cache) ||
-            setenv("HOME", home, 1) || setenv("XDG_CACHE_HOME", cache, 1)) return 68;
+            setenv("HOME", home, 1) || setenv("XDG_CACHE_HOME", cache, 1)) return VARIABLE;
     }
-    if (private && setenv("BLAZE_TOOLS", private, 1)) return 68;
+    if (private && setenv("BLAZE_TOOLS", private, 1)) return VARIABLE;
     if (program) {
         // The loader reads this environment, so it must not carry loader variables.
-        for (char **v = environ; *v; v++) if (!strncmp(*v, "DYLD_", 5)) return 68;
+        for (char **v = environ; *v; v++) if (!strncmp(*v, "DYLD_", 5)) return VARIABLE;
         if (shims) {
             char parents[4096];
             if (snprintf(parents, sizeof(parents), "%s/libblaze-host-parents.dylib", shims) >= (int)sizeof(parents) ||
-                setenv("DYLD_INSERT_LIBRARIES", parents, 1)) return 68;
+                setenv("DYLD_INSERT_LIBRARIES", parents, 1)) return VARIABLE;
         }
         char *alone[] = {argv[1], NULL};
-        if (tool && last == argc) return 64;
+        if (tool && last == argc) return ARGUMENTS;
         char **args = tool ? argv + last : alone;
         args[0] = argv[1];
         execv(argv[1], args);
         perror(argv[1]);
-        return 69;
+        return IMAGE;
     }
     void *image = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!image) {
         fprintf(stderr, "%s\n", dlerror());
-        return 69;
+        return IMAGE;
     }
     int (*entry)(void) = dlsym(image, "blaze_entry");
-    if (!entry) return 70;
+    if (!entry) return ENTRY;
     return entry();
 }
 
@@ -299,7 +306,7 @@ static int count(pid_t root, const char *run, struct sum *sum) {
     sum->user = processes();
     sum->own = 0;
     sum->memory = 0;
-    if (sum->user <= 0) return 71;
+    if (sum->user <= 0) return SUPERVISOR;
     round_++;
     for (int i = 0; i < sum->user; i++) {
         const pid_t pid = pids[i];
@@ -312,7 +319,7 @@ static int count(pid_t root, const char *run, struct sum *sum) {
         if (known[pid].ours <= 0) continue;
         struct proc_taskinfo info;
         if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) != sizeof(info)) {
-            if (errno != ESRCH) return 71;
+            if (errno != ESRCH) return SUPERVISOR;
             continue;
         }
         sum->own++;
@@ -328,7 +335,7 @@ static int count(pid_t root, const char *run, struct sum *sum) {
 // we look is seen in the next round, so only two empty ones end this.
 static int clear(const char *run) {
     for (int empty = 0, rounds = 0; empty < 2; rounds++) {
-        if (rounds == 2000) return 71;
+        if (rounds == 2000) return SUPERVISOR;
         int alive = 0;
         for (int i = 0, n = processes(); i < n; i++) if (pids[i] > 0 && ours(pids[i], run) == 1) {
             alive = 1;
@@ -371,10 +378,10 @@ static void stop(int signal) { (void)signal; stopped = 1; }
 // Never rely on timers or descriptors controlled by the guest.
 static int supervise(pid_t pid, int most, int tool, const struct bounds *b, const char *ask, const char *run, int *gone) {
     int queue = kqueue();
-    if (queue < 0) return 71;
+    if (queue < 0) return SUPERVISOR;
     struct kevent ev;
     EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    if (kevent(queue, &ev, 1, NULL, 0, NULL) < 0 && errno != ESRCH) return 71;
+    if (kevent(queue, &ev, 1, NULL, 0, NULL) < 0 && errno != ESRCH) return SUPERVISOR;
     const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     // A second in which the guest used less than a hundredth of a processor, and no tool ran, is one that it waited. The
     // clock alone would also end a script that a loaded Mac keeps from running.
@@ -383,29 +390,29 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
     int crowded = 0;
     struct sum sum = {0};
     mach_timebase_info_data_t base;
-    if (mach_timebase_info(&base)) return 71;
+    if (mach_timebase_info(&base)) return SUPERVISOR;
     for (;;) {
         int status, failed = count(pid, run, &sum);
         if (failed) return failed;
         if ((tool || ask) && sum.user + NEAR >= most) crowded = 1;
-        if (sum.own > (int)b->processes) return 76;
-        if (sum.memory > b->memory_bytes) return 74;
+        if (sum.own > (int)b->processes) return PROCESSES;
+        if (sum.memory > b->memory_bytes) return MEMORY;
         // It has all that it waited for, so only a machine with more to give lets it go on.
-        if (sum.memory > b->awaited_bytes && !ready_bytes(b->spare_bytes)) return 75;
-        if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu_s) return 78;
+        if (sum.memory > b->awaited_bytes && !ready_bytes(b->spare_bytes)) return BUSY;
+        if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu_s) return PROCESSOR;
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
-        if (result == pid && crowded) return 75;
+        if (result == pid && crowded) return BUSY;
         // A program that crashed said nothing of it.
-        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return 78;
-        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ) return 79;
+        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return PROCESSOR;
+        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ) return FILE_SIZE;
         // A tool that a signal ended said nothing about its input.
-        if (result == pid && tool && !WIFEXITED(status)) return 77;
+        if (result == pid && tool && !WIFEXITED(status)) return TOOL_KILLED;
         // The system does this when memory runs out.
-        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) return 75;
+        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) return BUSY;
         if (result == pid && WIFSIGNALED(status)) fprintf(stderr, "\nended by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
-        if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
-        if (result < 0 || stopped || getppid() == 1) return 71;
+        if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? DONE : FAILED;
+        if (result < 0 || stopped || getppid() == 1) return SUPERVISOR;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (ask && asking(ask)) tools = 1;
         if (now - second >= 1000000000) {
@@ -415,23 +422,23 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
             used = cpu;
             tools = 0;
         }
-        if (idle > b->wall_s * 1000000000 || now - start > b->all_s * 1000000000) return 73;
+        if (idle > b->wall_s * 1000000000 || now - start > b->all_s * 1000000000) return CLOCK;
         struct timespec tick = {0, 2000000};
-        if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return 71;
+        if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return SUPERVISOR;
     }
 }
 
 int main(int argc, char **argv) {
-    struct bounds limits;
-    if (argc < 5 || !bounded(argv[1], &limits)) return 64;
+    struct bounds bounds;
+    if (argc < 5 || !bounded(argv[1], &bounds)) return ARGUMENTS;
     const int confined = argv[0][0] == '@';
     char *path = argv[0], **all = argv;
     argv++;
     argc--;
-    if (confined) return guest(argc, argv, &limits);
+    if (confined) return guest(argc, argv, &bounds);
     const int tool = is_tool(argc, argv);
-    for (int waits = 0; ready_bytes(limits.spare_bytes) < limits.awaited_bytes; waits++) {
-        if (waits == 600) return 75;
+    for (int waits = 0; ready_bytes(bounds.spare_bytes) < bounds.awaited_bytes; waits++) {
+        if (waits == 600) return BUSY;
         usleep(100000);
     }
     const char *input = "/dev/null";
@@ -439,23 +446,23 @@ int main(int argc, char **argv) {
     if (tool) {
         int first = 7;
         if (first < argc && !strcmp(argv[first], "+stdin")) {
-            if (first + 1 >= argc || !inside_store(argv[5], argv[first + 1])) return 64;
+            if (first + 1 >= argc || !inside_store(argv[5], argv[first + 1])) return ARGUMENTS;
             input = argv[first + 1];
             input_flags = O_RDONLY | O_NOFOLLOW;
             first += 2;
         }
-        if (first < argc && argv[first][0] == '+') return 64;
+        if (first < argc && argv[first][0] == '+') return ARGUMENTS;
     }
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) ||
         posix_spawnattr_setpgroup(&attr, 0) ||
-        posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP)) return 71;
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP)) return SUPERVISOR;
     posix_spawn_file_actions_t files;
     if (posix_spawn_file_actions_init(&files) ||
         // Zig cannot become clang with this descriptor closed, and the first file that a guest opens would take it.
         posix_spawn_file_actions_addopen(&files, STDIN_FILENO, input, input_flags, 0) ||
         posix_spawn_file_actions_addinherit_np(&files, STDOUT_FILENO) ||
-        posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
+        posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return SUPERVISOR;
     all[0] = "@worker";
     char ask[4096];
     int asks = 0;
@@ -463,23 +470,23 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
     // None of these is ours.
     struct sum before = {0};
-    if (count(0, NULL, &before)) return 71;
+    if (count(0, NULL, &before)) return SUPERVISOR;
     const int used = before.user;
     struct rlimit nproc;
-    if (getrlimit(RLIMIT_NPROC, &nproc)) return 71;
+    if (getrlimit(RLIMIT_NPROC, &nproc)) return SUPERVISOR;
     // A script with tools shares the user's process count with its concurrent broker tool.
-    int limit_procs = used + (int)limits.processes + ROOM + (asks ? TOOL_ROOM : 0);
+    int limit_procs = used + (int)bounds.processes + ROOM + (asks ? TOOL_ROOM : 0);
     if (nproc.rlim_max != RLIM_INFINITY && nproc.rlim_max < (rlim_t)limit_procs) limit_procs = (int)nproc.rlim_max;
     char most[32], run[RUN_NAME + 4];
     snprintf(run, sizeof(run), "RUN=blaze.run.%d.%llu", getpid(), clock_gettime_nsec_np(CLOCK_REALTIME));
     snprintf(most, sizeof(most), "MOST=%d", limit_procs);
     char *clean[] = {most, run, NULL};
     // The guest has a group of its own, so whoever stops ours does not reach it.
-    for (int i = 0; i < 3; i++) if (signal((int[]){SIGTERM, SIGINT, SIGHUP}[i], stop) == SIG_ERR) return 71;
+    for (int i = 0; i < 3; i++) if (signal((int[]){SIGTERM, SIGINT, SIGHUP}[i], stop) == SIG_ERR) return SUPERVISOR;
     pid_t pid;
-    if (posix_spawn(&pid, path, &files, &attr, all, clean)) return 71;
+    if (posix_spawn(&pid, path, &files, &attr, all, clean)) return SUPERVISOR;
     int gone = 0;
-    int code = supervise(pid, limit_procs, tool, &limits, asks ? ask : NULL, run + 4, &gone);
+    int code = supervise(pid, limit_procs, tool, &bounds, asks ? ask : NULL, run + 4, &gone);
     // Once waited for, its id may be another process's.
     if (code && !gone) {
         kill(pid, SIGKILL);

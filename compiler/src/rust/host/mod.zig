@@ -12,7 +12,7 @@ const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
-pub const Limits = @import("bounds.zig").Limits;
+const Limits = @import("bounds.zig").Limits;
 const Status = @import("bounds.zig").Status;
 const cache = @import("cache.zig");
 const platform = @import("../../accel/platform.zig");
@@ -24,8 +24,6 @@ const process = std.process;
 const ArrayList = std.ArrayList;
 const assert = std.debug.assert;
 const heap = std.heap;
-const testing = std.testing;
-const time = std.time;
 
 pub const Output = struct {
     digest: [32]u8,
@@ -265,7 +263,8 @@ pub const Runner = struct {
         self.missing = &.{};
         var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
-        const bounds = limits.bounds(try platform.memoryBytes(self.io));
+        const all_bytes = try platform.memoryBytes(self.io);
+        const bounds = limits.bounds(all_bytes);
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
@@ -299,6 +298,7 @@ pub const Runner = struct {
                         .reads = try mergeReads(a, self.reads, self.exec_reads),
                         .env = env,
                         .probes = self.probes,
+                        .tool_bounds = Limits.tool.bounds(all_bytes),
                     });
                 },
             }
@@ -399,7 +399,7 @@ pub const Runner = struct {
 };
 
 test "rust.host confined program runs only itself and the shims" {
-    const t = testing;
+    const t = std.testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -530,7 +530,7 @@ pub const expansion = @import("expansion.zig");
 pub const batch = @import("batch.zig");
 
 test "rust.host command authority belongs to the script runtime only" {
-    const t = testing;
+    const t = std.testing;
     var runner: Runner = .{ .io = t.io, .worker = "", .program = .{ .script = null } };
     try t.expectEqual(Limits.program, runner.program.?.defaults());
     try t.expectError(error.ExpectedMacroRuntime, runner.expand(t.allocator, "", "", "", &.{}, ""));
@@ -544,7 +544,7 @@ test "rust.host command authority belongs to the script runtime only" {
 
 test "rust.host runner emits executable dependency grants only with tools and validates all paths" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const t = testing;
+    const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -580,7 +580,7 @@ test "rust.host runner emits executable dependency grants only with tools and va
 }
 
 test "rust.host confined home creates fresh cache directory, clears stale state, and cleans up" {
-    const t = testing;
+    const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -609,7 +609,7 @@ test "rust.host confined home creates fresh cache directory, clears stale state,
 
 test "rust.host confined script sees writable per-run HOME and XDG_CACHE_HOME without polluting OUT_DIR" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
-    const t = testing;
+    const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

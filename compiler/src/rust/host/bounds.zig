@@ -5,7 +5,7 @@ const mem = std.mem;
 const assert = std.debug.assert;
 const testing = std.testing;
 
-/// How a worker ends. `worker.c` has the same numbers.
+/// How a worker ends. `worker.c` has the same names and numbers.
 pub const Status = enum(u8) {
     done = 0,
     arguments = 64,
@@ -37,8 +37,8 @@ pub const Limits = struct {
     cpu_s: u64,
     /// Of one written file.
     file_bytes: u64 = 64 << 20,
-    /// In which neither the program nor a tool worked, and of the clock in all. They only end a run that waits for
-    /// ever: on a loaded Mac, a build with 30 s of work took more than 180.
+    /// Time in which neither the program nor a tool worked, and all time of the clock. They only end a run that waits
+    /// for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall_s: u64,
     all_s: u64,
     /// Resident. A run that holds less, but more than it waited for, is ended too once the machine has no more ready.
@@ -49,6 +49,8 @@ pub const Limits = struct {
     /// Process limits of a program, and of one with tools.
     pub const default_processes: u64 = 16;
     pub const builder_processes: u64 = 64;
+    /// The most that a worker takes as `processes`.
+    pub const processes_max: u64 = 1024;
     /// A run waits until the machine has as much memory ready as its limit, but for no more than this. Most tools
     /// take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first C++ program that a script
     /// links, because Zig then compiles its C++ library, in one process for each core. All of SQLite in one file
@@ -60,7 +62,7 @@ pub const Limits = struct {
     comptime {
         assert(default_processes > 0);
         assert(default_processes <= builder_processes);
-        assert(builder_processes <= Bounds.processes_max);
+        assert(builder_processes <= processes_max);
         assert(awaited_bytes_max > 0);
         assert(awaited_bytes_max <= tool.memory_bytes);
     }
@@ -84,18 +86,23 @@ pub const Limits = struct {
         .processes = 256,
     };
 
-    /// On a machine with this much memory.
+    /// On a machine with this much memory. A run waits for no more than half of it, or a small machine would never have
+    /// that beside the quarter that it keeps.
     pub fn bounds(l: Limits, all_bytes: u64) Bounds {
         return .{
             .limits = l,
-            .awaited_bytes = @min(l.memory_bytes, awaited_bytes_max),
+            .awaited_bytes = @min(l.memory_bytes, awaited_bytes_max, all_bytes / 2),
             .spare_bytes = @min(spare_bytes_max, all_bytes / 4),
         };
     }
+
+    /// For a check of the worker itself: it waits for its whole limit and keeps nothing for other programs.
+    pub fn alone(l: Limits) Bounds {
+        return .{ .limits = l, .awaited_bytes = l.memory_bytes, .spare_bytes = 0 };
+    }
 };
 
-/// The worker's first argument is these numbers in this order, the limits first. `bounded` in `worker.c` reads them
-/// too.
+/// The worker's first argument is these numbers, in the order of `names`. `bounded` in `worker.c` reads them too.
 pub const Bounds = struct {
     limits: Limits,
     /// What has to be ready before the run starts, beside what the machine keeps for other programs. A run that holds
@@ -103,39 +110,40 @@ pub const Bounds = struct {
     awaited_bytes: u64,
     spare_bytes: u64,
 
-    pub const processes_max: u64 = 1024;
+    const names = std.meta.fieldNames(Limits) ++ .{ "awaited_bytes", "spare_bytes" };
+
+    fn at(b: *Bounds, comptime name: []const u8) *u64 {
+        return if (@hasField(Limits, name)) &@field(b.limits, name) else &@field(b, name);
+    }
 
     pub fn valid(b: Bounds) bool {
         const l = b.limits;
-        return l.processes >= 1 and l.processes <= processes_max and b.awaited_bytes <= l.memory_bytes;
+        return l.processes >= 1 and l.processes <= Limits.processes_max and b.awaited_bytes <= l.memory_bytes;
     }
 
     pub fn text(b: Bounds, a: mem.Allocator) ![:0]const u8 {
         assert(b.valid());
-        const l = b.limits;
-        return fmt.allocPrintSentinel(a, "{d},{d},{d},{d},{d},{d},{d},{d}", .{
-            l.cpu_s,        l.file_bytes, l.wall_s,        l.all_s,
-            l.memory_bytes, l.processes,  b.awaited_bytes, b.spare_bytes,
-        }, 0);
+        var given = b;
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        inline for (names, 0..) |name, i| {
+            if (i != 0) try out.writer.writeByte(',');
+            try out.writer.print("{d}", .{given.at(name).*});
+        }
+        return out.toOwnedSliceSentinel(0);
     }
 
     /// Null for anything but eight numbers that `valid` accepts.
     pub fn parse(given: []const u8) ?Bounds {
         var b: Bounds = undefined;
         var parts = mem.splitScalar(u8, given, ',');
-        inline for (comptime std.meta.fieldNames(Limits)) |name| {
-            @field(b.limits, name) = number(&parts) orelse return null;
+        inline for (names) |name| {
+            b.at(name).* = fmt.parseInt(u64, parts.next() orelse return null, 10) catch return null;
         }
-        b.awaited_bytes = number(&parts) orelse return null;
-        b.spare_bytes = number(&parts) orelse return null;
         return if (parts.next() == null and b.valid()) b else null;
     }
 
-    fn number(parts: *mem.SplitIterator(u8, .scalar)) ?u64 {
-        return fmt.parseInt(u64, parts.next() orelse return null, 10) catch null;
-    }
-
-    /// The one that ended a run, with its size. Null when none did.
+    /// The limit that ended a run, with its size, or that the machine had no room. Null when neither did.
     pub fn met(b: Bounds, a: mem.Allocator, term: std.process.Child.Term) !?[]const u8 {
         const l = b.limits;
         return switch (Status.of(term) orelse return null) {
@@ -176,10 +184,12 @@ test "rust.host.bounds a machine with little memory keeps less of it for other p
         .{ .limits = .tool, .all_bytes = 16 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 4 * gb },
         .{ .limits = .tool, .all_bytes = 8 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 2 * gb },
         .{ .limits = .tool, .all_bytes = 4 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 1 * gb },
+        .{ .limits = .tool, .all_bytes = 2 * gb, .awaited_bytes = 1 * gb, .spare_bytes = gb / 2 },
         .{ .limits = .program, .all_bytes = 4 * gb, .awaited_bytes = 1 * gb, .spare_bytes = 1 * gb },
     }) |case| {
         const bounds = case.limits.bounds(case.all_bytes);
         try testing.expect(bounds.valid());
+        try testing.expect(bounds.awaited_bytes + bounds.spare_bytes < case.all_bytes);
         try testing.expectEqual(case.awaited_bytes, bounds.awaited_bytes);
         try testing.expectEqual(case.spare_bytes, bounds.spare_bytes);
     }
@@ -201,15 +211,24 @@ test "rust.host.bounds a worker reads what the driver wrote" {
     }) |bad| try testing.expectEqual(null, Bounds.parse(bad));
 }
 
-test "rust.host.bounds worker.c reads each number in the same order" {
-    var rest: []const u8 = @embedFile("worker.c");
-    rest = rest[mem.find(u8, rest, "static int bounded(").?..];
-    inline for (comptime std.meta.fieldNames(Limits) ++ .{ "awaited_bytes", "spare_bytes" }) |name| {
+test "rust.host.bounds worker.c has the same numbers, and reads the bounds in the same order" {
+    const all: []const u8 = @embedFile("worker.c");
+    var rest = all[mem.find(u8, all, "static int bounded(") orelse return error.TestUnexpectedResult ..];
+    inline for (Bounds.names) |name| {
         const reads = "&b->" ++ name ++ ",";
-        const at = mem.find(u8, rest, "&b->").?;
+        const at = mem.find(u8, rest, "&b->") orelse return error.TestUnexpectedResult;
         try testing.expect(mem.startsWith(u8, rest[at..], reads));
         rest = rest[at + reads.len ..];
     }
+    inline for (comptime std.enums.values(Status)) |status| {
+        var upper: [32]u8 = undefined;
+        const name = std.ascii.upperString(&upper, @tagName(status));
+        var line: [48]u8 = undefined;
+        const says = try fmt.bufPrint(&line, " {s} = {d},", .{ name, @backingInt(status) });
+        errdefer std.debug.print("{s}\n", .{says});
+        try testing.expectEqual(1, mem.count(u8, all, says));
+    }
+    try testing.expectEqual(1, mem.count(u8, all, fmt.comptimePrint("MAX_PROCESSES = {d} ", .{Limits.processes_max})));
 }
 
 test "rust.host.bounds a run that met one is told which" {

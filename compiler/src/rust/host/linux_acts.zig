@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const worker = @import("linux_worker.zig");
-const Bounds = @import("bounds.zig").Bounds;
+const Limits = @import("bounds.zig").Limits;
 const Status = @import("bounds.zig").Status;
 const mode_at = @import("linux_answers.zig").mode_at;
 const S = []const u8;
@@ -565,11 +565,14 @@ fn attempt(
 }
 
 /// A script that waits for its whole limit and keeps nothing for others.
-const script_bounds: Bounds = .{
-    .limits = .{ .cpu_s = 2, .file_bytes = 4 << 20, .wall_s = 3, .all_s = 60, .memory_bytes = 64 << 20 },
-    .awaited_bytes = 64 << 20,
-    .spare_bytes = 0,
+const script_limits: Limits = .{
+    .cpu_s = 2,
+    .file_bytes = 4 << 20,
+    .wall_s = 3,
+    .all_s = 60,
+    .memory_bytes = 64 << 20,
 };
+const script_bounds = script_limits.alone();
 
 /// How a run ends that passes a limit, or what it waited for.
 const Ends = struct {
@@ -1622,12 +1625,11 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     // Pick a real unrelated system file not granted by `target`'s transitive closure.
     const placeholder = try fmt.allocPrintSentinel(a, "{s}/work/placeholder", .{top}, 0);
     try writeDynamicProbeElf(a, temp.dir, t.io, "work/placeholder", loader, target.name, secret, secret);
-    var bounds = script_bounds;
-    bounds.limits.cpu_s = 5;
-    bounds.limits.wall_s = 5;
-    bounds.limits.memory_bytes = 128 << 20;
-    bounds.awaited_bytes = bounds.limits.memory_bytes;
-    const bounds_text = try bounds.text(a);
+    var limits = script_limits;
+    limits.cpu_s = 5;
+    limits.wall_s = 5;
+    limits.memory_bytes = 128 << 20;
+    const bounds_text = try limits.alone().text(a);
     const probe_job = try worker.parse(a, &.{ "worker", bounds_text, placeholder, source, out, "+exec" });
     const unrelated: S = blk: {
         for ([_]S{

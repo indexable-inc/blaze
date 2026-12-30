@@ -30,8 +30,7 @@ const tools = [_]S{
     "ar",    "ranlib",     "x86_64-linux-gnu-gcc",
 };
 
-/// It keeps nothing for other programs, as this is a check.
-const bounds = @import("host_bounds").Limits.library.bounds(0);
+const bounds = @import("host_bounds").Limits.library.alone();
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (args.len != 0) return error.Usage;
@@ -321,12 +320,12 @@ const Fixture = struct {
 fn startup(d: *Dev, f: Fixture) !void {
     var samples: [21]i96 = undefined;
     var env: process.Environ.Map = .init(d.a);
-    const limits = try bounds.text(d.a);
+    const bounds_text = try bounds.text(d.a);
     for (&samples) |*sample| {
         const start = Io.Clock.awake.now(d.io);
         var child = try process.spawn(d.io, .{
             .argv = &.{
-                try f.at("worker"), limits,       try f.at("script.dylib"), try f.at(src),
+                try f.at("worker"), bounds_text,  try f.at("script.dylib"), try f.at(src),
                 try f.at("out"),    "CASE=ready",
             },
             .environ_map = &env,

@@ -12,8 +12,8 @@
 const std = @import("std");
 const host = @import("mod.zig");
 const native_tool = @import("native_tool.zig");
-const platform = @import("../../accel/platform.zig");
 const Bounds = @import("bounds.zig").Bounds;
+const Limits = @import("bounds.zig").Limits;
 const Status = @import("bounds.zig").Status;
 const cache = @import("cache.zig");
 const probes = @import("probes.zig");
@@ -70,6 +70,8 @@ pub const Options = struct {
     reads: []const S,
     env: []const Env,
     probes: ?probes.Records,
+    /// Of each tool that the program starts.
+    tool_bounds: Bounds,
     /// Maximum concurrent tool requests handled simultaneously. Null reads `NUM_JOBS` from `env`
     /// (clamped to `1..Broker.max_concurrent_limit`), defaulting to `Broker.max_concurrent_limit`.
     max_concurrent: ?u32 = null,
@@ -116,7 +118,6 @@ pub const Broker = struct {
     includes: ArrayList(S) = .empty,
     /// Holds state that outlives individual requests. Guarded by `lock` while workers run.
     kept: heap.ArenaAllocator,
-    tool_bounds: Bounds,
 
     pub const max_concurrent_limit: u32 = 8;
     const suffix = ".json";
@@ -145,7 +146,6 @@ pub const Broker = struct {
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
             .max_concurrent = max_concurrent,
-            .tool_bounds = host.Limits.tool.bounds(try platform.memoryBytes(io)),
             .kept = .init(heap.smp_allocator),
             .log = .init(heap.smp_allocator),
         };
@@ -547,7 +547,7 @@ pub const Broker = struct {
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
                 effective.program,
-                try b.tool_bounds.met(a, ran.term) orelse ran.stderr,
+                try b.o.tool_bounds.met(a, ran.term) orelse ran.stderr,
             });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source. Linux refuses a file
@@ -762,7 +762,7 @@ pub const Broker = struct {
         var args: ArrayList(S) = .empty;
         try args.appendSlice(
             a,
-            &.{ b.o.worker, try b.tool_bounds.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd },
+            &.{ b.o.worker, try b.o.tool_bounds.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd },
         );
         if (stdin_path) |path| try args.appendSlice(a, &.{ "+stdin", path });
         try args.append(a, lib);
@@ -1305,6 +1305,9 @@ pub const Broker = struct {
 
 const testing = std.testing;
 
+/// As a small machine has them, so that these tests also run where little is ready.
+const tool_bounds = Limits.tool.bounds(4 << 30);
+
 /// `tool` is the toolchain's directory: the pinned one, or the hostile fixture as `zig`.
 const Fixture = struct {
     arena: heap.ArenaAllocator,
@@ -1478,6 +1481,7 @@ test "rust.host only the C compiler reads the Apple SDK, and nothing beside it" 
     defer h.arena.deinit();
     const src = try join(a, &.{ f.root, "csrc" });
     var b = try Broker.init(a, testing.io, .{
+        .tool_bounds = tool_bounds,
         .worker = f.runner.worker,
         .tools = h.runner.program.?.script.?,
         .source = src,
@@ -1509,7 +1513,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     const io = testing.io;
     const dir = try f.out("wait");
     // It keeps nothing for other programs.
-    var worker = try f.waiting(dir, host.Limits.program.bounds(0));
+    var worker = try f.waiting(dir, Limits.program.alone());
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
         if (mem.endsWith(u8, text, "\n")) break try fmt.parseInt(posix.pid_t, text[0 .. text.len - 1], 10);
@@ -1525,9 +1529,7 @@ test "rust.host a script that holds more than it waited for ends once the machin
     try f.init("");
     defer f.arena.deinit();
     // It waits for nothing, so every byte is more, and the machine keeps all of its own.
-    var bounds = host.Limits.program.bounds(0);
-    bounds.awaited_bytes = 0;
-    bounds.spare_bytes = std.math.maxInt(u64);
+    const bounds: Bounds = .{ .limits = .program, .awaited_bytes = 0, .spare_bytes = std.math.maxInt(u64) };
     var worker = try f.waiting(try f.out("hold"), bounds);
     try testing.expectEqual(Status.busy, Status.of(try worker.wait(testing.io)));
 }
@@ -1610,16 +1612,16 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
 
     try testing.expectError(error.HostProcessesExceeded, f.child("swarm"));
     // Four processes, each below the limit that they exceed together.
-    var small = host.Limits.program;
+    var small = Limits.program;
     small.memory_bytes = 256 << 20;
     f.runner.limits = small;
     try testing.expectError(error.HostMemoryExceeded, f.child("grow"));
-    small = host.Limits.program;
+    small = Limits.program;
     small.cpu_s = 1;
     f.runner.limits = small;
     try testing.expectError(error.HostTimeExceeded, f.child("burn"));
     // Only the seconds that nothing works in count for this one.
-    small = host.Limits.program;
+    small = Limits.program;
     small.wall_s = 1;
     f.runner.limits = small;
     _ = try f.child("work");
@@ -1665,6 +1667,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
     const src = try join(a, &.{ f.root, "csrc" });
     const dir = try f.out("direct");
     var b = try Broker.init(a, testing.io, .{
+        .tool_bounds = tool_bounds,
         .worker = f.runner.worker,
         .tools = f.runner.program.?.script.?,
         .source = src,
@@ -1692,7 +1695,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         errdefer debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
         try testing.expectEqualStrings(try fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
-    b.tool_bounds.limits.processes = 16;
+    b.o.tool_bounds.limits.processes = 16;
     try testing.expectError(
         error.HostProcessesExceeded,
         host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term),
@@ -1881,6 +1884,7 @@ test "rust.host broker runs confined zig cc with stdin dash" {
     try tmp.dir.createDirPath(t.io, "out");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/local.h", .data = "#define LOCAL_VAL 77\n" });
     var b = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
         .source = src,
@@ -2061,6 +2065,7 @@ test "rust.host broker runs confined zig cc with --include on C and assembly and
     });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "secret.h", .data = "#define SECRET_VAL 99\n" });
     var b = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
         .source = src,
@@ -2166,6 +2171,7 @@ test "rust.host broker expands confined response files for cc, ar, and Apple SDK
     });
 
     var b = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
         .source = src,
@@ -2258,6 +2264,7 @@ test "rust.host broker expands confined response files for cc, ar, and Apple SDK
     // macOS host: `ar @conftest.lst` preserves refusal, `-Wl,--script=` link in rsp returns `ld: unknown options`,
     // and expanded source files trigger Apple SDK header discovery.
     var mac_broker = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
         .source = src,
@@ -2351,6 +2358,7 @@ test "rust.host broker rejects forbidden flags, escapes, and limits in response 
     });
 
     var b = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
         .source = src,
@@ -2528,6 +2536,7 @@ test "rust.host shim and broker handle response files with stdin" {
     try Dir.cwd().copyFile(shim_src, Dir.cwd(), cc_shim, t.io, .{});
 
     var b = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
         .source = src,
@@ -2696,6 +2705,7 @@ test "rust.host broker runs 8 concurrent cc requests with stdin, assembly, and /
 
     const seq_specs = try makeSpecs(a, out_seq);
     var seq_broker = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
         .source = src,
@@ -2722,6 +2732,7 @@ test "rust.host broker runs 8 concurrent cc requests with stdin, assembly, and /
 
     const par_specs = try makeSpecs(a, out_par);
     var par_broker = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
         .source = src,
@@ -2825,6 +2836,7 @@ test "rust.host broker propagates concurrent failure cleanly and orders metadata
     // `resolveMaxConcurrent` honors explicit override, clamps `NUM_JOBS` to `1..max_concurrent_limit`, and defaults to
     // max.
     try t.expectEqual(@as(u32, 4), Broker.resolveMaxConcurrent(.{
+        .tool_bounds = tool_bounds,
         .worker = "",
         .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
         .source = "",
@@ -2834,6 +2846,7 @@ test "rust.host broker propagates concurrent failure cleanly and orders metadata
         .env = &.{.{ .name = "NUM_JOBS", .value = "4" }},
     }));
     try t.expectEqual(Broker.max_concurrent_limit, Broker.resolveMaxConcurrent(.{
+        .tool_bounds = tool_bounds,
         .worker = "",
         .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
         .source = "",
@@ -2843,6 +2856,7 @@ test "rust.host broker propagates concurrent failure cleanly and orders metadata
         .env = &.{.{ .name = "NUM_JOBS", .value = "99" }},
     }));
     try t.expectEqual(@as(u32, 1), Broker.resolveMaxConcurrent(.{
+        .tool_bounds = tool_bounds,
         .worker = "",
         .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
         .source = "",
@@ -2852,6 +2866,7 @@ test "rust.host broker propagates concurrent failure cleanly and orders metadata
         .env = &.{.{ .name = "NUM_JOBS", .value = "0" }},
     }));
     try t.expectEqual(@as(u32, 3), Broker.resolveMaxConcurrent(.{
+        .tool_bounds = tool_bounds,
         .worker = "",
         .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
         .source = "",
@@ -2864,6 +2879,7 @@ test "rust.host broker propagates concurrent failure cleanly and orders metadata
 
     // Canonical ordering of `missing` regardless of request arrival order.
     var order_a = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
         .source = src,
@@ -2877,6 +2893,7 @@ test "rust.host broker propagates concurrent failure cleanly and orders metadata
     });
     defer order_a.deinit();
     var order_b = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
         .source = src,
@@ -2939,6 +2956,7 @@ test "rust.host broker propagates concurrent failure cleanly and orders metadata
 
     // Concurrent failure drains all in-flight tasks cleanly without hangs or use-after-free.
     var b = try Broker.init(a, t.io, .{
+        .tool_bounds = tool_bounds,
         .worker = tooling.worker,
         .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
         .source = src,

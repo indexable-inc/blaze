@@ -31,8 +31,8 @@ no key holds one: a run that met one is reported with its name and size and neve
 nor a tool works end one that sleeps for ever, so a loaded machine ends no run for being idle. The clock alone ends a
 run only after `Limits.all_s`.
 
-Before a run starts, its worker waits up to a minute for memory: for the limit of the run or
-`Limits.awaited_bytes_max`, whichever is less, beside the reserve for the person's own programs (`Limits.bounds`).
+Before a run starts, its worker waits up to a minute for memory: for the limit of the run, `Limits.awaited_bytes_max`
+or half of the machine, whichever is least, beside the reserve for the person's own programs (`Limits.bounds`).
 If that is not ready within the minute, the run is refused with `HostMachineBusy`. While it runs, the worker keeps
 measuring it. Past its limit it ends with `HostMemoryExceeded`. Past what it waited for, it ends with `HostMachineBusy`
 once nothing is ready beside the reserve. Tools that start together do not see what the others will take, so together
