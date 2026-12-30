@@ -32,13 +32,11 @@ pub const Line = struct {
             @backingInt(std.meta.activeTag(y.fault.cause)),
         );
         if (cause != .eq) return cause;
-        const reason = mem.order(u8, x.fault.reason, y.fault.reason);
-        if (reason != .eq) return reason;
-        // One macro call can name a label twice, once where nothing has it and once where the jump cannot reach it.
-        return switch (x.fault.cause) {
-            .names => |code| math.order(@backingInt(code), @backingInt(y.fault.cause.names)),
+        const code = switch (x.fault.cause) {
+            .names => |name| math.order(@backingInt(name), @backingInt(y.fault.cause.names)),
             else => .eq,
         };
+        return if (code != .eq) code else mem.order(u8, x.fault.reason, y.fault.reason);
     }
 
     /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
@@ -660,7 +658,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 .{fault.reason},
             ),
             .unresolved_label => return w.print("no label named `{s}` is in scope", .{fault.reason}),
-            .outer_label => return w.print("this jump cannot reach the label `{s}`", .{fault.reason}),
+            .outer_label => return w.print(
+                "the label `{s}` is outside the closure, constant or item that this jump is in",
+                .{fault.reason},
+            ),
             .unresolved_macro => return if (fault.right.len != 0)
                 w.writeAll(fault.right)
             else
@@ -1672,11 +1673,7 @@ test "project rows keep different errors for the same name at one macro call" {
     outer.codes = &.{767};
     try writeRows(rows.a, &out.writer, ".", "demo", .{ .faults = &.{ outer, missing, outer } }, &rows);
     try testing.expectEqual(2, rows.items.items.len);
-    for ([_]S{ "E0426", "E0767" }) |code| {
-        for (rows.items.items) |row| {
-            if (mem.eql(u8, code, row.code)) break;
-        } else return error.MissingDiagnostic;
-    }
+    for ([_]S{ "E0426", "E0767" }, rows.items.items) |code, row| try testing.expectEqualStrings(code, row.code);
 }
 
 const Example = struct {

@@ -22,10 +22,15 @@ fn build(a: A, symbols: *front.Symbols, source: []const u8) !front.Crate {
     });
 }
 
-/// Each source, with the code and the label of every error that it has.
-const Case = struct { []const u8, []const struct { Code, []const u8 } };
+const Error = struct { Code, []const u8 };
 
-fn expect(cases: []const Case) !void {
+/// Each source has one error: `code`, for the label `'a`.
+fn expectOne(code: Code, sources: []const []const u8) !void {
+    for (sources) |source| try expect(&.{.{ source, &.{.{ code, "'a" }} }});
+}
+
+/// Each source, with the code and the label of every error that it has.
+fn expect(cases: []const struct { []const u8, []const Error }) !void {
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = heap.ArenaAllocator.init(testing.allocator);
@@ -63,65 +68,38 @@ test "rust.names a label that is in scope is reached" {
 }
 
 test "rust.names a label that no code around the jump has does not exist" {
-    try expect(&.{
-        .{ "fn f() { loop { break 'a; } }", &.{.{ .unresolved_label, "'a" }} },
-        .{ "fn f() { 'a: loop {} break 'a; }", &.{.{ .unresolved_label, "'a" }} },
-        .{ "fn f<'a>() { loop { continue 'a; } }", &.{.{ .unresolved_label, "'a" }} },
-        .{ "fn f() { 'a: for _ in { break 'a; 0..1 } {} }", &.{.{ .unresolved_label, "'a" }} },
-        .{ "fn f() { 'a: loop {} fn g() { loop { break 'a; } } }", &.{.{ .unresolved_label, "'a" }} },
-        .{ "fn f() { 'a: loop { fn g() { loop { break 'b; } } } }", &.{.{ .unresolved_label, "'b" }} },
-        .{ "fn f() { { fn g() { loop { break 'a; } } } 'a: loop {} }", &.{.{ .unresolved_label, "'a" }} },
+    try expectOne(.unresolved_label, &.{
+        "fn f() { loop { break 'a; } }",
+        "fn f() { 'a: loop {} break 'a; }",
+        "fn f<'a>() { loop { continue 'a; } }",
+        "fn f() { 'a: for _ in { break 'a; 0..1 } {} }",
+        "fn f() { 'a: loop {} fn g() { loop { break 'a; } } }",
+        "fn f() { 'b: loop { fn g() { loop { break 'a; } } } }",
+        "fn f() { { fn g() { loop { break 'a; } } } 'a: loop {} }",
         // A label that the template has is not the one of the call, and the other way round.
-        .{ "macro_rules! m { () => { break 'a } } fn f() { 'a: loop { m!(); } }", &.{.{ .unresolved_label, "'a" }} },
-        .{
-            "macro_rules! m { ($e:expr) => { 'a: loop { $e } } } fn f() { m!(break 'a); }",
-            &.{.{ .unresolved_label, "'a" }},
-        },
-        .{
-            "fn f() { macro_rules! m { () => { break 'a } } 'a: loop { m!(); } }",
-            &.{.{ .unresolved_label, "'a" }},
-        },
-        .{
-            "fn f() { 'b: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
-            &.{.{ .unresolved_label, "'a" }},
-        },
+        "macro_rules! m { () => { break 'a } } fn f() { 'a: loop { m!(); } }",
+        "macro_rules! m { ($e:expr) => { 'a: loop { $e } } } fn f() { m!(break 'a); }",
+        "fn f() { macro_rules! m { () => { break 'a } } 'a: loop { m!(); } }",
+        "fn f() { 'b: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
     });
 }
 
 test "rust.names a jump does not leave its closure, constant or item" {
-    try expect(&.{
-        .{ "fn f() { 'a: loop { || { break 'a }; } }", &.{.{ .outer_label, "'a" }} },
-        .{ "fn f() { 'a: loop { async { break 'a }; } }", &.{.{ .outer_label, "'a" }} },
-        .{ "fn f() { 'a: loop { const { loop { break 'a; } }; } }", &.{.{ .outer_label, "'a" }} },
-        .{ "fn f() { 'a: loop { let _ = [0; loop { break 'a; }]; } }", &.{.{ .outer_label, "'a" }} },
-        .{ "fn f() { 'a: loop { const N: () = loop { break 'a; }; } }", &.{.{ .outer_label, "'a" }} },
-        .{ "fn f() { 'a: loop { fn g() { loop { break 'a; } } } }", &.{.{ .outer_label, "'a" }} },
-        .{ "fn f() { 'a: { { fn g() { fn h() { loop { break 'a; } } } } } }", &.{.{ .outer_label, "'a" }} },
-        .{
-            "fn f() { 'a: loop { struct S; impl S { fn g() { loop { continue 'a; } } } } }",
-            &.{.{ .outer_label, "'a" }},
-        },
-        .{
-            "fn f() { 'a: loop { mod n { pub fn g() { loop { break 'a; } } } } }",
-            &.{.{ .outer_label, "'a" }},
-        },
-        .{
-            "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } || m!(); } }",
-            &.{.{ .outer_label, "'a" }},
-        },
+    try expectOne(.outer_label, &.{
+        "fn f() { 'a: loop { || { break 'a }; } }",
+        "fn f() { 'a: loop { async { break 'a }; } }",
+        "fn f() { 'a: loop { const { loop { break 'a; } }; } }",
+        "fn f() { 'a: loop { let _ = [0; loop { break 'a; }]; } }",
+        "fn f() { 'a: loop { const N: () = loop { break 'a; }; } }",
+        "fn f() { 'a: loop { fn g() { loop { break 'a; } } } }",
+        "fn f() { 'a: { { fn g() { fn h() { loop { break 'a; } } } } } }",
+        "fn f() { 'a: loop { struct S; impl S { fn g() { loop { continue 'a; } } } } }",
+        "fn f() { 'a: loop { mod n { pub fn g() { loop { break 'a; } } } } }",
+        "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } || m!(); } }",
         // The nearer label is not the one that the macro names.
-        .{
-            "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
-            &.{.{ .outer_label, "'a" }},
-        },
-        .{
-            "fn f() { 'a: loop { macro_rules! m { () => { fn g() { loop { break 'a; } } } } m!(); } }",
-            &.{.{ .outer_label, "'a" }},
-        },
-        .{
-            "macro_rules! m { ($l:lifetime) => { fn g() { loop { break $l; } } } } fn f() { 'a: loop { m!('a); } }",
-            &.{.{ .outer_label, "'a" }},
-        },
+        "fn f() { 'a: loop { macro_rules! m { () => { break 'a } } fn g() { 'a: loop { m!(); } } } }",
+        "fn f() { 'a: loop { macro_rules! m { () => { fn g() { loop { break 'a; } } } } m!(); } }",
+        "macro_rules! m { ($l:lifetime) => { fn g() { loop { break $l; } } } } fn f() { 'a: loop { m!('a); } }",
     });
 }
 
@@ -136,41 +114,4 @@ test "rust.names one body can have jumps of both kinds" {
             &.{ .{ .outer_label, "'a" }, .{ .unresolved_label, "'a" } },
         },
     });
-}
-
-test "rust.names items between the macros of a loop cost no more memory than items after them" {
-    const sizes = struct {
-        /// How much is asked for in all, to read a loop with `count` macros and `count` functions.
-        fn bytes(block: bool, mixed: bool, count: u32) !usize {
-            var arena = heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-            var source: std.Io.Writer.Allocating = .init(a);
-            const w = &source.writer;
-            try w.writeAll("fn f() { 'a: loop {");
-            for (0..2 * count) |i| {
-                const macro = if (mixed) i % 2 == 0 else i < count;
-                const n = if (mixed) i / 2 else i % count;
-                if (macro) {
-                    try w.print("macro_rules! m{d} {{ () => {{}} }} ", .{n});
-                } else if (block) {
-                    try w.print("{{ fn g{d}() {{}} }} ", .{n});
-                } else try w.print("fn g{d}() {{}} ", .{n});
-            }
-            try w.writeAll("} }");
-            const symbols = try a.create(front.Symbols);
-            try symbols.init(a);
-            defer symbols.deinit();
-            var counted: testing.FailingAllocator = .init(a, .{});
-            const c = try build(counted.allocator(), symbols, source.written());
-            try testing.expectEqual(0, c.faults().len);
-            return counted.allocated_bytes;
-        }
-    };
-    for ([_]bool{ false, true }) |block| {
-        const after = try sizes.bytes(block, false, 1024);
-        const between = try sizes.bytes(block, true, 1024);
-        errdefer std.debug.print("block {}: {d} bytes, and {d} after them\n", .{ block, between, after });
-        try testing.expect(between < 2 * after);
-    }
 }

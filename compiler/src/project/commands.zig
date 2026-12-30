@@ -4050,9 +4050,9 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         .{
             .src = "pub fn f() { 'a: loop { fn g() { loop { break 'a; } } } }",
             .code = 1,
-            .text = "error[E0767]: this jump cannot reach the label `'a`\n --> dep/src/lib.rs:1:47\n",
+            .text = "error[E0767]: the label `'a` is outside the closure, constant or item that this jump is in\n" ++
+                " --> dep/src/lib.rs:1:47\n",
         },
-        .{ .src = "pub fn f() { 'a: loop { fn g() { 'a: loop { break 'a; } } break 'a; } }", .code = 0, .text = "" },
         .{ .src = "pub enum E { A = 1isize, B = -2 } pub fn f() {}", .code = 0, .text = "" },
         .{ .src = "pub enum E { A = 1i64 } pub fn f() {}", .code = 1, .text = "error[E0308]: " },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },

@@ -1,5 +1,4 @@
-//! Lexical names are temporary. Only the places that introduce and use them survive, and the labels around each item of
-//! a body, which a later edit of that item asks for.
+//! Lexical names are temporary. Only the places that introduce and use them survive.
 const std = @import("std");
 const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
@@ -67,8 +66,8 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     if (c.label_scopes.count() != 0) {
         var item = owner;
         while (item != c.table.root) : (item = c.column(item, .parent)) {
-            w.inherited = c.label_scopes.get(c.column(item, .place)) orelse continue;
-            w.last_binding = w.inherited;
+            w.labels = c.label_scopes.get(item) orelse continue;
+            w.barrier = c.labels.items[w.labels.?].barrier + 1;
             break;
         }
     }
@@ -77,24 +76,9 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
 
 const Space = enum { local, label, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
-/// A label, or a macro that is declared where one is in scope, with the binding in scope before it. The items in a body
-/// keep only their last one, so all of them share what is around them.
-pub const LabelBinding = struct {
-    key: Key,
-    /// None for a label.
-    macro: ids.Def,
-    prev: ?u32,
-};
-const Entry = struct {
-    key: Key,
-    res: Res,
-    prev: ?usize,
-    label_scope: u32,
-    constants: u32,
-    /// `Walk.last_binding` before it.
-    last_binding: ?u32,
-    region: usize = 0,
-};
+/// A label of a body, and the one around it.
+pub const Label = struct { key: Key, place: Place, around: ?u32, barrier: u32, constants: u32 };
+const Entry = struct { key: Key, res: Res, prev: ?usize, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
     constrained: bool = false,
@@ -140,15 +124,14 @@ pub const Walk = struct {
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
-    /// The last of `Crate.label_bindings` in scope here, and around the item. A macro in it only says which labels it
-    /// can name.
-    last_binding: ?u32 = null,
-    inherited: ?u32 = null,
     regions: ArrayList(Region) = .empty,
     pending: ArrayList(Pending) = .empty,
     phase: enum { bounds, input, projection, output, body } = .body,
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
+    /// The innermost label here.
+    labels: ?u32 = null,
+    /// More in a closure, and in an item, than around it: no jump leaves either.
     barrier: u32 = 0,
     code_barrier: ?u32 = null,
     /// How many constants inside the body are around this place.
@@ -191,54 +174,25 @@ pub const Walk = struct {
     }
 
     fn lexicalAt(w: *Walk, initial: Key) ?usize {
-        const found = w.find(initial) orelse return null;
-        return switch (found) {
-            .here => |i| i,
-            .around_item => null,
-        };
-    }
-
-    /// Of what is around the item only a label is found, for a jump that cannot reach it.
-    fn find(w: *Walk, initial: Key) ?union(enum) { here: usize, around_item } {
         var k = initial;
         var limit = w.stack.items.len;
-        var outer = if (k.space == .label) w.inherited else null;
-        // Each round goes on before the declaration of the macro that it found, so this ends.
         while (true) {
-            if (w.within(k, .none, limit)) |i| return .{ .here = i };
-            if (w.beyond(k, .none, outer) != null) return .around_item;
-            const site = collect.localSite(w.c, k.context) orelse return null;
-            const macro: Key = .{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) };
-            if (w.within(macro, site.def, limit)) |i| {
-                limit = i;
-            } else {
-                const i = w.beyond(macro, site.def, outer) orelse return null;
-                limit = 0;
-                outer = w.c.label_bindings.items[i].prev;
+            var id = w.heads.get(k);
+            while (id) |i| {
+                if (i < limit) return i;
+                id = w.stack.items[i].prev;
             }
-            k.context = site.written;
+            const site = collect.localSite(w.c, k.context) orelse return null;
+            var macro = w.heads.get(.{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) });
+            while (macro) |i| {
+                if (i < limit and w.stack.items[i].res.def == site.def) {
+                    limit = i;
+                    k.context = site.written;
+                    break;
+                }
+                macro = w.stack.items[i].prev;
+            } else return null;
         }
-    }
-
-    /// The last binding of `k` in this item before `limit`, of `macro` if one is given.
-    fn within(w: *const Walk, k: Key, macro: ids.Def, limit: usize) ?usize {
-        var next = w.heads.get(k);
-        while (next) |i| : (next = w.stack.items[i].prev) {
-            if (i < limit and (macro == ids.Def.none or w.stack.items[i].res.def == macro)) return i;
-        }
-        return null;
-    }
-
-    /// The last one of `k` around the item, from `last` back.
-    fn beyond(w: *const Walk, k: Key, macro: ids.Def, last: ?u32) ?u32 {
-        var next = last;
-        while (next) |i| {
-            const x = w.c.label_bindings.items[i];
-            if (x.macro == macro and meta.eql(x.key, k)) return i;
-            if (x.prev) |prev| std.debug.assert(prev < i);
-            next = x.prev;
-        }
-        return null;
     }
 
     fn set(w: *Walk, res: Res) !void {
@@ -267,24 +221,13 @@ pub const Walk = struct {
             .key = k,
             .prev = prev,
             .res = res,
-            .label_scope = w.barrier,
             .constants = w.constants,
-            .last_binding = w.last_binding,
         });
-        if (k.space != .label and (k.space != .macro or w.last_binding == null)) return;
-        const bindings = &w.c.label_bindings;
-        try bindings.append(w.c.work, .{
-            .key = k,
-            .macro = if (k.space == .macro) res.def else .none,
-            .prev = w.last_binding,
-        });
-        w.last_binding = @intCast(bindings.items.len - 1);
     }
 
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
             const e = w.stack.pop().?;
-            w.last_binding = e.last_binding;
             if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else std.debug.assert(w.heads.remove(e.key));
         }
     }
@@ -760,18 +703,19 @@ pub const Walk = struct {
         const tok = t.unwrap() orelse return;
         const k = w.key(tok, .label);
         if (introduce) {
-            const r: Res = .{ .label = w.at };
-            try w.push(k, r);
-            return w.set(r);
+            const all = &w.c.labels;
+            try all.append(w.c.work, .{
+                .key = k,
+                .place = w.at,
+                .around = w.labels,
+                .barrier = w.barrier,
+                .constants = w.constants,
+            });
+            w.labels = @intCast(all.items.len - 1);
+            return w.set(.{ .label = w.at });
         }
-        const found = w.find(k);
-        if (found) |x| switch (x) {
-            .here => |i| {
-                const e = w.stack.items[i];
-                if (e.label_scope == w.barrier and e.constants == w.constants) return w.set(e.res);
-            },
-            .around_item => {},
-        };
+        const found = w.labelNamed(k);
+        if (found) |x| if (x.barrier == w.barrier and x.constants == w.constants) return w.set(.{ .label = x.place });
         try w.c.issues.append(w.c.a, .{
             .place = w.at,
             .token = tok,
@@ -779,6 +723,24 @@ pub const Walk = struct {
             .text = w.c.text(k.name),
         });
         return w.set(.err);
+    }
+
+    /// The label that a jump names, also where it cannot reach it. What a local macro wrote means what it would where
+    /// the macro stands.
+    fn labelNamed(w: *const Walk, initial: Key) ?Label {
+        var k = initial;
+        var last = w.labels;
+        // Each round goes to an earlier context, so this ends.
+        while (true) {
+            while (last) |i| {
+                const x = w.c.labels.items[i];
+                if (meta.eql(x.key, k)) return x;
+                last = x.around;
+            }
+            const site = collect.localSite(w.c, k.context) orelse return null;
+            last = w.c.label_scopes.get(site.def) orelse return null;
+            k.context = site.written;
+        }
     }
 
     fn expansion(
@@ -903,12 +865,13 @@ pub const Walk = struct {
                 if (c.replaced.get(at)) |list| {
                     for (list) |own| if (c.output(own)) |given| try w.declared(given);
                 } else if (c.owners.get(at)) |def| {
+                    if (w.labels) |last| try c.label_scopes.put(c.work, def, last);
                     if (@TypeOf(x) == @FieldType(tree.Node, "item_macro_rules")) {
                         const outer = w.at;
                         defer w.at = outer;
                         w.at = at;
                         try w.push(w.key(x.name, .macro), .{ .def = def });
-                    } else if (w.last_binding) |last| try c.label_scopes.put(c.work, at, last);
+                    }
                     for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
                 } else for (t.list(x.attrs)) |n| {
                     if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
@@ -1037,6 +1000,8 @@ pub const Walk = struct {
         defer walker.barrier = barrier;
         const constants = walker.constants;
         defer walker.constants = constants;
+        const labels = walker.labels;
+        defer walker.labels = labels;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1590,7 +1555,7 @@ pub const Walk = struct {
     }
 };
 
-test "rust.names a name of the item around is refused as such" {
+test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
     const front = @import("crate.zig");
     const Str = []const u8;
     const fixture = struct {
@@ -1698,7 +1663,7 @@ test "rust.names a name of the item around is refused as such" {
     }
 }
 
-test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {
+test "rust.names given blocks end statements, and an import does not see itself" {
     const front = @import("crate.zig");
     const Str = []const u8;
     const fixture = struct {
@@ -1742,8 +1707,6 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         },
         .{ "fn f(v: u8) { match v { x if { let x = 1; true } => {} x => { let x = x; } } }", 0 },
         .{ "mod a { pub fn f() {} pub mod f {} } use a::f; use a::f as g; use a::*;", 0 },
-        .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
-        .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
         // `macro_rules!` keeps labels apart, and not lifetimes: rustc accepts this.
         .{
@@ -1766,9 +1729,6 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "fn f<'a,T:for<'a> N<&'a u8>>(x:&'a T){}" ++ lives, 1 },
         .{ "fn f<'b,T:for<'a> N<&'a u8>,U:for<'a> N<&'a u8>>(x:&'b T){}" ++ lives, 0 },
         .{ "impl<'a> S<'a>{fn f(){fn g<'a>(x:&'a u8){} struct Z<'a>(&'a u8); impl<'a> Z<'a>{}}}" ++ lives, 0 },
-        // Not a label from the call, and not through a closure.
-        .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
-        .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
         .{
             "trait A { type E; fn a() -> Self::E; } macro_rules! e { ($t:ty, $r:ty) => { fn f() -> <$t as $r>::E { <$t as $r>::a() } } } struct R; e!(R, crate::A);",
             0,

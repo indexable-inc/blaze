@@ -253,9 +253,9 @@ pub const Crate = struct {
     ends: Map(Def, Snapshot) = .empty,
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
-    /// The last of `label_bindings` in scope at each item in a body.
-    label_scopes: Map(Place, u32) = .empty,
-    label_bindings: List(late.LabelBinding) = .empty,
+    /// The innermost of `labels` around each item and `macro_rules!` that a body declares.
+    label_scopes: Map(Def, u32) = .empty,
+    labels: List(late.Label) = .empty,
     history: Map(Key, List(Change)) = .empty,
     contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
@@ -1295,14 +1295,14 @@ pub const Crate = struct {
             c.sites = .fromOwnedSlice(try c.a.dupe(Snapshot, c.sites.items));
             c.frames = .fromOwnedSlice(try c.a.dupe(Frame, c.frames.items));
             c.label_scopes = try c.label_scopes.clone(c.a);
-            c.label_bindings = .fromOwnedSlice(try c.a.dupe(late.LabelBinding, c.label_bindings.items));
+            c.labels = .fromOwnedSlice(try c.a.dupe(late.Label, c.labels.items));
             c.history = try c.history.clone(c.a);
             var changes = c.history.valueIterator();
             while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
         } else {
             c.sites = .empty;
             c.label_scopes = .empty;
-            c.label_bindings = .empty;
+            c.labels = .empty;
             c.frames = .empty;
             c.history = .empty;
         }
