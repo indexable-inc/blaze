@@ -421,10 +421,8 @@ const Walk = struct {
         if (x.semi == .no) {
             for (t.list(x.attrs)) |n| {
                 if (t.tag(n) != .attr) continue;
-                const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
-                if (!mem.eql(u8, w.word(t.token(path[path.len - 1])), cfg_word)) {
-                    return w.unknown("attribute of an expression");
-                }
+                if (t.attributeWord(n)) |name| if (mem.eql(u8, w.word(name), cfg_word)) continue;
+                return w.unknown("attribute of an expression");
             }
         }
     }
