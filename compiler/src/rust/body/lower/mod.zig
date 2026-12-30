@@ -1017,7 +1017,8 @@ fn Builder(comptime Names: type) type {
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const f = tr.as(.pat_field, n);
-                        // As in rustc, the attributes of a field set no level for the literals in it.
+                        // As in rustc, the attributes of a field set no level for the literals in it. A const argument
+                        // in it hears them, from the walk in `names/late.zig`.
                         const v = try b.pat(f.pat, context);
                         b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = v };
                     }

@@ -242,6 +242,8 @@ test "rust.mono the lint for a number in a type is heard as rustc hears it" {
         "fn f() { #[allow(overflowing_literals)] <K<256>>::same(); }",
         "fn f() { #[allow(overflowing_literals)] <K<{ 256 }>>::same(); }",
         "fn f() { match 1u8 { #[allow(overflowing_literals)] 1 => <K<256>>::same(), _ => () } }",
+        // A literal in such a field hears nothing: `tests/body/integers.zig`.
+        "struct S { x: K<0>, y: u8 } fn f(s: S) { match s { S { #[allow(overflowing_literals)] x: K::<256> {}, y: _ } => {} } }",
         "fn f() { #[allow(overflowing_literals)] { static W: u8 = 256; fn g() { <K<256>>::same() } } }",
         "macro_rules! t { () => { <K<256>>::same() } } fn f() { #[allow(overflowing_literals)] { t!(); } }",
         "fn g(#[allow(overflowing_literals)] K::<256> {}: &K<0>) {}",
