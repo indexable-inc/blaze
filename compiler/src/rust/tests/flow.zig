@@ -2029,6 +2029,18 @@ test "rust.flow a wrapper that coerces as its reference does shortens the object
     });
 }
 
+// Every row was run through rustc.
+test "rust.flow a reborrow shortens the bound of an object as a move does" {
+    const n = " trait Tr{} struct H<T:?S>(*mut T); fn go(x:&mut dyn Tr){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(a:&mut dyn Tr,b:&mut dyn Tr,c:bool) {go(if c{b}else{a}); go(a)}" ++ n, 0 },
+        .{ "fn f(a:&mut dyn Tr,b:&mut dyn Tr,c:bool) {let r:&mut dyn Tr=if c{b}else{a}; go(a); go(r)}" ++ n, 499 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut (dyn Tr+'s))->&'s mut (dyn Tr+'a) {&mut *x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut &'s mut (dyn Tr+'a))->&'s mut &'s mut (dyn Tr+'s) {&mut *x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut H<dyn Tr+'a>)->&'s mut H<dyn Tr+'s> {&mut *x}" ++ n, 1 },
+    });
+}
+
 // Every row was run through rustc. A refused one is a lifetime error there too, but the last two, which are gaps.
 test "rust.flow the value of a const block has the lifetimes that its use needs" {
     const n =
