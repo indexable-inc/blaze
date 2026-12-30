@@ -1041,7 +1041,7 @@ pub const Walk = struct {
             },
             else => {},
         }
-        switch (node) {
+        const attrs: []const Place = switch (node) {
             inline .param,
             .param_self,
             .stmt_let,
@@ -1051,14 +1051,17 @@ pub const Walk = struct {
             .pat_field,
             .expr_struct_field,
             .block,
-            => |x| try walker.heed(try walker.enabled(walker.at, x.attrs) orelse return),
-            .expr_attrs => |x| {
-                const attrs = try walker.enabled(walker.at, x.attrs) orelse return;
-                try walker.heed(attrs);
-                if (t.tag(x.value) == .expr_closure) walker.attrs = attrs;
-            },
-            else => {},
+            .expr_attrs,
+            => |x| try walker.enabled(walker.at, x.attrs) orelse return,
+            else => &.{},
+        };
+        switch (node) {
+            // Those of a macro call set no level, and those of a parameter one for its pattern.
+            .param, .param_self, .stmt_macro => {},
+            inline .stmt_expr, .expr_attrs => |x| if (t.tag(x.value) != .expr_macro) try walker.heed(attrs),
+            else => try walker.heed(attrs),
         }
+        if (node == .expr_attrs and t.tag(node.expr_attrs.value) == .expr_closure) walker.attrs = attrs;
         switch (node) {
             .item_fn,
             .item_struct,
@@ -1184,7 +1187,10 @@ pub const Walk = struct {
                 try walker.visit(p.ty);
                 try walker.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
-                if (walker.pattern != null) try walker.visit(p.pat);
+                if (walker.pattern != null) {
+                    try walker.heed(attrs);
+                    try walker.visit(p.pat);
+                }
             },
             .param_self => |p| {
                 if (p.by_ref == .yes) try walker.lifetime(p.lifetime.unwrap());
