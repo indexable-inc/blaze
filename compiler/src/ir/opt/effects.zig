@@ -70,6 +70,18 @@ pub const Cache = struct {
         dirty: ?[]const bool,
         team: ?*work_pool.WorkPool,
     ) !ssa.CalleeFacts {
+        return c.refreshRestricted(module, dirty, null, team);
+    }
+
+    /// Like `refresh`, but when `restrict` is non-null, only scans and evaluates functions in `restrict`
+    /// (which must be downward-closed under calls, or have pre-seeded `c.facts` for external callees).
+    pub fn refreshRestricted(
+        c: *Cache,
+        module: *const ssa.Module,
+        dirty: ?[]const bool,
+        restrict: ?[]const bool,
+        team: ?*work_pool.WorkPool,
+    ) !ssa.CalleeFacts {
         const funcs = module.functions.items;
         const n = funcs.len;
         const ca = c.arena.allocator();
@@ -116,17 +128,29 @@ pub const Cache = struct {
         const is_dirty = try s.alloc(bool, n);
         var any_dirty = false;
         if (full) {
-            @memset(is_dirty, true);
-            any_dirty = true;
+            if (restrict) |r| {
+                for (0..n) |i| {
+                    const ok = i < r.len and r[i];
+                    is_dirty[i] = ok;
+                    if (ok) any_dirty = true;
+                }
+            } else {
+                @memset(is_dirty, true);
+                any_dirty = true;
+            }
         } else {
             const mask = dirty.?;
             for (0..n) |i| {
-                const d = (i >= old_n) or (i < mask.len and mask[i]);
+                const in_r = if (restrict) |r| (i < r.len and r[i]) else true;
+                const d = in_r and ((i >= old_n) or (i < mask.len and mask[i]));
                 is_dirty[i] = d;
                 if (d) any_dirty = true;
             }
         }
-        if (!any_dirty) return c.facts.items;
+        if (!any_dirty) {
+            c.initialized = true;
+            return c.facts.items;
+        }
 
         // Refresh deduplicated direct callee lists for dirty functions.
         var seen_mark = try s.alloc(u32, n);
@@ -185,13 +209,24 @@ pub const Cache = struct {
         const in_cand = try s.alloc(bool, n);
         var cand_list: ArrayListUnmanaged(u32) = .empty;
         if (full) {
-            @memset(in_cand, true);
-            try cand_list.ensureTotalCapacity(s, n);
-            for (0..n) |i| cand_list.appendAssumeCapacity(@intCast(i));
+            if (restrict) |r| {
+                @memset(in_cand, false);
+                for (0..n) |i| {
+                    if (i < r.len and r[i]) {
+                        in_cand[i] = true;
+                        try cand_list.append(s, @intCast(i));
+                    }
+                }
+            } else {
+                @memset(in_cand, true);
+                try cand_list.ensureTotalCapacity(s, n);
+                for (0..n) |i| cand_list.appendAssumeCapacity(@intCast(i));
+            }
         } else {
             @memset(in_cand, false);
             for (0..n) |i| {
                 if (!is_dirty[i] and !(residual_edge_changed and c.was_residual.items[i])) continue;
+                if (restrict) |r| if (i >= r.len or !r[i]) continue;
                 in_cand[i] = true;
                 try cand_list.append(s, @intCast(i));
             }
@@ -202,6 +237,7 @@ pub const Cache = struct {
                 const end = c.callers_offsets[u + 1];
                 for (c.callers_data[start..end]) |caller| {
                     if (in_cand[caller]) continue;
+                    if (restrict) |r| if (caller >= r.len or !r[caller]) continue;
                     in_cand[caller] = true;
                     try cand_list.append(s, caller);
                 }
