@@ -79,7 +79,8 @@ const Space = enum { local, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
 /// What holds at a place of a body, until the walk leaves what changed it.
 const Here = struct {
-    /// The closure, constant or `impl Trait` that a definition here belongs to.
+    /// What a definition made here belongs to: a closure, a constant, an `impl Trait`, a parameter, or the owner of the
+    /// walk, which null also means.
     enclosing: ?ids.Def = null,
     /// The index in `Crate.labels` of the innermost label.
     innermost: ?u32,
