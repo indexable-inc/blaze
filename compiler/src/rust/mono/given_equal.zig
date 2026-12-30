@@ -1,5 +1,6 @@
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 
 /// A failed comparison already left false in the return place.
 fn requireEqual(b: anytype, out: g.Place) !void {
@@ -54,7 +55,7 @@ pub fn emit(b: anytype, queue: anytype, key: ty.Ty) !void {
         if (targets) |start| b.targets.items[start + v].block = @fromBackingInt(@intCast(b.blocks.items.len));
         const arm: ?u32 = if (targets != null) @intCast(v) else null;
         if (variant.fields.len == 0) {
-            const yes = try ts.make(.{ .ct_int = .{ .ty = .bool, .w0 = 1, .w1 = 0, .w2 = 0, .w3 = 0 } });
+            const yes = try numbers.integerTerm(ts, .bool, 1);
             try b.statements.append(b.a, .{ .assign = .{
                 .place = out,
                 .value = .{ .use = .{ .constant = .{ .ty = .bool, .value = .{ .term = yes } } } },

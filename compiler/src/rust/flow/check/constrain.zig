@@ -3803,8 +3803,7 @@ pub fn Constraints(comptime Q: type) type {
                     if (variadic) try s.distinct(params[fixed]);
                     for (tys) |t| {
                         try s.implied(t.term(), 0);
-                        var inner = t.term();
-                        while (s.ts.tag(inner) == .ref) inner = s.ts.get(inner).ref.ty;
+                        const inner = s.ts.peeled(t.term());
                         if (s.ts.tag(inner) == .adt) {
                             const v = s.ts.get(inner).adt;
                             if (try @import("compat.zig").promises(s.ts, s.q, owner, v.def)) {

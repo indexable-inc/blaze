@@ -3,6 +3,7 @@
 //! goal that no bound proves for them must hold for every member.
 const std = @import("std");
 const ty = @import("ty.zig");
+const numbers = @import("numbers.zig");
 const fold = @import("fold.zig");
 const ids = @import("../ids.zig");
 const Origin = @import("../names/defs.zig").Origin;
@@ -33,9 +34,7 @@ pub const Unroll = struct {
 
     pub fn borrowedDomain(x: *const Unroll, ts: ty.Types, q: anytype, pointee: T) !T {
         if (!x.from_value) return domainOf(ts, q, pointee, true);
-        var base = pointee;
-        while (ts.tag(base) == .ref) base = ts.field(base, .ref, .ty);
-        return domainOf(ts, q, base, false);
+        return domainOf(ts, q, ts.peeled(pointee), false);
     }
 
     pub fn holds(x: *const Unroll, e: ids.Expr) bool {
@@ -263,7 +262,7 @@ pub fn fieldKey(ts: ty.Types, q: anytype, base: T, v: u32, i: u32) !T {
 }
 
 fn number(ts: ty.Types, n: u32) !T {
-    return ts.make(.{ .ct_int = .{ .ty = .prim(.u32), .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    return numbers.integerTerm(ts, .prim(.u32), n);
 }
 
 /// Whether code that names no field may read and write all of them.

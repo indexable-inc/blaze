@@ -37,7 +37,7 @@ pub const Domain = struct {
 pub const whole: Domain = .{ .span = .{ .lo = 0, .end = 1 } };
 
 /// `usize` and `isize` have one more cell at each open end: no bound a program writes is the last value.
-fn listable(ts: ty.Types, t: ty.Ty) ?Domain {
+fn primitiveDomain(ts: ty.Types, t: ty.Ty) ?Domain {
     if (t == ty.Term.unit) return whole;
     if (numbers.integer(ts, t)) |k| {
         const n = k.range();
@@ -59,8 +59,8 @@ fn listable(ts: ty.Types, t: ty.Ty) ?Domain {
     };
 }
 
-pub fn listed(ts: ty.Types, t: ty.Ty) bool {
-    return listable(ts, t) != null;
+pub fn listable(ts: ty.Types, t: ty.Ty) bool {
+    return primitiveDomain(ts, t) != null;
 }
 
 /// Values of the constants that patterns name. A constant counts as matching nothing until its value
@@ -77,9 +77,9 @@ pub const Constants = struct {
     fn evaluate(x: *Constants, a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !void {
         for (x.missing.items) |e| {
             if (x.values.contains(e)) continue;
-            const inner = peeled(ts, t.expr_ty[@backingInt(e)]);
+            const inner = ts.peeled(t.expr_ty[@backingInt(e)]);
             // No list of these covers the type.
-            if (ts.tag(inner) == .prim and listable(ts, inner) == null) continue;
+            if (ts.tag(inner) == .prim and primitiveDomain(ts, inner) == null) continue;
             const v = try value(ts, b, t, q, e) orelse return error.GapOpenConstantPattern;
             try x.values.put(a, e, v);
         }
@@ -228,24 +228,20 @@ pub const Matrix = struct {
 
     /// Null when the value is not one of the listed ones, or not yet known.
     fn endpoint(m: *Matrix, e: hir.Expr) A.Error!?i130 {
+        if (hir.integerBits(m.b.exprs, e)) |bits| return (m.domain.int orelse return null).wrap(bits);
         const n = m.b.exprs[@backingInt(e)];
-        const negative = n == .unary and n.unary.op == .neg;
-        const x = if (negative) m.b.exprs[@backingInt(n.unary.value)] else n;
+        const x = if (n == .unary and n.unary.op == .neg) m.b.exprs[@backingInt(n.unary.value)] else n;
         if (x != .lit) {
             if (m.constants.values.get(e)) |v| return position(m.ts, v);
             try m.constants.missing.append(m.a, e);
             return null;
         }
-        const v: i130 = switch (x.lit) {
-            .int => |l| l.value,
+        return switch (x.lit) {
             .bool => |l| @intFromBool(l),
             .char => |l| scalar(l),
             .byte => |l| l,
-            .float, .str, .byte_str, .c_str => return null,
+            .int, .float, .str, .byte_str, .c_str => null,
         };
-        const written = if (negative) -v else v;
-        if (x.lit != .int) return written;
-        return if (m.domain.int) |int| int.wrap(written) else written;
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {
@@ -357,7 +353,7 @@ pub fn analyze(
         .a = a,
         .ts = ts,
         .b = b,
-        .domain = listable(ts, scrutinee) orelse whole,
+        .domain = primitiveDomain(ts, scrutinee) orelse whole,
         .constants = &constants,
     };
     defer m.deinit();
@@ -409,7 +405,7 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
                 if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
                 if (b.exprs[@backingInt(e)] != .path or
                     textual(ts, t.pat_ty[i]) or
-                    (ts.tag(t.pat_ty[i]) == .prim and listable(ts, t.pat_ty[i]) != null))
+                    (ts.tag(t.pat_ty[i]) == .prim and primitiveDomain(ts, t.pat_ty[i]) != null))
                 {
                     continue;
                 }
@@ -461,17 +457,10 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
     return null;
 }
 
-/// The type behind any references.
-pub fn peeled(ts: ty.Types, value: ty.Ty) ty.Ty {
-    var t = value;
-    while (ts.tag(t) == .ref) t = ts.field(t, .ref, .ty);
-    return t;
-}
-
 pub fn domain(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Domain {
-    const t = peeled(ts, value);
+    const t = ts.peeled(value);
     const borrowed = t != value;
-    if (listable(ts, t)) |found| {
+    if (primitiveDomain(ts, t)) |found| {
         if (borrowed and found.span.end == 0) return whole;
         return found;
     }

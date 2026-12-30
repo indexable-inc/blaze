@@ -2,6 +2,7 @@
 const std = @import("std");
 const g = @import("graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 
 /// One step below a part, named the same way however a place writes it.
 pub const Key = extern struct {
@@ -43,7 +44,6 @@ pub fn part(ts: ty.Types, t: ty.Ty, sub: @FieldType(g.Projection, "subslice")) !
     if (sub.to > n) return error.InvalidSubslice;
     const end = if (sub.from_end) n - sub.to else sub.to;
     if (sub.from > end) return error.InvalidSubslice;
-    var len = ts.get(k.array.len).ct_int;
-    len.w0 = end - sub.from;
-    return ts.make(.{ .array = .{ .elem = k.array.elem, .len = try ts.make(.{ .ct_int = len }) } });
+    const len = try numbers.integerTerm(ts, .usize, end - sub.from);
+    return ts.make(.{ .array = .{ .elem = k.array.elem, .len = len } });
 }

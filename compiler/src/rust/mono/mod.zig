@@ -829,7 +829,7 @@ pub const Queue = struct {
                 .size => try info.size(q, active, dst, t),
                 .signed => {
                     if (dst.t != T.bool) return error.InvalidIntrinsic;
-                    try active.write(dst, @intFromBool(try info.signed(q.ts, t)));
+                    try active.write(dst, @intFromBool(info.signed(q.ts, t)));
                 },
                 .vtable => {
                     const target = try p.represented(active, args_[1]);

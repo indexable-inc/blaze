@@ -17,7 +17,7 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     if (generic and kind != .anon_const) return;
     const queue = mono.Queue.evaluator(q) catch return error.OutOfMemory;
     switch (kind) {
-        .enum_ => return discriminants.count(q, d, try q.adt(d), Evaluated{ .q = q, .queue = queue }),
+        .enum_ => return discriminants.checkValues(q, d, try q.adt(d), Evaluated{ .q = q, .queue = queue }),
         .anon_const => {
             if (!generic) {
                 _ = try answered(q, queue, d);

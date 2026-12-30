@@ -323,9 +323,12 @@ pub fn Cache(comptime Q: type) type {
         fn interval(self: *Self, t: ty.Ty, base: Layout) !Range {
             const p = self.types.get(t).pattern;
             const max = layout.mask(@intCast(base.size));
-            const signed = if (numbers.integer(self.types, p.ty)) |k| k.signed else false;
-            const lowest: u128 = if (signed) (max >> 1) + 1 else 0;
-            const highest: u128 = if (signed) max >> 1 else if (p.ty == ty.Ty.prim(.char)) 0x10ffff else max;
+            const all: numbers.Span = if (numbers.integer(self.types, p.ty)) |k|
+                k.range()
+            else
+                .{ .lo = 0, .end = if (p.ty == ty.Ty.prim(.char)) 0x110000 else @as(i130, max) + 1 };
+            const lowest = numbers.bitsFrom(all.lo) & max;
+            const highest = numbers.bitsFrom(all.end - 1) & max;
             const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start);
             if (p.end == ty.Term.no_args) return .{ .start = start, .end = highest };
             const end = try self.bits(p.end);

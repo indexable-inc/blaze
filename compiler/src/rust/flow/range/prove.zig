@@ -88,15 +88,10 @@ pub fn primRange(p: ty.Prim, word: u8) ?struct { lo: i130, hi: i130 } {
     return switch (p) {
         .bool => .{ .lo = 0, .hi = 1 },
         .char => .{ .lo = 0, .hi = 0x10ffff },
-        .u8, .u16, .u32, .u64, .u128, .usize => .{
-            .lo = 0,
-            .hi = (@as(i130, 1) << @intCast(layout.primitive(p, word).size * 8)) - 1,
+        else => {
+            const all = (numbers.ofPrim(p, word) orelse return null).range();
+            return .{ .lo = all.lo, .hi = all.end - 1 };
         },
-        .i8, .i16, .i32, .i64, .i128, .isize => blk: {
-            const top = @as(i130, 1) << @intCast(layout.primitive(p, word).size * 8 - 1);
-            break :blk .{ .lo = -top, .hi = top - 1 };
-        },
-        .str, .never, .f16, .f32, .f64, .f128 => null,
     };
 }
 

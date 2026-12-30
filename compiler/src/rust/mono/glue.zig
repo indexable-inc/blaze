@@ -4,6 +4,7 @@
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const types = @import("../types/mod.zig");
 const boxes = @import("../flow/drops/boxes.zig");
 const Origin = @import("../body/hir.zig").Origin;
@@ -303,7 +304,7 @@ const Glue = struct {
     }
 
     fn literal(s: *Glue, n: u32) !g.Operand {
-        const v = try s.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+        const v = try numbers.integerTerm(s.ts, .usize, n);
         return .{ .constant = .{ .ty = .usize, .value = .{ .term = v } } };
     }
 

@@ -628,13 +628,7 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
             return switch (m.random.uintLessThan(u8, 8)) {
                 0, 1 => .{ .constant = .{
                     .ty = .i32,
-                    .value = .{ .term = try m.ts.make(.{ .ct_int = .{
-                        .ty = .i32,
-                        .w0 = m.random.int(u32) >> m.random.int(u5),
-                        .w1 = 0,
-                        .w2 = 0,
-                        .w3 = 0,
-                    } }) },
+                    .value = .{ .term = try numbers.integerTerm(m.ts, .i32, m.random.int(u32) >> m.random.int(u5)) },
                 } },
                 2 => .{ .move = local(m.number()) },
                 else => .{ .copy = local(m.number()) },
