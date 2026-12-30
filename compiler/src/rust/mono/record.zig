@@ -140,7 +140,6 @@ pub const Code = struct {
 pub const Failure = struct {
     err: anyerror,
     said: mono.Product.Said,
-    member: S,
     fault: ?cache.Fault,
 };
 
@@ -637,7 +636,6 @@ pub const Lane = struct {
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
         _ = l.out.say(.{});
-        l.out.member = "";
         queue.outside = false;
         queue.opened = null;
         var made: ?struct { id: u32, function: ssa.Function } = null;
@@ -672,7 +670,6 @@ pub const Lane = struct {
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
                 .said = l.out.say(.{}),
-                .member = l.out.member,
                 .fault = q.behind(err),
             } } };
             const done = made.?;

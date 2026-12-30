@@ -204,7 +204,7 @@ pub const Checked = union(enum) {
     /// `typed.Fault` with its types as text, because they can name variables of the check.
     pub const Fault = struct {
         origin: hir.Origin,
-        /// `typed.Fault.body`, never none.
+        /// `typed.Fault.body`.
         body: Def,
         record_hint: Str = "",
         replacement: ids.Symbol = .empty,
@@ -544,11 +544,12 @@ fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
 fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
     for (out, faults) |*to, f| {
+        std.debug.assert(f.body != Def.none);
         const left = try leftText(q, ts, f);
         const right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b);
         to.* = .{
             .origin = f.origin,
-            .body = if (f.body == Def.none) d else f.body,
+            .body = f.body,
             .code = f.code,
             .left = left,
             .record_hint = try recordHint(q, ts, f, left, right),
@@ -580,8 +581,9 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
     const list = switch (found) {
         .errors => |list| list,
         .faults => |fs| {
-            const code = fs[0].code;
-            return q.inBody(d, code.state(), try Refusal.write(q.a, @tagName(code), try leftText(q, at.ts, fs[0])));
+            const f = fs[0];
+            const reason = try Refusal.write(q.a, @tagName(f.code), try leftText(q, at.ts, f));
+            return q.inBody(d, f.body, f.code.state(), reason);
         },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))
@@ -931,7 +933,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
-        .faults => |fs| q.inBody(owner, fs[0].code.state(), try fs[0].reason(q.a)),
+        .faults => |fs| q.inBody(owner, fs[0].body, fs[0].code.state(), try fs[0].reason(q.a)),
         .refused => |r| r.answer(q, owner),
     };
 }
@@ -1036,7 +1038,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
-        .faults => |fs| return q.inBody(owner, fs[0].code.state(), try fs[0].reason(q.a)),
+        .faults => |fs| return q.inBody(owner, fs[0].body, fs[0].code.state(), try fs[0].reason(q.a)),
         .refused => |r| return r.answer(q, owner),
     }
     return error.GapOpaqueDefinition;

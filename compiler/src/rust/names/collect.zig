@@ -3,6 +3,7 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const attrs = @import("attrs.zig");
+const known = @import("../symbols.zig").known;
 const tt = @import("tt.zig");
 const proc = @import("proc.zig");
 const reach = @import("../package/reach.zig");
@@ -584,11 +585,9 @@ const Walk = struct {
             if (c.proc(at)) |tokens| {
                 try walk.output(ctx, at, tokens);
                 if (c.provided.get(at).?.derive_helpers != null) continue;
-                const tr = c.ast(at.buffer);
-                if (tr.tag(at.node) == .attr) {
-                    const attr = tr.as(.attr, at.node);
-                    const s = c.view(at.buffer).word(@backingInt(tr.token(attr.path)));
-                    if (!mem.eql(u8, s, "derive") and !mem.eql(u8, s, "derive_const")) return;
+                if (c.ast(at.buffer).tag(at.node) == .attr) {
+                    const word = attrs.wordOf(c, at);
+                    if (word != known("derive") and word != known("derive_const")) return;
                 }
             }
         }

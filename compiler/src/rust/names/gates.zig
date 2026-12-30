@@ -191,12 +191,10 @@ const Walk = struct {
         if (!abis.has(name)) try w.unknown("abi");
     }
 
-    fn attribute(w: Walk, node: @FieldType(tree.Node, "attr")) !void {
+    fn attribute(w: Walk) !void {
         const t = w.c.ast(w.at.buffer);
-        const path = t.list(t.as(.path, node.path).segments);
         // A path names a tool or a macro, which resolution judges.
-        if (path.len != 1) return;
-        const token = t.token(path[0]);
+        const token = t.attributeWord(w.at.node) orelse return;
         const name = w.word(token);
         if (attributes.get(name)) |feature| return w.needs(token, feature);
         if (mem.startsWith(u8, name, "rustc_")) return w.needs(token, "rustc_attrs");
@@ -204,8 +202,9 @@ const Walk = struct {
         const v = w.c.view(w.at.buffer);
         for (arguments) |gate| {
             if (mem.eql(u8, name, gate[0])) {
-                const start = @backingInt(node.args.start);
-                const end = @backingInt(node.args.end);
+                const args = t.as(.attr, w.at.node).args;
+                const start = @backingInt(args.start);
+                const end = @backingInt(args.end);
                 // Of `doc = concat!(..)` nothing is an argument.
                 if (start == end or v.tokens.tags[start] != .l_paren) continue;
                 for (start + 1..end) |i| {
@@ -326,7 +325,7 @@ const Walk = struct {
         const token = t.token(w.at.node);
         if (syntax[@backingInt(t.tag(w.at.node))]) |feature| return w.needs(token, feature);
         switch (t.get(w.at.node)) {
-            .attr => |x| try w.attribute(x),
+            .attr => try w.attribute(),
             .item_trait => |x| {
                 if (x.impl_vis != .none) try w.needs(token, "impl_restriction");
                 if (x.flags.is_auto) try w.needs(token, "auto_traits");

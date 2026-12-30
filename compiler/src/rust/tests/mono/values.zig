@@ -179,6 +179,7 @@ test "rust.mono a constant of the wrong type in a type or an enum is told once" 
         "fn f() { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; }",
         "fn f() { let _c = || [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; }",
         "const A: usize = { let _x = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 };",
+        "fn f(_: K<{ const { let _v: u8 = \"1\"; } 1 }>) {}",
         "struct A { x: [u8; { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; 1 }] }",
     }) |source| try expectCodes(a, more, source, &.{308});
     // Each error of its own is told.

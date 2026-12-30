@@ -346,7 +346,6 @@ fn counted(q: *Database.Worker, d: Def) !void {
 pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable, counted };
 
 pub const hasBody = @import("names/bodies.zig").hasBody;
-const around = @import("names/bodies.zig").around;
 const encloses = @import("names/bodies.zig").encloses;
 
 /// A crate to check. It is not `whole` when a build script's output is missing for it, and `why` can say more.
@@ -634,14 +633,7 @@ const Lane = struct {
             },
             .typed => |fs| {
                 try l.in_body.append(l.keep, d);
-                // A constant that is checked with this body fails too, and so does each that stands around that one.
-                for (fs) |f| {
-                    var at = f.body;
-                    while (at != d) {
-                        try l.in_body.append(l.keep, at);
-                        at = around(&l.q, at) orelse break;
-                    }
-                }
+                for (fs) |f| if (f.body != d) try l.in_body.append(l.keep, f.body);
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
                     .fixes = if (f.code == .end_error)
