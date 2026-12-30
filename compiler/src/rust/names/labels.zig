@@ -36,7 +36,7 @@ pub const Labels = struct {
     }
 
     pub fn clone(l: *const Labels, a: A) !Labels {
-        return .{ .all = try l.all.clone(a), .blocks = try l.blocks.clone(a) };
+        return .{ .all = .fromOwnedSlice(try a.dupe(Label, l.all.items)), .blocks = try l.blocks.clone(a) };
     }
 };
 

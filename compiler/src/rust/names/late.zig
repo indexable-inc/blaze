@@ -717,10 +717,9 @@ pub const Walk = struct {
     fn jump(w: *Walk, t: tree.OptToken) !void {
         const tok = t.unwrap() orelse return;
         const name = w.c.symbol(w.at, tok);
-        const code: d.Code = if (labels.named(w, name, w.contextOf(tok))) |i| code: {
-            if (i >= w.here.reach) return w.set(.{ .label = w.c.labels.all.items[i].place });
-            break :code .outer_label;
-        } else .unresolved_label;
+        const found = labels.named(w, name, w.contextOf(tok));
+        if (found) |i| if (i >= w.here.reach) return w.set(.{ .label = w.c.labels.all.items[i].place });
+        const code: d.Code = if (found == null) .unresolved_label else .outer_label;
         try w.c.faultAt(w.at, tok, code, w.c.text(name));
         try w.set(.err);
     }

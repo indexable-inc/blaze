@@ -50,6 +50,10 @@ test "rust.names a label that is in scope is reached" {
     try expect(&.{
         .{ "fn f() { 'a: loop { loop { break 'a; } } }", &.{} },
         .{ "fn f() { 'a: { if true { break 'a; } } }", &.{} },
+        // The condition of a `while` is inside its label, as rustc has it.
+        .{ "fn f() { 'a: while { break 'a } {} }", &.{} },
+        .{ "fn f() { 'a: while true { loop { continue 'a; } } }", &.{} },
+        .{ "fn f() { 'a: for _ in 0..1 { loop { continue 'a; } } }", &.{} },
         .{ "fn f() { 'a: loop { 'a: loop { break 'a; } } }", &.{} },
         .{ "fn f() { 'a: loop { || { 'a: loop { break 'a; } }; break 'a; } }", &.{} },
         .{ "fn f() { 'a: loop { fn g() { 'a: loop { break 'a; } } break 'a; } }", &.{} },

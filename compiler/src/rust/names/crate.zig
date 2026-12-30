@@ -1301,8 +1301,8 @@ pub const Crate = struct {
             while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
         } else {
             c.sites = .empty;
-            c.labels = .{};
             c.frames = .empty;
+            c.labels = .{};
             c.history = .empty;
         }
         if (c.files.texts == .own) {
