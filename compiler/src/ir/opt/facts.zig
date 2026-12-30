@@ -1869,10 +1869,15 @@ pub fn opRange(f: *const F, id: Id) Range {
         .load8 => .upTo(0xff),
         .load16 => .upTo(0xffff),
         .load32 => .upTo(0xffffffff),
-        // Numbers that are made from 16 bytes.
+        // Numbers that are made from 16, 32, or 64 bytes.
         .v128, .vector => switch (ssa.VectorOp.decode(x.aux) orelse return .top) {
             .max, .min => .upTo(0xff),
-            .vmask_u8x16 => .upTo(0xffff),
+            .vmask_u8x16 => if (ssa.VectorOp.isWide512(x.aux))
+                .top
+            else if (ssa.VectorOp.isWide(x.aux))
+                .upTo(0xffff_ffff)
+            else
+                .upTo(0xffff),
             .vpopcnt128 => .upTo(128),
             else => .top,
         },
@@ -2995,4 +3000,43 @@ test "facts phi pair rejects swapped, diverging, wrapping, underflowing, and par
         st.block = head;
         try t.expect(!st.bounded(x, y, 0));
     }
+}
+
+test "facts.opRange respects 128-, 256-, and 512-bit vmask_u8x16 widths" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "wide_mask_ranges", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const v16 = try b.load128(.u8x16, p, 0);
+    const m16 = try b.v128(.vmask_u8x16, v16, NONE);
+    try b.ret(m16);
+    var f = try b.finish();
+    defer f.deinit(a);
+    const m16_id = f.insts.items(.lhs)[f.insts.len - 1];
+    try t.expectEqual(@as(u64, 0xffff), opRange(&f, m16_id).umax);
+
+    const slot = try f.insts.append(a, .{ .op = .stack_alloc, .ty = .ptr, .lhs = 64, .rhs = 16 });
+    _ = slot;
+    const arg_idx: u32 = @intCast(f.call_args.items.len);
+    try f.call_args.append(a, @intCast(f.insts.len - 1));
+    const m32: Id = @intCast(f.insts.len);
+    try f.insts.append(a, .{
+        .op = .vector,
+        .ty = .u64,
+        .lhs = arg_idx,
+        .rhs = 1,
+        .aux = ssa.VectorOp.vmask_u8x16.encodeWide(),
+    });
+    const m64: Id = @intCast(f.insts.len);
+    try f.insts.append(a, .{
+        .op = .vector,
+        .ty = .u64,
+        .lhs = arg_idx,
+        .rhs = 1,
+        .aux = ssa.VectorOp.vmask_u8x16.encodeWide512(),
+    });
+    try t.expectEqual(@as(u64, 0xffff_ffff), opRange(&f, m32).umax);
+    try t.expectEqual(math.maxInt(u64), opRange(&f, m64).umax);
 }
