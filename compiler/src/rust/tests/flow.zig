@@ -553,6 +553,10 @@ test "rust.flow a guard runs for each alternative, and a parameter takes any pat
             220803,
         },
         .{
+            "fn g(x:(i32,i32),k:&i32,l:i32)->i32{let c=||match x{(a,_)|(_,a) if {let _=l; a==*k}=>a,_=>7}; c()} fn f()->i32{g((1,2),&2,3)*10+g((1,1),&2,3)}",
+            27,
+        },
+        .{
             "fn p(ref mut x:i32,y@(a,_):(i32,i32),ref z:i32)->i32{*x=*x+1; *x*1000+y.1*100+a*10+*z} fn f()->i32{p(1,(3,4),5)}",
             2435,
         },
