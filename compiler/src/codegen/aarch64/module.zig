@@ -202,9 +202,10 @@ const CompileBatch = struct {
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 
-    /// What a callee loses is known now. Whether it is rare was known before.
+    /// What a callee loses is known now. Coldness and profile heat metadata were set upfront.
     fn learn(mask: *u32, result: *const FnCompiled) void {
-        mask.* = mask.* & frequency.rare | result.clobber_mask;
+        comptime std.debug.assert(FULL_CALLER_SAVED & frequency.meta_mask == 0);
+        mask.* = (mask.* & frequency.meta_mask) | result.clobber_mask;
     }
 
     fn callers(
@@ -392,8 +393,19 @@ fn emit(
         const results = try scratch.alloc(FnCompiled, count);
         const masks = if (ipra and !mode.isSfi()) try scratch.alloc(u32, count) else null;
         if (masks) |table| {
+            var any_profile = false;
+            for (module.functions.items) |*f| {
+                if (f.profile_count != 0) {
+                    any_profile = true;
+                    break;
+                }
+            }
             for (table, module.functions.items) |*mask, *f| {
-                mask.* = FULL_CALLER_SAVED | if (f.attrs.cold or f.attrs.noreturn_) frequency.rare else 0;
+                mask.* = FULL_CALLER_SAVED | frequency.encodeMaskMeta(
+                    any_profile,
+                    f.profile_count,
+                    f.attrs.cold or f.attrs.noreturn_,
+                );
             }
         }
         const lease = if (count >= 16) work_pool.acquireSharedPool() catch |err| switch (err) {
@@ -801,5 +813,71 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
         try t.expectEqualDeep(expected.unwind, actual.unwind);
         for (actual.unwind.entries, 0..) |entry, i| try t.expectEqual(i != 16, entry.at != null);
+    }
+}
+
+test "aarch64 IPRA preserves PGO metadata across learn and rekeys native-1 on callee heat shifts" {
+    const t = std.testing;
+    // Direct check that learn() preserves rare + profiled + heat bits and stays disjoint from ABI clobbers.
+    var mask: u32 = FULL_CALLER_SAVED | frequency.encodeMaskMeta(true, 4096, false);
+    const leaf_result: FnCompiled = .{ .clobber_mask = 0x3 };
+    CompileBatch.learn(&mask, &leaf_result);
+    try t.expectEqual(@as(u32, 0x3), mask & ~frequency.meta_mask);
+    try t.expectEqual(@as(?u6, frequency.encodeHeat(4096)), frequency.maskHeat(mask));
+    try t.expect(!frequency.marked(mask));
+
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    const Step = struct { hot: u64, zero: u64, want_hits: usize };
+    for ([_]Step{
+        .{ .hot = 4096, .zero = 0, .want_hits = 0 },
+        .{ .hot = 4096, .zero = 0, .want_hits = 3 },
+        .{ .hot = 0, .zero = 4096, .want_hits = 0 },
+        .{ .hot = 0, .zero = 4096, .want_hits = 3 },
+        // Same log2 bucket (4096 -> 4200): caller and unchanged callee 0 both hit.
+        .{ .hot = 0, .zero = 4200, .want_hits = 2 },
+    }) |step| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: Module = .{};
+        for ([_]u64{ step.hot, step.zero }, 0..) |cnt, k| {
+            var lb = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+            defer lb.deinit();
+            lb.switchToBlock(try lb.createBlock());
+            try lb.ret(try lb.add(try lb.param(0), try lb.constU64(k + 11)));
+            var lf = try lb.finish();
+            lf.profile_count = cnt;
+            _ = try m.addFunction(a, lf);
+        }
+        var cb = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        defer cb.deinit();
+        const entry = try cb.createBlock();
+        const arm0 = try cb.createBlock();
+        const arm1 = try cb.createBlock();
+        const join = try cb.createBlock();
+        cb.switchToBlock(entry);
+        const x = try cb.param(0);
+        try cb.branch(x, arm0, arm1);
+        cb.switchToBlock(arm0);
+        try cb.writeVar(0, arm0, try cb.call(0, .u64, &.{x}));
+        try cb.jump(join);
+        cb.switchToBlock(arm1);
+        try cb.writeVar(0, arm1, try cb.call(1, .u64, &.{x}));
+        try cb.jump(join);
+        cb.switchToBlock(join);
+        try cb.ret(try cb.readVar(0, join));
+        var cf = try cb.finish();
+        cf.profile_count = 5000;
+        _ = try m.addFunction(a, cf);
+
+        var cache = try saved.Store.open(a, t.io, root, .{ .name = "arm-pgo-rekey" }, .aarch64_macos, .{}, &m);
+        const got = try compileStored(a, &m, .native, .{}, &cache);
+        const fresh = try compileModule(a, &m, .native, .{});
+        try t.expectEqual(step.want_hits, cache.pack.hits);
+        try t.expectEqualSlices(u32, fresh.words.items, got.words.items);
     }
 }
