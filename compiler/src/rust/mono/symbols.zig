@@ -143,21 +143,15 @@ test "rust.mono symbols spell what a linker cannot hold" {
     const t = std.testing;
     for ([_][2]S{
         .{ "push", "4push" },
-        .{ "<&[u8] as core::fmt::Debug>", "51_$LT$$RF$$u5b$u8$u5d$$u20$as$u20$core..fmt..Debug$GT$" },
-        .{ "{{closure}}", "25_$u7b$$u7b$closure$u7d$$u7d$" },
-        .{ "\u{e9}t", "6_$ue9$t" },
-        .{ "<K<-1>>", "21_$LT$K$LT$$u2d$1$GT$$GT$" },
-        .{ "<K<'\\n'>>", "31_$LT$K$LT$$u27$$u5c$n$u27$$GT$$GT$" },
+        .{ "<&[u8] as core::fmt::Debug>", "53_$LT$$RF$$u5b$u8$u5d$$u20$as$u20$core..fmt..Debug$GT$" },
+        .{ "{{closure}}", "28_$u7b$$u7b$closure$u7d$$u7d$" },
+        .{ "\u{e9}t", "7_$ue9$t" },
+        .{ "<K<-1>>", "24_$LT$K$LT$$u2d$1$GT$$GT$" },
+        .{ "<K<'\\n'>>", "34_$LT$K$LT$$u27$$u5c$n$u27$$GT$$GT$" },
     }) |case| {
         var out: Io.Writer.Allocating = .init(t.allocator);
         defer out.deinit();
         try length(t.allocator, &out.writer, case[0]);
-        const want = case[1];
-        const digits = mem.findNone(u8, want, "0123456789").?;
-        try t.expectEqualStrings(want[digits..], out.written()[mem.findNone(u8, out.written(), "0123456789").?..]);
-        try t.expectEqual(
-            want.len - digits,
-            try fmt.parseInt(usize, out.written()[0..mem.findNone(u8, out.written(), "0123456789").?], 10),
-        );
+        try t.expectEqualStrings(case[1], out.written());
     }
 }
