@@ -182,6 +182,16 @@ test "rust.mono a constant of the wrong type in a type or an enum is told once" 
         "fn f(_: K<{ const { let _v: u8 = \"1\"; } 1 }>) {}",
         "struct A { x: [u8; { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; 1 }] }",
     }) |source| try expectCodes(a, more, source, &.{308});
+    // The body around a constant gives it its type. One that is right says nothing of another that is not.
+    const method = "struct S; impl S { fn m<const N: u8>(&self) {} } impl S { const X: usize = 1 / 0; }";
+    for ([_]struct { S, []const u16 }{
+        .{ "fn f() { let _x = [0u8; { let a = S; let _b = a; let _c = a; 1 }]; S.m::<{ 2 + 3 }>(); }", &.{382} },
+        .{ "fn f() { S.m::<{ let _v: u8 = \"1\"; 1 }>(); S.m::<{ 2 + 3 }>(); S.m::<{ 2 + 4 }>(); }", &.{308} },
+        .{ "fn f() { let _c = || S.m::<{ let _v: u8 = \"1\"; 1 }>(); S.m::<{ 2 + 3 }>(); }", &.{308} },
+        .{ "fn f() { let _x = [0u8; -1]; S.m::<{ 2 + 3 }>(); }", &.{600} },
+        .{ "fn f() { let _x = [0u8; S::X]; S.m::<{ 2 + 3 }>(); }", &.{80} },
+        .{ "fn f() { const A: u8 = 1 / 0; S.m::<{ A }>(); S.m::<{ 2 + 3 }>(); }", &.{80} },
+    }) |case| try expectCodes(a, method, case[0], case[1]);
     // Each error of its own is told.
     try expectCodes(
         a,

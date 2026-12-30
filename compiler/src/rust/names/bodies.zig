@@ -14,6 +14,13 @@ pub fn around(q: anytype, d: Def) ?Def {
     return at;
 }
 
+/// `d`, or for a closure and a constant without a name the item that they are part of.
+pub fn itemOf(q: anytype, d: Def) Def {
+    var at = d;
+    while (q.kind(at) == .closure or q.kind(at) == .anon_const) at = around(q, at) orelse break;
+    return at;
+}
+
 /// Whether `inner` stands in `outer`.
 pub fn encloses(q: anytype, outer: Def, inner: Def) bool {
     var at = inner;

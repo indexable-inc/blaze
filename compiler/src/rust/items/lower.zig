@@ -448,11 +448,13 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
         const value = tr.as(.pat_lit, n).value;
         if (tr.tag(value) == .block) return constant(q, d, c, value, base);
         // Nothing evaluates a bound, so it says here what the evaluation of a constant would say.
-        if (tr.tag(value) == .expr_unary and !numbers.signed(q.types, base)) return q.fail(d, "E0600");
         return switch (try literal(q, d, value, base)) {
             .term => |term| term,
-            .too_large => q.gap(d, "range bound that is too large for its type"),
-            .mismatched => q.fail(d, mismatched_types),
+            .refused => |why| switch (why) {
+                error.TooLarge => q.gap(d, "range bound that is too large for its type"),
+                error.NoMinus => q.fail(d, "E0600"),
+                error.Mismatch => q.fail(d, mismatched_types),
+            },
         };
     }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
@@ -539,48 +541,51 @@ fn braced(q: anytype, d: Def, n: Index) Index {
     return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
+/// Why a type refuses a literal. `NoMinus` is a minus for a type without one, or before what is no number.
+const Refused = error{ TooLarge, NoMinus, Mismatch };
+
 /// What a type makes of a literal, or of one behind a minus.
 const Literal = union(enum) {
     term: ty.Const,
-    /// Also a minus for a type without one.
-    too_large,
-    mismatched,
+    refused: Refused,
 
     /// Null if the type refuses it. Then the evaluation of the constant says why, and hears the lint
     /// `overflowing_literals`.
     fn kept(l: Literal) ?ty.Const {
         return switch (l) {
             .term => |term| term,
-            .too_large, .mismatched => null,
+            .refused => null,
         };
     }
 };
 
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!Literal {
     const found = bits(q, d, n, expected) catch |err| return switch (err) {
-        error.Mismatch => .mismatched,
+        error.TooLarge, error.NoMinus, error.Mismatch => |why| .{ .refused = why },
         error.Overflow => q.fail(d, "overflowing integer constant"),
         error.InvalidCharacter => q.fail(d, "invalid integer constant"),
         error.InvalidLiteral => q.fail(d, "invalid character literal"),
         error.Untyped => q.fail(d, "unresolved integer constant type"),
         error.NotScalar => q.gap(d, "non-scalar const literal"),
     };
-    return .{ .term = try numbers.integerTerm(q.types, expected, found orelse return .too_large) };
+    return .{ .term = try numbers.integerTerm(q.types, expected, found) };
 }
 
 /// Whether `d` is a literal that its type refuses. False too for a text that `literal` refuses, and so its use.
 pub fn refused(q: anytype, d: Def) Error!bool {
-    const found = bits(q, d, q.column(d, .place).node, try q.typeOf(d)) catch |err| return err == error.Mismatch;
-    return found == null;
+    return if (bits(q, d, q.column(d, .place).node, try q.typeOf(d))) |_| false else |err| switch (err) {
+        error.TooLarge, error.NoMinus, error.Mismatch => true,
+        else => false,
+    };
 }
 
-/// What `literal` puts in the type. Null for a number that is too large, and for a minus where `expected` has none.
+/// What `literal` puts in the type.
 fn bits(
     q: anytype,
     d: Def,
     n: Index,
     expected: ty.Ty,
-) error{ Overflow, InvalidCharacter, InvalidLiteral, Mismatch, Untyped, NotScalar }!?u128 {
+) (Refused || error{ Overflow, InvalidCharacter, InvalidLiteral, Untyped, NotScalar })!u128 {
     const scalar = q.types.tag(expected) == .prim;
     const src = q.source(d);
     const negative = src.tree.tag(n) == .expr_unary;
@@ -590,16 +595,18 @@ fn bits(
     if (try magnitude(tag, text, q.types.get(expected))) |value| {
         if (!scalar) return error.Untyped;
         const int = numbers.integer(q.types, expected) orelse return error.Mismatch;
-        if (negative and !int.signed or !int.fits(value, negative)) return null;
+        if (negative and !int.signed) return error.NoMinus;
+        if (!int.fits(value, negative)) return error.TooLarge;
         return if (negative) 0 -% value else value;
     }
+    if (negative and tag != .float_lit) return error.NoMinus;
     const own: ty.Prim = switch (tag) {
         .kw_true, .kw_false => .bool,
         .char_lit => .char,
         .byte_lit => .u8,
         else => return if (scalar) error.Mismatch else error.NotScalar,
     };
-    if (negative or expected != ty.Term.prim(own)) return error.Mismatch;
+    if (expected != ty.Term.prim(own)) return error.Mismatch;
     return switch (tag) {
         .kw_true => 1,
         .kw_false => 0,

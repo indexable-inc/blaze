@@ -221,9 +221,7 @@ fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
                 else => continue,
             };
             if (eq(name, m.overflowing_lint)) {
-                p.overflowing = if (eq(field.value, "allow") or eq(field.value, "warn"))
-                    .allowed
-                else if (eq(field.value, "forbid")) .forbidden else .wrong;
+                p.overflowing = m.Overflowing.of(field.value) orelse .wrong;
             } else if (m.uncheckedLint(name, field.value)) p.unchecked_lints = true;
         }
     }

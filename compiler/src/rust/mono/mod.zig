@@ -243,7 +243,7 @@ pub const Product = struct {
     constant: Def = Def.none,
     bytes: u64 = 0,
 
-    /// What a failure leaves for whoever tells it. Each is explained above.
+    /// What a failure leaves for whoever tells it. Each is explained above. What is added for this has to be in both.
     pub const Said = struct {
         fault: ?S = null,
         body: Def = Def.none,
