@@ -28,7 +28,8 @@ enum { FILES = 64, TOOL_FILES = 1024 };
 static int bounded(const char *text, struct bounds *b) {
     int end = 0;
     return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu%n",
-        &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &b->processes, &b->awaited_bytes, &b->spare_bytes, &end) == 8 &&
+        &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &b->processes,
+        &b->awaited_bytes, &b->spare_bytes, &end) == 8 &&
         !text[end] && b->processes >= 1 && b->processes <= MAX_PROCESSES && b->awaited_bytes <= b->memory;
 }
 

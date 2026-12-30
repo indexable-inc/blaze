@@ -748,8 +748,7 @@ pub fn run(a: A, job: Job) !Status {
 }
 
 /// Bytes that the machine has ready beyond those that it keeps for other programs, as the system estimates it. Every
-/// guest counts with what it holds now, whoever started it. So tools that start together do not see what the others
-/// will take, and together they can use the reserve up.
+/// guest counts with what it holds now, whoever started it.
 fn readyBytes(spare_bytes: u64) !u64 {
     var text: [4096]u8 = undefined;
     const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
@@ -774,29 +773,6 @@ fn memoryEnd(l: Limits, held_bytes: u64, ready_bytes: u64) ?Status {
     if (held_bytes > l.memory) return .memory;
     if (held_bytes > l.awaited_bytes and ready_bytes == 0) return .busy;
     return null;
-}
-
-test "rust.host a run keeps the memory that it waited for, and more while the machine has it" {
-    const limits: Limits = .{
-        .cpu = 1,
-        .file = 1,
-        .wall = 1,
-        .all = 1,
-        .memory = 20,
-        .processes = 1,
-        .awaited_bytes = 10,
-        .spare_bytes = 0,
-    };
-    for ([_]struct { held_bytes: u64, ready_bytes: u64, end: ?Status }{
-        .{ .held_bytes = 10, .ready_bytes = 0, .end = null },
-        .{ .held_bytes = 11, .ready_bytes = 0, .end = .busy },
-        .{ .held_bytes = 11, .ready_bytes = 1, .end = null },
-        .{ .held_bytes = 20, .ready_bytes = 1, .end = null },
-        .{ .held_bytes = 21, .ready_bytes = 1, .end = .memory },
-        .{ .held_bytes = 21, .ready_bytes = 0, .end = .memory },
-    }) |case| {
-        try testing.expectEqual(case.end, memoryEnd(limits, case.held_bytes, case.ready_bytes));
-    }
 }
 
 /// Bytes of this process that are in memory.
@@ -970,8 +946,31 @@ test {
 /// For tests of the other arguments.
 const any_limits: Z = "1,1,1,1,1,16,1,1";
 
+test "rust.host a run keeps the memory that it waited for, and more while the machine has it" {
+    const limits: Limits = .{
+        .cpu = 1,
+        .file = 1,
+        .wall = 1,
+        .all = 1,
+        .memory = 20,
+        .processes = 1,
+        .awaited_bytes = 10,
+        .spare_bytes = 0,
+    };
+    for ([_]struct { held_bytes: u64, ready_bytes: u64, end: ?Status }{
+        .{ .held_bytes = 10, .ready_bytes = 0, .end = null },
+        .{ .held_bytes = 11, .ready_bytes = 0, .end = .busy },
+        .{ .held_bytes = 11, .ready_bytes = 1, .end = null },
+        .{ .held_bytes = 20, .ready_bytes = 1, .end = null },
+        .{ .held_bytes = 21, .ready_bytes = 1, .end = .memory },
+        .{ .held_bytes = 21, .ready_bytes = 0, .end = .memory },
+    }) |case| {
+        try testing.expectEqual(case.end, memoryEnd(limits, case.held_bytes, case.ready_bytes));
+    }
+}
+
 test "rust.host the Linux worker reads its limits in the order that the driver writes them" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
