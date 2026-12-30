@@ -625,10 +625,11 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
         }
 
         fn operand(m: *M) !graph.Operand {
+            const integerTerm = @import("../types/numbers.zig").integerTerm;
             return switch (m.random.uintLessThan(u8, 8)) {
                 0, 1 => .{ .constant = .{
                     .ty = .i32,
-                    .value = .{ .term = try numbers.integerTerm(m.ts, .i32, m.random.int(u32) >> m.random.int(u5)) },
+                    .value = .{ .term = try integerTerm(m.ts, .i32, m.random.int(u32) >> m.random.int(u5)) },
                 } },
                 2 => .{ .move = local(m.number()) },
                 else => .{ .copy = local(m.number()) },
