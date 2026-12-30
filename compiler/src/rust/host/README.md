@@ -199,7 +199,7 @@ was not there, so installing, removing or updating a library runs it again. Afte
 the script) may read the answer's `-I` directories below `/usr/` and `/opt/`, each by its own path, and, after Zig's own
 headers, `/usr/include` (`-idirafter`, as with the Apple SDK). Names of libraries must be file names, in the script's
 question and in a `Requires`. The record does not hold the headers: a header that changes while its `.pc` stays the same
-does not run the script again. A program links what the script names by its `DT_SONAME` (`project/sonames.zig`). Without a row or a
+does not run the script again. A program links what the script names by its `DT_SONAME` (`project/sonames.zig`). Without a
 `.pc`, there are no headers, so C that includes one fails with the header and its library by name.
 A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name; that
 refusal is not stored, because the library can be installed.

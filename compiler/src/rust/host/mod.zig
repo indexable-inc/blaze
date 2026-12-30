@@ -87,7 +87,7 @@ pub const Limits = struct {
     all: u64,
     /// Resident bytes. A run that holds less, but more than it waited for, is ended too once the machine has no more
     /// ready.
-    memory: u64 = 256 << 20,
+    memory: u64 = 1 << 30,
     /// Living processes of the run.
     processes: u64 = default_processes,
 
@@ -111,9 +111,9 @@ pub const Limits = struct {
         assert(awaited_bytes_max <= tool.memory);
     }
 
-    pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
+    pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900, .memory = 256 << 20 };
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
-    /// from C++ waits for its tools for half an hour.
+    /// from C++ waits for its tools for half an hour. One that parses a large crate with syn took 622 MiB.
     pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
     /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
     /// Parallel builds (`NUM_JOBS` up to 8) may run a build driver, subshells, and tool shims concurrently.
@@ -688,11 +688,11 @@ test "rust.host limits format, with the memory that a run waits for, and report 
     defer arena.deinit();
     const a = arena.allocator();
     try t.expectEqualStrings(
-        "120,67108864,180000000000,3600000000000,268435456,16,268435456,4294967296",
+        "120,67108864,180000000000,3600000000000,1073741824,16,1073741824,4294967296",
         try Limits.program.textFor(a, 64 << 30),
     );
     try t.expectEqualStrings(
-        "600,67108864,180000000000,3600000000000,268435456,64,268435456,4294967296",
+        "600,67108864,180000000000,3600000000000,1073741824,64,1073741824,4294967296",
         try Limits.builder.textFor(a, 64 << 30),
     );
     try t.expectEqualStrings(

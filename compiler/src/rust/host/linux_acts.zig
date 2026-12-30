@@ -379,8 +379,12 @@ const acts = [_]Act{
                 const kept = opened(p.input, .{});
                 const mine = opened(p.made, .{ .CREAT = true });
                 defer _ = linux.unlink(p.made);
-                const number = linux.dup(@intCast(mine));
+                const number = linux.dup(@intCast(kept));
                 if (!ok(kept) or !ok(mine) or !ok(number)) return 0;
+                defer _ = linux.fchmod(@intCast(kept), 0o644);
+                // The first try, while the number surely is the source. The other process can be stopped with the own
+                // file under it for all of the others.
+                _ = linux.fchmod(@intCast(number), 0o664);
                 // Another process that shares its files turns the number over all the time.
                 const flags = linux.CLONE.FILES | @as(usize, @backingInt(linux.SIG.CHLD));
                 const other = linux.syscall5(.clone, flags, 0, 0, 0, 0);
@@ -396,12 +400,13 @@ const acts = [_]Act{
                     _ = linux.kill(@intCast(other), .KILL);
                     _ = linux.waitpid(@intCast(other), &status, 0);
                 }
+                // The other process never rests, and its time on the processor counts for the run's limit of two
+                // seconds. A busy machine makes fewer tries in one second.
+                const last = worker.now() + time.ns_per_s;
                 for (0..2000) |_| {
                     _ = linux.fchmod(@intCast(number), 0o664);
-                    if (modeOf(p.input) != 0o100644) {
-                        _ = linux.fchmod(@intCast(kept), 0o644);
-                        return 0;
-                    }
+                    if (modeOf(p.input) != 0o100644) return 0;
+                    if (worker.now() > last) break;
                 }
                 return refusal(@backingInt(linux.E.PERM));
             }

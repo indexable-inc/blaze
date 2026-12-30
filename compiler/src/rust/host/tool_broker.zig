@@ -659,8 +659,10 @@ pub const Broker = struct {
     fn library(b: *Broker, a: A, name: S, args: []const S) !S {
         var have: ArrayList(libraries.Library) = .empty;
         try have.appendSlice(a, b.o.tools.libraries);
-        // What the tool set lacks, this machine may have: each name that the script asked for is in its record.
-        if (b.o.tools.machine and try libraries.answer(a, have.items, args) == .missing) {
+        // What the tool set lacks, this machine may have, and the headers of the rest: each name that the script asked
+        // for is in its record.
+        if (b.o.tools.machine) {
+            const missing = try libraries.answer(a, have.items, args) == .missing;
             for (try libraries.asks(a, args)) |want| {
                 const found = try libraries.machine(a, b.io, &libraries.places, want);
                 const asked = libraries.asked(want, found);
@@ -677,7 +679,7 @@ pub const Broker = struct {
                     }
                 }
                 const lib = found.library orelse continue;
-                try have.append(a, lib);
+                if (missing) try have.append(a, lib);
             }
         }
 
@@ -1955,7 +1957,23 @@ test "rust.host broker runs confined zig cc with stdin dash" {
     try t.expect(asm_bytes.len > 0);
     if (builtin.os.tag == .linux) try t.expectStringStartsWith(asm_bytes, "\x7fELF");
 
-    // 6. Full shim round-trip: normal C, binary/non-UTF-8 bytes, exact 1 MiB limit, and 1 MiB + 1 immediate refusal.
+    // 6. C reads the headers of a system library that the table knows, once the script asked for it.
+    if (builtin.os.tag == .linux and (try libraries.machine(a, t.io, &libraries.places, "libudev")).library != null) {
+        b.o.tools.libraries = libraries.of(tooling.host_triple);
+        b.o.tools.machine = true;
+        const udev: native_tool.Request = .{
+            .program = "cc",
+            .cwd = src,
+            .args = &.{ "-x", "c", "-c", "-", "-o", c_obj },
+            .stdin_b64 = try encodeB64(a, "#include <libudev.h>\n"),
+        };
+        const ask: native_tool.Request = .{ .program = "pkg-config", .cwd = src, .args = &.{ "--libs", "libudev" } };
+        for ([_]native_tool.Request{ udev, ask, udev }, [_]S{ "1", "0", "0" }) |request, status| {
+            try t.expectEqualStrings(status, try askBroker(&b, a, "udev", request, &why));
+        }
+    }
+
+    // 7. Full shim round-trip: normal C, binary/non-UTF-8 bytes, exact 1 MiB limit, and 1 MiB + 1 immediate refusal.
     const shim_src: ?S = blk: {
         if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
             const p = try join(a, &.{ root, "shims", "cc" });

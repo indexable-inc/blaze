@@ -137,7 +137,7 @@ fn events() -> Vec<Event> {
 fn lines<T: crate::Wire + PartialEq + core::fmt::Debug>(move values: Vec<T>) -> String {
     let alloc = blaze_own::testing::heap().alloc();
     let mut text = String::new();
-    for value in values {
+    for value in move values {
         let line = crate::encode(value, alloc).unwrap();
         assert!(!line.contains('\n'));
         assert_eq!(crate::decode::<T>(line.as_bytes(), alloc).unwrap(), value);
