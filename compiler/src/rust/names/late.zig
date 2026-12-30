@@ -362,15 +362,20 @@ pub const Walk = struct {
         }
     }
 
-    /// Reads the attributes of the parameters of a signature without a body. What they say of a lint counts for all of
-    /// it, as in rustc.
+    /// Reads the attributes of the parameters of a signature without a body. As in rustc, what the last parameter with
+    /// an attribute says of a lint counts for all of it, and what those before it say does not. rustc then forgets
+    /// those of the function too, which is not copied.
     fn heedSignature(w: *Walk, params: tree.List) !void {
+        const around = w.levels.items.len;
         for (0..params.len) |i| {
             // The attributes that a `cfg_attr` gives can move the lists.
             const n = w.ast().list(params)[i];
-            const attrs = try w.enabled(.{ .buffer = w.at.buffer, .node = n }, w.ast().leveling(n)) orelse continue;
+            const written = w.ast().leveling(n);
+            const attrs = try w.enabled(.{ .buffer = w.at.buffer, .node = n }, written) orelse continue;
             // rustc drops the `...` of a declaration.
-            if (w.ast().tag(n) != .param or w.ast().as(.param, n).ty != .none) try w.heed(attrs);
+            if (written.len == 0 or w.ast().tag(n) == .param and w.ast().as(.param, n).ty == .none) continue;
+            w.levels.shrinkRetainingCapacity(around);
+            try w.heed(attrs);
         }
     }
 

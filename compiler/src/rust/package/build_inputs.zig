@@ -221,7 +221,8 @@ fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
                 else => continue,
             };
             if (eq(name, m.overflowing_lint)) {
-                p.overflowing = m.Overflowing.of(field.value) orelse .wrong;
+                // Only an attribute can say `expect`.
+                p.overflowing = if (eq(field.value, "expect")) .wrong else m.Overflowing.of(field.value) orelse .wrong;
             } else if (m.uncheckedLint(name, field.value)) p.unchecked_lints = true;
         }
     }
@@ -315,6 +316,7 @@ test "rust.package a manifest lets numbers wrap that their type cannot hold" {
         .{ "", ws, .wrong },
         .{ "[lints.rust]\noverflowing_literals = 'allow'", null, .allowed },
         .{ "[lints.rust]\noverflowing_literals = 'deny'", null, .wrong },
+        .{ "[lints.rust]\noverflowing_literals = 'expect'", null, .wrong },
         .{ "[lints.rust]\noverflowing_literals = 'forbid'", null, .forbidden },
         .{ "[lints.rust]\noverflowing_literals = { level = 'forbid', priority = 1 }", null, .forbidden },
         .{ "[lints.rust.overflowing_literals]\nlevel = 'forbid'", null, .forbidden },

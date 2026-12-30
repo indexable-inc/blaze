@@ -312,7 +312,7 @@ pub const Failure = struct {
             .field, .param_const, .param_type => {},
             else => return at,
         }
-        // Each is named by the item that has it. A field can stand behind a variant of that.
+        // A field can stand behind a variant of the item.
         const holder = q.parent(at) orelse return Def.none;
         return if (q.kind(holder) == .variant) q.parent(holder) orelse Def.none else holder;
     }
