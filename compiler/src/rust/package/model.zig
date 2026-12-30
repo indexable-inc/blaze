@@ -49,6 +49,16 @@ pub const Overflowing = enum {
     capped,
     forbidden,
 
+    /// The level that an attribute with this name sets. Null if it is none for lints.
+    pub fn of(attribute: S) ?Overflowing {
+        const Word = enum { allow, warn, expect, deny, forbid };
+        return switch (std.meta.stringToEnum(Word, attribute) orelse return null) {
+            .allow, .warn, .expect => .allowed,
+            .deny => .wrong,
+            .forbid => .forbidden,
+        };
+    }
+
     /// The nearest level wins unless an enclosing scope forbids a change.
     pub fn scoped(outer: ?Overflowing, inner: ?Overflowing) ?Overflowing {
         if (outer == .forbidden or outer == .capped or inner == null) return outer;

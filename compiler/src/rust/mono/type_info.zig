@@ -33,10 +33,6 @@ pub fn size(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     }
 }
 
-pub fn signed(ts: ty.Types, t: ty.Term) bool {
-    return if (numbers.integer(ts, t)) |k| k.signed else false;
-}
-
 const Kind = enum(u32) {
     Tuple,
     Array,

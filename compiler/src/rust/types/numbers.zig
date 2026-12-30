@@ -47,6 +47,10 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
     };
 }
 
+pub fn signed(ts: ty.Types, t: ty.Ty) bool {
+    return if (integer(ts, t)) |k| k.signed else false;
+}
+
 /// `word`: the bytes of a pointer.
 pub fn ofPrim(p: ty.Prim, word: u8) ?Integer {
     return switch (p.fixed(word)) {

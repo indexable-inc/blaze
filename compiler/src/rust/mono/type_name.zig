@@ -46,7 +46,7 @@ pub fn Printer(comptime Queue: type) type {
         pub fn path(p: *Self, d: Def, args: Args) anyerror!void {
             const q = p.queue.q;
             if (q.kind(d) == .impl) return p.impl(d, args);
-            const up = around(p.queue.q, d) orelse return p.w.writeAll(q.text(q.name(d)));
+            const up = around(q, d) orelse return p.w.writeAll(q.text(q.name(d)));
             if (p.omit_arguments) return p.simple(d, up, &.{});
             const g = try q.generics(d);
             if (try p.own(g, args)) |shown| {
@@ -160,10 +160,10 @@ pub fn Printer(comptime Queue: type) type {
                 given = try p.queue.normalized(given, with);
             }
             const trait: ?Def = if (said.trait) |tr| tr.def else null;
-            const home = around(p.queue.q, d) orelse return error.ImplWithoutParent;
+            const home = around(q, d) orelse return error.ImplWithoutParent;
             const near = blk: {
-                if (try p.characteristic(self)) |named| if (around(p.queue.q, named) == home) break :blk true;
-                if (trait) |tr| if (around(p.queue.q, tr) == home) break :blk true;
+                if (try p.characteristic(self)) |named| if (around(q, named) == home) break :blk true;
+                if (trait) |tr| if (around(q, tr) == home) break :blk true;
                 break :blk false;
             };
             if (near) return p.qualified(self, trait, p.ts.items(given));

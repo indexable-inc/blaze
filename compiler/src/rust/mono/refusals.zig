@@ -292,7 +292,7 @@ pub const Failure = struct {
     }
 
     /// `d`, or for a constant without a name what it is part of: the variant that it numbers, or else the item.
-    fn withName(q: *DB.Worker, d: Def) Def {
+    pub fn withName(q: *DB.Worker, d: Def) Def {
         var at = d;
         while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
         if (at == Def.none) return at;

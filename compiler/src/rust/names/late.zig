@@ -9,6 +9,7 @@ const collect = @import("collect.zig");
 const attributes = @import("attrs.zig");
 const Crate = @import("crate.zig").Crate;
 const known = @import("../symbols.zig").known;
+const Overflowing = @import("../package/model.zig").Overflowing;
 const A = std.mem.Allocator;
 const Index = tree.Index;
 const Token = tree.Token;
@@ -815,12 +816,10 @@ pub const Walk = struct {
     /// Adds those of `attrs` that set the level of a lint to `levels`. The caller takes them off again when it leaves
     /// the part of the body that has them.
     fn heed(w: *Walk, attrs: []const Place) !void {
-        for (attrs) |at| switch (attributes.wordOf(w.c, at) orelse continue) {
-            known("allow"), known("warn"), known("expect"), known("deny"), known("forbid") => {
-                try w.levels.append(w.a, at);
-            },
-            else => {},
-        };
+        for (attrs) |at| {
+            const word = attributes.wordOf(w.c, at) orelse continue;
+            if (Overflowing.of(w.c.text(word)) != null) try w.levels.append(w.a, at);
+        }
     }
 
     /// `levels` as the attributes of a new definition in this body. Its own body or items are read without the body
@@ -1057,11 +1056,9 @@ pub const Walk = struct {
         const attrs: []const Place = switch (node) {
             inline .param, .param_self => |x| if (walker.pattern != null)
                 try walker.enabled(walker.at, x.attrs) orelse return
-            else signature: {
+            else
                 // `heedSignature` has read them, and a `cfg_attr` has room for one time.
-                if (!walker.c.active(walker.at)) return;
-                break :signature &.{};
-            },
+                &.{},
             inline .stmt_let,
             .stmt_expr,
             .stmt_macro,
@@ -1070,13 +1067,13 @@ pub const Walk = struct {
             .expr_struct_field,
             .block,
             .expr_attrs,
-            => |x| try walker.enabled(walker.at, x.attrs) orelse return,
+            => |x| part: {
+                const found = try walker.enabled(walker.at, x.attrs) orelse return;
+                if (t.leveling(node_index).len != 0) try walker.heed(found);
+                break :part found;
+            },
             else => &.{},
         };
-        // Those of a parameter are for its pattern.
-        if (attrs.len != 0 and node != .param and node != .param_self and t.leveling(node_index).len != 0) {
-            try walker.heed(attrs);
-        }
         if (node == .expr_attrs and t.tag(node.expr_attrs.value) == .expr_closure) walker.attrs = attrs;
         switch (node) {
             .item_fn,
@@ -1204,6 +1201,7 @@ pub const Walk = struct {
                 try walker.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (walker.pattern != null) {
+                    // Its attributes are for its pattern.
                     try walker.heed(attrs);
                     try walker.visit(p.pat);
                 }
