@@ -426,7 +426,7 @@ pub fn slot(queue: anytype, all: T, index: u32) !maker.Slot {
 fn digits(a: Allocator, ts: ty.Types, t: T, bits: u128) ![]const u8 {
     if (ts.tag(t) != .prim) return error.GapAssemblyConstant;
     const int = numbers.integer(ts, t) orelse return error.GapAssemblyConstant;
-    return fmt.allocPrint(a, "{d}", .{int.range().wrap(bits)});
+    return fmt.allocPrint(a, "{d}", .{int.wrap(bits)});
 }
 
 const Symbol = union(enum) {

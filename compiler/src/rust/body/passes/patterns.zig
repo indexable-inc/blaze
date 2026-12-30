@@ -205,6 +205,8 @@ pub const Matrix = struct {
     ts: ty.Types,
     b: *const hir.Body,
     bounds: Span,
+    /// The type of the value, if it is one of integers. A literal that is too large wraps in it.
+    int: ?numbers.Integer,
     constants: *Constants,
     /// Arms with a test that is not on a listed value, as of a string. They cover nothing.
     opaque_: ArrayList(usize) = .empty,
@@ -235,7 +237,8 @@ pub const Matrix = struct {
             .float, .str, .byte_str, .c_str => return null,
         };
         const written = if (negative) -v else v;
-        return if (x.lit == .int) m.bounds.wrap(written) else written;
+        if (x.lit != .int) return written;
+        return if (m.int) |int| int.wrap(written) else written;
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {
@@ -348,6 +351,7 @@ pub fn analyze(
         .ts = ts,
         .b = b,
         .bounds = domain(ts, scrutinee) orelse whole,
+        .int = numbers.integer(ts, scrutinee),
         .constants = &constants,
     };
     defer m.deinit();
@@ -451,13 +455,16 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
     return null;
 }
 
-pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span {
+/// The type behind any references.
+pub fn peeled(ts: ty.Types, value: ty.Ty) ty.Ty {
     var t = value;
-    var borrowed = false;
-    while (ts.tag(t) == .ref) {
-        t = ts.field(t, .ref, .ty);
-        borrowed = true;
-    }
+    while (ts.tag(t) == .ref) t = ts.field(t, .ref, .ty);
+    return t;
+}
+
+pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span {
+    const t = peeled(ts, value);
+    const borrowed = t != value;
     if (domain(ts, t)) |s| {
         if (borrowed and s.end == 0) return whole;
         return s;
@@ -569,7 +576,14 @@ fn cover(
     valid: bool,
     constants: *Constants,
 ) !bool {
-    var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = try bounds(ts, b, q, scrutinee), .constants = constants };
+    var m: Matrix = .{
+        .a = a,
+        .ts = ts,
+        .b = b,
+        .bounds = try bounds(ts, b, q, scrutinee),
+        .int = numbers.integer(ts, peeled(ts, scrutinee)),
+        .constants = constants,
+    };
     defer m.deinit();
     for (arms, 0..) |arm, i| flat(&m, ts, t, arm.pat, i, 0) catch |err| {
         if (err != error.PatternProduct) return err;
@@ -578,7 +592,7 @@ fn cover(
             .ts = ts,
             .b = b,
             .t = t,
-            .scratch = .{ .a = a, .ts = ts, .b = b, .bounds = whole, .constants = constants },
+            .scratch = .{ .a = a, .ts = ts, .b = b, .bounds = whole, .int = null, .constants = constants },
         };
         return try z.solve(q, arms, useful, valid) or valid and try empty(ts, q, b.owner, scrutinee, 0);
     };

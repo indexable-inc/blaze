@@ -6,11 +6,28 @@ const lower = @import("lower.zig");
 const constants = @import("../types/solve/constant.zig");
 const Context = @import("context.zig").Context;
 const numbers = @import("../types/numbers.zig");
+const ty = @import("../types/ty.zig");
 const propagate = @import("coherence.zig").propagate;
 const Def = ids.Def;
 const Error = query.Error;
 
 pub fn check(q: anytype, d: Def, adt: *const query.Adt) Error!void {
+    const Written = struct {
+        q: @TypeOf(q),
+
+        pub fn value(w: @This(), v: query.Adt.Variant, int: ty.Prim) Error!?ty.Const {
+            var c: Context = .{ .regions = 0 };
+            const term = try lower.constant(w.q, v.def, &c, w.q.node(v.def).variant.discriminant, .prim(int));
+            if (w.q.types.tag(term) != .ct_unevaluated) return term;
+            // Null without the parts that evaluate, or where the value waits for an argument that no variant may name.
+            return constants.value(w.q, term, w.q.types) catch |err| return propagate(w.q, v.def, err);
+        }
+    };
+    return count(q, d, adt, Written{ .q = q });
+}
+
+/// `source.value` gives the number that a variant is written with, or null to leave the enum to a later check.
+pub fn count(q: anytype, d: Def, adt: *const query.Adt, source: anytype) Error!void {
     const declared = for (adt.variants) |v| {
         if (v.discriminant == .explicit) break true;
     } else false;
@@ -25,14 +42,7 @@ pub fn check(q: anytype, d: Def, adt: *const query.Adt) Error!void {
     var next: i130 = 0;
     for (adt.variants, seen) |v, *out| {
         if (v.discriminant == .explicit) {
-            var c: Context = .{ .regions = 0 };
-            const term = try lower.constant(q, v.def, &c, q.node(v.def).variant.discriminant, .prim(int));
-            const value = if (q.types.tag(term) == .ct_unevaluated)
-                constants.value(q, term, q.types) catch |err| return propagate(q, v.def, err)
-            else
-                term;
-            // Without the parts that evaluate, or where the value waits for an argument that no variant may name.
-            const known = value orelse return;
+            const known = try source.value(v, int) orelse return;
             if (q.types.tag(known) != .ct_int) return q.gap(v.def, "value of a variant");
             next = numbers.value(q.types, q.types.get(known).ct_int);
         } else if (next > last) return q.fail(v.def, "E0370");

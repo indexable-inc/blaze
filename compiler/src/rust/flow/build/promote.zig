@@ -247,7 +247,7 @@ fn Search(comptime S: type) type {
             const t = w.solver.ts.get(w.t.expr_ty[@backingInt(e)]);
             if (node != .path or res != .item or !w.facts.constants.contains(res.item.def) or t != .array) return false;
             const len = w.solver.ts.get(t.array.len);
-            return len == .ct_int and len.ct_int.w0 | len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 == 0;
+            return len == .ct_int and numbers.bitsOf(len.ct_int) == 0;
         }
 
         fn empty(w: *W, e: E) bool {

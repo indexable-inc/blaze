@@ -552,7 +552,7 @@ const Encoder = struct {
     /// The number that these bits of a literal are.
     fn number(p: *Encoder, t: T, bits: u128) !i130 {
         const int = numbers.integer(p.queue.ts, t) orelse return error.InvalidLiteralType;
-        return int.range().wrap(bits);
+        return int.wrap(bits);
     }
 
     fn literal(p: *Encoder, lit: h.Lit, t: T) anyerror!void {

@@ -6,6 +6,7 @@ const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
 const A = std.mem.Allocator;
 const patterns = @import("patterns.zig");
+const numbers = @import("../../types/numbers.zig");
 const Span = patterns.Span;
 const Matrix = patterns.Matrix;
 const bounds = patterns.bounds;
@@ -179,6 +180,7 @@ pub const Product = struct {
         const m = &z.scratch;
         if (patterns.parts(m, p)) |v| return z.tree(q, v, col, depth);
         m.bounds = try bounds(z.ts, z.b, q, t);
+        m.int = numbers.integer(z.ts, patterns.peeled(z.ts, t));
         m.pieces.clearRetainingCapacity();
         m.cuts.clearRetainingCapacity();
         try flat(m, z.ts, z.t, p, z.arm, depth);
