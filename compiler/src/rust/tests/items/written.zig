@@ -660,6 +660,16 @@ test "rust.items a number written as a const argument fits its type" {
             bound ++ "));",
         "range bound that is too large for its type",
     );
+    // One of another type is an error, as in rustc, which has E0600 for `-'a'`.
+    inline for (.{
+        "u32 is 'a'..",   "u32 is b'a'..", "u32 is true..", "u32 is 1.5..",    "u8 is 1u16..=9",
+        "u32 is 1u8..=5", "i32 is -1i8..", "i32 is -'a'..", "char is 1..='z'",
+    }) |bound| try expectItems(
+        .rust2024,
+        lang ++ "#[rustc_builtin_macro(pattern_type)] macro_rules! refined{($($t:tt)*)=>{}} struct S(refined!(" ++
+            bound ++ "));",
+        "E0308",
+    );
     // A suffix that scales a number does not hide its size.
     inline for (.{
         "struct K<const N:u8>; fn f(_:K<1k>){}",

@@ -248,6 +248,7 @@ pub const Product = struct {
         fault: ?S = null,
         body: Def = Def.none,
         flow_site: ?code.constants.Site = null,
+        member: S = "",
         step: ?Step = null,
         constant: Def = Def.none,
     };
@@ -1702,19 +1703,19 @@ pub const Queue = struct {
         return &(try self.graph(try .closed(self, f.def, f.args))).body;
     }
 
-    /// Keeps the `reason` why the body of `d` is refused. A constant that calls `d` is not wrong itself, so it names
-    /// `d`. `refusals.Failure` names the constants.
-    fn inBody(self: *Queue, d: Def, reason: []const u8) A.Error!void {
+    /// Keeps the `reason` why the body of `d` is refused, and `body`, where the fault stands. A constant that calls `d`
+    /// is not wrong itself, so it names `d`. `refusals.Failure` names the constants.
+    fn inBody(self: *Queue, d: Def, body: Def, reason: []const u8) A.Error!void {
         const called = self.nested != 0 and switch (self.q.kind(d)) {
             .fn_, .assoc_fn => true,
             else => false,
         };
         self.out.fault = if (called) try Refusal.during(self.a, reason, self.q.text(self.q.name(d))) else reason;
-        self.out.body = d;
+        self.out.body = body;
     }
 
     fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {
-        self.inBody(d, @tagName(fault.code)) catch |err| return err;
+        self.inBody(d, d, @tagName(fault.code)) catch |err| return err;
         self.out.flow_site = .{ .crate = d.crate, .origin = fault.origin };
         return self.refused(.flow, if (fault.code.state() == .gap) error.GapFlow else error.FlowFault);
     }
@@ -1729,7 +1730,7 @@ pub const Queue = struct {
             .body => |*b| return b,
             .faults => |fs| {
                 const f = fs[0];
-                try self.inBody(d, try f.reason(self.a));
+                try self.inBody(d, f.body, try f.reason(self.a));
                 if (f.member) self.out.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },
@@ -2255,7 +2256,6 @@ pub const Queue = struct {
             .private => unreachable,
             .failed => |f| {
                 _ = self.out.say(f.said);
-                self.out.member = f.member;
                 if (f.fault) |fault| try self.q.note(fault);
                 return f.err;
             },

@@ -557,9 +557,9 @@ pub fn Database(comptime Names: type) type {
                 return error.Reported;
             }
 
-            /// Reports that the body of `d` has a fault, for an item that needs it.
-            pub fn inBody(q: *Q, d: Def, state: State, reason: []const u8) Error {
-                return q.repeat(d, .{ .state = state, .reason = try q.symbol(reason), .from = d });
+            /// Reports for `d` a fault that stands in `body`: its own, or that of a constant which is checked with it.
+            pub fn inBody(q: *Q, d: Def, body: Def, state: State, reason: []const u8) Error {
+                return q.repeat(d, .{ .state = state, .reason = try q.symbol(reason), .from = body });
             }
 
             pub fn generics(q: *Q, d: Def) Error!*const query.Generics {
