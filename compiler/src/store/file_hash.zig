@@ -10,7 +10,8 @@ pub fn add(h: anytype, items: anytype) void {
     h.update(dense.bytes(items));
 }
 
-/// A number of any width by its value, as its own memory can have bits that say nothing.
+/// An unsigned number of up to 64 bits, by its value: its own memory can have bits that say nothing, and its width can
+/// differ between systems.
 pub fn number(h: anytype, n: u64) void {
     var out: [8]u8 = undefined;
     std.mem.writeInt(u64, &out, n, .little);

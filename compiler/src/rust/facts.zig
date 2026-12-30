@@ -691,12 +691,12 @@ fn Walk(comptime To: type) type {
                             w.out.word(@intFromBool(@field(k, name)));
                         }
                         // A law has no text.
-                        if (!k.law) try w.quoted(extent.conditionText(w.a, t, c.view(p.buffer), p.node));
+                        if (!k.law) try w.quoted(extent.conditionWords(w.a, t, c.view(p.buffer), p.node));
                     }
                     try w.payload(p, x, .none);
                 },
                 .condition => |x| {
-                    try w.quoted(extent.conditionText(w.a, t, c.view(p.buffer), p.node));
+                    try w.quoted(extent.conditionWords(w.a, t, c.view(p.buffer), p.node));
                     try w.payload(p, x, .none);
                 },
                 // What they bind is in the paths that use it.

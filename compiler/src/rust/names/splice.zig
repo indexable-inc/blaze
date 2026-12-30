@@ -283,8 +283,7 @@ fn docs(tokens: *const syntax.Tokens, src: Str, list: []const Body) u64 {
             next += 1;
         } else if (isDoc(tokens.tags[i])) {
             const text = source.comment(src, tokens.starts.?.at(i));
-            h.update(mem.asBytes(&text.len));
-            h.update(text);
+            @import("../../store/file_hash.zig").add(&h, text);
         }
     }
     return h.final();

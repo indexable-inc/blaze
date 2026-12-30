@@ -16,7 +16,6 @@ const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 const add = @import("../store/file_hash.zig").add;
 const number = @import("../store/file_hash.zig").number;
-const dense = @import("../store/dense.zig");
 const mem = std.mem;
 const debug = std.debug;
 const meta = std.meta;
@@ -150,21 +149,21 @@ pub fn judge(
             n += 1;
         }
     }
-    var by_line: ?[]const Key = null;
+    var exact_keys: ?[]const Key = null;
     for (asked, units) |*root, i| {
         if (!root.whole or root.crate.faults().len != 0) {
             root.known = false;
             continue;
         }
         root.known = try stored.has(checkedKey(all[i])) or (try stored.has(placedKey(all[i])) and known: {
-            if (by_line == null) by_line = try exact(a, plan, all, place);
-            break :known try stored.has(checkedKey(by_line.?[i]));
+            if (exact_keys == null) exact_keys = try exact(a, plan, all, place);
+            break :known try stored.has(checkedKey(exact_keys.?[i]));
         });
     }
     if (also) |extra| {
         if (extra.exact) |out| {
-            if (by_line == null) by_line = try exact(a, plan, all, place);
-            out.* = by_line.?;
+            if (exact_keys == null) exact_keys = try exact(a, plan, all, place);
+            out.* = exact_keys.?;
         }
     }
     var bodies: Bodies = try .open(a, io, place, db, plan, asked_keys, all, also != null or for (asked) |root| {
@@ -187,10 +186,10 @@ pub fn judge(
     for (units, asked, found.clean) |i, root, clean| {
         if (clean and !root.known) {
             if (by_place[i]) {
-                if (by_line == null) by_line = try exact(a, plan, all, place);
+                if (exact_keys == null) exact_keys = try exact(a, plan, all, place);
                 try stored.put(placedKey(all[i]));
             }
-            try stored.put(checkedKey(if (by_place[i]) by_line.?[i] else all[i]));
+            try stored.put(checkedKey(if (by_place[i]) exact_keys.?[i] else all[i]));
         }
     }
     try bodies.keep(io);
@@ -444,11 +443,7 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
             if (v) |one| hashValue(h, c, one);
         },
         .@"struct" => |x| {
-            if (x.layout == .@"packed") {
-                const raw: x.backing_integer.? = @bitCast(v);
-                h.update(dense.one(&raw));
-                return;
-            }
+            if (x.layout == .@"packed") return number(h, @as(x.backing_integer.?, @bitCast(v)));
             inline for (comptime meta.fieldNames(V)) |name| {
                 if (comptime V == format_mod.Input and mem.eql(u8, name, "literal")) continue;
                 hashValue(h, c, @field(v, name));

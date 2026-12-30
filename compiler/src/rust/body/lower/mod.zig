@@ -227,7 +227,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
 fn conditionText(b: anytype, n: I, ensures: bool) Error!ids.Symbol {
     const tr = b.tree();
     const v = b.names.view(b.buffer);
-    const words = @import("../../names/extent.zig").conditionText(b.a, tr, v, n) catch |err| return switch (err) {
+    const words = @import("../../names/extent.zig").conditionWords(b.a, tr, v, n) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.MissingTokenSpelling => error.ExpressionSyntax,
     };

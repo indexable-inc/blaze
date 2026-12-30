@@ -10,6 +10,7 @@ const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
 const mem = std.mem;
 const add = @import("../../store/file_hash.zig").add;
+const number = @import("../../store/file_hash.zig").number;
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
@@ -173,11 +174,11 @@ pub const Tokens = struct {
         /// By content, which is the same in the next run while no address is. Equal origins hash differently as `loose`
         /// and as `kept`, but `keep` picks one of the two by their content alone.
         pub fn hash(o: Origins, h: anytype) void {
-            std.hash.autoHash(h, std.meta.activeTag(o));
+            number(h, @backingInt(std.meta.activeTag(o)));
             switch (o) {
                 .file => {},
                 .loose => |x| {
-                    std.hash.autoHash(h, x.len);
+                    number(h, x.len);
                     for (x) |origin| std.hash.autoHash(h, origin);
                 },
                 .kept => |k| {

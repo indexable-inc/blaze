@@ -8,6 +8,8 @@ const symbols = @import("../symbols.zig");
 const tokens = @import("tokens.zig");
 const Tag = tokens.Tag;
 const Room = tokens.Room;
+const dense = @import("../../store/dense.zig");
+const add = @import("../../store/file_hash.zig").add;
 const A = std.mem.Allocator;
 const mem = std.mem;
 
@@ -217,13 +219,12 @@ pub fn digest(scratch: A, bytes: []const u8) A.Error!?[32]u8 {
             .outer, .inner => {
                 const text = comment(it.bytes, x.start);
                 h.update(&.{ 1, @backingInt(x.kind) });
-                h.update(mem.asBytes(&@as(u32, @intCast(text.len))));
-                h.update(text);
+                add(&h, text);
             },
         };
         const Row = extern struct { len: u32, tag: u16, room: Room };
         h.update(&.{0});
-        h.update(mem.asBytes(&Row{
+        h.update(dense.one(&Row{
             .len = len,
             .tag = @backingInt(tag),
             .room = if (i == 0) .other else .of(word, @intCast(start - end), @fromBackingInt(@backingInt(tag))),

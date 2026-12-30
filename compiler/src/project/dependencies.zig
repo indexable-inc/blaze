@@ -8,6 +8,7 @@ const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const heap_image = @import("../store/heap_image.zig");
 const dense = @import("../store/dense.zig");
+const add = @import("../store/file_hash.zig").add;
 const session = @import("../rust/session.zig");
 const library_names = @import("library_names.zig");
 const library_image = @import("library_image.zig");
@@ -272,7 +273,7 @@ pub const Dependencies = struct {
     /// Where the answers on `names` lie. They point into it, so its bytes are part of their key.
     fn answers(d: *const Dependencies) Place {
         var h = Hash.init(.{});
-        text(&h, "answers of dependencies 1");
+        add(&h, "answers of dependencies 1");
         h.update(&d.below.key);
         h.update(dense.one(&d.names.?.identity()));
         var p = d.below;
@@ -407,26 +408,21 @@ fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.K
         std.mem.asBytes(&@import("../fast/shape.zig").all(&.{ Names, Root })),
         std.mem.asBytes(&library_image.shaped),
     }) |s| {
-        text(&h, s);
+        add(&h, s);
     }
-    for (keys, part) |*unit, in| if (in) text(&h, unit);
+    for (keys, part) |*unit, in| if (in) add(&h, unit);
     if (plan.macros) |m| {
         for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
             const macros = given orelse continue;
-            text(&h, macros.tools);
+            add(&h, macros.tools);
             for (part, 0..) |in, i| {
-                if (in) text(&h, if (i < macros.ids.len) (if (macros.ids[i]) |*id| id else "") else "none");
+                if (in) add(&h, if (i < macros.ids.len) (if (macros.ids[i]) |*id| id else "") else "none");
             }
         }
     }
     var out: heap_image.Key = undefined;
     h.final(&out);
     return out;
-}
-
-fn text(h: *Hash, s: S) void {
-    h.update(std.mem.asBytes(&@as(u64, s.len)));
-    h.update(s);
 }
 
 test "rust.mono an image of the dependencies answers as they do" {
