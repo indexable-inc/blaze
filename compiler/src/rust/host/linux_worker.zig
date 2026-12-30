@@ -970,18 +970,12 @@ test {
 /// For tests of the other arguments.
 const any_limits: Z = "1,1,1,1,1,16,1,1";
 
-test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
-    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+test "rust.host the Linux worker reads its limits in the order that the driver writes them" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const job = try parse(
-        a,
-        &.{
-            "worker", "1,2,3,4,8,6,7,5",  "/x/image",  "/ws/a", "/x/out",
-            "+exec",  "/ws/b/Cargo.toml", "/ws/b/src", "A=1",
-        },
-    );
+    const job = try parse(a, &.{ "worker", "1,2,3,4,8,6,7,5", "/x/image", "/ws/a", "/x/out", "+exec" });
     try testing.expectEqual(Limits{
         .cpu = 1,
         .file = 2,
@@ -992,6 +986,26 @@ test "rust.host a script on Linux sees the directories above what it may read, a
         .awaited_bytes = 7,
         .spare_bytes = 5,
     }, job.limits);
+    for ([_]Z{ "1,1,1,1,1,16,1", "1,1,1,1,1,0,1,1", "1,1,1,1,1,1025,1,1", "1,1,1,1,1,16,2,1" }) |bad| {
+        try testing.expectError(
+            error.HostArguments,
+            parse(a, &.{ "worker", bad, "/x/image", "/ws/a", "/x/out", "+exec" }),
+        );
+    }
+}
+
+test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const job = try parse(
+        a,
+        &.{
+            "worker", any_limits,         "/x/image",  "/ws/a", "/x/out",
+            "+exec",  "/ws/b/Cargo.toml", "/ws/b/src", "A=1",
+        },
+    );
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
         for (job.known) |known| {
             if (mem.eql(u8, known, path)) break;
@@ -1003,12 +1017,6 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     );
     try testing.expect(tool.tool);
     try testing.expectEqual(@as(u64, 256), tool.limits.processes);
-    for ([_]Z{ "1,1,1,1,1,16,1", "1,1,1,1,1,0,1,1", "1,1,1,1,1,1025,1,1", "1,1,1,1,1,16,2,1" }) |bad| {
-        try testing.expectError(
-            error.HostArguments,
-            parse(a, &.{ "worker", bad, "/x/image", "/ws/a", "/x/out", "+exec" }),
-        );
-    }
 }
 
 test "rust.host linux worker accepts +stdin inside tool cache and rejects paths outside it" {

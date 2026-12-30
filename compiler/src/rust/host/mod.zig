@@ -169,7 +169,12 @@ pub const Limits = struct {
                     l.all,
                 }),
                 74 => try fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
-                75 => "this machine had no room for more processes or memory",
+                75 => try fmt.allocPrint(
+                    a,
+                    "this machine had no room for more processes, or for {d} MiB of memory or more beside what it " ++
+                        "keeps for other programs",
+                    .{l.awaitedBytes() >> 20},
+                ),
                 76 => try fmt.allocPrint(a, "the limit of {d} processes", .{l.processes}),
                 78 => try fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
                 79 => try fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
@@ -702,6 +707,11 @@ test "rust.host limits format, with the memory that a run waits for, and report 
     try t.expectEqualStrings("the limit of 16 processes", (try Limits.program.met(a, .{ .exited = 76 })).?);
     try t.expectEqualStrings("the limit of 64 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
     try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
+    try t.expectEqualStrings(
+        "this machine had no room for more processes, or for 2048 MiB of memory or more beside what it keeps for " ++
+            "other programs",
+        (try Limits.tool.met(a, .{ .exited = 75 })).?,
+    );
     if (builtin.os.tag == .linux) {
         const tree = @import("linux_tree.zig");
         try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
