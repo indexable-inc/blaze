@@ -127,18 +127,10 @@ fn patternCallee(c: *const Crate, callee: Place) bool {
     while (c.within(at)) |inner| at = inner;
     const t = c.ast(at.buffer);
     if (t.tag(at.node) != .expr_path) return false;
-    const written = t.as(.expr_path, at.node).path;
-    const r = c.path(.{ .buffer = at.buffer, .node = written }) orelse {
-        // Only the check of the body knows the type that `.V` leaves out.
-        return t.as(.path, written).global == .expected;
-    };
-    // A type-relative path can still name a variant, as in `Alias::V` or `Self::V`.
-    if (r.unresolved != 0) return true;
-    return switch (r.res) {
-        .self_constructor => true,
-        .def => |def| c.column(def, .kind) == .constructor and !c.unit(def),
-        else => false,
-    };
+    // `.V` has no answer: only the check of the body knows its type. A refused path has its own error.
+    const r = c.path(.{ .buffer = at.buffer, .node = t.as(.expr_path, at.node).path }) orelse return true;
+    // A unit constructor takes no arguments.
+    return r.res == .err or r.constructs(c) and !(r.unresolved == 0 and r.res == .def and c.unit(r.res.def));
 }
 
 pub const Walk = struct {
@@ -905,7 +897,7 @@ pub const Walk = struct {
     }
 
     /// With this feature `{ _ }` and `gca!(_)` can stand for `_`. Any `_` that is a statement of such a block passes
-    /// here, and the check of the body refuses the wrong ones.
+    /// here. Lowering supports none of them yet and stops.
     fn nestedInferable(w: *Walk, position: Position) !Position {
         if (position != .inferable) return .value;
         return if (w.c.enables(try w.c.intern("gca_min_const_items"))) .inferable else .value;
@@ -1436,7 +1428,7 @@ pub const Walk = struct {
                         try walker.constant(
                             arg,
                             if (legacy.param(walker.c, i)) |x| .{ .parameter = x } else .argument,
-                            .value,
+                            try walker.nestedInferable(.inferable),
                         );
                     }
                 }
@@ -1717,12 +1709,13 @@ test "rust.names `_` is refused where a value is needed, and stands in patterns,
         infers ++ generic ++ "fn f() { let a: T<{ (_) }> = T::<1>; let b: [u8; { _ }] = [1]; }",
         infers ++ "macro_rules! m { () => { _ } } fn f() { let a: [u8; { m!{} #[cfg(any())] let x = 1; }] = [1]; }",
         infers ++ "macro_rules! m { () => {} } fn f() { let a: [u8; { m!{} _ }] = [1]; }",
+        infers ++ "fn f() { let a: [u8; unsafe { _ }] = [1]; }",
         direct ++ "fn f() { let a: [u8; gca!(_)] = [1]; }",
         "#[cfg(any())] fn f() { _ } fn g() { #[cfg(any())] _; }",
     }) |source| try expectFaults(source, .rust2021, &.{});
 
     const invalid: []const Fault = &.{.{ .syntax, "_" }};
-    const nested = "fn f() { let a = const { let x = _; 1 }; }";
+    const block = "fn f() { let a: [u8; { _ }] = [1]; }";
     for ([_][]const u8{
         "fn f() { let a = _; }",
         "fn f() { let a = (_); }",
@@ -1753,13 +1746,13 @@ test "rust.names `_` is refused where a value is needed, and stands in patterns,
         "enum E { A = _ }",
         infers ++ "enum E { A = _ }",
         infers ++ "fn f() { let a = _; }",
-        infers ++ nested,
+        infers ++ "fn f() { let a: [u8; const { _ }] = [1]; }",
         infers ++ "fn f() { let a: [u8; { 1 + _ }] = [1]; }",
         infers ++ generic ++ length ++ "fn f() { let a: T<{ n(_) }> = T::<1>; }",
-        "fn f() { let a: [u8; { _ }] = [1]; }",
+        block,
     }) |source| try expectFaults(source, .rust2021, invalid);
-    try expectFaults(nested, .blaze, invalid);
-    try expectFaults(nested, .blaze2027, invalid);
+    // Every Blaze edition has the feature.
+    try expectFaults(block, .blaze, &.{});
     try expectFaults(records ++ "fn f() { R(a: _) = R(a: 1); }", .blaze, &.{});
     try expectFaults(records ++ "type Q = R; fn f() { Q(a: _) = R(a: 1); }", .blaze, &.{});
     try expectFaults("union U { a: u8 } fn f() { U(a: _) = U(a: 1); }", .blaze, &.{});
@@ -1769,6 +1762,8 @@ test "rust.names `_` is refused where a value is needed, and stands in patterns,
     try expectFaults(records ++ "fn f() { R(a: _); }", .blaze, invalid);
     const missing = "fn f() { missing!() = _; }";
     try expectFaults(missing, .rust2021, &.{ .{ .unresolved_macro, "missing" }, .{ .syntax, "_" } });
+    const private = "mod m { pub struct P(u8); } fn f() { m::P(_) = 1; }";
+    try expectFaults(private, .rust2021, &.{.{ .private, "m" }});
 }
 
 test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {

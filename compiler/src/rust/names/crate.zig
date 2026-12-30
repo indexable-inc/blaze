@@ -619,7 +619,8 @@ pub const Crate = struct {
     }
 
     /// What stands for this node when a macro call, an attribute or a statement is looked through.
-    /// So is the group around what a macro was given as `$e:expr`. Written parentheses stay.
+    /// So is the group around what a macro was given as `$e:expr`. Written parentheses stay: they hide a `#[cfg]`, and
+    /// `(S)(_) = s` is no pattern.
     pub fn within(c: *const Crate, p: Place) ?Place {
         const t = c.ast(p.buffer);
         return switch (t.get(p.node)) {
