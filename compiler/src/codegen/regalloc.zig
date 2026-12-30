@@ -530,12 +530,13 @@ pub fn For(comptime Config: type) type {
                 fp_clobbers: ?[]const u16,
                 given: []const webs_.Given,
             ) CodegenError!Plan {
-                const profile = try frequency.profile(
+                const profile = try frequency.profileWithHeat(
                     scratch,
                     func,
                     u32,
                     callee_clobbers orelse &.{},
                     frequency.marked,
+                    frequency.maskHeat,
                 );
                 const often = profile.often;
                 const edge_often = profile.edge_often;

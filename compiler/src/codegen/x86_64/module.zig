@@ -271,9 +271,10 @@ const Batch = struct {
         return true;
     }
 
-    /// What a callee loses is known now. Whether it is rare was known before.
+    /// What a callee loses is known now. Coldness and profile heat metadata were set upfront.
     fn learn(mask: *u32, fp_mask: *u16, result: *const FunctionCode) void {
-        mask.* = (mask.* & frequency.rare) | result.clobber_mask;
+        comptime assert(0xffff & frequency.meta_mask == 0);
+        mask.* = (mask.* & frequency.meta_mask) | result.clobber_mask;
         fp_mask.* = result.fp_clobber_mask;
     }
 
@@ -550,8 +551,19 @@ fn compileImpl(
     const fp_masks = if (masks != null) try a.alloc(u16, count) else null;
     defer if (fp_masks) |table| a.free(table);
     if (masks) |table| {
+        var any_profile = false;
+        for (m.functions.items) |*f| {
+            if (f.profile_count != 0) {
+                any_profile = true;
+                break;
+            }
+        }
         for (table, m.functions.items) |*mask, *f| {
-            mask.* = full_abi | if (f.attrs.cold or f.attrs.noreturn_) frequency.rare else 0;
+            mask.* = full_abi | frequency.encodeMaskMeta(
+                any_profile,
+                f.profile_count,
+                f.attrs.cold or f.attrs.noreturn_,
+            );
         }
         @memset(fp_masks.?, full_fp_abi);
     }
@@ -1249,5 +1261,171 @@ test "x86 native store isolates non-leaf r15 codegen between SFI-free and SFI-be
         const got = try x86.compileStored(a, &built.m, .native, .{}, &cache);
         try t.expectEqual(tc.hits, cache.pack.hits);
         try t.expectEqual(tc.want_r15, build.writesR15(got.functionBytes(built.caller_id)));
+    }
+}
+
+test "x86 PGO outlines and splits 0-sample callee arms, packs cold loops, and rekeys native-1 cleanly" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    const build = struct {
+        fn make(a: Allocator, caller_cnt: u64, hot_cnt: u64, zero_cnt: u64, cold_loop_attr: bool) !ssa.Module {
+            var m: ssa.Module = .{};
+            // 0: hot_callee (non-cold)
+            {
+                var b = try ssa.SsaBuilder.init(a, "hot_callee", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                try b.ret(try b.add(try b.param(0), try b.constU64(11)));
+                var f = try b.finish();
+                f.profile_count = hot_cnt;
+                _ = try m.addFunction(a, f);
+            }
+            // 1: zero_callee (never marked attrs.cold — coldness comes purely from 0 profile samples!)
+            {
+                var b = try ssa.SsaBuilder.init(a, "zero_callee", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                try b.ret(try b.add(try b.param(0), try b.constU64(97)));
+                var f = try b.finish();
+                f.profile_count = zero_cnt;
+                _ = try m.addFunction(a, f);
+            }
+            // 2: caller with an inline 0-sample slow arm between entry and hot continuation
+            {
+                var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+                defer b.deinit();
+                const entry = try b.createBlock();
+                const zero_arm = try b.createBlock();
+                const hot_arm = try b.createBlock();
+                const join = try b.createBlock();
+
+                b.switchToBlock(entry);
+                const x = try b.param(0);
+                try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(10)), hot_arm, zero_arm);
+
+                b.switchToBlock(zero_arm);
+                const s0 = try b.mul(x, try b.constU64(3));
+                const s1 = try b.add(s0, try b.constU64(19));
+                const s2 = try b.call(1, .u64, &.{s1});
+                const s3 = try b.bitXor(s2, try b.constU64(0x55));
+                try b.writeVar(0, zero_arm, s3);
+                try b.jump(join);
+
+                b.switchToBlock(hot_arm);
+                const h0 = try b.call(0, .u64, &.{x});
+                try b.writeVar(0, hot_arm, h0);
+                try b.jump(join);
+
+                b.switchToBlock(join);
+                try b.ret(try b.readVar(0, join));
+
+                var f = try b.finish();
+                f.profile_count = caller_cnt;
+                _ = try m.addFunction(a, f);
+            }
+            // 3: cold loop function to verify cold functions skip 16-byte loop alignment NOP padding
+            {
+                var b = try ssa.SsaBuilder.init(a, "cold_loop", &.{.u64}, .u64);
+                defer b.deinit();
+                const entry = try b.createBlock();
+                const loop = try b.createBlock();
+                const exit = try b.createBlock();
+                b.switchToBlock(entry);
+                const n = try b.param(0);
+                try b.writeVar(0, entry, n);
+                try b.writeVar(1, entry, try b.constU64(0));
+                try b.jump(loop);
+                b.switchToBlock(loop);
+                const i = try b.readVar(0, loop);
+                const acc = try b.readVar(1, loop);
+                const next_acc = try b.add(acc, i);
+                const next_i = try b.sub(i, try b.constU64(1));
+                try b.writeVar(0, loop, next_i);
+                try b.writeVar(1, loop, next_acc);
+                try b.branch(next_i, loop, exit);
+                try b.sealBlock(loop);
+                b.switchToBlock(exit);
+                try b.sealBlock(exit);
+                try b.ret(next_acc);
+                var f = try b.finish();
+                f.attrs.cold = cold_loop_attr;
+                _ = try m.addFunction(a, f);
+            }
+            return m;
+        }
+    };
+
+    // 1. Compare unprofiled vs profiled hot/cold split & cold-function loop density.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const unprof_m = try build.make(a, 0, 0, 0, false);
+        const prof_m = try build.make(a, 5000, 4000, 0, true);
+        var unprof = try x86.compileStoredWithLayout(a, &unprof_m, .native, .{}, null, true);
+        defer unprof.deinit(a);
+        var prof = try x86.compileStoredWithLayout(a, &prof_m, .native, .{}, null, true);
+        defer prof.deinit(a);
+
+        // Without profile, zero_arm is not cold -> no cold split section.
+        try t.expectEqual(@as(u32, 0), unprof.cold_code_offset);
+        // With profile, caller's 0-sample callee arm splits cleanly into the cold section, shrinking hot caller bytes!
+        try t.expect(prof.cold_code_offset != 0);
+        try t.expect(prof.fn_byte_lens.items[2] < unprof.fn_byte_lens.items[2]);
+        // Cold loop function omits 16-byte loop alignment padding so it is strictly <= hot version.
+        try t.expect(prof.fn_byte_lens.items[3] <= unprof.fn_byte_lens.items[3]);
+
+        if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag == .linux) {
+            const jit = @import("../jit.zig");
+            var loaded = try jit.JitArena.load(a, &prof);
+            defer loaded.deinit();
+            const run_caller = try loaded.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, 2);
+            const run_loop = try loaded.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, 3);
+            try t.expectEqual(@as(u64, 16), run_caller(5));
+            try t.expectEqual(@as(u64, ((12 * 3 + 19) + 97) ^ 0x55), run_caller(12));
+            try t.expectEqual(@as(u64, 15), run_loop(5));
+        }
+    }
+
+    // 2. Verify native-1 cache keys rekey cleanly when callee profile counts or cold loop attrs change,
+    //    hit on repeat, and reuse caller on minor within-bucket callee jitter.
+    const Step = struct { caller: u64, hot: u64, zero: u64, cold_loop: bool = false, want_hits: usize };
+    for ([_]Step{
+        .{ .caller = 5000, .hot = 4096, .zero = 0, .want_hits = 0 },
+        .{ .caller = 5000, .hot = 4096, .zero = 0, .want_hits = 4 },
+        // Flipping callee heat buckets (4096 vs 0 -> 0 vs 4096) must invalidate caller + both callees;
+        // unrelated function 3 still hits.
+        .{ .caller = 5000, .hot = 0, .zero = 4096, .want_hits = 1 },
+        .{ .caller = 5000, .hot = 0, .zero = 4096, .want_hits = 4 },
+        // Minor within-bucket jitter on callee 1 (4096 -> 4200, same log2 bucket 13) keeps caller cached (3 hits)!
+        .{ .caller = 5000, .hot = 0, .zero = 4200, .want_hits = 3 },
+        // Toggling `attrs.cold` on cold_loop (affects loop alignment) rekeys only function 3 (3 hits).
+        .{ .caller = 5000, .hot = 0, .zero = 4200, .cold_loop = true, .want_hits = 3 },
+        .{ .caller = 5000, .hot = 0, .zero = 4200, .cold_loop = true, .want_hits = 4 },
+    }) |step| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const m = try build.make(a, step.caller, step.hot, step.zero, step.cold_loop);
+        var cache = try saved.Store.open(
+            a,
+            t.io,
+            root,
+            .{ .name = "x86-pgo-rekey" },
+            .x86_64_linux,
+            .{},
+            &m,
+        );
+        var cached = try x86.compileStoredWithLayout(a, &m, .native, .{}, &cache, true);
+        defer cached.deinit(a);
+        var fresh = try x86.compileStoredWithLayout(a, &m, .native, .{}, null, true);
+        defer fresh.deinit(a);
+        try t.expectEqual(step.want_hits, cache.pack.hits);
+        try t.expectEqualSlices(u8, fresh.bytes.items, cached.bytes.items);
+        try t.expectEqual(fresh.cold_code_offset, cached.cold_code_offset);
     }
 }
