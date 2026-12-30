@@ -785,22 +785,21 @@ test "rust.reuse a check of new functions in the image of a program says the sam
     });
 }
 
-/// The first line of a library with a constant that reads its line.
-const reads_line =
+/// The first line of a library, with what a constant needs to read its own line.
+const line_head =
     "#![feature(lang_items,intrinsics)] pub mod part; #[lang=\"panic_location\"] pub struct Location<'a> {filename:&'a str,pub line:u32,col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;\n";
+const line_constant = "pub const LINE:usize=caller_location().line as usize;";
 
 test "rust.reuse a constant that reads its own line is evaluated again when that line moves" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = reads_line;
-    // Line 2 of the first, and what needs it to be that.
-    const line = "pub const LINE:usize=caller_location().line as usize;";
-    const own = head ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}";
+    // The constant is on line 2 of the first, and needs to be.
+    const own = line_head ++ line_constant ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}";
     const other = "use app::LINE; const HERE:[i32;LINE]=[1,2]; fn main() {}";
     try compareSteps(4, &.{
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{
-            .lib = head ++ "// said\n" ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}",
+            .lib = line_head ++ "// said\n" ++ line_constant ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}",
             .part = "",
             .edited = null,
             .faults = true,
@@ -808,18 +807,24 @@ test "rust.reuse a constant that reads its own line is evaluated again when that
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{ .lib = "// said\n" ++ own, .part = "", .edited = null, .faults = true },
         // Only the crate above is wrong then.
-        .{ .lib = head ++ line, .part = "", .main = other, .edited = null, .faults = false },
-        .{ .lib = head ++ "\n" ++ line, .part = "", .main = other, .edited = null, .faults = true },
-        .{ .lib = head ++ line ++ " // said", .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = line_head ++ line_constant, .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = line_head ++ "\n" ++ line_constant, .part = "", .main = other, .edited = null, .faults = true },
         .{
-            .lib = head ++ line ++ " // said\n\n",
+            .lib = line_head ++ line_constant ++ " // said",
+            .part = "",
+            .main = other,
+            .edited = null,
+            .faults = false,
+        },
+        .{
+            .lib = line_head ++ line_constant ++ " // said\n\n",
             .part = "pub fn g()->i32 {1}",
             .main = other,
             .edited = null,
             .faults = false,
         },
         .{
-            .lib = head ++ "\n" ++ line ++ " // said\n\n",
+            .lib = line_head ++ "\n" ++ line_constant ++ " // said\n\n",
             .part = "pub fn g()->i32 {2}",
             .main = other,
             .edited = null,
@@ -839,8 +844,7 @@ test "rust.reuse a file that no constant reads its line in stays settled after a
     const rig: Rig = try .init(a, tmp.dir, 2);
     defer rig.pool.deinit();
     const part = "pub fn inner()->i32 {1}\n";
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = reads_line ++
-        "pub const LINE:usize=caller_location().line as usize;" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = line_head ++ line_constant });
     for ([_]struct { S, S, bool }{
         .{ "fn main() {}", part, false },
         // The verdict of the library is found by its lines, and an image needs its bodies all the same.
