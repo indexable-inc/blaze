@@ -63,6 +63,7 @@ comptime {
     _ = @import("fast/budget.zig");
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
+    _ = @import("fast/memory.zig");
     _ = @import("fast/meter.zig");
     _ = @import("fast/passing.zig");
     _ = @import("fast/shape.zig");

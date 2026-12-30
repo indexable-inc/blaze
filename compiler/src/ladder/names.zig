@@ -1338,7 +1338,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, out: *Io.Write
         };
     }
     var shared: ?Shared = if (base_library != null and packages.items.len != 1)
-        try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io)))
+        try .init(a, io, &base_library.?.front, .within(try @import("../fast/memory.zig").available(io)))
     else
         null;
     defer if (shared) |*s| s.deinit();

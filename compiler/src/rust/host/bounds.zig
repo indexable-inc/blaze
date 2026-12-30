@@ -215,6 +215,7 @@ test "rust.host.bounds worker.c has the same numbers, and reads the bounds in th
         try testing.expect(mem.startsWith(u8, rest[at..], reads));
         rest = rest[at + reads.len ..];
     }
+    try testing.expect(mem.startsWith(u8, rest, fmt.comptimePrint(" &end) == {d} ", .{Bounds.names.len})));
     inline for (comptime std.enums.values(Status)) |status| {
         var upper: [32]u8 = undefined;
         const name = std.ascii.upperString(&upper, @tagName(status));

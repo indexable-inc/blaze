@@ -15,7 +15,7 @@ const A = std.mem.Allocator;
 const Limits = @import("bounds.zig").Limits;
 const Status = @import("bounds.zig").Status;
 const cache = @import("cache.zig");
-const platform = @import("../../accel/platform.zig");
+const memory = @import("../../fast/memory.zig");
 const Io = std.Io;
 const fmt = std.fmt;
 const fs = std.fs;
@@ -263,7 +263,7 @@ pub const Runner = struct {
         self.missing = &.{};
         var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
-        const all_bytes = try platform.memoryBytes(self.io);
+        const all_bytes = try memory.total(self.io);
         const bounds = limits.bounds(all_bytes);
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
