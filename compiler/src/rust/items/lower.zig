@@ -447,7 +447,9 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (tr.tag(n) == .pat_lit) {
         const value = tr.as(.pat_lit, n).value;
         if (tr.tag(value) == .block) return constant(q, d, c, value, base);
-        // Whether it wraps is for a lint to say, and a bound has no definition that could be evaluated.
+        // A bound has no definition that could be evaluated, which would say this, and hear the lint for the other.
+        const int = numbers.integer(q.types, base);
+        if (tr.tag(value) == .expr_unary and (int == null or !int.?.signed)) return q.fail(d, "E0600");
         return try literal(q, d, value, base) orelse q.gap(d, "range bound that is too large for its type");
     }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
@@ -534,8 +536,8 @@ fn braced(q: anytype, d: Def, n: Index) Index {
     return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
-/// The value of a literal, or of one behind a minus. Null for a number that is too large for its type: the evaluation
-/// of a constant hears the lint `overflowing_literals`.
+/// The value of a literal, or of one behind a minus. Null for a number that is too large for its type, or for a minus
+/// where the type has none. The evaluation of the constant says so, and hears the lint `overflowing_literals`.
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!?ty.Const {
     const src = q.source(d);
     const negative = src.tree.tag(n) == .expr_unary;
@@ -560,10 +562,10 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!?ty.Const {
     if (counted != null) {
         if (q.types.tag(expected) != .prim) return q.fail(d, "unresolved integer constant type");
         const int = numbers.integer(q.types, expected) orelse return q.fail(d, mismatched_types);
-        if (negative and !int.signed) return q.fail(d, "E0600");
+        if (negative and !int.signed) return null;
         if (!int.fits(value, negative)) return null;
         if (negative) value = 0 -% value;
-    } else if (negative) return q.fail(d, "E0600");
+    } else if (negative) return null;
     return try numbers.integerTerm(q.types, expected, value);
 }
 
@@ -572,6 +574,7 @@ pub fn tooLarge(q: anytype, d: Def) Error!bool {
     const src = q.source(d);
     const tok = @backingInt(src.tree.token(q.column(d, .place).node));
     const t = try q.typeOf(d);
+    if (q.types.tag(t) != .prim) return false;
     const int = numbers.integer(q.types, t) orelse return false;
     const value = magnitude(src.tokens.tags[tok], q.text(src.tokens.text.at(tok)), q.types.get(t)) catch return false;
     return !int.fits(value orelse return false, false);

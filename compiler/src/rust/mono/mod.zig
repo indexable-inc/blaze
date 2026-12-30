@@ -1721,8 +1721,18 @@ pub const Queue = struct {
         return &(try self.graph(try .closed(self, f.def, f.args))).body;
     }
 
+    /// `reason` why the body of `d` is refused. A constant that calls `d` is not wrong itself, so it names `d`.
+    /// `Failure.told` names the constants.
+    fn inBody(self: *Queue, d: Def, reason: []const u8) A.Error![]const u8 {
+        const called = self.nested != 0 and switch (self.q.kind(d)) {
+            .fn_, .assoc_fn => true,
+            else => false,
+        };
+        return if (called) typed_tree.Refusal.during(self.a, reason, self.q.text(self.q.name(d))) else reason;
+    }
+
     fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {
-        self.out.fault = @tagName(fault.code);
+        self.out.fault = self.inBody(d, @tagName(fault.code)) catch |err| return err;
         self.out.flow_site = .{ .crate = d.crate, .origin = fault.origin };
         return self.refused(.flow, error.FlowFault);
     }
@@ -1737,16 +1747,7 @@ pub const Queue = struct {
             .body => |*b| return b,
             .faults => |fs| {
                 const f = fs[0];
-                const reason = try f.reason(self.a);
-                // A constant that calls `d` is not wrong itself. `Failure.told` names the constants.
-                const called = self.nested != 0 and switch (q.kind(d)) {
-                    .fn_, .assoc_fn => true,
-                    else => false,
-                };
-                self.out.fault = if (called)
-                    try typed_tree.Refusal.during(self.a, reason, q.text(q.name(d)))
-                else
-                    reason;
+                self.out.fault = try self.inBody(d, try f.reason(self.a));
                 if (f.member) self.out.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },

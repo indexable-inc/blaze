@@ -62,6 +62,23 @@ test "rust.mono a failed associated constant names the dependency and cause" {
     try testing.expect(mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
 }
 
+test "rust.mono a called function whose value moves twice is named, and the constant that calls it" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = try report(
+        arena.allocator(),
+        "",
+        "struct N; const fn two(a: N) -> u8 { let _b = a; let _c = a; 1 } " ++
+            "struct R; impl R { const X: u8 = two(N); } static S: u8 = two(N); const C: u8 = R::X;",
+    );
+    var reasons: [2]bool = @splat(false);
+    for (found.faults) |f| {
+        if (mem.eql(u8, f.reason, "moved while evaluating `two`")) reasons[0] = true;
+        if (mem.eql(u8, f.reason, "moved while evaluating `two` while evaluating `X`")) reasons[1] = true;
+    }
+    try testing.expectEqual(.{ true, true }, .{ reasons[0], reasons[1] });
+}
+
 test "rust.mono a number that no type can hold is told once" {
     var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

@@ -4110,6 +4110,11 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .code = 0,
             .text = "",
         },
+        .{
+            .src = "pub struct K<const N: usize>; pub fn f(_: K<-1>) {}",
+            .code = 1,
+            .text = "due to 1 error",
+        },
         // Its item and its body say the same of it.
         .{
             .src = "pub struct K<const N: u8>; pub struct S { pub x: K<256> } pub fn f() {}",
