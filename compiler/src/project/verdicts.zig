@@ -150,14 +150,19 @@ pub fn judge(
         }
     }
     var exact: Exact = .{ .a = a, .plan = plan, .all = all, .at = place };
+    const found_by_place = try a.alloc(bool, plan.units.len);
+    @memset(found_by_place, false);
     for (asked, units) |*root, i| {
         if (!root.whole or root.crate.faults().len != 0) {
             root.known = false;
             continue;
         }
-        root.known = try stored.has(checkedKey(all[i])) or (try stored.has(placedKey(all[i])) and
-            try stored.has(checkedKey((try exact.keys())[i])));
+        root.known = try stored.has(checkedKey(all[i]));
+        if (root.known or !try stored.has(placedKey(all[i]))) continue;
+        root.known = try stored.has(checkedKey((try exact.keys())[i]));
+        found_by_place[i] = root.known;
     }
+    notePlaces(plan, found_by_place);
     if (also) |extra| {
         if (extra.exact) |out| out.* = try exact.keys();
     }
@@ -250,6 +255,20 @@ const Bodies = struct {
         });
     }
 };
+
+/// A verdict that was found by a key of `Exact` follows from where tokens stand, and nobody asks for that again. So
+/// this says it, of those crates and of the ones below them, for `settled.zig` and `splice.zig`.
+fn notePlaces(plan: *const session.Plan, found: []bool) void {
+    var i = found.len;
+    while (i != 0) {
+        i -= 1;
+        if (!found[i]) continue;
+        for (plan.units[i].dependencies) |dep| found[dep.unit] = true;
+        const crate = plan.built[i] orelse continue;
+        var texts = crate.texts.keyIterator();
+        while (texts.next()) |file| crate.notePlaces(file.*);
+    }
+}
 
 /// By unit, whether an answer about it can follow from where a token stands, which `keys` do not say: somebody asked
 /// for a line or for the spaces of its text, or of the text of a crate below it. `keys` has the lines of a published

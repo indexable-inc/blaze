@@ -23,6 +23,7 @@ const ArrayList = std.ArrayList;
 const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
 const mem = std.mem;
 const fs = std.fs;
+const heap = std.heap;
 const slots = 1 << 12;
 const Head = extern struct {
     /// Of all that follows.
@@ -351,7 +352,7 @@ test "rust.check a package is settled until a file that its check read or missed
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -459,11 +460,67 @@ test "rust.check a package is settled until a file that its check read or missed
     }
 }
 
+test "rust.check a package whose constant reads its line is not settled after its edit was undone" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname='line'\nversion='1.0.0'\nedition='2024'\n",
+    });
+    const below = "#![feature(no_core)] #![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] trait Copy {} impl Copy for u32 {} impl Copy for &'static Location<'static> {}
+        \\#[lang="panic_location"] struct Location<'a> { filename: &'a str, line: u32, col: u32 }
+        \\#[rustc_intrinsic] const fn caller_location() -> &'static Location<'static>;
+        \\#[track_caller] const fn line() -> u32 { caller_location().line }
+        \\
+    ;
+    // Right only where the constant stands on the line after `below`.
+    const on = std.fmt.comptimePrint("{d}", .{comptime mem.count(u8, below, "\n") + 1});
+    const right = below ++ "const LINE: u32 = line(); pub fn here() -> [u8; LINE as usize] { [0; " ++ on ++
+        "] } fn main() {}";
+    for ([_]struct { S, u8 }{ .{ "", 0 }, .{ "// moved\n", 1 }, .{ "", 0 }, .{ "// moved\n", 1 } }, 0..) |step, n| {
+        errdefer std.debug.print("step {d}\n", .{n});
+        const before, const status = step;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = try mem.concat(a, u8, &.{ before, right }) });
+        var cache = try project.registry(a, t.io, null);
+        const o: project.Options = .{ .dir = root, .backing = t.allocator, .goal = .targets };
+        const ready: project.Ready = try .of(a, &cache, null, o);
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "");
+        try t.expect(try record.holds(a, root, ready.reader(t.io), .{}) != .yes);
+        var witness: files.Witness = .{ .a = a, .io = t.io };
+        var opened = try ready.open(a, null, t.io, o, &witness);
+        defer opened.release();
+        var db = try opened.front.queries(1);
+        const report = try @import("verdicts.zig").judge(
+            a,
+            t.allocator,
+            t.io,
+            &db,
+            try opened.crates(a),
+            &opened.plan,
+            .{ .home = root, .base = @splat(0) },
+            null,
+            .{},
+            .flow,
+            null,
+            null,
+        );
+        try t.expectEqual(status, report.status());
+        if (status == 0) try record.keep(a, .{}, &witness, try opened.made(a), null);
+    }
+}
+
 test "rust.check a build is settled until a byte of its sources or its program changes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -513,7 +570,7 @@ test "rust.reuse a built settled record marks plain sources as editable lines wi
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
