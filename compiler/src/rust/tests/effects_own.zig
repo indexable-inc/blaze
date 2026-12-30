@@ -187,6 +187,7 @@ test "rust.ext_effects a panic that constants rule out is none" {
     // As `u64::from(u32)` does in a build with assertions.
     const bounds = "const SMALL:u32=4294967295; const LARGE:u64=18446744073709551615; const LEAST:i8=-128; ";
     const zero = "#[lang=\"panic_const_div_by_zero\"] fn zero()->! { loop {} } ";
+    const over = "#[lang=\"panic_const_div_overflow\"] fn over()->! { loop {} } ";
     const choose = "fn f<const N:usize>()->i32 { match N { 8 => 8, 16 => 16, 24 => booms(), 32 => 32, _ => 0 } } ";
     try all(&.{
         .{ choose ++ entry ++ "/ {} { f::<16>() }", .{ .row = 0 } },
@@ -237,14 +238,20 @@ test "rust.ext_effects a panic that constants rule out is none" {
             "const LOW:f64=-0.0; fn f()->i32 / {} { if LOW == 0.0 { booms() } else { 3 } } " ++ entry ++ "{ f() }",
             .{ .fault = "Forbidden effect panic in f -> booms -> boom" },
         },
-        // Those of an address and of a `u24` do not.
+        // Those of an address do not.
         .{
             "const P:*const u8=0 as *const u8; const Q:*const u8=8 as *const u8; fn f()->i32 / {} { if P == Q { booms() } else { 3 } } " ++
                 entry ++
                 "{ f() }",
             .{ .row = 0 },
         },
+        // A cast to or from a type of 24 bits keeps the number.
         .{ "fn f()->i32 / {} { if 1u24 as u32 > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
+        .{
+            "fn f()->i32 / {} { if 1u32 as u24 as u32 > 3 { booms() } else { 3 } } " ++ entry ++ "{ f() }",
+            .{ .row = 0 },
+        },
+        .{ "fn f()->i32 / {} { if -3i24 as i32 > 0 { booms() } else { 3 } } " ++ entry ++ "{ f() }", .{ .row = 0 } },
         // What is below zero is a target by its bits.
         .{
             bounds ++ "fn f()->i32 / {} { match LEAST { -128 => booms(), _ => 3 } } " ++ entry ++ "{ f() }",
@@ -268,6 +275,49 @@ test "rust.ext_effects a panic that constants rule out is none" {
         .{ zero ++ "fn f(n:u32)->u32 / {} { n / 8 } " ++ entry ++ "{ f(9) as i32 }", .{ .row = 0 } },
         .{
             zero ++ "fn f(n:u32,d:u32)->u32 { n / d } " ++ entry ++ "/ {} { f(9,3) as i32 }",
+            .{ .fault = "Forbidden effect panic in main -> f" },
+        },
+        .{
+            zero ++
+                "const LOW:f64=-1.0; fn f(n:u32)->u32 { n / ((1.0 < LOW) as u32) } " ++
+                entry ++
+                "/ {} { f(9) as i32 }",
+            .{ .fault = "Forbidden effect panic in main -> f" },
+        },
+        // Only the number of the call decides these, so nothing looks at them before the call is known.
+        .{
+            zero ++ over ++ "fn f<const N:i32>(n:i32)->i32 { n / N } " ++ entry ++ "/ {} { f::<8>(9) }",
+            .{ .row = 0 },
+        },
+        .{
+            zero ++ over ++ "fn f<const N:i32>(n:i32)->i32 { n / N } " ++ entry ++ "/ {} { f::<-1>(9) }",
+            .{ .fault = "Forbidden effect panic in main -> f" },
+        },
+        .{
+            zero ++ "fn f<const N:usize>(n:usize)->usize { let a=N; let b=a; let c=b; n / c } " ++
+                entry ++
+                "/ {} { f::<8>(9) as i32 }",
+            .{ .row = 0 },
+        },
+        // A copy keeps the number that it took, whatever is written to the first name later.
+        .{
+            zero ++ "fn f<const N:usize>()->usize { let mut d=N; let e=d; d=5; 9 / e } " ++
+                entry ++
+                "/ {} { f::<0>() as i32 }",
+            .{ .fault = "Forbidden effect panic in main -> f" },
+        },
+        .{
+            zero ++ "fn f<const N:usize>()->usize { let mut d=N; let e=d; d=0; 9 / e } " ++
+                entry ++
+                "/ {} { f::<5>() as i32 }",
+            .{ .row = 0 },
+        },
+        .{
+            zero ++ "fn f<const N:usize>()->usize { 9 / (N & 4) } " ++ entry ++ "/ {} { f::<12>() as i32 }",
+            .{ .row = 0 },
+        },
+        .{
+            zero ++ "fn f<const N:usize>()->usize { 9 / (N & 3) } " ++ entry ++ "/ {} { f::<12>() as i32 }",
             .{ .fault = "Forbidden effect panic in main -> f" },
         },
     });

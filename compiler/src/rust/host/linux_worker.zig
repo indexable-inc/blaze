@@ -839,7 +839,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
     }
 }
 
-fn now() u64 {
+pub fn now() u64 {
     var t: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));

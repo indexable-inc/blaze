@@ -14,24 +14,8 @@ pub const Certain = struct {
 
     /// The assertion at the end of block `n` always holds.
     pub fn holds(c: Certain, n: usize, x: @FieldType(g.Terminator, "assert")) !bool {
-        const place = switch (x.cond) {
-            .constant => return false,
-            .copy, .move => |y| y,
-        };
-        if (place.path.len == 0) return try c.truth(n, place.local, 0) == x.expected;
-        // `x << 3` gives a pair, with whether it went over.
-        const rows = c.statements(n);
-        var i = rows.len;
-        while (i > 0) {
-            i -= 1;
-            if (rows[i] != .assign or rows[i].assign.place.local != place.local) continue;
-            const made = rows[i].assign.value;
-            if (rows[i].assign.place.path.len != 0 or made != .checked or x.expected) return false;
-            if (made.checked.op != .shl and made.checked.op != .shr) return false;
-            const by = try c.number(n, made.checked.rhs, 0) orelse return false;
-            return by >= 0 and by < (c.width(made.checked.lhs) orelse return false);
-        }
-        return false;
+        const cond = try c.settled(n, c.statements(n).len, x.cond, 0) orelse return false;
+        return (cond != 0) == x.expected;
     }
 
     /// The block that every run goes to from `n`. A constant may have been
@@ -48,14 +32,20 @@ pub const Certain = struct {
     /// Holds each value of 128 bits, with a sign or without.
     const Wide = i130;
 
+    /// How many steps `settled` goes back. A division of unsigned numbers by a constant that went through three names
+    /// takes nine: the comparison with zero, the divisor, two for each name, and the constant. Each step can ask for
+    /// two operands, so it is low.
+    const steps_max = 9;
+
     /// What `x` is before statement `end` of block `n`.
     fn settled(c: Certain, n: usize, end: usize, x: g.Operand, depth: u8) anyerror!?Wide {
-        if (depth == 8) return null;
+        if (depth == steps_max) return null;
         const place = switch (x) {
             .constant => |k| return c.known(k),
             .copy, .move => |y| y,
         };
-        if (place.path.len != 0) return null;
+        const flag = c.isFlag(place);
+        if (place.path.len != 0 and !flag) return null;
         const rows = c.statements(n);
         var i = end;
         const made = while (i > 0) {
@@ -64,6 +54,7 @@ pub const Certain = struct {
             if (rows[i].assign.place.path.len != 0) return null;
             break rows[i].assign.value;
         } else c.onlyConstant(place.local) orelse return null;
+        if (flag != (made == .checked)) return null;
         const value: Wide = switch (made) {
             .use => |y| try c.settled(n, i, y, depth + 1) orelse return null,
             .cast => |y| cast: {
@@ -75,26 +66,45 @@ pub const Certain = struct {
                 if (y.op != .not or c.body.locals[@backingInt(place.local)].ty != T.bool) return null;
                 break :not 1 - (try c.settled(n, i, y.value, depth + 1) orelse return null);
             },
-            .binary => |y| looks: {
-                switch (y.op) {
-                    .eq, .ne, .lt, .le, .gt, .ge => {},
-                    else => return null,
-                }
-                const left = try c.settled(n, i, y.lhs, depth + 1) orelse return null;
-                const right = try c.settled(n, i, y.rhs, depth + 1) orelse return null;
-                break :looks @intFromBool(switch (y.op) {
-                    .eq => left == right,
-                    .ne => left != right,
-                    .lt => left < right,
-                    .le => left <= right,
-                    .gt => left > right,
-                    .ge => left >= right,
-                    else => unreachable,
-                });
+            .binary => |y| switch (y.op) {
+                // One zero is enough, whatever the other is.
+                .bit_and => both: {
+                    const left = try c.settled(n, i, y.lhs, depth + 1);
+                    const right = try c.settled(n, i, y.rhs, depth + 1);
+                    if (left == 0 or right == 0) break :both 0;
+                    break :both (left orelse return null) & (right orelse return null);
+                },
+                .eq, .ne, .lt, .le, .gt, .ge => looks: {
+                    const left = try c.settled(n, i, y.lhs, depth + 1) orelse return null;
+                    const right = try c.settled(n, i, y.rhs, depth + 1) orelse return null;
+                    break :looks @intFromBool(switch (y.op) {
+                        .eq => left == right,
+                        .ne => left != right,
+                        .lt => left < right,
+                        .le => left <= right,
+                        .gt => left > right,
+                        .ge => left >= right,
+                        else => unreachable,
+                    });
+                },
+                else => return null,
+            },
+            // Whether `x << 3` went over. What it gives is not known here, nor whether `x + 1` goes over.
+            .checked => |y| over: {
+                if (y.op != .shl and y.op != .shr) return null;
+                const by = try c.settled(n, i, y.rhs, depth + 1) orelse return null;
+                if (by < 0 or by >= (c.width(y.lhs) orelse return null)) return null;
+                break :over 0;
             },
             else => return null,
         };
         return if (c.shared(place.local)) null else value;
+    }
+
+    /// The second half of what a checked operation gives: whether it went over.
+    fn isFlag(c: Certain, x: g.Place) bool {
+        const steps = c.body.projection(x);
+        return steps.len == 1 and steps[0] == .field and steps[0].field.index == 1;
     }
 
     /// Another name can write to `local`.
@@ -119,20 +129,6 @@ pub const Certain = struct {
         return c.body.statements[x.start..][0..x.len];
     }
 
-    /// What `local` has at the end of block `n`, when that block or the only assignment of the body says it.
-    fn given(c: Certain, n: usize, local: g.Local) ?g.Rvalue {
-        if (c.shared(local)) return null;
-        const rows = c.statements(n);
-        var i = rows.len;
-        while (i > 0) {
-            i -= 1;
-            if (rows[i] == .assign and rows[i].assign.place.local == local) {
-                return if (rows[i].assign.place.path.len == 0) rows[i].assign.value else null;
-            }
-        }
-        return c.onlyConstant(local);
-    }
-
     /// A caller also rules out writes through another name with `shared`.
     fn onlyConstant(c: Certain, local: g.Local) ?g.Rvalue {
         if (@backingInt(local) != 0 and @backingInt(local) <= c.body.args) return null;
@@ -153,50 +149,6 @@ pub const Certain = struct {
         // Only a constant is the same in every block.
         const x = only orelse return null;
         return if (x == .use and x.use == .constant) x else null;
-    }
-
-    fn truth(c: Certain, n: usize, local: g.Local, depth: u8) anyerror!?bool {
-        if (depth == 8) return null;
-        const x = switch (c.given(n, local) orelse return null) {
-            .use => |y| return (try c.number(n, y, depth) orelse return null) != 0,
-            .binary => |y| y,
-            else => return null,
-        };
-        if (x.op == .bit_and) {
-            // One no is enough.
-            const left = try c.side(n, x.lhs, depth);
-            const right = try c.side(n, x.rhs, depth);
-            if (left == false or right == false) return false;
-            return if (left == true and right == true) true else null;
-        }
-        const left = try c.number(n, x.lhs, depth) orelse return null;
-        const right = try c.number(n, x.rhs, depth) orelse return null;
-        return switch (x.op) {
-            .eq => left == right,
-            .ne => left != right,
-            // Lengths and indices, which have no sign.
-            .lt => left < right,
-            else => null,
-        };
-    }
-
-    fn side(c: Certain, n: usize, x: g.Operand, depth: u8) !?bool {
-        return switch (x) {
-            .constant => (try c.number(n, x, depth) orelse return null) != 0,
-            .copy, .move => |y| if (y.path.len == 0) try c.truth(n, y.local, depth + 1) else null,
-        };
-    }
-
-    fn number(c: Certain, n: usize, x: g.Operand, depth: u8) anyerror!?Wide {
-        if (depth == 8) return null;
-        switch (x) {
-            .constant => |k| return c.known(k),
-            .copy, .move => |y| {
-                if (y.path.len != 0) return null;
-                const made = c.given(n, y.local) orelse return null;
-                return if (made == .use) c.number(n, made.use, depth + 1) else null;
-            },
-        }
     }
 
     /// The number that a constant is, unless it is a float.

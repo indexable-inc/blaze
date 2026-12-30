@@ -557,6 +557,10 @@ test "rust.flow a guard runs for each alternative, and a parameter takes any pat
             220803,
         },
         .{
+            "fn g(x:(i32,i32),k:&i32,l:i32)->i32{let c=||match x{(a,_)|(_,a) if {let _=l; a==*k}=>a,_=>7}; c()} fn f()->i32{g((1,2),&2,3)*10+g((1,1),&2,3)}",
+            27,
+        },
+        .{
             "fn p(ref mut x:i32,y@(a,_):(i32,i32),ref z:i32)->i32{*x=*x+1; *x*1000+y.1*100+a*10+*z} fn f()->i32{p(1,(3,4),5)}",
             2435,
         },
@@ -2030,6 +2034,18 @@ test "rust.flow a wrapper that coerces as its reference does shortens the object
         .{ "fn f<'s,'a:'s>(x:P<&'s mut (dyn Tr+'s)>)->P<&'s mut (dyn Tr+'a)> {x}" ++ n, 1 },
         .{ "fn f<'s,'a:'s>(x:P<&'s mut (dyn Tr+'a)>)->P<&'a mut (dyn Tr+'a)> {x}" ++ n, 1 },
         .{ "fn f<'s,'a:'s>(x:Q<&'s mut (dyn Tr+'a)>)->Q<&'s mut (dyn Tr+'s)> {x}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow a reborrow shortens the bound of an object as a move does" {
+    const n = " trait Tr{} struct H<T:?S>(*mut T); fn go(x:&mut dyn Tr){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(a:&mut dyn Tr,b:&mut dyn Tr,c:bool) {go(if c{b}else{a}); go(a)}" ++ n, 0 },
+        .{ "fn f(a:&mut dyn Tr,b:&mut dyn Tr,c:bool) {let r:&mut dyn Tr=if c{b}else{a}; go(a); go(r)}" ++ n, 499 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut (dyn Tr+'s))->&'s mut (dyn Tr+'a) {&mut *x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut &'s mut (dyn Tr+'a))->&'s mut &'s mut (dyn Tr+'s) {&mut *x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut H<dyn Tr+'a>)->&'s mut H<dyn Tr+'s> {&mut *x}" ++ n, 1 },
     });
 }
 
