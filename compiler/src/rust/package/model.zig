@@ -49,8 +49,7 @@ pub const Overflowing = enum {
     capped,
     forbidden,
 
-    /// The level that the attribute `word` sets. A manifest has the same words but `expect`. Null if it is none for
-    /// lints.
+    /// The level that the attribute `word` sets, or null if it sets none. A manifest has the same words except `expect`.
     pub fn of(word: S) ?Overflowing {
         const Word = enum { allow, warn, expect, deny, forbid };
         return switch (std.meta.stringToEnum(Word, word) orelse return null) {

@@ -20,6 +20,7 @@ const Team = @import("../fast/team.zig").Team;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
 const Crate = names.Crate;
+const IdMap = @import("map.zig").Map;
 const A = std.mem.Allocator;
 const S = []const u8;
 const builtin = @import("names/builtin.zig");
@@ -27,7 +28,6 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const mem = std.mem;
 const testing = std.testing;
-const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 
 /// rustc gives this error no number: "lifetime may not live long enough".
 pub const lifetime = 1;
@@ -997,12 +997,12 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
 /// its type, so one without a name fails too where another in that body does.
 const Repeats = struct {
     q: *Database.Worker,
-    in_body: AutoHashMapUnmanaged(Def, void) = .empty,
+    in_body: IdMap(Def, void) = .empty,
     /// Those with a fault at the item.
-    at_item: AutoHashMapUnmanaged(Def, void) = .empty,
+    at_item: IdMap(Def, void) = .empty,
     /// Those that are cut because of one of the others. The report shows that one. If it stands around the cut, it can
     /// come from the cut and has to stay, so such a cut is not here.
-    cut: AutoHashMapUnmanaged(Def, void) = .empty,
+    cut: IdMap(Def, void) = .empty,
 
     /// All lanes are done.
     fn init(a: A, lanes: []Lane) A.Error!Repeats {
@@ -1349,7 +1349,7 @@ fn either(
     const repeats: Repeats = try .init(a, lanes);
     var told: std.StringHashMapUnmanaged(void) = .empty;
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
-    var spots: AutoHashMapUnmanaged(Spot, void) = .empty;
+    var spots: IdMap(Spot, void) = .empty;
     var cuts: ArrayList(Fault) = .empty;
     const unsettled = try a.alloc(bool, db.offsets.len);
     @memset(unsettled, false);
