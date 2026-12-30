@@ -4121,6 +4121,21 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .code = 1,
             .text = "this number does not fit in `u8`, while evaluating `bad`",
         },
+        .{
+            .src = "pub const fn bad() -> u8 { 256 } pub static W: u8 = bad(); pub fn f() {}",
+            .code = 1,
+            .text = "this number does not fit in `u8`, while evaluating `bad`",
+        },
+        .{
+            .src = "struct R; impl R { const X: u8 = 256; } pub struct K<const N: u8>; pub fn f(_: K<{ R::X }>) {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`, while evaluating `X`",
+        },
+        .{
+            .src = "struct R; impl R { const X: u8 = 256; } #[repr(u8)] pub enum E { A = R::X } pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`, while evaluating `X`",
+        },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });

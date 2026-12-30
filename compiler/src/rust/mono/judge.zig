@@ -56,16 +56,9 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     if (at == d or at == Def.none) {
         if (failure.query) |f| at = f.def;
     }
-    while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
     const reason = if (failure.query) |f| q.text(f.reason) else try refusals.words(q.a, err, failure.words);
     const state: State = if (failure.query) |f| f.state else if (refusals.program(err) == null) .gap else .wrong;
-    if (at != Def.none and at != d and q.name(at) != .empty)
-        return q.report(
-            d,
-            state,
-            try @import("../body/typed.zig").Reason.during(q.a, reason, q.text(q.name(at))),
-        );
-    return q.report(d, state, reason);
+    return q.report(d, state, try mono.Queue.blaming(q, q.a, d, at, reason));
 }
 
 fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {

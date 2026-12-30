@@ -653,12 +653,12 @@ test "rust.items a number written as a const argument fits its type" {
         "fn f(_:[u8;0x1_0000_0000_0000_0005]){}",
         "type A=[u8;0x1_0000_0000_0000_0005]; fn f(_:A){}",
     }) |text| try expectItems(.rust2024, lang ++ text, "integer_out_of_range usize");
-    // The bound of a range has no definition that could be evaluated.
-    inline for (.{ .{ "u8 is 0..=300", "u8" }, .{ "i8 is -129..=3", "i8" } }) |row| try expectItems(
+    // Not so the bound of a range, which wraps in rustc if the lint is allowed.
+    inline for (.{ "u8 is 0..=300", "i8 is -129..=3", "u8 is (0..=1 | 3..=300)" }) |bound| try expectItems(
         .rust2024,
         lang ++ "#[rustc_builtin_macro(pattern_type)] macro_rules! refined{($($t:tt)*)=>{}} struct S(refined!(" ++
-            row[0] ++ "));",
-        "integer_out_of_range " ++ row[1],
+            bound ++ "));",
+        "range bound that is too large for its type",
     );
     // A suffix that scales a number does not hide its size.
     inline for (.{

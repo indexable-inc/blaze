@@ -8,7 +8,6 @@ const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
-const Reason = @import("../body/typed.zig").Reason;
 const query = @import("../types/query.zig");
 const Error = query.Error;
 const Def = ids.Def;
@@ -448,9 +447,8 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (tr.tag(n) == .pat_lit) {
         const value = tr.as(.pat_lit, n).value;
         if (tr.tag(value) == .block) return constant(q, d, c, value, base);
-        // A bound never wraps, as in the range of a pattern.
-        const large: Reason = .{ .code = .integer_out_of_range, .left = @tagName(q.types.get(base).prim) };
-        return try literal(q, d, value, base) orelse q.failAt(d, value, try large.write(q.a));
+        // Whether it wraps is for a lint to say, and a bound has no definition that could be evaluated.
+        return try literal(q, d, value, base) orelse q.gap(d, "range bound that is too large for its type");
     }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
@@ -569,15 +567,13 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!?ty.Const {
     return try numbers.integerTerm(q.types, expected, value);
 }
 
-/// Whether `d` is a literal that its type cannot hold.
+/// Whether `d` is a literal that its type cannot hold. False too for a text that `literal` refuses, and so its use.
 pub fn tooLarge(q: anytype, d: Def) Error!bool {
     const src = q.source(d);
     const tok = @backingInt(src.tree.token(q.column(d, .place).node));
     const t = try q.typeOf(d);
     const int = numbers.integer(q.types, t) orelse return false;
-    // Its use refuses any other text.
-    const value = magnitude(src.tokens.tags[tok], q.text(src.tokens.text.at(tok)), q.types.get(t)) catch |err|
-        return err == error.Overflow;
+    const value = magnitude(src.tokens.tags[tok], q.text(src.tokens.text.at(tok)), q.types.get(t)) catch return false;
     return !int.fits(value orelse return false, false);
 }
 
