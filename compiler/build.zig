@@ -508,13 +508,13 @@ fn claim(step: *Build.Step.Compile, gigabytes: u64) void {
 }
 
 /// The files of the compiler that the maintainer's tools use too.
-fn addShared(b: *Build, tools: *Build.Module, target: Build.ResolvedTarget) void {
+fn addShared(b: *Build, tools: *Build.Module) void {
     for ([_][2][]const u8{
         .{ "rust_lexer", "src/dev_lexer.zig" },
         .{ "sample_report", "src/project/sample_report.zig" },
         .{ "host_bounds", "src/rust/host/bounds.zig" },
     }) |file| {
-        tools.addImport(file[0], b.createModule(.{ .root_source_file = b.path(file[1]), .target = target }));
+        tools.addImport(file[0], b.createModule(.{ .root_source_file = b.path(file[1]) }));
     }
 }
 
@@ -528,7 +528,7 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
         .optimize = .safe,
         .link_libc = true,
     });
-    addShared(b, host, b.graph.host);
+    addShared(b, host);
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -553,7 +553,7 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
-    addShared(b, there, target);
+    addShared(b, there);
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));

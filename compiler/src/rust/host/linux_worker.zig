@@ -711,7 +711,12 @@ pub fn run(a: A, job: Job) !Status {
 fn readyBytes(spare_bytes: u64) !u64 {
     var text: [4096]u8 = undefined;
     const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
-    return (number(said, "MemAvailable:") orelse return error.HostMemoryUnknown) -| spare_bytes;
+    const row = "MemAvailable:";
+    const at = mem.find(u8, said, row) orelse return error.HostMemoryUnknown;
+    var words = mem.tokenizeAny(u8, said[at + row.len ..], " \n");
+    const ready_kib = fmt.parseInt(u64, words.next() orelse return error.HostMemoryUnknown, 10) catch
+        return error.HostMemoryUnknown;
+    return ready_kib * 1024 -| spare_bytes;
 }
 
 /// Waits until a new run has room.
@@ -730,12 +735,6 @@ pub fn resident() !u64 {
     var words = mem.tokenizeScalar(u8, read("/proc/self/statm", &text) orelse return error.HostMemoryUnknown, ' ');
     _ = words.next();
     return try fmt.parseInt(u64, words.next() orelse return error.HostMemoryUnknown, 10) * heap.pageSize();
-}
-
-fn number(text: S, name: S) ?u64 {
-    const at = mem.find(u8, text, name) orelse return null;
-    var words = mem.tokenizeAny(u8, text[at + name.len ..], " \n");
-    return (fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) * 1024;
 }
 
 pub fn pipe() error{HostPipe}![2]Fd {
