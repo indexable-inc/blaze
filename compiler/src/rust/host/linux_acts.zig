@@ -692,6 +692,9 @@ fn pause() noreturn {
     while (true) _ = linux.nanosleep(&.{ .sec = 1000, .nsec = 0 }, null);
 }
 
+/// Those of a run that waits for its whole limit and keeps nothing for others.
+const script_limits: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
+
 /// Holds this many bytes until the process ends.
 fn fill(size_bytes: usize) bool {
     const bytes = heap.page_allocator.alloc(u8, size_bytes) catch return false;
@@ -838,22 +841,25 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             return 0;
         }
     };
-    for ([_]struct { do: *const fn (*const Place) usize, spare_bytes: u64, want: worker.Status }{
-        .{ .do = Hold.forever, .spare_bytes = std.math.maxInt(u64), .want = .busy },
-        .{ .do = Hold.some, .spare_bytes = 0, .want = .done },
+    for ([_]struct { do: *const fn (*const Place) usize, spare_bytes: u64, status: worker.Status, result: ?usize }{
+        .{ .do = Hold.forever, .spare_bytes = std.math.maxInt(u64), .status = .busy, .result = null },
+        .{ .do = Hold.some, .spare_bytes = 0, .status = .done, .result = 0 },
     }) |case| {
         var small = job;
         small.limits.awaited_bytes = 0;
         small.limits.spare_bytes = case.spare_bytes;
         const got = try attempt(a, &p, case.do, small);
-        if (got.status != case.want or (case.want == .done and got.result != 0)) {
-            failures += 1;
-            debug.print("WRONG a run past what it waited for gave {?d} and ended with {t}, and shall end with {t}\n", .{
+        if (got.status == case.status and got.result == case.result) continue;
+        failures += 1;
+        debug.print(
+            "WRONG a run past what it waited for: it gave {?d} and ended with {t}, and shall be {?d} and {t}\n",
+            .{
                 got.result,
                 got.status,
-                case.want,
-            });
-        }
+                case.result,
+                case.status,
+            },
+        );
     }
     job.grants = &(grants ++ worker.random);
     const devices = try attempt(a, &p, struct {
@@ -1289,10 +1295,9 @@ test "rust.host a script with tools may run programs in build dependencies, stil
     }.run, null);
     try t.expectEqual(@as(?usize, 10), free_probe.result);
 
-    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
     const tools_job = try worker.parse(a, &.{
-        "worker", limits_arg, f.image, f.source, f.out,
-        "+exec",  "+tools",   f.shims, f.priv,   "+exec-read",
+        "worker", script_limits, f.image, f.source, f.out,
+        "+exec",  "+tools",      f.shims, f.priv,   "+exec-read",
         f.dep,    f.docs,
     });
     // 1. Static binary in build-dependency succeeds (exact exit 0) and inherits full confinement.
@@ -1358,10 +1363,10 @@ test "rust.host a script with tools may run programs in build dependencies, stil
 
     // 4. Non-+tools script and proc-macro can read the dependency directory but cannot execve anything in it.
     const plain_script_job = try worker.parse(a, &.{
-        "worker", limits_arg, f.image, f.source, f.out, "+exec", f.dep, f.docs,
+        "worker", script_limits, f.image, f.source, f.out, "+exec", f.dep, f.docs,
     });
     const macro_job = try worker.parse(a, &.{
-        "worker", limits_arg, f.image, f.source, f.out, "+exec", "+library", f.lib, f.dep,
+        "worker", script_limits, f.image, f.source, f.out, "+exec", "+library", f.lib, f.dep,
     });
     for ([_]worker.Job{ plain_script_job, macro_job }) |no_tools_job| {
         const can_read = try attempt(a, p, struct {
@@ -1732,11 +1737,10 @@ test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME wi
     }.f, null);
     try t.expect(ok(free_secret.result.?));
 
-    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
     const jobs = [_]worker.Job{
-        try worker.parse(a, &.{ "worker", limits_arg, image, source, out, "+exec", "+home", home }),
+        try worker.parse(a, &.{ "worker", script_limits, image, source, out, "+exec", "+home", home }),
         try worker.parse(a, &.{
-            "worker", limits_arg, image, source, out, "+exec", "+tools", shims, priv, "+home", home,
+            "worker", script_limits, image, source, out, "+exec", "+tools", shims, priv, "+home", home,
         }),
     };
     for (jobs) |job| {
