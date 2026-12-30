@@ -487,12 +487,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
                         return q.param(target);
                     },
                     .const_ => {
-                        const segments = tr.list(tr.as(.path, p).segments);
-                        if (segments.len == 0) return q.fail(d, "empty const path");
-                        const arguments = tr.as(.segment, segments[segments.len - 1]).args;
                         return q.types.make(.{ .ct_unevaluated = .{
                             .def = target,
-                            .args = try paths.args(q, d, c, target, arguments, .no_args),
+                            .args = try paths.args(q, d, c, target, tr.lastArgs(p), .no_args),
                         } });
                     },
                     else => {},

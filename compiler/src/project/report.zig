@@ -1492,18 +1492,13 @@ test "project one overlap names both impls across crates" {
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const fixture = struct {
-        fn read(_: A, _: S) !S {
-            return error.FileNotFound;
-        }
-    };
     var front: @import("../rust/session.zig").Session = try .init(a, &.{});
     const dep = try front.add(.{
         .symbols = front.symbols,
         .id = @fromBackingInt(0),
         .name = "dep",
         .file = "dep.bl",
-        .read = fixture.read,
+        .read = noOther,
         .edition = .blaze,
         .source = "#[lang=\"sized\"] pub trait Sized {}\npub trait Rank {}\nimpl<T> Rank for T {}",
     });
@@ -1512,7 +1507,7 @@ test "project one overlap names both impls across crates" {
         .id = @fromBackingInt(1),
         .name = "app",
         .file = "app.bl",
-        .read = fixture.read,
+        .read = noOther,
         .edition = .blaze,
         .deps = &.{.{ .name = "dep", .crate = dep }},
         .source = "struct Score;\nimpl dep::Rank for Score {}",
@@ -1617,7 +1612,7 @@ test "project a bound where none can stand is reported at the bound" {
         \\pub type Shown = shown!();
     , &.{
         .{ .line = 9, .code = "E0191", .says = &.{value} },
-        .{ .line = 13, .code = "E0316" },
+        .{ .line = 13, .code = "E0316", .says = &.{"write all lifetimes in the first, `for<'a, 'b>`"} },
         .{ .line = 16, .code = "E0191", .says = &.{value} },
     });
 }
