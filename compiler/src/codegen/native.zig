@@ -830,6 +830,103 @@ test "rust.mono optimized cache survives ID shifts, caches final round, and inva
     }
 }
 
+test "rust.mono opt-1 stores 0-byte sentinel for unchanged functions without mutating borrowed input" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    var m: ssa.Module = .{};
+    // Already-optimal leaf (`ret (add param0 5)`): `pipeline.optimize` leaves it unchanged -> 0-byte sentinel.
+    var leaf = try ssa.SsaBuilder.init(a, "unchanged_leaf", &.{.u64}, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(5)));
+    var lf = try leaf.finish();
+    lf.attrs.inlining = .never;
+    const leaf_id = try m.addFunction(a, lf);
+
+    var entry = try ssa.SsaBuilder.init(a, "entry", &.{.u64}, .u64);
+    defer entry.deinit();
+    entry.switchToBlock(try entry.createBlock());
+    try entry.ret(try entry.call(leaf_id, .u64, &.{try entry.param(0)}));
+    const entry_id = try m.addFunction(a, try entry.finish());
+    m.entries = &.{entry_id};
+
+    const leaf_before = ssa.digest.of(&m.functions.items[leaf_id]);
+    const expected = try optimized(a, t.allocator, &m, .speed);
+
+    // Cold run populates opt-1 with 0-byte sentinel rows for unchanged functions.
+    {
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .options = .{ .name = "opt-unchanged-sentinel", .goal = .speed },
+        };
+        defer session.deinit();
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        try t.expectEqual(@as(usize, 0), session.hits);
+        var sentinel_rows: usize = 0;
+        var it = session.pending.valueIterator();
+        while (it.next()) |bytes| {
+            if (bytes.len == 0) {
+                sentinel_rows += 1;
+            }
+        }
+        try t.expect(sentinel_rows >= 1);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(ssa.digest.of(x), ssa.digest.of(y));
+        }
+    }
+
+    // Warm run hits the 0-byte sentinel, yields bit-identical output, and leaves borrowed input untouched.
+    {
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .options = .{ .name = "opt-unchanged-sentinel", .goal = .speed },
+        };
+        defer session.deinit();
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        try t.expect(session.hits >= 2);
+        try t.expectEqual(leaf_before, ssa.digest.of(&m.functions.items[leaf_id]));
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(ssa.digest.of(x), ssa.digest.of(y));
+        }
+    }
+
+    // Editing the leaf invalidates its sentinel row cleanly.
+    var edited = try ssa.SsaBuilder.init(a, "unchanged_leaf", &.{.u64}, .u64);
+    defer edited.deinit();
+    edited.switchToBlock(try edited.createBlock());
+    try edited.ret(try edited.add(try edited.param(0), try edited.constU64(9)));
+    var ef = try edited.finish();
+    ef.attrs.inlining = .never;
+    m.functions.items[leaf_id] = ef;
+    const expected_edited = try optimized(a, t.allocator, &m, .speed);
+    {
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .options = .{ .name = "opt-unchanged-sentinel", .goal = .speed },
+        };
+        defer session.deinit();
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        for (expected_edited.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(ssa.digest.of(x), ssa.digest.of(y));
+        }
+    }
+}
+
 test "rust.mono native cache survives shifts of fn_ptr, str_ptr, global_addr, extern_addr and thread_addr" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

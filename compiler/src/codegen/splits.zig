@@ -5166,3 +5166,164 @@ test "per-loop takeLoops evicts distinct dormant occupants in multiple sibling l
     var arm64 = try aarch64.compileModule(a, &m, .native, .{});
     defer arm64.deinit(a);
 }
+
+test "PGO profile heat keeps hot path register-resident and pushes spills and saves into 0-sample cold callee arm" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Hot loop with a 0-sample callee arm (NOT attrs.cold): both `hot_arm` and `slow_arm` call
+    //    helpers (`callee 1` sampled hot vs `callee 0` 0 samples), and `inv` is live across the loop
+    //    and read once in `hot_arm`. Without PGO both arms are 50/50 so caller-save cost around
+    //    `slow_arm` exceeds `inv`'s worth and forces `inv` to spill on every hot iteration. With PGO,
+    //    `slow_arm` is marked cold (`cold_weight`) so `inv` stays register-resident across the hot
+    //    loop and saves only inside `slow_arm`.
+    {
+        var b = try ssa.SsaBuilder.init(a, "pgo_hot_vs_zero_arm", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const hot_arm = try b.createBlock();
+        const slow_arm = try b.createBlock();
+        const exit = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const inv = try b.param(1);
+        const acc_init = try b.param(2);
+        try b.writeVar(0, entry, n);
+        try b.writeVar(1, entry, acc_init);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const rem = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(rem, body, exit);
+
+        b.switchToBlock(body);
+        const rem_next = try b.sub(rem, try b.constU64(1));
+        try b.writeVar(0, body, rem_next);
+        const cond = try b.cmp(.cmp_ne, try b.bitAnd(rem_next, try b.constU64(7)), try b.constU64(0));
+        try b.branch(cond, hot_arm, slow_arm);
+
+        b.switchToBlock(hot_arm);
+        // Callee 1 is a leaf (IPRA preserves r8/r9) and sampled hot (4000 samples).
+        const step = try b.call(1, .u64, &.{acc});
+        try b.writeVar(1, hot_arm, try b.add(step, inv));
+        try b.jump(head);
+
+        b.switchToBlock(slow_arm);
+        // Callee 0 has 0 samples (not attrs.cold) and clobbers all caller-saved registers.
+        const fix = try b.call(0, .u64, &.{acc});
+        try b.writeVar(1, slow_arm, fix);
+        try b.jump(head);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(acc);
+
+        var f = try b.finish();
+        f.profile_count = 4000;
+        const inv_id: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+            if (op == .param and aux == 1) break @intCast(idx);
+        } else unreachable;
+
+        const regalloc = @import("regalloc.zig");
+        const prev = regalloc.withheld;
+        defer regalloc.withheld = prev;
+        // 4 caller-saved registers only (no callee-saved regs); callee 1 preserves rsi/r8/r9, callee 0 clobbers all.
+        Sample.only(&.{ 7, 6, 8, 9 });
+
+        const X86Splits = For(X86TestArch);
+        // Callee 0 clobbers all; callee 1 clobbers only rax (+ rdi arg0 via ABI), preserving rsi/r8/r9.
+        const unprof_masks = [_]u32{ 0xffff, 0x0001 };
+        const pgo_masks = [_]u32{
+            0xffff | ssa.frequency.encodeMaskMeta(true, 0, false),
+            0x0001 | ssa.frequency.encodeMaskMeta(true, 4000, false),
+        };
+
+        const unprof = try X86Splits.run(a, &f, .native, &unprof_masks);
+        const profiled = try X86Splits.run(a, &f, .native, &pgo_masks);
+
+        try t.expect(!unprof.plan.cold[slow_arm]);
+        try t.expect(profiled.plan.cold[slow_arm]);
+        try t.expectEqual(ssa.frequency.cold_weight, profiled.plan.often[slow_arm]);
+        // Without PGO, `inv` spills on every hot iteration; with PGO, `inv` stays register-resident
+        // and all call-saves sit strictly inside the 0-sample cold arm.
+        const unprof_inv = if (unprof.map.len != 0) unprof.map[inv_id] else inv_id;
+        const pgo_inv = if (profiled.map.len != 0) profiled.map[inv_id] else inv_id;
+        try t.expectEqual(.spill, unprof.plan.at(unprof_inv).tag);
+        try t.expectEqual(.reg, profiled.plan.at(pgo_inv).tag);
+        try t.expect(profiled.plan.saves.len > unprof.plan.saves.len);
+        for (profiled.plan.saves) |sv| {
+            try t.expect(profiled.plan.cold[profiled.plan.alive.home[sv.at]]);
+        }
+    }
+
+    // 2. Relative callee heat (5000 vs 5, neither 0-sample): spills are pushed out of the hot arm
+    //    into the warm arm when competing for registers.
+    {
+        var b = try ssa.SsaBuilder.init(a, "pgo_rel_heat_spill", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const hot_arm = try b.createBlock();
+        const warm_arm = try b.createBlock();
+        const join = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const z = try b.param(2);
+        try b.branch(x, hot_arm, warm_arm);
+
+        b.switchToBlock(hot_arm);
+        const h1 = try b.add(y, z);
+        const h2 = try b.bitXor(y, x);
+        const h3 = try b.add(h1, h2);
+        const hc = try b.call(0, .u64, &.{h3});
+        const h4 = try b.add(try b.add(hc, h1), h2);
+        try b.writeVar(0, hot_arm, try b.add(h4, h3));
+        try b.jump(join);
+
+        b.switchToBlock(warm_arm);
+        const w1 = try b.sub(y, z);
+        const w2 = try b.bitOr(y, x);
+        const w3 = try b.add(w1, w2);
+        const wc = try b.call(1, .u64, &.{w3});
+        const w4 = try b.add(try b.add(wc, w1), w2);
+        try b.writeVar(0, warm_arm, try b.add(w4, w3));
+        try b.jump(join);
+
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+
+        var f = try b.finish();
+        f.profile_count = 5000;
+
+        const regalloc = @import("regalloc.zig");
+        const prev = regalloc.withheld;
+        defer regalloc.withheld = prev;
+        // Tight register pool: 3 callee-saved + 2 caller-saved regs forces one arm to spill if both
+        // arms have equal priority, or lets the 5000-sample arm keep its temps in callee-saved regs.
+        Sample.only(&.{ 7, 6, 3, 12, 13 });
+
+        const X86Splits = For(X86TestArch);
+        const masks_hot0 = [_]u32{
+            0xffff | ssa.frequency.encodeMaskMeta(true, 5000, false),
+            0xffff | ssa.frequency.encodeMaskMeta(true, 5, false),
+        };
+        const masks_hot1 = [_]u32{
+            0xffff | ssa.frequency.encodeMaskMeta(true, 5, false),
+            0xffff | ssa.frequency.encodeMaskMeta(true, 5000, false),
+        };
+        const p0 = try X86Splits.Plan.init(a, &f, .native, &masks_hot0, &.{});
+        const p1 = try X86Splits.Plan.init(a, &f, .native, &masks_hot1, &.{});
+        try t.expect(p0.often[hot_arm] > 500 * p0.often[warm_arm]);
+        try t.expect(p1.often[warm_arm] > 500 * p1.often[hot_arm]);
+        try t.expectEqual(@as(usize, 0), countSpillReadsIn(&p0, &.{hot_arm}));
+        try t.expectEqual(@as(usize, 0), countSpillReadsIn(&p1, &.{warm_arm}));
+    }
+}
