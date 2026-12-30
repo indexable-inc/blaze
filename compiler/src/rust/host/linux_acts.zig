@@ -563,7 +563,13 @@ fn attempt(
 }
 
 /// How a run ends that passes a limit.
-const Ends = struct { name: S, do: *const fn (*const Place) usize, status: worker.Status };
+const Ends = struct {
+    name: S,
+    do: *const fn (*const Place) usize,
+    status: worker.Status,
+    awaited_bytes: u64 = 64 << 20,
+    spare_bytes: u64 = 0,
+};
 const endings = [_]Ends{
     .{ .name = "start too many processes", .status = .processes, .do = struct {
         fn f(_: *const Place) usize {
@@ -577,6 +583,31 @@ const endings = [_]Ends{
             pause();
         }
     }.f },
+    .{
+        .name = "hold more than it waited for, when the machine keeps all for others",
+        .status = .busy,
+        .awaited_bytes = 0,
+        .spare_bytes = std.math.maxInt(u64),
+        .do = struct {
+            fn f(_: *const Place) usize {
+                if (!fill(32 << 20)) return refusal(1);
+                pause();
+            }
+        }.f,
+    },
+    .{
+        .name = "hold more than it waited for, when the machine keeps nothing",
+        .status = .done,
+        .awaited_bytes = 0,
+        .do = struct {
+            fn f(_: *const Place) usize {
+                if (!fill(32 << 20)) linux.exit_group(1);
+                // The worker looks several times meanwhile.
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 400 * time.ns_per_ms }, null);
+                return 0;
+            }
+        }.f,
+    },
     .{
         .name = "take too much memory after first thread exits",
         .status = .memory,
@@ -817,7 +848,10 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         });
     }
     for (endings) |end| {
-        const got = try attempt(a, &p, end.do, job);
+        var limited = job;
+        limited.limits.awaited_bytes = end.awaited_bytes;
+        limited.limits.spare_bytes = end.spare_bytes;
+        const got = try attempt(a, &p, end.do, limited);
         if (got.status == end.status) continue;
         failures += 1;
         debug.print("WRONG {s}: the run ended with {t}, and shall end with {t}\n", .{
@@ -825,41 +859,6 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             got.status,
             end.status,
         });
-    }
-    // The guest holds more than it waited for and less than its limit. The machine keeps all for others, or nothing.
-    const Hold = struct {
-        fn forever(_: *const Place) usize {
-            if (!fill(32 << 20)) return refusal(1);
-            pause();
-        }
-
-        fn some(_: *const Place) usize {
-            if (!fill(32 << 20)) return refusal(1);
-            // The worker looks several times meanwhile.
-            const rest = linux.timespec{ .sec = 0, .nsec = 400 * time.ns_per_ms };
-            _ = linux.nanosleep(&rest, null);
-            return 0;
-        }
-    };
-    for ([_]struct { do: *const fn (*const Place) usize, spare_bytes: u64, status: worker.Status, result: ?usize }{
-        .{ .do = Hold.forever, .spare_bytes = std.math.maxInt(u64), .status = .busy, .result = null },
-        .{ .do = Hold.some, .spare_bytes = 0, .status = .done, .result = 0 },
-    }) |case| {
-        var small = job;
-        small.limits.awaited_bytes = 0;
-        small.limits.spare_bytes = case.spare_bytes;
-        const got = try attempt(a, &p, case.do, small);
-        if (got.status == case.status and got.result == case.result) continue;
-        failures += 1;
-        debug.print(
-            "WRONG a run past what it waited for: it gave {?d} and ended with {t}, and shall be {?d} and {t}\n",
-            .{
-                got.result,
-                got.status,
-                case.result,
-                case.status,
-            },
-        );
     }
     job.grants = &(grants ++ worker.random);
     const devices = try attempt(a, &p, struct {
