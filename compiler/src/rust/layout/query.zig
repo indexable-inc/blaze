@@ -327,8 +327,8 @@ pub fn Cache(comptime Q: type) type {
                 k.range()
             else
                 .{ .lo = 0, .end = if (p.ty == ty.Ty.prim(.char)) 0x110000 else @as(i130, max) + 1 };
-            const lowest = numbers.bitsFrom(all.lo) & max;
-            const highest = numbers.bitsFrom(all.end - 1) & max;
+            const lowest = numbers.twosComplement(all.lo) & max;
+            const highest = numbers.twosComplement(all.end - 1) & max;
             const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start);
             if (p.end == ty.Term.no_args) return .{ .start = start, .end = highest };
             const end = try self.bits(p.end);

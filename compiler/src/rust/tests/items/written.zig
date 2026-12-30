@@ -621,40 +621,41 @@ test "rust.items a constant parameter has a type that values of it can be compar
     }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
 }
 
-// rustc refuses the same ones, the last row as too large and the others by the lint `overflowing_literals`.
+// rustc refuses the same ones, the last row as too large and the others by the lint `overflowing_literals`. So does the
+// evaluation of the argument.
 test "rust.items a number written as a const argument fits its type" {
     inline for (.{
-        .{ "u8", "255", true },
-        .{ "u8", "256", false },
-        .{ "i8", "127", true },
-        .{ "i8", "-128", true },
-        .{ "i8", "-129", false },
-        .{ "i8", "128", false },
-        .{ "usize", "0xffff_ffff_ffff_ffff", true },
-        .{ "usize", "0x1_0000_0000_0000_0005", false },
-        .{ "isize", "0x7fff_ffff_ffff_ffff", true },
-        .{ "isize", "0x8000_0000_0000_0000", false },
-        .{ "isize", "-0x8000_0000_0000_0000", true },
-        .{ "i128", "0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", true },
-        .{ "i128", "-0x8000_0000_0000_0000_0000_0000_0000_0000", true },
-        .{ "i128", "0x8000_0000_0000_0000_0000_0000_0000_0000", false },
-        .{ "u128", "0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", true },
-        .{ "u128", "0x1_0000_0000_0000_0000_0000_0000_0000_0000", false },
+        .{ "u8", "255", null },
+        .{ "u8", "256", "integer_out_of_range u8" },
+        .{ "i8", "127", null },
+        .{ "i8", "-128", null },
+        .{ "i8", "-129", "integer_out_of_range i8" },
+        .{ "i8", "128", "integer_out_of_range i8" },
+        .{ "usize", "0xffff_ffff_ffff_ffff", null },
+        .{ "usize", "0x1_0000_0000_0000_0005", "integer_out_of_range usize" },
+        .{ "isize", "0x7fff_ffff_ffff_ffff", null },
+        .{ "isize", "0x8000_0000_0000_0000", "integer_out_of_range isize" },
+        .{ "isize", "-0x8000_0000_0000_0000", null },
+        .{ "i128", "0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", null },
+        .{ "i128", "-0x8000_0000_0000_0000_0000_0000_0000_0000", null },
+        .{ "i128", "0x8000_0000_0000_0000_0000_0000_0000_0000", "integer_out_of_range i128" },
+        .{ "u128", "0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", null },
+        .{ "u128", "0x1_0000_0000_0000_0000_0000_0000_0000_0000", "overflowing integer constant" },
     }) |row| try expectItems(
         .rust2024,
         lang ++ "struct K<const N:" ++ row[0] ++ ">; fn f(_:K<" ++ row[1] ++ ">){}",
-        if (row[2]) null else "overflowing integer constant",
+        row[2],
     );
     // An array length is one too, wherever its type stands.
     inline for (.{
         "static X:[u8;0x1_0000_0000_0000_0005]=[0;5];",
         "fn f(_:[u8;0x1_0000_0000_0000_0005]){}",
         "type A=[u8;0x1_0000_0000_0000_0005]; fn f(_:A){}",
-    }) |text| try expectItems(.rust2024, lang ++ text, "overflowing integer constant");
+    }) |text| try expectItems(.rust2024, lang ++ text, "integer_out_of_range usize");
     inline for (.{
         "fn f(){let x:[u8;0x1_0000_0000_0000_0005]=[0;5];}",
         "fn f(){let x=K::<0x1_0000_0000_0000_0005>;} struct K<const N:usize>;",
-    }) |text| try t.expectError(error.Reported, source.checkIn(.rust2024, text ++ lang));
+    }) |text| try t.expectEqual(.integer_out_of_range, try source.checkIn(.rust2024, text ++ lang));
 }
 
 // Every row was run through rustc.

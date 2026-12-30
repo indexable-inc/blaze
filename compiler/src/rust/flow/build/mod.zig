@@ -1444,9 +1444,11 @@ const Builder = struct {
             );
             return s.assign(d, .{ .use = promoted }, o);
         }
-        const value: @import("../../types/query.zig").Literal = if (node == .unary)
-            .{ .number = 0 -% s.h.exprs[@backingInt(node.unary.value)].lit.int.value }
-        else if (node.lit == .int) .{ .number = node.lit.int.value } else .{ .text = node.lit.str };
+        const value: @import("../../types/query.zig").Literal =
+            if (hir.integerBits(s.h.exprs, @fromBackingInt(@as(u32, @intCast(i))))) |bits|
+                .{ .number = bits }
+            else
+                .{ .text = node.lit.str };
         if (!inline_call) {
             const body = try s.a.create(g.Body);
             body.* = try call.body(s.a, s.ts, s.h.owner, t, value, o);

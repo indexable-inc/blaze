@@ -77,7 +77,7 @@ fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {
     };
 }
 
-/// The numbers of an enum's variants, for `discriminants.count`.
+/// The numbers of an enum's variants, for `discriminants.checkValues`.
 const Evaluated = struct {
     q: *DB.Worker,
     queue: *mono.Queue,

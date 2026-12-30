@@ -5,7 +5,7 @@ const g = @import("../graph.zig");
 
 fn signedMin(ts: ty.Types, t: ty.Ty) ?u128 {
     const k = numbers.integer(ts, t) orelse return null;
-    return if (k.signed) numbers.lowBits(ts, t, numbers.bitsFrom(k.range().lo)) else null;
+    return if (k.signed) @as(u128, 1) << @intCast(k.bits - 1) else null;
 }
 
 fn compare(s: anytype, o: hir.Origin, value: g.Operand, t: ty.Ty, bits: u128) anyerror!g.Operand {
