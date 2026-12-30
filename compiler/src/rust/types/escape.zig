@@ -151,10 +151,15 @@ test "rust.types.escape writes a character that a reader can tell from the other
         try character(&w, c);
         try t.expectEqualStrings(expected, w.buffered());
     }
-    // rustc 1.100.1 escapes each of them. If this number changes, compare them again.
-    var count: usize = 0;
-    for (unseen) |run| count += run[1] - run[0] + 1;
+    // rustc 1.100.1 escapes each of them. If one of these numbers changes, compare them again.
+    var count: u64 = 0;
+    var ends: u64 = 0;
+    for (unseen) |run| {
+        count += run[1] - run[0] + 1;
+        for (run) |c| ends = ends *% 31 +% c;
+    }
     try t.expectEqual(142247, count);
+    try t.expectEqual(0xe2f3_8084_16c4_01bf, ends);
 }
 
 test "rust.types.escape writes a text in one line" {

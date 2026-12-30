@@ -323,6 +323,7 @@ const TestNames = struct {
             1 => "Map",
             2 => "Iterator",
             3 => "Item",
+            4 => "a \"b\"\n",
             else => "T",
         };
     }
@@ -416,4 +417,7 @@ test "rust.types.show prints a const argument as it is written" {
         try write(&out.writer, ts, TestNames{}, try numbers.integerTerm(ts, of, bits));
         try t.expectEqualStrings(expected, out.written());
     }
+    out.clearRetainingCapacity();
+    try write(&out.writer, ts, TestNames{}, try ts.make(.{ .ct_str = .{ .text = @fromBackingInt(4) } }));
+    try t.expectEqualStrings("\"a \\\"b\\\"\\n\"", out.written());
 }
