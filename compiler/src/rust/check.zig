@@ -347,7 +347,7 @@ pub const rules = .{ items.check.orphan, items.check.coherence, items.check.well
 
 pub const hasBody = @import("names/bodies.zig").hasBody;
 const encloses = @import("names/bodies.zig").encloses;
-const itemOf = @import("names/bodies.zig").itemOf;
+const nearestNamed = @import("names/bodies.zig").nearestNamed;
 
 /// A crate to check. It is not `whole` when a build script's output is missing for it, and `why` can say more.
 /// `known` when an earlier check of the same crate on the same crates was `Report.clean`.
@@ -1027,7 +1027,7 @@ const Repeats = struct {
     fn told(r: Repeats, f: Fault) bool {
         if (f.from == Def.none) return false;
         if (f.from == f.def) return r.in_body.contains(f.def);
-        return (r.shows(f.from) or r.cut.contains(f.from)) and encloses(r.q, itemOf(r.q, f.def), f.from);
+        return (r.shows(f.from) or r.cut.contains(f.from)) and encloses(r.q, nearestNamed(r.q, f.def), f.from);
     }
 };
 

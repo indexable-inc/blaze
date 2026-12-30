@@ -448,13 +448,10 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
         const value = tr.as(.pat_lit, n).value;
         if (tr.tag(value) == .block) return constant(q, d, c, value, base);
         // Nothing evaluates a bound, so it says here what the evaluation of a constant would say.
-        return switch (try literal(q, d, value, base)) {
-            .term => |term| term,
-            .refused => |why| switch (why) {
-                error.TooLarge => q.gap(d, "range bound that is too large for its type"),
-                error.NoMinus => q.fail(d, "E0600"),
-                error.Mismatch => q.fail(d, mismatched_types),
-            },
+        return try literal(q, d, value, base) catch |why| switch (why) {
+            error.TooLarge => q.gap(d, "range bound that is too large for its type"),
+            error.NoMinus => q.fail(d, "E0600"),
+            error.Mismatch => q.fail(d, mismatched_types),
         };
     }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
@@ -489,9 +486,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
-        .lit => if ((try literal(q, d, value, expected)).kept()) |term| return term,
+        .lit => if (try literal(q, d, value, expected)) |term| return term else |_| {},
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) {
-            if ((try literal(q, d, value, expected)).kept()) |term| return term;
+            if (try literal(q, d, value, expected)) |term| return term else |_| {}
         },
         .ty_path, .expr_path, .path => {
             const p = switch (tr.get(value)) {
@@ -544,31 +541,18 @@ fn braced(q: anytype, d: Def, n: Index) Index {
 /// Why a type refuses a literal. `NoMinus` is a minus for a type without one, or before what is no number.
 const Refused = error{ TooLarge, NoMinus, Mismatch };
 
-/// What a type makes of a literal, or of one behind a minus.
-const Literal = union(enum) {
-    term: ty.Const,
-    refused: Refused,
-
-    /// Null if the type refuses it. Then the evaluation of the constant says why, and hears the lint
-    /// `overflowing_literals`.
-    fn kept(l: Literal) ?ty.Const {
-        return switch (l) {
-            .term => |term| term,
-            .refused => null,
-        };
-    }
-};
-
-fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!Literal {
+/// What a type makes of a literal, or of one behind a minus. If the type refuses it, the evaluation of the constant
+/// says why, and hears the lint `overflowing_literals`.
+fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!(Refused!ty.Const) {
     const found = bits(q, d, n, expected) catch |err| return switch (err) {
-        error.TooLarge, error.NoMinus, error.Mismatch => |why| .{ .refused = why },
+        error.TooLarge, error.NoMinus, error.Mismatch => |why| @as(Refused!ty.Const, why),
         error.Overflow => q.fail(d, "overflowing integer constant"),
         error.InvalidCharacter => q.fail(d, "invalid integer constant"),
         error.InvalidLiteral => q.fail(d, "invalid character literal"),
         error.Untyped => q.fail(d, "unresolved integer constant type"),
         error.NotScalar => q.gap(d, "non-scalar const literal"),
     };
-    return .{ .term = try numbers.integerTerm(q.types, expected, found) };
+    return try numbers.integerTerm(q.types, expected, found);
 }
 
 /// Whether `d` is a literal that its type refuses. False too for a text that `literal` refuses, and so its use.
