@@ -123,6 +123,7 @@ test "rust.items a Copy impl needs every field to be Copy" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+// Every row was run through the pinned rustc.
 test "rust.items a Copy impl needs every field to be Copy for its lifetimes" {
     const defs = lang ++
         "struct F<'l>(&'l ()); impl Copy for F<'static>{} trait Q{} impl Q for &'static u8{} struct G<T>(T); impl<T:Q+Copy> Copy for G<T>{} struct T2<'a,'b>(&'a u8,&'b u8); impl<'a> Copy for T2<'a,'a>{} ";
