@@ -335,7 +335,7 @@ fn clause(t: *const tree.Tree, n: tree.Index) bool {
 }
 
 /// The path of an attribute, if that is one word.
-fn word(c: *const Crate, at: Place) ?Symbol {
+pub fn word(c: *const Crate, at: Place) ?Symbol {
     const t = c.ast(at.buffer);
     if (t.tag(at.node) != .attr) return null;
     const path = t.as(.path, t.as(.attr, at.node).path);

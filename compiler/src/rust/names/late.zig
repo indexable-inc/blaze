@@ -798,19 +798,20 @@ pub const Walk = struct {
         return null;
     }
 
-    /// Until the walk leaves the part of the body that has these attributes.
+    /// Adds those of `attrs` that set the level of a lint to `levels`. The caller takes them off again when it leaves
+    /// the part of the body that has them.
     fn heed(w: *Walk, attrs: []const Place) !void {
-        for (attrs) |at| {
-            const t = w.c.ast(at.buffer);
-            if (t.tag(at.node) != .attr) continue;
-            const segments = t.list(t.as(.path, t.as(.attr, at.node).path).segments);
-            const word = w.c.view(at.buffer).tokens.text.at(@backingInt(t.token(segments[0])));
-            const all = [_]ids.Symbol{ known("allow"), known("warn"), known("expect"), known("deny"), known("forbid") };
-            if (mem.findScalar(ids.Symbol, &all, word) != null) try w.levels.append(w.a, at);
-        }
+        for (attrs) |at| switch (@import("proc.zig").word(w.c, at) orelse continue) {
+            known("allow"), known("warn"), known("expect"), known("deny"), known("forbid") => try w.levels.append(
+                w.a,
+                at,
+            ),
+            else => {},
+        };
     }
 
-    /// For a definition that has a body or items of its own, which nobody reads together with this one.
+    /// `levels` as the attributes of a new definition in this body. Its own body or items are read without the body
+    /// around it.
     pub fn leveled(w: *const Walk) !@import("attrs.zig").Attrs {
         return if (w.levels.items.len == 0) .{} else .{ .places = try w.c.a.dupe(Place, w.levels.items) };
     }
