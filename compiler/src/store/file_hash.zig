@@ -6,10 +6,15 @@ const Hash = std.crypto.hash.Blake3;
 
 /// A slice with its length, so that it ends where the next one starts. `h` is a hasher with `update`.
 pub fn add(h: anytype, items: anytype) void {
-    var n: [8]u8 = undefined;
-    std.mem.writeInt(u64, &n, items.len, .little);
-    h.update(&n);
+    number(h, items.len);
     h.update(dense.bytes(items));
+}
+
+/// A number of any width by its value, as its own memory can have bits that say nothing.
+pub fn number(h: anytype, n: u64) void {
+    var out: [8]u8 = undefined;
+    std.mem.writeInt(u64, &out, n, .little);
+    h.update(&out);
 }
 
 pub fn finish(h: *Hash) Digest {

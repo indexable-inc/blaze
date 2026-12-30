@@ -497,17 +497,19 @@ pub const Crate = struct {
 
     /// Hashes the printed name of each file, and if asked the line and column of each of its tokens.
     pub fn hashFiles(c: *const Crate, what: enum { names, names_and_lines }, h: anytype) void {
+        const number = @import("../../store/file_hash.zig").number;
+        const dense = @import("../../store/dense.zig");
         for (c.sources(), 0..) |s, i| {
             const file = c.texts.getPtr(@fromBackingInt(@intCast(i))) orelse continue;
-            h.update(mem.asBytes(&@as(u64, i)));
+            number(h, i);
             Printed.hash(c.options.printed, file.file, h);
             if (what == .names) continue;
             // An `f"…"` has the text of the file that it stands in, and that file has the lines already.
             if (s.tokens.origin == .file) file.hashLines(h);
             // Each buffer in `texts` has the offsets of its tokens: a call that is refused leaves none.
             const starts = s.tokens.starts.?;
-            h.update(mem.asBytes(&@as(u64, starts.len())));
-            for (0..starts.len()) |t| h.update(mem.asBytes(&starts.at(t)));
+            number(h, starts.len());
+            for (0..starts.len()) |t| h.update(dense.one(&starts.at(t)));
         }
     }
 

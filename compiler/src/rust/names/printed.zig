@@ -2,6 +2,7 @@
 const std = @import("std");
 const paths = @import("../paths.zig");
 const add = @import("../../store/file_hash.zig").add;
+const number = @import("../../store/file_hash.zig").number;
 const mem = std.mem;
 const testing = std.testing;
 const A = mem.Allocator;
@@ -39,7 +40,7 @@ pub const Printed = struct {
         const x = parts(printed, path);
         add(h, x.as);
         if (!x.below or std.fs.path.sep == '/') return add(h, x.path);
-        h.update(mem.asBytes(&@as(u64, x.path.len)));
+        number(h, x.path.len);
         for (x.path) |c| h.update(&.{if (c == std.fs.path.sep) '/' else c});
     }
 };

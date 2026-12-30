@@ -577,7 +577,7 @@ pub const Tree = struct {
 
     /// Hashes the kind of each node.
     pub fn hashTags(self: *const Tree, h: anytype) void {
-        h.update(std.mem.asBytes(&@as(u64, self.len())));
+        @import("../../store/file_hash.zig").number(h, self.len());
         h.update(dense.bytes(self.kept.tags));
         if (self.grown) |g| h.update(dense.bytes(g.rows.items(.tag)));
     }

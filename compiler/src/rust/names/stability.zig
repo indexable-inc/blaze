@@ -90,7 +90,7 @@ fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
         else => return null,
     };
     if (std.mem.order(u16, &since, &requested) != .gt) return null;
-    if (!(marked(c, at.buffer, token) orelse passed(c, &c.sources()[@backingInt(at.buffer)], token))) return null;
+    if (!(marked(c, at.buffer, token) orelse passed(c, at.buffer, token))) return null;
     return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
 }
 
@@ -207,7 +207,7 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
     if (context != 0 and context <= c.contexts.items.len) {
         return allows(c, c.contexts.items[context - 1].macro, feature);
     }
-    if (passed(c, source, token)) return false;
+    if (passed(c, at.buffer, token)) return false;
     // An unmarked token is the caller's own, or output of a builtin. A builtin
     // attribute repeats only what the item itself holds.
     const path = switch (t.get(call.node)) {
@@ -221,7 +221,8 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
 }
 
 /// Whether an expansion holds this token because the call's arguments do.
-fn passed(c: *const Crate, source: *const defs.Source, token: tree.Token) bool {
+fn passed(c: *const Crate, buffer: ids.Buffer, token: tree.Token) bool {
+    const source = &c.sources()[@backingInt(buffer)];
     const i = @backingInt(token);
     if (source.tokens.origin == .file) return false;
     const span = source.tokens.origin.at(i).span;
@@ -332,8 +333,9 @@ test "rust.names the arguments of a call that are read once answer for each toke
     for (c.sources(), 0..) |*source, b| {
         for (0..source.tokens.tags.len) |i| {
             const token: tree.Token = @fromBackingInt(@as(u32, @intCast(i)));
-            const held = try arguments.hold(&c, @fromBackingInt(@as(u32, @intCast(b))), token);
-            try t.expectEqual(passed(&c, source, token), held);
+            const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
+            const held = try arguments.hold(&c, buffer, token);
+            try t.expectEqual(passed(&c, buffer, token), held);
             answers[@intFromBool(held)] += 1;
         }
     }

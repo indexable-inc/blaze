@@ -15,6 +15,8 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 const add = @import("../store/file_hash.zig").add;
+const number = @import("../store/file_hash.zig").number;
+const dense = @import("../store/dense.zig");
 const mem = std.mem;
 const debug = std.debug;
 const meta = std.meta;
@@ -223,8 +225,7 @@ const Bodies = struct {
         for (plan.units, plan.built) |unit, built| {
             if (built != null) {
                 const root = plan.portableRoot(unit);
-                h.update(mem.asBytes(&@as(u64, root.len)));
-                h.update(root);
+                add(&h, root);
             }
         }
         // What a script printed is not here: `reuse.zig` compares what the crates are made of.
@@ -237,7 +238,7 @@ const Bodies = struct {
         h.update(&sources.verdicts);
         h.update(&at.base);
         const below = if (db.base) |b| b.crates.unkept.len else 0;
-        h.update(mem.asBytes(&@as(u64, below)));
+        number(&h, below);
         for (plan.built, all) |built, *key| if (built) |c| if (@backingInt(c.options.id) < below) h.update(key);
         var key: Key = undefined;
         h.final(&key);
@@ -363,10 +364,10 @@ fn keysBelow(
             c.options.hash(&h);
             h.update(&.{ @intFromBool(c.quotes), @intFromBool(c.procedural) });
             const faults = c.faults();
-            h.update(mem.asBytes(&@as(u64, faults.len)));
+            number(&h, faults.len);
             for (faults) |f| {
-                h.update(mem.asBytes(&[2]u32{ @backingInt(f.code), @intCast(f.text.len) }));
-                h.update(f.text);
+                number(&h, @backingInt(f.code));
+                add(&h, f.text);
             }
             h.update(key);
         }
@@ -386,12 +387,13 @@ pub fn content(c: *const Crate) Key {
     for (c.metadata.items, 0..) |m, d| {
         for (m.names(), 0..) |name, i| {
             const symbol = name orelse continue;
-            h.update(mem.asBytes(&[_]u64{ d, i }));
+            number(&h, d);
+            number(&h, i);
             add(&h, c.symbols.get(symbol));
         }
     }
     // Ends the names, as no definition has this number.
-    h.update(mem.asBytes(&@as(u64, std.math.maxInt(u64))));
+    number(&h, std.math.maxInt(u64));
     const has_inputs = c.builtins.inputs.count() != 0;
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
@@ -434,7 +436,7 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
     switch (@typeInfo(V)) {
         .pointer => |x| {
             if (x.child == u8) return add(h, v);
-            h.update(mem.asBytes(&@as(u64, v.len)));
+            number(h, v.len);
             for (v) |one| hashValue(h, c, one);
         },
         .optional => {
@@ -444,7 +446,7 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
         .@"struct" => |x| {
             if (x.layout == .@"packed") {
                 const raw: x.backing_integer.? = @bitCast(v);
-                h.update(mem.asBytes(&raw));
+                h.update(dense.one(&raw));
                 return;
             }
             inline for (comptime meta.fieldNames(V)) |name| {
@@ -453,13 +455,13 @@ fn hashValue(h: *Gathered, c: *const Crate, v: anytype) void {
             }
         },
         .@"union" => {
-            h.update(mem.asBytes(&@as(u32, @backingInt(meta.activeTag(v)))));
+            number(h, @backingInt(meta.activeTag(v)));
             switch (v) {
                 inline else => |one| hashValue(h, c, one),
             }
         },
-        .@"enum" => h.update(mem.asBytes(&@as(u64, @backingInt(v)))),
-        .int => h.update(mem.asBytes(&v)),
+        .@"enum" => number(h, @backingInt(v)),
+        .int => number(h, v),
         .bool => h.update(&.{@intFromBool(v)}),
         .void => {},
         else => @compileError("no verdict digest for " ++ @typeName(V)),

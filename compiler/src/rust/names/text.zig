@@ -60,10 +60,10 @@ pub const Text = struct {
 
     /// Hashes all that the line and column of a byte are computed from.
     pub fn hashLines(t: *const Text, h: anytype) void {
-        const add = @import("../../store/file_hash.zig").add;
-        h.update(mem.asBytes(&t.len));
-        add(h, t.lines);
-        add(h, t.rest);
+        const file_hash = @import("../../store/file_hash.zig");
+        file_hash.number(h, t.len);
+        file_hash.add(h, t.lines);
+        file_hash.add(h, t.rest);
     }
 
     /// How many of `list`, which rises, are at most `at`.

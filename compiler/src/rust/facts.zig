@@ -650,6 +650,8 @@ fn Walk(comptime To: type) type {
             // The node has each `cfg_attr` as it is written, and this what it gave.
             for (c.attrs(named)) |x| try w.node(x);
             w.to.stands(d, w.d, w.part);
+            // The argument of a `code` parameter is a closure whose node is the argument itself. A written closure has
+            // a node of its own, which is no comparison.
             if (c.row(d).kind == .closure) try w.compared(p.buffer, p.node);
             return true;
         }
