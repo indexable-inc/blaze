@@ -520,6 +520,8 @@ fn Walk(comptime To: type) type {
             const input = 8;
             const definition = 9;
             const found = 10;
+            const outside = 11;
+            const bare = 12;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -536,6 +538,10 @@ fn Walk(comptime To: type) type {
                 w.out.word(marks.edition);
                 w.out.word(@backingInt(edition));
             }
+            if (tokens.origin == .file) return;
+            // Which macro wrote it is a number that every call before it moves. The later stages read only these two.
+            if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
+            if (tokens.origin.at(t).wrap == .bare) w.out.word(marks.bare);
         }
 
         fn place(w: *Self, p: Place) A.Error!void {

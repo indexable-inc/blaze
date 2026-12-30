@@ -582,6 +582,19 @@ pub const Crate = struct {
         return c.diagnostics.items;
     }
 
+    /// Whether a macro of another crate wrote a token, directly or through macros that it called.
+    pub fn fromOutside(c: *const Crate, buffer: ids.Buffer, token: u32) bool {
+        var context = c.view(buffer).tokens.context(token);
+        // Each mark is older than the one that is written over it.
+        while (context != .root) {
+            const last = c.contexts.items[@backingInt(context) - 1];
+            if (last.macro.owner() != c.options.id) return true;
+            debug.assert(@backingInt(last.written) < @backingInt(context));
+            context = last.written;
+        }
+        return false;
+    }
+
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
     pub fn whence(

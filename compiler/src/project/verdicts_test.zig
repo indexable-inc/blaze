@@ -269,6 +269,77 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
     }
 }
 
+test "rust.reuse a body is checked again when a macro of another crate gives it the same text as another's" {
+    const t = std.testing;
+    const Fixture = struct {
+        threadlocal var above: []const u8 = "";
+        threadlocal var below: []const u8 = "";
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            return if (mem.eql(u8, file, "app")) above else below;
+        }
+    };
+    var app = library;
+    app.crate_name = "app";
+    app.root = "app";
+    app.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
+    for ([_]struct { above: []const u8, right: []const u8, wrong: []const u8, edition: ids.Edition = .rust2021 }{
+        // A number that is too large wraps where it is the macro's own.
+        .{
+            .above = "pub fn f() -> u8 { dep::m!(256) }",
+            .right = "($x:tt) => { 256 }",
+            .wrong = "($x:tt) => { $x }",
+        },
+        // The same through a macro of `app`.
+        .{
+            .above = "macro_rules! own { ($x:tt) => { dep::m!($x) } } pub fn f() -> u8 { own!(256) }",
+            .right = "($x:tt) => { 256 }",
+            .wrong = "($x:tt) => { $x }",
+        },
+        // An object without `dyn` is right where a macro of 2018 took it for a name.
+        .{
+            .above = "pub trait Tr {} dep::m!(Tr);",
+            .right = "($x:ident) => { pub fn g(_: &$x) {} }",
+            .wrong = "($x:tt) => { pub fn g(_: &$x) {} }",
+            .edition = .rust2018,
+        },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer debug.print("{s}\n", .{case.above});
+        const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
+        var units = [_]Unit{ script_unit, built_by_script, app };
+        units[1].edition = case.edition;
+        Fixture.above = case.above;
+        Fixture.below = try mem.concat(a, u8, &.{
+            "#![no_core] ",
+            @import("../rust/tests/programs.zig").items,
+            "#[lang=\"copy\"] pub trait Copy {} ",
+            "#[cfg(right)] #[macro_export] macro_rules! m { ",
+            case.right,
+            " } #[cfg(not(right))] #[macro_export] macro_rules! m { ",
+            case.wrong,
+            " }",
+        });
+        for ([_]struct { bool, u8 }{ .{ true, 0 }, .{ false, 1 }, .{ true, 0 } }, 0..) |step, n| {
+            errdefer debug.print("step {d}\n", .{n});
+            const right, const status = step;
+            var plan = try session.Plan.init(a, &units, &.{2});
+            plan.scripts = &.{.{
+                .digest = @splat(0),
+                .out_dir = "/out",
+                .ordered = if (right) &.{.{ .cfg = "right" }} else &.{},
+                .stdout = "",
+                .stderr = "",
+            }};
+            try t.expectEqual(status, (try Judged.of(a, at, &plan, Fixture.read)).status);
+        }
+    }
+}
+
 test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while isolating CARGO_MANIFEST_DIR" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

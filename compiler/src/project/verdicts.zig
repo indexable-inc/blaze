@@ -147,21 +147,21 @@ pub fn judge(
             n += 1;
         }
     }
-    var texts: ?[]const Key = null;
+    var by_line: ?[]const Key = null;
     for (asked, units) |*root, i| {
         if (!root.whole or root.crate.faults().len != 0) {
             root.known = false;
             continue;
         }
         root.known = try stored.has(checkedKey(all[i])) or (try stored.has(placedKey(all[i])) and known: {
-            if (texts == null) texts = try exact(a, plan, all, place);
-            break :known try stored.has(checkedKey(texts.?[i]));
+            if (by_line == null) by_line = try exact(a, plan, all, place);
+            break :known try stored.has(checkedKey(by_line.?[i]));
         });
     }
     if (also) |extra| {
         if (extra.exact) |out| {
-            if (texts == null) texts = try exact(a, plan, all, place);
-            out.* = texts.?;
+            if (by_line == null) by_line = try exact(a, plan, all, place);
+            out.* = by_line.?;
         }
     }
     var bodies: Bodies = try .open(a, io, place, db, plan, asked_keys, all, also != null or for (asked) |root| {
@@ -184,10 +184,10 @@ pub fn judge(
     for (units, asked, found.clean) |i, root, clean| {
         if (clean and !root.known) {
             if (by_place[i]) {
-                if (texts == null) texts = try exact(a, plan, all, place);
+                if (by_line == null) by_line = try exact(a, plan, all, place);
                 try stored.put(placedKey(all[i]));
             }
-            try stored.put(checkedKey(if (by_place[i]) texts.?[i] else all[i]));
+            try stored.put(checkedKey(if (by_place[i]) by_line.?[i] else all[i]));
         }
     }
     try bodies.keep(io);
