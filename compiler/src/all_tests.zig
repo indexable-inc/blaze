@@ -430,6 +430,7 @@ comptime {
     _ = @import("rust/tests/world.zig");
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/digest.zig");
+    _ = @import("rust/types/escape.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/learned.zig");

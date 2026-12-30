@@ -3,7 +3,7 @@ const std = @import("std");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const numbers = @import("../types/numbers.zig");
-const show = @import("../types/show.zig");
+const escape = @import("../types/escape.zig");
 const Def = @import("../ids.zig").Def;
 const T = ty.Term;
 const mem = std.mem;
@@ -414,7 +414,7 @@ pub fn Printer(comptime Queue: type) type {
         fn number(p: *Self, t: T, x: i130) anyerror!void {
             const w = p.w;
             if (t == T.bool) return w.writeAll(if (x != 0) "true" else "false");
-            if (t == T.prim(.char)) return show.character(w, try printed(@intCast(x)));
+            if (t == T.prim(.char)) return escape.character(w, try printed(@intCast(x)));
             const int = numbers.integer(p.ts, t) orelse return error.GapNonInteger;
             const all = int.range();
             const name = if (x == all.end - 1) "::MAX" else if (int.signed and x == all.lo) "::MIN" else {
@@ -426,12 +426,12 @@ pub fn Printer(comptime Queue: type) type {
 
         fn quoted(p: *Self, text: []const u8) anyerror!void {
             try p.w.writeByte('"');
-            for (text) |c| try show.letter(p.w, try printed(c), '"');
+            for (text) |c| try escape.letter(p.w, try printed(c), '"');
             try p.w.writeByte('"');
         }
 
-        /// A program sees this name, so it must be rustc's to the letter. Past ASCII `show.letter` escapes only a part
-        /// of what rustc does.
+        /// A program sees this name, so it must be rustc's to the letter. Past ASCII `escape.letter` escapes only a
+        /// part of what rustc does.
         fn printed(c: u21) error{GapTypeNameConstant}!u21 {
             return if (c < 0x80) c else error.GapTypeNameConstant;
         }
