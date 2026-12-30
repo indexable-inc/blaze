@@ -71,6 +71,32 @@ const QuadPick = struct {
     inner: [2]u32,
 };
 
+const MaskPairKind = enum {
+    /// `bit_or(vmask_u8x16(lo), shl(vmask_u8x16(hi), 16))` -> `vpmovmskb r32, ymm(pair)`.
+    combine16,
+    /// `bit_or(bit_or(base, shl(vmask_u8x16(lo), 32)), shl(vmask_u8x16(hi), 48))` -> `base | (vpmovmskb(pair) << 32)`.
+    combine48,
+    /// Zero-tested `vmask_u8x16(vor128(lo, hi))` -> `vpmovmskb r32, ymm(pair)`.
+    or_nonzero,
+};
+
+const MaskPair = struct {
+    kind: MaskPairKind,
+    root: Id,
+    pair: u32,
+    base: Id = NONE,
+    skipped: [5]Id = @splat(NONE),
+    alive: bool = true,
+};
+
+const MaskQuad = struct {
+    root: Id,
+    quad: u32,
+    lo_mp: u32,
+    hi_mp: u32,
+    skipped_shl: Id = NONE,
+};
+
 const Slot = struct {
     pair: u32 = NONE,
     lane: u1 = 0,
@@ -121,6 +147,7 @@ fn pairableV128(op: ssa.VectorOp, aux: u32, can_sra64: bool) bool {
         .vshr_i32x4,
         .vshl_u64x2,
         .vshr_u64x2,
+        .tbl,
         => true,
         .vshr_i64x2 => can_sra64,
         .vshli, .vshri, .vsari, .vroli => ssa.VectorOp.turn(aux) != null,
@@ -141,9 +168,15 @@ const Analyzer = struct {
     can_fma: bool,
     block_of: []u32,
     first_use_in_block: []u32,
+    scalar_uses: []u32,
     dom: ssa.DomInfo,
     slot_of: []Slot,
     pairs: ArrayList(Pair) = .empty,
+    mask_pairs: ArrayList(MaskPair) = .empty,
+    mask_quads: ArrayList(MaskQuad) = .empty,
+    mask_pair_of: []u32,
+    mask_quad_of: []u32,
+    skip_scalar: []bool,
     /// Stage 2 (AVX-512): maps pair index -> quad slot, and source `emit_at` -> live pair index.
     qslot_of: []Slot = &.{},
     pair_emit_at: []u32 = &.{},
@@ -158,20 +191,38 @@ const Analyzer = struct {
         }
         const first_use = try a.alloc(u32, n);
         @memset(first_use, NONE);
+        const scalar_uses = try a.alloc(u32, n);
+        @memset(scalar_uses, 0);
         for (f.blocks.items, 0..) |blk, b| {
             for (blk.inst_start + 1..blk.inst_end) |i| {
-                if (f.insts.items(.op)[i] == .phi) continue;
+                const op = f.insts.items(.op)[i];
+                const is_phi = op == .phi;
+                const unary_v128 = op == .v128 and if (ssa.VectorOp.decode(f.insts.items(.aux)[i])) |vop|
+                    !vop.binary() and !vop.hasConstArg()
+                else
+                    false;
                 var it = f.operands(i);
-                while (it.next()) |use| {
+                var idx: usize = 0;
+                while (it.next()) |use| : (idx += 1) {
+                    if (unary_v128 and idx == 1) continue;
                     const v = use.value;
-                    if (v < n and block_of[v] == b and first_use[v] == NONE) {
-                        first_use[v] = @intCast(i);
+                    if (v < n) {
+                        scalar_uses[v] +|= 1;
+                        if (!is_phi and block_of[v] == b and first_use[v] == NONE) {
+                            first_use[v] = @intCast(i);
+                        }
                     }
                 }
             }
         }
         const slot_of = try a.alloc(Slot, n);
         @memset(slot_of, .{});
+        const mask_pair_of = try a.alloc(u32, n);
+        @memset(mask_pair_of, NONE);
+        const mask_quad_of = try a.alloc(u32, n);
+        @memset(mask_quad_of, NONE);
+        const skip_scalar = try a.alloc(bool, n);
+        @memset(skip_scalar, false);
         const dom = try ssa.computeDominators(a, f);
         return .{
             .a = a,
@@ -180,8 +231,12 @@ const Analyzer = struct {
             .can_fma = can_fma,
             .block_of = block_of,
             .first_use_in_block = first_use,
+            .scalar_uses = scalar_uses,
             .dom = dom,
             .slot_of = slot_of,
+            .mask_pair_of = mask_pair_of,
+            .mask_quad_of = mask_quad_of,
+            .skip_scalar = skip_scalar,
         };
     }
 
@@ -289,12 +344,12 @@ const Analyzer = struct {
         for (self.f.blocks.items, 0..) |blk, b| {
             var i = blk.inst_start + 1;
             while (i < blk.inst_end) : (i += 1) {
-                if (ops[i] != .load128 or self.slot_of[i].pair != NONE) continue;
+                if ((ops[i] != .load128 and ops[i] != .peek128) or self.slot_of[i].pair != NONE) continue;
                 if (!tys[i].isVector() or tys[i].byteWidth() != 16) continue;
                 const stop = @min(blk.inst_end, i + 1 + window_max);
                 var j = i + 1;
                 while (j < stop) : (j += 1) {
-                    if (ops[j] == .load128 and self.slot_of[j].pair == NONE and lhs[j] == lhs[i] and
+                    if (ops[j] == ops[i] and self.slot_of[j].pair == NONE and lhs[j] == lhs[i] and
                         tys[j].isVector() and tys[j].byteWidth() == 16)
                     {
                         if (@as(u64, rhs[i]) + 16 == rhs[j]) {
@@ -318,8 +373,9 @@ const Analyzer = struct {
                             break;
                         }
                     }
-                    // Stop before any write or side-effecting instruction so moving the second load to `i` is exact.
-                    if (ops[j].isSideEffecting() and ops[j] != .nop) break;
+                    // Stop before any write, side-effecting, or trapping op so moving the second load to `i` is exact.
+                    if ((ops[j].isSideEffecting() and ops[j] != .nop) or
+                        ops[j] == .udiv or ops[j] == .sdiv or ops[j] == .urem) break;
                 }
             }
         }
@@ -948,13 +1004,253 @@ const Analyzer = struct {
                     }
                     if ((ops[j].isSideEffecting() and ops[j] != .nop) or
                         ops[j].readsMemory() or
-                        ops[j].accessWidth() != 0) break;
+                        ops[j].accessWidth() != 0 or
+                        ops[j] == .udiv or ops[j] == .sdiv or ops[j] == .urem) break;
                 }
             }
         }
     }
 
-    /// Drops any `.load` pair that feeds zero paired ops/stores/phis so we never load 256-bit just to unpack it.
+    fn isConstVal(self: *const Analyzer, id: Id, want: u64) bool {
+        return id < self.f.insts.len and self.f.insts.items(.op)[id] == .const_u64 and self.f.constValueAt(id) == want;
+    }
+
+    fn pairAvailAt(self: *const Analyzer, p_idx: u32, blk: u32, at: Id) bool {
+        const p = self.pairs.items[p_idx];
+        if (!p.alive) return false;
+        if (p.block == blk) return p.kind == .phi or p.emit_at < at;
+        return p.kind != .phi and self.dom.dominates(p.block, blk);
+    }
+
+    fn quadAvailAt(self: *const Analyzer, q_idx: u32, blk: u32, at: Id) bool {
+        const q = self.quads.items[q_idx];
+        if (!q.alive) return false;
+        if (q.block == blk) return q.kind == .phi or q.emit_at < at;
+        return q.kind != .phi and self.dom.dominates(q.block, blk);
+    }
+
+    fn discoverMaskPairs(self: *Analyzer) !void {
+        const ops = self.f.insts.items(.op);
+        const tys = self.f.insts.items(.ty);
+        const lhs = self.f.insts.items(.lhs);
+        const rhs = self.f.insts.items(.rhs);
+        const aux = self.f.insts.items(.aux);
+        const n = ops.len;
+        const mask_enc = ssa.VectorOp.vmask_u8x16.encode();
+        const vor_enc = ssa.VectorOp.vor128.encode();
+
+        var has_mask = false;
+        for (ops, aux) |op, ax| {
+            if (op == .v128 and ax == mask_enc) {
+                has_mask = true;
+                break;
+            }
+        }
+        if (!has_mask) return;
+
+        // Track values observed by anything other than a zero/non-zero test (`branch` or `cmp_eq/ne 0`).
+        const non_zero_tested = try self.a.alloc(bool, n);
+        @memset(non_zero_tested, false);
+        for (0..n) |u| {
+            const ux = self.f.insts.get(u);
+            var it = self.f.operands(u);
+            while (it.next()) |in| {
+                if (in.value >= n) continue;
+                const zt = (ux.op == .branch and ux.lhs == in.value) or
+                    ((ux.op == .cmp_eq or ux.op == .cmp_ne) and
+                        ((ux.lhs == in.value and self.isConstVal(ux.rhs, 0)) or
+                            (ux.rhs == in.value and self.isConstVal(ux.lhs, 0))));
+                if (!zt) non_zero_tested[in.value] = true;
+            }
+        }
+
+        // Pass 1: combine `bit_or(vmask_u8x16(lo), shl(vmask_u8x16(hi), 16))` into 256-bit `vpmovmskb`.
+        for (0..n) |i| {
+            const id: Id = @intCast(i);
+            if (ops[i] != .bit_or or tys[i] != .u64 or self.skip_scalar[i]) continue;
+            const blk = self.block_of[i];
+            for ([2][2]Id{ .{ lhs[i], rhs[i] }, .{ rhs[i], lhs[i] } }) |cand| {
+                const m0 = cand[0];
+                const sh1 = cand[1];
+                if (ops[m0] != .v128 or aux[m0] != mask_enc or self.scalar_uses[m0] != 1 or self.block_of[m0] != blk) {
+                    continue;
+                }
+                if (ops[sh1] != .shl or tys[sh1] != .u64 or !self.isConstVal(rhs[sh1], 16) or
+                    self.scalar_uses[sh1] != 1 or self.block_of[sh1] != blk) continue;
+                const m1 = lhs[sh1];
+                if (ops[m1] != .v128 or aux[m1] != mask_enc or self.scalar_uses[m1] != 1 or self.block_of[m1] != blk) {
+                    continue;
+                }
+                const pm = self.matchInput(lhs[m0], lhs[m1]) orelse continue;
+                if (pm.kind != .pair or !self.pairAvailAt(pm.ref, blk, id)) continue;
+                const mp_idx: u32 = @intCast(self.mask_pairs.items.len);
+                try self.mask_pairs.append(self.a, .{
+                    .kind = .combine16,
+                    .root = id,
+                    .pair = pm.ref,
+                    .skipped = .{ m0, m1, sh1, NONE, NONE },
+                });
+                self.mask_pair_of[id] = mp_idx;
+                self.skip_scalar[m0] = true;
+                self.skip_scalar[m1] = true;
+                self.skip_scalar[sh1] = true;
+                break;
+            }
+        }
+
+        // Pass 2: left-associated `bit_or(bit_or(base, shl(m2, 32)), shl(m3, 48))` -> `base | (vpmovmskb(P_hi) << 32)`.
+        for (0..n) |i| {
+            const id: Id = @intCast(i);
+            if (ops[i] != .bit_or or tys[i] != .u64 or self.skip_scalar[i] or self.mask_pair_of[i] != NONE) continue;
+            const blk = self.block_of[i];
+            for ([2][2]Id{ .{ lhs[i], rhs[i] }, .{ rhs[i], lhs[i] } }) |cand| {
+                const mid = cand[0];
+                const sh48 = cand[1];
+                if (ops[mid] != .bit_or or tys[mid] != .u64 or self.scalar_uses[mid] != 1 or
+                    self.block_of[mid] != blk or self.skip_scalar[mid] or self.mask_pair_of[mid] != NONE) continue;
+                if (ops[sh48] != .shl or tys[sh48] != .u64 or !self.isConstVal(rhs[sh48], 48) or
+                    self.scalar_uses[sh48] != 1 or self.block_of[sh48] != blk) continue;
+                const m3 = lhs[sh48];
+                if (ops[m3] != .v128 or aux[m3] != mask_enc or self.scalar_uses[m3] != 1 or self.block_of[m3] != blk) {
+                    continue;
+                }
+                var matched = false;
+                for ([2][2]Id{ .{ lhs[mid], rhs[mid] }, .{ rhs[mid], lhs[mid] } }) |mc| {
+                    const base_id = mc[0];
+                    const sh32 = mc[1];
+                    if (ops[sh32] != .shl or tys[sh32] != .u64 or !self.isConstVal(rhs[sh32], 32) or
+                        self.scalar_uses[sh32] != 1 or self.block_of[sh32] != blk) continue;
+                    const m2 = lhs[sh32];
+                    if (ops[m2] != .v128 or aux[m2] != mask_enc or self.scalar_uses[m2] != 1 or
+                        self.block_of[m2] != blk) continue;
+                    const pm = self.matchInput(lhs[m2], lhs[m3]) orelse continue;
+                    if (pm.kind != .pair or !self.pairAvailAt(pm.ref, blk, id)) continue;
+                    const mp_idx: u32 = @intCast(self.mask_pairs.items.len);
+                    try self.mask_pairs.append(self.a, .{
+                        .kind = .combine48,
+                        .root = id,
+                        .pair = pm.ref,
+                        .base = base_id,
+                        .skipped = .{ mid, m2, sh32, m3, sh48 },
+                    });
+                    self.mask_pair_of[id] = mp_idx;
+                    self.skip_scalar[mid] = true;
+                    self.skip_scalar[m2] = true;
+                    self.skip_scalar[sh32] = true;
+                    self.skip_scalar[m3] = true;
+                    self.skip_scalar[sh48] = true;
+                    matched = true;
+                    break;
+                }
+                if (matched) break;
+            }
+        }
+
+        // Pass 3: zero-tested `vmask_u8x16(vor128(lo, hi))` -> direct 256-bit `vpmovmskb` on pair `(lo, hi)`.
+        for (0..n) |i| {
+            const id: Id = @intCast(i);
+            if (ops[i] != .v128 or aux[i] != mask_enc or self.skip_scalar[i]) continue;
+            if (self.scalar_uses[i] == 0 or non_zero_tested[i]) continue;
+            const blk = self.block_of[i];
+            const or_vec = lhs[i];
+            if (ops[or_vec] != .v128 or aux[or_vec] != vor_enc or self.scalar_uses[or_vec] != 1 or
+                self.block_of[or_vec] != blk) continue;
+            if (self.slot_of[or_vec].pair != NONE) continue;
+            const ox = self.f.insts.get(or_vec);
+            const pm = blk_m: {
+                if (self.matchInput(ox.lhs, ox.rhs)) |m| if (m.kind == .pair) break :blk_m m;
+                if (self.matchInput(ox.rhs, ox.lhs)) |m| if (m.kind == .pair) break :blk_m m;
+                break :blk_m null;
+            } orelse continue;
+            if (!self.pairAvailAt(pm.ref, blk, id)) continue;
+            const mp_idx: u32 = @intCast(self.mask_pairs.items.len);
+            try self.mask_pairs.append(self.a, .{
+                .kind = .or_nonzero,
+                .root = id,
+                .pair = pm.ref,
+                .skipped = .{ or_vec, NONE, NONE, NONE, NONE },
+            });
+            self.mask_pair_of[id] = mp_idx;
+            self.skip_scalar[or_vec] = true;
+        }
+    }
+
+    fn discoverMaskQuads(self: *Analyzer) !void {
+        const ops = self.f.insts.items(.op);
+        const tys = self.f.insts.items(.ty);
+        const lhs = self.f.insts.items(.lhs);
+        const rhs = self.f.insts.items(.rhs);
+        const mps = self.mask_pairs.items;
+        if (mps.len < 2) return;
+
+        // Form A: balanced `bit_or(lo_mp, shl(hi_mp, 32))` -> single 512-bit `vpmovb2m + kmovq`.
+        for (0..ops.len) |i| {
+            const id: Id = @intCast(i);
+            if (ops[i] != .bit_or or tys[i] != .u64 or self.skip_scalar[i] or self.mask_pair_of[i] != NONE) continue;
+            const blk = self.block_of[i];
+            for ([2][2]Id{ .{ lhs[i], rhs[i] }, .{ rhs[i], lhs[i] } }) |cand| {
+                const lo_id = cand[0];
+                const shi = cand[1];
+                const lo_idx = self.mask_pair_of[lo_id];
+                if (lo_idx == NONE or !mps[lo_idx].alive or mps[lo_idx].kind != .combine16) continue;
+                if (self.scalar_uses[lo_id] != 1 or self.block_of[lo_id] != blk) continue;
+                if (ops[shi] != .shl or tys[shi] != .u64 or !self.isConstVal(rhs[shi], 32) or
+                    self.scalar_uses[shi] != 1 or self.block_of[shi] != blk) continue;
+                const hi_id = lhs[shi];
+                const hi_idx = self.mask_pair_of[hi_id];
+                if (hi_idx == NONE or !mps[hi_idx].alive or mps[hi_idx].kind != .combine16) continue;
+                if (self.scalar_uses[hi_id] != 1 or self.block_of[hi_id] != blk) continue;
+                const qm = self.matchQuadInput(
+                    .{ .kind = .pair, .ref = mps[lo_idx].pair },
+                    .{ .kind = .pair, .ref = mps[hi_idx].pair },
+                ) orelse continue;
+                if (qm.kind != .quad or !self.quadAvailAt(qm.ref, blk, id)) continue;
+                const mq_idx: u32 = @intCast(self.mask_quads.items.len);
+                try self.mask_quads.append(self.a, .{
+                    .root = id,
+                    .quad = qm.ref,
+                    .lo_mp = lo_idx,
+                    .hi_mp = hi_idx,
+                    .skipped_shl = shi,
+                });
+                self.mask_quad_of[id] = mq_idx;
+                mps[lo_idx].alive = false;
+                mps[hi_idx].alive = false;
+                self.skip_scalar[lo_id] = true;
+                self.skip_scalar[hi_id] = true;
+                self.skip_scalar[shi] = true;
+                break;
+            }
+        }
+
+        // Form B: left-associated `.combine48` whose `base` is a single-use `.combine16` in the same block.
+        for (mps, 0..) |*hi_mp, hi_i| {
+            if (!hi_mp.alive or hi_mp.kind != .combine48) continue;
+            const lo_id = hi_mp.base;
+            const lo_idx = self.mask_pair_of[lo_id];
+            if (lo_idx == NONE or !mps[lo_idx].alive or mps[lo_idx].kind != .combine16) continue;
+            const blk = self.block_of[hi_mp.root];
+            if (self.scalar_uses[lo_id] != 1 or self.block_of[lo_id] != blk) continue;
+            const qm = self.matchQuadInput(
+                .{ .kind = .pair, .ref = mps[lo_idx].pair },
+                .{ .kind = .pair, .ref = hi_mp.pair },
+            ) orelse continue;
+            if (qm.kind != .quad or !self.quadAvailAt(qm.ref, blk, hi_mp.root)) continue;
+            const mq_idx: u32 = @intCast(self.mask_quads.items.len);
+            try self.mask_quads.append(self.a, .{
+                .root = hi_mp.root,
+                .quad = qm.ref,
+                .lo_mp = lo_idx,
+                .hi_mp = @intCast(hi_i),
+            });
+            self.mask_quad_of[hi_mp.root] = mq_idx;
+            mps[lo_idx].alive = false;
+            hi_mp.alive = false;
+            self.skip_scalar[lo_id] = true;
+        }
+    }
+
+    /// Drops any `.load` pair that feeds zero paired ops/stores/phis/masks so we never load 256-bit just to unpack it.
     fn pruneUnconsumedLoads(self: *Analyzer) !usize {
         const used = try self.a.alloc(bool, self.pairs.items.len);
         @memset(used, false);
@@ -971,6 +1267,9 @@ const Analyzer = struct {
                     }
                 }
             }
+        }
+        for (self.mask_pairs.items) |mp| {
+            if (mp.alive) used[mp.pair] = true;
         }
         var live: usize = 0;
         for (self.pairs.items, used, 0..) |*p, u, idx| {
@@ -1010,6 +1309,7 @@ const Analyzer = struct {
             }
         }
         try self.pairStores();
+        try self.discoverMaskPairs();
         const live_pairs = try self.pruneUnconsumedLoads();
         if (live_pairs >= 2 and widen_512) {
             try self.runQuads();
@@ -1119,7 +1419,9 @@ const Analyzer = struct {
                     const pj = self.pair_emit_at[j];
                     if (pj != NONE and self.qslot_of[pj].pair == NONE) {
                         const p_j = self.pairs.items[pj];
-                        if (p_j.alive and p_j.kind == .load and lhs[p_j.lo] == lhs[p_i.lo]) {
+                        if (p_j.alive and p_j.kind == .load and ops[p_j.lo] == ops[p_i.lo] and
+                            lhs[p_j.lo] == lhs[p_i.lo])
+                        {
                             if (@as(u64, rhs[p_i.lo]) + 32 == rhs[p_j.lo]) {
                                 _ = try self.addQuad(.{
                                     .kind = .load,
@@ -1142,7 +1444,8 @@ const Analyzer = struct {
                             }
                         }
                     }
-                    if (ops[j].isSideEffecting() and ops[j] != .nop) break;
+                    if ((ops[j].isSideEffecting() and ops[j] != .nop) or
+                        ops[j] == .udiv or ops[j] == .sdiv or ops[j] == .urem) break;
                 }
             }
         }
@@ -1601,7 +1904,8 @@ const Analyzer = struct {
                     }
                     if ((ops[j].isSideEffecting() and ops[j] != .nop) or
                         ops[j].readsMemory() or
-                        ops[j].accessWidth() != 0) break;
+                        ops[j].accessWidth() != 0 or
+                        ops[j] == .udiv or ops[j] == .sdiv or ops[j] == .urem) break;
                 }
             }
         }
@@ -1625,6 +1929,7 @@ const Analyzer = struct {
                 }
             }
         }
+        for (self.mask_quads.items) |mq| used[mq.quad] = true;
         for (self.quads.items, used, 0..) |*q, u, idx| {
             if (q.kind == .load and !u) {
                 q.alive = false;
@@ -1655,6 +1960,7 @@ const Analyzer = struct {
             if (!changed) break;
         }
         try self.pairQuadStores();
+        try self.discoverMaskQuads();
         try self.pruneUnconsumedQuadLoads();
     }
 };
@@ -1722,6 +2028,13 @@ const Builder = struct {
 
     fn vectorWide512(b: *Builder, op: ssa.VectorOp, ty: ssa.IrType, args: []const Id) !void {
         return b.encoded(op.encodeWide512(), ty, args);
+    }
+
+    fn freshVectorWide(b: *Builder, op: ssa.VectorOp, ty: ssa.IrType, args: []const Id) !Id {
+        if (b.map.items.len >= NONE or b.out.insts.len >= NONE) return error.UnsupportedOp;
+        try b.map.append(b.a, @intCast(b.out.insts.len));
+        try b.vectorWide(op, ty, args);
+        return @intCast(b.map.items.len - 1);
     }
 
     fn isLiveQuadPair(b: *const Builder, p_idx: u32) bool {
@@ -1832,6 +2145,7 @@ fn countVectorUses(a: Allocator, an: *const Analyzer) ![]u32 {
     for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs), 0..) |op, l, r, i| {
         const sl = slot_of[i];
         if (sl.pair != NONE and pairs[sl.pair].alive) continue;
+        if (an.skip_scalar[i] or an.mask_pair_of[i] != NONE or an.mask_quad_of[i] != NONE) continue;
         switch (op) {
             .v128 => {
                 uses[l] += 1;
@@ -1975,6 +2289,12 @@ fn foldQuadPicks(
                 }
             }
         }
+    }
+    for (an.mask_pairs.items) |mp| {
+        if (mp.alive and an.isLiveQuadPair(mp.pair)) q_uses[an.qslot_of[mp.pair].pair] += 2;
+    }
+    for (an.mask_quads.items) |mq| {
+        q_uses[mq.quad] += 2;
     }
     for (quads, 0..) |q, qi| {
         if (!q.alive) continue;
@@ -2638,6 +2958,36 @@ pub fn lower(a: Allocator, source: *const Function, cpu: CpuFeatures) !?Function
                 continue;
             }
 
+            // Skip scalar/vector intermediates subsumed by a 256-bit `MaskPair` or 512-bit `MaskQuad`.
+            if (an.skip_scalar[id]) {
+                b.map.items[id] = @intCast(out.insts.len);
+                try b.emit(.{ .op = .nop, .ty = .void });
+                continue;
+            }
+            if (an.mask_quad_of[id] != NONE) {
+                const mq = an.mask_quads.items[an.mask_quad_of[id]];
+                assert(quads[mq.quad].alive);
+                b.map.items[id] = @intCast(out.insts.len);
+                try b.vectorWide512(.vmask_u8x16, .u64, &.{b.quad_home[mq.quad]});
+                continue;
+            }
+            if (an.mask_pair_of[id] != NONE) {
+                const mp = an.mask_pairs.items[an.mask_pair_of[id]];
+                assert(mp.alive);
+                const h32 = try b.resolvePair256(mp.pair);
+                if (mp.kind == .combine48) {
+                    const hi_mask = try b.freshVectorWide(.vmask_u8x16, .u64, &.{h32});
+                    const c32 = try b.fresh(ssa.Inst.makeConst(.u64, 32));
+                    const shifted = try b.fresh(.{ .op = .shl, .ty = .u64, .lhs = hi_mask, .rhs = c32 });
+                    b.map.items[id] = @intCast(out.insts.len);
+                    try b.emit(.{ .op = .bit_or, .ty = .u64, .lhs = mp.base, .rhs = shifted });
+                } else {
+                    b.map.items[id] = @intCast(out.insts.len);
+                    try b.vectorWide(.vmask_u8x16, .u64, &.{h32});
+                }
+                continue;
+            }
+
             // Unpaired vector instructions (same lowering as `vector_homes.lower`, resolving any paired inputs).
             if (skip_pick[id]) {
                 b.map.items[id] = @intCast(out.insts.len);
@@ -2862,6 +3212,10 @@ pub const Avx2Stats = struct {
     vpcmpeqb_k_512: usize = 0,
     vpcmp_k_512: usize = 0,
     vpmovm2_512: usize = 0,
+    vpmovb2m_512: usize = 0,
+    vpmovmskb_256: usize = 0,
+    vpshufb_256: usize = 0,
+    vpshufb_512: usize = 0,
     kmovq: usize = 0,
     vpternlog_512: usize = 0,
     vzeroupper: usize = 0,
@@ -2907,6 +3261,7 @@ pub fn inspectAvx2(code: []const u8) Avx2Stats {
                     if (map == 1 and pp == 1 and op == 0x59) stats.vmulpd_256 += 1;
                     if (map == 2 and pp == 1 and op == 0xb8) stats.vfmadd231pd_256 += 1;
                     if (map == 2 and pp == 1 and op == 0x40) stats.vpmulld_256 += 1;
+                    if (map == 2 and pp == 1 and op == 0x00) stats.vpshufb_256 += 1;
                     if (map == 2 and pp == 1 and (op == 0x58 or op == 0x59 or op == 0x78 or op == 0x7a or op == 0x7c)) {
                         stats.vpbroadcast += 1;
                     }
@@ -2937,6 +3292,8 @@ pub fn inspectAvx2(code: []const u8) Avx2Stats {
                         stats.vpcmp_k_512 += 1;
                     }
                     if (map == 2 and pp == 2 and (op == 0x28 or op == 0x38)) stats.vpmovm2_512 += 1;
+                    if (map == 2 and pp == 2 and op == 0x29) stats.vpmovb2m_512 += 1;
+                    if (map == 2 and pp == 1 and op == 0x00) stats.vpshufb_512 += 1;
                 }
             }
         } else if ((inst.len >= 4 and inst[0] == 0xc4) or (inst.len >= 3 and inst[0] == 0xc5)) {
@@ -2962,6 +3319,8 @@ pub fn inspectAvx2(code: []const u8) Avx2Stats {
                 if (map == 1 and pp == 1 and op == 0x59) stats.vmulpd_256 += 1;
                 if (map == 2 and pp == 1 and op == 0xb8) stats.vfmadd231pd_256 += 1;
                 if (map == 2 and pp == 1 and op == 0x40) stats.vpmulld_256 += 1;
+                if (map == 2 and pp == 1 and op == 0x00) stats.vpshufb_256 += 1;
+                if (map == 1 and pp == 1 and op == 0xd7) stats.vpmovmskb_256 += 1;
                 if (map == 2 and pp == 1 and (op == 0x58 or op == 0x59 or op == 0x78)) stats.vpbroadcast += 1;
                 if (map == 3 and pp == 1 and op == 0x39) stats.vextracti128 += 1;
             }
@@ -6698,5 +7057,489 @@ test "avx2_pair folds paired f32-to-f64 widens into 256-bit vcvtps2pd mem-ops an
         var img = try x86.compileModuleFor(a, &m_rr, .native, avx2_cpu);
         defer img.deinit(a);
         try testing.expect(box.hit and box.rejected);
+    }
+}
+
+test "x86 avx2_pair widens peek128 byte-scans, tbl lookups, mask64/joined_masks, and prefix nonzero" {
+    const a = testing.allocator;
+    const host = @import("builtin");
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. 64-byte `peek128` span+equality byte-scan (`mask64` shape from `loop_search`: `< 32 || == '"' || == '\\'`).
+    const scan_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "peek_scan64", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const c_bias = try b.v128(.vsplat64, try b.constU64(0x8080_8080_8080_8080), NONE);
+        const c_lim = try b.v128(.vsplat64, try b.constU64(0xa0a0_a0a0_a0a0_a0a0), NONE);
+        const c_q = try b.v128(.vsplat64, try b.constU64(0x2222_2222_2222_2222), NONE);
+        const c_bs = try b.v128(.vsplat64, try b.constU64(0x5c5c_5c5c_5c5c_5c5c), NONE);
+        var ms: [4]Id = undefined;
+        for (&ms, 0..) |*dst, k| {
+            const x = try b.peek128(ptr, @intCast(16 * k));
+            const ctrl = try b.v128(.vgt_i8x16, c_lim, try b.v128(.vsub_u8x16, x, c_bias));
+            const eq_q = try b.v128(.veq_u8x16, x, c_q);
+            const eq_bs = try b.v128(.veq_u8x16, x, c_bs);
+            const hit = try b.v128(.vor128, try b.v128(.vor128, ctrl, eq_q), eq_bs);
+            dst.* = try b.v128(.vmask_u8x16, hit, NONE);
+        }
+        const lo = try b.bitOr(ms[0], try b.shl(ms[1], try b.constU64(16)));
+        const hi = try b.bitOr(ms[2], try b.shl(ms[3], try b.constU64(16)));
+        try b.ret(try b.bitOr(lo, try b.shl(hi, try b.constU64(32))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. 64-byte `peek128` nibble-table `tbl` byte-scan (`vpshufb` 256/512 + `vmask_u8x16` 256/512).
+    const tbl_scan_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "peek_tbl_scan64", &.{ .ptr, .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const t_lo = try b.load128(.u8x16, try b.param(1), 0);
+        const t_hi = try b.load128(.u8x16, try b.param(2), 0);
+        const half = try b.v128(.vsplat64, try b.constU64(0x0f0f_0f0f_0f0f_0f0f), NONE);
+        const zero = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        var ms: [4]Id = undefined;
+        for (&ms, 0..) |*dst, k| {
+            const x = try b.peek128(ptr, @intCast(16 * k));
+            const hi_nib = try b.turned(.vshri, x, .{ .width = 8, .by = 4 });
+            const lo_nib = try b.v128(.vand128, x, half);
+            const common = try b.v128(.vand128, try b.v128(.tbl, t_lo, lo_nib), try b.v128(.tbl, t_hi, hi_nib));
+            dst.* = try b.v128(.vmask_u8x16, try b.v128(.vgt_i8x16, common, zero), NONE);
+        }
+        const lo = try b.bitOr(ms[0], try b.shl(ms[1], try b.constU64(16)));
+        const hi = try b.bitOr(ms[2], try b.shl(ms[3], try b.constU64(16)));
+        try b.ret(try b.bitOr(lo, try b.shl(hi, try b.constU64(32))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 3. Direct 32-byte `tbl` store covering out-of-range indices `16..255` (must yield 0).
+    const tbl_store_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "tbl_wide_store", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const tbl = try b.load128(.u8x16, try b.param(0), 0);
+        const src = try b.param(1);
+        const dst = try b.param(2);
+        const x0 = try b.load128(.u8x16, src, 0);
+        const x1 = try b.load128(.u8x16, src, 16);
+        try b.store128(dst, try b.v128(.tbl, tbl, x0), 0);
+        try b.store128(dst, try b.v128(.tbl, tbl, x1), 16);
+        try b.ret(NONE);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 4. Left-associated 64-bit `joined_masks`: `((m0 | (m1 << 16)) | (m2 << 32)) | (m3 << 48)`.
+    const joined_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "joined_masks64", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const needle = try b.v128(.splat, try b.param(1), NONE);
+        var ms: [4]Id = undefined;
+        for (&ms, 0..) |*dst, k| {
+            const x = try b.load128(.u8x16, ptr, @intCast(16 * k));
+            dst.* = try b.v128(.vmask_u8x16, try b.v128(.veq_u8x16, x, needle), NONE);
+        }
+        const a01 = try b.bitOr(ms[0], try b.shl(ms[1], try b.constU64(16)));
+        const a012 = try b.bitOr(a01, try b.shl(ms[2], try b.constU64(32)));
+        try b.ret(try b.bitOr(a012, try b.shl(ms[3], try b.constU64(48))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 5. `loop_search.prefix` ASCII nonzero check: 4x `peek128` -> balanced OR -> `max(_ & 0x80)` -> branch.
+    const prefix_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "prefix_ascii64", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const hit = try b.createBlock();
+        const ok = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const p0 = try b.peek128(ptr, 0);
+        const p1 = try b.peek128(ptr, 16);
+        const p2 = try b.peek128(ptr, 32);
+        const p3 = try b.peek128(ptr, 48);
+        const lo_hi = try b.v128(.vor128, p0, p2);
+        const hi_hi = try b.v128(.vor128, p1, p3);
+        const diff = try b.v128(.vor128, lo_hi, hi_hi);
+        const hi_bits = try b.v128(.vsplat64, try b.constU64(0x8080_8080_8080_8080), NONE);
+        const mx = try b.v128(.max, try b.v128(.vand128, diff, hi_bits), NONE);
+        try b.branch(mx, hit, ok);
+        b.switchToBlock(hit);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(ok);
+        try b.ret(try b.constU64(0));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 6. Negative controls: swapped `m1 | (m0 << 16)` and intervening store between `peek128`s.
+    const swapped_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_swapped_mask", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const needle = try b.v128(.splat, try b.param(1), NONE);
+        const v0 = try b.load128(.u8x16, ptr, 0);
+        const v1 = try b.load128(.u8x16, ptr, 16);
+        const m0 = try b.v128(.vmask_u8x16, try b.v128(.veq_u8x16, v0, needle), NONE);
+        const m1 = try b.v128(.vmask_u8x16, try b.v128(.veq_u8x16, v1, needle), NONE);
+        try b.ret(try b.bitOr(m1, try b.shl(m0, try b.constU64(16))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const barrier_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_peek_store_barrier", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const v0 = try b.peek128(ptr, 0);
+        try b.store8(try b.param(1), try b.constU64(0x80), 0);
+        const v1 = try b.peek128(ptr, 16);
+        const m0 = try b.v128(.vmask_u8x16, v0, NONE);
+        const m1 = try b.v128(.vmask_u8x16, v1, NONE);
+        try b.ret(try b.bitOr(m0, try b.shl(m1, try b.constU64(16))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const multi_use_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_multi_use_mask", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const v0 = try b.load128(.u8x16, ptr, 0);
+        const v1 = try b.load128(.u8x16, ptr, 16);
+        const m0 = try b.v128(.vmask_u8x16, v0, NONE);
+        const m1 = try b.v128(.vmask_u8x16, v1, NONE);
+        try b.store64(try b.param(1), m0, 0);
+        try b.ret(try b.bitOr(m0, try b.shl(m1, try b.constU64(16))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const narrow_shl_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_narrow_shl_mask", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ptr = try b.param(0);
+        const v0 = try b.load128(.u8x16, ptr, 0);
+        const v1 = try b.load128(.u8x16, ptr, 16);
+        const m0 = try b.v128(.vmask_u8x16, v0, NONE);
+        const m1 = try b.v128(.vmask_u8x16, v1, NONE);
+        const sh16 = try b.binop(.shl, .u16, m1, try b.constU64(16));
+        try b.ret(try b.bitOr(m0, sh16));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const div_store_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_div_store_barrier", &.{ .ptr, .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const v0 = try b.peek128(src, 0);
+        const v1 = try b.peek128(src, 16);
+        try b.store128(dst, v0, 0);
+        const q = try b.udiv(try b.param(2), try b.param(3));
+        try b.store128(dst, v1, 16);
+        try b.ret(q);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const avx2_cpu: CpuFeatures = .{ .ssse3 = true, .sse4_1 = true, .avx = true, .avx2 = true };
+    const avx512_cpu: CpuFeatures = .{
+        .ssse3 = true,
+        .sse4_1 = true,
+        .avx = true,
+        .avx2 = true,
+        .avx512f = true,
+        .avx512bw = true,
+        .avx512dq = true,
+        .avx512vl = true,
+    };
+    const avx512_nobw_cpu: CpuFeatures = .{
+        .ssse3 = true,
+        .sse4_1 = true,
+        .avx = true,
+        .avx2 = true,
+        .avx512f = true,
+        .avx512vl = true,
+    };
+
+    inline for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+        // AVX2 verification + JIT execution.
+        var img2 = try x86.compileModuleFor(a, &m, mode, avx2_cpu);
+        defer img2.deinit(a);
+        const s_scan2 = inspectAvx2(img2.functionBytes(scan_id));
+        if (mode == .native) {
+            try testing.expectEqual(@as(usize, 2), s_scan2.loads_256);
+        } else {
+            try testing.expect(s_scan2.loads_256 >= 2);
+        }
+        try testing.expectEqual(@as(usize, 2), s_scan2.vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), s_scan2.vextracti128);
+        try testing.expect(s_scan2.vzeroupper_before_all_exits);
+
+        const s_tbl2 = inspectAvx2(img2.functionBytes(tbl_scan_id));
+        if (mode == .native) {
+            try testing.expectEqual(@as(usize, 2), s_tbl2.loads_256);
+        } else {
+            try testing.expect(s_tbl2.loads_256 >= 2);
+        }
+        try testing.expectEqual(@as(usize, 4), s_tbl2.vpshufb_256);
+        try testing.expectEqual(@as(usize, 2), s_tbl2.vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), s_tbl2.vextracti128);
+        try testing.expect(s_tbl2.vzeroupper_before_all_exits);
+
+        const s_tstore2 = inspectAvx2(img2.functionBytes(tbl_store_id));
+        try testing.expectEqual(@as(usize, 1), s_tstore2.vpshufb_256);
+        try testing.expectEqual(@as(usize, 1), s_tstore2.stores_256);
+        try testing.expect(s_tstore2.vzeroupper_before_all_exits);
+
+        const s_join2 = inspectAvx2(img2.functionBytes(joined_id));
+        try testing.expectEqual(@as(usize, 2), s_join2.vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), s_join2.vextracti128);
+
+        const s_pref2 = inspectAvx2(img2.functionBytes(prefix_id));
+        try testing.expectEqual(@as(usize, 1), s_pref2.vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), s_pref2.vextracti128);
+        try testing.expect(s_pref2.vzeroupper_before_all_exits);
+
+        // Negative controls must NOT emit 256-bit vpmovmskb or merge stores across trapping division.
+        try testing.expectEqual(@as(usize, 0), inspectAvx2(img2.functionBytes(swapped_id)).vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), inspectAvx2(img2.functionBytes(barrier_id)).loads_256);
+        try testing.expectEqual(@as(usize, 0), inspectAvx2(img2.functionBytes(barrier_id)).vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), inspectAvx2(img2.functionBytes(multi_use_id)).vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), inspectAvx2(img2.functionBytes(narrow_shl_id)).vpmovmskb_256);
+        try testing.expectEqual(@as(usize, 0), inspectAvx2(img2.functionBytes(div_store_id)).stores_256);
+
+        // AVX-512BW verification (full 64-byte ZMM single-pass scan + vpmovb2m + kmovq).
+        var img512 = try x86.compileModuleFor(a, &m, mode, avx512_cpu);
+        defer img512.deinit(a);
+        const s_scan512 = inspectAvx2(img512.functionBytes(scan_id));
+        try testing.expectEqual(@as(usize, 1), s_scan512.loads_512);
+        try testing.expectEqual(@as(usize, 1), s_scan512.vpmovb2m_512);
+        try testing.expectEqual(@as(usize, 1), s_scan512.kmovq);
+        try testing.expectEqual(@as(usize, 0), s_scan512.vextract64x4);
+        try testing.expect(s_scan512.vzeroupper_before_all_exits);
+
+        const s_tbl512 = inspectAvx2(img512.functionBytes(tbl_scan_id));
+        try testing.expectEqual(@as(usize, 1), s_tbl512.loads_512);
+        try testing.expectEqual(@as(usize, 2), s_tbl512.vpshufb_512);
+        try testing.expectEqual(@as(usize, 1), s_tbl512.vpmovb2m_512);
+        try testing.expectEqual(@as(usize, 1), s_tbl512.kmovq);
+        try testing.expectEqual(@as(usize, 0), s_tbl512.vextract64x4);
+
+        const s_join512 = inspectAvx2(img512.functionBytes(joined_id));
+        try testing.expectEqual(@as(usize, 1), s_join512.loads_512);
+        try testing.expectEqual(@as(usize, 1), s_join512.vpmovb2m_512);
+        try testing.expectEqual(@as(usize, 1), s_join512.kmovq);
+
+        // AVX-512F+VL without BW must still compile and pass regalloc_check cleanly.
+        var img_nobw = try x86.compileModuleFor(a, &m, mode, avx512_nobw_cpu);
+        defer img_nobw.deinit(a);
+        try testing.expect(inspectAvx2(img_nobw.functionBytes(scan_id)).vzeroupper_before_all_exits);
+
+        if (comptime host.cpu.arch == .x86_64) {
+            const host_cpu = CpuFeatures.native();
+            if (host_cpu.avx and host_cpu.avx2) {
+                const abi: std.builtin.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var jit = try @import("../jit.zig").JitArena.load(a, &img2);
+                defer jit.deinit();
+                const runScan = try jit.getFn(*const fn ([*]const u8) callconv(abi) u64, scan_id);
+                const runTblScan = try jit.getFn(
+                    *const fn ([*]const u8, [*]const u8, [*]const u8) callconv(abi) u64,
+                    tbl_scan_id,
+                );
+                const runTblStore = try jit.getFn(
+                    *const fn ([*]const u8, [*]const u8, [*]u8) callconv(abi) void,
+                    tbl_store_id,
+                );
+                const runJoined = try jit.getFn(*const fn ([*]const u8, u64) callconv(abi) u64, joined_id);
+                const runPrefix = try jit.getFn(*const fn ([*]const u8) callconv(abi) u64, prefix_id);
+                const runSwapped = try jit.getFn(*const fn ([*]const u8, u64) callconv(abi) u64, swapped_id);
+                const runBarrier = try jit.getFn(*const fn ([*]const u8, [*]u8) callconv(abi) u64, barrier_id);
+                const runMulti = try jit.getFn(*const fn ([*]const u8, [*]u64) callconv(abi) u64, multi_use_id);
+                const runNarrowShl = try jit.getFn(*const fn ([*]const u8) callconv(abi) u64, narrow_shl_id);
+
+                // 1. Test `peek_scan64` at every position 0..63, unaligned offsets, and all special byte classes.
+                var buf_unaligned: [71]u8 = @splat('A');
+                for ([_]usize{ 0, 1, 3, 7 }) |unalign| {
+                    const slice = buf_unaligned[unalign..][0..64];
+                    @memset(slice, 'A');
+                    try testing.expectEqual(@as(u64, 0), runScan(slice.ptr));
+                    for (0..64) |bit| {
+                        for ([_]u8{ 0x00, 0x1f, '"', '\\' }) |ch| {
+                            slice[bit] = ch;
+                            try testing.expectEqual(@as(u64, 1) << @intCast(bit), runScan(slice.ptr));
+                        }
+                        for ([_]u8{ ' ', 0x7f, 0x80, 0xff }) |plain| {
+                            slice[bit] = plain;
+                            try testing.expectEqual(@as(u64, 0), runScan(slice.ptr));
+                        }
+                        slice[bit] = 'A';
+                    }
+                }
+
+                // 2. Test `peek_tbl_scan64` nibble-table lookup across all 256 byte values.
+                var t_lo_buf: [16]u8 = @splat(0);
+                var t_hi_buf: [16]u8 = @splat(0);
+                // Match whitespace {' ', '\t', '\n', '\r'} via nibble tables:
+                // ' ' = 0x20, '\t' = 0x09, '\n' = 0x0a, '\r' = 0x0d.
+                t_hi_buf[0] = 1;
+                t_hi_buf[2] = 2;
+                t_lo_buf[0] = 2;
+                t_lo_buf[9] = 1;
+                t_lo_buf[10] = 1;
+                t_lo_buf[13] = 1;
+                for (0..4) |chunk| {
+                    var b64: [64]u8 = undefined;
+                    var want: u64 = 0;
+                    for (&b64, 0..) |*slot, idx| {
+                        const byte: u8 = @intCast(chunk * 64 + idx);
+                        slot.* = byte;
+                        if (byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r') {
+                            want |= @as(u64, 1) << @intCast(idx);
+                        }
+                    }
+                    try testing.expectEqual(want, runTblScan(&b64, &t_lo_buf, &t_hi_buf));
+                }
+
+                // 3. Test `tbl_wide_store` across all 256 byte index values (0..15 lookup, 16..255 -> 0).
+                const hex_lut = "0123456789abcdef".*;
+                for (0..8) |block| {
+                    var in32: [32]u8 = undefined;
+                    var out32: [32]u8 = @splat(0xaa);
+                    for (&in32, 0..) |*slot, idx| slot.* = @intCast(block * 32 + idx);
+                    runTblStore(&hex_lut, &in32, &out32);
+                    for (in32, out32) |iv, ov| {
+                        const want: u8 = if (iv < 16) hex_lut[iv] else 0;
+                        try testing.expectEqual(want, ov);
+                    }
+                }
+
+                // 4. Test `joined_masks64` across all 64 positions + all-miss + all-hit.
+                var jbuf: [64]u8 = @splat('x');
+                try testing.expectEqual(@as(u64, 0), runJoined(&jbuf, ':'));
+                for (0..64) |bit| {
+                    jbuf[bit] = ':';
+                    try testing.expectEqual(@as(u64, 1) << @intCast(bit), runJoined(&jbuf, ':'));
+                    jbuf[bit] = 'x';
+                }
+                @memset(&jbuf, ':');
+                try testing.expectEqual(math.maxInt(u64), runJoined(&jbuf, ':'));
+
+                // 5. Test `prefix_ascii64` at every position 0..63.
+                var pbuf: [64]u8 = @splat(0x7f);
+                try testing.expectEqual(@as(u64, 0), runPrefix(&pbuf));
+                for (0..64) |pos| {
+                    pbuf[pos] = 0x80;
+                    try testing.expectEqual(@as(u64, 1), runPrefix(&pbuf));
+                    pbuf[pos] = 0x7f;
+                }
+
+                // 6. Test negative controls produce exact semantics.
+                var sbuf: [32]u8 = @splat(0);
+                sbuf[2] = 'Z';
+                sbuf[19] = 'Z';
+                try testing.expectEqual((@as(u64, 1) << 18) | (@as(u64, 1) << 3), runSwapped(&sbuf, 'Z'));
+
+                var bbuf: [32]u8 = @splat(0);
+                // Store mutates bbuf[16] between the two peeks: barrier prevents hoisting peek(16) before store!
+                try testing.expectEqual(@as(u64, 1) << 16, runBarrier(&bbuf, @ptrCast(&bbuf[16])));
+
+                var mbuf: [32]u8 = @splat(0);
+                mbuf[5] = 0x80;
+                mbuf[20] = 0x80;
+                var saved_lo: u64 = 0;
+                try testing.expectEqual((@as(u64, 1) << 5) | (@as(u64, 1) << 20), runMulti(&mbuf, @ptrCast(&saved_lo)));
+                try testing.expectEqual(@as(u64, 1) << 5, saved_lo);
+
+                var nbuf: [32]u8 = @splat(0);
+                nbuf[16] = 0x80; // m0 = 0, m1 = 1; u16 shl by 16 wraps shift count mod 16 -> 1 (not 65536).
+                try testing.expectEqual(@as(u64, 1), runNarrowShl(&nbuf));
+            }
+        }
+    }
+
+    // Negative verifier mutations: truncating wide `vpmovmskb`, `vpmovb2m`, or `kmovq` must fail `regalloc_check`.
+    {
+        const checker = @import("../regalloc_check.zig");
+        const Dec = decode.Decoder;
+        const MaskMutKind = enum { narrow_pmovmskb256, narrow_vpmovb2m512, narrow_kmovq };
+        const MaskMutIsa = struct {
+            inner: Dec,
+            kind: MaskMutKind,
+            hit: *bool,
+
+            pub fn given(self: @This(), pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?checker.Step {
+                return self.inner.given(pos, code, sources, words);
+            }
+
+            pub fn decode(self: @This(), pos: u32) ?checker.Step {
+                var s = self.inner.decode(pos) orelse return null;
+                switch (self.kind) {
+                    .narrow_pmovmskb256 => if (s.kind == .op and s.width == 32 and s.rd < checker.FP and
+                        s.a >= checker.FP and s.a < checker.FP + 32)
+                    {
+                        self.hit.* = true;
+                        s.width = 16;
+                    },
+                    .narrow_vpmovb2m512 => if (s.kind == .op and s.width == 64 and
+                        s.rd >= checker.K0 and s.rd < checker.K0 + 8 and
+                        s.a >= checker.FP and s.a < checker.FP + 32 and s.b == checker.NO)
+                    {
+                        self.hit.* = true;
+                        s.width = 32;
+                    },
+                    .narrow_kmovq => if (s.kind == .op and s.width == 8 and
+                        s.a >= checker.K0 and s.a < checker.K0 + 8 and s.rd < checker.FP)
+                    {
+                        self.hit.* = true;
+                        s.width = 4;
+                    },
+                }
+                return s;
+            }
+        };
+        const MaskWitnessBox = struct {
+            w: decode.Witness,
+            kind: MaskMutKind,
+            hit: bool = false,
+            rejected: bool = false,
+
+            fn see(base: *decode.Witness, in: checker.Input, isa: decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("w", base);
+                var hit = false;
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const res = checker.For(MaskMutIsa).prove(
+                    arena.allocator(),
+                    in,
+                    .{ .inner = isa, .kind = self.kind, .hit = &hit },
+                );
+                if (hit) {
+                    self.hit = true;
+                    if (res) |_| {} else |e| if (e == error.WrongAllocation) self.rejected = true;
+                }
+            }
+        };
+        for ([_]struct { kind: MaskMutKind, cpu: CpuFeatures }{
+            .{ .kind = .narrow_pmovmskb256, .cpu = avx2_cpu },
+            .{ .kind = .narrow_vpmovb2m512, .cpu = avx512_cpu },
+            .{ .kind = .narrow_kmovq, .cpu = avx512_cpu },
+        }) |tc| {
+            var box: MaskWitnessBox = .{ .w = .{ .see = MaskWitnessBox.see }, .kind = tc.kind };
+            decode.witness = &box.w;
+            defer decode.witness = null;
+            var img = try x86.compileModuleFor(a, &m, .native, tc.cpu);
+            defer img.deinit(a);
+            try testing.expect(box.hit and box.rejected);
+        }
     }
 }
