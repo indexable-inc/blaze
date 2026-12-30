@@ -380,6 +380,7 @@ const Lane = struct {
         // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
         // drops this where the reason stands at the same place.
         if (err == error.Reported or err == error.Cycle) {
+            // The reason is told elsewhere, and a constant around `d` that reads it has that reason too.
             if (l.q.why) |f| try l.toldAround(d, l.q.text(f.reason));
             return l.faults.append(l.keep, .{
                 .cause = .cut,
