@@ -33,8 +33,8 @@ pub const Line = struct {
         );
         if (cause != .eq) return cause;
         const code = switch (x.fault.cause) {
-            inline .names, .typed, .flow => |name, tag| math.order(
-                @backingInt(name),
+            inline .names, .typed, .flow => |own, tag| math.order(
+                @backingInt(own),
                 @backingInt(@field(y.fault.cause, @tagName(tag))),
             ),
             .script, .item, .failed, .cut => .eq,

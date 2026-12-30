@@ -10,17 +10,6 @@ fn read(_: A, source: []const u8) anyerror![]const u8 {
     return source;
 }
 
-fn build(a: A, symbols: *front.Symbols, source: []const u8) !front.Crate {
-    return front.build(a, .{
-        .symbols = symbols,
-        .id = @fromBackingInt(0),
-        .name = "sample",
-        .file = source,
-        .read = read,
-        .edition = .rust2021,
-    });
-}
-
 const Error = struct { Code, []const u8 };
 
 /// Each source has one error: `code`, for the label `'a`.
@@ -38,7 +27,14 @@ fn expect(cases: []const struct { []const u8, []const Error }) !void {
         const symbols = try a.create(front.Symbols);
         try symbols.init(a);
         defer symbols.deinit();
-        const c = try build(a, symbols, case[0]);
+        const c = try front.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = case[0],
+            .read = read,
+            .edition = .rust2021,
+        });
         errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
         try testing.expectEqual(case[1].len, c.faults().len);
         for (case[1], c.faults()) |want, fault| {

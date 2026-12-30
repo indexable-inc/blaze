@@ -6,6 +6,7 @@ const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
+const labels = @import("labels.zig");
 const collect = @import("collect.zig");
 const Crate = @import("crate.zig").Crate;
 const known = @import("../symbols.zig").known;
@@ -65,24 +66,26 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const outer = c.reader;
     defer c.reader = outer;
     c.reader = .{ .body = &w };
-    w.reach = @intCast(c.labels.items.len);
-    // Most crates have no item inside a label, and need not look for one around each definition.
-    if (c.label_scopes.count() != 0) {
-        var item = owner;
-        while (item != c.table.root) : (item = c.column(item, .parent)) {
-            if (c.label_scopes.get(item)) |innermost| {
-                w.innermost = innermost;
-                break;
-            }
-        }
-    }
+    w.here = .{ .innermost = labels.around(c, owner), .reach = c.labels.count() };
     try w.visit(row.place.node);
 }
 
 const Space = enum { local, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
-/// A label of a body, and the one around it.
-pub const Label = struct { name: ids.Symbol, context: ids.Context, place: Place, around: ?u32 };
+/// What holds at a place of a body, until the walk leaves what changed it.
+const Here = struct {
+    /// The closure, constant or `impl Trait` that a definition here belongs to.
+    enclosing: ?ids.Def = null,
+    /// The index in `Crate.labels` of the innermost label.
+    innermost: ?u32 = null,
+    /// How many labels there were when the closure, async block, constant or item here began. No jump leaves it to
+    /// one of them.
+    reach: u32 = 0,
+    /// Directly in the argument of a code parameter.
+    in_code: bool = false,
+    /// How many constants inside the body are around this place.
+    constants: u32 = 0,
+};
 const Entry = struct { key: Key, res: Res, prev: ?usize, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
@@ -123,7 +126,7 @@ pub const Walk = struct {
     a: A,
     c: *Crate,
     owner: ids.Def,
-    enclosing: ?ids.Def = null,
+    here: Here = .{},
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
     at: Place,
@@ -134,15 +137,6 @@ pub const Walk = struct {
     phase: enum { bounds, input, projection, output, body } = .body,
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
-    /// The innermost label here.
-    innermost: ?u32 = null,
-    /// How many labels there were when the closure, async block, constant or item here began. No jump leaves it to
-    /// one of them.
-    reach: u32 = 0,
-    /// Directly in the argument of a code parameter.
-    in_code: bool = false,
-    /// How many constants inside the body are around this place.
-    constants: u32 = 0,
     /// In the type of a constant parameter, which names no other parameter.
     fixed: bool = false,
     depth: u32 = 0,
@@ -232,7 +226,7 @@ pub const Walk = struct {
             .key = k,
             .prev = prev,
             .res = res,
-            .constants = w.constants,
+            .constants = w.here.constants,
         });
     }
 
@@ -554,7 +548,7 @@ pub const Walk = struct {
                         return w.set(.err);
                     }
                 }
-                if (e.constants != w.constants) {
+                if (e.constants != w.here.constants) {
                     try w.c.fault(w.at, .constant_local, w.c.symbols.get(k.name));
                     return w.set(.err);
                 }
@@ -712,24 +706,21 @@ pub const Walk = struct {
 
     fn label(w: *Walk, t: tree.OptToken) !void {
         const tok = t.unwrap() orelse return;
-        const all = &w.c.labels;
-        const i: u32 = @intCast(all.items.len);
-        try all.append(w.c.work, .{
+        w.here.innermost = try w.c.labels.add(w.c.work, .{
             .name = w.c.symbol(w.at, tok),
             .context = w.contextOf(tok),
             .place = w.at,
-            .around = w.innermost,
+            .around = w.here.innermost,
         });
-        w.innermost = i;
         try w.set(.{ .label = w.at });
     }
 
     fn jump(w: *Walk, t: tree.OptToken) !void {
         const tok = t.unwrap() orelse return;
         const name = w.c.symbol(w.at, tok);
-        const found = w.labelNamed(name, w.contextOf(tok));
-        assert(w.reach <= w.c.labels.items.len);
-        if (found) |i| if (i >= w.reach) return w.set(.{ .label = w.c.labels.items[i].place });
+        const found = labels.named(w.c, w.here.innermost, name, w.contextOf(tok));
+        assert(w.here.reach <= w.c.labels.count());
+        if (found) |i| if (i >= w.here.reach) return w.set(.{ .label = w.c.labels.all.items[i].place });
         try w.c.issues.append(w.c.a, .{
             .place = w.at,
             .token = tok,
@@ -737,25 +728,6 @@ pub const Walk = struct {
             .text = w.c.text(name),
         });
         try w.set(.err);
-    }
-
-    /// The label that a jump names, also where it cannot reach it. What a local macro wrote means what it would where
-    /// the macro stands.
-    fn labelNamed(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
-        var context = written;
-        var last = w.innermost;
-        // Each round goes to an earlier context, so this ends.
-        while (true) {
-            while (last) |i| {
-                const x = w.c.labels.items[i];
-                if (x.name == name and x.context == context) return i;
-                if (x.around) |around| assert(around < i);
-                last = x.around;
-            }
-            const site = collect.localSite(w.c, context) orelse return null;
-            last = w.c.label_scopes.get(w.c.column(site.def, .parent)) orelse return null;
-            context = site.written;
-        }
     }
 
     fn expansion(
@@ -794,7 +766,7 @@ pub const Walk = struct {
         const segments = w.ast().list(w.ast().as(.path, n).segments);
         if (segments.len != 1) return null;
         const tok = w.ast().token(segments[0]);
-        return w.macroNamed(w.c.symbol(w.at, tok), w.c.view(w.at.buffer).tokens.context(@backingInt(tok)));
+        return w.macroNamed(w.c.symbol(w.at, tok), w.contextOf(tok));
     }
 
     pub fn macroNamed(w: *Walk, name: ids.Symbol, ctx: ids.Context) ?ids.Def {
@@ -853,8 +825,8 @@ pub const Walk = struct {
             const outer = w.owner;
             w.owner = try collect.block(w.c, outer, w.at, list, w);
             if (w.owner != outer) {
-                w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
-                if (w.innermost) |i| try w.c.label_scopes.put(w.c.work, w.owner, i);
+                w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.here.enclosing orelse outer };
+                if (w.here.innermost) |i| try w.c.labels.blocks.put(w.c.work, w.owner, i);
             }
         }
         try w.sequence(list);
@@ -905,7 +877,7 @@ pub const Walk = struct {
                 .kind = kind,
                 .name = .empty,
                 .vis = .{ .restricted = w.c.scope(w.owner) },
-                .parent = w.enclosing orelse w.owner,
+                .parent = w.here.enclosing orelse w.owner,
                 .place = .{ .buffer = w.at.buffer, .node = n },
             },
             attrs,
@@ -914,10 +886,8 @@ pub const Walk = struct {
 
     fn constant(w: *Walk, n: Index, context: d.ConstContext) anyerror!void {
         if (n == .none) return;
-        const outer = w.enclosing;
-        defer w.enclosing = outer;
-        const saved = .{ w.constants, w.reach, w.in_code };
-        defer w.constants, w.reach, w.in_code = saved;
+        const outer = w.here;
+        defer w.here = outer;
         try w.enterConstant(n, context);
         try w.visit(n);
     }
@@ -925,9 +895,9 @@ pub const Walk = struct {
     /// A constant in a parameter's default belongs to the parameter: it sees only the parameters before it.
     fn default(w: *Walk, param: Index, n: Index) anyerror!void {
         if (n == .none) return;
-        const outer = w.enclosing;
-        defer w.enclosing = outer;
-        w.enclosing = w.c.owners.get(.{ .buffer = w.at.buffer, .node = param }) orelse
+        const outer = w.here;
+        defer w.here = outer;
+        w.here.enclosing = w.c.owners.get(.{ .buffer = w.at.buffer, .node = param }) orelse
             return error.UncollectedParameter;
         try w.visit(n);
     }
@@ -966,28 +936,26 @@ pub const Walk = struct {
     }
 
     fn codeArgument(w: *Walk, arg: Index) anyerror!void {
-        const outer = w.enclosing;
-        defer w.enclosing = outer;
-        w.enclosing = try w.nested(arg, .closure);
-        const saved = .{ w.reach, w.in_code };
-        defer w.reach, w.in_code = saved;
+        const outer = w.here;
+        defer w.here = outer;
+        w.here.enclosing = try w.nested(arg, .closure);
         w.enterBody();
-        w.in_code = true;
+        w.here.in_code = true;
         try w.visit(arg);
     }
 
-    /// Starts a body that no jump leaves. `walk` or the caller restores `reach` and `in_code`.
+    /// Starts a body that no jump leaves. The caller restores `here`.
     fn enterBody(w: *Walk) void {
-        w.reach = @intCast(w.c.labels.items.len);
-        w.in_code = false;
+        w.here.reach = w.c.labels.count();
+        w.here.in_code = false;
     }
 
-    /// As `enterBody`. `walk` or the caller restores `enclosing` and `constants` too.
+    /// As `enterBody`.
     fn enterConstant(w: *Walk, n: Index, context: d.ConstContext) !void {
         const def = try w.nested(n, .anon_const);
         w.c.rows.items(.const_context)[def.index] = context;
-        w.enclosing = def;
-        w.constants += 1;
+        w.here.enclosing = def;
+        w.here.constants += 1;
         w.enterBody();
     }
 
@@ -1010,7 +978,7 @@ pub const Walk = struct {
         const depth = walker.depth;
         defer walker.depth = depth;
         const node = t.get(node_index);
-        if (walker.in_code and
+        if (walker.here.in_code and
             (node == .expr_try or
                 (node == .expr_handle and node.expr_handle.rest == .yes) or
                 node == .expr_return or
@@ -1022,12 +990,8 @@ pub const Walk = struct {
                 .syntax,
                 "move ?, return, break or continue before the call and pass the resulting value to the code parameter",
             );
-        const outer = walker.enclosing;
-        defer walker.enclosing = outer;
-        const jumps = .{ walker.innermost, walker.reach, walker.in_code };
-        defer walker.innermost, walker.reach, walker.in_code = jumps;
-        const constants = walker.constants;
-        defer walker.constants = constants;
+        const outer = walker.here;
+        defer walker.here = outer;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1048,12 +1012,12 @@ pub const Walk = struct {
                     !walker.c.enables(feature) and
                     !@import("stability.zig").allowed(walker.c, walker.at, token, feature))
                     try walker.c.fault(walker.at, .feature_gate, "const_closures");
-                walker.enclosing = try walker.attributed(node_index, .closure, .{ .places = walker.attrs });
+                walker.here.enclosing = try walker.attributed(node_index, .closure, .{ .places = walker.attrs });
                 walker.attrs = &.{};
                 if (x.flags.is_async) {
                     // `call_once` can need a future of its own. The place still finds the closure.
                     _ = try walker.nested(node_index, .closure);
-                    try walker.c.owners.put(walker.c.work, walker.at, t.len(), walker.enclosing.?);
+                    try walker.c.owners.put(walker.c.work, walker.at, t.len(), walker.here.enclosing.?);
                 }
             },
             .ty_impl => {
@@ -1061,23 +1025,25 @@ pub const Walk = struct {
                 // other.
                 const parameter = walker.phase == .input or walker.impls == .parameter;
                 if (parameter) {
-                    while (walker.enclosing) |e| {
+                    while (walker.here.enclosing) |e| {
                         if (walker.c.column(e, .kind) != .param_impl) break;
-                        walker.enclosing = walker.c.column(e, .parent);
+                        walker.here.enclosing = walker.c.column(e, .parent);
                     }
                 }
                 // Without a row, lowering the type refuses it.
                 if (walker.impls != .refused) {
-                    walker.enclosing = try walker.nested(node_index, if (parameter) .param_impl else .opaque_type);
+                    walker.here.enclosing = try walker.nested(node_index, if (parameter) .param_impl else .opaque_type);
                 }
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
-                .const_ => if (outer == null or !meta.eql(walker.c.column(outer.?, .place), walker.at)) {
+                .const_ => if (outer.enclosing == null or
+                    !meta.eql(walker.c.column(outer.enclosing.?, .place), walker.at))
+                {
                     try walker.enterConstant(node_index, .inline_body);
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
-                    walker.enclosing = try walker.nested(node_index, .closure);
+                    walker.here.enclosing = try walker.nested(node_index, .closure);
                     walker.enterBody();
                 },
             },
@@ -1382,7 +1348,7 @@ pub const Walk = struct {
                 try walker.label(p.label);
                 const owner = walker.owner;
                 defer walker.owner = owner;
-                if (walker.enclosing == null) walker.enclosing = owner;
+                if (walker.here.enclosing == null) walker.here.enclosing = owner;
                 try walker.statements(p.stmts);
             },
             .arg_const => |p| try walker.constant(p.value, .argument),
@@ -1412,7 +1378,7 @@ pub const Walk = struct {
             .expr_within => {},
             .expr_before => |p| {
                 // A closure in it belongs to the function and not to a closure of the condition.
-                walker.enclosing = null;
+                walker.here.enclosing = null;
                 walker.enterBody();
                 walker.later = .{ .start = walker.promised, .end = walker.stack.items.len };
                 defer walker.later = null;

@@ -253,11 +253,8 @@ pub const Crate = struct {
     ends: Map(Def, Snapshot) = .empty,
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
-    /// Every label of the bodies read so far, each after the one around it. After the build only for a crate that
-    /// `options.again` keeps.
-    labels: List(late.Label) = .empty,
-    /// The innermost of `labels` around each block with items, for as long as those are there.
-    label_scopes: Map(Def, u32) = .empty,
+    /// After the build only for a crate that `options.again` keeps.
+    labels: @import("labels.zig").Labels = .{},
     history: Map(Key, List(Change)) = .empty,
     contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
@@ -1101,7 +1098,7 @@ pub const Crate = struct {
         const in_constant = c.row(owner).kind == .const_ or
             c.row(owner).kind == .static or
             c.row(owner).kind == .enum_ or
-            c.reader == .body and c.reader.body.constants != 0;
+            c.reader == .body and c.reader.body.here.constants != 0;
         const code: defs.Code = problem orelse if (outer)
             .outer_parameter
         else if (!global and seg.len == 1 and ns == .values and c.outerLocal(owner, seg[0]))
@@ -1296,15 +1293,13 @@ pub const Crate = struct {
         if (c.options.again) {
             c.sites = .fromOwnedSlice(try c.a.dupe(Snapshot, c.sites.items));
             c.frames = .fromOwnedSlice(try c.a.dupe(Frame, c.frames.items));
-            c.labels = .fromOwnedSlice(try c.a.dupe(late.Label, c.labels.items));
-            c.label_scopes = try c.label_scopes.clone(c.a);
+            c.labels = try c.labels.clone(c.a);
             c.history = try c.history.clone(c.a);
             var changes = c.history.valueIterator();
             while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
         } else {
             c.sites = .empty;
-            c.labels = .empty;
-            c.label_scopes = .empty;
+            c.labels = .{};
             c.frames = .empty;
             c.history = .empty;
         }
