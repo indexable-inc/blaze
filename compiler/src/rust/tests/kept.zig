@@ -191,6 +191,26 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
     }
 }
 
+test "rust.kept a program with the places of its calls is made again when a macro takes another of its arguments" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="panic_location"] struct Location<'a> { filename: &'a str, line: u32, col: u32 }
+        \\#[rustc_intrinsic] fn caller_location() -> &'static Location<'static>;
+        \\#[track_caller] fn column() -> u32 { caller_location().col }
+        \\macro_rules! pick { ($x:expr, $y:expr) => { $x } }
+        \\fn start(x: i32) -> i32 { x + pick!(column(), column()) as i32 }
+    ;
+    const other = try std.mem.replaceOwned(u8, a, source, "{ $x }", "{ $y }");
+    const first: Built = try .of(a, lease.pool, source, .{}, .asked);
+    try t.expect((try Built.of(a, lease.pool, source, first.left, .asked)).held);
+    try t.expect(!(try Built.of(a, lease.pool, other, first.left, .asked)).held);
+}
+
 test "rust.kept an instance that is taken still says what it does for each constant that a call passes" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();

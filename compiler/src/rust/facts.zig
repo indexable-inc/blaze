@@ -8,6 +8,7 @@ const std = @import("std");
 const ids = @import("ids.zig");
 const tree = @import("syntax/tree.zig");
 const defs = @import("names/defs.zig");
+const stability = @import("names/stability.zig");
 const Crate = @import("names/crate.zig").Crate;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
@@ -522,6 +523,7 @@ fn Walk(comptime To: type) type {
             const found = 10;
             const outside = 11;
             const bare = 12;
+            const supplied = 13;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -539,7 +541,7 @@ fn Walk(comptime To: type) type {
                 w.out.word(@backingInt(edition));
             }
             // Which macro wrote it is a number that every call before it moves. So a later stage asks only this of it:
-            // `overflowing.zig` and `stability.zig` the first, and `paths.zig` the second.
+            // `overflowing.zig` the first, and `paths.zig` the second. For what `stability.zig` asks see `node`.
             if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
             if (tokens.bareAt(t)) w.out.word(marks.bare);
         }
@@ -617,6 +619,7 @@ fn Walk(comptime To: type) type {
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
+            if (c.options.rust_version != null and stability.supplied(c, p)) w.out.word(marks.supplied);
             if (c.owners.path(p)) |x| try w.partial(x);
             if (c.found_paths.count() != 0) {
                 if (c.found_paths.get(p)) |paths| {

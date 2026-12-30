@@ -541,6 +541,8 @@ pub const Kept = struct {
         for (k.db.crates.unkept[f.crates..]) |c| {
             add(&h, c.sources().len);
             c.hashFiles(positions, &h);
+            // What a macro gave stands where it took it from.
+            if (positions) for (c.sources()) |*source| source.tokens.origin.hash(&h);
         }
         return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
     }

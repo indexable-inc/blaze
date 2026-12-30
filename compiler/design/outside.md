@@ -55,7 +55,8 @@ has it by itself.
 What a macro decided and no token of the item says is in the facts as well: a symbol from `#[export_name = env!(..)]`,
 the text of `global_asm!`, and the attribute that a `cfg_attr` gave. Of each token it is whether a macro of another crate
 wrote it, because a number that is too large wraps there and is an error elsewhere, and whether a macro older than 2021
-took it for a path, where a trait is an object without `dyn`.
+took it for a path, where a trait is an object without `dyn`. Under `--rust-version` it is also whether the crate wrote
+the name of a method itself, because only then the method can be too new.
 
 ## The name of code
 

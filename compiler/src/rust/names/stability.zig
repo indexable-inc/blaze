@@ -49,21 +49,37 @@ pub fn checkPath(c: *Crate, at: defs.Place, names: []const ids.Symbol, route: []
 
 pub fn associated(c: *const Crate, item: Def, at: defs.Place) ?Newer {
     if (at.node == .none) return null;
-    const t = c.ast(at.buffer);
-    const token = switch (t.get(at.node)) {
-        .expr_method => |method| method.name,
-        .expr_path => |expr| blk: {
-            const segments = t.list(t.as(.path, expr.path).segments);
-            if (segments.len == 0) return null;
-            break :blk t.token(segments[segments.len - 1]);
-        },
-        else => return null,
-    };
-    return newer(c, item, at, token);
+    return newer(c, item, at, associatedToken(c.ast(at.buffer), at.node) orelse return null);
 }
 
-/// In `foreign!(x.m())` the method belongs to the caller, in
-/// `foreign!(x)` the macro can supply its own.
+/// The name of the method or associated item that an expression uses.
+fn associatedToken(t: *const tree.Tree, node: tree.Index) ?tree.Token {
+    switch (t.get(node)) {
+        .expr_method => |method| return method.name,
+        .expr_path => |expr| {
+            const segments = t.list(t.as(.path, expr.path).segments);
+            return if (segments.len == 0) null else t.token(segments[segments.len - 1]);
+        },
+        else => return null,
+    }
+}
+
+/// Whether an expression uses a method or associated item that the crate itself does not name, so that none is too new
+/// for its `rust_version`.
+pub fn supplied(c: *const Crate, at: defs.Place) bool {
+    const token = associatedToken(c.ast(at.buffer), at.node) orelse return false;
+    return !ownToken(c, at.buffer, token);
+}
+
+/// Whether the crate itself wrote a token. In `foreign!(x.m())` the method belongs to the caller, in `foreign!(x)` the
+/// macro can supply its own.
+fn ownToken(c: *const Crate, buffer: ids.Buffer, token: tree.Token) bool {
+    const source = &c.sources()[@backingInt(buffer)];
+    if (source.from == .file) return true;
+    if (c.fromOutside(buffer, @backingInt(token))) return false;
+    return source.tokens.context(@backingInt(token)) != .root or passed(c, source, token);
+}
+
 fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
     const requested = c.options.rust_version orelse return null;
     if (item.owner() == c.options.id) return null;
@@ -72,11 +88,7 @@ fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
         else => return null,
     };
     if (std.mem.order(u16, &since, &requested) != .gt) return null;
-    const source = &c.sources()[@backingInt(at.buffer)];
-    if (source.from != .file) {
-        if (c.fromOutside(at.buffer, @backingInt(token))) return null;
-        if (source.tokens.context(@backingInt(token)) == .root and !passed(c, source, token)) return null;
-    }
+    if (!ownToken(c, at.buffer, token)) return null;
     return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
 }
 

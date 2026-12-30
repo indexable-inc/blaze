@@ -280,6 +280,7 @@ test "rust.reuse a body is checked again when the same text comes from another c
         threadlocal var below: []const u8 = "";
 
         fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.endsWith(u8, file, "extra.rs")) return "pub fn f(s: &dep::Shelf) { s.recent() }";
             return if (mem.eql(u8, file, "app")) above else below;
         }
     };
@@ -303,6 +304,13 @@ test "rust.reuse a body is checked again when the same text comes from another c
             .wrong = "($x:tt) => { pub fn g(_: &$x) {} }",
             .edition = .rust2018,
         },
+        // A method that is too new for the `rust_version` of `app` is right where `app` did not write its name.
+        .{
+            .above = "#[rustc_builtin_macro] macro_rules! include { () => {} } " ++
+                "dep::m!(pub fn f(s: &dep::Shelf) { s.recent() });",
+            .right = "($($x:tt)*) => { include!(\"extra.rs\"); }",
+            .wrong = "($($x:tt)*) => { $($x)* }",
+        },
     }) |case| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -313,11 +321,13 @@ test "rust.reuse a body is checked again when the same text comes from another c
         const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
         var units = [_]Unit{ script_unit, built_by_script, app_unit };
         units[1].edition = case.edition;
+        units[2].primary = true;
         Fixture.above = case.above;
         Fixture.below = try mem.concat(a, u8, &.{
-            "#![no_core] ",
+            "#![no_core] #![feature(staged_api)] ",
             @import("../rust/tests/programs.zig").items,
             "#[lang=\"copy\"] pub trait Copy {} ",
+            "pub struct Shelf; impl Shelf { #[stable(feature=\"new\", since=\"1.81.0\")] pub fn recent(&self) {} } ",
             "#[cfg(right)] #[macro_export] macro_rules! m { ",
             case.right,
             " } #[cfg(not(right))] #[macro_export] macro_rules! m { ",
@@ -327,6 +337,7 @@ test "rust.reuse a body is checked again when the same text comes from another c
         for ([_]bool{ true, false, true }, 0..) |right, n| {
             errdefer debug.print("step {d}\n", .{n});
             var plan = try session.Plan.init(a, &units, &.{2});
+            plan.rust_version = .{ 1, 80, 0 };
             plan.scripts = &.{.{
                 .digest = @splat(0),
                 .out_dir = "/out",
