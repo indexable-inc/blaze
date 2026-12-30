@@ -502,6 +502,14 @@ fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !vo
 fn orderAt(s: *Store, x: Id, y: Id, gap: i128, signed: bool, at: Block, because: Because) !void {
     if (x == y or !s.word(x) or !s.word(y)) return;
     const place = if (s.supposing) null else at;
+    // Skip recent equal-or-weaker duplicates so repeated checks do not starve `Walk.fuel` or hide older orders.
+    var next = s.first[x];
+    var steps: u8 = 0;
+    while (next != NONE and steps < 16) : (steps += 1) {
+        const o = s.orders.items[next];
+        next = o.next;
+        if (o.b == y and o.gap <= gap and o.signed == signed and s.holds(o, place)) return;
+    }
     try s.orders.append(s.a, .{
         .a = x,
         .b = y,
