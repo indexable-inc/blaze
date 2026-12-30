@@ -1,6 +1,5 @@
 //! Whether the value of a constant or static that names no parameter can be made at all. rustc evaluates each of
 //! them, used or not.
-const std = @import("std");
 const mono = @import("mod.zig");
 const DB = @import("../items/mod.zig").CrateDatabase;
 const query = @import("../types/query.zig");

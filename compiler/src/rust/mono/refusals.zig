@@ -2,6 +2,12 @@
 //! raises is in one of two sets here, or its name starts with `Gap`: `lists.zig` refuses the build otherwise, so that
 //! nobody takes a fault of ours for one of the program.
 const std = @import("std");
+const Def = @import("../ids.zig").Def;
+const items = @import("../items/mod.zig");
+const DB = items.CrateDatabase;
+const Reason = @import("../state.zig").Reason;
+const Refusal = @import("../body/typed.zig").Refusal;
+const A = std.mem.Allocator;
 
 /// The program is wrong, and rustc says so too where it has what the program uses.
 pub const Program = error{
@@ -17,6 +23,7 @@ pub const Program = error{
     DivisionByZero,
     DivisionOverflow,
     EvalDepthLimit,
+    FlowFault,
     ForeignStaticInConstant,
     InvalidBool,
     InvalidChar,
@@ -81,7 +88,6 @@ pub const Ours = error{
     ExpectedWide,
     FieldOffsetOverflow,
     FloatOperandMismatch,
-    FlowFault,
     FrameTooLarge,
     GenericMain,
     GenericRoot,
@@ -203,7 +209,7 @@ pub const Ours = error{
     VtableOverflow,
 };
 
-pub fn program(err: anyerror) ?Program {
+fn program(err: anyerror) ?Program {
     inline for (@typeInfo(Program).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) return @field(Program, name);
     }
@@ -239,7 +245,7 @@ pub fn said(err: Program) Said {
         error.NotAFunction => "a call of a pointer to no function",
         error.NotAVtable => "a trait object without a vtable",
         // The words that come with it have the code.
-        error.BodyFault => return .{ .code = "", .text = "a body with an error" },
+        error.BodyFault, error.FlowFault => return .{ .code = "", .text = "a body with an error" },
         // rustc has no code for these two.
         error.UnknownCode => return .{ .code = "", .text = "a digest of code that is not all known" },
         error.NotMadeGlobal => return .{
@@ -267,8 +273,34 @@ pub fn said(err: Program) Said {
     return .{ .code = "E0080", .text = text };
 }
 
+/// Why a constant or static has no value: `at` is the one that failed first.
+pub const Failure = struct {
+    err: anyerror,
+    at: Def,
+    words: ?[]const u8,
+    query: ?items.Fault,
+
+    /// What to say of `d`, which has no value for this reason. It names what failed if that is another item.
+    pub fn told(f: Failure, q: *DB.Worker, a: A, d: Def) A.Error!Reason {
+        const why: Reason, const own = if (f.query) |x|
+            .{ .{ .state = x.state, .text = q.text(x.reason) }, x.def }
+        else
+            .{ .{ .state = if (program(f.err) == null) .gap else .wrong, .text = try words(a, f.err, f.words) }, f.at };
+        const failed = withName(q, if (f.at == d or f.at == Def.none) own else f.at);
+        if (failed == Def.none or failed == withName(q, d) or q.name(failed) == .empty) return why;
+        return .{ .state = why.state, .text = try Refusal.during(a, why.text, q.text(q.name(failed))) };
+    }
+
+    /// `d`, or the item around a constant that has no name.
+    fn withName(q: *DB.Worker, d: Def) Def {
+        var at = d;
+        while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
+        return at;
+    }
+};
+
 /// Why there is no value, with the code of rustc where the program is at fault. `more` names what failed.
-pub fn words(a: std.mem.Allocator, err: anyerror, more: ?[]const u8) error{OutOfMemory}![]const u8 {
+fn words(a: A, err: anyerror, more: ?[]const u8) A.Error![]const u8 {
     const found = said(program(err) orelse return more orelse @errorName(err));
     const reason = more orelse found.text;
     // The words are those of a constant that this one uses.

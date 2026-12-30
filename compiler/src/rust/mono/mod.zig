@@ -6,7 +6,6 @@ const general = @import("../../fast/general.zig").general;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const refusals = @import("refusals.zig");
-const Reason = @import("../state.zig").Reason;
 const ids = @import("../ids.zig");
 const tys = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
@@ -709,43 +708,14 @@ pub const Queue = struct {
         return answer;
     }
 
-    /// Why a constant or static has no value: `at` is the one that failed first.
-    pub const Failure = struct {
-        err: anyerror,
-        at: Def,
-        words: ?[]const u8,
-        query: ?items.Fault,
-
-        /// What to say of `d`, which has no value for this reason. It names what failed if that is another item.
-        pub fn told(f: Failure, q: *DB.Worker, a: A, d: Def) A.Error!Reason {
-            const at = if (f.query != null and (f.at == d or f.at == Def.none)) f.query.?.def else f.at;
-            const failed = withName(q, at);
-            const text = if (f.query) |x| q.text(x.reason) else try refusals.words(a, f.err, f.words);
-            return .{
-                .state = if (f.query) |x| x.state else if (refusals.program(f.err) == null) .gap else .wrong,
-                .text = if (failed == Def.none or failed == withName(q, d) or q.name(failed) == .empty)
-                    text
-                else
-                    try typed_tree.Refusal.during(a, text, q.text(q.name(failed))),
-            };
-        }
-
-        /// `d`, or the item around a constant that has no name.
-        fn withName(q: *DB.Worker, d: Def) Def {
-            var at = d;
-            while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
-            return at;
-        }
-    };
-
     /// Before `restore`, which forgets why a query failed, also one that another lane has reported.
-    fn failure(self: *Queue, err: anyerror) Failure {
+    fn failure(self: *Queue, err: anyerror) refusals.Failure {
         return .{ .err = err, .at = self.out.constant, .words = self.out.fault, .query = self.q.behind(err) };
     }
 
-    pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
+    pub fn trial(self: *Queue, d: Def) A.Error!?refusals.Failure {
         const saved = self.setAside();
-        const failed: ?Failure = if (if (self.q.kind(d) == .static)
+        const failed: ?refusals.Failure = if (if (self.q.kind(d) == .static)
             self.bind(d, 0)
         else
             self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| self.failure(err);
@@ -1722,7 +1692,7 @@ pub const Queue = struct {
     }
 
     /// `reason` why the body of `d` is refused. A constant that calls `d` is not wrong itself, so it names `d`.
-    /// `Failure.told` names the constants.
+    /// `refusals.Failure` names the constants.
     fn inBody(self: *Queue, d: Def, reason: []const u8) A.Error![]const u8 {
         const called = self.nested != 0 and switch (self.q.kind(d)) {
             .fn_, .assoc_fn => true,
@@ -1734,7 +1704,7 @@ pub const Queue = struct {
     fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {
         self.out.fault = self.inBody(d, @tagName(fault.code)) catch |err| return err;
         self.out.flow_site = .{ .crate = d.crate, .origin = fault.origin };
-        return self.refused(.flow, error.FlowFault);
+        return self.refused(.flow, if (fault.code.state() == .gap) error.GapFlow else error.FlowFault);
     }
 
     /// The body of `d` as its source says it, with its types.
@@ -2947,7 +2917,7 @@ pub const Coverage = struct {
         const step = q.out.step orelse if (err == error.Reported or err == error.Cycle) Step.items else .code;
         try c.failures.append(q.a, .{
             .def = d,
-            .flow_site = if (err == error.FlowFault) q.out.flow_site else null,
+            .flow_site = if (err == error.FlowFault or err == error.GapFlow) q.out.flow_site else null,
             .step = step,
             .state = if (q.out.fault != null) .of(err) else if (why) |f| f.state else .of(err),
             .reason = reason,
