@@ -490,7 +490,7 @@ fn written(a: A, uses: *const Uses) ![]const u128 {
 }
 
 /// Native decisions depend on all reachable bodies. The caller supplies
-/// the exact crate digest, including dependencies and position-sensitive text.
+/// the exact crate digest, with its dependencies and the names and lines of its files.
 pub const Decision = struct {
     definition: S,
     arguments: ?u128,

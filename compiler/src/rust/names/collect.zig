@@ -1024,6 +1024,7 @@ const Walk = struct {
 
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
+        // `derived` starts at depth 0 and does not ask `tooDeep`: what the compiler derives is no call of the user.
         assert(ctx.macro_depth == 0 or ctx.macro_depth < recursion.ofCrate(c));
         const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
             return c.fault(p, .syntax, @errorName(err));

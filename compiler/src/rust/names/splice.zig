@@ -705,14 +705,14 @@ fn alike(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     return true;
 }
 
-/// And whether both stand before what follows alike.
+/// And whether the room before what follows says the same.
 fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     if (!try alike(old, new, src, i, j)) return false;
     const tag = old.tokens.tags[i];
     if (tag == .eof or isDoc(tag)) return true;
     const starts = .{ old.tokens.starts.?, new.tokens.starts.? };
     return starts[0].at(i + 1) - starts[0].at(i) == starts[1].at(j + 1) - starts[1].at(j) or
-        (old.adjacent(i) == new.adjacent(j) and old.tokens.blankBeforeDot(i) == new.tokens.blankBeforeDot(j));
+        old.room(i) == new.room(j);
 }
 
 /// Puts the new tokens behind the file's, and says where each old one now stands. Gives the first new one.

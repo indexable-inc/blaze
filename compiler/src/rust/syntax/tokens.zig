@@ -21,6 +21,21 @@ pub fn isIdentLike(tag: Tag) bool {
         @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isIdentLike();
 }
 
+/// What is between two tokens of a file, as far as it decides what they mean. All who ask whether two texts mean the
+/// same compare this.
+pub const Room = enum(u16) {
+    touches,
+    /// One blank between `fail` and `.`: `fail .a` fails with a variant. The end of a line is a blank too.
+    fail_dot,
+    other,
+
+    /// `gap` bytes are between the token that is spelled `word` and `next`.
+    pub fn of(word: []const u8, gap: u32, next: Tag) Room {
+        if (gap == 0) return .touches;
+        return if (gap == 1 and next == .dot and mem.eql(u8, word, "fail")) .fail_dot else .other;
+    }
+};
+
 /// Parallel columns, ended by one `eof`.
 pub const Tokens = struct {
     tags: []const Tag,
@@ -289,14 +304,13 @@ pub const Tokens = struct {
         return offsets.at(pos + 1) -% offsets.at(pos) == 1;
     }
 
-    /// Whether one blank separates the token from a `.` after it, in a file. A macro's output keeps no spacing. Of the
-    /// room between two tokens that do not touch, only this decides what they mean: `source.digest` and `splice.zig`
-    /// compare it too.
-    pub fn blankBeforeDot(self: *const Tokens, pos: u32) bool {
-        if (self.origin != .file or self.tags[pos + 1] != .dot) return false;
+    /// Whether `fail` at `pos` stands before the `.` of a variant. A macro's output keeps no spacing.
+    pub fn failDot(self: *const Tokens, pos: u32) bool {
+        if (self.origin != .file) return false;
         const offsets = self.starts orelse return false;
-        const symbols = self.symbols orelse return false;
-        return offsets.at(pos + 1) -% offsets.at(pos) == symbols.get(self.text.at(pos)).len + 1;
+        const word = "fail";
+        const gap = offsets.at(pos + 1) -% offsets.at(pos) -% @as(u32, word.len);
+        return Room.of(word, gap, self.tags[pos + 1]) == .fail_dot;
     }
 
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {

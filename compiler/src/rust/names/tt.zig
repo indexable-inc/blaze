@@ -4,6 +4,7 @@ const lexer = @import("../syntax/lexer.zig");
 const ids = @import("../ids.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
+const Room = @import("../syntax/tokens.zig").Room;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
 
@@ -108,12 +109,18 @@ pub const View = struct {
     }
 
     pub fn adjacent(self: View, i: u32) bool {
-        const starts = self.tokens.starts orelse return false;
+        return self.room(i) == .touches;
+    }
+
+    /// Between this token and the next one.
+    pub fn room(self: View, i: u32) Room {
+        const starts = self.tokens.starts orelse return .other;
         const tags = self.tokens.tags;
-        if (i + 1 >= tags.len) return false;
-        const size = self.word(i).len + @as(usize, if (tags[i] == .raw_ident) 2 else 0);
+        if (i + 1 >= tags.len) return .other;
+        const text = self.word(i);
+        const size = @as(u32, @intCast(text.len)) + @as(u32, if (tags[i] == .raw_ident) 2 else 0);
         // A replaced body stands behind the end of its file, whose tokens then do not rise.
-        return starts.at(i + 1) -% starts.at(i) == size;
+        return .of(text, starts.at(i + 1) -% starts.at(i) -% size, tags[i + 1]);
     }
 };
 
