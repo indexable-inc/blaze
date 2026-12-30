@@ -427,6 +427,11 @@ pub fn vpmovm2q(b: anytype, a: Allocator, vl: VL, dst: u5, k: u3) !void {
     return rr(b, a, 2, 2, true, vl, 0x38, dst, 0, k);
 }
 
+/// `vpmovb2m k, src` (`F3.0F38.W0 29 /r`, requires AVX512BW + VL for 128/256-bit).
+pub fn vpmovb2m(b: anytype, a: Allocator, vl: VL, k: u3, src: u5) !void {
+    return rr(b, a, 2, 2, false, vl, 0x29, k, 0, src);
+}
+
 /// `kmovq gpr64, k` (`VEX.L0.F2.0F.W1 93 /r`, requires AVX512BW).
 pub fn kmovqGpr(b: anytype, a: Allocator, dst: Reg, k: u3) !void {
     const d: u4 = @backingInt(dst);
@@ -804,6 +809,12 @@ test "x86 enc_evex matches GNU as across 128/256/512-bit, xmm16..31, and disp8*N
     try check(&buf, &.{ 0x62, 0xe2, 0x7e, 0x48, 0x38, 0xf1 });
     try vpmovm2q(&buf, a, .v512, 22, 7);
     try check(&buf, &.{ 0x62, 0xe2, 0xfe, 0x48, 0x38, 0xf7 });
+    try vpmovb2m(&buf, a, .v256, 1, 20);
+    try check(&buf, &.{ 0x62, 0xb2, 0x7e, 0x28, 0x29, 0xcc });
+    try vpmovb2m(&buf, a, .v512, 1, 4);
+    try check(&buf, &.{ 0x62, 0xf2, 0x7e, 0x48, 0x29, 0xcc });
+    try vpmovb2m(&buf, a, .v512, 1, 25);
+    try check(&buf, &.{ 0x62, 0x92, 0x7e, 0x48, 0x29, 0xc9 });
     try kmovqGpr(&buf, a, .rdx, 1);
     try check(&buf, &.{ 0xc4, 0xe1, 0xfb, 0x93, 0xd1 });
     try kmovqGpr(&buf, a, .r15, 7);

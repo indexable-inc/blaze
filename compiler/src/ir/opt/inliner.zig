@@ -594,7 +594,7 @@ const CallOrder = struct {
         return if (l == r) lhs < rhs else l > r;
     }
 
-    fn init(a: Allocator, funcs: []const ssa.Function, measured: usize) !CallOrder {
+    fn init(a: Allocator, funcs: []const ssa.Function, measured: usize, work: ?*const call_graph.Work) !CallOrder {
         const roots = try a.alloc(u32, funcs.len);
         const ids = try a.alloc(u32, funcs.len);
         const uses = try a.alloc(u32, funcs.len);
@@ -607,31 +607,61 @@ const CallOrder = struct {
         if (measured != 0) mem.sortUnstable(u32, roots, funcs, hotter);
 
         // Postorder without recursion. An address use also rules out sole use.
-        const Edges = ssa.remap.Edges;
-        const Frame = struct { id: u32, edges: Edges };
-        const stack = try a.alloc(Frame, funcs.len);
         const seen = try Bitset.init(a, funcs.len);
         var n: usize = 0;
-        for (roots) |root| {
-            if (seen.get(root)) continue;
-            seen.set(root);
-            stack[0] = .{ .id = root, .edges = .{ .ops = funcs[root].insts.items(.op) } };
-            var depth: usize = 1;
-            while (depth != 0) {
-                const top = &stack[depth - 1];
-                if (top.edges.next(true)) |site| {
-                    const f = &funcs[top.id];
-                    const id = f.insts.items(.aux)[site];
-                    if (id >= funcs.len) continue;
-                    uses[id] +|= 1;
-                    if (seen.get(id) or f.insts.items(.op)[site] != .call) continue;
-                    seen.set(id);
-                    stack[depth] = .{ .id = id, .edges = .{ .ops = funcs[id].insts.items(.op) } };
-                    depth += 1;
-                } else {
-                    ids[n] = top.id;
-                    n += 1;
-                    depth -= 1;
+        if (work) |w| {
+            const Frame = struct { id: u32, pos: usize = 0 };
+            const stack = try a.alloc(Frame, funcs.len);
+            for (roots) |root| {
+                if (seen.get(root)) continue;
+                seen.set(root);
+                stack[0] = .{ .id = root };
+                var depth: usize = 1;
+                while (depth != 0) {
+                    const top = &stack[depth - 1];
+                    const list = w.edges[top.id].items;
+                    if (top.pos < list.len) {
+                        const edge = list[top.pos];
+                        top.pos += 1;
+                        const id: u32 = edge.target;
+                        if (id >= funcs.len) continue;
+                        uses[id] +|= 1;
+                        if (seen.get(id) or edge.kind == .fn_ptr) continue;
+                        seen.set(id);
+                        stack[depth] = .{ .id = id };
+                        depth += 1;
+                    } else {
+                        ids[n] = top.id;
+                        n += 1;
+                        depth -= 1;
+                    }
+                }
+            }
+        } else {
+            const Edges = ssa.remap.Edges;
+            const Frame = struct { id: u32, edges: Edges };
+            const stack = try a.alloc(Frame, funcs.len);
+            for (roots) |root| {
+                if (seen.get(root)) continue;
+                seen.set(root);
+                stack[0] = .{ .id = root, .edges = .{ .ops = funcs[root].insts.items(.op) } };
+                var depth: usize = 1;
+                while (depth != 0) {
+                    const top = &stack[depth - 1];
+                    if (top.edges.next(true)) |site| {
+                        const f = &funcs[top.id];
+                        const id = f.insts.items(.aux)[site];
+                        if (id >= funcs.len) continue;
+                        uses[id] +|= 1;
+                        if (seen.get(id) or f.insts.items(.op)[site] != .call) continue;
+                        seen.set(id);
+                        stack[depth] = .{ .id = id, .edges = .{ .ops = funcs[id].insts.items(.op) } };
+                        depth += 1;
+                    } else {
+                        ids[n] = top.id;
+                        n += 1;
+                        depth -= 1;
+                    }
                 }
             }
         }
@@ -681,8 +711,14 @@ pub fn inlineActive(
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
     const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(Graph, n_fns);
+    // Value-only metadata snapshot (zero slice pointers) shared by both parallel and serial pre-passes
+    // so worker count never changes devirtualization, speculation, or classification decisions.
+    const metas = try scratch.alloc(devirt.FnMeta, n_fns);
+    for (module.functions.items, metas) |*f, *dst| dst.* = .of(f);
+    const pre_changed = try scratch.alloc(bool, n_fns);
+    @memset(pre_changed, false);
     var silent: ?Bitset = null;
-    if (team != null and !specialize and module.traces == null) {
+    if (team != null and module.traces == null) {
         const pre_jobs = try scratch.alloc(usize, n_fns);
         var pre_n: usize = 0;
         var any_unwind = false;
@@ -704,15 +740,14 @@ pub fn inlineActive(
             silent = set;
         }
         if (pre_n >= ssa.jobs.team_min) {
-            // Read-only header snapshot so devirt/classify never race against concurrent
-            // struct assignments to other functions in `module.functions.items`.
-            const orig_funcs = try scratch.dupe(ssa.Function, module.functions.items);
             const PreBatch = struct {
                 output: ssa.jobs.Output,
                 module: *Module,
-                orig_funcs: []const ssa.Function,
+                metas: []const devirt.FnMeta,
                 silent: ?Bitset,
+                speculate: bool,
                 modified: ?[]bool,
+                pre_changed: []bool,
                 graphs: []Graph,
                 totals: []u32,
                 errors: []?anyerror,
@@ -728,17 +763,19 @@ pub fn inlineActive(
                     const f = &self.module.functions.items[id];
                     var s_copy = self.silent;
                     const quieter = try dropPads(out_a, tmp, self.module, id, &s_copy);
-                    const promoted = try devirt.promoteWith(out_a, self.module, id, self.orig_funcs, false) +
+                    const promoted = try devirt.promoteWithMeta(out_a, self.module, id, self.metas, self.speculate) +
                         if (passes.runs(.transfers))
                             try transfers.run(out_a, self.module, id)
                         else
                             0;
+                    const changed = promoted != 0 or quieter;
+                    self.pre_changed[id] = changed;
                     if (self.modified) |mask| {
-                        mask[id] = promoted != 0 or quieter;
+                        mask[id] = changed;
                         self.totals[lane] += promoted;
                     }
                     self.totals[lane] += @intFromBool(quieter);
-                    if (f.attrs.inlining != .never) self.graphs[id] = classify(f, id, self.orig_funcs);
+                    if (f.attrs.inlining != .never) self.graphs[id] = classifyMeta(f, id, self.metas);
                 }
             };
             const lanes = team.?.threadCount();
@@ -749,9 +786,11 @@ pub fn inlineActive(
             var pre_batch: PreBatch = .{
                 .output = .{ .child = allocator },
                 .module = module,
-                .orig_funcs = orig_funcs,
+                .metas = metas,
                 .silent = silent,
+                .speculate = specialize,
                 .modified = modified,
+                .pre_changed = pre_changed,
                 .graphs = graphs,
                 .totals = totals,
                 .errors = pre_errors,
@@ -763,17 +802,19 @@ pub fn inlineActive(
             for (pre_jobs[0..pre_n]) |i| {
                 const f = &module.functions.items[i];
                 const quieter = try dropPads(allocator, scratch, module, i, &silent);
-                const promoted = try devirt.promote(allocator, module, i, false) +
+                const promoted = try devirt.promoteWithMeta(allocator, module, i, metas, specialize) +
                     if (passes.runs(.transfers))
                         try transfers.run(allocator, module, i)
                     else
                         0;
+                const changed = promoted != 0 or quieter;
+                pre_changed[i] = changed;
                 if (modified) |mask| {
-                    mask[i] = promoted != 0 or quieter;
+                    mask[i] = changed;
                     total += promoted;
                 }
                 total += @intFromBool(quieter);
-                if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+                if (f.attrs.inlining != .never) graphs[i] = classifyMeta(f, i, metas);
             }
         }
     } else {
@@ -787,35 +828,51 @@ pub fn inlineActive(
             // changes both the block count and the caller instruction IDs.
             // What it takes away, `transfers` reads: a call with a pad is none of a known length.
             const quieter = try dropPads(allocator, scratch, module, i, &silent);
-            const promoted = try devirt.promote(allocator, module, i, specialize) +
+            const promoted = try devirt.promoteWithMeta(allocator, module, i, metas, specialize) +
                 if (passes.runs(.transfers))
                     try transfers.run(allocator, module, i)
                 else
                     0;
             if (Trace.get(module, i)) |t| try t.record(f, "devirt");
+            const changed = promoted != 0 or quieter;
+            pre_changed[i] = changed;
             if (modified) |mask| {
-                mask[i] = promoted != 0 or quieter;
+                mask[i] = changed;
                 total += promoted;
             }
             total += @intFromBool(quieter);
-            if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
+            if (f.attrs.inlining != .never) graphs[i] = classifyMeta(f, i, metas);
         }
     }
-    const order = try CallOrder.init(scratch, module.functions.items, measured);
+    if (work) |w| {
+        try w.syncEdges(module.functions.items, pre_changed);
+    }
+    const order = try CallOrder.init(scratch, module.functions.items, measured, work);
     var budget = @max(4 * 4096, order.size * choices.limits.program / 100);
     if (work) |w| budget = w.program_remaining orelse budget;
     if (last_use.len != 0) {
-        for (order.ids, 0..) |i, rank| {
-            const f = &module.functions.items[i];
-            var edges = ssa.remap.Edges{ .ops = f.insts.items(.op) };
-            while (edges.next(false)) |site| {
-                const target = f.insts.items(.aux)[site];
-                if (target < n_fns) last_use[target] = rank;
+        if (work) |w| {
+            for (order.ids, 0..) |i, rank| {
+                for (w.edges[i].items) |edge| {
+                    if (edge.kind != .fn_ptr and edge.target < n_fns) last_use[edge.target] = rank;
+                }
+            }
+        } else {
+            for (order.ids, 0..) |i, rank| {
+                const f = &module.functions.items[i];
+                var edges = ssa.remap.Edges{ .ops = f.insts.items(.op) };
+                while (edges.next(false)) |site| {
+                    const target = f.insts.items(.aux)[site];
+                    if (target < n_fns) last_use[target] = rank;
+                }
             }
         }
     }
     if (work != null) try call_graph.stopCycles(scratch, graphs);
-    const recursive = try call_graph.findRecursive(scratch, module.functions.items);
+    const recursive = if (work) |w|
+        try call_graph.findRecursiveEdges(scratch, w.edges, n_fns)
+    else
+        try call_graph.findRecursive(scratch, module.functions.items);
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
     const selections = try scratch.alloc([]const u32, jobs.len);
@@ -921,8 +978,9 @@ pub fn inlineActive(
                 }
                 if (specialize and id != target and target < n_fns) {
                     try variants.redirect(allocator, module, id, i, target);
-                    if (modified) |mask| {
-                        if (insts.items(.aux)[i] != target) mask[id] = true;
+                    if (insts.items(.aux)[i] != target) {
+                        if (modified) |mask| mask[id] = true;
+                        if (work) |w| w.edges_ready[id] = false;
                     }
                 }
                 continue;
@@ -1039,6 +1097,7 @@ pub fn inlineActive(
         }
         total += @intCast(selected.items.len);
         if (modified) |mask| mask[id] = true;
+        if (work) |w| w.edges_ready[id] = false;
     }
     if (n != 0) {
         const errors = try scratch.alloc(?anyerror, team.?.threadCount());
@@ -1964,7 +2023,14 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
     return graph;
 }
 
-fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
+fn classifyMeta(f: *ssa.Function, id: usize, metas: []const devirt.FnMeta) Graph {
+    var graph: Graph = .{};
+    graph.refused = scan(f, id, metas, &graph, f.attrs.inlining);
+    return graph;
+}
+
+fn scan(f: *ssa.Function, id: usize, callees: anytype, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
+    const is_meta = @TypeOf(callees) == []const devirt.FnMeta;
     const blocks = f.blocks.items;
     if (blocks.len == 0) return .external;
     if (tails(f)) return .tail;
@@ -1990,7 +2056,11 @@ fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph,
                 if (target == NONE) return .external;
                 if (target == id) return .recursion;
                 // Cold noreturn panic targets and calls in trap-terminated blocks never return normally.
-                if (is_trap_blk or (target < funcs.len and funcs[target].attrs.noreturn_)) continue;
+                const is_noreturn = target < callees.len and if (is_meta)
+                    callees[target].noreturn_
+                else
+                    callees[target].attrs.noreturn_;
+                if (is_trap_blk or is_noreturn) continue;
                 if (!graph.addCall(target)) return .calls;
             },
             else => {},

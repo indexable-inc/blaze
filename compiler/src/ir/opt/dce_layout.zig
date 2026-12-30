@@ -81,38 +81,13 @@ fn callsRareCallee(func: *const Function, blk_id: BlockId, callees: ssa.CalleeFa
     return false;
 }
 
-fn coldBlocks(
-    scratch: Allocator,
+fn closeColdBlocks(
     func: *const Function,
-    callees: ssa.CalleeFacts,
     rpo: []const BlockId,
     queue: []BlockId,
-    sink_returns: bool,
-    depth: []const u32,
-) !Bitset {
+    cold: *Bitset,
+) void {
     const blocks = func.blocks.items;
-    const cold = try Bitset.init(scratch, blocks.len);
-    var seeded = false;
-    for (rpo) |b| {
-        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
-        const term = func.terminator(b);
-        if (term.op == .unwind and term.rhs != 0) {
-            cold.set(term.rhs);
-            seeded = true;
-        }
-        if (b != 0 and
-            (term.op == .trap or
-                (sink_returns and term.op == .ret) or
-                func.isColdBlock(b, callees) or
-                callsRareCallee(func, b, callees) or
-                (depth[b] != 0 and guardedCall(func, b))))
-        {
-            cold.set(b);
-            seeded = true;
-        }
-    }
-    if (!seeded) return cold;
-
     // Walk from entry with the cold seeds blocked. Keep shared joins hot,
     // but move entire loops reached only through a cold edge to the tail.
     queue[0] = 0;
@@ -150,6 +125,103 @@ fn coldBlocks(
                 queue[count] = p;
                 count += 1;
             }
+        }
+    }
+}
+
+fn coldBlocks(
+    scratch: Allocator,
+    func: *const Function,
+    callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
+    rpo: []const BlockId,
+    rpo_num: []const u32,
+    queue: []BlockId,
+    sink_returns: bool,
+    depth: []const u32,
+    loop_head: []const u32,
+) !Bitset {
+    const blocks = func.blocks.items;
+    var cold = try Bitset.init(scratch, blocks.len);
+    var seeded = false;
+    for (rpo) |b| {
+        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
+        const term = func.terminator(b);
+        if (term.op == .unwind and term.rhs != 0) {
+            cold.set(term.rhs);
+            seeded = true;
+        }
+        if (b != 0 and
+            (term.op == .trap or
+                (sink_returns and term.op == .ret) or
+                func.isColdBlock(b, callees) or
+                callsRareCallee(func, b, callees) or
+                (depth[b] != 0 and guardedCall(func, b))))
+        {
+            cold.set(b);
+            seeded = true;
+        }
+    }
+    if (seeded) closeColdBlocks(func, rpo, queue, &cold);
+
+    if (func.profile_count != 0 and callee_counts.len != 0) {
+        const n = blocks.len;
+        const has_call = try scratch.alloc(bool, n);
+        @memset(has_call, false);
+        const has_profiled_call = try scratch.alloc(bool, n);
+        @memset(has_profiled_call, false);
+        const block_heat = try scratch.alloc(u6, n);
+        @memset(block_heat, 0);
+        const ops = func.insts.items(.op);
+        const auxs = func.insts.items(.aux);
+        for (rpo) |b| {
+            const blk = blocks[b];
+            var max_heat: u6 = 0;
+            var calls = false;
+            var profiled_call = false;
+            var unknown_call = false;
+            for (blk.inst_start..blk.inst_end) |idx| {
+                switch (ops[idx]) {
+                    .call => {
+                        calls = true;
+                        if (auxs[idx] < callee_counts.len) {
+                            profiled_call = true;
+                            const h = ssa.frequency.encodeHeat(callee_counts[auxs[idx]]);
+                            if (h > max_heat) max_heat = h;
+                        } else {
+                            unknown_call = true;
+                        }
+                    },
+                    .call_indirect => {
+                        calls = true;
+                        unknown_call = true;
+                    },
+                    else => {},
+                }
+            }
+            has_call[b] = calls;
+            has_profiled_call[b] = profiled_call and !unknown_call;
+            block_heat[b] = max_heat;
+        }
+        const cold_bool = try scratch.alloc(bool, n);
+        for (0..n) |b| cold_bool[b] = cold.get(b);
+        if (try ssa.frequency.markProfileColdArms(
+            scratch,
+            func,
+            rpo,
+            rpo_num,
+            depth,
+            loop_head,
+            has_call,
+            has_profiled_call,
+            block_heat,
+            cold_bool,
+            queue,
+        )) {
+            for (0..n) |b| {
+                if (cold_bool[b]) cold.set(b);
+            }
+            closeColdBlocks(func, rpo, queue, &cold);
         }
     }
     return cold;
@@ -1139,7 +1211,18 @@ fn computeHotColdBlockOrder(
     const loop_head = try scratch.alloc(u32, n);
     const loop_parent = try scratch.alloc(u32, n);
     const max_loop_depth = try ssa.loopForest(scratch, func, order, loop_depth, loop_head, loop_parent);
-    const cold = try coldBlocks(scratch, func, callees, rpo, order, sink_returns, loop_depth);
+    const cold = try coldBlocks(
+        scratch,
+        func,
+        callees,
+        callee_counts,
+        rpo,
+        nums,
+        order,
+        sink_returns,
+        loop_depth,
+        loop_head,
+    );
     if (max_loop_depth != 0 or cold.popCount() != 0) {
         const loop_rpo = try scratch.alloc(BlockId, n);
         const loop_nums = try scratch.alloc(u32, n);
@@ -2222,4 +2305,74 @@ test "ext-tsp keeps cold and unwind calls in cold tail while normal calls stay h
     try t.expectEqual(ssa.Op.ret, f.terminator(2).op);
     try t.expect(f.isColdBlock(3, &facts));
     try t.expect(!try orderHotColdBlocks(a, &f, &facts));
+}
+
+test "ext-tsp sinks 0-sample callee arm to cold tail in sampled callers without moving unconditional setup" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. Hot caller branching between hot computation and a 0-sample callee arm sinks the 0-sample arm last.
+    {
+        var b = try ssa.SsaBuilder.init(a, "pgo_zero_tail", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const zero_arm = try b.createBlock();
+        const hot_arm = try b.createBlock();
+        const join = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(x, zero_arm, hot_arm);
+        b.switchToBlock(zero_arm);
+        try b.writeVar(0, zero_arm, try b.call(0, .u64, &.{x}));
+        try b.jump(join);
+        b.switchToBlock(hot_arm);
+        try b.writeVar(0, hot_arm, try b.add(x, try b.constU64(7)));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.profile_count = 2000;
+        const counts = [_]u64{0};
+        _ = try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts);
+        try ssa.validateFunc(a, &f, null);
+        // Hot arm at block 1 -> join at block 2; 0-sample arm sunk to block 3.
+        try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
+        try t.expectEqual(@as(BlockId, 2), f.terminator(1).aux);
+        try t.expectEqual(ssa.Op.ret, f.terminator(2).op);
+        try t.expectEqual(ssa.Op.call, f.insts.get(f.bodyOf(3)).op);
+        try t.expect(!try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts));
+    }
+
+    // 2. Unconditional 0-sample setup before a hot loop stays ahead of the loop.
+    {
+        var b = try ssa.SsaBuilder.init(a, "pgo_setup_loop", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const setup = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.jump(setup);
+        b.switchToBlock(setup);
+        const y = try b.call(0, .u64, &.{x});
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        try b.branch(y, loop, exit);
+        b.switchToBlock(exit);
+        try b.ret(y);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.profile_count = 2000;
+        const counts = [_]u64{0};
+        _ = try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
+        try t.expectEqual(ssa.Op.call, f.insts.get(f.bodyOf(1)).op);
+    }
 }

@@ -2252,11 +2252,21 @@ pub fn For(comptime Isa: type) type {
                     // in `checkFpChainStep` without attributing a `-0.0` literal leaf to `fneg`'s result.
                     const d1 = if (is_fneg_step) @as(u28, 0) else try c.read(s.b);
                     const d2 = try c.read(s.c);
+                    const vop = if (c.inlineCall(c.first)) c.vectorOp(c.first) else null;
                     if (s.a >= K0 and s.a < K0 + 8 and s.rd < FP) {
                         // `kmovq` (`width == 8`) reads 64 mask bits (from a 64B compare); `kmovd` (`width == 4`) reads 32.
+                        if (vop == .vmask_u8x16 and ssa.VectorOp.isWideAny(c.aux[c.first])) {
+                            const want_kbytes: u8 = if (ssa.VectorOp.isWide512(c.aux[c.first])) 8 else 4;
+                            if (s.width < want_kbytes) return c.fail(.wrong_value, s.a, c.first, c.s.kmask[s.a - K0]);
+                        }
                         try c.checkVecWidth(s.a, s.width *| 8);
+                    } else if (vop == .vmask_u8x16 and ssa.VectorOp.isWideAny(c.aux[c.first]) and
+                        s.a >= FP and s.a < FLAGS and (s.rd < FP or (s.rd >= K0 and s.rd < K0 + 8)))
+                    {
+                        const want_bytes: u8 = if (ssa.VectorOp.isWide512(c.aux[c.first])) 64 else 32;
+                        if (s.width != want_bytes) return c.fail(.wrong_value, s.a, c.first, c.s.regs[s.a]);
+                        try c.checkVecWidth(s.a, want_bytes);
                     } else if (s.width >= 16) {
-                        const vop = if (c.inlineCall(c.first)) c.vectorOp(c.first) else null;
                         if (vop == .vpair512 and s.width == 64) {
                             try c.checkVecWidth(s.a, 32);
                             try c.checkVecWidth(s.b, 32);

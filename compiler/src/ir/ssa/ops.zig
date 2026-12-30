@@ -757,6 +757,8 @@ pub const VectorOp = enum(u8) {
             .vsari,
             .vroli,
             .vf32_to_f64_lo,
+            .tbl,
+            .vmask_u8x16,
             => true,
             else => false,
         };

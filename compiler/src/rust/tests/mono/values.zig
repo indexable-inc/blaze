@@ -8,6 +8,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const debug = std.debug;
 
 threadlocal var text: S = "";
 
@@ -39,9 +40,9 @@ fn report(a: mem.Allocator, more: S, source: S) !check.Report {
 /// The codes, in the order of the reports.
 fn expectCodes(a: mem.Allocator, more: S, source: S, want: []const u16) !void {
     const t = testing;
-    errdefer std.debug.print("{s}\n", .{source});
+    errdefer debug.print("{s}\n", .{source});
     const found = try report(a, more, source);
-    errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+    errdefer for (found.faults) |f| debug.print("{t} {s}\n", .{ f.cause, f.reason });
     var codes: std.ArrayList(u16) = .empty;
     // `cut` repeats that a body was refused.
     for (found.faults) |f| if (f.cause != .cut) try codes.appendSlice(a, if (f.codes.len == 0) &.{0} else f.codes);
@@ -140,6 +141,27 @@ test "rust.mono the error of a length names the type that needs it, and not a pa
         }
     }
     try testing.expectEqual(@as([4]bool, @splat(true)), named);
+}
+
+test "rust.mono an error in a called function names that, also from a closure or a block with items in it" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]S{
+        "let _c = [0u8; { 1 / 0 }];",
+        "let _c = || [0u8; { 1 / 0 }];",
+        "{ struct Q; let _c = [0u8; { 1 / 0 }]; }",
+        "let _c = || { struct Q; [0u8; { 1 / 0 }] };",
+    }) |body| {
+        errdefer debug.print("{s}\n", .{body});
+        const found = try report(
+            arena.allocator(),
+            "",
+            try fmt.allocPrint(arena.allocator(), "const fn g() -> u8 {{ {s} 1 }} const A: u8 = g();", .{body}),
+        );
+        var named: usize = 0;
+        for (found.faults) |f| named += @intFromBool(mem.endsWith(u8, f.reason, "while evaluating `g`"));
+        try testing.expectEqual(1, named);
+    }
 }
 
 test "rust.mono a number that no type can hold is told once" {
@@ -248,7 +270,7 @@ test "rust.mono the lint for a number in a type is heard as rustc hears it" {
         "unsafe extern \"C\" { fn g(_: *const K<256>, #[allow(overflowing_literals)] ...); }",
         "struct P<#[allow(overflowing_literals)] T = K<256>>(T);",
     }) |source| {
-        errdefer std.debug.print("{s}\n", .{source});
+        errdefer debug.print("{s}\n", .{source});
         var told: usize = 0;
         for ((try report(a, more, source)).faults) |f| {
             const code: check.BodyCode = switch (f.cause) {
