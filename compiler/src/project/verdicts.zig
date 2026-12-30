@@ -377,7 +377,8 @@ fn keysBelow(
 }
 
 /// The crate after all macros, and what decided about it and stands in no token. Comments do not count, nor spaces but
-/// those in the arguments of a macro. `Plan.asked` leaves all this out, for the bodies that do not read it.
+/// those in the arguments of a macro and those that the parser decides by. `Plan.asked` leaves all this out, for the
+/// bodies that do not read it.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
     c.unkeyed.hash(&h);
@@ -397,6 +398,8 @@ pub fn content(c: *const Crate) Key {
         h.update(mem.sliceAsBytes(t.tags));
         // What a macro gave can have the same text and another meaning.
         t.origin.hash(&h);
+        // So can the tokens of a file: `fail.a` is a field, and `fail .a` fails with a variant.
+        source.tree.hashTags(&h);
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
             if (symbol != .empty) h.text(c.symbols.get(symbol));

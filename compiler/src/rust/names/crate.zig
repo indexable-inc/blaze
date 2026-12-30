@@ -2010,30 +2010,39 @@ test "rust.names a path begins where the edition of the macro that wrote it says
     }
 }
 
-test "rust.names a file that is included too deep is the text of no other call" {
+test "rust.names a call beyond the recursion limit leaves nothing to the next one" {
     const t = testing;
     const fixture = struct {
-        threadlocal var after: Str = "";
+        threadlocal var source: Str = "";
 
-        fn read(a: A, file: Str) !Str {
-            if (!mem.eql(u8, file, "lib.rs")) return "include!(\"again.rs\");";
-            return mem.concat(a, u8, &.{
-                \\#![no_core] #![recursion_limit="4"]
-                \\#[rustc_builtin_macro] macro_rules! include {()=>{}}
-                \\macro_rules! item { () => { pub fn f() {} } }
-                \\include!("again.rs");
-                \\
-                ,
-                after,
-            });
+        fn read(_: A, file: Str) !Str {
+            return if (mem.eql(u8, file, "lib.rs")) source else "include!(\"again.rs\");";
         }
     };
+    const include =
+        \\#![no_core] #![recursion_limit="4"] #[rustc_builtin_macro] macro_rules! include {()=>{}}
+        \\include!("again.rs");
+        \\
+    ;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Str{ "", "item!();" }) |after| {
-        errdefer debug.print("after: {s}\n", .{after});
-        fixture.after = after;
+    for ([_]struct { Str, []const defs.Code }{
+        .{ include, &.{.recursion_limit} },
+        .{ include ++ "macro_rules! item { () => { pub fn f() {} } } item!();", &.{.recursion_limit} },
+        .{
+            \\#![no_core] #![recursion_limit="4"]
+            \\#[lang="Option"] pub enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) }
+            \\#[rustc_builtin_macro] macro_rules! option_env {()=>{}} macro_rules! last { () => { option_env!("X"); } }
+            \\macro_rules! a { () => { b!(); } } macro_rules! b { () => { c!(); } } macro_rules! c { () => { last!(); } }
+            \\macro_rules! next { () => { absent } }
+            \\a!(); pub fn f() { let _ = next!(); }
+            ,
+            &.{ .recursion_limit, .unresolved_path },
+        },
+    }) |case| {
+        fixture.source, const codes = case;
+        errdefer debug.print("{s}\n", .{fixture.source});
         const symbols = try a.create(Symbols);
         try symbols.init(a);
         const c = try build(a, .{
@@ -2044,8 +2053,8 @@ test "rust.names a file that is included too deep is the text of no other call" 
             .read = fixture.read,
             .edition = .rust2024,
         });
-        try t.expectEqual(1, c.faults().len);
-        try t.expectEqual(.recursion_limit, c.faults()[0].code);
+        try t.expectEqual(codes.len, c.faults().len);
+        for (codes, c.faults()) |code, fault| try t.expectEqual(code, fault.code);
         var texts = c.texts.keyIterator();
         while (texts.next()) |buffer| try t.expect(c.sources()[@backingInt(buffer.*)].tokens.starts != null);
     }

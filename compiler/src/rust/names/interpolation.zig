@@ -222,15 +222,37 @@ test "rust.names text holes preserve expressions and leave escapes for format_ar
     , call.bytes);
 }
 
+const fixture = struct {
+    fn read(_: A, file: Str) !Str {
+        if (mem.eql(u8, file, "lib")) return
+        \\#![no_core] pub mod pre { pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
+        \\#[macro_export] macro_rules! shadow { ($($x:tt)*) => { absent } }
+        \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
+        \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
+        ;
+        return file;
+    }
+
+    /// Hands out the prelude, and the macro that a text with holes calls.
+    fn library(a: A) !Crate {
+        const symbols = try a.create(tt.Symbols);
+        try symbols.init(a);
+        return front.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "std",
+            .file = "lib",
+            .read = read,
+            .edition = .rust2024,
+        });
+    }
+
+    const front = @import("crate.zig");
+};
+
 test "rust.names the hash of the places in a file takes its lines once, however many texts have holes" {
-    const fixture = struct {
-        fn read(_: A, _: Str) !Str {
-            return
-            \\#![no_core] pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;
-            \\#[macro_export] #[rustc_diagnostic_item="format_macro"] macro_rules! format { ($($x:tt)*) => { 1 } }
-            ;
-        }
-    };
     const Count = struct {
         bytes: usize = 0,
 
@@ -242,23 +264,13 @@ test "rust.names the hash of the places in a file takes its lines once, however 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const symbols = try a.create(tt.Symbols);
-    try symbols.init(a);
-    const front = @import("crate.zig");
-    const lib = try front.build(a, .{
-        .symbols = symbols,
-        .id = @fromBackingInt(0),
-        .name = "std",
-        .file = "lib",
-        .read = fixture.read,
-        .edition = .rust2024,
-    });
+    const lib = try fixture.library(a);
     var counts: [2]Count = @splat(.{});
     for (&counts, [_]usize{ 100, 200 }) |*count, lines| {
         var source: std.ArrayList(u8) = .empty;
         for (0..lines) |i| try source.print(a, "fn f{d}(n: u8) {{ f\"{{n}}\"; }}\n", .{i});
-        const c = try front.build(a, .{
-            .symbols = symbols,
+        const c = try fixture.front.build(a, .{
+            .symbols = lib.symbols,
             .id = @fromBackingInt(1),
             .name = "client",
             .file = "client",
@@ -274,34 +286,11 @@ test "rust.names the hash of the places in a file takes its lines once, however 
 }
 
 test "rust.names text expands at the literal through the library macro and builtin" {
-    const fixture = struct {
-        fn read(_: A, file: Str) !Str {
-            if (mem.eql(u8, file, "lib")) return
-            \\#![no_core] pub mod pre { pub mod rust_2024 {} }
-            \\#[prelude_import] use crate::pre::rust_2024::*;
-            \\#[macro_export] macro_rules! shadow { ($($x:tt)*) => { absent } }
-            \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
-            \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
-            \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
-            ;
-            return file;
-        }
-    };
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const symbols = try a.create(tt.Symbols);
-    try symbols.init(a);
-    const front = @import("crate.zig");
-    const lib = try front.build(a, .{
-        .symbols = symbols,
-        .id = @fromBackingInt(0),
-        .name = "std",
-        .file = "lib",
-        .read = fixture.read,
-        .edition = .rust2024,
-    });
+    const lib = try fixture.library(a);
     try t.expectEqual(0, lib.faults().len);
     const Case = struct {
         source: Str,
@@ -327,8 +316,8 @@ test "rust.names text expands at the literal through the library macro and built
         .{ .source = "fn f(){f\"x\";}", .library = false, .edition = .rust2024, .code = .syntax },
         .{ .source = "fn f(){f\"x\";}", .library = false, .edition = .blaze, .code = .syntax },
     }) |case| {
-        const c = try front.build(a, .{
-            .symbols = symbols,
+        const c = try fixture.front.build(a, .{
+            .symbols = lib.symbols,
             .id = @fromBackingInt(1),
             .name = "client",
             .file = case.source,

@@ -414,6 +414,7 @@ fn expanded(a: A, given: struct {
     worktree: []const u8 = "/tmp/wt-a",
     /// `env!("MADE")`.
     made: []const u8 = "",
+    edition: ids.Edition = .rust2024,
 }) !names.Crate {
     const symbols = try a.create(names.Symbols);
     try symbols.init(a);
@@ -424,7 +425,7 @@ fn expanded(a: A, given: struct {
         .file = try fs.path.join(a, &.{ given.worktree, "src", "lib.rs" }),
         .printed = .{ .dir = given.worktree, .as = "" },
         .read = given.read,
-        .edition = .rust2024,
+        .edition = given.edition,
         .env = &.{
             .{ .key = "CARGO_MANIFEST_DIR", .value = given.worktree },
             .{ .key = "MADE", .value = given.made },
@@ -456,6 +457,34 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
         out.* = content(&c);
     }
     try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
+}
+
+test "rust.reuse verdict content has a blank only where the parser decides by it" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const State = struct {
+        threadlocal var body: []const u8 = "";
+
+        fn read(alloc: A, _: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(alloc, "#![no_core] type S = (a: u8); fn f(fail: S) -> u8 {{ {s} }}", .{body});
+        }
+    };
+    var first: ?Key = null;
+    // A field, and a variant that the function fails with.
+    for ([_]struct { []const u8, bool }{
+        .{ "fail.a", true },
+        .{ "fail. a", true },
+        .{ "fail .a", false },
+    }) |case| {
+        State.body, const same = case;
+        errdefer debug.print("{s}\n", .{State.body});
+        const c = try expanded(a, .{ .read = State.read, .edition = .blaze2027 });
+        const got = content(&c);
+        if (first == null) first = got;
+        try t.expectEqual(same, mem.eql(u8, &first.?, &got));
+    }
 }
 
 test "rust.reuse verdict content has the text of a file that a builtin macro read" {

@@ -574,6 +574,13 @@ pub const Tree = struct {
         return self.kept.tags.len + if (self.grown) |g| g.rows.len else 0;
     }
 
+    /// Hashes the kind of each node.
+    pub fn hashTags(self: *const Tree, h: anytype) void {
+        h.update(std.mem.asBytes(&@as(u64, self.len())));
+        h.update(std.mem.sliceAsBytes(self.kept.tags));
+        if (self.grown) |g| h.update(std.mem.sliceAsBytes(g.rows.items(.tag)));
+    }
+
     /// How many nodes it can have before it moves.
     pub fn capacity(self: *const Tree) usize {
         return self.kept.tags.len + if (self.grown) |g| g.rows.capacity else 0;

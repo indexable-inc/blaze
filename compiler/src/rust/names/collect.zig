@@ -554,6 +554,7 @@ const Walk = struct {
                     });
                 }
                 if (x.call.args == null) {
+                    if (try walk.tooDeep(ctx, x.call.at)) return;
                     const input = x.call.input;
                     const tokens = lexical.rules(
                         c,
@@ -579,7 +580,7 @@ const Walk = struct {
         };
         for (item_attrs.places) |at| {
             if (c.proc(at)) |tokens| {
-                try walk.output(ctx, at, tokens);
+                if (!try walk.tooDeep(ctx, at)) try walk.output(ctx, at, tokens);
                 if (c.provided.get(at).?.derive_helpers != null) continue;
                 const tr = c.ast(at.buffer);
                 if (tr.tag(at.node) == .attr) {
@@ -631,7 +632,9 @@ const Walk = struct {
             .param_type => .param_type,
             inline .item_macro_call, .stmt_macro => |x| {
                 if (c.output(item_place)) |out| if (walk.statement(ctx)) return walk.expanded(ctx, out);
-                if (c.proc(item_place)) |tokens| return walk.output(ctx, item_place, tokens);
+                if (c.proc(item_place)) |tokens| {
+                    return if (try walk.tooDeep(ctx, item_place)) {} else walk.output(ctx, item_place, tokens);
+                }
                 // It failed before this walk, and that is reported.
                 if (walk.statement(ctx) and c.path(.{ .buffer = item_place.buffer, .node = x.path }) != null) return;
                 const path = c.ast(item_place.buffer).as(.path, x.path);
@@ -1005,19 +1008,26 @@ const Walk = struct {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
     }
 
+    /// Whether the call at `p` is beyond the recursion limit, which is reported. To ask before the call is expanded: a
+    /// builtin macro keeps what it knows under the number of the buffer that its tokens will make.
+    fn tooDeep(w: *Walk, ctx: Context, p: Place) !bool {
+        if (ctx.macro_depth < recursion.ofCrate(w.c)) return false;
+        // The body walk counts the same calls and reports the limit.
+        if (!w.statementCall(ctx, p)) try w.c.fault(p, .recursion_limit, "item macro call");
+        return true;
+    }
+
+    fn statementCall(w: *const Walk, ctx: Context, p: Place) bool {
+        const tag = w.c.ast(p.buffer).tag(p.node);
+        return w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
+    }
+
+    /// `tooDeep` was asked, or `ctx` is not in a macro.
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
-        const tag = c.ast(p.buffer).tag(p.node);
-        const statement_call = w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
-        if (ctx.macro_depth >= recursion.ofCrate(c)) {
-            // `include!` gave its file to the buffer that this call does not make now.
-            _ = c.texts.remove(@fromBackingInt(@intCast(c.buffers.items.len)));
-            // The body walk counts the same calls and reports the limit.
-            return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
-        }
         const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
             return c.fault(p, .syntax, @errorName(err));
-        if (statement_call)
+        if (w.statementCall(ctx, p))
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
         const kind = c.column(ctx.parent, .kind);
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
@@ -1063,6 +1073,7 @@ const Walk = struct {
             });
             return true;
         }
+        if (try w.tooDeep(call.ctx, p)) return true;
         const tokens = blk: {
             const previous = c.eager_discovery;
             c.eager_discovery = call.eager_discovery;
@@ -1142,6 +1153,7 @@ const Walk = struct {
         const answers = try c.work.alloc(proc.Answer, queued.len);
         try x.run(x.context, c, calls, answers);
         for (queued, answers) |q, answer| {
+            if (try w.tooDeep(q.ctx, q.call.at)) continue;
             const tokens = try proc.accept(c, q.call, answer) orelse continue;
             const saved = c.current.parent;
             defer c.current.parent = saved;
