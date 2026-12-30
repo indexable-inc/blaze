@@ -20,6 +20,7 @@ pub const whole = [_]Program{
     \\    show!($i(a,b) a::b < c > {d} () {} []; #[x] a!(b));
     \\} }
     \\macro_rules! cut { ($t:ty = $e:expr) => { println!("{}", stringify!($t)); show!($t = $e); } }
+    \\macro_rules! rest { ($($n:tt : $t:ty)*) => { println!("{}", stringify!($($n$t)*)); } }
     \\fn main() {
     \\    each!(types);
     \\    types!(a: B<X>, b: U<V,W>, c: &'a [u8;4]);
@@ -28,6 +29,7 @@ pub const whole = [_]Program{
     \\    println!("{}", stringify!(a . b , c ; d ( e ) # [ f ] $ x $crate # ! [x] . 5));
     \\    println!("{}", stringify!(-x ! x :: a <B > ( q ) { a } {b} { c} {} { }));
     \\    cut!(dyn Send+=1); cut!(dyn Send +=1); cut!(dyn Send + = 1); cut!(Vec<u8>=1); cut!(Vec<Vec<u8>>= 1);
+    \\    rest!(x : Vec<u8>=:u8); rest!(x : dyn Send+=:u8); rest!(x : Vec<Vec<u8>>= : u8); rest!(x : u8 =:u8);
     \\}
     },
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },

@@ -348,7 +348,8 @@ const State = struct {
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);
             origin.joint = false;
-            origin.spacing = .alone;
+            // A type ends before the rest of the token. A `tt` is that rest and is spaced as the token was.
+            if (f.kind != .tt) origin.spacing = .alone;
             try s.append(prefix, .empty, origin);
         }
         if (grouped) try s.append(.close_none, .empty, marker);
