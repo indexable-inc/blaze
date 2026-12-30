@@ -60,7 +60,7 @@ const Emit = struct {
                     }
                     angles -= count;
                 },
-                .comma, .eq => if (angles == 0) break,
+                .comma, .eq, .plus_eq => if (angles == 0) break,
                 .eof => return error.DeriveMissingParameterEnd,
                 else => {},
             }
@@ -300,7 +300,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const tt = @import("../tt.zig");
     const fixture = struct {
         fn read(_: mem.Allocator, _: Str) anyerror!Str {
-            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
+            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> += Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
         }
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

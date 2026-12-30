@@ -211,7 +211,7 @@ fn argumentsFor(
 pub fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
     switch (q.kind(target)) {
         .trait, .trait_alias => {},
-        else => return q.fail(d, not_a_trait),
+        else => return q.failAt(d, seg, not_a_trait),
     }
     const prefix = try q.types.list(&.{.of(.ty, subject)});
     return .{ .def = target, .args = try args(q, d, c, target, segmentArgs(q, d, seg), prefix) };
@@ -227,7 +227,7 @@ pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error
     const tr = &q.source(d).tree;
     const segments = tr.list(tr.as(.path, n).segments);
     const r = try resolved(q, d, n, "unresolved trait");
-    if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.fail(d, not_a_trait);
+    if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.failAt(d, n, not_a_trait);
     return makeRef(q, d, c, r.res.def, segments[segments.len - 1], subject);
 }
 
@@ -431,9 +431,9 @@ pub const Search = struct {
     // Otherwise T: A<T::X> + B recurses into A while searching B for X.
     fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
         const r = try resolved(q, d, n, "unresolved projection bound");
-        if (r.res != .def or r.unresolved != 0) return q.fail(d, not_a_trait);
+        if (r.res != .def or r.unresolved != 0) return q.failAt(d, n, not_a_trait);
         const target = r.res.def;
-        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.fail(d, not_a_trait);
+        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.failAt(d, n, not_a_trait);
         var probe: Search = .{ .name = s.name };
         try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
         if (probe.found == null) return;

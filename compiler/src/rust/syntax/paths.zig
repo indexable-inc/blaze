@@ -13,13 +13,6 @@ fn lt(tag: Tag) bool {
     return tag == .lt or tag == .shl or tag == .l_arrow;
 }
 
-fn gt(tag: Tag) bool {
-    return switch (tag) {
-        .gt, .gt_eq, .shr, .shr_eq => true,
-        else => false,
-    };
-}
-
 fn segmentName(p: *P) E!t.Token {
     return switch (p.tag()) {
         .kw_self, .kw_Self, .kw_super, .kw_crate => p.bump(),
@@ -138,14 +131,14 @@ pub fn angles(p: *P) E!t.Index {
     defer p.leave();
     const at = try p.expect(.lt);
     const mark = p.mark();
-    while (!gt(p.tag())) {
+    while (!P.begins(p.tag(), .gt)) {
         try p.push(try argument(p));
         if (!p.eat(.comma)) break;
     }
     var length: t.Index = .none;
     if (p.mark() != mark and p.tag() == .semi and p.tokens.editionAt(p.pos) == .blaze2027) {
         _ = p.bump();
-        if (!p.ident() or !gt(p.peek(1))) return p.fail("expected a length name after `;`");
+        if (!p.ident() or !P.begins(p.peek(1), .gt)) return p.fail("expected a length name after `;`");
         length = try path(p, .simple);
     }
     _ = try p.expect(.gt);
@@ -223,7 +216,7 @@ pub fn params(p: *P) E!t.List {
     try p.enter();
     defer p.leave();
     const mark = p.mark();
-    while (!gt(p.tag())) {
+    while (!P.begins(p.tag(), .gt)) {
         try p.push(try parameter(p));
         if (!p.eat(.comma)) break;
     }
@@ -292,8 +285,9 @@ fn endsBounds(p: *P) bool {
         .fat_arrow,
         .pipe,
         .pipe_pipe,
+        .close_none,
         => true,
-        else => gt(p.tag()),
+        else => P.begins(p.tag(), .gt),
     };
 }
 
@@ -317,7 +311,7 @@ pub fn singleBound(p: *P) E!t.Index {
     if (p.eat(.kw_use)) {
         _ = try p.expect(.lt);
         const mark = p.mark();
-        while (!gt(p.tag())) {
+        while (!P.begins(p.tag(), .gt)) {
             try p.push(if (p.tag() == .lifetime) try p.add(p.bump(), .{ .lifetime = .{} }) else try path(p, .simple));
             if (!p.eat(.comma)) break;
         }

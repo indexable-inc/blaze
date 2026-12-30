@@ -406,22 +406,39 @@ pub const Matcher = struct {
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
-                if (rest != null) return error.SplitFragmentStart;
-                whole.remainder = null;
-                const finish = try consume(whole, a, cap.kind, pattern.tokens.editionAt(cap.at), at, last, parse) orelse
-                    return null;
-                try next.append(a, try record(a, &events, state, at, finish));
-                rest = whole.remainder;
-                if (rest) |suffix| {
-                    if (finish >= last) return error.InvalidFragment;
-                    const event = &events.items[events.items.len - 1];
-                    event.tail = switch (input.tokens.tags[finish]) {
-                        .shr, .gt_eq => .gt,
-                        .shr_eq => if (suffix == .eq) .shr else .gt,
-                        else => return error.SplitFragmentEnd,
-                    };
+                if (rest) |part| {
+                    // What a type before it left of a `+=` or a `>=` is a token tree of its own.
+                    if (cap.kind != .tt) return error.SplitFragmentStart;
+                    try next.append(a, try record(a, &events, state, at, at));
+                    events.items[events.items.len - 1].tail = part;
+                    at += 1;
+                    rest = null;
+                } else {
+                    whole.remainder = null;
+                    const finish = try consume(
+                        whole,
+                        a,
+                        cap.kind,
+                        pattern.tokens.editionAt(cap.at),
+                        at,
+                        last,
+                        parse,
+                    ) orelse
+                        return null;
+                    try next.append(a, try record(a, &events, state, at, finish));
+                    rest = whole.remainder;
+                    if (rest) |suffix| {
+                        if (finish >= last) return error.InvalidFragment;
+                        const event = &events.items[events.items.len - 1];
+                        event.tail = switch (input.tokens.tags[finish]) {
+                            .shr, .gt_eq => .gt,
+                            .shr_eq => if (suffix == .eq) .shr else .gt,
+                            .plus_eq => .plus,
+                            else => return error.SplitFragmentEnd,
+                        };
+                    }
+                    at = finish;
                 }
-                at = finish;
             } else if (done) |state| {
                 return try self.replay(a, events.items, state.history);
             } else if (at == last) return null else {

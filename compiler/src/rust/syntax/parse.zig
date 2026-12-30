@@ -247,38 +247,48 @@ pub const Parser = struct {
             _ = p.bump();
             return true;
         }
-        p.current = switch (k) {
+        p.current = remainderAfterSplit(got, k) orelse return false;
+        return true;
+    }
+
+    inline fn remainderAfterSplit(got: Tag, k: Tag) ?Tag {
+        return switch (k) {
             .lt => switch (got) {
                 .shl => .lt,
                 .lt_eq => .eq,
                 .l_arrow => .minus,
                 .shl_eq => .lt_eq,
-                else => return false,
+                else => null,
             },
             .gt => switch (got) {
                 .shr => .gt,
                 .gt_eq => .eq,
                 .shr_eq => .gt_eq,
-                else => return false,
+                else => null,
             },
             .amp => switch (got) {
                 .amp_amp => .amp,
                 .amp_eq => .eq,
-                else => return false,
+                else => null,
             },
             .pipe => switch (got) {
                 .pipe_pipe => .pipe,
                 .pipe_eq => .eq,
-                else => return false,
+                else => null,
             },
             .eq => switch (got) {
                 .eq_eq => .eq,
                 .fat_arrow => .gt,
-                else => return false,
+                else => null,
             },
-            else => return false,
+            .plus => if (got == .plus_eq) .eq else null,
+            else => null,
         };
-        return true;
+    }
+
+    /// Whether `eat` takes `k` where the token `got` is.
+    pub inline fn begins(got: Tag, k: Tag) bool {
+        return got == k or remainderAfterSplit(got, k) != null;
     }
 
     pub fn expect(p: *Parser, k: Tag) Error!t.Token {
@@ -464,6 +474,10 @@ test "rust.syntax editions and unstable item and expression forms" {
             "fn f(x: A) -> B using mut log: &L, n: N; fn g<T>() where T: X using a: A {} fn f(){ let y = with log = L(1), mut n = 2 { f(x) }; with(y); with[1]; }",
         },
         .{ .blaze, "fn eat() using log:Log{} fn f()->i32{with log=l,{read(0)}} fn g(using:u8)->u8{ using+with}" },
+        .{
+            .rust2024,
+            "struct S<T: A += u8>(T); type X<T: 'static + ?B += Y<u8>> = T; trait C { type D: A += u8; } fn f(x: u8){ x += 1; }",
+        },
         .{ .rust2024, "fn f(){ let x: X<Y<T>>=z; let _ = &&x; let _ = |x||y| x+y; let _ = builtin # a(x); }" },
     };
     for (samples) |sample| {

@@ -2393,6 +2393,22 @@ test "rust.body an object is called through a supertrait whose arguments bind a 
     try t.end();
 }
 
+test "rust.body a list of bounds takes the `+` of a `+=`" {
+    var t: Table = .{
+        .before = "macro_rules! put{($t:ty=$e:expr)=>{{let x:P<$t>=$e;}}} macro_rules! skip{($t:ty=$e:expr)=>{}} macro_rules! each{($($n:tt:$t:ty)*)=>{2u16};($a:tt:$b:ident+=$c:expr)=>{1u8}} ",
+        .after = " #[lang=\"sized\"] trait Z{} trait A{} impl A for u8{} struct P<T:?Z>(*const T);",
+    };
+    t.row("fn f(x:P<dyn A>){put!(dyn A+=x)}", null);
+    t.row("fn f(x:P<dyn A>){put!(dyn A+ =x)}", null);
+    t.row("fn f(){skip!(A+=1); skip!((A)+=1); skip!(u8+=1);}", null);
+    t.row("fn f(x:S)->u8{x.0} struct S<T:A+=u8>(T);", null);
+    t.row("fn f(){skip!(&u8+=1)}", error.NameFault);
+    t.row("fn f(){let x:u8+=1;}", error.Reported);
+    t.row("fn f()->u8{each!(x:u8+=1)}", null);
+    t.row("fn f()->u16{each!(x:u8+=:u8)}", null);
+    try t.end();
+}
+
 test "rust.body what never ends takes the type its uses want, and a statement that never ends ends its block" {
     const P = "#[lang=\"sized\"] trait Z{} struct N(u8); fn r(n:&N)->u8{1} ";
     var t: Table = .{ .after = P };
