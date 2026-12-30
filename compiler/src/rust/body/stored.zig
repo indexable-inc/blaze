@@ -214,10 +214,9 @@ pub const Checked = union(enum) {
         wrapper: Wrapper = .none,
         capture: ?ty.Ty = null,
 
-        /// The code and `left`, for who asks for the body and leaves this at its own definition. `check.Within` reads
-        /// it.
+        /// For who asks for the body and leaves this at its own definition.
         pub fn reason(f: Fault, a: A) A.Error!Str {
-            return if (f.left.len == 0) @tagName(f.code) else mem.concat(a, u8, &.{ @tagName(f.code), " ", f.left });
+            return (typed.Reason{ .code = f.code, .left = f.left }).write(a);
         }
     };
     pub const Refused = struct {
@@ -576,7 +575,10 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
     };
     const list = switch (found) {
         .errors => |list| list,
-        .faults => |fs| return q.report(d, fs[0].code.state(), @tagName(fs[0].code)),
+        .faults => |fs| {
+            const reason: typed.Reason = .{ .code = fs[0].code, .left = try leftText(q, at.ts, fs[0]) };
+            return q.report(d, reason.code.state(), try reason.write(q.a));
+        },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))
         return q.failAt(

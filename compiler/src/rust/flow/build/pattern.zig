@@ -1160,19 +1160,18 @@ fn divided(s: anytype, p: hir.Pat) bool {
 fn literal(s: anytype, e: hir.Expr) !?u128 {
     const node = s.h.exprs[@backingInt(e)];
     if (hir.integerBits(s.h.exprs, node)) |bits| return bits;
-    if (node == .unary and node.unary.op == .neg) {
-        const v = s.h.exprs[@backingInt(node.unary.value)];
-        return if (v == .lit and v.lit == .float) null else error.GapPatternExpression;
-    }
-    if (node == .path) return null;
-    if (node != .lit) return error.GapPatternExpression;
-    return switch (node.lit) {
-        .int => unreachable,
-        .byte => |v| v,
-        .char => |v| v,
-        .bool => |v| @intFromBool(v),
-        .float => null,
-        .str, .byte_str, .c_str => error.GapNonIntegerPattern,
+    return switch (node) {
+        // Behind a minus only a float is left.
+        .unary, .path => null,
+        .lit => |lit| switch (lit) {
+            .int => unreachable,
+            .byte => |v| v,
+            .char => |v| v,
+            .bool => |v| @intFromBool(v),
+            .float => null,
+            .str, .byte_str, .c_str => error.GapNonIntegerPattern,
+        },
+        else => error.GapPatternExpression,
     };
 }
 

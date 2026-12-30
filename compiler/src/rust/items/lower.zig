@@ -8,6 +8,7 @@ const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
+const Reason = @import("../body/typed.zig").Reason;
 const query = @import("../types/query.zig");
 const Error = query.Error;
 const Def = ids.Def;
@@ -446,16 +447,10 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     const tr = &src.tree;
     if (tr.tag(n) == .pat_lit) {
         const value = tr.as(.pat_lit, n).value;
-        const negative = tr.tag(value) == .expr_unary;
-        const digits = if (negative) tr.as(.expr_unary, value).value else value;
-        if (tr.tag(digits) != .lit) return constant(q, d, c, value, base);
-        // A bound never wraps, as in the range of a pattern. `check.Within` reads the reason.
-        return try literal(q, d, digits, base, negative) orelse
-            q.failAt(
-                d,
-                digits,
-                try mem.concat(q.a, u8, &.{ "integer_out_of_range ", @tagName(q.types.get(base).prim) }),
-            );
+        if (tr.tag(value) == .block) return constant(q, d, c, value, base);
+        // A bound never wraps, as in the range of a pattern.
+        const large: Reason = .{ .code = .integer_out_of_range, .left = @tagName(q.types.get(base).prim) };
+        return try literal(q, d, value, base) orelse q.failAt(d, value, try large.write(q.a));
     }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
@@ -489,9 +484,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
-        .lit => if (try literal(q, d, value, expected, false)) |term| return term,
+        .lit => if (try literal(q, d, value, expected)) |term| return term,
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) {
-            if (try literal(q, d, x.value, expected, true)) |term| return term;
+            if (try literal(q, d, value, expected)) |term| return term;
         },
         .ty_path, .expr_path, .path => {
             const p = switch (tr.get(value)) {
@@ -541,10 +536,12 @@ fn braced(q: anytype, d: Def, n: Index) Index {
     return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
-/// Null for a number that is too large for its type. Its evaluation hears the lint `overflowing_literals`.
-fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!?ty.Const {
+/// The value of a literal, or of one behind a minus. Null for a number that is too large for its type: the evaluation
+/// of a constant hears the lint `overflowing_literals`.
+fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!?ty.Const {
     const src = q.source(d);
-    const tok = @backingInt(src.tree.token(n));
+    const negative = src.tree.tag(n) == .expr_unary;
+    const tok = @backingInt(src.tree.token(if (negative) src.tree.as(.expr_unary, n).value else n));
     const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
     const counted = magnitude(tag, text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {

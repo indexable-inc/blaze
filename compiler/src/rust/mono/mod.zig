@@ -1725,7 +1725,7 @@ pub const Queue = struct {
                     else => false,
                 };
                 self.out.fault = if (called)
-                    try fmt.allocPrint(self.a, "{s} while evaluating `{s}`", .{ reason, q.text(q.name(d)) })
+                    try typed_tree.Reason.during(self.a, reason, q.text(q.name(d)))
                 else
                     reason;
                 if (f.member) self.out.member = q.text(f.name);

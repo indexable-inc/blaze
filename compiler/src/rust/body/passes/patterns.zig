@@ -230,19 +230,22 @@ pub const Matrix = struct {
     fn endpoint(m: *Matrix, e: hir.Expr) A.Error!?i130 {
         const n = m.b.exprs[@backingInt(e)];
         if (hir.integerBits(m.b.exprs, n)) |bits| return (m.domain.int orelse return null).wrap(bits);
-        const x = if (n == .unary and n.unary.op == .neg) m.b.exprs[@backingInt(n.unary.value)] else n;
-        if (x != .lit) {
-            if (m.constants.values.get(e)) |v| return position(m.ts, v);
-            try m.constants.missing.append(m.a, e);
-            return null;
+        switch (n) {
+            // A float: `integerBits` has the rest.
+            .unary => return null,
+            .lit => |lit| return switch (lit) {
+                .bool => |l| @intFromBool(l),
+                .char => |l| scalar(l),
+                .byte => |l| l,
+                .int => unreachable,
+                .float, .str, .byte_str, .c_str => null,
+            },
+            else => {
+                if (m.constants.values.get(e)) |v| return position(m.ts, v);
+                try m.constants.missing.append(m.a, e);
+                return null;
+            },
         }
-        return switch (x.lit) {
-            .bool => |l| @intFromBool(l),
-            .char => |l| scalar(l),
-            .byte => |l| l,
-            .int => unreachable,
-            .float, .str, .byte_str, .c_str => null,
-        };
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {

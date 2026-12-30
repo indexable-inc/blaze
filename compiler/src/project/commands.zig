@@ -4106,7 +4106,7 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .text = "not checked: this number does not fit in `u8`, while evaluating `X`",
         },
         .{
-            .src = "#![allow(overflowing_literals)] pub struct K<const N: u8 = 256>; pub fn f(x: K) -> K<0> { x }",
+            .src = "#![allow(overflowing_literals)] pub struct K<const N: u8 = 256>; impl K<0> { fn same() {} } pub fn f() { <K>::same() }",
             .code = 0,
             .text = "",
         },

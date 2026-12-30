@@ -599,6 +599,17 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     }
 }
 
+/// Whether `sentence` needs nothing more for this code. What it needs is with the fault of the body, and not with the
+/// item that needs the body.
+fn complete(x: @import("../rust/body/typed.zig").Reason) bool {
+    return switch (x.code) {
+        .unproved, .counterexample, .literal_panic, .bad_code, .gap => false,
+        .newer_method, .no_object, .unsized_move, .fallible_static, .end_error => x.left.len != 0,
+        else => true,
+    };
+}
+
+/// A new code that prints more than `left`, or `left` without a look whether there is one, belongs in `complete` too.
 fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
     if (fault.record_hint.len != 0) return w.writeAll(fault.record_hint);
     switch (fault.cause) {
@@ -1055,7 +1066,7 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
         }),
         .item => {
             if (fault.within) |x| {
-                if (x.told()) {
+                if (complete(x)) {
                     var body = fault;
                     body.cause = .{ .typed = x.code };
                     body.left = x.left;
