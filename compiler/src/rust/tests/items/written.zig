@@ -104,7 +104,7 @@ test "rust.items a direct constant keeps the identity of its parameter" {
         try source.check(direct ++ "fn f<const N:bool>(){let _=[0u8;gca!(N)];}" ++ lang),
     );
     // Only a constant can be `gca!`. rustc refuses it in an expression, which we do not judge yet.
-    try t.expectError(error.Reported, source.check(direct ++ "fn f()->usize{gca!(3)}" ++ lang));
+    try t.expectError(error.BuiltinExpression, source.check(direct ++ "fn f()->usize{gca!(3)}" ++ lang));
     try t.expectError(error.Reported, source.check(direct ++ "fn f(x:[u8;gca!(3)+1]){}" ++ lang));
 }
 
