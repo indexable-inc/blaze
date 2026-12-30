@@ -407,6 +407,23 @@ else
     };
 }
 
+test "rust.types.solve an auto trait holds for a type that holds thousands of others" {
+    const a = testing.allocator;
+    var fields: ArrayList(u8) = .empty;
+    defer fields.deinit(a);
+    for (0..10_000) |i| try fields.print(a, "N<{d}>,", .{i});
+    const source = try mem.concat(a, u8, &.{
+        "#[lang=\"sized\"] trait Sized{} fn f(){n::<S>()} fn n<T:U>(){} auto trait U{} struct N<const I:usize>; struct S(",
+        fields.items,
+        ");",
+    });
+    defer a.free(source);
+    try testing.expectEqual(null, try check(source));
+    try testing.expectEqual(.endless_goal, try check(
+        "#[lang=\"sized\"] trait Sized{} fn f(){n::<S<u8>>()} fn n<T:U>(){} auto trait U{} struct S<T:'static>(&'static S<(T,u8)>,&'static S<(T,u16)>,T);",
+    ));
+}
+
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
     const decl = " #[lang=\"sized\"] trait S{} trait A{} trait B{} struct V<T>(T); impl<T:A>B for T{} ";
     var table: Table = .{ .before = decl };
