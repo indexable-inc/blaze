@@ -208,6 +208,13 @@ fn argumentsFor(
     return q.types.list(all);
 }
 
+/// The name that says what a path is.
+fn lastSegment(q: anytype, d: Def, n: Index) Index {
+    const tr = &q.source(d).tree;
+    const segments = tr.list(tr.as(.path, n).segments);
+    return if (segments.len == 0) n else segments[segments.len - 1];
+}
+
 pub fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
     switch (q.kind(target)) {
         .trait, .trait_alias => {},
@@ -227,7 +234,7 @@ pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error
     const tr = &q.source(d).tree;
     const segments = tr.list(tr.as(.path, n).segments);
     const r = try resolved(q, d, n, "unresolved trait");
-    if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.failAt(d, n, not_a_trait);
+    if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.failAt(d, lastSegment(q, d, n), not_a_trait);
     return makeRef(q, d, c, r.res.def, segments[segments.len - 1], subject);
 }
 
@@ -431,9 +438,11 @@ pub const Search = struct {
     // Otherwise T: A<T::X> + B recurses into A while searching B for X.
     fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
         const r = try resolved(q, d, n, "unresolved projection bound");
-        if (r.res != .def or r.unresolved != 0) return q.failAt(d, n, not_a_trait);
+        if (r.res != .def or r.unresolved != 0) return q.failAt(d, lastSegment(q, d, n), not_a_trait);
         const target = r.res.def;
-        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.failAt(d, n, not_a_trait);
+        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) {
+            return q.failAt(d, lastSegment(q, d, n), not_a_trait);
+        }
         var probe: Search = .{ .name = s.name };
         try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
         if (probe.found == null) return;
@@ -671,7 +680,7 @@ pub fn pathTo(q: anytype, d: Def, c: *Context, n: Index, len: usize) Error!ty.Ty
             }
         } else {
             const part = try resolved(q, d, n, "unresolved qualified trait");
-            if (part.res != .def) return q.fail(d, not_a_trait);
+            if (part.res != .def) return q.failAt(d, segments[pos - 1], not_a_trait);
             var target = part.res.def;
             if (q.kind(target) == .assoc_type) {
                 target = q.parent(target) orelse return q.fail(d, "missing associated parent");

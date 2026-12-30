@@ -206,9 +206,9 @@ const Event = struct { pc: u32, prev: u32, start: u32, end: u32, tail: ?Tag = nu
 const State = struct { pc: u32, history: u32 };
 const States = ArrayList(State);
 
-fn record(a: A, events: *ArrayList(Event), state: State, start: u32, end: u32) !State {
+fn record(a: A, events: *ArrayList(Event), state: State, start: u32, end: u32, tail: ?Tag) !State {
     if (events.items.len >= std.math.maxInt(u32)) return error.MatcherTooLarge;
-    try events.append(a, .{ .pc = state.pc, .prev = state.history, .start = start, .end = end });
+    try events.append(a, .{ .pc = state.pc, .prev = state.history, .start = start, .end = end, .tail = tail });
     return .{ .pc = state.pc + 1, .history = @intCast(events.items.len) };
 }
 
@@ -364,7 +364,7 @@ pub const Matcher = struct {
                 if (visited[pc] == 2) continue;
                 visited[pc] += 1;
                 switch (code[pc]) {
-                    .enter, .exit => try ready.append(a, try record(a, &events, state, at, at)),
+                    .enter, .exit => try ready.append(a, try record(a, &events, state, at, at, null)),
                     .branch => |b| {
                         try ready.append(a, .{ .pc = b.left, .history = state.history });
                         if (b.left != b.right) try ready.append(a, .{ .pc = b.right, .history = state.history });
@@ -406,39 +406,11 @@ pub const Matcher = struct {
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
-                if (rest) |part| {
-                    // What a type before it left of a `+=` or a `>=` is a token tree of its own.
-                    if (cap.kind != .tt) return error.SplitFragmentStart;
-                    try next.append(a, try record(a, &events, state, at, at));
-                    events.items[events.items.len - 1].tail = part;
-                    at += 1;
-                    rest = null;
-                } else {
-                    whole.remainder = null;
-                    const finish = try consume(
-                        whole,
-                        a,
-                        cap.kind,
-                        pattern.tokens.editionAt(cap.at),
-                        at,
-                        last,
-                        parse,
-                    ) orelse
-                        return null;
-                    try next.append(a, try record(a, &events, state, at, finish));
-                    rest = whole.remainder;
-                    if (rest) |suffix| {
-                        if (finish >= last) return error.InvalidFragment;
-                        const event = &events.items[events.items.len - 1];
-                        event.tail = switch (input.tokens.tags[finish]) {
-                            .shr, .gt_eq => .gt,
-                            .shr_eq => if (suffix == .eq) .shr else .gt,
-                            .plus_eq => .plus,
-                            else => return error.SplitFragmentEnd,
-                        };
-                    }
-                    at = finish;
-                }
+                const got = try take(whole, a, cap.kind, pattern.tokens.editionAt(cap.at), at, rest, parse) orelse
+                    return null;
+                try next.append(a, try record(a, &events, state, at, got.end, got.tail));
+                at = got.next;
+                rest = got.rest;
             } else if (done) |state| {
                 return try self.replay(a, events.items, state.history);
             } else if (at == last) return null else {
@@ -735,6 +707,32 @@ const Projection = struct {
     }
 };
 
+/// What one capture takes: whole tokens up to `end`, then the first part `tail` of a split one.
+/// Matching goes on at `next`, with `rest` where that token was split.
+const Taken = struct { end: u32, tail: ?Tag = null, next: u32, rest: ?Tag = null };
+
+fn take(
+    whole: *Input,
+    a: A,
+    kind: Fragment,
+    edition: ids.Edition,
+    at: u32,
+    rest: ?Tag,
+    parse: ?Parser,
+) !?Taken {
+    if (rest) |part| {
+        // What is left of a token that the fragment before it split is a token tree of its own.
+        return if (kind == .tt) .{ .end = at, .tail = part, .next = at + 1 } else error.SplitFragmentStart;
+    }
+    whole.remainder = null;
+    const end = try consume(whole, a, kind, edition, at, whole.last, parse) orelse return null;
+    const left = whole.remainder orelse return .{ .end = end, .next = end };
+    if (end >= whole.last) return error.InvalidFragment;
+    const tail = @import("../syntax/parse.zig").Parser.takenBeforeSplit(whole.view.tokens.tags[end], left) orelse
+        return error.SplitFragmentEnd;
+    return .{ .end = end, .tail = tail, .next = end, .rest = left };
+}
+
 fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, last: u32, parse: ?Parser) !?u32 {
     const input = whole.view;
     if ((kind == .item or kind == .stmt) and Projection.wrapper(input, at))
@@ -911,6 +909,13 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         .{ "$x:ty : $y:ident", "Self: usize", true },
         .{ "$x:ty : $y:ident", "union: usize", true },
         .{ "$x:ty : $y:ident", "dyn A: usize", true },
+        .{ "$t:ty = $e:expr", "dyn A += 1", true },
+        .{ "$t:ty = $e:expr", "(A) += 1", true },
+        .{ "$t:ty = $e:expr", "u8 += 1", true },
+        .{ "$t:ty : $e:expr", "dyn A + : 1", true },
+        .{ "$t:ty [ $e:expr ]", "dyn A + [1]", true },
+        .{ "$($n:tt : $t:ty)*", "x: u8 += : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: u8 += 1", false },
         .{ "$x:expr", "const { 1 }", false },
         .{ "$x:expr", "if a {} else {}", true },
         .{ "$x:expr", "pub struct", false },

@@ -339,6 +339,7 @@ const State = struct {
                 .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
                 else => {},
             };
+            // The last token of a capture stands alone. With a tail, that is the tail below.
             if (f.kind != .tt and f.tail == null and k + 1 == end) {
                 origin.spacing = if (f.kind == .ident) .captured else .alone;
             }

@@ -300,7 +300,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const tt = @import("../tt.zig");
     const fixture = struct {
         fn read(_: mem.Allocator, _: Str) anyerror!Str {
-            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> += Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
+            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, Q: D += u8, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
         }
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -336,7 +336,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const expected = try tt.lex(
         a,
         syms,
-        "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P",
+        "<'a,r#type:M+P+A<B<C>,X=u8>,Q:M+P+D,const N:usize> M for S<'a,r#type,Q,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P",
         .rust2021,
     );
     const actual = try tt.lex(a, syms, out.items, .rust2021);

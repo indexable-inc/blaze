@@ -286,8 +286,21 @@ pub const Parser = struct {
         };
     }
 
-    /// Whether `eat` takes `k` where the token `got` is.
-    pub inline fn begins(got: Tag, k: Tag) bool {
+    /// The part of `got` that `eat` took when `left` is what remains of it.
+    pub fn takenBeforeSplit(got: Tag, left: Tag) ?Tag {
+        for ([_]Tag{ .gt, .plus }) |k| {
+            if (remainderAfterSplit(got, k) == left) return k;
+        }
+        return if (got == .shr_eq and left == .eq) .shr else null;
+    }
+
+    /// Whether `eat` takes `k` here.
+    pub inline fn begins(p: *const Parser, k: Tag) bool {
+        return p.beginsAt(0, k);
+    }
+
+    pub inline fn beginsAt(p: *const Parser, offset: u32, k: Tag) bool {
+        const got = p.peek(offset);
         return got == k or remainderAfterSplit(got, k) != null;
     }
 

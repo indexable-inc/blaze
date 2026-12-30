@@ -299,7 +299,7 @@ fn primary(p: *P, plus: bool) E!t.Index {
         const open = p.at();
         return p.add(at, .{ .ty_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
-    if (has_binder or (plus and P.begins(p.tag(), .plus))) return bareObject(p, plus, at, path, binder);
+    if (has_binder or (plus and p.begins(.plus))) return bareObject(p, plus, at, path, binder);
     return p.add(at, .{ .ty_path = .{ .path = path } });
 }
 
@@ -323,7 +323,7 @@ fn tuple(p: *P, plus: bool) E!t.Index {
     if (p.eat(.r_paren)) return p.add(at, .{ .ty_tuple = .{ .elems = .{} } });
     const first = try ty(p);
     if (p.eat(.r_paren)) {
-        if (plus and P.begins(p.tag(), .plus) and p.tree.tag(first) == .ty_path) {
+        if (plus and p.begins(.plus) and p.tree.tag(first) == .ty_path) {
             return bareObject(p, plus, at, p.tree.as(.ty_path, first).path, .{});
         }
         return p.add(at, .{ .ty_paren = .{ .ty = first } });

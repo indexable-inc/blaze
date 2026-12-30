@@ -1532,7 +1532,7 @@ test "project one overlap names both impls across crates" {
     try t.expect(mem.find(u8, out.written(), row.message) != null);
 }
 
-test "project a wrong field of a literal is reported at the field" {
+test "project a wrong field of a literal, and a type where a trait belongs, are reported at their names" {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1570,6 +1570,10 @@ test "project a wrong field of a literal is reported at the field" {
         \\        x,
         \\    }
         \\}
+        \\pub fn sum() {
+        \\    let _x:
+        \\        u32 += 1;
+        \\}
         ,
     });
     var db = try front.queries(1);
@@ -1578,8 +1582,8 @@ test "project a wrong field of a literal is reported at the field" {
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
     errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(2, rows.items.items.len);
-    for (rows.items.items, [_]usize{ 8, 17 }, [_]S{ "E0560", "E0062" }) |row, line, code| {
+    try t.expectEqual(3, rows.items.items.len);
+    for (rows.items.items, [_]usize{ 8, 17, 22 }, [_]S{ "E0560", "E0062", "E0404" }) |row, line, code| {
         try t.expectEqualStrings(code, row.code);
         try t.expectEqual(line, row.line);
     }
