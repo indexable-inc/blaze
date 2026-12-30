@@ -7,8 +7,9 @@
 //!   HOME/ready-<scheme>           what a reader uses: the tools, how many scripts have outputs,
 //!                                 our compiler, and for how many roots
 //!   HOME/macros-<digest>          a library that runs macros. No script sees it
-//!   HOME/bridge-<bridge>          which of them a checkout with this text of the bridge uses. Outputs do not depend on
-//!                                 it, so a checkout that changes the bridge has all of them and brings its own library
+//!   HOME/worker-<digest>          a worker that confines macros
+//!   HOME/bridge-<exchange>        which library and which worker a checkout with this `exchange` uses. Outputs do not
+//!                                 depend on it, so a checkout that changes it has all of them and brings its own two
 //!   HOME/tools-<tools>/worker     named by the content of all that a script can see
 //!   HOME/tools-<tools>/bin/       what a script can start: `rustc`, `pkg-config`, `cc`, `ar` and their other names,
 //!                                 and the library that each script loads, parents.c
@@ -177,6 +178,10 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 
+/// What a checkout says to the library and to the worker that run macros. The tools of a store with outputs stay as
+/// they were, so the worker among them can be one that reads something else.
+const exchange = bridge.text ++ @import("bounds.zig").Bounds.order;
+
 const worker_name = "worker";
 const bin_folder = "bin";
 const Digest = [32]u8;
@@ -208,8 +213,8 @@ pub const Store = struct {
     io: Io,
     home: S,
     tools: S,
-    /// The library that runs macros, by its name in HOME. Null until this checkout brought its own.
-    library: ?S = null,
+    /// What runs macros. Null until a checkout with this `exchange` brought its own.
+    runner: ?Runner = null,
     /// How many scripts have outputs.
     count: usize = 0,
     /// How many roots, in download order, that run looked at.
@@ -224,9 +229,12 @@ pub const Store = struct {
     /// while live `Builder` runs use v2 keys and separate output directories so legacy stores stay intact.
     legacy: bool = false,
 
+    /// The files that run macros, by their names in HOME.
+    pub const Runner = struct { library: S, worker: S };
+
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: Io, home: S) !?Store {
-        return openWith(a, io, home, bridge.text);
+        return openWith(a, io, home, exchange);
     }
 
     fn openWith(a: A, io: Io, home: S, text: S) !?Store {
@@ -274,15 +282,17 @@ pub const Store = struct {
         }
         const roots = lines.next() orelse "";
         if (roots.len != 0) store.roots = fmt.parseUnsigned(usize, roots, 10) catch return error.CorruptHostStore;
-        store.library = Dir.cwd().readFileAlloc(
+        const names = Dir.cwd().readFileAlloc(
             io,
             try join(a, &.{ store.home, try bridgeFile(a, text) }),
             a,
-            .limited(64),
+            .limited(128),
         ) catch |err| switch (err) {
-            error.FileNotFound => null,
+            error.FileNotFound => return store,
             else => return err,
         };
+        const library, const worker = mem.cutScalar(u8, names, '\n') orelse return error.CorruptHostStore;
+        store.runner = .{ .library = library, .worker = worker };
         return store;
     }
 
@@ -317,32 +327,53 @@ pub const Store = struct {
     }
 
     pub fn macroLibrary(self: Store, a: A) !S {
-        return join(a, &.{ self.home, self.library orelse return error.MissingMacroLibrary });
+        return join(a, &.{ self.home, (self.runner orelse return error.MissingMacroLibrary).library });
     }
 
-    /// Takes the library that was installed beside this program.
+    /// The worker that confines macros. Scripts have the one among the tools, which are in their keys.
+    pub fn macroWorker(self: Store, a: A) !S {
+        return join(a, &.{ self.home, (self.runner orelse return error.MissingMacroWorker).worker });
+    }
+
+    /// Takes the library and the worker that were installed beside this program.
     pub fn supply(self: *Store, a: A) !void {
-        const file = try join(a, &.{ try std.process.executableDirPathAlloc(self.io, a), macro_library });
-        if (!try exists(self.io, file)) return error.MissingMacroLibrary;
-        try self.bring(a, file);
+        const bin = try std.process.executableDirPathAlloc(self.io, a);
+        const library = try join(a, &.{ bin, macro_library });
+        if (!try exists(self.io, library)) return error.MissingMacroLibrary;
+        const worker = try join(a, &.{ bin, shipped_worker });
+        if (!try exists(self.io, worker)) return error.MissingMacroWorker;
+        try self.bring(a, library, worker);
     }
 
-    /// Lets checkouts with this bridge run macros with the library at `file`.
-    pub fn bring(self: *Store, a: A, file: S) !void {
-        return self.bringWith(a, file, bridge.text);
+    /// Lets checkouts with this `exchange` run macros with the library and the worker in these files.
+    pub fn bring(self: *Store, a: A, library: S, worker: S) !void {
+        return self.bringWith(a, library, worker, bridge.text, exchange);
     }
 
-    fn bringWith(self: *Store, a: A, file: S, text: S) !void {
-        const bytes = try Dir.cwd().readFileAlloc(self.io, file, a, .limited(256 << 20));
+    fn bringWith(self: *Store, a: A, library: S, worker: S, bridge_text: S, text: S) !void {
+        const bytes = try Dir.cwd().readFileAlloc(self.io, library, a, .limited(256 << 20));
         // One that an earlier build left there could answer with a tag that this compiler does not know.
-        if (mem.find(u8, bytes, text) == null) return error.MacroLibraryOfAnotherBridge;
+        if (mem.find(u8, bytes, bridge_text) == null) return error.MacroLibraryOfAnotherBridge;
         var digest: Digest = undefined;
         crypto.hash.Blake3.hash(bytes, &digest, .{});
-        const name = try mem.concat(a, u8, &.{ "macros-", (try hex(a, digest))[0..16] });
+        const runner: Runner = .{
+            .library = try self.keep(a, library, "macros-", digest),
+            .worker = try self.keep(a, worker, "worker-", try cache.fileHash(self.io, Dir.cwd(), worker)),
+        };
+        try replace(
+            self.io,
+            try join(a, &.{ self.home, try bridgeFile(a, text) }),
+            try mem.concat(a, u8, &.{ runner.library, "\n", runner.worker }),
+        );
+        self.runner = runner;
+    }
+
+    /// The name in HOME of a copy of `file`, whose content has this digest.
+    fn keep(self: Store, a: A, file: S, prefix: S, digest: Digest) !S {
+        const name = try mem.concat(a, u8, &.{ prefix, (try hex(a, digest))[0..16] });
         const to = try join(a, &.{ self.home, name });
         if (!try exists(self.io, to)) _ = try Dir.cwd().updateFile(self.io, file, Dir.cwd(), to, .{});
-        try replace(self.io, try join(a, &.{ self.home, try bridgeFile(a, text) }), name);
-        self.library = name;
+        return name;
     }
 
     /// Null for tools that were installed before scripts had a C compiler.
@@ -461,7 +492,7 @@ pub const Store = struct {
     /// Names the two files that run a macro. The shim is not one of them.
     pub fn expanding(self: Store, a: A) !S {
         var h = crypto.hash.Blake3.init(.{});
-        for ([_]S{ try self.tool(a, worker_name), try self.macroLibrary(a) }) |path| {
+        for ([_]S{ try self.macroWorker(a), try self.macroLibrary(a) }) |path| {
             cache.add(&h, &try Known.file(self.known, self.io, Dir.cwd(), path));
         }
         return hex(a, cache.finish(&h));
@@ -751,7 +782,7 @@ pub const Parts = struct {
     pub fn beside(a: A, io: Io, home: S) !Parts {
         const bin = try std.process.executableDirPathAlloc(io, a);
         return .{
-            .worker = try join(a, &.{ bin, "blaze-host-worker" }),
+            .worker = try join(a, &.{ bin, shipped_worker }),
             .library = try join(a, &.{ bin, macro_library }),
             .shim = try join(a, &.{ bin, "blaze-host-tool" }),
             .parents = try join(a, &.{ bin, parents_name }),
@@ -767,7 +798,7 @@ pub const Parts = struct {
     /// Those of `store`. Null for tools that were installed before scripts had a C compiler.
     pub fn installed(a: A, store: Store) !?Parts {
         const chain = try store.toolchain(a) orelse return null;
-        if (store.library == null) return null;
+        if (store.runner == null) return null;
         return .{
             .worker = try store.tool(a, worker_name),
             .library = try store.macroLibrary(a),
@@ -787,8 +818,8 @@ pub const Parts = struct {
         };
         if (!mem.eql(u8, zig, other.zig)) return false;
         for ([_][2]S{
-            .{ self.worker, other.worker },   .{ self.library, other.library }, .{ self.shim, other.shim },
-            .{ self.parents, other.parents },
+            .{ self.worker, other.worker },   .{ self.library, other.library },           .{ self.shim, other.shim },
+            .{ self.parents, other.parents }, .{ self.worker, try store.macroWorker(a) },
         }) |pair| {
             const there = Known.file(store.known, store.io, Dir.cwd(), pair[1]) catch |err|
                 if (err == error.FileNotFound) return false else return err;
@@ -801,6 +832,7 @@ pub const Parts = struct {
     }
 };
 const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
+const shipped_worker = "blaze-host-worker";
 const macro_library = "libblaze-macro-host" ++ suffix;
 const parents_name = "libblaze-host-parents" ++ suffix;
 
@@ -821,7 +853,7 @@ pub const Builder = struct {
             .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned),
         };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
-        try store.bring(a, library);
+        try store.bring(a, library, worker);
         if (try Store.open(a, io, store.home)) |last| store.earlier = last.native;
         try cwd.createDirPath(io, try store.tool(a, bin_folder));
         _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, worker_name), .{});
@@ -1153,6 +1185,11 @@ test "rust.host a new macro library keeps the tools and the output directories o
         try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const home = try join(a, &.{ base, "home" });
     const Made = struct {
+        /// The library or the worker of a store, for its bytes.
+        fn read(b: A, file: S) !S {
+            return Dir.cwd().readFileAlloc(t.io, file, b, .unlimited);
+        }
+
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
             var from = Parts{ .worker = "worker", .library = library, .shim = shim, .parents = "parents", .zig = zig };
             inline for (comptime std.meta.fieldNames(Parts)) |name| {
@@ -1171,7 +1208,7 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try two.commit(a);
     try t.expectEqualDeep(two, (try Store.open(a, t.io, home)).?);
     // A checkout with another bridge has the same outputs. It runs macros only with a library that was made from its
-    // text.
+    // text, and with the worker that it brings: the one among the tools can read other bounds.
     const id: Digest = @splat(3);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = "program" });
     var filled = two;
@@ -1180,12 +1217,15 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try filled.commit(a);
     var other = (try Store.openWith(a, t.io, home, "another bridge")).?;
     try t.expectError(error.MissingMacroLibrary, other.macroLibrary(a));
+    try t.expectError(error.MissingMacroWorker, other.macroWorker(a));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "worker2", .data = "w2" });
+    const worker = try join(a, &.{ base, "worker2" });
     try t.expectError(
         error.MacroLibraryOfAnotherBridge,
-        other.bringWith(a, try join(a, &.{ base, "two" }), "another bridge"),
+        other.bringWith(a, try join(a, &.{ base, "two" }), worker, "another bridge", "another bridge"),
     );
     try tmp.dir.writeFile(t.io, .{ .sub_path = "three", .data = "3 another bridge" });
-    try other.bringWith(a, try join(a, &.{ base, "three" }), "another bridge");
+    try other.bringWith(a, try join(a, &.{ base, "three" }), worker, "another bridge", "another bridge");
     const mine = (try Store.open(a, t.io, home)).?;
     const theirs = (try Store.openWith(a, t.io, home, "another bridge")).?;
     try t.expectEqualDeep(filled.native, try mine.compiled(a, id));
@@ -1200,8 +1240,15 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try mine.refuse(a, id, .{ .id = "", .script = "a", .err = "HostGuestFailed", .detail = "no" });
     try t.expectEqualStrings("no", (try theirs.refusal(a, id)).?.detail);
     try t.expectEqual(null, try shimmed.refusal(a, id));
-    for ([_]Store{ mine, theirs }, [_]S{ bridge.text ++ "2", "3 another bridge" }) |store, bytes| {
-        try t.expectEqualStrings(bytes, try Dir.cwd().readFileAlloc(t.io, try store.macroLibrary(a), a, .unlimited));
+    for ([_]Store{ mine, theirs }, [_]S{
+        bridge.text ++ "2",
+        "3 another bridge",
+    }, [_]S{ "w", "w2" }) |store, bytes, w| {
+        try t.expectEqualStrings(bytes, try Made.read(a, try store.macroLibrary(a)));
+        try t.expectEqualStrings(w, try Made.read(a, try store.macroWorker(a)));
+        try t.expectEqualStrings("w", try Made.read(a, try store.tool(a, worker_name)));
+        const macros_of = try host.expander.Macros.stored(a, store, undefined, &.{});
+        try t.expectEqualStrings(try store.macroWorker(a), macros_of.worker);
     }
 }
 

@@ -253,10 +253,12 @@ runs confined and opens one library, our bridge server (`src/macro_host_main.zig
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
 On macOS `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 The program only opens the library, so a change of how macros run compiles none of them again.
-`bridge-<hash of the bridge's text>` in the store names the library that this checkout uses. The scheme does not
-have that text, so a checkout with a changed bridge finds all outputs. If its library is not there, a reader takes
-`libblaze-macro-host.dylib` from its own directory (`zig build host-macros` puts it there; `ladder-score` does too).
-`MissingMacroLibrary`: it is not there either. `MacroLibraryOfAnotherBridge`: it is from an older build.
+`bridge-<hash>` in the store names the library and the worker that this checkout runs macros with. The hash is of the
+bridge's text and of the bounds that a worker reads (`Bounds.order`). The scheme has neither, so a checkout that changes
+one finds all outputs. If its two files are not there, a reader takes `libblaze-macro-host.dylib` and
+`blaze-host-worker` from its own directory (`zig build host-macros` puts them there; `ladder-score` does too).
+`MissingMacroLibrary`, `MissingMacroWorker`: it is not there either. `MacroLibraryOfAnotherBridge`: it is from an older
+build. Scripts start only with the tools that are in their keys, so they never meet a worker of another checkout.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
 the same answers start no script. `HOST/<asks>/answers` holds that digest. `asks` has `macros.answers`, not the
 library: raise it when the library could have given a wrong answer.

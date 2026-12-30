@@ -45,7 +45,15 @@ const threads = 4;
 pub const usual_lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
-const Setup = struct { together: ?S, home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
+const Setup = struct {
+    together: ?S,
+    home: S,
+    tools: S,
+    runner: ?host.images.Store.Runner,
+    earlier: ?[32]u8,
+    by: S,
+    macros: bool,
+};
 const Task = struct { root: S, unit: usize, options: graph.Options };
 const Done = struct {
     good: bool,
@@ -147,7 +155,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
         .io = io,
         .home = setup.home,
         .tools = setup.tools,
-        .library = setup.library,
+        .runner = setup.runner,
         .native = try host_program.Compiler.digest(keep),
         .earlier = setup.earlier,
     };
@@ -376,7 +384,7 @@ pub fn run(
         .together = together,
         .home = builder.store.home,
         .tools = builder.store.tools,
-        .library = builder.store.library,
+        .runner = builder.store.runner,
         .earlier = builder.store.earlier,
         .by = try fmt.allocPrint(keep, "{x}", .{&by}),
         .macros = compiles_macros,

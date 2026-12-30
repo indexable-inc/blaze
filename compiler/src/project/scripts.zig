@@ -309,7 +309,10 @@ pub const Command = struct {
         if (try host.images.Store.open(a, io, try making.directory())) |found| {
             var store = madeBy(found, native);
             store.known = known;
-            if (store.library == null) try store.bring(a, try self.published.store.macroLibrary(a));
+            if (store.runner == null) {
+                const shared = self.published.store;
+                try store.bring(a, try shared.macroLibrary(a), try shared.macroWorker(a));
+            }
             if (try ownMatches(a, store, self.published.store, shipped)) self.own = try .open(a, store);
         }
         try known.keep();

@@ -166,9 +166,10 @@ fn buildBlaze(b: *Build) void {
         tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
         _ = usable.addCopyFile(worker.getEmittedBin(), worker.out_filename);
         const fixture = b.step("host-fixture", "Install the command shim and macro library for dev host");
+        const run_macros = b.step("host-macros", "Install the worker and the library that macro programs open");
         for ([_]*Build.Step.Compile{ worker, shim }) |tool| {
             const put = b.addInstallArtifact(tool, .{});
-            if (tool == shim) fixture.dependOn(&put.step);
+            (if (tool == shim) fixture else run_macros).dependOn(&put.step);
             tools.dependOn(&put.step);
             user_step.dependOn(&put.step);
         }
@@ -215,8 +216,9 @@ fn buildBlaze(b: *Build) void {
         fixture.dependOn(&beside.step);
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
-        // A changed bridge needs a new library but no script again, so a score brings its own.
-        score_step.dependOn(&beside.step);
+        run_macros.dependOn(&beside.step);
+        // A changed bridge needs a new library or worker but no script again, so a score brings its own.
+        score_step.dependOn(run_macros);
         // Loaded into each script, so it holds nothing but its own few functions.
         const parents = b.addLibrary(.{
             .name = "blaze-host-parents",
@@ -230,7 +232,6 @@ fn buildBlaze(b: *Build) void {
         const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&loaded.step);
         user_step.dependOn(&loaded.step);
-        b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
 
     try_.addPassthruArgs();

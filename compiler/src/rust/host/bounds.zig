@@ -111,6 +111,13 @@ pub const Bounds = struct {
         return if (@hasField(Limits, name)) &@field(b.limits, name) else &@field(b, name);
     }
 
+    /// Which numbers a worker reads. `images.zig` keeps a worker by it, so a driver that writes others never starts it.
+    pub const order = blk: {
+        var all: []const u8 = "";
+        for (names) |name| all = all ++ name ++ ",";
+        break :blk all;
+    };
+
     pub fn valid(b: Bounds) bool {
         const l = b.limits;
         return l.processes >= 1 and l.processes <= Limits.processes_max and b.awaited_bytes <= l.memory_bytes;
