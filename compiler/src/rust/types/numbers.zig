@@ -9,27 +9,7 @@ pub const Span = struct {
     pub fn has(s: Span, v: i130) bool {
         return v >= s.lo and v < s.end;
     }
-
-    /// The number in the span of a type of integers that has the low bits of `v`.
-    pub fn wrap(s: Span, v: i130) i130 {
-        // The span of `usize` is a little more than its numbers.
-        const size = std.math.floorPowerOfTwo(i130, s.end - s.lo);
-        const lo = if (s.lo < 0) -@divExact(size, 2) else 0;
-        return lo + @mod(v - lo, size);
-    }
 };
-
-/// `p` is a type of integers and not a word: `Types.fixed` says which type a word is.
-fn width(p: ty.Prim) u8 {
-    return switch (p) {
-        .u8, .i8 => 8,
-        .u16, .i16 => 16,
-        .u32, .i32 => 32,
-        .u64, .i64 => 64,
-        .u128, .i128 => 128,
-        .usize, .isize, .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => unreachable,
-    };
-}
 
 /// A type of integers, by what its numbers are.
 pub const Integer = struct {
@@ -37,7 +17,14 @@ pub const Integer = struct {
     signed: bool,
 
     pub fn range(k: Integer) Span {
-        return span(k.bits, k.signed);
+        const n = @as(i130, 1) << @intCast(k.bits);
+        return if (k.signed) .{ .lo = -@divExact(n, 2), .end = @divExact(n, 2) } else .{ .lo = 0, .end = n };
+    }
+
+    /// The number of this type that has the low bits of `v`.
+    pub fn wrap(k: Integer, v: i130) i130 {
+        const all = k.range();
+        return all.lo + @mod(v - all.lo, all.end - all.lo);
     }
 
     pub fn fits(k: Integer, magnitude: u128, negated: bool) bool {
@@ -49,10 +36,19 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
     const k = ts.get(t);
     if (k == .arbitrary_int) return .{ .bits = k.arbitrary_int.value.bits, .signed = k.arbitrary_int.value.signed };
     if (k != .prim) return null;
-    return switch (k.prim) {
-        .u8, .u16, .u32, .u64, .u128, .usize => .{ .bits = width(ts.fixed(k.prim)), .signed = false },
-        .i8, .i16, .i32, .i64, .i128, .isize => .{ .bits = width(ts.fixed(k.prim)), .signed = true },
+    return switch (ts.fixed(k.prim)) {
+        .u8 => .{ .bits = 8, .signed = false },
+        .u16 => .{ .bits = 16, .signed = false },
+        .u32 => .{ .bits = 32, .signed = false },
+        .u64 => .{ .bits = 64, .signed = false },
+        .u128 => .{ .bits = 128, .signed = false },
+        .i8 => .{ .bits = 8, .signed = true },
+        .i16 => .{ .bits = 16, .signed = true },
+        .i32 => .{ .bits = 32, .signed = true },
+        .i64 => .{ .bits = 64, .signed = true },
+        .i128 => .{ .bits = 128, .signed = true },
         .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => null,
+        .usize, .isize => unreachable,
     };
 }
 
@@ -77,7 +73,7 @@ pub fn integerTerm(ts: ty.Types, t: ty.Ty, given: u128) !ty.Const {
 
 /// The number that these bits are in type `t`. For a type that is not of integers, that of the bits alone.
 pub fn number(ts: ty.Types, t: ty.Ty, bits: u128) i130 {
-    return if (integer(ts, ts.bare(t))) |k| k.range().wrap(bits) else bits;
+    return if (integer(ts, ts.bare(t))) |k| k.wrap(bits) else bits;
 }
 
 /// As `number`, without the sign: zeros stand above the bits that the type has.
@@ -89,10 +85,4 @@ pub fn low(ts: ty.Types, t: ty.Ty, bits: u128) u128 {
 /// The number that a constant is.
 pub fn value(ts: ty.Types, n: Constant) i130 {
     return number(ts, n.ty, bitsOf(n));
-}
-
-/// The numbers of so many bits.
-pub fn span(bits: u8, signed: bool) Span {
-    const n = @as(i130, 1) << @intCast(bits);
-    return if (signed) .{ .lo = -@divExact(n, 2), .end = @divExact(n, 2) } else .{ .lo = 0, .end = n };
 }

@@ -330,9 +330,9 @@ pub fn Cache(comptime Q: type) type {
             };
             const lowest: u128 = if (signed) (max >> 1) + 1 else 0;
             const highest: u128 = if (signed) max >> 1 else if (prim == .char) 0x10ffff else max;
-            const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start) & max;
+            const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start);
             if (p.end == ty.Term.no_args) return .{ .start = start, .end = highest };
-            const end = try self.bits(p.end) & max;
+            const end = try self.bits(p.end);
             return switch (p.kind) {
                 .closed => .{ .start = start, .end = end },
                 .half_open => .{ .start = start, .end = (end -% 1) & max },
@@ -358,7 +358,8 @@ pub fn Cache(comptime Q: type) type {
         fn bits(self: *Self, term: ty.Const) !u128 {
             const value = try self.normal(term);
             if (self.types.tag(value) != .ct_int) return error.GapPatternBound;
-            return numbers.bitsOf(self.types.get(value).ct_int);
+            const n = self.types.get(value).ct_int;
+            return numbers.low(self.types, n.ty, numbers.bitsOf(n));
         }
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
