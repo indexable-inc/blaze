@@ -110,7 +110,8 @@ fn length(a: A, w: *Io.Writer, text: S) A.Error!void {
     w.print("{d}{s}", .{ out.written().len, out.written() }) catch return error.OutOfMemory;
 }
 
-/// What a symbol cannot hold is spelled out. A part starts with a letter or `_`.
+/// What a symbol cannot hold is spelled out. A part starts with a letter or `_`. `spelled` in
+/// `tools/dev/asm_match.zig` reads it back.
 fn escape(w: *Io.Writer, text: S) !void {
     if (text.len != 0 and !std.ascii.isAlphabetic(text[0]) and text[0] != '_') try w.writeByte('_');
     var i: usize = 0;

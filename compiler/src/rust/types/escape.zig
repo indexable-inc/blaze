@@ -116,8 +116,12 @@ fn letter(w: W, c: u21, quote: u8) Io.Writer.Error!void {
         '\\' => return w.writeAll("\\\\"),
         else => if (c == quote) return w.print("\\{u}", .{c}),
     }
-    for (unseen) |run| if (run[0] <= c and c <= run[1]) return w.print("\\u{{{x}}}", .{c});
+    if (std.sort.binarySearch([2]u21, &unseen, c, order) != null) return w.print("\\u{{{x}}}", .{c});
     try w.print("{u}", .{c});
+}
+
+fn order(c: u21, run: [2]u21) std.math.Order {
+    return if (c < run[0]) .lt else if (c > run[1]) .gt else .eq;
 }
 
 test "rust.types.escape writes a character that a reader can tell from the others" {
@@ -147,6 +151,7 @@ test "rust.types.escape writes a character that a reader can tell from the other
         try character(&w, c);
         try t.expectEqualStrings(expected, w.buffered());
     }
+    // rustc 1.100.1 escapes each of them. If this number changes, compare them again.
     var count: usize = 0;
     for (unseen) |run| count += run[1] - run[0] + 1;
     try t.expectEqual(142247, count);

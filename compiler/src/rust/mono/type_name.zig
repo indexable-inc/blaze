@@ -414,7 +414,11 @@ pub fn Printer(comptime Queue: type) type {
         fn number(p: *Self, t: T, x: i130) anyerror!void {
             const w = p.w;
             if (t == T.bool) return w.writeAll(if (x != 0) "true" else "false");
-            if (t == T.prim(.char)) return escape.character(w, try asciiOnly(@intCast(x)));
+            if (t == T.prim(.char)) {
+                const c: u21 = @intCast(x);
+                try checkAscii(c);
+                return escape.character(w, c);
+            }
             const int = numbers.integer(p.ts, t) orelse return error.GapNonInteger;
             const all = int.range();
             const name = if (x == all.end - 1) "::MAX" else if (int.signed and x == all.lo) "::MIN" else {
@@ -425,14 +429,14 @@ pub fn Printer(comptime Queue: type) type {
         }
 
         fn quoted(p: *Self, text: []const u8) anyerror!void {
-            for (text) |c| _ = try asciiOnly(c);
+            for (text) |c| try checkAscii(c);
             return escape.string(p.w, text);
         }
 
         /// A program sees this name, so it must be rustc's to the letter. Past ASCII `escape` writes only a part of
         /// the escapes that rustc does.
-        fn asciiOnly(c: u21) error{GapTypeNameConstant}!u21 {
-            return if (c < 0x80) c else error.GapTypeNameConstant;
+        fn checkAscii(c: u21) error{GapTypeNameConstant}!void {
+            if (c >= 0x80) return error.GapTypeNameConstant;
         }
 
         fn bytes(p: *Self, fields: Args) anyerror!void {

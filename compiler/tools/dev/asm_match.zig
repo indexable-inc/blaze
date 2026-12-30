@@ -852,7 +852,7 @@ const escapes = [_][2]S{
     .{ "$LP$", "(" }, .{ "$RP$", ")" }, .{ "$C$", "," },  .{ "..", "::" },
 };
 
-/// A word of the old way without its escapes.
+/// A word of the old way without its escapes, which `escape` in `src/rust/mono/symbols.zig` writes.
 fn spelled(gpa: Allocator, word: S, out: *ArrayList(u8)) !void {
     var rest = if (mem.startsWith(u8, word, "_$")) word[1..] else word;
     next: while (rest.len > 0) {
