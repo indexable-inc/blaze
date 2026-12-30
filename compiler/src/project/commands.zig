@@ -4066,6 +4066,33 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         },
         .{ .src = "#[repr(u8)] pub enum E { A = 0x105 } pub fn f() {}", .code = 1, .text = "does not fit in `u8`" },
         .{
+            .src = "#![allow(overflowing_literals)] struct K<const N: i8>; fn g(_: K<-129>, _: [u8; 0x1_0000_0000_0000_0005]) {} " ++
+                "pub fn f() { g(K::<127>, [0; 5]); let _: K<0> = K::<256>; }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "#![allow(overflowing_literals)] struct A<const N: usize>([u8; N]); fn five(_: A<5>) {} " ++
+                "pub fn f() { five(const { A([0; 0x1_0000_0000_0000_0005]) }); }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; pub fn f(_: K<256>) {}",
+            .code = 1,
+            .text = "error: ",
+        },
+        .{
+            .src = "pub struct K<const N: u8 = 256>; pub fn f() {}",
+            .code = 1,
+            .text = "error: ",
+        },
+        .{
+            .src = "pub type A = [u8; 0x1_0000_0000_0000_0005]; pub fn f() {}",
+            .code = 1,
+            .text = "error: ",
+        },
+        .{
             .src = "pub fn f() { let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
             .code = 1,
             .text = "error: this number does not fit in `usize`",

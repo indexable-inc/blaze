@@ -277,7 +277,9 @@ fn counted(q: *Database.Worker, d: Def) !void {
             }
             var owner = q.parent(d) orelse return;
             // An enum is asked for its variants.
-            if (q.kind(owner) == .variant or q.node(d) == .lit) return;
+            if (q.kind(owner) == .variant) return;
+            // Its use says all of a literal but this.
+            if (q.node(d) == .lit and !try @import("items/lower.zig").tooLarge(q, d)) return;
             if (q.kind(owner) == .param_const or q.kind(owner) == .param_type) owner = q.parent(owner) orelse return;
             // Nobody evaluates what an alias says before something uses it, but its types have to be right.
             if (q.kind(owner) == .type_alias) {

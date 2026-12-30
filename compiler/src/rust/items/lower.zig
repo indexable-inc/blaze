@@ -477,9 +477,10 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
-        .lit => return literal(q, d, c, value, expected, false),
-        .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit)
-            return literal(q, d, c, x.value, expected, true),
+        .lit => if (try literal(q, d, value, expected, false)) |term| return term,
+        .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) {
+            if (try literal(q, d, x.value, expected, true)) |term| return term;
+        },
         .ty_path, .expr_path, .path => {
             const p = switch (tr.get(value)) {
                 inline .ty_path, .expr_path => |x| x.path,
@@ -528,7 +529,8 @@ fn braced(q: anytype, d: Def, n: Index) Index {
     return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
-fn literal(q: anytype, d: Def, c: *const Context, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
+/// Null for a number that is too large for its type. Its evaluation hears the lint `overflowing_literals`.
+fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!?ty.Const {
     const src = q.source(d);
     const tok = @backingInt(src.tree.token(n));
     const text = q.text(src.tokens.text.at(tok));
@@ -556,10 +558,22 @@ fn literal(q: anytype, d: Def, c: *const Context, n: Index, expected: ty.Ty, neg
         if (q.types.tag(expected) != .prim) return q.fail(d, "unresolved integer constant type");
         const int = numbers.integer(q.types, expected) orelse return q.fail(d, mismatched_types);
         if (negative and !int.signed) return q.fail(d, "E0600");
-        if (!c.wraps and !int.fits(value, negative)) return q.fail(d, "overflowing integer constant");
+        if (!int.fits(value, negative)) return null;
         if (negative) value = 0 -% value;
     } else if (negative) return q.fail(d, "E0600");
-    return numbers.integerTerm(q.types, expected, value);
+    return try numbers.integerTerm(q.types, expected, value);
+}
+
+/// Whether `d` is a literal that its type cannot hold.
+pub fn tooLarge(q: anytype, d: Def) Error!bool {
+    const src = q.source(d);
+    const tok = @backingInt(src.tree.token(q.column(d, .place).node));
+    if (src.tokens.tags[tok] != .int_lit) return false;
+    const t = try q.typeOf(d);
+    const int = numbers.integer(q.types, t) orelse return false;
+    // Its use refuses any other text.
+    const value = number(q.text(src.tokens.text.at(tok)), q.types.get(t)) catch return false;
+    return !int.fits(value, false);
 }
 
 fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter, Mismatch }!u128 {

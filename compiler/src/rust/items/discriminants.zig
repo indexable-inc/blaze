@@ -17,7 +17,7 @@ pub fn check(q: anytype, d: Def, adt: *const query.Adt) Error!void {
         int: ty.Prim,
 
         pub fn value(w: @This(), v: query.Adt.Variant) Error!?ty.Const {
-            var c: Context = .{ .wraps = true };
+            var c: Context = .{};
             const term = try lower.constant(w.q, v.def, &c, w.q.node(v.def).variant.discriminant, .prim(w.int));
             if (w.q.types.tag(term) != .ct_unevaluated) return term;
             // Null without the parts that evaluate, or where the value waits for an argument that no variant may name.

@@ -774,7 +774,7 @@ pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
                     .depth = checker.q.stack.items.len,
                     .buffer = place_.buffer,
                 };
-                var context: @import("../../items/context.zig").Context = .{ .wraps = true };
+                var context: @import("../../items/context.zig").Context = .{};
                 break :blk try @import("../../items/lower.zig").constant(
                     checker.q,
                     checker.b.owner,

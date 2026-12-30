@@ -84,14 +84,11 @@ pub const Clause = struct {
 
 const State = struct { cells: []Id, facts: terms.Facts };
 
-pub fn primRange(p: ty.Prim, word: u8) ?struct { lo: i130, hi: i130 } {
+pub fn primRange(p: ty.Prim, word: u8) ?numbers.Span {
     return switch (p) {
-        .bool => .{ .lo = 0, .hi = 1 },
-        .char => .{ .lo = 0, .hi = 0x10ffff },
-        else => {
-            const all = (numbers.ofPrim(p, word) orelse return null).range();
-            return .{ .lo = all.lo, .hi = all.end - 1 };
-        },
+        .bool => .{ .lo = 0, .end = 2 },
+        .char => .{ .lo = 0, .end = 0x110000 },
+        else => (numbers.ofPrim(p, word) orelse return null).range(),
     };
 }
 
@@ -136,7 +133,7 @@ fn Walk(comptime Q: type) type {
 
         fn typeRange(w: *W, t: T) struct { lo: i130, hi: i130 } {
             if (w.ts.tag(t) == .prim) {
-                if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.hi };
+                if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.end - 1 };
             }
             // Pointers, records and floats have identity, not order.
             return .{ .lo = math.minInt(i130), .hi = math.maxInt(i130) };
@@ -912,9 +909,9 @@ fn Walk(comptime Q: type) type {
             else
                 0;
             const hi = if (least == 0)
-                primRange(.usize, w.ts.word()).?.hi
+                primRange(.usize, w.ts.word()).?.end - 1
             else
-                @divTrunc(primRange(.isize, w.ts.word()).?.hi, @as(i130, @intCast(least)));
+                @divTrunc(primRange(.isize, w.ts.word()).?.end - 1, @as(i130, @intCast(least)));
             return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = hi });
         }
 
@@ -969,7 +966,7 @@ fn Walk(comptime Q: type) type {
                 const high: Id = @fromBackingInt(k.b);
                 w.t.ask();
                 if (w.t.gap(&w.now.facts, low, high, terms.Terms.deep) <= 0)
-                    return try w.t.op(.sub, high, low, 0, primRange(.usize, w.ts.word()).?.hi);
+                    return try w.t.op(.sub, high, low, 0, primRange(.usize, w.ts.word()).?.end - 1);
             }
             return null;
         }

@@ -269,9 +269,9 @@ fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
 
 /// These bits as a number of the type `t`.
 fn signed(queue: anytype, t: T, bits: u128) !?i128 {
-    // It refuses a type that the code has no register for.
-    _ = code.Integer.of(queue.ts, t) catch return null;
-    return @intCast(numbers.numberOf(queue.ts, t, bits));
+    // It refuses a type that the code has no register for, and takes a `bool` and a `char`.
+    const k = code.Integer.of(queue.ts, t) catch return null;
+    return @intCast((numbers.Integer{ .bits = k.bits, .signed = k.signed }).wrap(bits));
 }
 
 /// Use the IR meaning when it is known so vector optimizations see the operands.

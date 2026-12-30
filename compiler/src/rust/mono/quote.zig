@@ -421,15 +421,9 @@ const Encoder = struct {
             .unary => |x| {
                 if (x.op == .deref and res == .builtin) return p.expr(x.value, depth);
                 if (res != .builtin) return p.call(res, x.value, &.{}, depth);
-                if (x.op == .neg) {
-                    const operand = p.body.exprs[@backingInt(x.value)];
-                    if (operand == .lit and operand.lit == .int and operand.lit.int.negated) {
-                        const t = try p.queue.normalized(p.info.expr_ty[i], p.args);
-                        return w.print("(int {d} {s})", .{
-                            try p.number(t, 0 -% operand.lit.int.value),
-                            try names.of(p.queue, t),
-                        });
-                    }
+                if (h.integerBits(p.body.exprs, e)) |bits| {
+                    const t = try p.queue.normalized(p.info.expr_ty[i], p.args);
+                    return w.print("(int {d} {s})", .{ try p.number(t, bits), try names.of(p.queue, t) });
                 }
                 try w.print("({s}", .{@tagName(x.op)});
                 try p.child(x.value, depth);

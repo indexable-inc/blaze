@@ -2,6 +2,7 @@
 const std = @import("std");
 const ty = @import("ty.zig");
 const assert = std.debug.assert;
+const math = std.math;
 
 pub const Span = struct {
     lo: i130,
@@ -63,7 +64,7 @@ pub fn ofPrim(p: ty.Prim, word: u8) ?Integer {
 const Constant = @FieldType(ty.Kind, "ct_int");
 
 /// A number in 128 bits, one below zero as two's complement.
-pub fn bitsFrom(n: i130) u128 {
+pub fn twosComplement(n: i130) u128 {
     return @truncate(@as(u130, @bitCast(n)));
 }
 
@@ -74,7 +75,7 @@ pub fn bitsOf(n: Constant) u128 {
 /// The one term of a number. For an integer type only the low bits of `given` count, as many as the type has, and its
 /// sign fills all bits above them.
 pub fn integerTerm(ts: ty.Types, t: ty.Ty, given: u128) !ty.Const {
-    const bits = bitsFrom(numberOf(ts, t, given));
+    const bits = twosComplement(numberOf(ts, t, given));
     return ts.make(.{ .ct_int = .{
         .ty = t,
         .w0 = @truncate(bits),
@@ -92,13 +93,64 @@ pub fn numberOf(ts: ty.Types, t: ty.Ty, bits: u128) i130 {
 /// As `numberOf`, without the sign: zeros stand above the bits that the type has.
 pub fn lowBits(ts: ty.Types, t: ty.Ty, bits: u128) u128 {
     const k = integer(ts, ts.bare(t)) orelse return bits;
-    return bits & @as(u128, std.math.maxInt(u128)) >> @intCast(128 - k.bits);
+    return bits & @as(u128, math.maxInt(u128)) >> @intCast(128 - k.bits);
 }
 
 /// The number that a constant is.
 pub fn value(ts: ty.Types, n: Constant) i130 {
     const found = numberOf(ts, n.ty, bitsOf(n));
     // Two terms of one number would be two types where they are arguments, so each comes from `integerTerm`.
-    assert(bitsFrom(found) == bitsOf(n));
+    assert(twosComplement(found) == bitsOf(n));
     return found;
+}
+
+test "rust.types a number of each width wraps, fits and becomes one term" {
+    const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const signed24 = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 24, .signed = true } } });
+    const all = math.maxInt(u128);
+    const Case = struct { t: ty.Ty, bits: u128, number: i130, low: u128 };
+    for ([_]Case{
+        .{ .t = .prim(.i8), .bits = 127, .number = 127, .low = 127 },
+        .{ .t = .prim(.i8), .bits = 128, .number = -128, .low = 128 },
+        .{ .t = .prim(.i8), .bits = all, .number = -1, .low = 255 },
+        .{ .t = .prim(.u8), .bits = 0x1ff, .number = 255, .low = 255 },
+        .{ .t = signed24, .bits = 0x80_0000, .number = -0x80_0000, .low = 0x80_0000 },
+        .{ .t = .prim(.usize), .bits = 0x1_0000_0000_0000_0005, .number = 5, .low = 5 },
+        .{ .t = .prim(.isize), .bits = 1 << 63, .number = math.minInt(i64), .low = 1 << 63 },
+        .{ .t = .prim(.i128), .bits = 1 << 127, .number = math.minInt(i128), .low = 1 << 127 },
+        .{ .t = .prim(.i128), .bits = all, .number = -1, .low = all },
+        .{ .t = .prim(.u128), .bits = all, .number = all, .low = all },
+        // A pattern type holds the numbers of the type below it. What is no integer keeps its bits.
+        .{
+            .t = try ts.make(.{ .pattern = .{ .ty = .prim(.isize), .kind = .non_null } }),
+            .bits = all,
+            .number = -1,
+            .low = math.maxInt(u64),
+        },
+        .{ .t = .bool, .bits = 1, .number = 1, .low = 1 },
+    }) |case| {
+        try t.expectEqual(case.number, numberOf(ts, case.t, case.bits));
+        try t.expectEqual(case.low, lowBits(ts, case.t, case.bits));
+        const term = try integerTerm(ts, case.t, case.bits);
+        try t.expectEqual(case.number, value(ts, ts.get(term).ct_int));
+        // However the bits above the type's are set, it is one term.
+        try t.expectEqual(term, try integerTerm(ts, case.t, case.low));
+    }
+    for ([_]struct { ty.Prim, u128, u128 }{
+        .{ .i8, 127, 128 },
+        .{ .u8, 255, 0 },
+        .{ .isize, math.maxInt(i64), 1 << 63 },
+        .{ .i128, math.maxInt(i128), 1 << 127 },
+        .{ .u128, all, 0 },
+    }) |case| {
+        const p, const most, const least = case;
+        const k = ofPrim(p, 8).?;
+        try t.expect(k.fits(most, false) and k.fits(least, true));
+        try t.expect(!k.fits(least + 1, true) and (most == all or !k.fits(most + 1, false)));
+    }
 }

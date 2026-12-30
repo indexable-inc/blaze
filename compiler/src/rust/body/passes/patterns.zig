@@ -34,7 +34,7 @@ pub const Domain = struct {
 };
 
 /// Zero to one stands for values that no pattern can list, as in `str`.
-pub const whole: Domain = .{ .span = .{ .lo = 0, .end = 1 } };
+const whole: Domain = .{ .span = .{ .lo = 0, .end = 1 } };
 
 /// `usize` and `isize` have one more cell at each open end: no bound a program writes is the last value.
 fn primitiveDomain(ts: ty.Types, t: ty.Ty) ?Domain {
@@ -240,7 +240,8 @@ pub const Matrix = struct {
             .bool => |l| @intFromBool(l),
             .char => |l| scalar(l),
             .byte => |l| l,
-            .int, .float, .str, .byte_str, .c_str => null,
+            .int => unreachable,
+            .float, .str, .byte_str, .c_str => null,
         };
     }
 
