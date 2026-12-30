@@ -21,6 +21,7 @@ const testing = std.testing;
 const devirt = @import("devirt.zig");
 const passes = @import("../passes.zig");
 const transfers = @import("transfers.zig");
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
 
 /// `operation` and `forward` name the only instruction that does something. Copies may stand around it.
 const Replacement = union(enum) { none, operation: u32, param: u8, forward: u32 };
@@ -594,16 +595,26 @@ const CallOrder = struct {
         return if (l == r) lhs < rhs else l > r;
     }
 
-    fn init(a: Allocator, funcs: []const ssa.Function, measured: usize, work: ?*const call_graph.Work) !CallOrder {
-        const roots = try a.alloc(u32, funcs.len);
-        const ids = try a.alloc(u32, funcs.len);
+    fn init(
+        a: Allocator,
+        funcs: []const ssa.Function,
+        measured: usize,
+        work: ?*const call_graph.Work,
+        restrict: ?[]const bool,
+    ) !CallOrder {
+        const roots_buf = try a.alloc(u32, funcs.len);
+        const ids_buf = try a.alloc(u32, funcs.len);
         const uses = try a.alloc(u32, funcs.len);
         @memset(uses, 0);
         var size: usize = 0;
-        for (roots, funcs, 0..) |*root, *f, i| {
-            root.* = @intCast(i);
+        var root_n: usize = 0;
+        for (funcs, 0..) |*f, i| {
             size += f.insts.len;
+            if (restrict) |r| if (i >= r.len or !r[i]) continue;
+            roots_buf[root_n] = @intCast(i);
+            root_n += 1;
         }
+        const roots = roots_buf[0..root_n];
         if (measured != 0) mem.sortUnstable(u32, roots, funcs, hotter);
 
         // Postorder without recursion. An address use also rules out sole use.
@@ -611,7 +622,7 @@ const CallOrder = struct {
         var n: usize = 0;
         if (work) |w| {
             const Frame = struct { id: u32, pos: usize = 0 };
-            const stack = try a.alloc(Frame, funcs.len);
+            const stack = try a.alloc(Frame, root_n);
             for (roots) |root| {
                 if (seen.get(root)) continue;
                 seen.set(root);
@@ -626,12 +637,13 @@ const CallOrder = struct {
                         const id: u32 = edge.target;
                         if (id >= funcs.len) continue;
                         uses[id] +|= 1;
+                        if (restrict) |r| if (id >= r.len or !r[id]) continue;
                         if (seen.get(id) or edge.kind == .fn_ptr) continue;
                         seen.set(id);
                         stack[depth] = .{ .id = id };
                         depth += 1;
                     } else {
-                        ids[n] = top.id;
+                        ids_buf[n] = top.id;
                         n += 1;
                         depth -= 1;
                     }
@@ -640,7 +652,7 @@ const CallOrder = struct {
         } else {
             const Edges = ssa.remap.Edges;
             const Frame = struct { id: u32, edges: Edges };
-            const stack = try a.alloc(Frame, funcs.len);
+            const stack = try a.alloc(Frame, root_n);
             for (roots) |root| {
                 if (seen.get(root)) continue;
                 seen.set(root);
@@ -653,24 +665,236 @@ const CallOrder = struct {
                         const id = f.insts.items(.aux)[site];
                         if (id >= funcs.len) continue;
                         uses[id] +|= 1;
+                        if (restrict) |r| if (id >= r.len or !r[id]) continue;
                         if (seen.get(id) or f.insts.items(.op)[site] != .call) continue;
                         seen.set(id);
                         stack[depth] = .{ .id = id, .edges = .{ .ops = funcs[id].insts.items(.op) } };
                         depth += 1;
                     } else {
-                        ids[n] = top.id;
+                        ids_buf[n] = top.id;
                         n += 1;
                         depth -= 1;
                     }
                 }
             }
         }
-        assert(n == funcs.len);
-        return .{ .ids = ids, .uses = uses, .size = size };
+        assert(n == root_n);
+        return .{ .ids = ids_buf[0..n], .uses = uses, .size = size };
     }
 
     fn at(order: CallOrder, rank: usize) usize {
         return order.ids[rank];
+    }
+};
+
+pub const InlineHook = struct {
+    const specialize_mod = @import("specialize.zig");
+
+    pub const CloneRecord = struct {
+        creator: u32,
+        key: specialize_mod.Key,
+    };
+
+    pub const RedirectRecord = struct {
+        caller: u32,
+        clone_idx: u8,
+    };
+
+    pub const EdgeDelta = struct {
+        round: u16,
+        caller: u32,
+        callee: u32,
+        old_cnt: u8,
+        new_cnt: u8,
+    };
+
+    const PrevEdge = struct {
+        callee: u32,
+        cnt: u8,
+    };
+
+    pub const RoundGrowth = struct {
+        round: u16,
+        fn_id: u32,
+        growth: u32,
+        tight: bool = false,
+    };
+
+    pub const budget_margin: u64 = 1024;
+    pub const max_sensitive_fns: usize = 1024;
+
+    mode: enum { record, replay },
+    round: u16 = 0,
+    a: Allocator,
+
+    // Shared budget telemetry (recorded on cold, checked on replay).
+    budget_refused: bool = false,
+    budget_tight: bool = false,
+    round0_budget: u64 = 0,
+    total_growth_spent: u64 = 0,
+    max_site_growth: u64 = 0,
+    first_sensitive_round: u16 = math.maxInt(u16),
+    tight_start_fn: u32 = ssa.NONE,
+    min_safe_headroom: u64 = math.maxInt(u64),
+    round_min_headroom: [16]u64 = @splat(math.maxInt(u64)),
+    min_safe_shortfall: u64 = math.maxInt(u64),
+    sensitive_overflow: bool = false,
+    round0_insts: []u32 = &.{},
+    clean_outside_r0_insts: u64 = 0,
+    replay_budget_m2: u64 = 0,
+    replay_sensitive_round: u16 = math.maxInt(u16),
+    replay_tight_start_fn: u32 = ssa.NONE,
+    replay_fsr_clean_growth: u64 = 0,
+    replay_fsr_applied: bool = false,
+    replay_fsr_underflow: bool = false,
+    replay_min_headroom_pre: u64 = math.maxInt(u64),
+    replay_round_min_headroom: [16]u64 = @splat(math.maxInt(u64)),
+    replay_refused_pre: bool = false,
+    replay_dirty_refused_tail: bool = false,
+    replay_dirty_spent_unsafe_tail: bool = false,
+    replay_dirty_spent_round: u16 = 0,
+    replay_dirty_spent_id: u32 = ssa.NONE,
+    replay_dirty_spent_growth: u32 = 0,
+    replay_dirty_refused_round: u16 = 0,
+    replay_dirty_refused_id: u32 = ssa.NONE,
+    replay_round_start_budget: u64 = 0,
+    replay_dirty_after_clean_spenders: []const bool = &.{},
+    replay_b1_dirty_tail_growth: []const u32 = &.{},
+    replay_dirty_before_tight: []const bool = &.{},
+    replay_dirty_before_tight_growth: u64 = 0,
+    replay_sensitive_mask: []const bool = &.{},
+    replay_nonsens_in_tail: bool = false,
+
+    // Record-mode outputs.
+    prev_edges: [][]const PrevEdge = &.{},
+    edge_deltas: ArrayListUnmanaged(EdgeDelta) = .empty,
+    round_growth: ArrayListUnmanaged(RoundGrowth) = .empty,
+    sensitive_fns: ArrayListUnmanaged(u32) = .empty,
+    ever_inlinable: []bool = &.{},
+    spec_candidate: []bool = &.{},
+    silent_changed: []bool = &.{},
+    init_silent: []bool = &.{},
+    clones: [specialize_mod.max_clones]CloneRecord = undefined,
+    clone_count: u8 = 0,
+    redirects: ArrayListUnmanaged(RedirectRecord) = .empty,
+
+    // Replay-mode inputs & outputs.
+    in_cone: ?[]const bool = null,
+    is_dirty: []const bool = &.{},
+    ext_uses: []const u8 = &.{},
+    b1_was_sole: []const bool = &.{},
+    outside_needs_cone: []const bool = &.{},
+    outside_r0_insts: []const u32 = &.{},
+    seeded_clones: []const specialize_mod.Key = &.{},
+    materialized_clones: [specialize_mod.max_clones]?ssa.Function = @splat(null),
+    replay_round_growth: ArrayListUnmanaged(u64) = .empty,
+    replay_dirty_round_growth: ArrayListUnmanaged(u64) = .empty,
+    replay_dirty_tail_spends: ArrayListUnmanaged(RoundGrowth) = .empty,
+    dirty_can_skip_spec: []const bool = &.{},
+    missing_cone_targets: ArrayListUnmanaged(u32) = .empty,
+    aborted: bool = false,
+    abort_reason: u8 = 0,
+    abort_id: u32 = ssa.NONE,
+    abort_target: u32 = ssa.NONE,
+
+    pub fn noteSensitive(self: *InlineHook, fn_id: u32) !void {
+        if (self.round < self.first_sensitive_round) {
+            self.first_sensitive_round = self.round;
+            self.tight_start_fn = fn_id;
+        }
+        for (self.sensitive_fns.items) |prev| if (prev == fn_id) return;
+        if (self.sensitive_fns.items.len >= max_sensitive_fns) {
+            self.sensitive_overflow = true;
+            return;
+        }
+        try self.sensitive_fns.append(self.a, fn_id);
+    }
+
+    pub fn recordRoundUses(
+        self: *InlineHook,
+        scratch: Allocator,
+        n_fns: usize,
+        work: *const call_graph.Work,
+    ) !void {
+        if (self.prev_edges.len < n_fns) {
+            const grown = try self.a.alloc([]const PrevEdge, n_fns);
+            @memcpy(grown[0..self.prev_edges.len], self.prev_edges);
+            @memset(grown[self.prev_edges.len..n_fns], &.{});
+            self.prev_edges = grown;
+        }
+        var cur: ArrayListUnmanaged(PrevEdge) = .empty;
+        for (0..n_fns) |caller| {
+            const raw = work.edges[caller].items;
+            const prev = self.prev_edges[caller];
+            if (raw.len == 0 and prev.len == 0) continue;
+            cur.clearRetainingCapacity();
+            if (raw.len != 0) {
+                try cur.ensureTotalCapacity(scratch, raw.len);
+                for (raw) |edge| {
+                    if (edge.target < n_fns) cur.appendAssumeCapacity(.{ .callee = edge.target, .cnt = 1 });
+                }
+                if (cur.items.len > 1) {
+                    mem.sortUnstable(PrevEdge, cur.items, {}, struct {
+                        fn less(_: void, x: PrevEdge, y: PrevEdge) bool {
+                            return x.callee < y.callee;
+                        }
+                    }.less);
+                    var w: usize = 1;
+                    for (cur.items[1..]) |item| {
+                        if (item.callee == cur.items[w - 1].callee) {
+                            if (cur.items[w - 1].cnt < 2) cur.items[w - 1].cnt = 2;
+                        } else {
+                            cur.items[w] = item;
+                            w += 1;
+                        }
+                    }
+                    cur.items.len = w;
+                }
+            }
+            var pi: usize = 0;
+            var ci: usize = 0;
+            var changed = false;
+            const c_id: u32 = @intCast(caller);
+            while (pi < prev.len or ci < cur.items.len) {
+                if (pi < prev.len and (ci == cur.items.len or prev[pi].callee < cur.items[ci].callee)) {
+                    try self.edge_deltas.append(self.a, .{
+                        .round = self.round,
+                        .caller = c_id,
+                        .callee = prev[pi].callee,
+                        .old_cnt = prev[pi].cnt,
+                        .new_cnt = 0,
+                    });
+                    changed = true;
+                    pi += 1;
+                } else if (ci < cur.items.len and (pi == prev.len or cur.items[ci].callee < prev[pi].callee)) {
+                    try self.edge_deltas.append(self.a, .{
+                        .round = self.round,
+                        .caller = c_id,
+                        .callee = cur.items[ci].callee,
+                        .old_cnt = 0,
+                        .new_cnt = cur.items[ci].cnt,
+                    });
+                    changed = true;
+                    ci += 1;
+                } else {
+                    if (prev[pi].cnt != cur.items[ci].cnt) {
+                        try self.edge_deltas.append(self.a, .{
+                            .round = self.round,
+                            .caller = c_id,
+                            .callee = prev[pi].callee,
+                            .old_cnt = prev[pi].cnt,
+                            .new_cnt = cur.items[ci].cnt,
+                        });
+                        changed = true;
+                    }
+                    pi += 1;
+                    ci += 1;
+                }
+            }
+            if (changed) {
+                self.prev_edges[caller] = if (cur.items.len == 0) &.{} else try self.a.dupe(PrevEdge, cur.items);
+            }
+        }
     }
 };
 
@@ -683,9 +907,23 @@ pub fn inlineActive(
     team: ?*pool.WorkPool,
     work: ?*call_graph.Work,
 ) !u32 {
+    return inlineActiveTracked(allocator, module, max_insts, modified, specialize, team, work, null);
+}
+
+pub fn inlineActiveTracked(
+    allocator: Allocator,
+    module: *Module,
+    max_insts: usize,
+    modified: ?[]bool,
+    specialize: bool,
+    team: ?*pool.WorkPool,
+    work: ?*call_graph.Work,
+    hook: ?*InlineHook,
+) !u32 {
     if (modified) |mask| @memset(mask, false);
     const n_fns = module.functions.items.len;
     if (n_fns == 0) return 0;
+    const restrict = if (hook) |h| h.in_cone else null;
 
     var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer scratch_arena.deinit();
@@ -697,6 +935,7 @@ pub fn inlineActive(
     const eligible = if (work) |w| w.leaves else try Bitset.init(scratch, n_fns);
     for (module.functions.items, 0..) |*f, fi| {
         if (specialize) measured += @intFromBool(f.profile_count != 0);
+        if (restrict) |r| if (fi >= r.len or !r[fi]) continue;
         if (work) |w| if (!w.active[fi]) continue;
         eligible.clear(fi);
         const limit = switch (f.attrs.inlining) {
@@ -715,6 +954,14 @@ pub fn inlineActive(
     // so worker count never changes devirtualization, speculation, or classification decisions.
     const metas = try scratch.alloc(devirt.FnMeta, n_fns);
     for (module.functions.items, metas) |*f, *dst| dst.* = .of(f);
+    if (hook) |h| {
+        if (h.mode == .replay and specialize and h.outside_r0_insts.len != 0) {
+            for (0..n_fns) |fi| {
+                if (restrict) |r| if (fi < r.len and r[fi]) continue;
+                if (fi < h.outside_r0_insts.len) metas[fi].inst_len = h.outside_r0_insts[fi];
+            }
+        }
+    }
     const pre_changed = try scratch.alloc(bool, n_fns);
     @memset(pre_changed, false);
     var silent: ?Bitset = null;
@@ -723,6 +970,7 @@ pub fn inlineActive(
         var pre_n: usize = 0;
         var any_unwind = false;
         for (0..n_fns) |i| {
+            if (restrict) |r| if (i >= r.len or !r[i]) continue;
             if (work) |w| if (!w.active[i]) continue;
             graphs[i] = .{ .refused = .never };
             if (eligible.get(i)) continue;
@@ -820,6 +1068,7 @@ pub fn inlineActive(
     } else {
         for (0..n_fns) |i| {
             const f = &module.functions.items[i];
+            if (restrict) |r| if (i >= r.len or !r[i]) continue;
             if (work) |w| if (!w.active[i]) continue;
             graphs[i] = .{ .refused = .never };
             if (eligible.get(i)) continue;
@@ -845,10 +1094,108 @@ pub fn inlineActive(
         }
     }
     if (work) |w| {
-        try w.syncEdges(module.functions.items, pre_changed);
+        try w.syncEdgesRestricted(module.functions.items, pre_changed, restrict);
     }
-    const order = try CallOrder.init(scratch, module.functions.items, measured, work);
+    const order = try CallOrder.init(scratch, module.functions.items, measured, work, restrict);
+    if (hook) |h| {
+        if (h.mode == .record and work != null) {
+            if (specialize) {
+                h.round0_insts = try h.a.alloc(u32, n_fns);
+                h.ever_inlinable = try h.a.alloc(bool, n_fns);
+                h.spec_candidate = try h.a.alloc(bool, n_fns);
+                h.silent_changed = try h.a.alloc(bool, n_fns);
+                h.init_silent = try h.a.alloc(bool, n_fns);
+                @memset(h.ever_inlinable, false);
+                @memset(h.silent_changed, false);
+                for (module.functions.items, 0..) |*f, fi| {
+                    h.round0_insts[fi] = @intCast(f.insts.len);
+                    h.spec_candidate[fi] = f.param_count != 0 and
+                        f.insts.len <= 128 and
+                        f.blocks.items.len >= 2 and
+                        f.blocks.items.len <= 16 and
+                        !f.attrs.cold;
+                    h.init_silent[fi] = silentBody(module, f);
+                }
+            }
+            const lim = @min(n_fns, h.ever_inlinable.len);
+            for (0..lim) |fi| {
+                if (eligible.get(fi) or graphs[fi].refused == null) h.ever_inlinable[fi] = true;
+                if (!h.silent_changed[fi] and silentBody(module, &module.functions.items[fi]) != h.init_silent[fi]) {
+                    h.silent_changed[fi] = true;
+                }
+            }
+            try h.recordRoundUses(scratch, n_fns, work.?);
+        } else if (h.mode == .replay and h.ext_uses.len != 0) {
+            // Before mutating any function, check if any post-`each`/post-`devirt` direct `.call` in `Cone(Dirty)`
+            // targets a `Clean_outside` function with `outside_needs_cone`. Collect ALL such targets at once
+            // so `tryReplay` can widen `Cone(Dirty)` cleanly in a single retry.
+            if (restrict) |r| {
+                if (h.outside_needs_cone.len != 0) {
+                    var found_missing = false;
+                    for (order.ids) |cid| {
+                        const f = &module.functions.items[cid];
+                        var e_iter = ssa.remap.Edges{ .ops = f.insts.items(.op) };
+                        while (e_iter.next(false)) |site| {
+                            const tgt = f.insts.items(.aux)[site];
+                            if (tgt < n_fns and
+                                (tgt >= r.len or !r[tgt]) and
+                                tgt < h.outside_needs_cone.len and
+                                h.outside_needs_cone[tgt])
+                            {
+                                var dup = false;
+                                for (h.missing_cone_targets.items) |prev| {
+                                    if (prev == tgt) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) try h.missing_cone_targets.append(h.a, tgt);
+                                if (!found_missing) {
+                                    found_missing = true;
+                                    h.abort_id = cid;
+                                    h.abort_target = tgt;
+                                }
+                            }
+                        }
+                    }
+                    if (found_missing) {
+                        h.aborted = true;
+                        h.abort_reason = 2;
+                        return 0;
+                    }
+                }
+            }
+            for (order.ids) |id| {
+                if (id < h.ext_uses.len) @constCast(order.uses)[id] +|= h.ext_uses[id];
+            }
+            // Verify no `Clean_outside` sole caller's `uses == 1` status flipped because of `Cone(Dirty)` in this
+            // round.
+            for (0..@min(n_fns, @min(h.ext_uses.len, h.b1_was_sole.len))) |id| {
+                if (h.ext_uses[id] == 1 and (order.uses[id] == 1) != h.b1_was_sole[id]) {
+                    h.aborted = true;
+                    h.abort_reason = 1;
+                    h.abort_id = @intCast(id);
+                    h.abort_target = order.uses[id];
+                    return 0;
+                }
+            }
+        }
+    }
     var budget = @max(4 * 4096, order.size * choices.limits.program / 100);
+    if (hook) |h| {
+        if (h.mode == .record and specialize) {
+            h.round0_budget = budget;
+        } else if (h.mode == .replay and specialize) {
+            var exact_size: u64 = h.clean_outside_r0_insts;
+            for (module.functions.items, 0..) |*f, fi| {
+                if (h.in_cone) |cone| {
+                    if (fi < cone.len and cone[fi]) exact_size += f.insts.len;
+                }
+            }
+            budget = @max(4 * 4096, @as(usize, @intCast(exact_size)) * choices.limits.program / 100);
+            h.replay_budget_m2 = budget;
+        }
+    }
     if (work) |w| budget = w.program_remaining orelse budget;
     if (last_use.len != 0) {
         if (work) |w| {
@@ -870,7 +1217,7 @@ pub fn inlineActive(
     }
     if (work != null) try call_graph.stopCycles(scratch, graphs);
     const recursive = if (work) |w|
-        try call_graph.findRecursiveEdges(scratch, w.edges, n_fns)
+        try call_graph.findRecursiveEdgesRestricted(scratch, w.edges, n_fns, restrict)
     else
         try call_graph.findRecursive(scratch, module.functions.items);
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
@@ -883,7 +1230,15 @@ pub fn inlineActive(
     @memset(sites, .{});
     var n: usize = 0;
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
-    for (0..n_fns) |rank| {
+    if (specialize) {
+        if (hook) |h| {
+            if (h.mode == .replay) {
+                for (h.seeded_clones, 0..) |k, j| variants.keys[j] = k;
+                variants.count = h.seeded_clones.len;
+            }
+        }
+    }
+    for (0..order.ids.len) |rank| {
         const id = order.at(rank);
         if (work) |w| if (!w.active[id]) continue;
         if (eligible.get(id)) continue;
@@ -898,6 +1253,26 @@ pub fn inlineActive(
         const insts = module.functions.items[id].insts;
         var stable = true;
         var added: usize = 0;
+        var caller_growth: u32 = 0;
+        var caller_was_tight = false;
+        if (hook) |h| {
+            if (h.mode == .record) {
+                caller_was_tight = h.budget_tight;
+            } else if (h.mode == .replay and
+                !h.replay_fsr_applied and
+                h.round == h.replay_sensitive_round and
+                id == h.replay_tight_start_fn)
+            {
+                h.replay_fsr_applied = true;
+                if (h.replay_fsr_clean_growth > budget) {
+                    h.replay_fsr_underflow = true;
+                    budget = 0;
+                } else {
+                    budget -= @intCast(h.replay_fsr_clean_growth);
+                }
+                if (work) |w| w.program_remaining = budget;
+            }
+        }
         var available: usize = choices.limits.caller;
         var tiny_available: usize = @min(tiny_caller_budget, choices.limits.caller);
         const total_remaining: usize = if (work) |w| w.remaining[id] else available + tiny_available;
@@ -920,6 +1295,18 @@ pub fn inlineActive(
         }
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
+            if (hook) |h| {
+                if (h.mode == .replay and restrict != null and target < n_fns) {
+                    const target_in_cone = target < restrict.?.len and restrict.?[target];
+                    if (!target_in_cone and target < h.outside_needs_cone.len and h.outside_needs_cone[target]) {
+                        h.aborted = true;
+                        h.abort_reason = 2;
+                        h.abort_id = @intCast(id);
+                        h.abort_target = target;
+                        return 0;
+                    }
+                }
+            }
             if (refusal(id, module.functions.items, i, eligible, graphs)) |why| {
                 if (choices.left) |left| {
                     if (target < n_fns) {
@@ -977,8 +1364,65 @@ pub fn inlineActive(
                     }
                 }
                 if (specialize and id != target and target < n_fns) {
+                    if (hook) |h| {
+                        if (h.mode == .replay) {
+                            const is_dirty_caller = id < h.is_dirty.len and h.is_dirty[id];
+                            const slots_already_full = id < h.dirty_can_skip_spec.len and h.dirty_can_skip_spec[id];
+                            if (is_dirty_caller and !slots_already_full) {
+                                if (@import("specialize.zig").Variants.qualifies(module, id, i, target)) {
+                                    h.aborted = true;
+                                    h.abort_reason = 3;
+                                    h.abort_id = @intCast(id);
+                                    h.abort_target = target;
+                                    return 0;
+                                }
+                            } else {
+                                switch (variants.redirectSeeded(module, id, i, target)) {
+                                    .none => {},
+                                    .would_create => {
+                                        h.aborted = true;
+                                        h.abort_reason = 4;
+                                        h.abort_id = @intCast(id);
+                                        h.abort_target = target;
+                                        return 0;
+                                    },
+                                    .matched => {
+                                        const clone_slot = insts.items(.aux)[i] - @as(u32, @intCast(variants.first));
+                                        if (h.materialized_clones[clone_slot] == null) {
+                                            h.materialized_clones[clone_slot] =
+                                                try @import("specialize.zig").Variants.instantiate(
+                                                    allocator,
+                                                    &module.functions.items[target],
+                                                    &variants.keys[clone_slot],
+                                                );
+                                        }
+                                        if (modified) |mask| mask[id] = true;
+                                        if (work) |w| w.edges_ready[id] = false;
+                                    },
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    const prev_clones = variants.count;
                     try variants.redirect(allocator, module, id, i, target);
                     if (insts.items(.aux)[i] != target) {
+                        if (hook) |h| {
+                            if (h.mode == .record) {
+                                if (variants.count > prev_clones) {
+                                    h.clones[prev_clones] = .{
+                                        .creator = @intCast(id),
+                                        .key = variants.keys[prev_clones],
+                                    };
+                                    h.clone_count = @intCast(variants.count);
+                                }
+                                const clone_idx: u8 = @intCast(insts.items(.aux)[i] - @as(
+                                    u32,
+                                    @intCast(variants.first),
+                                ));
+                                try h.redirects.append(h.a, .{ .caller = @intCast(id), .clone_idx = clone_idx });
+                            }
+                        }
                         if (modified) |mask| mask[id] = true;
                         if (work) |w| w.edges_ready[id] = false;
                     }
@@ -1020,9 +1464,80 @@ pub fn inlineActive(
                 .caller_recursive = caller_recursive,
                 .return_exit = caller_recursive and isReturnExit(&module.functions.items[id], i),
             };
+            if (hook) |h| {
+                if (h.mode == .replay and
+                    id < h.is_dirty.len and !h.is_dirty[id] and
+                    target < h.b1_was_sole.len and
+                    (call.uses == 1) != h.b1_was_sole[target])
+                {
+                    h.aborted = true;
+                    h.abort_reason = 5;
+                    h.abort_id = @intCast(id);
+                    h.abort_target = target;
+                    return 0;
+                }
+            }
             var decision = why_inlined(call);
             if (choices.call(id, target)) |yes| {
                 decision.refused = if (!yes) .never else if (decision.refused == .budget) .budget else null;
+            }
+            if (hook) |h| {
+                h.max_site_growth = @max(h.max_site_growth, decision.growth);
+                if (h.mode == .record) {
+                    if (decision.refused == null and decision.growth != 0) {
+                        const headroom: u64 = call.program - decision.growth;
+                        if (h.budget_tight or headroom < InlineHook.budget_margin) {
+                            h.budget_tight = true;
+                            caller_was_tight = true;
+                            try h.noteSensitive(@intCast(id));
+                        } else {
+                            if (headroom < h.min_safe_headroom) h.min_safe_headroom = headroom;
+                            const r_slot: usize = @min(h.round, h.round_min_headroom.len - 1);
+                            if (headroom < h.round_min_headroom[r_slot]) h.round_min_headroom[r_slot] = headroom;
+                        }
+                    } else if (decision.refused == .budget and decision.growth > call.program) {
+                        h.budget_refused = true;
+                        const shortfall: u64 = decision.growth - call.program;
+                        if (h.budget_tight or shortfall < InlineHook.budget_margin) {
+                            h.budget_tight = true;
+                            caller_was_tight = true;
+                            try h.noteSensitive(@intCast(id));
+                        } else if (shortfall < h.min_safe_shortfall) {
+                            h.min_safe_shortfall = shortfall;
+                        }
+                    }
+                } else {
+                    const is_sens_caller = id < h.replay_sensitive_mask.len and h.replay_sensitive_mask[id];
+                    const budget_touching = decision.growth != 0 and
+                        (decision.refused == null or (decision.refused == .budget and decision.growth > call.program));
+                    if (budget_touching and h.round >= h.replay_sensitive_round and !is_sens_caller) {
+                        h.replay_nonsens_in_tail = true;
+                    }
+                    if (decision.refused == .budget and decision.growth > call.program) {
+                        h.budget_refused = true;
+                        if (h.round < h.replay_sensitive_round) {
+                            h.replay_refused_pre = true;
+                        } else if (id < h.is_dirty.len and h.is_dirty[id] and h.replay_round_start_budget != 0) {
+                            const safe_after = id < h.replay_dirty_after_clean_spenders.len and
+                                h.replay_dirty_after_clean_spenders[id];
+                            if (!safe_after) {
+                                h.replay_dirty_refused_tail = true;
+                                h.replay_dirty_refused_round = h.round;
+                                h.replay_dirty_refused_id = @intCast(id);
+                            }
+                        }
+                    } else if (decision.refused == null and
+                        decision.growth != 0 and
+                        h.round < h.replay_sensitive_round)
+                    {
+                        const headroom: u64 = call.program - decision.growth;
+                        if (headroom < h.replay_min_headroom_pre) h.replay_min_headroom_pre = headroom;
+                        const r_slot: usize = @min(h.round, h.replay_round_min_headroom.len - 1);
+                        if (headroom < h.replay_round_min_headroom[r_slot]) {
+                            h.replay_round_min_headroom[r_slot] = headroom;
+                        }
+                    }
+                }
             }
             if (call.callee.attrs.inlining == .always) {
                 if (Trace.get(module, target)) |t| countOrder(t, call, null, decision.refused == null);
@@ -1056,9 +1571,60 @@ pub fn inlineActive(
                 tiny_available -= charge;
             }
             budget -= decision.growth;
+            caller_growth +|= @intCast(@min(decision.growth, math.maxInt(u32)));
+            if (hook) |h| h.total_growth_spent += decision.growth;
             added += raw;
             assert(insts.len + added <= tiny_caller_limit);
             try selected.append(scratch, @intCast(i));
+        }
+        if (caller_growth != 0) {
+            if (hook) |h| {
+                if (h.mode == .record) {
+                    try h.round_growth.append(h.a, .{
+                        .round = h.round,
+                        .fn_id = @intCast(id),
+                        .growth = caller_growth,
+                        .tight = caller_was_tight,
+                    });
+                } else {
+                    const r_idx: usize = h.round;
+                    if (h.replay_round_growth.items.len <= r_idx) {
+                        const old_len = h.replay_round_growth.items.len;
+                        try h.replay_round_growth.resize(h.a, r_idx + 1);
+                        @memset(h.replay_round_growth.items[old_len..], 0);
+                        try h.replay_dirty_round_growth.resize(h.a, r_idx + 1);
+                        @memset(h.replay_dirty_round_growth.items[old_len..], 0);
+                    }
+                    h.replay_round_growth.items[r_idx] += caller_growth;
+                    if (id < h.is_dirty.len and h.is_dirty[id]) {
+                        h.replay_dirty_round_growth.items[r_idx] += caller_growth;
+                        if (h.round >= h.replay_sensitive_round) {
+                            try h.replay_dirty_tail_spends.append(h.a, .{
+                                .round = h.round,
+                                .fn_id = @intCast(id),
+                                .growth = caller_growth,
+                            });
+                        }
+                        if (h.round >= h.replay_sensitive_round and h.replay_round_start_budget != 0) {
+                            const safe_after = id < h.replay_dirty_after_clean_spenders.len and
+                                h.replay_dirty_after_clean_spenders[id];
+                            const safe_before_tight = h.round == h.replay_sensitive_round and
+                                id < h.replay_dirty_before_tight.len and
+                                h.replay_dirty_before_tight[id];
+                            const exact_same_root = id < h.replay_b1_dirty_tail_growth.len and
+                                h.replay_b1_dirty_tail_growth[id] == caller_growth;
+                            if (safe_before_tight) {
+                                h.replay_dirty_before_tight_growth += caller_growth;
+                            } else if (!safe_after and !exact_same_root) {
+                                h.replay_dirty_spent_unsafe_tail = true;
+                                h.replay_dirty_spent_round = h.round;
+                                h.replay_dirty_spent_id = @intCast(id);
+                                h.replay_dirty_spent_growth = caller_growth;
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];

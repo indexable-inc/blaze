@@ -177,7 +177,7 @@ pub const Store = struct {
         return openPackWithTeam(a, io, home, options, target, cpu, m, stage, null);
     }
 
-    pub fn openPackWithTeam(
+    pub fn initMeta(
         a: A,
         io: Io,
         home: S,
@@ -186,8 +186,7 @@ pub const Store = struct {
         cpu: cpu_features.CpuFeatures,
         m: *const ssa.Module,
         stage: Stage,
-        team: ?*work_pool.WorkPool,
-    ) !Store {
+    ) A.Error!Store {
         const domain = namespace(options, target, cpu, m.personality != null, stage);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = switch (stage) {
@@ -202,20 +201,92 @@ pub const Store = struct {
                 @tagName(options.goal),
             }),
         };
-        var s: Store = .{
+        const keys: []?Key = if (stage == .native) try a.alloc(?Key, m.functions.items.len) else &.{};
+        if (keys.len != 0) @memset(keys, null);
+        return .{
             .a = a,
             .io = io,
             .options = options,
             .domain = domain,
             .paths = .{ path, try mem.concat(a, u8, &.{ path, ".changes" }) },
-            .keys = if (stage == .native) try a.alloc(?Key, m.functions.items.len) else &.{},
+            .keys = keys,
         };
-        @memset(s.keys, null);
+    }
+
+    pub fn loadPack(s: *Store, team: ?*work_pool.WorkPool) !void {
         for (s.paths, 0..) |file, i| {
             const loaded = try s.readPath(file, i == 0, team, false);
             if (i == 1 and loaded) s.had_changes = true;
         }
+    }
+
+    pub fn openPackWithTeam(
+        a: A,
+        io: Io,
+        home: S,
+        options: Options,
+        target: S,
+        cpu: cpu_features.CpuFeatures,
+        m: *const ssa.Module,
+        stage: Stage,
+        team: ?*work_pool.WorkPool,
+    ) !Store {
+        var s = try initMeta(a, io, home, options, target, cpu, m, stage);
+        try s.loadPack(team);
         return s;
+    }
+
+    fn sidecarDomain(s: *const Store, suffix: S) Key {
+        var h = Hash.init(.{});
+        h.update("blaze.sidecar.v1");
+        h.update(&s.domain);
+        add(&h, suffix);
+        return finish(&h);
+    }
+
+    /// Reads and checksum-verifies a sidecar snapshot file (`{paths[0]}.{suffix}`).
+    /// Returns `null` if the file is absent or corrupt.
+    pub fn readSidecar(s: *const Store, a: A, suffix: S, team: ?*work_pool.WorkPool) !?S {
+        if (s.paths[0].len == 0) return null;
+        const path = try mem.concat(a, u8, &.{ s.paths[0], ".", suffix });
+        const raw: S = if (builtin.is_test and s.options.files != null) blk: {
+            const files = s.options.files.?;
+            try files.mu.lock(s.io);
+            defer files.mu.unlock(s.io);
+            const data = files.contents.get(path) orelse return null;
+            break :blk try a.dupe(u8, data);
+        } else try publication.read(s.io, Io.Dir.cwd(), path, a, .@"1") orelse return null;
+        if (raw.len < 32) return null;
+        const expected = sumWithDomain(s.sidecarDomain(suffix), raw[32..], team);
+        if (!mem.eql(u8, raw[0..32], &expected)) return null;
+        return raw[32..];
+    }
+
+    /// Atomically publishes a checksummed sidecar snapshot (`{paths[0]}.{suffix}`) under the slot lock.
+    pub fn writeSidecar(s: *const Store, a: A, suffix: S, payload: S, team: ?*work_pool.WorkPool) A.Error!bool {
+        if (s.paths[0].len == 0) return false;
+        var guard = try s.lockPublish(a) orelse return false;
+        defer guard.unlock();
+        const path = try mem.concat(a, u8, &.{ s.paths[0], ".", suffix });
+        const checksum = sumWithDomain(s.sidecarDomain(suffix), payload, team);
+        if (builtin.is_test) {
+            if (s.options.files) |files| {
+                if (files.fail_next_write) {
+                    files.fail_next_write = false;
+                    return false;
+                }
+                try files.write(path, checksum, payload);
+                return true;
+            }
+        }
+        publication.write(s.io, Io.Dir.cwd(), path, &.{ &checksum, payload }, .{
+            .kind = .private,
+            .make_path = true,
+        }) catch |err| {
+            debug.print("could not keep optimizer snapshot for the next build ({t})\n", .{err});
+            return false;
+        };
+        return true;
     }
 
     fn lockPublish(s: *const Store, a: A) A.Error!?PublishLock {
@@ -298,8 +369,12 @@ pub const Store = struct {
     }
 
     pub fn sum(s: *const Store, bytes: S, team: ?*work_pool.WorkPool) Key {
+        return sumWithDomain(s.domain, bytes, team);
+    }
+
+    pub fn sumWithDomain(domain: Key, bytes: S, team: ?*work_pool.WorkPool) Key {
         var h = Hash.init(.{});
-        h.update(&s.domain);
+        h.update(&domain);
         add(&h, bytes.len);
         if (bytes.len <= chunk_bytes) {
             h.update(bytes);
@@ -1002,4 +1077,33 @@ test "native pack serializes concurrent on-disk writers across changes and compa
             try t.expect(check.lookup(idx, key) != null);
         }
     }
+}
+
+test "pack sidecar roundtrips, isolates domains, and rejects corrupted bytes" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files: Files = .{ .a = a };
+    const m: ssa.Module = .{};
+    const opts: Options = .{ .name = "sidecar-test", .goal = .speed, .files = &files };
+    const s = try Store.initMeta(a, t.io, "/mem", opts, "x86_64_linux", .{}, &m, .opt);
+    try t.expect((try s.readSidecar(a, "xround", null)) == null);
+
+    const payload = "cross-round-snapshot-payload-v1";
+    try t.expect(try s.writeSidecar(a, "xround", payload, null));
+    const got = (try s.readSidecar(a, "xround", null)) orelse return error.TestUnexpectedResult;
+    try t.expectEqualSlices(u8, payload, got);
+
+    // Different CPU/domain must reject the stored checksum.
+    const other = try Store.initMeta(a, t.io, "/mem", opts, "x86_64_linux", .{ .avx2 = true }, &m, .opt);
+    try t.expect((try other.readSidecar(a, "xround", null)) == null);
+
+    // Bit flip in stored sidecar bytes must be rejected cleanly.
+    const path = try mem.concat(a, u8, &.{ s.paths[0], ".xround" });
+    const stored = files.contents.getPtr(path).?;
+    const flipped = try a.dupe(u8, stored.*);
+    flipped[flipped.len - 1] ^= 0xff;
+    stored.* = flipped;
+    try t.expect((try s.readSidecar(a, "xround", null)) == null);
 }
