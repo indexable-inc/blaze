@@ -519,6 +519,16 @@ pub const Crate = struct {
         }
     }
 
+    /// Hashes the errors of its expansion.
+    pub fn hashFaults(c: *const Crate, h: anytype) void {
+        const file_hash = @import("../../store/file_hash.zig");
+        file_hash.number(h, c.faults().len);
+        for (c.faults()) |f| {
+            file_hash.number(h, @backingInt(f.code));
+            file_hash.add(h, f.text);
+        }
+    }
+
     pub fn view(c: *const Crate, b: ids.Buffer) tt.View {
         return .{
             .tokens = c.buffers.items[@backingInt(b)].tokens,

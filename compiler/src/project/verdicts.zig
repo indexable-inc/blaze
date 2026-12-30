@@ -366,12 +366,7 @@ fn keysBelow(
             h.update(&asked_keys[i]);
             c.options.hash(&h);
             h.update(&.{ @intFromBool(c.quotes), @intFromBool(c.procedural) });
-            const faults = c.faults();
-            number(&h, faults.len);
-            for (faults) |f| {
-                number(&h, @backingInt(f.code));
-                add(&h, f.text);
-            }
+            c.hashFaults(&h);
             h.update(key);
         }
         // `plan.asked` has the order and the names of the dependencies, but not what is in their files.

@@ -415,10 +415,7 @@ pub const Reuse = struct {
                 number(&h, if (other) |x| @backingInt(x.options.id) else math.maxInt(u32));
             }
             // What a wrong name hides can be missing anywhere.
-            for (c.faults()) |f| {
-                number(&h, @backingInt(f.code));
-                add(&h, f.text);
-            }
+            c.hashFaults(&h);
             // Its attributes switch features on, everywhere in the crate.
             if (c.rootModule()) |root| {
                 h.update(mem.asBytes(&r.facts.digests[
