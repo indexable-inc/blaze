@@ -13,7 +13,6 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
-const debug = std.debug;
 
 pub const Line = struct {
     fault: *const check.Fault,
@@ -1523,7 +1522,7 @@ test "project one overlap names both impls across crates" {
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer debug.print("{s}", .{out.written()});
+    errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(1, rows.items.items.len);
     const row = rows.items.items[0];
     try t.expectEqualStrings("E0119", row.code);
@@ -1533,25 +1532,48 @@ test "project one overlap names both impls across crates" {
     try t.expect(mem.find(u8, out.written(), row.message) != null);
 }
 
-test "project a wrong field of a literal is reported at the field" {
+/// The rows of a crate whose root is `source`. `read` gives its other files.
+fn expectRows(
+    read: fn (A, S) anyerror!S,
+    source: S,
+    expected: []const struct { file: S = "lib.rs", line: usize, code: S, says: []const S = &.{} },
+) !void {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const fixture = struct {
-        fn read(_: A, _: S) !S {
-            return error.FileNotFound;
-        }
-    };
     var front: @import("../rust/session.zig").Session = try .init(a, &.{});
     const app = try front.add(.{
         .symbols = front.symbols,
         .id = @fromBackingInt(0),
         .name = "app",
         .file = "src/lib.rs",
-        .read = fixture.read,
+        .read = read,
         .edition = .rust2021,
-        .source =
+        .source = source,
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, report.status());
+    try t.expectEqual(expected.len, rows.items.items.len);
+    for (expected, rows.items.items) |want, row| {
+        try t.expectEqualStrings(want.code, row.code);
+        try t.expect(mem.endsWith(u8, row.file, want.file));
+        try t.expectEqual(want.line, row.line);
+        for (want.says) |words| try t.expect(mem.find(u8, row.message, words) != null);
+    }
+}
+
+fn noOther(_: A, _: S) !S {
+    return error.FileNotFound;
+}
+
+test "project a wrong field of a literal is reported at the field" {
+    try expectRows(noOther,
         \\#![feature(no_core, lang_items)]
         \\#![no_core]
         \\#[lang = "sized"] pub trait Sized {}
@@ -1571,93 +1593,51 @@ test "project a wrong field of a literal is reported at the field" {
         \\        x,
         \\    }
         \\}
-        ,
-    });
-    var db = try front.queries(1);
-    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
-    var rows: Rows = .{ .a = a };
-    var out = Io.Writer.Allocating.init(a);
-    try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer debug.print("{s}", .{out.written()});
-    try t.expectEqual(2, rows.items.items.len);
-    for (rows.items.items, [_]usize{ 8, 17 }, [_]S{ "E0560", "E0062" }) |row, line, code| {
-        try t.expectEqualStrings(code, row.code);
-        try t.expectEqual(line, row.line);
-    }
+    , &.{ .{ .line = 8, .code = "E0560" }, .{ .line = 17, .code = "E0062" } });
 }
 
-test "project a bound on an associated type of an object is an error that says what to write" {
-    const t = testing;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const fixture = struct {
-        fn read(_: A, _: S) !S {
-            return error.FileNotFound;
-        }
-    };
-    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
-    const app = try front.add(.{
-        .symbols = front.symbols,
-        .id = @fromBackingInt(0),
-        .name = "app",
-        .file = "src/lib.rs",
-        .read = fixture.read,
-        .edition = .rust2021,
-        .source = "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\n" ++
-            "pub trait I { type X; }\npub fn f(_: &dyn I<X: 'static>) {}\n",
+test "project a bound where none can stand is reported at the bound" {
+    const value = "a trait object gives an associated type a value: `X = T`, not a bound";
+    try expectRows(noOther,
+        \\#![feature(no_core, lang_items)]
+        \\#![no_core]
+        \\#[lang = "sized"] pub trait Sized {}
+        \\pub trait I { type X; }
+        \\pub trait L<'a> {}
+        \\pub fn object(
+        \\    _: &dyn I<X = u8>,
+        \\    _: &dyn I<
+        \\        X: 'static>,
+        \\) {}
+        \\pub fn binder<T>() where
+        \\    for<'a> T: L<'a> +
+        \\        for<'b> L<'b> {}
+        \\macro_rules! shown { () => { &'static dyn I<X: 'static> } }
+        \\
+        \\pub type Shown = shown!();
+    , &.{
+        .{ .line = 9, .code = "E0191", .says = &.{value} },
+        .{ .line = 13, .code = "E0316" },
+        .{ .line = 16, .code = "E0191", .says = &.{value} },
     });
-    var db = try front.queries(1);
-    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
-    try t.expectEqual(1, report.status());
-    var rows: Rows = .{ .a = a };
-    var out = Io.Writer.Allocating.init(a);
-    try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer debug.print("{s}", .{out.written()});
-    try t.expectEqual(1, rows.items.items.len);
-    try t.expectEqualStrings("E0191", rows.items.items[0].code);
-    try t.expectEqualStrings(
-        "a trait object gives an associated type a value: `X = T`, not a bound",
-        rows.items.items[0].message,
-    );
 }
 
 test "project a second definition is reported at its own place, and names the first" {
-    const t = testing;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const fixture = struct {
+    const inner = struct {
         fn read(_: A, path: S) !S {
             if (!mem.endsWith(u8, path, "inner.rs")) return error.FileNotFound;
             return "pub fn twice() {}\n\npub struct Other;\n\npub fn twice() {}\npub struct Other();\n";
         }
     };
-    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
-    const app = try front.add(.{
-        .symbols = front.symbols,
-        .id = @fromBackingInt(0),
-        .name = "app",
-        .file = "src/lib.rs",
-        .read = fixture.read,
-        .edition = .rust2021,
-        .source = "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\nmod inner;\n",
-    });
-    var db = try front.queries(1);
-    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
-    var rows: Rows = .{ .a = a };
-    var out = Io.Writer.Allocating.init(a);
-    try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer debug.print("{s}", .{out.written()});
     // `Other` is a type and a constructor both times: one line for each place.
-    try t.expectEqual(2, rows.items.items.len);
-    for (rows.items.items, [_]usize{ 5, 6 }, [_]S{ "inner.rs:1", "inner.rs:3" }) |row, line, first| {
-        try t.expectEqualStrings("E0428", row.code);
-        try t.expect(mem.endsWith(u8, row.file, "inner.rs"));
-        try t.expectEqual(line, row.line);
-        try t.expect(mem.find(u8, row.message, "first defined at") != null);
-        try t.expect(mem.find(u8, row.message, first) != null);
-    }
+    try expectRows(
+        inner.read,
+        "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\nmod inner;\n",
+        &.{
+            .{ .file = "inner.rs", .line = 5, .code = "E0428", .says = &.{ "first defined at", "inner.rs:1" } },
+            .{ .file = "inner.rs", .line = 6, .code = "E0428", .says = &.{ "first defined at", "inner.rs:3" } },
+        },
+    );
 }
 
 test "project rows share the report's deduplication and code selection" {

@@ -731,6 +731,12 @@ pub const Tree = struct {
         return self.lists.items[l.start..][0..l.len];
     }
 
+    /// The arguments of the last segment of `path`, or none.
+    pub fn lastArgs(self: *const Tree, path: Index) Index {
+        const segments = self.list(self.as(.path, path).segments);
+        return if (segments.len == 0) .none else self.as(.segment, segments[segments.len - 1]).args;
+    }
+
     pub fn get(self: *const Tree, n: Index) Node {
         switch (self.tag(n)) {
             inline else => |t| return @unionInit(Node, @tagName(t), self.as(t, n)),

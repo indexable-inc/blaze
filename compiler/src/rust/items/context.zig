@@ -95,7 +95,7 @@ pub const Context = struct {
         if (names.len != 0) {
             const t = &q.source(d).tree;
             for (t.list(bounds)) |n| {
-                if (t.tag(n) == .bound_trait and t.as(.bound_trait, n).binder.len != 0) return q.fail(d, "E0316");
+                if (t.tag(n) == .bound_trait and t.as(.bound_trait, n).binder.len != 0) return q.failAt(d, n, "E0316");
             }
         }
         return .{ .regions = names.len, .binder = .of(q, d, names), .named = true };

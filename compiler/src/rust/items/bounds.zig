@@ -715,13 +715,11 @@ fn unbound(q: anytype, t: Term, regions: u32) !Term {
 /// Refuses a bound on an associated type in the arguments of `path`, the trait of an object.
 fn onlyValues(q: anytype, d: Def, path: tree.Index) Error!void {
     const t = &q.source(d).tree;
-    const segments = t.list(t.as(.path, path).segments);
-    if (segments.len == 0) return;
-    const args = t.as(.segment, segments[segments.len - 1]).args;
+    const args = t.lastArgs(path);
     if (args == .none or t.tag(args) != .angle_args) return;
     for (t.list(t.as(.angle_args, args).args)) |n| {
         if (t.tag(n) == .assoc_bound)
-            return q.fail(d, "E0191 a trait object gives an associated type a value: `X = T`, not a bound");
+            return q.failAt(d, n, "E0191 a trait object gives an associated type a value: `X = T`, not a bound");
     }
 }
 
