@@ -1068,16 +1068,18 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
     const out_file = try fs.path.joinZ(a, &.{ root, "out.txt" });
     const Ctx = struct { out: Z, want: S };
     const ctx: Ctx = .{ .out = out_file, .want = expected };
+    // Each run waits for its whole limit and keeps nothing for others.
+    const limits: Limits = .{
+        .cpu = 5,
+        .file = 1 << 20,
+        .wall = 5 * std.time.ns_per_s,
+        .all = 10 * std.time.ns_per_s,
+        .memory = 256 << 20,
+        .awaited_bytes = 256 << 20,
+        .spare_bytes = 0,
+    };
     const status = try run(a, .{
-        .limits = .{
-            .cpu = 5,
-            .file = 1 << 20,
-            .wall = 5 * std.time.ns_per_s,
-            .all = 10 * std.time.ns_per_s,
-            .memory = 256 << 20,
-            .awaited_bytes = 256 << 20,
-            .spare_bytes = 0,
-        },
+        .limits = limits,
         .grants = &.{
             .{ .path = root, .rights = rules.Rights.own, .required = true },
             .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
@@ -1115,15 +1117,7 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
     const symlink_path = try fs.path.joinZ(a, &.{ root, "cache", "link" });
     try tmp.dir.symLink(t.io, try fs.path.join(a, &.{ root, "target.txt" }), "cache/link", .{});
     const refused = try run(a, .{
-        .limits = .{
-            .cpu = 5,
-            .file = 1 << 20,
-            .wall = 5 * std.time.ns_per_s,
-            .all = 10 * std.time.ns_per_s,
-            .memory = 256 << 20,
-            .awaited_bytes = 256 << 20,
-            .spare_bytes = 0,
-        },
+        .limits = limits,
         .grants = &.{
             .{ .path = root, .rights = rules.Rights.own, .required = true },
             .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
