@@ -505,6 +505,7 @@ test "rust.reuse a crate is judged again when only the spaces that a constant qu
             \\const fn size(text: &'static str) -> usize { let x: (*const u8, usize) = unsafe { transmute(text) }; x.1 }
             \\const fn len<F: Copy>(_: F) -> usize { size(blaze_source_of::<F>()) }
             \\const fn len_of<F: Copy>(_: F) -> usize { size(blaze_function_digest::<F>()) }
+            \\macro_rules! same { ($e:expr) => { $e } }
             \\
         ;
 
@@ -516,6 +517,9 @@ test "rust.reuse a crate is judged again when only the spaces that a constant qu
         .{ "pub const N: [u8; 3] = [0; len(|| 1+2)];", 0, false },
         .{ "pub const N: [u8; 3] = [0; len(|| 1+2)];", 0, true },
         .{ "pub const N: [u8; 3] = [0; len(|| 1 + 2)];", 1, false },
+        .{ "pub const N: [u8; 3] = [0; same!(len(|| 1+2))];", 0, false },
+        .{ "pub const N: [u8; 3] = [0; same!(len(|| 1+2))];", 0, true },
+        .{ "pub const N: [u8; 3] = [0; same!(len(|| 1 + 2))];", 1, false },
         .{ "fn three() -> i32 { 1+2 } pub const D: [u8; 64] = [0; len_of(three)];", 0, false },
         .{ "fn three() -> i32 { 1+2 } pub const D: [u8; 64] = [0; len_of(three)];", 0, true },
         .{ "fn three() -> i32 { 1 + 2 } pub const D: [u8; 64] = [0; len_of(three)];", 0, false },
@@ -523,10 +527,9 @@ test "rust.reuse a crate is judged again when only the spaces that a constant qu
         errdefer debug.print("step {d}\n", .{n});
         const text, const status, const known = step;
         State.source = try mem.concat(a, u8, &.{ State.own, text });
-        var app = app_unit;
-        app.edition = .rust2024;
-        app.dependencies = &.{};
-        var plan = try session.Plan.init(a, &.{app}, &.{0});
+        var unit = library;
+        unit.edition = .rust2024;
+        var plan = try session.Plan.init(a, &.{unit}, &.{0});
         const judged: Judged = try .of(a, .{ .home = home, .base = @splat(7) }, &plan, State.read);
         try t.expectEqual(status, judged.status);
         try t.expectEqual(known, judged.own.past == null);

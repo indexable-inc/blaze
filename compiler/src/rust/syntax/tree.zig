@@ -5,6 +5,7 @@ const std = @import("std");
 const tokens = @import("tokens.zig");
 const A = std.mem.Allocator;
 const dense = @import("../../store/dense.zig");
+const number = @import("../../store/file_hash.zig").number;
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const Hazards = @import("hazard.zig").Set;
@@ -577,7 +578,7 @@ pub const Tree = struct {
 
     /// Hashes the kind of each node.
     pub fn hashTags(self: *const Tree, h: anytype) void {
-        @import("../../store/file_hash.zig").number(h, self.len());
+        number(h, self.len());
         h.update(dense.bytes(self.kept.tags));
         if (self.grown) |g| h.update(dense.bytes(g.rows.items(.tag)));
     }

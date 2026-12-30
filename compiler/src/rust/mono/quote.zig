@@ -23,7 +23,7 @@ pub const Form = enum { typed, source, template, function_digest };
 pub fn functionDigest(queue: *Queue, def: Def) ![64]u8 {
     const place = queue.q.column(def, .place);
     const crate = queue.q.bodySource(def);
-    if (crate.texts.getPtr(place.buffer)) |file| file.askPlaces();
+    crate.notePlaces(place.buffer);
     const view = crate.view(place.buffer);
     const span = try @import("../names/extent.zig").of(queue.scratch, crate.ast(place.buffer), view, place.node);
     const text = try @import("../names/builtin.zig").stringify(queue.scratch, view, span.first, span.end);
@@ -57,7 +57,7 @@ pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
         if (tree.tag(body) != .lit) return error.InvalidIntrinsic;
         return builtin.decode(queue.scratch, view, @backingInt(tree.token(body)));
     }
-    if (crate.texts.getPtr(place.buffer)) |file| file.askPlaces();
+    crate.notePlaces(place.buffer);
     return @import("../names/extent.zig").expressionText(queue.scratch, tree, view, body);
 }
 

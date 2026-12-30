@@ -149,22 +149,17 @@ pub fn judge(
             n += 1;
         }
     }
-    var exact_keys: ?[]const Key = null;
+    var exact: Exact = .{ .a = a, .plan = plan, .all = all, .at = place };
     for (asked, units) |*root, i| {
         if (!root.whole or root.crate.faults().len != 0) {
             root.known = false;
             continue;
         }
-        root.known = try stored.has(checkedKey(all[i])) or (try stored.has(placedKey(all[i])) and known: {
-            if (exact_keys == null) exact_keys = try exact(a, plan, all, place);
-            break :known try stored.has(checkedKey(exact_keys.?[i]));
-        });
+        root.known = try stored.has(checkedKey(all[i])) or (try stored.has(placedKey(all[i])) and
+            try stored.has(checkedKey((try exact.keys())[i])));
     }
     if (also) |extra| {
-        if (extra.exact) |out| {
-            if (exact_keys == null) exact_keys = try exact(a, plan, all, place);
-            out.* = exact_keys.?;
-        }
+        if (extra.exact) |out| out.* = try exact.keys();
     }
     var bodies: Bodies = try .open(a, io, place, db, plan, asked_keys, all, also != null or for (asked) |root| {
         if (!root.known) break true;
@@ -185,11 +180,8 @@ pub fn judge(
     const by_place = try placed(a, plan, place);
     for (units, asked, found.clean) |i, root, clean| {
         if (clean and !root.known) {
-            if (by_place[i]) {
-                if (exact_keys == null) exact_keys = try exact(a, plan, all, place);
-                try stored.put(placedKey(all[i]));
-            }
-            try stored.put(checkedKey(if (by_place[i]) exact_keys.?[i] else all[i]));
+            if (by_place[i]) try stored.put(placedKey(all[i]));
+            try stored.put(checkedKey(if (by_place[i]) (try exact.keys())[i] else all[i]));
         }
     }
     try bodies.keep(io);
@@ -260,7 +252,8 @@ const Bodies = struct {
 };
 
 /// By unit, whether an answer about it can follow from where a token stands, which `keys` do not say: somebody asked
-/// for a line of its text or for the spaces in it, or in one below it. `keys` has the lines of a published package.
+/// for a line or for the spaces of its text, or of the text of a crate below it. `keys` has the lines of a published
+/// package.
 fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
     const out = try a.alloc(bool, plan.units.len);
     for (plan.units, plan.built, out, 0..) |unit, built, *yes, i| {
@@ -280,21 +273,32 @@ fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
 }
 
 /// `all`, and for what is not published the names and lines of its files, so every line and column.
-fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key {
-    const out = try a.alloc(Key, plan.units.len);
-    @memset(out, @splat(0));
-    for (plan.units, plan.built, all, out, 0..) |unit, built, *key, *to, i| {
-        var h: Gathered = .{};
-        h.update("crate with its lines 1");
-        h.update(key);
-        if (built) |c| if (!at.published(i)) c.hashFiles(.names_and_lines, &h);
-        for (unit.dependencies) |dep| h.update(&out[dep.unit]);
-        to.* = h.end();
-    }
-    return out;
-}
+const Exact = struct {
+    a: A,
+    plan: *const session.Plan,
+    all: []const Key,
+    at: At,
+    /// Made when it is first needed.
+    made: ?[]const Key = null,
 
-/// Says that the verdict on this crate is under the key of `exact`.
+    fn keys(e: *Exact) ![]const Key {
+        if (e.made) |made| return made;
+        const out = try e.a.alloc(Key, e.plan.units.len);
+        @memset(out, @splat(0));
+        for (e.plan.units, e.plan.built, e.all, out, 0..) |unit, built, *key, *to, i| {
+            var h: Gathered = .{};
+            h.update("crate with its lines 1");
+            h.update(key);
+            if (built) |c| if (!e.at.published(i)) c.hashFiles(.names_and_lines, &h);
+            for (unit.dependencies) |dep| h.update(&out[dep.unit]);
+            to.* = h.end();
+        }
+        e.made = out;
+        return out;
+    }
+};
+
+/// Says that the verdict on this crate is under a key of `Exact`.
 fn placedKey(key: Key) Key {
     return verdictKey("checked by place 1", key);
 }
@@ -418,7 +422,7 @@ pub fn content(c: *const Crate) Key {
     return h.end();
 }
 
-/// `content`, and the name and the lines of each file. A published crate has these in its key, for `exact` leaves it
+/// `content`, and the name and the lines of each file. A published crate has these in its key, for `Exact` leaves it
 /// out. Its own files never change, but its build script picks which ones it reads, and can write some.
 pub fn publishedContent(c: *const Crate) Key {
     var h: Gathered = .{};

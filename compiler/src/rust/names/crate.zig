@@ -295,6 +295,12 @@ pub const Crate = struct {
         return c.lines.contains(file) or c.texts.getPtr(file).?.placed.?.load(.monotonic);
     }
 
+    /// Notes that an answer can follow from where the tokens of `buffer` stand, or from the spaces between them. What a
+    /// macro gave has no file, and its spaces are in the key of the crate: see `Origins` in `syntax/tokens.zig`.
+    pub fn notePlaces(c: *const Crate, buffer: ids.Buffer) void {
+        if (c.texts.getPtr(buffer)) |text_| text_.notePlaces();
+    }
+
     /// Makes what `other` declares readable, and its impls count here.
     pub fn borrow(c: *Crate, other: *const Crate) !void {
         try c.know(other);

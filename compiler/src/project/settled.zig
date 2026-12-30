@@ -9,6 +9,7 @@ const std = @import("std");
 const files = @import("files.zig");
 const project = @import("package.zig");
 const publication = @import("../store/publication.zig");
+const add = @import("../store/file_hash.zig").add;
 const Uses = @import("replay.zig").Uses;
 const Team = @import("../fast/team.zig").Team;
 const tokensOf = @import("../rust/syntax/source.zig").digest;
@@ -114,28 +115,23 @@ pub const Settled = struct {
     ) Settled {
         const plan = &ready.plan;
         var name = Hash.init(.{});
-        for ([_]S{ dir, file orelse "", build }) |s| text(&name, s);
+        for ([_]S{ dir, file orelse "", build }) |s| add(&name, s);
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 7", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
-        for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
+        for ([_]S{ "settled check 7", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| add(&h, s);
+        for (ready.keys, plan.needed) |*key, needed| add(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| {
             for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
                 const macros = given orelse continue;
-                text(&h, macros.tools);
-                for (macros.ids) |*id| text(&h, if (id.*) |*x| x else "");
+                add(&h, macros.tools);
+                for (macros.ids) |*id| add(&h, if (id.*) |*x| x else "");
             }
         }
         var key: [32]u8 = undefined;
         h.final(&key);
         return .{ .io = io, .home = home, .slot = mem.readInt(u16, first[0..2], .little) % slots, .key = key };
-    }
-
-    fn text(h: *Hash, s: S) void {
-        h.update(mem.asBytes(&@as(u64, s.len)));
-        h.update(s);
     }
 
     fn path(s: Settled, a: A) !S {

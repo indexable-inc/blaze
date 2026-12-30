@@ -7,6 +7,8 @@ const reuse = @import("../rust/reuse.zig");
 const names = @import("../rust/names/crate.zig");
 const mono = @import("../rust/mono/mod.zig");
 const publication = @import("../store/publication.zig");
+const add = @import("../store/file_hash.zig").add;
+const number = @import("../store/file_hash.zig").number;
 const Kept = @import("../rust/kept.zig").Kept;
 const Reads = @import("../rust/types/reads.zig").Reads;
 const Team = @import("../fast/team.zig").Team;
@@ -51,11 +53,10 @@ pub const Shelf = struct {
         // Who is the last reader of a body frees it, so its instances are made one by one.
         if (db.passing) |p| if (p.until == .readers) return null;
         var h = Blake3.init(.{});
-        h.update("instances 1");
+        h.update("instances 2");
         h.update(&from.name);
-        h.update(std.mem.asBytes(&@as(u64, root.options.name.len)));
-        h.update(root.options.name);
-        h.update(std.mem.asBytes(&@as(u32, @backingInt(root.options.id))));
+        add(&h, root.options.name);
+        number(&h, @backingInt(root.options.id));
         h.update(if (product.target) |t| @tagName(t) else "");
         const root_overflow = root.options.edition.isBlaze() or root.options.overflow;
         h.update(&.{

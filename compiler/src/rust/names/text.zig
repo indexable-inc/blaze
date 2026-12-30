@@ -76,13 +76,13 @@ pub const Text = struct {
     }
 
     /// Notes that an answer can follow from where the tokens stand.
-    pub fn askPlaces(t: *const Text) void {
+    pub fn notePlaces(t: *const Text) void {
         if (t.placed) |placed| placed.store(true, .monotonic);
     }
 
     /// From 1.
     pub fn line(t: *const Text, offset: u32) u32 {
-        t.askPlaces();
+        t.notePlaces();
         return @intCast(upTo(t.lines, offset));
     }
 
@@ -90,7 +90,7 @@ pub const Text = struct {
 
     /// Both from 1; columns count characters.
     pub fn place(t: *const Text, offset: u32) At {
-        t.askPlaces();
+        t.notePlaces();
         return t.noted(offset);
     }
 

@@ -16,6 +16,8 @@ const Reads = reads.Reads;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
+const add = @import("../store/file_hash.zig").add;
+const number = @import("../store/file_hash.zig").number;
 const Def = ids.Def;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
@@ -26,7 +28,7 @@ const mem = std.mem;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 4;
+const version = 5;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -393,35 +395,29 @@ pub const Reuse = struct {
         for (std.enums.values(@import("types/query.zig").LangItem)) |item| {
             h.update(mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
         }
-        h.update(mem.asBytes(&db.teardowns.items.len));
+        number(&h, db.teardowns.items.len);
         for (db.teardowns.items) |d| h.update(mem.asBytes(&@as(u128, r.facts.name(d))));
         for (db.crates.unkept[r.facts.crates..]) |c| {
             c.options.hash(&h);
             h.update(&.{@intFromBool(c.quotes)});
             // Knowing a dependency does not load its impls. A path can load it without changing any impl.
-            h.update(mem.asBytes(&c.loaded.items.len));
-            h.update(mem.sliceAsBytes(c.loaded.items));
+            add(&h, c.loaded.items);
             h.update(&.{@intFromBool(c.procedural)});
             // Foreign hooks are declarations, absent from the provider index above.
             for (c.langItems()) |entry| {
                 const parent = c.column(entry.def, .parent);
                 if (parent == Def.none or c.column(parent, .kind) != .foreign_mod) continue;
                 h.update(mem.asBytes(&r.facts.name(entry.def)));
-                const name = c.symbols.get(entry.name);
-                h.update(mem.asBytes(&name.len));
-                h.update(name);
+                add(&h, c.symbols.get(entry.name));
             }
             h.update(mem.asBytes(&@as(u128, 0)));
             for (c.foreign.items) |other| {
-                h.update(mem.asBytes(&if (other) |x|
-                    @as(u32, @backingInt(x.options.id))
-                else
-                    @as(u32, math.maxInt(u32))));
+                number(&h, if (other) |x| @backingInt(x.options.id) else math.maxInt(u32));
             }
             // What a wrong name hides can be missing anywhere.
             for (c.faults()) |f| {
-                h.update(mem.asBytes(&[2]u32{ @backingInt(f.code), @intCast(f.text.len) }));
-                h.update(f.text);
+                number(&h, @backingInt(f.code));
+                add(&h, f.text);
             }
             // Its attributes switch features on, everywhere in the crate.
             if (c.rootModule()) |root| {
