@@ -4111,6 +4111,46 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .text = "",
         },
         .{
+            .src = "pub fn f() { #[allow(overflowing_literals)] let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; impl K<0> { fn same() {} } pub fn f() { #[allow(overflowing_literals)] <K<256>>::same(); }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; impl K<0> { fn same() {} } pub fn f() { #[allow(overflowing_literals)] <K<{ 256 }>>::same(); }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; impl K<0> { fn same() {} } pub fn f() { match 1u8 { #[allow(overflowing_literals)] 1 => <K<256>>::same(), _ => () } }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; impl K<0> { fn same() {} } pub fn f() { #[allow(overflowing_literals)] { static W: u8 = 256; fn g() { <K<256>>::same() } } }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; impl K<0> { fn same() {} } pub fn f() { #[allow(overflowing_literals)] let _y = 1; <K<256>>::same(); }",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; impl K<0> { fn same() {} } pub fn f() { #[allow(overflowing_literals)] { #[deny(overflowing_literals)] <K<256>>::same(); } }",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`",
+        },
+        .{
+            .src = "#[allow(overflowing_literals)] #[deny(overflowing_literals)] pub static W: u8 = 256; pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`",
+        },
+        .{
             .src = "pub struct K<const N: usize>; pub fn f(_: K<-1>) {}",
             .code = 1,
             .text = "due to 1 error",

@@ -16,6 +16,7 @@ const Res = d.Res;
 const ArrayList = std.ArrayList;
 const meta = std.meta;
 const testing = std.testing;
+const mem = std.mem;
 
 pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const row = c.row(owner);
@@ -59,6 +60,7 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         w.stack.deinit(a);
         w.regions.deinit(a);
         w.pending.deinit(a);
+        w.levels.deinit(a);
     }
     const outer = c.reader;
     defer c.reader = outer;
@@ -111,6 +113,8 @@ pub const Walk = struct {
     enclosing: ?ids.Def = null,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
+    /// The attributes in the body around this place that set the level of a lint, the outer ones first.
+    levels: ArrayList(Place) = .empty,
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
@@ -224,8 +228,8 @@ pub const Walk = struct {
         const tok = token orelse return w.set(.inferred_lifetime);
         const k = w.key(tok, .lifetime);
         const word = w.c.symbols.get(k.name);
-        if (std.mem.eql(u8, word, "'_")) return w.set(.inferred_lifetime);
-        if (std.mem.eql(u8, word, "'static")) return w.set(.static_lifetime);
+        if (mem.eql(u8, word, "'_")) return w.set(.inferred_lifetime);
+        if (mem.eql(u8, word, "'static")) return w.set(.static_lifetime);
         if (w.heads.get(k)) |idx| {
             const e = w.stack.items[idx];
             if (e.res == .bound_lifetime) {
@@ -543,7 +547,7 @@ pub const Walk = struct {
         if (r.res == .def and w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n))) == .blaze2027) {
             const home = w.c.home(r.res.def);
             for (home.langItems()) |item| {
-                if (item.def != r.res.def or !std.mem.eql(u8, home.text(item.name), "pin")) continue;
+                if (item.def != r.res.def or !mem.eql(u8, home.text(item.name), "pin")) continue;
                 try w.c.fault(
                     w.at,
                     .syntax,
@@ -770,7 +774,7 @@ pub const Walk = struct {
             w.at.node = w.ast().list(list)[i];
             switch (w.ast().get(w.at.node)) {
                 inline .stmt_macro, .item_macro_call => |x| {
-                    if (!try w.enabled(w.at, x.attrs)) continue;
+                    if (try w.enabled(w.at, x.attrs) == null) continue;
                     try w.expand(x.path, x.args, .stmts);
                 },
                 else => continue,
@@ -786,11 +790,29 @@ pub const Walk = struct {
         try w.visit(n);
     }
 
-    fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
-        if (l.len == 0) return true;
-        if (try @import("attrs.zig").read(w.c, p, l) != null) return true;
+    /// The attributes of a part of the body. Null if they leave it out.
+    fn enabled(w: *Walk, p: Place, l: tree.List) !?[]const Place {
+        if (l.len == 0) return &.{};
+        if (try @import("attrs.zig").read(w.c, p, l)) |found| return found.places;
         try w.c.inactive.put(w.c.work, p, {});
-        return false;
+        return null;
+    }
+
+    /// Until the walk leaves the part of the body that has these attributes.
+    fn heed(w: *Walk, attrs: []const Place) !void {
+        for (attrs) |at| {
+            const t = w.c.ast(at.buffer);
+            if (t.tag(at.node) != .attr) continue;
+            const segments = t.list(t.as(.path, t.as(.attr, at.node).path).segments);
+            const word = w.c.view(at.buffer).tokens.text.at(@backingInt(t.token(segments[0])));
+            const all = [_]ids.Symbol{ known("allow"), known("warn"), known("expect"), known("deny"), known("forbid") };
+            if (mem.findScalar(ids.Symbol, &all, word) != null) try w.levels.append(w.a, at);
+        }
+    }
+
+    /// For a definition that has a body or items of its own, which nobody reads together with this one.
+    pub fn leveled(w: *const Walk) !@import("attrs.zig").Attrs {
+        return if (w.levels.items.len == 0) .{} else .{ .places = try w.c.a.dupe(Place, w.levels.items) };
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
@@ -840,7 +862,7 @@ pub const Walk = struct {
     }
 
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
-        return w.attributed(n, kind, .{});
+        return w.attributed(n, kind, if (kind == .anon_const) try w.leveled() else .{});
     }
 
     fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: @import("attrs.zig").Attrs) !ids.Def {
@@ -959,6 +981,8 @@ pub const Walk = struct {
         defer walker.barrier = barrier;
         const constants = walker.constants;
         defer walker.constants = constants;
+        const levels = walker.levels.items.len;
+        defer walker.levels.shrinkRetainingCapacity(levels);
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1026,11 +1050,11 @@ pub const Walk = struct {
             .pat_field,
             .expr_struct_field,
             .block,
-            => |x| if (!try walker.enabled(walker.at, x.attrs)) return,
+            => |x| try walker.heed(try walker.enabled(walker.at, x.attrs) orelse return),
             .expr_attrs => |x| {
-                const attrs = try @import("attrs.zig").read(walker.c, walker.at, x.attrs) orelse
-                    return walker.c.inactive.put(walker.c.work, walker.at, {});
-                if (t.tag(x.value) == .expr_closure) walker.attrs = attrs.places;
+                const attrs = try walker.enabled(walker.at, x.attrs) orelse return;
+                try walker.heed(attrs);
+                if (t.tag(x.value) == .expr_closure) walker.attrs = attrs;
             },
             else => {},
         }

@@ -95,23 +95,25 @@ test "rust.mono an argument, a length and a number of a variant say what is wron
     }) |case| try expectCodes(arena.allocator(), "struct N; struct K<const M: u8>;", case[0], case[1]);
 }
 
-test "rust.mono the error of a length names the type that needs it, and not the field" {
+test "rust.mono the error of a length names the type that needs it, and not a part of that" {
     var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const found = try report(
         arena.allocator(),
         "#[rustc_intrinsic] const fn size_of<T>() -> usize;",
         "struct T { inner: [u8; { let _v: u8 = 256; 3 }] } struct S { y: [u8; size_of::<T>()] } " ++
-            "enum E { V { inner: [u8; { let _v: u8 = 256; 3 }] } } struct Q { y: [u8; size_of::<E>()] }",
+            "enum E { V { inner: [u8; { let _v: u8 = 256; 3 }] } } struct Q { y: [u8; size_of::<E>()] } " ++
+            "struct P<const inner: u8 = { let _v: u8 = 256; 3 }>; struct R { y: [u8; size_of::<P>()] } " ++
+            "struct G<inner = [u8; { let _v: u8 = 256; 3 }]>(inner); struct U { y: [u8; size_of::<G>()] }",
     );
-    var named: [2]bool = @splat(false);
+    var named: [4]bool = @splat(false);
     for (found.faults) |f| {
         try testing.expect(!mem.endsWith(u8, f.reason, "`inner`"));
-        for ([_]S{ "`T`", "`E`" }, &named) |name, *yes| {
+        for ([_]S{ "`T`", "`E`", "`P`", "`G`" }, &named) |name, *yes| {
             if (mem.endsWith(u8, f.reason, name)) yes.* = true;
         }
     }
-    try testing.expectEqual(.{ true, true }, .{ named[0], named[1] });
+    try testing.expectEqual(@as([4]bool, @splat(true)), named);
 }
 
 test "rust.mono a number that no type can hold is told once" {

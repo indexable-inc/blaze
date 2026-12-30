@@ -54,7 +54,9 @@ pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
     // A definition lies in one with a lower number, up to the root of the crate.
     var d: ?ids.Def = owner;
     while (d) |at| : (d = q.parent(at)) {
-        for (q.attrs(at)) |p| {
+        // Of two on one definition the last counts.
+        var attrs = std.mem.reverseIterator(q.attrs(at));
+        while (attrs.next()) |p| {
             const src = q.src(at, p);
             const outer = said(c.view(p.buffer).symbols, &src.tokens, &src.tree, &.{p.node});
             effective = Level.scoped(outer, effective);
