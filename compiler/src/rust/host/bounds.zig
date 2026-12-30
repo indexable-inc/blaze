@@ -252,7 +252,8 @@ test "rust.host.bounds the protocol has every option that a worker knows" {
         var parts = mem.splitSequence(u8, all, "\"+");
         _ = parts.first();
         while (parts.next()) |part| {
-            const name = mem.cutScalar(u8, part, '"').?[0];
+            // A comment names what follows an option too.
+            const name = part[0..mem.findAny(u8, part, "\" ").?];
             const known = for (options, &seen) |option, *yes| {
                 if (mem.eql(u8, option[1..], name)) break yes;
             } else {
