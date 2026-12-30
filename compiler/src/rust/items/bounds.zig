@@ -9,6 +9,7 @@ const paths = @import("paths.zig");
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
 const Context = @import("context.zig").Context;
+const Binder = @import("context.zig").Binder;
 const Def = ids.Def;
 const Error = query.Error;
 const Term = ty.Term;
@@ -86,13 +87,7 @@ const Set = struct {
         b: @FieldType(tree.Node, "bound_trait"),
     ) Error!void {
         const t = &q.source(d).tree;
-        var c = base;
-        if (b.binder.len != 0) {
-            if (c.binder.names.len != 0) return q.fail(d, "E0316");
-            if (c.regions != 0) return q.gap(d, "binder in a constraint through a higher-ranked supertrait");
-            c.binder = .of(q, d, b.binder);
-            c.regions = b.binder.len;
-        }
+        var c = try base.under(q, d, b.binder);
         const segments = t.list(t.as(.path, b.path).segments);
         if (segments.len == 0) return q.fail(d, "empty trait path");
         const a = t.as(.segment, segments[segments.len - 1]).args;
@@ -307,6 +302,7 @@ const Set = struct {
                         }
                     },
                 }
+                try Binder.single(q, d, b.binder, b.bounds);
                 var c: Context = .{ .regions = b.binder.len, .binder = .of(q, d, b.binder), .named = true };
                 const sub = try lower.lower(q, d, &c, b.ty);
                 if (which == .of_item and sub != which.of_item.ty) continue;
@@ -718,6 +714,8 @@ fn unbound(q: anytype, t: Term, regions: u32) !Term {
     return @import("../types/fold.zig").open(q.types, t, try q.types.list(args));
 }
 
+const bound_in_object = "a trait object gives an associated type a value: `X = T`, not a bound";
+
 /// `nodes` are the bounds after `dyn`, or the one path of a bare trait.
 pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error!Term {
     const t = &q.source(d).tree;
@@ -759,7 +757,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         for (s.preds.items) |p| switch (q.types.get(p)) {
             .is_trait => |tr| {
                 const args = q.types.items(tr.args);
-                if (args.len == 0 or args[0].term() != self) return q.gap(d, "associated object bound");
+                if (args.len == 0 or args[0].term() != self) return q.fail(d, bound_in_object);
                 if ((try q.trait(tr.trait)).flags.auto) {
                     if (args.len != 1) return q.gap(d, "generic auto trait");
                     try autos.append(q.a, tr.trait);
@@ -797,7 +795,8 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
                     ),
                 );
             },
-            else => return q.gap(d, "object associated outlives bound"),
+            .outlives_ty => return q.fail(d, bound_in_object),
+            else => return q.gap(d, "object predicate"),
         };
     }
     if (principal) |tr| try objectBindings(q, d, tr, regions, &out);

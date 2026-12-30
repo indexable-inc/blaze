@@ -6,12 +6,14 @@ const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const lo = @import("lower.zig");
-const Context = @import("context.zig").Context;
-const Said = @import("context.zig").Said;
+const Context = context.Context;
+const Binder = context.Binder;
+const Said = context.Said;
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
 const generics = @import("generics.zig");
+const context = @import("context.zig");
 
 const wrong_argument_count = "E0107";
 const argument_order = "E0747";
@@ -459,11 +461,11 @@ pub const Search = struct {
     /// `binder`: of the `where` clause around the bounds.
     fn bounds(s: *Search, q: anytype, d: Def, binder: tree.List, list: tree.List, subject: ty.Ty) Error!void {
         const tr = &q.source(d).tree;
+        try Binder.single(q, d, binder, list);
         for (tr.list(list)) |node| {
             if (tr.tag(node) != .bound_trait) continue;
             const b = tr.as(.bound_trait, node);
             if (b.flags.maybe or b.flags.negative) continue;
-            if (b.binder.len != 0 and binder.len != 0) return q.fail(d, "E0316");
             const names = if (b.binder.len != 0) b.binder else binder;
             const segments = tr.list(tr.as(.path, b.path).segments);
             const a = if (segments.len == 0) .none else tr.as(.segment, segments[segments.len - 1]).args;

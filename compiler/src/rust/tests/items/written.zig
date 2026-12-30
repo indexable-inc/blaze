@@ -123,7 +123,6 @@ test "rust.items a Copy impl needs every field to be Copy" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
-// Every row was run through the pinned rustc.
 test "rust.items a Copy impl needs every field to be Copy for its lifetimes" {
     const defs = lang ++
         "struct F<'l>(&'l ()); impl Copy for F<'static>{} trait Q{} impl Q for &'static u8{} struct G<T>(T); impl<T:Q+Copy> Copy for G<T>{} struct T2<'a,'b>(&'a u8,&'b u8); impl<'a> Copy for T2<'a,'a>{} ";
@@ -351,6 +350,57 @@ test "rust.items an associated type through a higher-ranked bound" {
             "fn some<A>()->*const A{loop{}} fn f<T:for<'a> P<'a>>(x:&T){let y=some::<T::X>();let z:*const T::X=some();}" ++ defs,
         ),
     );
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items a binder in a bound on an associated type joins the one around it" {
+    const pre = lang ++
+        "trait A<'a>{type X;} trait B<'a,'b>{type Y;} trait C<'a,'b,'c>{} trait D<T>{} trait I{type X;} trait H:for<'h> A<'h>{} trait P<'p>{} trait Q<'q>:for<'r> P<'r>{} struct S; impl<'a> A<'a> for S{type X=S;} fn f<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b>>{} fn p<T:for<'x> P<'x>>(){} fn main(){} ";
+    inline for (.{
+        .{ "fn g<T:for<'a> A<'a,X:for<'b> B<'a,'b>>>(){}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b,Y:for<'c> C<'a,'b,'c>>>{}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b>+for<'c> B<'c,'a>+'a>{}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b,Y=&'b &'a u8>>{}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> D<fn(&'b u8)->&'a u8>>{}", null },
+        .{ "fn g<T:H<X:for<'b> B<'b,'b>>>(){}", null },
+        .{ "trait T:for<'a> A<'a,X:for<'b> B<'a,'b>>{type Z:for<'a> A<'a,X:for<'b> B<'a,'b>>;}", null },
+        .{ "fn g(x:impl for<'a> A<'a,X:for<'b> B<'a,'b>>){}", null },
+        .{ "fn g<T>() where for<'a> T:for<'b> B<'a,'b>{}", "E0316" },
+        .{ "fn g<T>() where for<'a> T:I<X:'a>+for<'b> P<'b>{}", "E0316" },
+        .{
+            "fn g(x:&dyn for<'a> A<'a,X:for<'b> B<'a,'b>>){}",
+            "a trait object gives an associated type a value: `X = T`, not a bound",
+        },
+        .{ "fn g(x:&dyn I<X:'static>){}", "a trait object gives an associated type a value: `X = T`, not a bound" },
+    }) |row| try expectItems(.rust2021, pre ++ row[0], row[1]);
+    inline for (.{
+        .{ "fn g(){f::<S>()} impl<'a,'b> B<'a,'b> for S{type Y=u8;}", null },
+        .{ "fn g(){f::<S>()} impl<'a> B<'a,'static> for S{type Y=u8;}", .unsatisfied_bound },
+        .{ "fn g(){f::<S>()} impl<'a> B<'a,'a> for S{type Y=u8;}", .unsatisfied_bound },
+        .{
+            "fn g(){k::<K>()} struct K; impl<'a> A<'a> for K{type X=&'a u8;} impl H for K{} fn k<T:H<X:for<'b> P<'b>>>(){} impl<'a,'b> P<'b> for &'a u8{}",
+            null,
+        },
+        .{
+            "fn g(){k::<K>()} struct K; impl<'a> A<'a> for K{type X=&'a u8;} impl H for K{} fn k<T:H<X:for<'b> P<'b>>>(){} impl<'a> P<'a> for &'a u8{}",
+            .unsatisfied_bound,
+        },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> Q<'b>>{p::<<T as A<'static>>::X>()}", null },
+        .{
+            "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b,Y:for<'c> P<'c>>>{p::<<<T as A<'static>>::X as B<'static,'static>>::Y>()}",
+            null,
+        },
+        .{
+            "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b>>{p::<<<T as A<'static>>::X as B<'static,'static>>::Y>()}",
+            .unsatisfied_bound,
+        },
+    }) |row| {
+        errdefer debug.print("{s}\n", .{row[0]});
+        try t.expectEqual(
+            @as(?@import("../../body/typed.zig").Code, row[1]),
+            try source.checkIn(.rust2021, row[0] ++ pre),
+        );
+    }
 }
 
 test "rust.items an output elides a lifetime that the inputs write, not one that their types hide" {

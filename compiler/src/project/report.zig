@@ -1229,7 +1229,7 @@ fn rule(code: u16) ?Rule {
             .example = "Storing &'static T without requiring T: 'static.",
         },
         316 => .{
-            .text = "`for<..>` cannot be nested in another",
+            .text = "a bound under a `for<..>` cannot have a second one: write both lifetimes in one, `for<'a, 'b>`",
             .example = "for<'a> F: for<'b> Fn(&'a str, &'b str)",
         },
         321 => .{

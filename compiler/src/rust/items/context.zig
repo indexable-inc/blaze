@@ -1,3 +1,4 @@
+const std = @import("std");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
@@ -34,9 +35,38 @@ pub const Said = struct {
 pub const Binder = struct {
     names: tree.List = .{},
     buffer: ids.Buffer = @fromBackingInt(0),
+    /// The number of the first name.
+    first: u32 = 0,
+    /// The one that this extends, at the same depth: a binder in a bound on an associated type joins the one around
+    /// that bound. It lives in the caller's frame.
+    joins: ?*const Binder = null,
 
     pub fn of(q: anytype, d: Def, names: tree.List) Binder {
         return if (names.len == 0) .{} else .{ .names = names, .buffer = q.bufferOf(d) };
+    }
+
+    /// The number of the lifetime `name`, here or in what this joins.
+    pub fn find(b: *const Binder, q: anytype, d: Def, name: ids.Symbol) query.Error!?u32 {
+        var at: ?*const Binder = b;
+        while (at) |binder| : (at = binder.joins) {
+            if (binder.names.len == 0) continue;
+            const src = q.src(d, .{ .buffer = binder.buffer, .node = .none });
+            for (src.tree.list(binder.names), binder.first..) |param, i| {
+                if (src.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
+                if (src.tokens.text.at(@backingInt(src.tree.as(.param_lifetime, param).name)) == name)
+                    return @intCast(i);
+            }
+        }
+        return null;
+    }
+
+    /// Refuses `bounds` with a `for<..>` of their own in a `where` clause that has the `for<..>` `outer`.
+    pub fn single(q: anytype, d: Def, outer: tree.List, bounds: tree.List) query.Error!void {
+        if (outer.len == 0) return;
+        const t = &q.source(d).tree;
+        for (t.list(bounds)) |bound| {
+            if (t.tag(bound) == .bound_trait and t.as(.bound_trait, bound).binder.len != 0) return q.fail(d, "E0316");
+        }
     }
 };
 
@@ -68,6 +98,17 @@ pub const Context = struct {
     holes: ?*@import("../types/infer.zig").Table = null,
     /// The `_` that stands for the errors of a function, which read as `!` until its body says them.
     errors: tree.Index = .none,
+
+    /// The context under the `for<names..>` of a bound, which joins the one of `base`. It points into `base`.
+    pub fn under(base: *const Context, q: anytype, d: Def, names: tree.List) query.Error!Context {
+        var c = base.*;
+        if (names.len == 0) return c;
+        c.binder = .of(q, d, names);
+        c.binder.first = base.regions;
+        c.binder.joins = &base.binder;
+        c.regions = std.math.add(u32, base.regions, names.len) catch return q.gap(d, "region count overflow");
+        return c;
+    }
 
     pub fn hole(c: Context, q: anytype, d: Def, n: tree.Index, sort: ty.Sort) query.Error!ty.Term {
         const table = c.holes orelse
