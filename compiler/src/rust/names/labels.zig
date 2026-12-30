@@ -50,11 +50,13 @@ pub fn around(c: *const Crate, item: ids.Def) ?u32 {
 }
 
 /// The index of the label that a jump here names, also where it cannot reach it. What a local macro wrote means what it
-/// would where the macro stands, if that is before the jump and in a block around it.
+/// would where the macro stands. That has to be before the jump and in a block around it. For a macro that another one
+/// wrote, that other has to stand so before it.
 pub fn named(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
     const c = w.c;
     var context = written;
     var last = w.here.innermost;
+    var by: ?ids.Def = null;
     while (true) {
         while (last) |i| {
             const x = c.labels.all.items[i];
@@ -62,7 +64,9 @@ pub fn named(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
             last = x.around;
         }
         const site = collect.localSite(c, context) orelse return null;
-        if (!follows(w, site)) return null;
+        const stands = if (by) |macro| precedes(c, site.def, macro) else follows(w, site);
+        if (!stands) return null;
+        by = site.def;
         last = c.labels.blocks.get(c.column(site.def, .parent)) orelse return null;
         assert(@backingInt(site.written) < @backingInt(context));
         context = site.written;
@@ -71,22 +75,24 @@ pub fn named(w: *const Walk, name: ids.Symbol, written: ids.Context) ?u32 {
 
 /// Whether a local macro stands before a place of the walk, in the block there or in one around it.
 fn follows(w: *const Walk, site: collect.Site) bool {
-    const c = w.c;
-    if (w.declaredAt(site, w.stack.items.len) != null) return true;
-    // One in a block around the whole item.
-    const block = c.column(site.def, .parent);
-    var item = w.item;
-    while (item != c.table.root) {
-        const parent = c.column(item, .parent);
-        if (parent == block) return precedes(c, c.column(site.def, .place), c.column(item, .place));
-        item = parent;
+    return w.declaredAt(site, w.stack.items.len) != null or precedes(w.c, site.def, w.item);
+}
+
+/// Whether a local macro stands before an item, in the block there or in one around it.
+fn precedes(c: *const Crate, macro: ids.Def, item: ids.Def) bool {
+    const block = c.column(macro, .parent);
+    var at = item;
+    while (at != c.table.root) {
+        const parent = c.column(at, .parent);
+        if (parent == block) return before(c, c.column(macro, .place), c.column(at, .place));
+        at = parent;
     }
     return false;
 }
 
 /// Whether one place in a block stands before another, where each macro call is what it gave. `Crate.sites` cannot say
 /// this: what the walk of a body expands is collected after all that its block declares.
-fn precedes(c: *const Crate, x: Place, y: Place) bool {
+fn before(c: *const Crate, x: Place, y: Place) bool {
     var a = x;
     var b = y;
     while (a.buffer != b.buffer) {
