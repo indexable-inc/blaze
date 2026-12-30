@@ -135,8 +135,8 @@ fn patternCallee(c: *const Crate, callee: Place) bool {
         .self_constructor => true,
         .def => |def| switch (c.column(def, .kind)) {
             .constructor => !c.unit(def),
-            // A braced type called with named fields, as in `R(a: _) = r`.
-            .struct_, .variant => true,
+            // A braced type called with named fields, as in `R(a: _) = r`. An alias is one only there.
+            .struct_, .variant, .type_alias => true,
             else => false,
         },
         else => false,
@@ -1763,6 +1763,7 @@ test "rust.names `_` is refused where a value is needed, and stands in patterns,
     try expectFaults(nested, .blaze, invalid);
     try expectFaults(nested, .blaze2027, invalid);
     try expectFaults(records ++ "fn f() { R(a: _) = R(a: 1); }", .blaze, &.{});
+    try expectFaults(records ++ "type Q = R; fn f() { Q(a: _) = R(a: 1); }", .blaze, &.{});
     try expectFaults(records ++ "fn f() { R(a: _); }", .blaze, invalid);
     const missing = "fn f() { missing!() = _; }";
     try expectFaults(missing, .rust2021, &.{ .{ .unresolved_macro, "missing" }, .{ .syntax, "_" } });
