@@ -51,6 +51,14 @@ const built_by_script: Unit = unit: {
     unit.build_script = 0;
     break :unit unit;
 };
+/// A crate that uses the library in unit 1.
+const app_unit: Unit = unit: {
+    var unit = library;
+    unit.crate_name = "app";
+    unit.root = "app";
+    unit.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
+    break :unit unit;
+};
 
 /// An error of the expansion is in the key as it is, so it would hide what a test is about.
 fn sound(c: *const names.Crate) !void {
@@ -119,11 +127,7 @@ test "rust.reuse a script that prints something else still finds what the last c
             return if (mem.eql(u8, file, "app")) "pub fn above() -> &'static str { dep::uses() }" else below;
         }
     };
-    var app = library;
-    app.crate_name = "app";
-    app.root = "app";
-    app.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
-    const units = [_]Unit{ script_unit, built_by_script, app };
+    const units = [_]Unit{ script_unit, built_by_script, app_unit };
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
     var last: ?struct { keys: []const session.Key, place: Own.Place } = null;
     // How many bodies are checked after the script printed this. None the second time: each crate has its verdict.
@@ -269,7 +273,7 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
     }
 }
 
-test "rust.reuse a body is checked again when a macro of another crate gives it the same text as another's" {
+test "rust.reuse a body is checked again when the same text comes from another crate's macro" {
     const t = std.testing;
     const Fixture = struct {
         threadlocal var above: []const u8 = "";
@@ -279,10 +283,6 @@ test "rust.reuse a body is checked again when a macro of another crate gives it 
             return if (mem.eql(u8, file, "app")) above else below;
         }
     };
-    var app = library;
-    app.crate_name = "app";
-    app.root = "app";
-    app.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
     for ([_]struct { above: []const u8, right: []const u8, wrong: []const u8, edition: ids.Edition = .rust2021 }{
         // A number that is too large wraps where it is the macro's own.
         .{
@@ -311,7 +311,7 @@ test "rust.reuse a body is checked again when a macro of another crate gives it 
         const a = arena.allocator();
         errdefer debug.print("{s}\n", .{case.above});
         const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
-        var units = [_]Unit{ script_unit, built_by_script, app };
+        var units = [_]Unit{ script_unit, built_by_script, app_unit };
         units[1].edition = case.edition;
         Fixture.above = case.above;
         Fixture.below = try mem.concat(a, u8, &.{
@@ -324,9 +324,8 @@ test "rust.reuse a body is checked again when a macro of another crate gives it 
             case.wrong,
             " }",
         });
-        for ([_]struct { bool, u8 }{ .{ true, 0 }, .{ false, 1 }, .{ true, 0 } }, 0..) |step, n| {
+        for ([_]bool{ true, false, true }, 0..) |right, n| {
             errdefer debug.print("step {d}\n", .{n});
-            const right, const status = step;
             var plan = try session.Plan.init(a, &units, &.{2});
             plan.scripts = &.{.{
                 .digest = @splat(0),
@@ -335,7 +334,7 @@ test "rust.reuse a body is checked again when a macro of another crate gives it 
                 .stdout = "",
                 .stderr = "",
             }};
-            try t.expectEqual(status, (try Judged.of(a, at, &plan, Fixture.read)).status);
+            try t.expectEqual(@intFromBool(!right), (try Judged.of(a, at, &plan, Fixture.read)).status);
         }
     }
 }
@@ -449,9 +448,7 @@ test "rust.reuse a crate whose text has holes is judged again when a constant th
     // Right only on line 1.
     const own = "pub const LINE: u32 = dep::line(); pub fn here() -> [u8; LINE as usize] { [0; 1] } " ++
         "pub fn holes(n: u8) -> i32 { f\"a {n}\" }";
-    var app = library;
-    app.crate_name = "app";
-    app.root = "app";
+    var app = app_unit;
     app.edition = .blaze2027;
     app.dependencies = &.{.{ .unit = 0, .extern_name = "dep" }};
     // As a crate of the program, and as a published one, whose script can write other lines.

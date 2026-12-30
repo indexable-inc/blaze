@@ -294,6 +294,11 @@ pub const Tokens = struct {
         };
     }
 
+    /// Whether a macro older than 2021 took this name for a path, where a trait is an object without `dyn`.
+    pub fn bareAt(self: *const Tokens, token: u32) bool {
+        return self.origin != .file and self.origin.at(token).wrap == .bare;
+    }
+
     /// For the one-byte markers `?` and `f` with a following token.
     /// Macro templates retain punctuation joints even when spacing is lost.
     pub fn touchesNext(self: *const Tokens, pos: u32) bool {

@@ -538,10 +538,10 @@ fn Walk(comptime To: type) type {
                 w.out.word(marks.edition);
                 w.out.word(@backingInt(edition));
             }
-            if (tokens.origin == .file) return;
-            // Which macro wrote it is a number that every call before it moves. The later stages read only these two.
+            // Which macro wrote it is a number that every call before it moves. So a later stage asks only this of it:
+            // `overflowing.zig` and `stability.zig` the first, and `paths.zig` the second.
             if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
-            if (tokens.origin.at(t).wrap == .bare) w.out.word(marks.bare);
+            if (tokens.bareAt(t)) w.out.word(marks.bare);
         }
 
         fn place(w: *Self, p: Place) A.Error!void {

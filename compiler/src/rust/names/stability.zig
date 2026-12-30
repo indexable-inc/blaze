@@ -74,10 +74,8 @@ fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
     if (std.mem.order(u16, &since, &requested) != .gt) return null;
     const source = &c.sources()[@backingInt(at.buffer)];
     if (source.from != .file) {
-        const context = @backingInt(source.tokens.context(@backingInt(token)));
-        if (context != 0 and context <= c.contexts.items.len) {
-            if (c.contexts.items[context - 1].macro.owner() != c.options.id) return null;
-        } else if (!passed(c, source, token)) return null;
+        if (c.fromOutside(at.buffer, @backingInt(token))) return null;
+        if (source.tokens.context(@backingInt(token)) == .root and !passed(c, source, token)) return null;
     }
     return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
 }
