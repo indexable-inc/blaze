@@ -465,6 +465,10 @@ test "rust.items a receiver lends its lifetime where its type is written as `Sel
     inline for (.{
         .{ "impl S{fn g(){trait T:Sized{fn f<'a>(self:Fst<Self,&'a S>,x:&u8,y:&u8)->&u8;}}}", null },
         .{ "impl K<{trait T:Sized{fn f<'a>(self:Fst<Self,&'a K<1>>,x:&u8,y:&u8)->&u8;} 1}>{}", "E0106" },
+        .{
+            "impl S{fn f<'a>(self:Fst<Self,&'a impl Tr<Self>>,x:&u8)->&u8{x}}",
+            "a receiver with `impl Trait` in its type",
+        },
     }) |row| try expectItems(.rust2021, defs ++ first ++ row[0], row[1]);
 }
 
