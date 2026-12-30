@@ -142,7 +142,7 @@ pub const Limits = struct {
 
     /// The worker's first argument on this machine.
     pub fn text(l: Limits, a: A, io: Io) !S {
-        return l.textFor(a, try platform.memory(io));
+        return l.textFor(a, try platform.memoryBytes(io));
     }
 
     fn textFor(l: Limits, a: A, all_bytes: u64) !S {

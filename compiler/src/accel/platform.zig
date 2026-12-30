@@ -34,15 +34,19 @@ pub inline fn now() u64 {
 }
 
 /// Bytes of memory of this machine, or of the container that has a `/proc/meminfo` of its own.
-pub fn memory(io: Io) !u64 {
-    return try memoryInfo(io, "MemTotal:") orelse std.process.totalSystemMemory();
+pub fn memoryBytes(io: Io) !u64 {
+    return try memoryInfoBytes(io, "MemTotal:") orelse std.process.totalSystemMemory();
 }
 
 /// What Linux says of its memory under this name. Null on other systems and where it does not say.
-fn memoryInfo(io: Io, name: []const u8) !?u64 {
+fn memoryInfoBytes(io: Io, name: []const u8) !?u64 {
     if (@import("builtin").os.tag != .linux) return null;
     var buffer: [4096]u8 = undefined;
     const text = Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch return null;
+    return rowBytes(text, name);
+}
+
+fn rowBytes(text: []const u8, name: []const u8) !?u64 {
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, name)) continue;
@@ -54,8 +58,8 @@ fn memoryInfo(io: Io, name: []const u8) !?u64 {
 
 /// Bytes that the system can give to programs without taking them from others. Half of all where it does not say.
 pub fn available(io: Io) !u64 {
-    if (try memoryInfo(io, "MemAvailable:")) |free_bytes| return free_bytes;
-    const all = try memory(io);
+    if (try memoryInfoBytes(io, "MemAvailable:")) |free_bytes| return free_bytes;
+    const all = try memoryBytes(io);
     if (@import("builtin").os.tag == .macos) {
         var percent: c_int = 0;
         var size: usize = @sizeOf(c_int);
@@ -79,4 +83,13 @@ pub fn processor(of: enum { own, children }) ?u64 {
         total += @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.usec)) * std.time.ns_per_us;
     }
     return total;
+}
+
+test "accel.platform says the memory of the machine in bytes" {
+    const t = std.testing;
+    const text = "MemTotal:       16 kB\nMemFree:         4 kB\nMemAvailable:    8 kB\n";
+    try t.expectEqual(16384, try rowBytes(text, "MemTotal:"));
+    try t.expectEqual(8192, try rowBytes(text, "MemAvailable:"));
+    try t.expectEqual(null, try rowBytes(text, "SwapFree:"));
+    try t.expect(try available(t.io) <= try memoryBytes(t.io));
 }

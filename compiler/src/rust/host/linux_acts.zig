@@ -565,7 +565,10 @@ fn attempt(
 /// The most that a run of the table below may hold.
 const run_memory_bytes: u64 = 64 << 20;
 
-/// How a run ends that passes a limit.
+/// The worker's first argument for a script that waits for its whole limit and keeps nothing for others.
+const script_limits: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
+
+/// How a run ends that passes a limit, or what it waited for.
 const Ends = struct {
     name: S,
     do: *const fn (*const Place) usize,
@@ -727,9 +730,6 @@ const endings = [_]Ends{
 fn pause() noreturn {
     while (true) _ = linux.nanosleep(&.{ .sec = 1000, .nsec = 0 }, null);
 }
-
-/// Those of a run that waits for its whole limit and keeps nothing for others.
-const script_limits: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16,67108864,0";
 
 /// Holds this many bytes until the process ends. Without them the run ends as failed, which no row that fills expects.
 fn fill(size_bytes: usize) void {
