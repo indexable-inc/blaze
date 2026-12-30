@@ -120,7 +120,7 @@ pub fn quotes(c: *const Crate, target: ids.Def, i: usize) bool {
     return @import("modes.zig").codeParam(c.home(target), c.column(target, .place), i);
 }
 
-/// Whether a call of this in an assignee takes a value apart, as `S(a, _) = s` does.
+/// Whether a call of this value in an assignee takes a value apart, as `S(a, _) = s` does.
 fn patternCallee(c: *const Crate, callee: Place) bool {
     var at = callee;
     // `walk` has bounded this depth.
@@ -128,17 +128,15 @@ fn patternCallee(c: *const Crate, callee: Place) bool {
     const t = c.ast(at.buffer);
     if (t.tag(at.node) != .expr_path) return false;
     const written = t.as(.expr_path, at.node).path;
-    const r = c.path(.{ .buffer = at.buffer, .node = written }) orelse return t.as(.path, written).global == .expected;
+    const r = c.path(.{ .buffer = at.buffer, .node = written }) orelse {
+        // Only the check of the body knows the type that `.V` leaves out.
+        return t.as(.path, written).global == .expected;
+    };
     // A type-relative path can still name a variant, as in `Alias::V` or `Self::V`.
     if (r.unresolved != 0) return true;
     return switch (r.res) {
         .self_constructor => true,
-        .def => |def| switch (c.column(def, .kind)) {
-            .constructor => !c.unit(def),
-            // A braced type called with named fields, as in `R(a: _) = r`. An alias is one only there.
-            .struct_, .variant, .type_alias => true,
-            else => false,
-        },
+        .def => |def| c.column(def, .kind) == .constructor and !c.unit(def),
         else => false,
     };
 }
@@ -906,8 +904,9 @@ pub const Walk = struct {
         try w.walk(n, position);
     }
 
-    /// With this feature `{ _ }` can stand for `_`. The check of the body judges which.
-    fn nestedLength(w: *Walk, position: Position) !Position {
+    /// With this feature `{ _ }` and `gca!(_)` can stand for `_`. Any `_` that is a statement of such a block passes
+    /// here, and the check of the body refuses the wrong ones.
+    fn nestedInferable(w: *Walk, position: Position) !Position {
         if (position != .inferable) return .value;
         return if (w.c.enables(try w.c.intern("gca_min_const_items"))) .inferable else .value;
     }
@@ -1366,7 +1365,7 @@ pub const Walk = struct {
                 defer walker.owner = owner;
                 if (walker.enclosing == null) walker.enclosing = owner;
                 const plain = p.kind == .plain or p.kind == .unsafe_;
-                try walker.statements(p.stmts, if (plain) try walker.nestedLength(position) else .value);
+                try walker.statements(p.stmts, if (plain) try walker.nestedInferable(position) else .value);
             },
             .arg_const => |p| try walker.constant(p.value, .argument, .inferable),
             inline .ty_typeof,
@@ -1408,17 +1407,16 @@ pub const Walk = struct {
                 try walker.visit(p.ty);
             },
             .expr_call => |p| {
-                // Braced structs only have a type binding. Prefer a value
+                // Braced types only have a type binding. Prefer a value
                 // binding when both namespaces contain the name.
-                if (p.args.len != 0 and
+                const braced = p.args.len != 0 and
                     t.tag(t.list(p.args)[0]) == .expr_struct_field and
                     t.tag(p.callee) == .expr_path and
-                    try walker.constructorPath(t.as(.expr_path, p.callee).path))
-                    try walker.path(t.as(.expr_path, p.callee).path, .types)
-                else
-                    try walker.visit(p.callee);
+                    try walker.constructorPath(t.as(.expr_path, p.callee).path);
+                if (braced) try walker.path(t.as(.expr_path, p.callee).path, .types) else try walker.visit(p.callee);
                 const callee: Place = .{ .buffer = walker.at.buffer, .node = p.callee };
-                if (position == .assignee and patternCallee(walker.c, callee)) return walker.parts(p.args, .assignee);
+                if (position == .assignee and (braced or patternCallee(walker.c, callee)))
+                    return walker.parts(p.args, .assignee);
                 if (codeTarget(walker.c, callee)) |target| {
                     var pos: usize = 0;
                     for (0..p.args.len) |i| {
@@ -1542,7 +1540,7 @@ pub const Walk = struct {
             },
             .expr_builtin => |x| if (try @import("builtin.zig").expression(walker.c, walker.at, x)) |operand| {
                 walker.at = operand;
-                try walker.walk(operand.node, try walker.nestedLength(position));
+                try walker.walk(operand.node, try walker.nestedInferable(position));
             },
             .root,
             .attr,
@@ -1764,6 +1762,10 @@ test "rust.names `_` is refused where a value is needed, and stands in patterns,
     try expectFaults(nested, .blaze2027, invalid);
     try expectFaults(records ++ "fn f() { R(a: _) = R(a: 1); }", .blaze, &.{});
     try expectFaults(records ++ "type Q = R; fn f() { Q(a: _) = R(a: 1); }", .blaze, &.{});
+    try expectFaults("union U { a: u8 } fn f() { U(a: _) = U(a: 1); }", .blaze, &.{});
+    const omitted = "type E { V(u8) } fn g(e: E) {} ";
+    try expectFaults(omitted ++ "fn f(e: E) { (.V(_), _) = (e, 1); }", .blaze2027, &.{});
+    try expectFaults(omitted ++ "fn f() { g(.V(_)); }", .blaze2027, invalid);
     try expectFaults(records ++ "fn f() { R(a: _); }", .blaze, invalid);
     const missing = "fn f() { missing!() = _; }";
     try expectFaults(missing, .rust2021, &.{ .{ .unresolved_macro, "missing" }, .{ .syntax, "_" } });
