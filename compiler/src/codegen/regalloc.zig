@@ -2295,14 +2295,25 @@ pub fn For(comptime Config: type) type {
                     if (self.fp_used >> @intCast(r) & 1 == 0) cost[r] = @min(never, cost[r] + kept_price);
                 }
                 const preserve_cost = cost;
+                const is_remat = self.isRematWeb(web);
+                var fixed_total: i64 = 0;
+                var fixed_match: [16]i64 = @splat(0);
                 for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
-                    const r = if (x.other >= webs_.Wish.fixed + fp_base)
-                        x.other - webs_.Wish.fixed - fp_base
-                    else if (x.other < webs_.Wish.fixed) r: {
+                    const is_fixed = x.other >= webs_.Wish.fixed;
+                    if (is_fixed) {
+                        if (is_remat) fixed_total +|= x.often;
+                        if (x.other < webs_.Wish.fixed + fp_base) continue;
+                        const r = x.other - webs_.Wish.fixed - fp_base;
+                        if (r < 16) {
+                            cost[r] -= x.often;
+                            if (is_remat) fixed_match[r] +|= x.often;
+                        }
+                    } else {
                         const loc = self.where[self.webs.find(x.other)];
-                        break :r if (loc.tag == .reg and loc.val >= fp_base) loc.val - fp_base else continue;
-                    } else continue;
-                    if (r < 16) cost[r] -= x.often;
+                        if (loc.tag != .reg or loc.val < fp_base) continue;
+                        const r = loc.val - fp_base;
+                        if (r < 16) cost[r] -= x.often;
+                    }
                 }
                 if (two_address and self.first_hint.len != 0) {
                     for (self.hints[self.first_hint[web]..self.first_hint[web + 1]]) |h| {
@@ -2312,11 +2323,15 @@ pub fn For(comptime Config: type) type {
                         if (r < 16 and preserve_cost[r] == 0) cost[r] -= h.bonus;
                     }
                 }
+                const spill_limit: i64 = @intCast(@min(w.worth, never - 1));
                 var best: ?u4 = null;
-                var least: i64 = @intCast(@min(w.worth, never - 1));
+                var least: i64 = spill_limit;
                 for ([_][]const u5{ self.fp_pool, self.fp_kept }) |pool| {
                     for (pool) |r| {
                         const xr: u4 = @intCast(r);
+                        if (is_remat and preserve_cost[xr] +| (fixed_total - fixed_match[xr]) >= spill_limit) {
+                            continue;
+                        }
                         if (cost[xr] >= least or !self.freeFp(xr, w.spans)) continue;
                         best = xr;
                         least = cost[xr];
@@ -2348,14 +2363,20 @@ pub fn For(comptime Config: type) type {
                 }
                 const w = self.webs.web[web];
                 const preserve_cost = self.prices(web, w.spans);
+                const is_remat = self.isRematWeb(web);
                 var cost = preserve_cost;
+                var fixed_total: i64 = 0;
+                var fixed_match: [Config.MAX_REGS]i64 = @splat(0);
                 for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
-                    const r = if (x.other >= webs_.Wish.fixed) x.other - webs_.Wish.fixed else r: {
+                    const is_fixed = x.other >= webs_.Wish.fixed;
+                    if (is_remat and is_fixed) fixed_total +|= x.often;
+                    const r = if (is_fixed) x.other - webs_.Wish.fixed else r: {
                         const loc = self.where[self.webs.find(x.other)];
                         break :r if (loc.tag == .reg) loc.val else continue;
                     };
                     if (r >= Config.MAX_REGS) continue;
                     cost[r] -= x.often;
+                    if (is_remat and is_fixed) fixed_match[r] +|= x.often;
                 }
                 const spill_limit: i64 = @intCast(@min(w.worth, never - 1));
                 if (two_address and self.first_hint.len != 0) {
@@ -2373,15 +2394,15 @@ pub fn For(comptime Config: type) type {
                         }
                     }
                 }
-                const is_remat = self.isRematWeb(web);
                 var best: ?u5 = null;
                 var best_reserved = false;
                 var least: i64 = spill_limit;
                 for ([_][]const u5{ self.pool, self.kept }) |pool| {
                     for (pool) |r| {
                         // A rematerializable value pays zero fixed-wish move penalty when rematerialized,
-                        // so never keep it in a register whose call-save/callee-save cost meets or beats remat.
-                        if (is_remat and preserve_cost[r] >= spill_limit) continue;
+                        // so never keep it in a register whose call-save/callee-save cost plus mismatched
+                        // fixed-wish copies meets or beats rematerialization.
+                        if (is_remat and preserve_cost[r] +| (fixed_total - fixed_match[r]) >= spill_limit) continue;
                         const r_cost = cost[r];
                         if (r_cost > least) continue;
                         const r_res = self.isReserved(r, w.spans);
@@ -4344,5 +4365,103 @@ test "regalloc two-address coalescing, sub anti-hint, pair wishes, and remat cal
             pos = s.next;
         }
         try t.expectEqual(@as(u32, 1), imm1_count);
+    }
+
+    // 4. Guarded loop with 6 early-return checks opens callee-saved registers and keeps loop state
+    //    out of spill slots instead of letting guard decay starve the loop below `kept_price`.
+    {
+        var b = try ssa.SsaBuilder.init(a, "guarded_loop_regs", &.{ .ptr, .u64, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        var guards: [6]u32 = undefined;
+        for (&guards) |*g| g.* = try b.createBlock();
+        const early_ret = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const k0 = try b.param(2);
+        const k1 = try b.param(3);
+        const k2 = try b.param(4);
+        const k3 = try b.param(5);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.declareVar(2, .u64);
+        try b.writeVar(0, entry, n);
+        try b.writeVar(1, entry, k0);
+        try b.writeVar(2, entry, k1);
+        try b.jump(guards[0]);
+        for (guards, 0..) |g, i| {
+            b.switchToBlock(g);
+            const next = if (i + 1 < guards.len) guards[i + 1] else loop;
+            try b.branch(try b.cmp(.cmp_ne, n, try b.constU64(i + 100)), next, early_ret);
+        }
+        b.switchToBlock(early_ret);
+        try b.ret(zero);
+        b.switchToBlock(loop);
+        const rem = try b.readVar(0, loop);
+        const acc0 = try b.readVar(1, loop);
+        const acc1 = try b.readVar(2, loop);
+        const v = try b.load64(p, 0);
+        const t0 = try b.add(try b.bitXor(acc0, v), k2);
+        const t1 = try b.add(try b.bitXor(acc1, t0), k3);
+        const rem_next = try b.sub(rem, one);
+        try b.writeVar(0, loop, rem_next);
+        try b.writeVar(1, loop, t0);
+        try b.writeVar(2, loop, t1);
+        try b.branch(rem_next, loop, exit);
+        try b.sealBlock(loop);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.add(try b.readVar(1, exit), try b.readVar(2, exit)));
+        const f = try b.finish();
+
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        var img = try x86.compileModule(a, &m, .native);
+        defer img.deinit(a);
+        const bytes = img.functionBytes(0);
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var pushes: u32 = 0;
+        var loop_start: u32 = 0;
+        var loop_end: u32 = 0;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            if (s.kind == .push) pushes += 1;
+            if ((s.kind == .cond or s.kind == .jump) and s.target >= 0 and s.target < pos) {
+                loop_start = @intCast(s.target);
+                loop_end = pos;
+                break;
+            }
+            pos = s.next;
+        }
+        try t.expect(loop_end > loop_start);
+        try t.expect(pushes >= 2);
+        var loop_spills: u32 = 0;
+        pos = loop_start;
+        while (pos < loop_end) {
+            const s = dec.decode(pos).?;
+            if (s.base == @import("regalloc_check.zig").SP) loop_spills += 1;
+            pos = s.next;
+        }
+        try t.expectEqual(@as(u32, 0), loop_spills);
+
+        if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+            var jit = try JitArena.load(a, &img);
+            defer jit.deinit();
+            const run = try jit.getFn(*const fn (*const u64, u64, u64, u64, u64, u64) callconv(.c) u64, 0);
+            const val: u64 = 0x1234_5678;
+            var a0: u64 = 11;
+            var a1: u64 = 29;
+            for (0..7) |_| {
+                a0 = (a0 ^ val) +% 3;
+                a1 = (a1 ^ a0) +% 5;
+            }
+            try t.expectEqual(a0 +% a1, run(&val, 7, 11, 29, 3, 5));
+        }
     }
 }
