@@ -127,10 +127,13 @@ fn patternCallee(c: *const Crate, callee: Place) bool {
     while (c.within(at)) |inner| at = inner;
     const t = c.ast(at.buffer);
     if (t.tag(at.node) != .expr_path) return false;
-    // `.V` has no answer: only the check of the body knows its type. A refused path has its own error.
+    // `.V` has no answer: only the check of the body knows its type.
     const r = c.path(.{ .buffer = at.buffer, .node = t.as(.expr_path, at.node).path }) orelse return true;
+    // A refused path has its own error.
+    if (r.res == .err) return true;
     // A unit constructor takes no arguments.
-    return r.res == .err or r.constructs(c) and !(r.unresolved == 0 and r.res == .def and c.unit(r.res.def));
+    const unit = r.unresolved == 0 and r.res == .def and c.unit(r.res.def);
+    return r.constructs(c) and !unit;
 }
 
 pub const Walk = struct {
@@ -896,9 +899,10 @@ pub const Walk = struct {
         try w.walk(n, position);
     }
 
-    /// With this feature `{ _ }` and `gca!(_)` can stand for `_`. Any `_` that is a statement of such a block passes
-    /// here. Lowering supports none of them yet and stops.
-    fn nestedInferable(w: *Walk, position: Position) !Position {
+    /// With this feature `{ _ }`, `gca!(_)` and a const argument among the values can stand for `_`. Any `_` that is a
+    /// statement of such a block passes here. No later phase supports these yet: lowering stops at the first two, and
+    /// the check of the items refuses the third.
+    fn gatedInferable(w: *Walk, position: Position) !Position {
         if (position != .inferable) return .value;
         return if (w.c.enables(try w.c.intern("gca_min_const_items"))) .inferable else .value;
     }
@@ -1357,7 +1361,7 @@ pub const Walk = struct {
                 defer walker.owner = owner;
                 if (walker.enclosing == null) walker.enclosing = owner;
                 const plain = p.kind == .plain or p.kind == .unsafe_;
-                try walker.statements(p.stmts, if (plain) try walker.nestedInferable(position) else .value);
+                try walker.statements(p.stmts, if (plain) try walker.gatedInferable(position) else .value);
             },
             .arg_const => |p| try walker.constant(p.value, .argument, .inferable),
             inline .ty_typeof,
@@ -1428,7 +1432,7 @@ pub const Walk = struct {
                         try walker.constant(
                             arg,
                             if (legacy.param(walker.c, i)) |x| .{ .parameter = x } else .argument,
-                            try walker.nestedInferable(.inferable),
+                            try walker.gatedInferable(.inferable),
                         );
                     }
                 }
@@ -1532,7 +1536,7 @@ pub const Walk = struct {
             },
             .expr_builtin => |x| if (try @import("builtin.zig").expression(walker.c, walker.at, x)) |operand| {
                 walker.at = operand;
-                try walker.walk(operand.node, try walker.nestedInferable(position));
+                try walker.walk(operand.node, try walker.gatedInferable(position));
             },
             .root,
             .attr,
