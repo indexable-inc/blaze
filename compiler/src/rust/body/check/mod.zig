@@ -320,6 +320,7 @@ pub fn Context(comptime Q: type) type {
         pub fn add(c: *C, said: t.Fault) Refused {
             const code = said.code;
             var found = comptime_check.blamed(c, said);
+            found.body = c.b.owner;
             found.output = c.output;
             found.closure = c.lambda.scope != null;
             if (c.failures.items.len != 0) {

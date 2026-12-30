@@ -204,6 +204,8 @@ pub const Checked = union(enum) {
     /// `typed.Fault` with its types as text, because they can name variables of the check.
     pub const Fault = struct {
         origin: hir.Origin,
+        /// `typed.Fault.body`, never none.
+        body: Def,
         record_hint: Str = "",
         replacement: ids.Symbol = .empty,
         code: typed.Code,
@@ -546,6 +548,7 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
         const right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b);
         to.* = .{
             .origin = f.origin,
+            .body = if (f.body == Def.none) d else f.body,
             .code = f.code,
             .left = left,
             .record_hint = try recordHint(q, ts, f, left, right),

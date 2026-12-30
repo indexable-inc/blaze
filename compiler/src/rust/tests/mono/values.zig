@@ -154,6 +154,42 @@ test "rust.mono a number that no type can hold is told once" {
     try testing.expectEqualStrings("overflowing integer constant", found.faults[0].reason);
 }
 
+test "rust.mono a constant of the wrong type in a type or an enum is told once" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const more = "struct K<const N: u8>; struct B<const N: bool>;";
+    for ([_]S{
+        // A literal at an item, which is also evaluated on its own.
+        "struct A { x: K<1i16> }",
+        "struct A { x: [u8; 'a'] }",
+        "struct P<const N: u8 = 1i16>;",
+        "enum E { V = 1u8 }",
+        "#[repr(u8)] enum E { V = true }",
+        "static A: K<-1i16> = K;",
+        "fn f(_: K<-1i16>) {}",
+        "fn f(_: K<-'a'>) {}",
+        "fn f(_: B<-1>) {}",
+        "fn f(_: K<\"a\">) {}",
+        "fn f(_: K<b\"a\">) {}",
+        "fn f(_: K<1.5>) {}",
+        "fn f() { let _x: K<\"a\"> = K; }",
+        // A length that is checked with the body around it.
+        "fn f() { let _x = [0u8; { let _v: u8 = \"1\"; 1 }]; }",
+        "fn f() { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; }",
+        "fn f() { let _c = || [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; }",
+        "const A: usize = { let _x = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 };",
+        "struct A { x: [u8; { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; 1 }] }",
+    }) |source| try expectCodes(a, more, source, &.{308});
+    // Each error of its own is told.
+    try expectCodes(
+        a,
+        more,
+        "fn f() { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; let _v: u8 = \"2\"; 1 }]; let _v: u8 = \"3\"; }",
+        &.{ 308, 308, 308 },
+    );
+}
+
 test "rust.mono the lint for a number in a type is heard as rustc hears it" {
     var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
