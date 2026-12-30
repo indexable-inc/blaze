@@ -4105,6 +4105,22 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .code = 1,
             .text = "not checked: this number does not fit in `u8`, while evaluating `X`",
         },
+        .{
+            .src = "#![allow(overflowing_literals)] pub struct K<const N: u8 = 256>; pub fn f(x: K) -> K<0> { x }",
+            .code = 0,
+            .text = "",
+        },
+        // Its item and its body say the same of it.
+        .{
+            .src = "pub struct K<const N: u8>; pub struct S { pub x: K<256> } pub fn f() {}",
+            .code = 1,
+            .text = "due to 1 error",
+        },
+        .{
+            .src = "pub const fn bad() -> u8 { 256 } pub struct K<const N: u8>; pub fn f(_: K<{ bad() }>) {}",
+            .code = 1,
+            .text = "this number does not fit in `u8`, while evaluating `bad`",
+        },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });

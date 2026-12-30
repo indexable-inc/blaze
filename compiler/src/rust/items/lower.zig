@@ -444,7 +444,19 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (n == .none) return .no_args;
     const src = q.source(d);
     const tr = &src.tree;
-    if (tr.tag(n) == .pat_lit) return constant(q, d, c, tr.as(.pat_lit, n).value, base);
+    if (tr.tag(n) == .pat_lit) {
+        const value = tr.as(.pat_lit, n).value;
+        const negative = tr.tag(value) == .expr_unary;
+        const digits = if (negative) tr.as(.expr_unary, value).value else value;
+        if (tr.tag(digits) != .lit) return constant(q, d, c, value, base);
+        // A bound never wraps, as in the range of a pattern. `check.Within` reads the reason.
+        return try literal(q, d, digits, base, negative) orelse
+            q.failAt(
+                d,
+                digits,
+                try mem.concat(q.a, u8, &.{ "integer_out_of_range ", @tagName(q.types.get(base).prim) }),
+            );
+    }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
     const p = try paths.resolved(q, d, path, "unresolved range pattern endpoint");

@@ -130,18 +130,19 @@ pub const Fault = struct {
     watched: bool = false,
 };
 
-/// What `Checked.Fault.reason` says, and the constant that `mono/judge.zig` names behind it.
+/// What `Checked.Fault.reason` says, and what was evaluated then: the functions and constants that `mono/mod.zig` and
+/// `mono/judge.zig` name behind it.
 pub const Within = struct {
     code: typed_tree.Code,
     left: S,
-    constant: S,
+    evaluated: S,
 
     fn read(reason: S) ?Within {
         const word = mem.sliceTo(reason, ' ');
         const code = std.meta.stringToEnum(typed_tree.Code, word) orelse return null;
-        const left, const constant = mem.cut(u8, reason[word.len..], " while evaluating ") orelse
+        const left, const evaluated_ = mem.cut(u8, reason[word.len..], " while evaluating ") orelse
             .{ reason[word.len..], "" };
-        return .{ .code = code, .left = mem.trimStart(u8, left, " "), .constant = constant };
+        return .{ .code = code, .left = mem.trimStart(u8, left, " "), .evaluated = evaluated_ };
     }
 
     /// Whether the sentence for `code` says something without what only the body has.
@@ -1299,12 +1300,13 @@ fn either(
         for (lane.faults.items) |problem| {
             if (problem.cause == .item) {
                 const location = problem.at.?;
-                const key = try fmt.allocPrint(a, "{d} {d} {d} {s}", .{
-                    location.crate.options.id,
-                    location.place.buffer,
-                    location.place.node,
-                    problem.reason,
-                });
+                const place = .{ location.crate.options.id, location.place.buffer, location.place.node };
+                // The body of a constant tells by itself what its item read back.
+                if (problem.within) |x| {
+                    const bare = try fmt.allocPrint(a, "{d} {d} {d} {t}", place ++ .{x.code});
+                    if (x.evaluated.len == 0 and told.contains(bare)) continue;
+                }
+                const key = try fmt.allocPrint(a, "{d} {d} {d} {s}", place ++ .{problem.reason});
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
             const site = problem.at.?;
@@ -1457,16 +1459,21 @@ test "rust.check a fault of an item has a number, also when it comes from a body
 test "rust.check what a constant's body was refused for is read back" {
     const t = testing;
     for ([_]struct { S, ?Within, bool }{
-        .{ "mismatched_types", .{ .code = .mismatched_types, .left = "", .constant = "" }, true },
-        .{ "integer_out_of_range u8", .{ .code = .integer_out_of_range, .left = "u8", .constant = "" }, true },
+        .{ "mismatched_types", .{ .code = .mismatched_types, .left = "", .evaluated = "" }, true },
+        .{ "integer_out_of_range u8", .{ .code = .integer_out_of_range, .left = "u8", .evaluated = "" }, true },
         .{
             "mismatched_types &mut i64 while evaluating `X`",
-            .{ .code = .mismatched_types, .left = "&mut i64", .constant = "`X`" },
+            .{ .code = .mismatched_types, .left = "&mut i64", .evaluated = "`X`" },
             true,
         },
-        .{ "unsized_move str", .{ .code = .unsized_move, .left = "str", .constant = "" }, true },
-        .{ "unsized_move", .{ .code = .unsized_move, .left = "", .constant = "" }, false },
-        .{ "literal_panic", .{ .code = .literal_panic, .left = "", .constant = "" }, false },
+        .{
+            "no_method &str while evaluating `f` while evaluating `X`",
+            .{ .code = .no_method, .left = "&str", .evaluated = "`f` while evaluating `X`" },
+            true,
+        },
+        .{ "unsized_move str", .{ .code = .unsized_move, .left = "str", .evaluated = "" }, true },
+        .{ "unsized_move", .{ .code = .unsized_move, .left = "", .evaluated = "" }, false },
+        .{ "literal_panic", .{ .code = .literal_panic, .left = "", .evaluated = "" }, false },
         .{ "E0204", null, false },
     }) |case| {
         const reason, const expected, const told = case;
