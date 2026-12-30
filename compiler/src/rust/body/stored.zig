@@ -216,7 +216,7 @@ pub const Checked = union(enum) {
 
         /// For who asks for the body and leaves this at its own definition.
         pub fn reason(f: Fault, a: A) A.Error!Str {
-            return (typed.Reason{ .code = f.code, .left = f.left }).write(a);
+            return typed.Refusal.write(a, f.code, f.left);
         }
     };
     pub const Refused = struct {
@@ -576,8 +576,8 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
     const list = switch (found) {
         .errors => |list| list,
         .faults => |fs| {
-            const reason: typed.Reason = .{ .code = fs[0].code, .left = try leftText(q, at.ts, fs[0]) };
-            return q.report(d, reason.code.state(), try reason.write(q.a));
+            const code = fs[0].code;
+            return q.report(d, code.state(), try typed.Refusal.write(q.a, code, try leftText(q, at.ts, fs[0])));
         },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))

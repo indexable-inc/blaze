@@ -227,7 +227,7 @@ pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reaso
 }
 
 /// Why a body was refused, as text for an item that needs the body: "code left while evaluating `f`".
-pub const Reason = struct {
+pub const Refusal = struct {
     code: Code,
     left: []const u8 = "",
     /// The functions and constants that were evaluated then, the inner one first. Only `during` adds one.
@@ -235,9 +235,8 @@ pub const Reason = struct {
 
     const behind = " while evaluating ";
 
-    pub fn write(r: Reason, a: Allocator) Allocator.Error![]const u8 {
-        std.debug.assert(r.evaluated.len == 0);
-        return if (r.left.len == 0) @tagName(r.code) else mem.concat(a, u8, &.{ @tagName(r.code), " ", r.left });
+    pub fn write(a: Allocator, code: Code, left: []const u8) Allocator.Error![]const u8 {
+        return if (left.len == 0) @tagName(code) else mem.concat(a, u8, &.{ @tagName(code), " ", left });
     }
 
     /// `reason`, and the name of what was evaluated.
@@ -246,30 +245,11 @@ pub const Reason = struct {
     }
 
     /// Null for a reason that no body gave.
-    pub fn read(reason: []const u8) ?Reason {
+    pub fn read(reason: []const u8) ?Refusal {
         const word = mem.sliceTo(reason, ' ');
         const code = std.meta.stringToEnum(Code, word) orelse return null;
         const left, const evaluated = mem.cut(u8, reason[word.len..], behind) orelse .{ reason[word.len..], "" };
         return .{ .code = code, .left = mem.trimStart(u8, left, " "), .evaluated = evaluated };
-    }
-
-    test "rust.check the reason that a body was refused for is read back" {
-        const t = std.testing;
-        for ([_]struct { Reason, []const []const u8 }{
-            .{ .{ .code = .mismatched_types }, &.{} },
-            .{ .{ .code = .integer_out_of_range, .left = "u8" }, &.{} },
-            .{ .{ .code = .mismatched_types, .left = "&mut i64", .evaluated = "`X`" }, &.{"X"} },
-            .{ .{ .code = .no_method, .left = "&str", .evaluated = "`f` while evaluating `X`" }, &.{ "f", "X" } },
-            .{ .{ .code = .no_method, .evaluated = "`f`" }, &.{"f"} },
-        }) |case| {
-            var arena = std.heap.ArenaAllocator.init(t.allocator);
-            defer arena.deinit();
-            const expected, const evaluated = case;
-            var text = try (Reason{ .code = expected.code, .left = expected.left }).write(arena.allocator());
-            for (evaluated) |name| text = try during(arena.allocator(), text, name);
-            try t.expectEqualDeep(expected, read(text));
-        }
-        try t.expectEqual(null, read("E0204"));
     }
 };
 
@@ -530,3 +510,22 @@ pub const Code = enum(u16) {
         };
     }
 };
+
+test "rust.check the reason that a body was refused for is read back" {
+    const t = std.testing;
+    for ([_]struct { Refusal, []const []const u8 }{
+        .{ .{ .code = .mismatched_types }, &.{} },
+        .{ .{ .code = .integer_out_of_range, .left = "u8" }, &.{} },
+        .{ .{ .code = .mismatched_types, .left = "&mut i64", .evaluated = "`X`" }, &.{"X"} },
+        .{ .{ .code = .no_method, .left = "&str", .evaluated = "`f` while evaluating `X`" }, &.{ "f", "X" } },
+        .{ .{ .code = .no_method, .evaluated = "`f`" }, &.{"f"} },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const expected, const evaluated = case;
+        var text = try Refusal.write(arena.allocator(), expected.code, expected.left);
+        for (evaluated) |name| text = try Refusal.during(arena.allocator(), text, name);
+        try t.expectEqualDeep(expected, Refusal.read(text));
+    }
+    try t.expectEqual(null, Refusal.read("E0204"));
+}

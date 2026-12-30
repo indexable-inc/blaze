@@ -7,6 +7,7 @@ const std = @import("std");
 pub const Program = error{
     AssertionFailed,
     AssumptionViolated,
+    BodyFault,
     BodyNeedsItself,
     ConstantAborted,
     ConstantCycle,
@@ -57,7 +58,6 @@ pub const Ours = error{
     ArrayOffsetTooLarge,
     BadOracleResult,
     BadOracleType,
-    BodyFault,
     BorrowStatementAfterLowering,
     CallArgumentType,
     CallArity,
@@ -238,6 +238,8 @@ pub fn said(err: Program) Said {
         error.MutableStaticInConstant => "a read of memory that the program can change",
         error.NotAFunction => "a call of a pointer to no function",
         error.NotAVtable => "a trait object without a vtable",
+        // The words that come with it have the code.
+        error.BodyFault => return .{ .code = "", .text = "a body with an error" },
         // rustc has no code for these two.
         error.UnknownCode => return .{ .code = "", .text = "a digest of code that is not all known" },
         error.NotMadeGlobal => return .{

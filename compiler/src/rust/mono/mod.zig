@@ -5,6 +5,8 @@ const reads = @import("../types/reads.zig");
 const general = @import("../../fast/general.zig").general;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
+const refusals = @import("refusals.zig");
+const Reason = @import("../state.zig").Reason;
 const ids = @import("../ids.zig");
 const tys = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
@@ -639,7 +641,9 @@ pub const Queue = struct {
 
     const Diagnostics = struct { fault: ?S, site: ?code.constants.Site, step: ?Step, at: Def, mark: DB.Worker.Mark };
 
-    fn diagnostics(self: *Queue) Diagnostics {
+    /// What was said so far, for `restore`. What fails from here on starts with nothing said.
+    fn setAside(self: *Queue) Diagnostics {
+        defer self.out.fault, self.out.flow_site, self.out.step, self.out.constant = .{ null, null, null, .none };
         return .{
             .fault = self.out.fault,
             .site = self.out.flow_site,
@@ -681,8 +685,7 @@ pub const Queue = struct {
         var kept = false;
         // What is not kept leaves the origin of what is, for one who asked without bounds.
         defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
-        const saved = self.diagnostics();
-        self.out.constant = .none;
+        const saved = self.setAside();
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -692,19 +695,10 @@ pub const Queue = struct {
                 break :cycle .cycle;
             },
             else => .{
-                .fault = if (self.q.behind(err)) |f|
-                    .{ .state = f.state, .reason = f.reason }
-                else
-                    .{
-                        .state = .of(err),
-                        .reason = try self.q.symbol(try blaming(
-                            self.q,
-                            self.scratch,
-                            def,
-                            self.out.constant,
-                            try @import("refusals.zig").words(self.scratch, err, self.out.fault),
-                        )),
-                    },
+                .fault = fault: {
+                    const told = try self.failure(err).told(self.q, self.scratch, def);
+                    break :fault .{ .state = told.state, .reason = try self.q.symbol(told.text) };
+                },
             },
         };
         self.restore(saved);
@@ -715,36 +709,46 @@ pub const Queue = struct {
         return answer;
     }
 
-    /// `reason`, why `d` has no value, with the name of what failed if that is another item.
-    pub fn blaming(q: *DB.Worker, a: A, d: Def, at: Def, reason: []const u8) A.Error![]const u8 {
-        // One that has no name stands in an item that has.
-        var items_ = [2]Def{ d, at };
-        for (&items_) |*x| {
-            while (x.* != Def.none and q.kind(x.*) == .anon_const) x.* = q.parent(x.*) orelse Def.none;
+    /// Why a constant or static has no value: `at` is the one that failed first.
+    pub const Failure = struct {
+        err: anyerror,
+        at: Def,
+        words: ?[]const u8,
+        query: ?items.Fault,
+
+        /// What to say of `d`, which has no value for this reason. It names what failed if that is another item.
+        pub fn told(f: Failure, q: *DB.Worker, a: A, d: Def) A.Error!Reason {
+            const at = if (f.query != null and (f.at == d or f.at == Def.none)) f.query.?.def else f.at;
+            const failed = withName(q, at);
+            const text = if (f.query) |x| q.text(x.reason) else try refusals.words(a, f.err, f.words);
+            return .{
+                .state = if (f.query) |x| x.state else if (refusals.program(f.err) == null) .gap else .wrong,
+                .text = if (failed == Def.none or failed == withName(q, d) or q.name(failed) == .empty)
+                    text
+                else
+                    try typed_tree.Refusal.during(a, text, q.text(q.name(failed))),
+            };
         }
-        const asked, const failed = items_;
-        if (failed == Def.none or failed == asked or q.name(failed) == .empty) return reason;
-        return typed_tree.Reason.during(a, reason, q.text(q.name(failed)));
+
+        /// `d`, or the item around a constant that has no name.
+        fn withName(q: *DB.Worker, d: Def) Def {
+            var at = d;
+            while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
+            return at;
+        }
+    };
+
+    /// Before `restore`, which forgets why a query failed, also one that another lane has reported.
+    fn failure(self: *Queue, err: anyerror) Failure {
+        return .{ .err = err, .at = self.out.constant, .words = self.out.fault, .query = self.q.behind(err) };
     }
 
-    /// Why a constant or static has no value: `at` is the one that failed first.
-    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
-
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
-        const saved = self.diagnostics();
-        self.out.fault = null;
-        self.out.flow_site = null;
-        self.out.constant = .none;
+        const saved = self.setAside();
         const failed: ?Failure = if (if (self.q.kind(d) == .static)
             self.bind(d, 0)
         else
-            self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
-            .err = err,
-            .at = self.out.constant,
-            .words = self.out.fault,
-            // forget clears the worker's reason even when another lane already reported it.
-            .query = self.q.behind(err),
-        };
+            self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| self.failure(err);
         self.restore(saved);
         return failed;
     }
@@ -1734,13 +1738,13 @@ pub const Queue = struct {
             .faults => |fs| {
                 const f = fs[0];
                 const reason = try f.reason(self.a);
-                // A constant that calls `d` is not wrong itself. `blaming` names the constants.
+                // A constant that calls `d` is not wrong itself. `Failure.told` names the constants.
                 const called = self.nested != 0 and switch (q.kind(d)) {
                     .fn_, .assoc_fn => true,
                     else => false,
                 };
                 self.out.fault = if (called)
-                    try typed_tree.Reason.during(self.a, reason, q.text(q.name(d)))
+                    try typed_tree.Refusal.during(self.a, reason, q.text(q.name(d)))
                 else
                     reason;
                 if (f.member) self.out.member = q.text(f.name);

@@ -49,7 +49,7 @@ pub fn convert(c: anytype, e: hir.Expr, expected: ?T, form: Form) anyerror!?T {
                 return c.fault(e, .integer_out_of_range, input, .err);
             }
             if (negative) _ = try c.expr(node.unary.value, input);
-            break :blk .{ .number = if (negative) 0 -% x.value else x.value };
+            break :blk .{ .number = hir.integerBits(c.b.exprs, node).? };
         },
         .list => |length| blk: {
             const array = c.ts.get(input).array;

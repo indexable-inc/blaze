@@ -1549,7 +1549,7 @@ const Builder = struct {
                 switch (unary_expr.op) {
                     .deref => try builder.readInto(expression, expr_type, destination, expr_origin),
                     .neg => {
-                        if (hir.integerBits(builder.h.exprs, .{ .unary = unary_expr })) |bits| {
+                        if (hir.integerBits(builder.h.exprs, builder.h.exprs[expr_index])) |bits| {
                             return builder.assign(
                                 destination,
                                 .{ .use = try builder.integer(expr_type, bits) },

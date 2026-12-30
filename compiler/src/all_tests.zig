@@ -164,6 +164,7 @@ comptime {
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
     _ = @import("rust/body/stored.zig");
+    _ = @import("rust/body/typed.zig");
     _ = @import("rust/check.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");
