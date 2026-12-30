@@ -1,5 +1,6 @@
-//! A character as Rust source text, so that a reader can tell it from every other one.
+//! A character or a text as Rust source, so that a reader can tell each character from every other one.
 const std = @import("std");
+const assert = std.debug.assert;
 const Io = std.Io;
 const W = *Io.Writer;
 
@@ -67,6 +68,14 @@ const unseen = [_][2]u21{
     .{ 0x100000, 0x10fffd },
 };
 
+comptime {
+    var end: u21 = 0;
+    for (unseen) |run| {
+        assert(end < run[0] and run[0] <= run[1]);
+        end = run[1];
+    }
+}
+
 /// `c` as a `char` literal.
 pub fn character(w: W, c: u21) Io.Writer.Error!void {
     try w.writeByte('\'');
@@ -74,8 +83,16 @@ pub fn character(w: W, c: u21) Io.Writer.Error!void {
     try w.writeByte('\'');
 }
 
+/// `text`, which is UTF-8, as a string literal.
+pub fn string(w: W, text: []const u8) Io.Writer.Error!void {
+    try w.writeByte('"');
+    var rest = std.unicode.Utf8View.initUnchecked(text).iterator();
+    while (rest.nextCodepoint()) |c| try letter(w, c, '"');
+    try w.writeByte('"');
+}
+
 /// `c` between two of `quote`. ASCII is as rustc writes it, and so is what `unseen` has.
-pub fn letter(w: W, c: u21, quote: u8) Io.Writer.Error!void {
+fn letter(w: W, c: u21, quote: u8) Io.Writer.Error!void {
     switch (c) {
         0 => return w.writeAll("\\0"),
         '\t' => return w.writeAll("\\t"),
@@ -114,4 +131,14 @@ test "rust.types.escape writes a character that a reader can tell from the other
         try character(&w, c);
         try t.expectEqualStrings(expected, w.buffered());
     }
+    var count: usize = 0;
+    for (unseen) |run| count += run[1] - run[0] + 1;
+    try t.expectEqual(142181, count);
+}
+
+test "rust.types.escape writes a text in one line" {
+    var buffer: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try string(&w, "it's \"\u{e9}\"\n\u{202e}\\");
+    try std.testing.expectEqualStrings("\"it's \\\"\u{e9}\\\"\\n\\u{202e}\\\\\"", w.buffered());
 }

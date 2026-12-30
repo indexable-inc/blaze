@@ -221,7 +221,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) Io.Writer.Error!voi
             try term(w, ts, q, x.ty, n);
             try generics(w, ts, q, ts.items(x.fields), n);
         },
-        .ct_str => |x| try w.print("\"{s}\"", .{q.text(x.text)}),
+        .ct_str => |x| try escape.string(w, q.text(x.text)),
         .ct_unevaluated => |x| {
             const word = q.text(q.name(x.def));
             try w.print("const {s}", .{if (word.len == 0) "{..}" else word});

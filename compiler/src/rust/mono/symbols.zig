@@ -145,6 +145,8 @@ test "rust.mono symbols spell what a linker cannot hold" {
         .{ "<&[u8] as core::fmt::Debug>", "51_$LT$$RF$$u5b$u8$u5d$$u20$as$u20$core..fmt..Debug$GT$" },
         .{ "{{closure}}", "25_$u7b$$u7b$closure$u7d$$u7d$" },
         .{ "\u{e9}t", "6_$ue9$t" },
+        .{ "<K<-1>>", "21_$LT$K$LT$$u2d$1$GT$$GT$" },
+        .{ "<K<'\\n'>>", "31_$LT$K$LT$$u27$$u5c$n$u27$$GT$$GT$" },
     }) |case| {
         var out: Io.Writer.Allocating = .init(t.allocator);
         defer out.deinit();
