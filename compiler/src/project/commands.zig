@@ -4181,6 +4181,36 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             .text = "error: this number does not fit in `u8`",
         },
         .{
+            .src = "pub struct K<const N: u8>; pub fn g(#[allow(overflowing_literals)] K::<256> {}: &K<0>) {} pub fn f() {}",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; pub trait T { fn g(#[allow(overflowing_literals)] _x: K<256>, _y: K<256>) -> K<256>; } pub fn f() {}",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; unsafe extern \"C\" { fn g(#[allow(overflowing_literals)] _x: *const K<256>); } pub fn f() {}",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; pub fn f() { let _x = 0 as *const fn(#[allow(overflowing_literals)] K<256>); }",
+            .code = 0,
+            .text = "",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; pub trait T { fn g(#[allow(overflowing_literals)] _x: u8, #[deny(overflowing_literals)] _y: K<256>); } pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`",
+        },
+        .{
+            .src = "pub struct K<const N: u8>; pub trait T { fn g(#[allow(overflowing_literals)] _x: u8); fn h(_x: K<256>); } pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`",
+        },
+        .{
             .src = "pub struct K<const N: u8>; pub struct P<#[allow(overflowing_literals)] T = K<256>>(T); pub fn f() {}",
             .code = 1,
             .text = "error: this number does not fit in `u8`",
@@ -4198,6 +4228,12 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         // Its item and its body say the same of it.
         .{
             .src = "pub struct K<const N: u8>; pub struct S { pub x: K<256> } pub fn f() {}",
+            .code = 1,
+            .text = "due to 1 error",
+        },
+        // So do the constants around it.
+        .{
+            .src = "pub struct K<const N: u8>; pub fn g(_: K<{ let _k: K<256>; 1 }>) {} pub fn f() {}",
             .code = 1,
             .text = "due to 1 error",
         },

@@ -338,6 +338,9 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const pats = try b.a.alloc(P, nodes.len);
     for (nodes, params, pats) |n, *out, *pat| {
         const p = b.tree().as(.param, n);
+        const outside = b.wraps;
+        defer b.wraps = outside;
+        b.heed(n);
         pat.* = try b.pat(p.pat, .{ .param = true });
         out.ty = try b.optType(p.ty);
     }

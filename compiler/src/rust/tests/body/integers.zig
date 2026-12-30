@@ -119,6 +119,14 @@ test "rust.body the lint for numbers that do not fit is heard as rustc hears it"
         .{ "fn f(x:u8)->u8{match x{#[allow(overflowing_literals)] 0=>256,_=>0}}", true },
         .{ "fn f(x:u8)->u8{match x{#[allow(overflowing_literals)] 0=>1,_=>256}}", false },
         .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{256=>1,_=>0}}", true },
+        .{ "fn f(#[allow(overflowing_literals)] (_|256):u8){}", true },
+        .{ "fn f(#[allow(overflowing_literals)] _:u8,(_|256):u8){}", false },
+        .{ "fn f(){let _=|#[allow(overflowing_literals)] (_|256):u8|{};}", true },
+        .{ "fn f(){let _=|#[allow(overflowing_literals)] _:u8|256u8;}", false },
+        .{ "fn f()->S{S{#[allow(overflowing_literals)] x:256,y:0}} struct S{x:u8,y:u8}", true },
+        .{ "fn f()->S{S{#[allow(overflowing_literals)] x:0,y:256}} struct S{x:u8,y:u8}", false },
+        // One on the field of a pattern does not count for a literal, as in rustc.
+        .{ "fn f(s:S){match s{S{#[allow(overflowing_literals)] x:256}=>{},_=>{}}} struct S{x:u8}", false },
         // A range is not a matter of a lint.
         .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{0..=256=>1,_=>0}}", false },
         .{ "macro_rules! big{()=>{256}} fn f()->u8{big!()}", false },

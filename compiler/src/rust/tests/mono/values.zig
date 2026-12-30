@@ -92,6 +92,13 @@ test "rust.mono an argument, a length and a number of a variant say what is wron
         .{ "struct B { x: [u8; " ++ moves ++ "] }", &.{382} },
         .{ "#[repr(u8)] enum E { V = " ++ moves ++ " }", &.{382} },
         .{ "const fn two(a: N) -> u8 { let _b = a; let _c = a; 1 } fn f(_: K<{ two(N) }>) {}", &.{ 382, 382 } },
+        // A constant inside others, which do not say it again.
+        .{ "fn f(_: [u8; { let _k: [u8; " ++ moves ++ "] = [0; 1]; 1 }]) {}", &.{382} },
+        .{
+            "struct B { x: [u8; { let _k: [u8; { let _k: [u8; " ++ moves ++ "] = [0; 1]; 1 }] = [0; 1]; 1 }] }",
+            &.{382},
+        },
+        .{ "const A: u8 = { let _k: [u8; " ++ moves ++ "] = [0; 1]; 1 }; fn f(_: K<A>) {}", &.{382} },
     }) |case| try expectCodes(arena.allocator(), "struct N; struct K<const M: u8>;", case[0], case[1]);
 }
 

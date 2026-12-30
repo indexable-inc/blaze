@@ -6,6 +6,7 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
 const collect = @import("collect.zig");
+const attributes = @import("attrs.zig");
 const Crate = @import("crate.zig").Crate;
 const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
@@ -360,7 +361,15 @@ pub const Walk = struct {
         }
     }
 
+    /// Without a body, what the parameters say of a lint counts for the whole signature, as in rustc.
+    fn heedSignature(w: *Walk, params: tree.List) !void {
+        for (w.ast().list(params)) |n| {
+            try w.heed(try w.enabled(.{ .buffer = w.at.buffer, .node = n }, w.ast().leveling(n)) orelse continue);
+        }
+    }
+
     fn function(w: *Walk, f: @FieldType(tree.Node, "item_fn")) !void {
+        if (f.body == .none) try w.heedSignature(f.params);
         // A lifetime used only in the output, or in a predicate, is early-bound.
         // Delay recording signature uses until the last constraint has been seen.
         if (f.generics != .none and w.ast().tag(f.generics) == .generics) {
@@ -793,7 +802,7 @@ pub const Walk = struct {
     /// The attributes of a part of the body. Null if they leave it out.
     fn enabled(w: *Walk, p: Place, l: tree.List) !?[]const Place {
         if (l.len == 0) return &.{};
-        if (try @import("attrs.zig").read(w.c, p, l)) |found| return found.places;
+        if (try attributes.read(w.c, p, l)) |found| return found.places;
         try w.c.inactive.put(w.c.work, p, {});
         return null;
     }
@@ -801,18 +810,17 @@ pub const Walk = struct {
     /// Adds those of `attrs` that set the level of a lint to `levels`. The caller takes them off again when it leaves
     /// the part of the body that has them.
     fn heed(w: *Walk, attrs: []const Place) !void {
-        for (attrs) |at| switch (@import("proc.zig").word(w.c, at) orelse continue) {
-            known("allow"), known("warn"), known("expect"), known("deny"), known("forbid") => try w.levels.append(
-                w.a,
-                at,
-            ),
+        for (attrs) |at| switch (attributes.wordOf(w.c, at) orelse continue) {
+            known("allow"), known("warn"), known("expect"), known("deny"), known("forbid") => {
+                try w.levels.append(w.a, at);
+            },
             else => {},
         };
     }
 
     /// `levels` as the attributes of a new definition in this body. Its own body or items are read without the body
     /// around it.
-    pub fn leveled(w: *const Walk) !@import("attrs.zig").Attrs {
+    pub fn leveled(w: *const Walk) !attributes.Attrs {
         return if (w.levels.items.len == 0) .{} else .{ .places = try w.c.a.dupe(Place, w.levels.items) };
     }
 
@@ -866,7 +874,7 @@ pub const Walk = struct {
         return w.attributed(n, kind, if (kind == .anon_const) try w.leveled() else .{});
     }
 
-    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: @import("attrs.zig").Attrs) !ids.Def {
+    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: attributes.Attrs) !ids.Def {
         return w.c.add(
             .{
                 .kind = kind,
@@ -1056,10 +1064,9 @@ pub const Walk = struct {
             else => &.{},
         };
         switch (node) {
-            // Those of a macro call set no level, and those of a parameter one for its pattern.
-            .param, .param_self, .stmt_macro => {},
-            inline .stmt_expr, .expr_attrs => |x| if (t.tag(x.value) != .expr_macro) try walker.heed(attrs),
-            else => try walker.heed(attrs),
+            // Those of a parameter are for its pattern, or for the whole signature if that has no body.
+            .param, .param_self => {},
+            else => if (t.leveling(node_index).len != 0) try walker.heed(attrs),
         }
         if (node == .expr_attrs and t.tag(node.expr_attrs.value) == .expr_closure) walker.attrs = attrs;
         switch (node) {
@@ -1271,6 +1278,7 @@ pub const Walk = struct {
                 defer walker.restore(checkpoint);
                 walker.barrier += 1;
                 defer walker.barrier -= 1;
+                if (tag == .ty_fn) try walker.heedSignature(p.params);
                 try walker.binder(p.binder);
                 try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {

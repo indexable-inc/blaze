@@ -353,7 +353,7 @@ const Lane = struct {
     tables: std.heap.ArenaAllocator,
     depth: Depth,
     faults: ArrayList(Fault) = .empty,
-    /// Bodies whose own faults are in `faults`. Who asks for such a body leaves its first reason at the item too.
+    /// Definitions whose reason stands in `faults` at a better place. Who asks for one leaves the reason at it too.
     refused: ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
     checked: usize = 0,
     watched: usize = 0,
@@ -401,6 +401,7 @@ const Lane = struct {
             const other = f.other_impl;
             const reason = l.q.text(f.reason);
             const within: ?Within = .read(reason);
+            try l.covers(f.def, reason);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
@@ -569,6 +570,23 @@ const Lane = struct {
 
     /// The body of `d` has a fault of its own, so an item that needs it does not tell the same of it.
     fn refuses(l: *Lane, d: Def, reason: S) !void {
+        try l.repeats(d, reason);
+        try l.covers(d, reason);
+    }
+
+    /// `d` is told with `reason`. Each constant that it stands in has no value for the same reason, and does not tell
+    /// that again. Behind the first with a name another reason would start, as `mono.refusals.Failure` adds the name.
+    fn covers(l: *Lane, d: Def, reason: S) !void {
+        var at = d;
+        while (l.q.parent(at)) |outer| : (at = outer) switch (l.q.kind(outer)) {
+            .anon_const => try l.repeats(outer, reason),
+            .const_, .assoc_const, .static => return l.repeats(outer, reason),
+            else => if (l.q.name(outer) != .empty) return,
+        };
+    }
+
+    /// An item fault at `d` with this reason says nothing new.
+    fn repeats(l: *Lane, d: Def, reason: S) !void {
         const c = l.q.db.crates.forReport(d.crate);
         try l.refused.append(l.keep, .{
             .crate = @backingInt(c.options.id),
@@ -1301,6 +1319,7 @@ fn either(
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
     for (lanes) |*lane| {
+        try lane.queries();
         for (lane.refused.items) |r| {
             try told.put(
                 a,
@@ -1315,7 +1334,6 @@ fn either(
     const unsettled = try a.alloc(bool, db.offsets.len);
     @memset(unsettled, false);
     for (lanes) |*lane| {
-        try lane.queries();
         report.checked += lane.checked;
         report.watched += lane.watched;
         report.typed_ns += lane.typed_ns;
