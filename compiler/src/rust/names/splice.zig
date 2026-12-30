@@ -802,15 +802,9 @@ fn parse(
     buffer.tree = state.tree;
     for (first..buffer.tree.len()) |i| {
         const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
-        if (buffer.tree.tag(n) != .attr) continue;
+        const word = buffer.tree.attributeWord(n) orelse continue;
         // It would add nodes while somebody holds the tree.
-        const path = buffer.tree.as(.path, buffer.tree.as(.attr, n).path);
-        if (path.segments.len == 1 and
-            buffer.tokens.text.at(@backingInt(buffer.tree.token(buffer.tree.list(path.segments)[0]))) ==
-                known("cfg_attr"))
-        {
-            return error.NotSpliced;
-        }
+        if (buffer.tokens.text.at(@backingInt(word)) == known("cfg_attr")) return error.NotSpliced;
     }
     try @import("files.zig").spell(a, &buffer.tree, &buffer.tokens, c.symbols, file.src, start, first);
     return node;

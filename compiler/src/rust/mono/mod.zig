@@ -228,15 +228,18 @@ pub const Product = struct {
     audit_rows: bool = false,
     capabilities: []const u16 = &.{},
     effects: []const @import("../effect.zig").Row = &.{},
+    /// Why, in words, where the error does not say it all.
     fault: ?S = null,
     /// The definition whose body `fault` refuses, if it is about one.
     body: Def = Def.none,
+    /// Where in the source the flow of `body` is refused.
     flow_site: ?code.constants.Site = null,
     /// The member of an `inline for` that causes the fault.
     member: S = "",
     /// The step that refused `fault`; null means code generation itself.
     step: ?Step = null,
     at: Def = Def.none,
+    /// The constant or static that failed first, the innermost.
     constant: Def = Def.none,
     bytes: u64 = 0,
 
@@ -718,13 +721,7 @@ pub const Queue = struct {
 
     /// Before `restore`, which forgets why a query failed, also one that another lane has reported.
     fn failure(self: *Queue, err: anyerror) refusals.Failure {
-        return .{
-            .err = err,
-            .at = self.out.constant,
-            .words = self.out.fault,
-            .body = self.out.body,
-            .query = self.q.behind(err),
-        };
+        return .{ .err = err, .said = self.out.say(.{}), .query = self.q.behind(err) };
     }
 
     pub fn trial(self: *Queue, d: Def) A.Error!?refusals.Failure {
@@ -2257,12 +2254,7 @@ pub const Queue = struct {
         switch (known.result) {
             .private => unreachable,
             .failed => |f| {
-                _ = self.out.say(.{
-                    .fault = f.text,
-                    .flow_site = f.flow_site,
-                    .step = f.step,
-                    .constant = f.constant,
-                });
+                _ = self.out.say(f.said);
                 self.out.member = f.member;
                 if (f.fault) |fault| try self.q.note(fault);
                 return f.err;

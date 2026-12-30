@@ -4,6 +4,7 @@
 const std = @import("std");
 const Def = @import("../ids.zig").Def;
 const items = @import("../items/mod.zig");
+const Product = @import("mod.zig").Product;
 const DB = items.CrateDatabase;
 const Reason = state.Reason;
 const Kept = state.Kept;
@@ -275,25 +276,26 @@ pub fn said(err: Program) Said {
     return .{ .code = "E0080", .text = text };
 }
 
-/// Why a constant or static has no value: `at` is the one that failed first.
+/// Why a constant or static has no value.
 pub const Failure = struct {
     err: anyerror,
-    at: Def,
-    words: ?[]const u8,
-    /// The definition whose body `words` refuse, or none.
-    body: Def,
+    said: Product.Said,
     query: ?items.Fault,
 
     /// What to say of `d`, which has no value for this reason. It names what failed if that is another item.
     pub fn told(f: Failure, q: *DB.Worker, a: A, d: Def) A.Error!Kept {
+        const at = f.said.constant;
         const why: Reason, const own = if (f.query) |x|
             .{ .{ .state = x.state, .text = q.text(x.reason) }, x.def }
         else
-            .{ .{ .state = if (program(f.err) == null) .gap else .wrong, .text = try words(a, f.err, f.words) }, f.at };
-        const inner = f.at != d and f.at != Def.none;
-        const failed = withName(q, if (inner) f.at else own);
+            .{
+                .{ .state = if (program(f.err) == null) .gap else .wrong, .text = try words(a, f.err, f.said.fault) },
+                at,
+            };
+        const inner = at != d and at != Def.none;
+        const failed = withName(q, if (inner) at else own);
         // A fault of `d` repeats none, unless it is in the body.
-        const from = if (inner) f.at else if (f.body != Def.none) f.body else if (own != d) own else Def.none;
+        const from = if (inner) at else if (f.said.body != Def.none) f.said.body else if (own != d) own else Def.none;
         const named = failed != Def.none and failed != withName(q, d) and q.name(failed) != .empty;
         return .{
             .state = why.state,

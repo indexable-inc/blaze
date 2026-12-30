@@ -1,5 +1,6 @@
 //! Importable spellings, indexed on the first miss.
 const std = @import("std");
+const wordOf = @import("attrs.zig").wordOf;
 const ids = @import("../ids.zig");
 const defs = @import("defs.zig");
 const imports = @import("imports.zig");
@@ -179,11 +180,8 @@ pub fn eligible(c: *const Crate, item: Def) bool {
     const h = c.home(d);
     for (h.attrs(d)) |p| {
         const t = h.ast(p.buffer);
-        if (t.tag(p.node) != .attr) continue;
+        const word = h.text(wordOf(h, p) orelse continue);
         const attr = t.as(.attr, p.node);
-        const path = t.list(t.as(.path, attr.path).segments);
-        if (path.len != 1) continue;
-        const word = h.text(h.symbol(p, t.token(path[0])));
         if (mem.eql(u8, word, "deprecated")) return false;
         if (!mem.eql(u8, word, "doc")) continue;
         const view = h.view(p.buffer);

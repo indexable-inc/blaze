@@ -159,11 +159,8 @@ const Attribute = struct {
     fn get(q: anytype, d: Def, p: defs.Place) ?Attribute {
         const src = q.src(d, p);
         const t = &src.tree;
-        if (t.tag(p.node) != .attr) return null;
+        const token = t.attributeWord(p.node) orelse return null;
         const a = t.as(.attr, p.node);
-        const path = t.as(.path, a.path);
-        if (path.segments.len != 1 or path.global != .no) return null;
-        const token = t.token(t.list(path.segments)[0]);
         return .{
             .name = src.tokens.text.at(@backingInt(token)),
             .tokens = &src.tokens,

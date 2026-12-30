@@ -231,11 +231,8 @@ const Walk = struct {
             else => return,
         }
         for (t.list(attrs)) |n| {
-            if (t.tag(n) != .attr) continue;
-            const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
-            if (path.len == 1 and mem.eql(u8, w.word(t.token(path[0])), "track_caller")) {
-                try w.needs(t.token(n), "closure_track_caller");
-            }
+            const name = t.attributeWord(n) orelse continue;
+            if (mem.eql(u8, w.word(name), "track_caller")) try w.needs(t.token(n), "closure_track_caller");
         }
     }
 
@@ -359,10 +356,9 @@ const Walk = struct {
                 for (t.list(x.items)) |n| if (t.tag(n) == .item_type) try w.needs(t.token(n), "extern_types");
             },
             .item_union => |x| for (t.list(x.attrs)) |n| {
-                if (t.tag(n) != .attr) continue;
+                const name = t.attributeWord(n) orelse continue;
+                if (!mem.eql(u8, w.word(name), "repr")) continue;
                 const attr = t.as(.attr, n);
-                const path = t.list(t.as(.path, attr.path).segments);
-                if (path.len != 1 or !mem.eql(u8, w.word(t.token(path[0])), "repr")) continue;
                 const v = w.c.view(w.at.buffer);
                 for (@backingInt(attr.args.start)..@backingInt(attr.args.end)) |i| {
                     if (tt.ident(v.tokens.tags[i]) and mem.eql(u8, v.word(@intCast(i)), "transparent")) {

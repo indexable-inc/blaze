@@ -154,6 +154,66 @@ test "rust.mono a number that no type can hold is told once" {
     try testing.expectEqualStrings("overflowing integer constant", found.faults[0].reason);
 }
 
+test "rust.mono the lint for a number in a type is heard as rustc hears it" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const more = "struct K<const N: u8>; impl K<0> { fn same() {} }";
+    // The greatest numbers of a type fit, and what is allowed wraps.
+    for ([_]S{
+        "#[repr(i128)] enum E { A = 170141183460469231731687303715884105727 } fn f() -> [u8; (E::A as i128 >> 126) as usize] { [0] }",
+        "#[repr(u128)] enum E { A = 0xffffffff_ffffffff_ffffffff_ffffffff }",
+        "#[allow(overflowing_literals)] #[repr(usize)] enum E { A = 0x1_0000_0000_0000_0005 } fn f() -> [u8; E::A as usize] { [0; 5] }",
+        "#[allow(overflowing_literals)] #[repr(u8)] enum E { A = 0x105 } fn f() -> [u8; E::A as usize] { [0; 5] }",
+        "mod m { #![allow(overflowing_literals)] fn f() -> [u8; 0x1_0000_0000_0000_0005] { [0; 5] } }",
+        "mod m { #![allow(overflowing_literals)] struct P<const N: u8 = 256>; impl P<0> { fn same() {} } fn f() { <P>::same() } }",
+        "fn f() { #[allow(overflowing_literals)] let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
+        "fn f() { #[allow(overflowing_literals)] <K<256>>::same(); }",
+        "fn f() { #[allow(overflowing_literals)] <K<{ 256 }>>::same(); }",
+        "fn f() { match 1u8 { #[allow(overflowing_literals)] 1 => <K<256>>::same(), _ => () } }",
+        "fn f() { #[allow(overflowing_literals)] { static W: u8 = 256; fn g() { <K<256>>::same() } } }",
+        "macro_rules! t { () => { <K<256>>::same() } } fn f() { #[allow(overflowing_literals)] { t!(); } }",
+        "fn g(#[allow(overflowing_literals)] K::<256> {}: &K<0>) {}",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: K<256>, _y: K<256>) -> K<256>; }",
+        "unsafe extern \"C\" { fn g(#[allow(overflowing_literals)] _x: *const K<256>); }",
+        "fn f() { let _x = 0 as *const fn(#[allow(overflowing_literals)] K<256>); }",
+        "trait T { fn g(#[cfg_attr(all(), allow(overflowing_literals))] _x: K<256>, _y: K<0>); fn h(#[cfg_attr(all(), allow(overflowing_literals))] _x: K<256>, _y: K<0>); }",
+        "struct P<#[allow(overflowing_literals)] const N: u8 = 256>;",
+    }) |source| try expectCodes(a, more, source, &.{});
+    for ([_]S{
+        "#[repr(u8)] enum E { A = 0x105 }",
+        "struct P<const N: u8 = 256>;",
+        "type A = K<256>;",
+        "fn f() { let _: [u8; 0x1_0000_0000_0000_0005] = [0; 5]; }",
+        "fn f() { let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
+        "fn f() { #[allow(overflowing_literals)] let _y = 1; <K<256>>::same(); }",
+        "fn f() { #[allow(overflowing_literals)] { #[deny(overflowing_literals)] <K<256>>::same(); } }",
+        "#[allow(overflowing_literals)] #[deny(overflowing_literals)] static W: u8 = 256;",
+        "macro_rules! t { () => { <K<256>>::same() } } fn f() { #[allow(overflowing_literals)] t!(); }",
+        "macro_rules! t { () => { <K<256>>::same() } } fn f() { #[allow(overflowing_literals)] t!() }",
+        "macro_rules! u { () => { 256u8 } } fn f() { #[allow(overflowing_literals)] u!(); }",
+        "macro_rules! u { () => { 256u8 } } fn f() { let _ = [#[allow(overflowing_literals)] u!()]; }",
+        "fn g(#[allow(overflowing_literals)] _: K<256>) {}",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: u8, #[deny(overflowing_literals)] _y: K<256>); }",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: u8); fn h(_x: K<256>); }",
+        "unsafe extern \"C\" { fn g(_: *const K<256>, #[allow(overflowing_literals)] ...); }",
+        "struct P<#[allow(overflowing_literals)] T = K<256>>(T);",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        var told: usize = 0;
+        for ((try report(a, more, source)).faults) |f| {
+            const code: check.BodyCode = switch (f.cause) {
+                .cut => continue,
+                .typed => |code| .{ .typed = code },
+                else => if (f.within) |x| x.code else return error.OtherFault,
+            };
+            try testing.expectEqual(check.BodyCode{ .typed = .integer_out_of_range }, code);
+            told += 1;
+        }
+        try testing.expectEqual(1, told);
+    }
+}
+
 test "rust.mono every constant and static has a value, used or not" {
     const t = testing;
     var arena: heap.ArenaAllocator = .init(t.allocator);

@@ -199,9 +199,7 @@ pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
             return r.kind == .derive_const;
         }
     }
-    const t = c.ast(at.buffer);
-    const q = t.as(.path, t.as(.attr, at.node).path);
-    if (c.unkeyed.expander != null and q.segments.len == 1 and q.global == .no) {
+    if (c.unkeyed.expander != null and wordOf(c, at) != null) {
         try proc.candidate(c, item, at, entry.value);
     } else try c.fault(at, .gap, entry.value);
     return null;
@@ -601,10 +599,10 @@ fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
 fn feature(h: *const Crate, d: ids.Def, attr: Str, key: Str) bool {
     for (h.attrs(d)) |at| {
         const t = h.ast(at.buffer);
-        if (t.tag(at.node) != .attr) continue;
+        const word = t.attributeWord(at.node) orelse continue;
         const a = t.as(.attr, at.node);
         const v = h.view(at.buffer);
-        if (!eq(v.word(@backingInt(t.token(a.path))), attr)) continue;
+        if (!eq(v.word(@backingInt(word)), attr)) continue;
         const start = @backingInt(a.args.start);
         const end = @backingInt(a.args.end);
         if (end > start and end - start >= 5 and eq(v.word(start + 1), "feature") and eq(v.word(start + 3), key)) {

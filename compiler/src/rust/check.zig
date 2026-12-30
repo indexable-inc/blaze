@@ -126,6 +126,12 @@ pub const BodyCode = union(enum) {
     typed: typed_tree.Code,
     flow: FlowCode,
 
+    comptime {
+        // `Within.read` would take one of two with the same name for the other.
+        @setEvalBranchQuota(100_000);
+        for (std.meta.fieldNames(FlowCode)) |name| std.debug.assert(!@hasField(typed_tree.Code, name));
+    }
+
     pub fn cause(x: BodyCode) Cause {
         return switch (x) {
             inline else => |code, step| @unionInit(Cause, @tagName(step), code),
@@ -1515,10 +1521,6 @@ test "rust.check the reason of an item says which step refused a body, if one di
         .{ "bound lifetimes of a trait", null },
         .{ "E0204", null },
     }) |case| try t.expectEqualDeep(case[1], if (Within.read(case[0])) |x| x.code else null);
-    // Else one of them would be read as the other.
-    for (std.enums.values(FlowCode)) |code| {
-        try t.expectEqual(null, std.meta.stringToEnum(typed_tree.Code, @tagName(code)));
-    }
 }
 
 test "rust.check a check pauses only where a crate ends" {

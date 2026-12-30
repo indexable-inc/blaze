@@ -32,17 +32,17 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     }
     const failure = (try queue.trial(d)) orelse return;
     const err = failure.err;
+    const at = failure.said.constant;
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    if (kind == .static and err == error.ConstantCycle and q.kind(failure.at) == .static) {
-        if (failure.at == d) return q.fail(d, "E0080 a static reads itself");
+    if (kind == .static and err == error.ConstantCycle and q.kind(at) == .static) {
+        if (at == d) return q.fail(d, "E0080 a static reads itself");
         // Each static of a cycle finds the one before it. The first of them tells.
-        if (d.raw() < failure.at.raw()) return q.fail(d, "E0391 ConstantCycle");
+        if (d.raw() < at.raw()) return q.fail(d, "E0391 ConstantCycle");
         // A move can change which static comes first. Recheck even the members that report nothing.
         if (q.reads) |r| r.touch(.faulty);
         return;
     }
     // Standalone constants get their own diagnostic. Associated constants are judged only at use.
-    const at = failure.at;
     if (at != d and
         at != Def.none and
         (q.kind(at) == .const_ or q.kind(at) == .static) and

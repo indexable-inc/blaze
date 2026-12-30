@@ -89,10 +89,7 @@ pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
     for (places) |p| {
         const src = &buffers[@backingInt(p.buffer)];
         const t = &src.tree;
-        if (t.tag(p.node) != .attr) continue;
-        const path = t.as(.path, t.as(.attr, p.node).path);
-        if (path.segments.len != 1 or path.global != .no) continue;
-        const word = @backingInt(src.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))));
+        const word = @backingInt(src.tokens.text.at(@backingInt(t.attributeWord(p.node) orelse continue)));
         if (word < Asked.of.len) if (Asked.of[word]) |m| out.insert(m);
     }
     return out;
@@ -242,9 +239,8 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
             continue;
         }
         const attr = t.as(.attr, n);
-        const path = t.as(.path, attr.path);
-        if (path.global == .no and path.segments.len == 1) {
-            const start = @backingInt(t.token(t.list(path.segments)[0]));
+        if (t.attributeWord(n)) |first| {
+            const start = @backingInt(first);
             const word = v.tokens.text.at(start);
             if (word == known("cfg") or word == known(cfg_attr)) {
                 const name = v.word(start);
@@ -415,13 +411,10 @@ pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
     var at: usize = 0;
     while (mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
         at = i + 1;
-        const x = t.as(.attr, @fromBackingInt(@as(u32, @intCast(i))));
-        const path = t.as(.path, x.path);
-        if (path.segments.len != 1 or
-            v.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))) != known(cfg_attr))
-        {
-            continue;
-        }
+        const node: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
+        const word = t.attributeWord(node) orelse continue;
+        if (v.tokens.text.at(@backingInt(word)) != known(cfg_attr)) continue;
+        const x = t.as(.attr, node);
         n += mem.countScalar(
             @import("../syntax/tokens.zig").Tag,
             v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)],
@@ -1120,12 +1113,10 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
     var seen: std.EnumSet(Name) = .empty;
     for (m.places) |at| {
         const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr) continue;
+        const word = t.attributeWord(at.node) orelse continue;
         const attr = t.as(.attr, at.node);
-        const path = t.as(.path, attr.path);
-        if (path.global != .no or path.segments.len != 1) continue;
         const v = c.view(at.buffer);
-        const name = v.word(@backingInt(t.token(t.list(path.segments)[0])));
+        const name = v.word(@backingInt(word));
         const lang = eq(name, lang_word);
         const names = meta.stringToEnum(Name, name);
         if (!lang and names == null and !eq(name, "rustc_diagnostic_item")) continue;
