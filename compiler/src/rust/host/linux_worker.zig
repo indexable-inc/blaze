@@ -854,7 +854,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
             used = cpu;
             tools = false;
         }
-        if (idle > l.wall_s * std.time.ns_per_s or time - start > l.all_s * std.time.ns_per_s) return .clock;
+        if (idle / std.time.ns_per_s >= l.wall_s or (time - start) / std.time.ns_per_s >= l.all_s) return .clock;
     }
     var status: i32 = 0;
     if (linux.errno(linux.waitpid(pid, &status, 0)) != .SUCCESS) return error.HostSupervisor;

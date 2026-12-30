@@ -565,7 +565,7 @@ fn attempt(
     return .{ .status = @fromBackingInt(@as(u8, @intCast(status >> 8 & 0xff))), .result = if (said) result else null };
 }
 
-/// A script that waits for its whole limit and keeps nothing for others.
+/// Small, so that a run meets each of them soon.
 const script_limits: Limits = .{
     .cpu_s = 2,
     .file_bytes = 4 << 20,
@@ -573,6 +573,7 @@ const script_limits: Limits = .{
     .all_s = 60,
     .memory_bytes = 64 << 20,
 };
+/// It waits for its whole limit and keeps nothing for other programs.
 const script_bounds = script_limits.alone();
 
 /// How a run ends that passes a limit, or what it waited for.

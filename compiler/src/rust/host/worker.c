@@ -423,7 +423,7 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
             used = cpu;
             tools = 0;
         }
-        if (idle > b->wall_s * NSEC_PER_SEC || now - start > b->all_s * NSEC_PER_SEC) return CLOCK;
+        if (idle / NSEC_PER_SEC >= b->wall_s || (now - start) / NSEC_PER_SEC >= b->all_s) return CLOCK;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return SUPERVISOR;
     }
