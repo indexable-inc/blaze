@@ -14,6 +14,7 @@ const defs = @import("names/defs.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
 const LockedAllocator = @import("../fast/sync.zig").LockedAllocator;
+const os_fast = @import("../fast/os_fast.zig");
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
@@ -81,11 +82,14 @@ const Written = struct {
 
 pub const Kept = struct {
     a: A,
+    /// Mutex wrapper backing `Side.decode`: wraps `a` by default, or the shelf arena when `decode_in_shelf` is true.
     locked: LockedAllocator,
     backing: A,
     db: *DB,
     team: Team,
     reuse: reuse.Reuse,
+    /// Crate scope of this target's own `instances-1` file (`0..limit` plus optional isolated target crate `extra`).
+    scope: reuse.Scope,
     /// What the lanes of the check read, then `sides`, then `main`.
     checked: []const *const reads.Reads,
     sides: []Side,
@@ -108,6 +112,12 @@ pub const Kept = struct {
     positions: bool = false,
     proof: ?reuse.Key = null,
     shared: ?*Shared = null,
+    /// True when `reuse.old` and `reuse.places` are borrowed from a shelf-owned `LoadedSeed` arena.
+    borrowed_donor: bool = false,
+    /// True when `Side.decode` allocates directly into the shelf arena so `.held` records promote zero-copy.
+    decode_in_shelf: bool = false,
+    /// Optional read-only file mapping backing `reuse.old` and `file`, released in `close`.
+    mapped: ?[]align(heap.page_size_min) const u8 = null,
 
     /// Global terms belong to this database. Only the completed program
     /// publishes, so workers of the next one need no lock.
@@ -184,13 +194,6 @@ pub const Kept = struct {
         return .{ .head = head, .graph = graph, .body = body };
     }
 
-    /// Whether `bytes` holds a valid reuse graph matching `db`, `facts`, and `given` (without reading the shared seed).
-    pub fn matches(db: *const DB, facts: *const Facts, given: portable.Key, bytes: []align(16) const u8) bool {
-        const parsed = parseFile(bytes) orelse return false;
-        const world_key = reuse.Reuse.worldKey(db, facts, passKey(given), db.crates.unkept.len);
-        return reuse.Reuse.graphMatches(parsed.graph, world_key);
-    }
-
     /// Returns the offset of the portable record body if `front_prefix` begins a structurally valid header matching
     /// `db`, `facts`, `given`, `limit`, and `file_size`, along with its unit count.
     pub fn probeSharedFront(
@@ -245,9 +248,9 @@ pub const Kept = struct {
         worker: DB.Worker,
         walk: digest.Walk(digest.Quick, Names),
         arena: heap.ArenaAllocator,
-        /// Per-worker arena backed by `Kept.locked` (`Kept.a`) so parallel decoding never contends on `k.a`. Not
-        /// deinited in `close`: decoded function names and constant bytes stay owned by `Kept.a` until the caller's
-        /// arena ends.
+        /// Per-worker arena backed by `Kept.locked` (`Kept.a`, or the shelf arena when `decode_in_shelf` is true) so
+        /// parallel decoding never contends on the backing arena. Not deinited in `close`: slabs stay owned by that
+        /// arena until it ends.
         decode: heap.ArenaAllocator,
         nodes: IdMap(Def, []const defs.Place) = .empty,
 
@@ -318,6 +321,7 @@ pub const Kept = struct {
         backing: A,
         db: *DB,
         facts: Facts,
+        lookup: *reuse.Lookup,
         given: portable.Key,
         limit: usize,
         bytes: []align(16) const u8,
@@ -333,11 +337,12 @@ pub const Kept = struct {
             @import("body/stored.zig").release(&s.worker);
             s.arena.deinit();
         };
-        const loaded_reuse = try reuse.Reuse.loadSeed(
+        const loaded_reuse = try reuse.Reuse.loadSeedWithLookup(
             a,
             backing,
             db,
             facts,
+            lookup,
             .{ .key = passKey(given), .bytes = sf.graph, .limit = limit },
             lane_state.workers,
             team,
@@ -366,6 +371,7 @@ pub const Kept = struct {
             .old = loaded_reuse.old,
             .places = loaded_reuse.places,
             .red = loaded_reuse.red,
+            .all_held = loaded_reuse.all_held,
             .holds = .{},
         };
         const n = if (loaded_reuse.old.units.len == 0)
@@ -373,7 +379,8 @@ pub const Kept = struct {
         else
             loaded_reuse.old.units.len - @as(usize, @intFromBool(sf.head.program == 1));
         var rows: IdMap(u128, u32) = .empty;
-        const file = try openPortable(a, backing, db, &tmp_reuse, sf.body, n, loaded_reuse.read_key, &rows);
+        const name_positions = try lookup.namePositions(&facts);
+        const file = try openPortable(a, db, &tmp_reuse, name_positions, sf.body, n, loaded_reuse.read_key, &rows);
         return .{
             .reuse = loaded_reuse,
             .file = file,
@@ -384,14 +391,18 @@ pub const Kept = struct {
     }
 
     /// Opens a `Kept` backed by a pre-validated `LoadedSeed` on the same shelf without re-reading disk or re-running
-    /// `redden` or `portable.Record.open`.
+    /// `redden` or `portable.Record.open`. `loaded` must outlive any `Shared` table this `Kept` publishes into.
+    /// When `shelf_decode` is provided, decoded `.held` records are allocated directly into that shelf arena so
+    /// `publish` promotes them zero-copy.
     pub fn openWithLoadedSeed(
         a: A,
         backing: A,
         db: *DB,
         past: *const reuse.Past,
         given: portable.Key,
+        scope: reuse.Scope,
         loaded: *const LoadedSeed,
+        shelf_decode: ?A,
         team: Team,
     ) !*Kept {
         assert(db.indexed);
@@ -401,11 +412,12 @@ pub const Kept = struct {
         const lane_state = try initSides(a, a, backing, db, team.size());
         k.* = .{
             .a = a,
-            .locked = .{ .child = a },
+            .locked = .{ .child = shelf_decode orelse a },
             .backing = backing,
             .db = db,
             .team = team,
-            .reuse = reuse.Reuse.besideFromSeed(a, backing, db, past.facts.?, key, &loaded.reuse),
+            .reuse = reuse.Reuse.besideFromSeed(a, backing, db, past.facts.?, key, scope, &loaded.reuse),
+            .scope = scope,
             .checked = past.lanes,
             .sides = lane_state.sides,
             .workers = lane_state.workers,
@@ -414,6 +426,8 @@ pub const Kept = struct {
             .rows = loaded.rows,
             .row_count = loaded.row_count,
             .lost = loaded.lost,
+            .borrowed_donor = true,
+            .decode_in_shelf = shelf_decode != null,
         };
         k.initSideWalks();
         if (k.rows.count() != 0) {
@@ -424,9 +438,9 @@ pub const Kept = struct {
     }
 
     fn initSideWalks(k: *Kept) void {
-        const locked_a = k.locked.allocator();
+        const decode_a = k.locked.allocator();
         for (k.sides) |*s| {
-            s.decode = .init(locked_a);
+            s.decode = .init(decode_a);
             s.walk = .{
                 .a = s.arena.allocator(),
                 .ts = .{ .global = k.db.types.global },
@@ -434,6 +448,136 @@ pub const Kept = struct {
                 .names = .{ .facts = &k.reuse.facts },
             };
         }
+    }
+
+    /// Validates `bytes` once against `given` and `scope` and opens `Kept` on match, returning null with zero
+    /// allocations in `a` on miss.
+    pub fn tryOpen(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        given: portable.Key,
+        scope: reuse.Scope,
+        bytes: []align(16) const u8,
+        team: Team,
+    ) !?*Kept {
+        const f = parseFile(bytes) orelse return null;
+        const key = passKey(given);
+        const verified = reuse.Reuse.readMatchingScoped(db, &facts, key, f.graph, scope) orelse return null;
+        return try finishOpen(a, backing, db, past, facts, lookup, key, scope, verified, false, f, team);
+    }
+
+    /// Validates a shared library-prefix `seed` once and opens `Kept` on match, returning null on miss.
+    pub fn tryOpenSeed(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        given: portable.Key,
+        scope: reuse.Scope,
+        seed: Seed,
+        team: Team,
+    ) !?*Kept {
+        const sf = parseFile(seed.bytes) orelse return null;
+        const verified = reuse.Reuse.readMatching(
+            db,
+            &facts,
+            passKey(seed.key),
+            sf.graph,
+            seed.limit,
+        ) orelse return null;
+        return try finishOpen(a, backing, db, past, facts, lookup, passKey(given), scope, verified, true, sf, team);
+    }
+
+    /// Opens an empty `Kept` when neither the target's own file nor any shared seed matched.
+    pub fn openEmpty(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        given: portable.Key,
+        scope: reuse.Scope,
+        team: Team,
+    ) !*Kept {
+        return try finishOpen(a, backing, db, past, facts, lookup, passKey(given), scope, null, false, null, team);
+    }
+
+    fn finishOpen(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        key: portable.Key,
+        scope: reuse.Scope,
+        verified: ?reuse.VerifiedGraph,
+        from_seed: bool,
+        active: ?Parsed,
+        team: Team,
+    ) !*Kept {
+        const k = try a.create(Kept);
+        var main_reads = freshReads(a, db);
+        // A check that found every verdict in its file asked nothing, not even for the index.
+        if (!db.indexed) {
+            var q = db.worker(db.a, 0);
+            q.reads = &main_reads;
+            try q.buildIndex();
+        }
+        const lane_state = try initSides(a, a, backing, db, team.size());
+        const buckets = if (lookup) |l| l.buckets else try facts.buckets(a);
+        var local_names: IdMap(u128, u32) = .empty;
+        defer local_names.deinit(backing);
+        const name_positions: ?*const IdMap(u128, u32) = if (verified != null) blk: {
+            if (lookup) |l| break :blk try l.namePositions(&facts);
+            local_names = try reuse.Lookup.initNames(backing, &facts);
+            break :blk &local_names;
+        } else null;
+        const r = if (verified) |v|
+            try reuse.Reuse.besideVerified(
+                a,
+                backing,
+                db,
+                facts,
+                buckets,
+                name_positions.?,
+                key,
+                v,
+                from_seed,
+                scope,
+                lane_state.workers,
+                team,
+            )
+        else
+            reuse.Reuse.besideEmpty(a, backing, db, facts, buckets, key, scope);
+        k.* = .{
+            .a = a,
+            .locked = .{ .child = a },
+            .backing = backing,
+            .db = db,
+            .team = team,
+            .reuse = r,
+            .scope = scope,
+            .checked = if (past) |p| p.lanes else &.{},
+            .sides = lane_state.sides,
+            .workers = lane_state.workers,
+            .main = main_reads,
+            .file = null,
+            .lost = if (active) |f| f.head.lost else 0,
+        };
+        k.initSideWalks();
+        if (active) |f| try k.loadActive(a, f, name_positions.?);
+        // Whoever makes one again hears of what went wrong here.
+        db.told.clearRetainingCapacity();
+        for (lane_state.sides) |*s| s.worker.faults.clearRetainingCapacity();
+        return k;
     }
 
     /// Like `open`, falling back to `seed` (a shared library-prefix instances-1 file) when `bytes` misses.
@@ -447,61 +591,27 @@ pub const Kept = struct {
         seed: ?Seed,
         team: Team,
     ) !*Kept {
-        const key = passKey(given);
-        const k = try a.create(Kept);
-        k.main = freshReads(a, db);
-        // A check that found every verdict in its file asked nothing, not even for the index.
-        if (!db.indexed) {
-            var q = db.worker(db.a, 0);
-            q.reads = &k.main;
-            try q.buildIndex();
+        const facts = if (past) |p| p.facts orelse try Facts.read(a, backing, db, team) else try Facts.read(
+            a,
+            backing,
+            db,
+            team,
+        );
+        const scope: reuse.Scope = .{ .limit = db.crates.unkept.len };
+        if (bytes.len != 0) {
+            if (try tryOpen(a, backing, db, past, facts, null, given, scope, bytes, team)) |k| return k;
         }
-        const lane_state = try initSides(a, a, backing, db, team.size());
-        const own_file = parseFile(bytes);
-        const seed_file = if (seed) |s| parseFile(s.bytes) else null;
-        const reuse_seed: ?reuse.Seed = if (seed) |s|
-            if (seed_file) |sf| .{ .key = passKey(s.key), .bytes = sf.graph, .limit = s.limit } else null
-        else
-            null;
-        k.* = .{
-            .a = a,
-            .locked = .{ .child = a },
-            .backing = backing,
-            .db = db,
-            .team = team,
-            .reuse = try .beside(
-                a,
-                backing,
-                db,
-                if (past) |p| p.facts else null,
-                key,
-                if (own_file) |f| f.graph else &.{},
-                reuse_seed,
-                lane_state.workers,
-                team,
-            ),
-            .checked = if (past) |p| p.lanes else &.{},
-            .sides = lane_state.sides,
-            .workers = lane_state.workers,
-            .main = k.main,
-            .file = null,
-            .lost = 0,
-        };
-        const active = if (k.reuse.from_seed) seed_file else own_file;
-        k.lost = if (active) |f| f.head.lost else 0;
-        k.initSideWalks();
-        if (active) |f| try k.loadActive(a, f);
-        // Whoever makes one again hears of what went wrong here.
-        db.told.clearRetainingCapacity();
-        for (lane_state.sides) |*s| s.worker.faults.clearRetainingCapacity();
-        return k;
+        if (seed) |s| {
+            if (try tryOpenSeed(a, backing, db, past, facts, null, given, scope, s, team)) |k| return k;
+        }
+        return try openEmpty(a, backing, db, past, facts, null, given, scope, team);
     }
 
-    fn loadActive(k: *Kept, a: A, f: Parsed) !void {
+    fn loadActive(k: *Kept, a: A, f: Parsed, name_positions: *const IdMap(u128, u32)) !void {
         if (k.reuse.old.units.len == 0) return;
         const n = k.reuse.old.units.len - @as(usize, @intFromBool(f.head.program == 1));
         k.row_count = n;
-        k.file = try openPortable(a, k.backing, k.db, &k.reuse, f.body, n, k.reuse.read_key, &k.rows);
+        k.file = try openPortable(a, k.db, &k.reuse, name_positions, f.body, n, k.reuse.read_key, &k.rows);
         if (k.rows.count() != 0) {
             try k.used.ensureTotalCapacity(a, k.rows.count());
             try k.summaries.ensureTotalCapacity(a, @intCast(k.rows.count()));
@@ -566,9 +676,9 @@ pub const Kept = struct {
 
     fn openPortable(
         a: A,
-        backing: A,
         db: *DB,
         r: *const reuse.Reuse,
+        name_positions: *const IdMap(u128, u32),
         bytes: []align(8) const u8,
         count: usize,
         record_key: portable.Key,
@@ -591,16 +701,26 @@ pub const Kept = struct {
         const names = file.find(0, .names) orelse return null;
         if (names.rest.len % @sizeOf(u128) != 0) return null;
         const own = try a.alloc(Def, names.rest.len / @sizeOf(u128));
-        var at: IdMap(u128, u32) = .empty;
-        defer at.deinit(backing);
-        try at.ensureTotalCapacity(backing, @intCast(r.facts.names.len));
-        for (r.facts.names, 0..) |name, i| at.putAssumeCapacity(name, @intCast(i));
         for (own, 0..) |*d, i| {
             const name = mem.bytesToValue(u128, names.rest[i * @sizeOf(u128) ..][0..@sizeOf(u128)]);
-            d.* = if (at.get(name)) |p| db.definitions[r.facts.below + p] else .none;
+            d.* = if (name_positions.get(name)) |p| db.definitions[r.facts.below + p] else .none;
         }
         file.own = own;
-        for (0..count) |i| if (r.heldBeside(i)) |name| try rows.put(a, name, @intCast(i));
+        if (count != 0) {
+            if (r.all_held) {
+                try rows.ensureTotalCapacity(a, @intCast(count));
+                for (0..count) |i| {
+                    rows.putAssumeCapacity(r.old.names[r.old.units[i].what / 4], @intCast(i));
+                }
+            } else {
+                var held: usize = 0;
+                for (0..count) |i| held += @intFromBool(r.heldBeside(i) != null);
+                try rows.ensureTotalCapacity(a, @intCast(held));
+                for (0..count) |i| {
+                    if (r.heldBeside(i)) |name| rows.putAssumeCapacity(name, @intCast(i));
+                }
+            }
+        }
         return file;
     }
 
@@ -731,36 +851,30 @@ pub const Kept = struct {
         };
     }
 
-    fn writeRow(w: *portable.Writer, row_a: A, item: u32, row: *const Written) !bool {
-        var b = w.bytes(row_a);
-        try b.one(Written, row);
-        // It names an item that the compiler made up for this run.
-        if (w.failed) |err| {
-            w.failed = null;
-            return if (err == error.OutOfMemory) error.OutOfMemory else false;
-        }
-        try w.row(item, .instance, &.{ "", b.bytes.items });
-        return true;
-    }
+    const SourceRow = union(enum) {
+        used: struct { key: T, record: *const Record, summary: ?record.Summary },
+        carried: u32,
+    };
 
-    fn write(k: *Kept, w: *portable.Writer, row_a: A, item: u32, x: *const Used, summary: ?record.Summary) !bool {
-        const code = &x.record.result.code.?;
+    /// Constructs the serializable `Written` view of one instance using `buf` for small need lists.
+    /// When `populate_nodes` is false (parallel encode phase), `k.sides[0].nodes` must already contain every
+    /// `.own_site` item populated during the sequential intern pass.
+    fn buildWritten(
+        k: *const Kept,
+        x_key: T,
+        rec: *const Record,
+        summary: ?record.Summary,
+        buf: *[64]Wanted,
+        row_a: A,
+        comptime populate_nodes: bool,
+    ) A.Error!?Written {
+        const code = &rec.result.code.?;
         const f = &code.function;
-        if (f.machine != null) return false;
-        if (w.own) |own| {
-            if (own.limit != null) {
-                _ = w.out(T, x.key);
-                if (w.failed) |err| {
-                    w.failed = null;
-                    return if (err == error.OutOfMemory) error.OutOfMemory else false;
-                }
-            }
-        }
-        const side = &k.sides[0];
-        const needs = try row_a.alloc(Wanted, x.record.needs.len);
-        for (x.record.needs, needs) |from, *to| to.* = switch (from) {
+        if (f.machine != null) return null;
+        const needs = if (rec.needs.len <= buf.len) buf[0..rec.needs.len] else try row_a.alloc(Wanted, rec.needs.len);
+        for (rec.needs, needs) |from, *to| to.* = switch (from) {
             .machine => |m| blk: {
-                if (m.code.refs.len != 0) return false;
+                if (m.code.refs.len != 0) return null;
                 break :blk .{ .machine = .{
                     .code = m.code.code,
                     .alignment = m.code.alignment,
@@ -773,16 +887,20 @@ pub const Kept = struct {
                 if (s.site.crate < k.reuse.facts.crates) {
                     break :blk .{ .site = .{ .site = s.site, .called = s.called } };
                 }
-                const item_of = k.reuse.facts.home(k.db.types.get(x.key).fn_def.def);
+                const item_of = k.reuse.facts.home(k.db.types.get(x_key).fn_def.def);
                 const place = s.site.origin.place;
                 // A place of a constant in another item, or a token that is not the node's own.
-                if (item_of.crate != s.site.crate or place.node == .none) return false;
+                if (item_of.crate != s.site.crate or place.node == .none) return null;
                 if (k.db.crates.unkept[s.site.crate].ast(place.buffer).token(place.node) != s.site.origin.token) {
-                    return false;
+                    return null;
                 }
-                const node = for (try side.nodesOf(&k.reuse.facts, item_of), 0..) |p, i| {
+                const nodes = if (populate_nodes)
+                    try @constCast(&k.sides[0]).nodesOf(&k.reuse.facts, item_of)
+                else
+                    k.sides[0].nodes.get(item_of).?;
+                const node = for (nodes, 0..) |p, i| {
                     if (std.meta.eql(p, place)) break i;
-                } else return false;
+                } else return null;
                 break :blk .{ .own_site = .{ .item = item_of, .node = @intCast(node), .called = s.called } };
             },
             inline .function,
@@ -801,10 +919,10 @@ pub const Kept = struct {
             ),
             inline .bounds, .personality, .@"resume" => |_, tag| @unionInit(Wanted, @tagName(tag), {}),
         };
-        const row: Written = .{
+        return .{
             .summary = summary,
             .needs = needs,
-            .deepest = x.record.deepest,
+            .deepest = rec.deepest,
             .body = .{
                 .name = f.name,
                 .distinct = f.param_noalias_mask,
@@ -831,7 +949,197 @@ pub const Kept = struct {
             .effects = code.effects,
             .made = code.made,
         };
-        return writeRow(w, row_a, item, &row);
+    }
+
+    fn internUsed(
+        k: *Kept,
+        w: *portable.Writer,
+        row_a: A,
+        x_key: T,
+        rec: *const Record,
+        summary: ?record.Summary,
+    ) !bool {
+        if (w.own) |own| {
+            if (own.scope != null) {
+                _ = w.out(T, x_key);
+                if (w.failed) |err| {
+                    w.failed = null;
+                    return if (err == error.OutOfMemory) error.OutOfMemory else false;
+                }
+            }
+        }
+        var buf: [64]Wanted = undefined;
+        const row = try k.buildWritten(x_key, rec, summary, &buf, row_a, true) orelse return false;
+        w.intern(Written, &row);
+        if (w.failed) |err| {
+            w.failed = null;
+            return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        }
+        return true;
+    }
+
+    fn encodeParts(
+        k: *const Kept,
+        a: A,
+        scratch: A,
+        w: *portable.Writer,
+        out_key: portable.Key,
+        sources: []const SourceRow,
+        keep: []const bool,
+        graph: []const u8,
+        lost: u32,
+        program: bool,
+    ) ![]const S {
+        assert(sources.len == keep.len);
+        var kept_indices: ArrayList(u32) = .empty;
+        var count: usize = 0;
+        for (keep) |yes| count += @intFromBool(yes);
+        try kept_indices.ensureTotalCapacity(scratch, count);
+        for (keep, 0..) |yes, i| if (yes) kept_indices.appendAssumeCapacity(@intCast(i));
+
+        const n = kept_indices.items.len;
+        const chunk_count: usize = if (n == 0)
+            0
+        else if (n <= 64 or k.team.size() <= 1)
+            1
+        else
+            @min(n, k.team.size() * 4);
+        const Chunk = struct {
+            start: usize = 0,
+            end: usize = 0,
+            base: u64 = 0,
+            bytes: []const u8 = &.{},
+        };
+        const chunks = try scratch.alloc(Chunk, chunk_count);
+        for (chunks, 0..) |*ch, c| {
+            ch.* = .{ .start = c * n / chunk_count, .end = (c + 1) * n / chunk_count };
+        }
+        const rows = try w.rows.addManyAsSlice(scratch, n + 1);
+        var out_locked: LockedAllocator = .{ .child = a };
+        const lookup = w.lookup();
+        const EncodeCtx = struct {
+            k: *const Kept,
+            lookup: *const portable.Writer.Lookup,
+            out_locked: *LockedAllocator,
+            sources: []const SourceRow,
+            kept: []const u32,
+            chunks: []Chunk,
+            rows: []portable.Row,
+            err_oom: std.atomic.Value(bool) = .init(false),
+            err_body: std.atomic.Value(bool) = .init(false),
+
+            fn encodeChunk(ctx: *@This(), _: usize, c: usize) void {
+                const ch = &ctx.chunks[c];
+                var est: usize = 0;
+                for (ch.start..ch.end) |item| {
+                    switch (ctx.sources[ctx.kept[item]]) {
+                        .used => |u| est += u.record.result.code.?.function.insts.len * 14 + 128,
+                        .carried => |old_i| est += if (ctx.k.file.?.find(old_i, .instance)) |r|
+                            r.rest.len + 16
+                        else
+                            256,
+                    }
+                }
+                var b = ctx.lookup.bytes(ctx.out_locked.allocator());
+                b.bytes.ensureTotalCapacity(b.a, est) catch {
+                    ctx.err_oom.store(true, .monotonic);
+                    return;
+                };
+                var row_arena: heap.ArenaAllocator = .init(ctx.k.backing);
+                defer row_arena.deinit();
+                var buf: [64]Wanted = undefined;
+                for (ch.start..ch.end) |item| {
+                    _ = row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
+                    const row_a = row_arena.allocator();
+                    const written: Written = switch (ctx.sources[ctx.kept[item]]) {
+                        .used => |u| (ctx.k.buildWritten(u.key, u.record, u.summary, &buf, row_a, false) catch {
+                            ctx.err_oom.store(true, .monotonic);
+                            return;
+                        }).?,
+                        .carried => |old_i| blk: {
+                            const old_row = ctx.k.file.?.find(old_i, .instance).?;
+                            break :blk ctx.k.file.?.one(row_a, Written, old_row.rest) catch {
+                                ctx.err_oom.store(true, .monotonic);
+                                return;
+                            };
+                        },
+                    };
+                    const rel_at = b.bytes.items.len;
+                    b.one(Written, &written) catch {
+                        ctx.err_oom.store(true, .monotonic);
+                        return;
+                    };
+                    const len = std.math.cast(u32, b.bytes.items.len - rel_at) orelse {
+                        ctx.err_body.store(true, .monotonic);
+                        return;
+                    };
+                    ctx.rows[item] = .{
+                        .item = @intCast(item),
+                        .topic = .instance,
+                        .at = rel_at,
+                        .len = len,
+                        .front = 0,
+                        .sum = 0,
+                    };
+                }
+                ch.bytes = b.bytes.items;
+            }
+
+            fn hashChunk(ctx: *@This(), _: usize, c: usize) void {
+                const ch = &ctx.chunks[c];
+                for (ctx.rows[ch.start..ch.end]) |*r| {
+                    const rel: usize = @intCast(r.at);
+                    const abs = ch.base + rel;
+                    r.at = abs;
+                    r.sum = portable.Sum.hash(abs, ch.bytes[rel..][0..r.len]);
+                }
+            }
+        };
+        var total_bodies: u64 = 0;
+        if (chunk_count != 0) {
+            var ctx: EncodeCtx = .{
+                .k = k,
+                .lookup = &lookup,
+                .out_locked = &out_locked,
+                .sources = sources,
+                .kept = kept_indices.items,
+                .chunks = chunks,
+                .rows = rows,
+            };
+            k.team.each(chunk_count, &ctx, EncodeCtx.encodeChunk);
+            if (ctx.err_oom.load(.monotonic)) return error.OutOfMemory;
+            if (ctx.err_body.load(.monotonic)) return error.GapBodySize;
+            for (chunks) |*ch| {
+                ch.base = total_bodies;
+                total_bodies += ch.bytes.len;
+            }
+            k.team.each(chunk_count, &ctx, EncodeCtx.hashChunk);
+        }
+        const own_names_bytes = try a.dupe(u8, mem.sliceAsBytes(w.own_names.items));
+        rows[n] = .{
+            .item = 0,
+            .topic = .names,
+            .at = total_bodies,
+            .len = std.math.cast(u32, own_names_bytes.len) orelse return error.GapBodySize,
+            .front = 0,
+            .sum = portable.Sum.hash(total_bodies, own_names_bytes),
+        };
+        total_bodies += own_names_bytes.len;
+        const head_bytes = try w.finishHead(a, out_key, try k.crates(), total_bodies);
+        const head: Head = .{ .graph = graph.len, .lost = lost, .program = @intFromBool(program) };
+        const front = try a.alloc(u8, start);
+        @memset(front, 0);
+        @memcpy(front[0..@sizeOf(Head)], mem.asBytes(&head));
+        const pad_len = pad(graph.len);
+        var parts: ArrayList(S) = .empty;
+        try parts.ensureTotalCapacity(a, 5 + chunk_count);
+        parts.appendAssumeCapacity(front);
+        if (graph.len != 0) parts.appendAssumeCapacity(graph);
+        if (pad_len != 0) parts.appendAssumeCapacity(zeros[0..pad_len]);
+        parts.appendAssumeCapacity(head_bytes);
+        for (chunks) |ch| if (ch.bytes.len != 0) parts.appendAssumeCapacity(ch.bytes);
+        if (own_names_bytes.len != 0) parts.appendAssumeCapacity(own_names_bytes);
+        return parts.items;
     }
 
     fn graphKey(graph: S) reuse.Key {
@@ -840,23 +1148,35 @@ pub const Kept = struct {
         return key;
     }
 
+    fn hashLayoutCrate(h: *crypto.hash.sha2.Sha256, c: *const @import("names/crate.zig").Crate, positions: bool) void {
+        const add = ssa.digest.add;
+        add(h, c.sources().len);
+        c.hashFiles(if (positions) .names_and_lines else .names, h);
+        // What a macro passed on stands where it took it from, and what it wrote itself at its call.
+        if (positions) {
+            for (c.sources()) |*source| {
+                source.tokens.origin.hash(h);
+                add(h, if (source.from == .call) @as(?defs.Place, source.from.call) else null);
+            }
+        }
+    }
+
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
     fn layoutKey(k: *const Kept, positions: bool) u128 {
         const add = ssa.digest.add;
         var h = crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
-        add(&h, .{ f.names, positions });
-        for (k.db.crates.unkept[f.crates..]) |c| {
-            add(&h, c.sources().len);
-            c.hashFiles(if (positions) .names_and_lines else .names, &h);
-            // What a macro passed on stands where it took it from, and what it wrote itself at its call.
-            if (positions) {
-                for (c.sources()) |*source| {
-                    source.tokens.origin.hash(&h);
-                    add(&h, if (source.from == .call) @as(?defs.Place, source.from.call) else null);
-                }
+        if (k.scope.restricts(k.db.crates.unkept.len)) {
+            for (k.db.definitions[f.below..], f.names) |d, name| {
+                if (k.scope.allowsDef(d)) add(&h, name);
             }
+            add(&h, positions);
+            for (k.db.crates.unkept[f.crates..k.scope.limit]) |c| hashLayoutCrate(&h, c, positions);
+            if (k.scope.extra) |extra| hashLayoutCrate(&h, k.db.crates.unkept[extra], positions);
+        } else {
+            add(&h, .{ f.names, positions });
+            for (k.db.crates.unkept[f.crates..]) |c| hashLayoutCrate(&h, c, positions);
         }
         return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
     }
@@ -867,9 +1187,11 @@ pub const Kept = struct {
     pub fn watch(k: *Kept, owners: []const Def) void {
         const f = &k.reuse.facts;
         const r = &k.main;
+        const restricted = k.scope.restricts(k.db.crates.unkept.len);
         r.open();
         for (k.db.definitions[f.below..]) |d| {
             if (d == Def.none) continue;
+            if (restricted and !k.scope.allowsDef(d)) continue;
             r.fact(d, .shell);
             r.fact(d, .scope);
             r.fact(d, .children);
@@ -889,7 +1211,11 @@ pub const Kept = struct {
             }
             r.fact(d, .body);
         }
-        for (owners) |d| if (!d.isMade() and d.crate >= f.crates) r.fact(f.home(d), .body);
+        for (owners) |d| {
+            if (!d.isMade() and d.crate >= f.crates and (!restricted or k.scope.allowsDef(d))) {
+                r.fact(f.home(d), .body);
+            }
+        }
         k.program = r.close();
     }
 
@@ -933,8 +1259,8 @@ pub const Kept = struct {
     }
 
     /// Promotes shareable records, their donor graph (if any `.held` entries are promoted), and only the read lanes
-    /// newly made entries depend on into `a`, so the caller can release the per-program arena `k.a` before the next
-    /// target.
+    /// newly made entries depend on into arena `a`, so the caller can release the per-program arena `k.a` before the
+    /// next target.
     pub fn publish(
         k: *const Kept,
         shared: *Shared,
@@ -947,13 +1273,14 @@ pub const Kept = struct {
         assert(k.checked.len == past.lanes.len);
         assert(lanes.items.len == past.lanes.len);
         const Staged = struct { key: T, found: record.Keeper.Found };
+        const HeldEntry = struct { staged_index: usize, old_unit: u32 };
         const local_count = k.sides.len;
         const remapped = try k.a.alloc(?usize, local_count);
         @memset(remapped, null);
         var extra_lanes: ArrayList(*const reads.Reads) = .empty;
         var staged: ArrayList(Staged) = .empty;
-        var donor_id: ?u32 = null;
-        var new_donor: ?reuse.Donor = null;
+        var held: ArrayList(HeldEntry) = .empty;
+        var to_clone: ArrayList(usize) = .empty;
         for (k.used.items) |x| {
             if (x.key.isLocal()) continue;
             if (private_crate) |crate| {
@@ -966,20 +1293,15 @@ pub const Kept = struct {
             switch (x.from) {
                 .donor => continue,
                 .held => |old| {
-                    const id = donor_id orelse blk: {
-                        new_donor = try k.reuse.cloneDonor(a);
-                        const next: u32 = @intCast(shared.donors.items.len);
-                        donor_id = next;
-                        break :blk next;
-                    };
-                    const copied = try x.record.clone(a);
+                    const staged_index = staged.items.len;
                     try staged.append(k.a, .{
                         .key = x.key,
-                        .found = .{ .record = copied, .from = .{ .donor = .{ .id = id, .unit = old } } },
+                        .found = .{ .record = x.record, .from = .{ .donor = .{ .id = 0, .unit = old } } },
                     });
+                    if (!k.decode_in_shelf) try to_clone.append(k.a, staged_index);
+                    try held.append(k.a, .{ .staged_index = staged_index, .old_unit = old });
                 },
                 .made => |m| {
-                    const copied = try x.record.clone(a);
                     const from: From = blk: {
                         if (m.lane < k.checked.len) break :blk .{ .made = m };
                         const side_index = m.lane - k.checked.len;
@@ -993,8 +1315,80 @@ pub const Kept = struct {
                         };
                         break :blk .{ .made = .{ .lane = lane_index, .ref = m.ref } };
                     };
-                    try staged.append(k.a, .{ .key = x.key, .found = .{ .record = copied, .from = from } });
+                    const staged_index = staged.items.len;
+                    try staged.append(k.a, .{ .key = x.key, .found = .{ .record = x.record, .from = from } });
+                    try to_clone.append(k.a, staged_index);
                 },
+            }
+        }
+        if (to_clone.items.len != 0) {
+            if (to_clone.items.len <= 32 or k.team.size() <= 1) {
+                for (to_clone.items) |idx| {
+                    const cloned = try staged.items[idx].found.record.clone(a);
+                    staged.items[idx].found.record = cloned;
+                }
+            } else {
+                var locked_a: LockedAllocator = .{ .child = a };
+                const worker_arenas = try k.a.alloc(heap.ArenaAllocator, k.team.size());
+                // Slabs stay owned by shelf arena `a` and are freed all at once when the shelf ends.
+                for (worker_arenas) |*wa| wa.* = .init(locked_a.allocator());
+                const CloneCtx = struct {
+                    staged: []Staged,
+                    indices: []const usize,
+                    arenas: []heap.ArenaAllocator,
+                    failed: std.atomic.Value(bool) = .init(false),
+
+                    fn one(ctx: *@This(), lane: usize, i: usize) void {
+                        const idx = ctx.indices[i];
+                        const rec = ctx.staged[idx].found.record;
+                        const cloned = rec.clone(ctx.arenas[lane].allocator()) catch {
+                            ctx.failed.store(true, .monotonic);
+                            return;
+                        };
+                        ctx.staged[idx].found.record = cloned;
+                    }
+                };
+                var clone_ctx: CloneCtx = .{
+                    .staged = staged.items,
+                    .indices = to_clone.items,
+                    .arenas = worker_arenas,
+                };
+                k.team.each(to_clone.items.len, &clone_ctx, CloneCtx.one);
+                if (clone_ctx.failed.load(.monotonic)) return error.OutOfMemory;
+            }
+        }
+        var new_donor: ?reuse.Donor = null;
+        if (held.items.len != 0) {
+            const existing_id: ?u32 = if (k.borrowed_donor) blk: {
+                for (shared.donors.items, 0..) |d, i| {
+                    if (d.graph.units.ptr == k.reuse.old.units.ptr) break :blk @intCast(i);
+                }
+                break :blk null;
+            } else null;
+            if (existing_id) |id| {
+                for (held.items) |h| {
+                    staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = h.old_unit } };
+                }
+            } else {
+                const id: u32 = @intCast(shared.donors.items.len);
+                if (k.borrowed_donor) {
+                    new_donor = .{ .graph = k.reuse.old, .places = k.reuse.places };
+                    for (held.items) |h| {
+                        staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = h.old_unit } };
+                    }
+                } else if (held.items.len * 2 >= k.reuse.old.units.len) {
+                    new_donor = try k.reuse.cloneDonor(a);
+                    for (held.items) |h| {
+                        staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = h.old_unit } };
+                    }
+                } else {
+                    const old_units = try k.a.alloc(u32, held.items.len);
+                    for (held.items, old_units) |h, *u| u.* = h.old_unit;
+                    new_donor = try k.reuse.cloneDonorSubset(a, k.backing, old_units);
+                    for (held.items, 0..) |h, j| {
+                        staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = @intCast(j) } };
+                    }
+                }
             }
         }
         try shared.entries.ensureUnusedCapacity(a, @intCast(staged.items.len));
@@ -1049,20 +1443,37 @@ pub const Kept = struct {
         k.proof = null;
         var arena: heap.ArenaAllocator = .init(k.backing);
         defer arena.deinit();
+        const scratch = arena.allocator();
         var row_arena: heap.ArenaAllocator = .init(k.backing);
         defer row_arena.deinit();
         const count = k.used.items.len;
-        const keep = try arena.allocator().alloc(bool, count + @as(usize, @intFromBool(k.program != null)));
-        const list = try arena.allocator().alloc(reuse.Reuse.Beside, keep.len);
+        const keep = try scratch.alloc(bool, count + @as(usize, @intFromBool(k.program != null)));
+        const list = try scratch.alloc(reuse.Reuse.Beside, keep.len);
+        const sources = try scratch.alloc(SourceRow, count);
+        const own_scope: ?portable.CrateScope = if (k.scope.restricts(k.db.crates.unkept.len)) k.scope else null;
         var w: portable.Writer = .{
-            .a = arena.allocator(),
+            .a = scratch,
             .ts = k.db.types,
             .text = k.db.symbols,
-            .own = .{ .offsets = k.db.offsets, .below = k.reuse.facts.below, .names = k.reuse.facts.names },
+            .own = .{
+                .offsets = k.db.offsets,
+                .below = k.reuse.facts.below,
+                .names = k.reuse.facts.names,
+                .scope = own_scope,
+            },
         };
-        for (k.used.items, keep[0..count], list[0..count], 0..) |*x, *yes, *to, i| {
+        if (k.file) |prev| try w.reserveFrom(prev);
+        var scope_cache: IdMap(T, bool) = .empty;
+        for (k.used.items, keep[0..count], list[0..count], sources) |*x, *yes, *to, *src| {
             _ = row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
-            yes.* = try k.write(&w, row_arena.allocator(), @intCast(i), x, k.summaries.get(x.key).?);
+            const row_a = row_arena.allocator();
+            const summary = k.summaries.get(x.key).?;
+            src.* = .{ .used = .{ .key = x.key, .record = x.record, .summary = summary } };
+            const in_scope = if (own_scope) |sc|
+                try k.canShareRow(scratch, row_a, x, summary, sc, &scope_cache)
+            else
+                true;
+            yes.* = in_scope and try k.internUsed(&w, row_a, x.key, x.record, summary);
             to.* = .{ .name = x.name, .from = besideFrom(x.from) };
         }
         if (k.program) |ref| {
@@ -1072,105 +1483,133 @@ pub const Kept = struct {
                 .from = .{ .made = .{ .lane = lanes.len - 1, .ref = ref } },
             };
         }
-        const written = try arena.allocator().dupe(bool, keep[0..count]);
         const donors: []const reuse.Donor = if (k.shared) |s| s.donors.items else &.{};
-        const graph = try k.reuse.saveBeside(a, list, keep, lanes, donors, k.workers, k.team) orelse return null;
-        // A row goes by the number of its unit.
-        var row: usize = 0;
-        var n: u32 = 0;
-        for (written, keep[0..count]) |had, yes| {
-            if (had) {
-                defer row += 1;
-                if (!yes) continue;
-                w.rows.items[n] = w.rows.items[row];
-                w.rows.items[n].item = n;
-                n += 1;
-            }
-        }
-        assert(row == w.rows.items.len);
-        w.rows.shrinkRetainingCapacity(n);
-        try w.row(0, .names, &.{ "", mem.sliceAsBytes(w.own_names.items) });
+        const graph = try k.reuse.saveBeside(a, list, keep, lanes, donors, k.workers, k.team, own_scope) orelse
+            return null;
         var lost: u32 = 0;
         for (keep[0..count]) |yes| lost += @intFromBool(!yes);
         const program = k.program != null and keep[count];
         if (program and lost == 0) k.proof = graphKey(graph);
-        const head: Head = .{ .graph = graph.len, .lost = lost, .program = @intFromBool(program) };
-        const front = try a.alloc(u8, start);
-        @memset(front, 0);
-        @memcpy(front[0..@sizeOf(Head)], mem.asBytes(&head));
-        const file = try a.dupe(u8, try w.finish(k.reuse.key, try k.crates()));
-        return try a.dupe(S, &.{ front, graph, zeros[0..pad(graph.len)], file });
+        return try k.encodeParts(a, scratch, &w, k.reuse.key, sources, keep[0..count], graph, lost, program);
     }
 
-    fn defInLimit(d: Def, limit: usize) bool {
-        return d == Def.none or (!d.isMade() and d.crate < limit);
-    }
-
-    fn summaryAndDataInLimit(
-        a: A,
+    fn summaryAndDataInScope(
+        cache_a: A,
+        work_a: A,
         ts: ty.Types,
         summary: ?record.Summary,
         data: []const record.Datum,
-        limit: usize,
+        scope: portable.CrateScope,
+        cache: *IdMap(T, bool),
     ) A.Error!bool {
         if (summary) |s| {
-            for (s.callees) |callee| if (!try portable.termInLimit(a, ts, callee, limit)) return false;
+            for (s.callees) |callee| {
+                if (!try portable.termInScopeCached(cache_a, work_a, ts, callee, scope, cache)) return false;
+            }
         }
         for (data) |datum| {
             for (datum.links) |link| {
-                if (link.to == .function and !try portable.termInLimit(a, ts, link.to.function, limit)) return false;
+                if (link.to == .function and
+                    !try portable.termInScopeCached(cache_a, work_a, ts, link.to.function, scope, cache))
+                {
+                    return false;
+                }
             }
         }
         return true;
     }
 
-    /// Pre-checks that `x`'s key, needs, data, and summary reference only definitions strictly below crate `limit`
-    /// so rejected target-specific rows never intern orphaned terms or symbols into `portable.Writer`.
-    fn canShareRow(k: *const Kept, a: A, x: *const Used, summary: ?record.Summary, limit: usize) A.Error!bool {
+    /// Pre-checks that `x`'s key, needs, data, and summary reference only definitions permitted by `scope`
+    /// so rejected rows never intern orphaned terms or symbols into `portable.Writer`.
+    fn canShareRow(
+        k: *const Kept,
+        cache_a: A,
+        work_a: A,
+        x: *const Used,
+        summary: ?record.Summary,
+        scope: portable.CrateScope,
+        cache: *IdMap(T, bool),
+    ) A.Error!bool {
         const ts = k.db.types;
-        if (!try portable.termInLimit(a, ts, x.key, limit)) return false;
+        if (!try portable.termInScopeCached(cache_a, work_a, ts, x.key, scope, cache)) return false;
         const code = &x.record.result.code.?;
         if (code.function.machine != null) return false;
-        if (!try summaryAndDataInLimit(a, ts, summary, code.data, limit)) return false;
+        if (!try summaryAndDataInScope(cache_a, work_a, ts, summary, code.data, scope, cache)) return false;
         for (x.record.needs) |need| switch (need) {
-            .function => |c| if (!try portable.termInLimit(a, ts, c.key, limit) or
-                !try portable.termInLimit(a, ts, c.signature.term, limit)) return false,
-            .demanded => |d| if (!try portable.termInLimit(a, ts, d.callee.key, limit) or
-                !try portable.termInLimit(a, ts, d.callee.signature.term, limit)) return false,
-            .address => |addr| if (!try portable.termInLimit(a, ts, addr.key, limit)) return false,
+            .function => |c| if (!try portable.termInScopeCached(cache_a, work_a, ts, c.key, scope, cache) or
+                !try portable.termInScopeCached(cache_a, work_a, ts, c.signature.term, scope, cache)) return false,
+            .demanded => |d| if (!try portable.termInScopeCached(cache_a, work_a, ts, d.callee.key, scope, cache) or
+                !try portable.termInScopeCached(cache_a, work_a, ts, d.callee.signature.term, scope, cache))
+                return false,
+            .address => |addr| if (!try portable.termInScopeCached(cache_a, work_a, ts, addr.key, scope, cache))
+                return false,
             .machine => |m| if (m.code.refs.len != 0 or
-                !try portable.termInLimit(a, ts, m.signature.term, limit)) return false,
-            .table, .recast => |tbl| if (!try portable.termInLimit(a, ts, tbl.source, limit) or
-                !try portable.termInLimit(a, ts, tbl.interface, limit)) return false,
-            .virtual_site => |t| if (!try portable.termInLimit(a, ts, t, limit)) return false,
+                !try portable.termInScopeCached(cache_a, work_a, ts, m.signature.term, scope, cache)) return false,
+            .table, .recast => |tbl| if (!try portable.termInScopeCached(
+                cache_a,
+                work_a,
+                ts,
+                tbl.source,
+                scope,
+                cache,
+            ) or
+                !try portable.termInScopeCached(cache_a, work_a, ts, tbl.interface, scope, cache)) return false,
+            .virtual_site => |t| if (!try portable.termInScopeCached(cache_a, work_a, ts, t, scope, cache))
+                return false,
             .static => |st| {
-                if (!defInLimit(st.def, limit)) return false;
-                if (st.form == .function and !try portable.termInLimit(a, ts, st.form.function, limit)) return false;
+                if (!scope.allowsDef(st.def)) return false;
+                if (st.form == .function and
+                    !try portable.termInScopeCached(cache_a, work_a, ts, st.form.function, scope, cache))
+                {
+                    return false;
+                }
             },
-            .site => |s| if (s.site.crate >= limit) return false,
+            .site => |s| if (!scope.allowsCrate(s.site.crate)) return false,
             .bounds, .routine, .personality, .@"resume", .end => {},
         };
         return true;
     }
 
-    fn writtenInLimit(a: A, ts: ty.Types, row: *const Written, limit: usize) A.Error!bool {
-        if (!try summaryAndDataInLimit(a, ts, row.summary, row.data, limit)) return false;
+    fn writtenInScope(
+        cache_a: A,
+        work_a: A,
+        ts: ty.Types,
+        row: *const Written,
+        scope: portable.CrateScope,
+        cache: *IdMap(T, bool),
+    ) A.Error!bool {
+        if (!try summaryAndDataInScope(cache_a, work_a, ts, row.summary, row.data, scope, cache)) return false;
         for (row.needs) |need| switch (need) {
-            .function => |c| if (!try portable.termInLimit(a, ts, c.key, limit) or
-                !try portable.termInLimit(a, ts, c.signature.term, limit)) return false,
-            .demanded => |d| if (!try portable.termInLimit(a, ts, d.callee.key, limit) or
-                !try portable.termInLimit(a, ts, d.callee.signature.term, limit)) return false,
-            .address => |addr| if (!try portable.termInLimit(a, ts, addr.key, limit)) return false,
-            .machine => |m| if (!try portable.termInLimit(a, ts, m.signature.term, limit)) return false,
-            .table, .recast => |tbl| if (!try portable.termInLimit(a, ts, tbl.source, limit) or
-                !try portable.termInLimit(a, ts, tbl.interface, limit)) return false,
-            .virtual_site => |t| if (!try portable.termInLimit(a, ts, t, limit)) return false,
+            .function => |c| if (!try portable.termInScopeCached(cache_a, work_a, ts, c.key, scope, cache) or
+                !try portable.termInScopeCached(cache_a, work_a, ts, c.signature.term, scope, cache)) return false,
+            .demanded => |d| if (!try portable.termInScopeCached(cache_a, work_a, ts, d.callee.key, scope, cache) or
+                !try portable.termInScopeCached(cache_a, work_a, ts, d.callee.signature.term, scope, cache))
+                return false,
+            .address => |addr| if (!try portable.termInScopeCached(cache_a, work_a, ts, addr.key, scope, cache))
+                return false,
+            .machine => |m| if (!try portable.termInScopeCached(cache_a, work_a, ts, m.signature.term, scope, cache))
+                return false,
+            .table, .recast => |tbl| if (!try portable.termInScopeCached(
+                cache_a,
+                work_a,
+                ts,
+                tbl.source,
+                scope,
+                cache,
+            ) or
+                !try portable.termInScopeCached(cache_a, work_a, ts, tbl.interface, scope, cache)) return false,
+            .virtual_site => |t| if (!try portable.termInScopeCached(cache_a, work_a, ts, t, scope, cache))
+                return false,
             .static => |st| {
-                if (!defInLimit(st.def, limit)) return false;
-                if (st.form == .function and !try portable.termInLimit(a, ts, st.form.function, limit)) return false;
+                if (!scope.allowsDef(st.def)) return false;
+                if (st.form == .function and
+                    !try portable.termInScopeCached(cache_a, work_a, ts, st.form.function, scope, cache))
+                {
+                    return false;
+                }
             },
-            .site => |s| if (s.site.crate >= limit) return false,
-            .own_site => |s| if (!defInLimit(s.item, limit)) return false,
+            .site => |s| if (!scope.allowsCrate(s.site.crate)) return false,
+            .own_site => |s| if (!scope.allowsDef(s.item)) return false,
             .bounds, .routine, .personality, .@"resume", .end => {},
         };
         return true;
@@ -1249,13 +1688,16 @@ pub const Kept = struct {
         scratch: A,
         row_arena: *heap.ArenaAllocator,
         seen: *IdMap(u128, void),
+        scope_cache: *IdMap(T, bool),
         keep: *ArrayList(bool),
         eligible: *ArrayList(bool),
         list: *ArrayList(reuse.Reuse.Beside),
+        sources: *ArrayList(SourceRow),
         any_written: bool = false,
     };
 
     fn emitSharedUsed(k: *Kept, emit: *SharedEmit, limit: usize) !void {
+        const scope: portable.CrateScope = .{ .limit = limit };
         for (k.used.items) |*x| {
             if (x.key.isLocal()) continue;
             const def = k.db.types.get(x.key).fn_def.def;
@@ -1264,18 +1706,23 @@ pub const Kept = struct {
             _ = emit.row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
             const row_a = emit.row_arena.allocator();
             const summary = k.summaries.get(x.key).?;
-            if (!try k.canShareRow(row_a, x, summary, limit)) continue;
-            const item: u32 = @intCast(emit.list.items.len);
-            const ok = try k.write(emit.w, row_a, item, x, summary);
+            if (!try k.canShareRow(emit.scratch, row_a, x, summary, scope, emit.scope_cache)) continue;
+            const ok = try k.internUsed(emit.w, row_a, x.key, x.record, summary);
             if (ok) emit.any_written = true;
             try emit.keep.append(emit.scratch, ok);
             try emit.eligible.append(emit.scratch, true);
             try emit.list.append(emit.scratch, .{ .name = x.name, .from = besideFrom(x.from) });
+            try emit.sources.append(emit.scratch, .{ .used = .{
+                .key = x.key,
+                .record = x.record,
+                .summary = summary,
+            } });
         }
     }
 
     fn emitSharedShelf(k: *Kept, emit: *SharedEmit, limit: usize) !void {
         const s = k.shared orelse return;
+        const scope: portable.CrateScope = .{ .limit = limit };
         var keys: ArrayList(T) = .empty;
         var it = s.entries.iterator();
         while (it.next()) |e| {
@@ -1306,19 +1753,24 @@ pub const Kept = struct {
             const row_a = emit.row_arena.allocator();
             const entry: Used = .{ .name = name, .key = key, .record = found.record, .from = found.from };
             const summary = found.record.result.code.?.summary;
-            if (!try k.canShareRow(row_a, &entry, summary, limit)) continue;
-            const item: u32 = @intCast(emit.list.items.len);
-            const ok = try k.write(emit.w, row_a, item, &entry, summary);
+            if (!try k.canShareRow(emit.scratch, row_a, &entry, summary, scope, emit.scope_cache)) continue;
+            const ok = try k.internUsed(emit.w, row_a, key, found.record, summary);
             if (ok) emit.any_written = true;
             try emit.keep.append(emit.scratch, ok);
             try emit.eligible.append(emit.scratch, true);
             try emit.list.append(emit.scratch, .{ .name = name, .from = besideFrom(found.from) });
+            try emit.sources.append(emit.scratch, .{ .used = .{
+                .key = key,
+                .record = found.record,
+                .summary = summary,
+            } });
         }
     }
 
     fn emitSharedSeedCarry(k: *Kept, emit: *SharedEmit, limit: usize) !void {
         if (!k.reuse.from_seed) return;
         const file = k.file orelse return;
+        const scope: portable.CrateScope = .{ .limit = limit };
         for (0..k.row_count) |i| {
             const row_name = k.reuse.heldBeside(i) orelse continue;
             if ((try emit.seen.getOrPut(emit.scratch, row_name)).found_existing) continue;
@@ -1329,13 +1781,18 @@ pub const Kept = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
-            if (!try writtenInLimit(row_a, k.db.types, &decoded, limit)) continue;
-            const item: u32 = @intCast(emit.list.items.len);
-            const ok = try writeRow(emit.w, row_a, item, &decoded);
+            if (!try writtenInScope(emit.scratch, row_a, k.db.types, &decoded, scope, emit.scope_cache)) continue;
+            emit.w.intern(Written, &decoded);
+            const ok = if (emit.w.failed) |err| blk: {
+                emit.w.failed = null;
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                break :blk false;
+            } else true;
             if (ok) emit.any_written = true;
             try emit.keep.append(emit.scratch, ok);
             try emit.eligible.append(emit.scratch, true);
             try emit.list.append(emit.scratch, .{ .name = row_name, .from = .{ .held = @intCast(i) } });
+            try emit.sources.append(emit.scratch, .{ .carried = @intCast(i) });
         }
     }
 
@@ -1382,10 +1839,12 @@ pub const Kept = struct {
         var keep: ArrayList(bool) = .empty;
         var eligible: ArrayList(bool) = .empty;
         var list: ArrayList(reuse.Reuse.Beside) = .empty;
+        var sources: ArrayList(SourceRow) = .empty;
         var seen: IdMap(u128, void) = .empty;
         try keep.ensureTotalCapacity(scratch, counts.total);
         try eligible.ensureTotalCapacity(scratch, counts.total);
         try list.ensureTotalCapacity(scratch, counts.total);
+        try sources.ensureTotalCapacity(scratch, counts.total);
         try seen.ensureTotalCapacity(scratch, @intCast(counts.total));
         var w: portable.Writer = .{
             .a = scratch,
@@ -1395,23 +1854,26 @@ pub const Kept = struct {
                 .offsets = k.db.offsets,
                 .below = k.reuse.facts.below,
                 .names = k.reuse.facts.names,
-                .limit = limit,
+                .scope = .{ .limit = limit },
             },
         };
+        if (k.file) |prev| try w.reserveFrom(prev);
+        var scope_cache: IdMap(T, bool) = .empty;
         var emit: SharedEmit = .{
             .w = &w,
             .scratch = scratch,
             .row_arena = &row_arena,
             .seen = &seen,
+            .scope_cache = &scope_cache,
             .keep = &keep,
             .eligible = &eligible,
             .list = &list,
+            .sources = &sources,
         };
         try k.emitSharedUsed(&emit, limit);
         try k.emitSharedShelf(&emit, limit);
         try k.emitSharedSeedCarry(&emit, limit);
         if (!emit.any_written) return null;
-        const written = try scratch.dupe(bool, keep.items);
         const donors: []const reuse.Donor = if (k.shared) |s| s.donors.items else &.{};
         const graph = try k.reuse.saveBesideShared(
             a,
@@ -1424,34 +1886,15 @@ pub const Kept = struct {
             shared_key,
             limit,
         ) orelse return null;
-        var row: usize = 0;
         var n: u32 = 0;
-        for (written, keep.items) |had, yes| {
-            if (had) {
-                defer row += 1;
-                if (!yes) continue;
-                w.rows.items[n] = w.rows.items[row];
-                w.rows.items[n].item = n;
-                n += 1;
-            }
-        }
-        assert(row == w.rows.items.len);
+        for (keep.items) |yes| n += @intFromBool(yes);
         if (n == 0) return null;
         if (existing_units) |existing| if (n < existing) return null;
-        w.rows.shrinkRetainingCapacity(n);
-        try w.row(0, .names, &.{ "", mem.sliceAsBytes(w.own_names.items) });
         var lost: u32 = 0;
         for (eligible.items, keep.items) |elig, yes| lost += @intFromBool(elig and !yes);
         // Shared library caches never carry a target program receipt.
-        const head: Head = .{ .graph = graph.len, .lost = lost, .program = 0 };
-        const front = try a.alloc(u8, start);
-        @memset(front, 0);
-        @memcpy(front[0..@sizeOf(Head)], mem.asBytes(&head));
-        const file = try a.dupe(u8, try w.finish(out_key, try k.crates()));
-        return .{
-            .parts = try a.dupe(S, &.{ front, graph, zeros[0..pad(graph.len)], file }),
-            .units = n,
-        };
+        const parts = try k.encodeParts(a, scratch, &w, out_key, sources.items, keep.items, graph, lost, false);
+        return .{ .parts = parts, .units = n };
     }
 
     fn pad(len: usize) usize {
@@ -1462,6 +1905,10 @@ pub const Kept = struct {
         for (k.sides) |*s| {
             @import("body/stored.zig").release(&s.worker);
             s.arena.deinit();
+        }
+        if (k.mapped) |m| {
+            os_fast.releaseMapping(m);
+            k.mapped = null;
         }
     }
 };

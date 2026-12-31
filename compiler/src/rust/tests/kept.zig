@@ -1267,3 +1267,690 @@ test "rust.kept saveShared unions disjoint library subsets instead of clobbering
     try t.expectEqual(@as(usize, 0), r_a2.lib_made);
     try t.expectEqual(@as(?[]align(16) const u8, null), r_a2.updated_seed);
 }
+
+test "rust.kept saved graph clears unreachable faulty vertices so zero-edit reload hits all_held fast path" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src_v1 = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[rustc_intrinsic] fn type_name<T: ?Sized>() -> &'static str;
+        \\fn faulty_fn() -> i32 { let _ = type_name::<i32>(); 1 }
+        \\fn f0(x: i32) -> i32 { x + 1 }
+        \\fn f1(x: i32) -> i32 { x + 2 }
+        \\fn start(x: i32) -> i32 { faulty_fn() + f0(x) + f1(x) }
+    ;
+    const src_v2 = try std.mem.replaceOwned(u8, a, src_v1, "x + 1 }", "x + 99 }");
+
+    // Cold save has `lost == 1` (`faulty_fn`), leaving orphaned faulty nodes/edges unless neutralized.
+    const first: Built = try .of(a, pool, src_v1, .{}, .asked);
+    try t.expect(first.left.instances.len != 0);
+
+    // Zero-edit reload must take the `all_held` fast path (zero faulty readers left in saved graph).
+    {
+        var m_arena: heap.ArenaAllocator = .init(t.allocator);
+        defer m_arena.deinit();
+        const m = m_arena.allocator();
+        text = src_v1;
+        var s: Session = try .init(m, &.{});
+        const c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "small",
+            .file = "small.rs",
+            .read = read,
+            .edition = .rust2024,
+        });
+        var db = try s.queries(@intCast(pool.threadCount()));
+        var past: reuse.Past = .{ .key = @splat(7), .bytes = first.left.checked };
+        const found = try check.program(
+            m,
+            t.allocator,
+            &db,
+            &.{.{ .crate = c }},
+            .{ .pool = pool },
+            &past,
+            .graph,
+            null,
+        );
+        try t.expectEqual(0, found.status());
+        const kept = try Kept.open(m, t.allocator, &db, &past, @splat(9), first.left.instances, .{ .pool = pool });
+        defer kept.close();
+        try t.expectEqual(@as(u32, 1), kept.lost);
+        try t.expect(kept.reuse.all_held);
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try kept.keeper(),
+        };
+        try mono.fromDatabase(m, &db, c, pool, &product, null);
+        var held: usize = 0;
+        var made: usize = 0;
+        for (kept.used.items) |x| {
+            if (x.from == .held) held += 1 else made += 1;
+        }
+        try t.expectEqual(@as(usize, 1), made);
+        try t.expect(held >= 3);
+        const code = (try @import("../../codegen/x86_64.zig").compileModule(m, &product.module, .native)).bytes.items;
+        try t.expectEqualSlices(u8, first.code, code);
+    }
+
+    // 1-line edit to `f0` must leave `all_held == false` and still match a fresh build bit-for-bit.
+    const edited_inc: Built = try .of(a, pool, src_v2, first.left, .asked);
+    const edited_fresh: Built = try .of(a, pool, src_v2, .{}, .asked);
+    try t.expectEqualStrings("f0 faulty_fn", edited_inc.made);
+    try t.expectEqualSlices(u8, edited_fresh.code, edited_inc.code);
+}
+
+test "rust.kept publish clones compact donor subset for minority held promotions and invalidates soundly" {
+    const Arena = @import("../../fast/arena.zig");
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var outer: Arena = .init(t.allocator);
+    defer outer.deinit();
+    const a = outer.allocator();
+
+    const lib_v1 = prelude ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\pub fn f0(x: i32) -> i32 { x + 1 }
+        \\pub fn f1(x: i32) -> i32 { x + 2 }
+        \\pub fn f2(x: i32) -> i32 { x + 3 }
+        \\pub fn f3(x: i32) -> i32 { x + 4 }
+        \\pub fn f4(x: i32) -> i32 { x + 5 }
+        \\pub fn f5(x: i32) -> i32 { x + 6 }
+    ;
+    const lib_v2 = prelude ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\pub fn f0(x: i32) -> i32 { x + 1 }
+        \\pub fn f1(x: i32) -> i32 { x + 2 }
+        \\pub fn f2(x: i32) -> i32 { x + 3 }
+        \\pub fn f3(x: i32) -> i32 { x + 4 }
+        \\pub fn f4(x: i32) -> i32 { x + 5 }
+        \\pub fn f5(x: i32) -> i32 { x + 600 }
+    ;
+    const b1_src = "pub fn start(x: i32) -> i32 { lib::f0(x) + lib::f1(x) + lib::f2(x) + lib::f3(x) + lib::f4(x) }";
+    const b2_src =
+        "pub fn start(x: i32) -> i32 { lib::f0(x) + lib::f1(x) + lib::f2(x) + lib::f3(x) + lib::f4(x) + lib::f5(x) }";
+    const b3_src = "pub fn start(x: i32) -> i32 { lib::f0(x) + lib::f5(x) }";
+
+    const Reader = struct {
+        threadlocal var lib: S = "";
+
+        fn readFile(_: A, file: S) !S {
+            if (std.mem.eql(u8, file, "lib.rs")) return lib;
+            if (std.mem.eql(u8, file, "b1.rs")) return b1_src;
+            if (std.mem.eql(u8, file, "b2.rs")) return b2_src;
+            return b3_src;
+        }
+    };
+
+    const Setup = struct {
+        fn buildSaved(out_a: A, wp: *work.WorkPool, target_idx: usize, key_salt: u8) ![]align(16) const u8 {
+            var m_arena: Arena = .init(t.allocator);
+            defer m_arena.deinit();
+            const m = m_arena.allocator();
+            Reader.lib = lib_v1;
+            var s: Session = try .init(m, &.{});
+            const lib_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "lib",
+                .file = "lib.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+            });
+            const b1_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(1),
+                .name = "b1",
+                .file = "b1.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+                .deps = &.{.{ .name = "lib", .crate = lib_c }},
+            });
+            const b2_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(2),
+                .name = "b2",
+                .file = "b2.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+                .deps = &.{.{ .name = "lib", .crate = lib_c }},
+            });
+            const b3_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(3),
+                .name = "b3",
+                .file = "b3.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+                .deps = &.{.{ .name = "lib", .crate = lib_c }},
+            });
+            var db = try s.queries(@intCast(wp.threadCount()));
+            var past: reuse.Past = .{ .key = @splat(71) };
+            const found = try check.program(
+                m,
+                t.allocator,
+                &db,
+                &.{ .{ .crate = lib_c }, .{ .crate = b1_c }, .{ .crate = b2_c }, .{ .crate = b3_c } },
+                .{ .pool = wp },
+                &past,
+                .graph,
+                null,
+            );
+            try t.expectEqual(0, found.status());
+            const root = if (target_idx == 1) b1_c else b2_c;
+            const k = try Kept.open(m, t.allocator, &db, &past, @splat(key_salt), &.{}, .{ .pool = wp });
+            defer k.close();
+            var prod: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try k.keeper(),
+            };
+            try mono.fromDatabase(m, &db, root, wp, &prod, null);
+            _ = try k.finishLocal(m);
+            return Built.aligned(out_a, (try k.save(m)).?);
+        }
+    };
+
+    const b1_bytes = try Setup.buildSaved(a, pool, 1, 81);
+    const b2_bytes = try Setup.buildSaved(a, pool, 2, 82);
+
+    var b3_bytes: []align(16) const u8 = &.{};
+    {
+        var shelf_arena: Arena = .init(t.allocator);
+        defer shelf_arena.deinit();
+        const shelf_a = shelf_arena.allocator();
+        Reader.lib = lib_v1;
+        var s: Session = try .init(shelf_a, &.{});
+        const lib_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "lib",
+            .file = "lib.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+        });
+        const b1_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(1),
+            .name = "b1",
+            .file = "b1.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+            .deps = &.{.{ .name = "lib", .crate = lib_c }},
+        });
+        const b2_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(2),
+            .name = "b2",
+            .file = "b2.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+            .deps = &.{.{ .name = "lib", .crate = lib_c }},
+        });
+        const b3_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(3),
+            .name = "b3",
+            .file = "b3.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+            .deps = &.{.{ .name = "lib", .crate = lib_c }},
+        });
+        var db = try s.queries(@intCast(pool.threadCount()));
+        var past: reuse.Past = .{ .key = @splat(71) };
+        const found = try check.program(
+            shelf_a,
+            t.allocator,
+            &db,
+            &.{ .{ .crate = lib_c }, .{ .crate = b1_c }, .{ .crate = b2_c }, .{ .crate = b3_c } },
+            .{ .pool = pool },
+            &past,
+            .graph,
+            null,
+        );
+        try t.expectEqual(0, found.status());
+        var shared: Kept.Shared = .{};
+        var lanes: ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+        try lanes.appendSlice(shelf_a, past.lanes);
+        past.lanes = lanes.items;
+
+        // Target 1: loads b1_bytes (5/6 lib fns), promotes full donor[0].
+        {
+            var t1_arena: Arena = .init(t.allocator);
+            defer t1_arena.deinit();
+            const t1_a = t1_arena.allocator();
+            const k1 = try Kept.open(t1_a, t.allocator, &db, &past, @splat(81), b1_bytes, .{ .pool = pool });
+            defer k1.close();
+            shared.join(k1, .{ .panic = try b1_c.options.panics(), .target = null, .code = true });
+            var prod1: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try k1.keeper(),
+            };
+            try mono.fromDatabase(t1_a, &db, b1_c, pool, &prod1, null);
+            _ = try k1.finishLocal(t1_a);
+            try k1.publish(&shared, &past, &lanes, shelf_a, @backingInt(b1_c.options.id));
+            try t.expectEqual(@as(usize, 1), shared.donors.items.len);
+        }
+
+        // Target 2: borrows f0..f4 via donor[0], promotes ONLY f5 (1 of 7 units) -> compact subset donor[1]!
+        {
+            var t2_arena: Arena = .init(t.allocator);
+            defer t2_arena.deinit();
+            const t2_a = t2_arena.allocator();
+            const k2 = try Kept.open(t2_a, t.allocator, &db, &past, @splat(82), b2_bytes, .{ .pool = pool });
+            defer k2.close();
+            shared.join(k2, .{ .panic = try b2_c.options.panics(), .target = null, .code = true });
+            var prod2: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try k2.keeper(),
+            };
+            try mono.fromDatabase(t2_a, &db, b2_c, pool, &prod2, null);
+            _ = try k2.finishLocal(t2_a);
+            const full_units = k2.reuse.old.units.len;
+            const full_names = k2.reuse.old.names.len;
+            try k2.publish(&shared, &past, &lanes, shelf_a, @backingInt(b2_c.options.id));
+            try t.expectEqual(@as(usize, 2), shared.donors.items.len);
+            try t.expectEqual(@as(usize, 1), shared.donors.items[1].graph.units.len);
+            try t.expect(shared.donors.items[1].graph.units.len < full_units);
+            try t.expect(shared.donors.items[1].graph.names.len < full_names);
+        }
+
+        // Target 3: NO disk cache, borrows f0 from donor[0] and f5 from compact donor[1], saves b3_bytes.
+        {
+            var t3_arena: Arena = .init(t.allocator);
+            defer t3_arena.deinit();
+            const t3_a = t3_arena.allocator();
+            const k3 = try Kept.open(t3_a, t.allocator, &db, &past, @splat(83), &.{}, .{ .pool = pool });
+            defer k3.close();
+            shared.join(k3, .{ .panic = try b3_c.options.panics(), .target = null, .code = true });
+            var prod3: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try k3.keeper(),
+            };
+            try mono.fromDatabase(t3_a, &db, b3_c, pool, &prod3, null);
+            var lib_donor: usize = 0;
+            var lib_made: usize = 0;
+            for (k3.used.items) |x| {
+                if (db.types.get(x.key).fn_def.def.crate == 0) {
+                    if (x.from == .donor) lib_donor += 1 else lib_made += 1;
+                }
+            }
+            try t.expectEqual(@as(usize, 2), lib_donor);
+            try t.expectEqual(@as(usize, 0), lib_made);
+            _ = try k3.finishLocal(t3_a);
+            b3_bytes = try Built.aligned(a, (try k3.save(t3_a)).?);
+        }
+    }
+
+    // Reload b3_bytes after a 1-line edit to f5: ONLY f5 invalidates, f0 stays held, code matches fresh lib_v2!
+    const Reload = struct {
+        fn run(
+            out_a: A,
+            wp: *work.WorkPool,
+            lib_src: S,
+            prev: []align(16) const u8,
+        ) !struct { code: S, lib_held: usize, lib_made: usize } {
+            var m_arena: Arena = .init(t.allocator);
+            defer m_arena.deinit();
+            const m = m_arena.allocator();
+            Reader.lib = lib_src;
+            var s: Session = try .init(m, &.{});
+            const lib_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "lib",
+                .file = "lib.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+            });
+            const b1_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(1),
+                .name = "b1",
+                .file = "b1.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+                .deps = &.{.{ .name = "lib", .crate = lib_c }},
+            });
+            const b2_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(2),
+                .name = "b2",
+                .file = "b2.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+                .deps = &.{.{ .name = "lib", .crate = lib_c }},
+            });
+            const b3_c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(3),
+                .name = "b3",
+                .file = "b3.rs",
+                .read = Reader.readFile,
+                .edition = .rust2024,
+                .deps = &.{.{ .name = "lib", .crate = lib_c }},
+            });
+            var db = try s.queries(@intCast(wp.threadCount()));
+            var past: reuse.Past = .{ .key = @splat(71) };
+            const found = try check.program(
+                m,
+                t.allocator,
+                &db,
+                &.{ .{ .crate = lib_c }, .{ .crate = b1_c }, .{ .crate = b2_c }, .{ .crate = b3_c } },
+                .{ .pool = wp },
+                &past,
+                .graph,
+                null,
+            );
+            try t.expectEqual(0, found.status());
+            const k3 = try Kept.open(m, t.allocator, &db, &past, @splat(83), prev, .{ .pool = wp });
+            defer k3.close();
+            var prod3: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try k3.keeper(),
+            };
+            try mono.fromDatabase(m, &db, b3_c, wp, &prod3, null);
+            var lib_held: usize = 0;
+            var lib_made: usize = 0;
+            for (k3.used.items) |x| {
+                if (db.types.get(x.key).fn_def.def.crate == 0) {
+                    if (x.from == .held) lib_held += 1 else lib_made += 1;
+                }
+            }
+            const code = (try @import("../../codegen/x86_64.zig").compileModule(
+                m,
+                &prod3.module,
+                .native,
+            )).bytes.items;
+            return .{ .code = try out_a.dupe(u8, code), .lib_held = lib_held, .lib_made = lib_made };
+        }
+    };
+
+    const reload_v1 = try Reload.run(a, pool, lib_v1, b3_bytes);
+    try t.expectEqual(@as(usize, 2), reload_v1.lib_held);
+    try t.expectEqual(@as(usize, 0), reload_v1.lib_made);
+
+    const reload_v2 = try Reload.run(a, pool, lib_v2, b3_bytes);
+    const fresh_v2 = try Reload.run(a, pool, lib_v2, &.{});
+    try t.expectEqual(@as(usize, 1), reload_v2.lib_held);
+    try t.expectEqual(@as(usize, 1), reload_v2.lib_made);
+    try t.expectEqualSlices(u8, fresh_v2.code, reload_v2.code);
+}
+
+test "rust.kept parallel chunk save matches single-worker save bit-for-bit and drops faulty rows" {
+    const lease = try work.acquirePool(t.io, 4);
+    defer lease.release();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Generate 80 distinct functions (> 64 parallel chunk threshold) plus one faulty intrinsic caller (`type_name`).
+    var src: ArrayList(u8) = .empty;
+    try src.appendSlice(a, prelude);
+    try src.appendSlice(a,
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[rustc_intrinsic] fn type_name<T: ?Sized>() -> &'static str;
+        \\fn faulty_one() -> i32 { let _ = type_name::<i32>(); 1 }
+        \\
+    );
+    for (0..80) |i| {
+        const line = try std.fmt.allocPrint(a, "fn f{d}(x: i32) -> i32 {{ x + {d} }}\n", .{ i, i + 1 });
+        try src.appendSlice(a, line);
+    }
+    try src.appendSlice(a, "fn start(x: i32) -> i32 { faulty_one()");
+    for (0..80) |i| {
+        const call = try std.fmt.allocPrint(a, " + f{d}(x)", .{i});
+        try src.appendSlice(a, call);
+    }
+    try src.appendSlice(a, " }\n");
+
+    const Save = struct {
+        fn run(
+            out_a: A,
+            source: S,
+            wp: *work.WorkPool,
+            prev: []align(16) const u8,
+            check_serial_match: bool,
+        ) !struct {
+            saved: []align(16) const u8,
+            code: S,
+            taken: usize,
+            made: usize,
+        } {
+            var m_arena: heap.ArenaAllocator = .init(t.allocator);
+            defer m_arena.deinit();
+            const m = m_arena.allocator();
+            text = source;
+            var s: Session = try .init(m, &.{});
+            const c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "many",
+                .file = "many.rs",
+                .read = read,
+                .edition = .rust2024,
+            });
+            var db = try s.queries(@intCast(wp.threadCount()));
+            var past: reuse.Past = .{ .key = @splat(5) };
+            const found = try check.program(
+                m,
+                t.allocator,
+                &db,
+                &.{.{ .crate = c }},
+                .{ .pool = wp },
+                &past,
+                .graph,
+                null,
+            );
+            try t.expectEqual(0, found.status());
+            const kept = try Kept.open(m, t.allocator, &db, &past, @splat(13), prev, .{ .pool = wp });
+            defer kept.close();
+            var product: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try kept.keeper(),
+            };
+            try mono.fromDatabase(m, &db, c, wp, &product, null);
+            kept.watch(product.owners);
+            _ = try kept.finish(m);
+            var taken: usize = 0;
+            var made: usize = 0;
+            for (kept.used.items) |x| {
+                if (x.from == .held) taken += 1 else made += 1;
+            }
+            const parts = try kept.save(m);
+            const saved = if (parts) |p| try Built.aligned(out_a, p) else prev;
+            if (check_serial_match) {
+                kept.team = .{};
+                const serial_parts = (try kept.save(m)).?;
+                const serial_saved = try Built.aligned(m, serial_parts);
+                try t.expectEqualSlices(u8, serial_saved, saved);
+            }
+            const code = (try @import("../../codegen/x86_64.zig").compileModule(
+                m,
+                &product.module,
+                .native,
+            )).bytes.items;
+            return .{ .saved = saved, .code = try out_a.dupe(u8, code), .taken = taken, .made = made };
+        }
+    };
+
+    const parallel = try Save.run(a, src.items, lease.pool, &.{}, true);
+    // Reloading the parallel-saved file reuses all 81 non-faulty instances (f0..f79 + start), remaking only faulty_one.
+    const reload = try Save.run(a, src.items, lease.pool, parallel.saved, false);
+    try t.expectEqual(@as(usize, 81), reload.taken);
+    try t.expectEqual(@as(usize, 1), reload.made);
+    try t.expectEqualSlices(u8, parallel.code, reload.code);
+}
+
+test "rust.kept openWithLoadedSeed shelf decode promotes held records zero-copy across target arena deinit" {
+    const Arena = @import("../../fast/arena.zig");
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var outer: Arena = .init(t.allocator);
+    defer outer.deinit();
+    const a = outer.allocator();
+
+    const lib_src = prelude ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\pub fn lib_one(x: i32) -> i32 { x + 1 }
+        \\pub fn lib_two(x: i32) -> i32 { x + 2 }
+    ;
+    const bin1_src = "pub fn start(x: i32) -> i32 { lib::lib_one(x) + lib::lib_two(x) }";
+    const bin2_src = "pub fn start(x: i32) -> i32 { lib::lib_one(x) + lib::lib_two(x) + 10 }";
+    const Reader = struct {
+        fn readFile(_: A, file: S) !S {
+            if (std.mem.eql(u8, file, "lib.rs")) return lib_src;
+            if (std.mem.eql(u8, file, "bin1.rs")) return bin1_src;
+            return bin2_src;
+        }
+    };
+
+    const shared_key: reuse.Key = @splat(41);
+    var seed_bytes: []align(16) const u8 = &.{};
+    var s: Session = try .init(a, &.{});
+    const lib_c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "lib",
+        .file = "lib.rs",
+        .read = Reader.readFile,
+        .edition = .rust2024,
+    });
+    const b1_c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(1),
+        .name = "bin1",
+        .file = "bin1.rs",
+        .read = Reader.readFile,
+        .edition = .rust2024,
+        .deps = &.{.{ .name = "lib", .crate = lib_c }},
+    });
+    const b2_c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(2),
+        .name = "bin2",
+        .file = "bin2.rs",
+        .read = Reader.readFile,
+        .edition = .rust2024,
+        .deps = &.{.{ .name = "lib", .crate = lib_c }},
+    });
+    var db = try s.queries(@intCast(pool.threadCount()));
+    var past: reuse.Past = .{ .key = @splat(43) };
+    const found = try check.program(
+        a,
+        t.allocator,
+        &db,
+        &.{ .{ .crate = lib_c }, .{ .crate = b1_c }, .{ .crate = b2_c } },
+        .{ .pool = pool },
+        &past,
+        .graph,
+        null,
+    );
+    try t.expectEqual(0, found.status());
+    {
+        var cold_arena: Arena = .init(t.allocator);
+        defer cold_arena.deinit();
+        const m = cold_arena.allocator();
+        const k = try Kept.open(m, t.allocator, &db, &past, @splat(45), &.{}, .{ .pool = pool });
+        defer k.close();
+        var prod: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
+        try mono.fromDatabase(m, &db, b1_c, pool, &prod, null);
+        _ = try k.finishLocal(m);
+        seed_bytes = try Built.aligned(a, (try k.saveShared(m, shared_key, 1, null)).?);
+    }
+
+    var shelf_arena: Arena = .init(t.allocator);
+    defer shelf_arena.deinit();
+    const shelf_a = shelf_arena.allocator();
+    var lanes: ArrayList(*const @import("../types/reads.zig").Reads) = .empty;
+    try lanes.appendSlice(shelf_a, past.lanes);
+    past.lanes = lanes.items;
+    var lookup = try reuse.Lookup.init(shelf_a, &past.facts.?);
+    const loaded = (try Kept.loadSeed(
+        shelf_a,
+        t.allocator,
+        &db,
+        past.facts.?,
+        &lookup,
+        shared_key,
+        1,
+        seed_bytes,
+        .{ .pool = pool },
+        &lanes,
+    )).?;
+    past.lanes = lanes.items;
+    var shared: Kept.Shared = .{};
+    const scope1: reuse.Scope = .{ .limit = 1, .extra = 1 };
+    const scope2: reuse.Scope = .{ .limit = 1, .extra = 2 };
+
+    // Target 1 decodes LoadedSeed rows directly into shelf_a, publishes zero-copy, then releases its entire target
+    // arena.
+    {
+        var target_arena: Arena = .init(t.allocator);
+        defer target_arena.deinit();
+        const target_a = target_arena.allocator();
+        const k1 = try Kept.openWithLoadedSeed(
+            target_a,
+            t.allocator,
+            &db,
+            &past,
+            @splat(47),
+            scope1,
+            &loaded,
+            shelf_a,
+            .{ .pool = pool },
+        );
+        defer k1.close();
+        try t.expect(k1.decode_in_shelf);
+        shared.join(k1, .{ .panic = try b1_c.options.panics(), .target = null, .code = true });
+        var prod1: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k1.keeper(),
+        };
+        try mono.fromDatabase(target_a, &db, b1_c, pool, &prod1, null);
+        _ = try k1.finishLocal(target_a);
+        try k1.publish(&shared, &past, &lanes, shelf_a, 1);
+        try t.expectEqual(@as(usize, 2), shared.entries.count());
+    }
+
+    // Target 2 runs AFTER Target 1's arena is completely freed, reusing Target 1's zero-copy promoted `.donor` records
+    // and saving its own instances-1 via the bulk-prefix fast path.
+    var target2_arena: Arena = .init(t.allocator);
+    defer target2_arena.deinit();
+    const target2_a = target2_arena.allocator();
+    const k2 = try Kept.openWithLoadedSeed(
+        target2_a,
+        t.allocator,
+        &db,
+        &past,
+        @splat(49),
+        scope2,
+        &loaded,
+        shelf_a,
+        .{ .pool = pool },
+    );
+    defer k2.close();
+    shared.join(k2, .{ .panic = try b2_c.options.panics(), .target = null, .code = true });
+    var prod2: mono.Product = .{
+        .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+        .kept = try k2.keeper(),
+    };
+    try mono.fromDatabase(target2_a, &db, b2_c, pool, &prod2, null);
+    _ = try k2.finishLocal(target2_a);
+    var donor_lib: usize = 0;
+    for (k2.used.items) |x| {
+        if (db.types.get(x.key).fn_def.def.crate == 0 and x.from == .donor) donor_lib += 1;
+    }
+    try t.expectEqual(@as(usize, 2), donor_lib);
+    const saved2 = (try k2.save(target2_a)).?;
+    try t.expect(saved2.len != 0);
+}
