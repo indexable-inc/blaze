@@ -1057,18 +1057,19 @@ test "rust.host split captures send a source span for each punctuation character
 }
 
 test "rust.host reassembled punctuation spans the missing middle character" {
-    try checkReassembled(">>=", .gt_eq, 0);
-    try checkReassembled(">> =", .gt_eq, 0);
-    try checkReassembled(">> /* a longer gap */ =", .gt_eq, 0);
+    try checkReassembled(">>=", .gt_eq, .{ 0, 2 }, ">>=");
+    try checkReassembled(">> =", .gt_eq, .{ 0, 2 }, ">> =");
+    try checkReassembled(">> ==", .gt_eq, .{ 0, 2 }, ">> =");
+    try checkReassembled(">> /* a longer gap */ =", .gt_eq, .{ 0, 2 }, ">> /* a longer gap */ =");
 }
 
 test "rust.host reassembled punctuation spans two source tokens without whitespace" {
-    try checkReassembled("+==", .plus_eq, 0);
-    try checkReassembled("++=", .plus_eq, 0);
-    try checkReassembled("+==", .eq_eq, 1);
+    try checkReassembled("+==", .plus_eq, .{ 0, 2 }, "+==");
+    try checkReassembled("++=", .plus_eq, .{ 0, 2 }, "++=");
+    try checkReassembled("+==", .eq_eq, .{ 1, 2 }, "==");
 }
 
-fn checkReassembled(comptime original: S, expected: TokenTag, keep: u1) !void {
+fn checkReassembled(comptime original: S, expected: TokenTag, keep: [2]usize, source: S) !void {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1081,14 +1082,14 @@ fn checkReassembled(comptime original: S, expected: TokenTag, keep: u1) !void {
     var first: Spans = .{ .a = a };
     const frame = try first.encode(.{ .view = file, .first = open + 1, .last = file.mate(open) });
     _ = try first.finish(&.empty);
-    var storage: [3]b.Tree = undefined;
+    var storage: [4]b.Tree = undefined;
     const trees = try b.decode(frame, &storage);
-    try t.expectEqual(3, trees.len);
+    try t.expect(trees.len > keep[1]);
     var bytes: [128]u8 = undefined;
-    const answer = try b.encode(&bytes, &.{ trees[keep], trees[2] });
+    const answer = try b.encode(&bytes, &.{ trees[keep[0]], trees[keep[1]] });
     const out = try expansion.tokens(a, c.symbols, answer, first.origins.items, file.origin(open));
     try t.expectEqual(expected, out.tags[0]);
-    const view = try tt.index(a, c.symbols, out, @fromBackingInt(1));
+    const view = try tt.index(a, c.symbols, try out.keep(a), @fromBackingInt(1));
     var second: Spans = .{ .a = a };
     const next = try second.encode(.{ .view = view, .first = 0, .last = 1 });
     _ = try second.finish(&.empty);
@@ -1098,9 +1099,10 @@ fn checkReassembled(comptime original: S, expected: TokenTag, keep: u1) !void {
         try t.expectEqual(ch, tree.punct.ch);
         const origin = second.origins.items[@backingInt(tree.punct.span) - 1];
         const spot = try c.findSpan(origin.span) orelse return error.MissingLocation;
-        const want = if (keep == 0) original else original[1 + i ..][0..1];
+        const want = if (source.len == puncts.len) source[i..][0..1] else source;
         try t.expectEqualStrings(want, src[spot.offset..][0..spot.len]);
-        try t.expectEqual(mem.findLast(u8, src, original).? + (if (keep == 0) 0 else 1 + i), spot.offset);
+        const offset = mem.findLast(u8, src, source).?;
+        try t.expectEqual(if (source.len == puncts.len) offset + i else offset, spot.offset);
     }
 }
 

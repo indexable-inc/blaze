@@ -125,7 +125,7 @@ pub const Parser = struct {
         {
             return p.fail("invalid token range");
         }
-        p.current = p.classify(p.pos);
+        p.current = p.tokens.classify(p.pos);
         const n = switch (entry) {
             .file, .items, .trait_items, .impl_items, .foreign_items => blk: {
                 const start = p.at();
@@ -223,16 +223,7 @@ pub const Parser = struct {
         if (offset == 0) return p.current;
         const i = p.pos +| offset;
         if (i >= p.tokens.tags.len) return .eof;
-        return p.classify(i);
-    }
-
-    pub fn classify(p: *const Parser, i: u32) Tag {
-        const k = p.tokens.tags[i];
-        return switch (k) {
-            .kw_async, .kw_await, .kw_try, .kw_dyn => if (p.tokens.editionAt(i) == .rust2015) .ident else k,
-            .kw_gen => if (!@import("../edition.zig").enabled(.gen_keyword, p.tokens.editionAt(i))) .ident else k,
-            else => k,
-        };
+        return p.tokens.classify(i);
     }
 
     pub fn bump(p: *Parser) t.Token {
@@ -240,7 +231,7 @@ pub const Parser = struct {
         const tok = p.at();
         if (p.current != .eof) {
             p.pos += 1;
-            p.current = p.classify(p.pos);
+            p.current = p.tokens.classify(p.pos);
         }
         return tok;
     }
@@ -280,7 +271,7 @@ pub const Parser = struct {
     }
 
     fn split(p: *const Parser) ?en.Split {
-        if (p.pos >= p.tokens.tags.len or p.current == p.classify(p.pos)) return null;
+        if (p.pos >= p.tokens.tags.len or p.current == p.tokens.classify(p.pos)) return null;
         const cut = parts[@backingInt(p.tokens.tags[p.pos])].?;
         const taken = if (p.current == cut.rest) cut.first else cut.first_two.?;
         return .{ .taken = taken, .left = p.current };

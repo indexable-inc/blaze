@@ -4,8 +4,7 @@ const P = @import("parse.zig").Parser;
 const E = @import("parse.zig").Error;
 const t = @import("tree.zig");
 const Tag = @import("tokens.zig").Tag;
-const Symbol = @import("../ids.zig").Symbol;
-const known = @import("../symbols.zig").known;
+const reserved = @import("tokens.zig").reserved;
 const types = @import("types.zig");
 const expr = @import("expr.zig");
 const attrs = @import("attrs.zig").attrs;
@@ -301,26 +300,6 @@ fn beginsBound(p: *const P) bool {
         => true,
         .l_bracket => p.peek(1) == .kw_const and p.peek(2) == .r_bracket,
         else => p.ident() and !reserved(p.tokens.text.at(p.pos)),
-    };
-}
-
-fn reserved(word: Symbol) bool {
-    return switch (word) {
-        known("_"),
-        known("abstract"),
-        known("become"),
-        known("box"),
-        known("do"),
-        known("final"),
-        known("macro"),
-        known("override"),
-        known("priv"),
-        known("typeof"),
-        known("unsized"),
-        known("virtual"),
-        known("yield"),
-        => true,
-        else => false,
     };
 }
 

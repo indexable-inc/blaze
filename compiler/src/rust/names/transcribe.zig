@@ -283,18 +283,21 @@ const State = struct {
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
         // Macro arguments preserve nonterminals. In ordinary syntax only
         // precedence-sensitive fragments still require invisible parentheses.
-        const grouping: enum { none, syntax, forward } = switch (f.kind) {
-            .tt, .lifetime, .ident => .none,
-            .expr, .expr_2021, .ty, .pat, .pat_param => .syntax,
-            .vis, .stmt, .block, .path, .meta, .literal, .item => .forward,
+        const wrap: ?Tokens.Wrap = switch (f.kind) {
+            .tt, .lifetime, .ident => null,
+            .expr, .expr_2021, .pat, .pat_param => .syntax,
+            .ty => .ty,
+            .path => .path,
+            .stmt => .statement,
+            .vis, .block, .meta, .literal, .item => .forward,
         };
         const start, const end = s.unwrappedRange(f);
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
         // A statement keeps its group: no `;` has to follow it.
-        const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
+        const grouped = if (wrap) |w| forwarded or !w.forwardOnly() else false;
         var marker = try s.mark(i);
-        marker.wrap = if (f.kind == .stmt) .statement else if (grouping == .forward) .forward else .syntax;
+        marker.wrap = wrap orelse .syntax;
         if (grouped) try s.append(.open_none, .empty, marker);
         const first = s.rows.len;
         // Of a tree in delimiters, those and not what is inside.
@@ -317,7 +320,7 @@ const State = struct {
             if (!forwarded and
                 k >= opaque_until and
                 (tags[k] == .open_none or tags[k] == .close_none) and
-                s.input.origin(k).wrap == .forward)
+                s.input.origin(k).wrap.forwardOnly())
             {
                 continue;
             }

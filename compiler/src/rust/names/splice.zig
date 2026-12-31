@@ -795,7 +795,7 @@ fn parse(
         .pos = start,
         .full = true,
     };
-    state.current = state.classify(start);
+    state.current = state.tokens.classify(start);
     const node = (switch (what) {
         .body => @import("../syntax/stmts.zig").block(&state, .plain, .none),
         .function => read(&state),

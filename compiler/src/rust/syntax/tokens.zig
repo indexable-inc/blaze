@@ -3,6 +3,7 @@
 //! (`$e:expr`, `$t:ty`) sit between `open_none` and `close_none`.
 const std = @import("std");
 const ids = @import("../ids.zig");
+const known = @import("../symbols.zig").known;
 const lexer = @import("lexer.zig");
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
@@ -18,6 +19,27 @@ pub const Tag = blk: {
 pub fn isIdentLike(tag: Tag) bool {
     return @backingInt(tag) <= @backingInt(Tag.kw_gen) and
         @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isIdentLike();
+}
+
+/// The lexer leaves these reserved words as identifiers.
+pub fn reserved(word: ids.Symbol) bool {
+    return switch (word) {
+        known("_"),
+        known("abstract"),
+        known("become"),
+        known("box"),
+        known("do"),
+        known("final"),
+        known("macro"),
+        known("override"),
+        known("priv"),
+        known("typeof"),
+        known("unsized"),
+        known("virtual"),
+        known("yield"),
+        => true,
+        else => false,
+    };
 }
 
 /// Parallel columns, ended by one `eof`.
@@ -99,16 +121,26 @@ pub const Tokens = struct {
         captured,
     };
 
-    pub const Wrap = enum(u2) {
+    pub const Wrap = enum(u3) {
         /// It holds an operand together: the parser reads it.
         syntax,
+        ty,
         /// Only a matcher needs it. Syntax outside of a macro's arguments never has it.
         forward,
+        path,
         /// It ends a statement, after which no `;` has to follow.
         statement,
         /// On the first token of a captured path or name: the macro that puts it is older than edition 2021, where
         /// a path to a trait is a type. rustc gives the type the edition of the `$x` and not of what it stands for.
         bare,
+
+        pub fn groups(w: Wrap) bool {
+            return w == .syntax or w == .ty;
+        }
+
+        pub fn forwardOnly(w: Wrap) bool {
+            return w == .forward or w == .path;
+        }
     };
 
     pub const Origin = struct {
@@ -195,6 +227,7 @@ pub const Tokens = struct {
                             .first = x.span.token -| (1 << 12),
                             .part = x.span.part,
                             .edition = x.edition,
+                            .dollar = x.dollar,
                         });
                     }
                 }
@@ -204,7 +237,6 @@ pub const Tokens = struct {
                     .joint = x.joint,
                     .spacing = x.spacing,
                     .wrap = x.wrap,
-                    .dollar = x.dollar,
                     .arguments = x.arguments,
                 };
             }
@@ -214,17 +246,19 @@ pub const Tokens = struct {
 
     /// Tokens that lie near each other, of one buffer and context.
     const Run = extern struct {
+        part: ids.Span.Part,
         context: ids.Context,
         buffer: ids.Buffer,
         first: u32,
-        part: ids.Span.Part,
         edition: ids.Edition,
-        zero: u8 = 0,
+        dollar: bool,
+        zero: u16 = 0,
 
         fn holds(r: Run, x: Origin) bool {
             return r.context == x.context and
                 r.buffer == x.span.buffer and
                 r.edition == x.edition and
+                r.dollar == x.dollar and
                 r.part == x.span.part and
                 x.span.token >= r.first and
                 x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
@@ -236,7 +270,6 @@ pub const Tokens = struct {
         joint: bool,
         spacing: Spacing,
         wrap: Wrap,
-        dollar: bool,
         arguments: bool,
     };
     pub const Kept = struct {
@@ -254,7 +287,7 @@ pub const Tokens = struct {
                 .joint = w.joint,
                 .spacing = w.spacing,
                 .wrap = w.wrap,
-                .dollar = w.dollar,
+                .dollar = run.dollar,
                 .arguments = w.arguments,
             };
         }
@@ -285,6 +318,15 @@ pub const Tokens = struct {
         const offsets = self.starts orelse return false;
         const symbols = self.symbols orelse return false;
         return offsets.at(pos + 1) -% offsets.at(pos) == symbols.get(self.text.at(pos)).len + 1;
+    }
+
+    pub fn classify(self: *const Tokens, i: u32) Tag {
+        const k = self.tags[i];
+        return switch (k) {
+            .kw_async, .kw_await, .kw_try, .kw_dyn => if (self.editionAt(i) == .rust2015) .ident else k,
+            .kw_gen => if (!@import("../edition.zig").enabled(.gen_keyword, self.editionAt(i))) .ident else k,
+            else => k,
+        };
     }
 
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {

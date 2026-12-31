@@ -68,11 +68,20 @@ pub const Span = struct {
     token: u32,
     part: Part = .{},
 
-    /// Bytes within split punctuation. A zero length denotes the entire token.
-    pub const Part = packed struct(u16) {
+    /// For punctuation joined across tokens, last is the final token and
+    /// skip and cut trim the two ends in bytes. A zero last means one token.
+    /// A later split selects len bytes at offset only if whole still fits.
+    pub const Part = packed struct(u64) {
+        last: u32 = 0,
+        skip: u8 = 0,
+        cut: u8 = 0,
         whole: u8 = 0,
         offset: u4 = 0,
         len: u4 = 0,
+
+        pub fn entire(p: Part) Part {
+            return .{ .last = p.last, .skip = p.skip, .cut = p.cut };
+        }
     };
 };
 

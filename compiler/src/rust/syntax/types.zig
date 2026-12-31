@@ -269,10 +269,12 @@ fn primary(p: *P, plus: bool) E!t.Index {
             const binder = try paths.params(p);
             return p.add(at, .{ .ty_unsafe_binder = .{ .binder = binder, .ty = try parse(p, plus) } });
         },
-        .lifetime, .question, .kw_async => return p.add(at, .{ .ty_dyn = .{
-            .bounds = try objectBounds(p, plus),
-            .bare = .yes,
-        } }),
+        .lifetime, .question, .kw_async => {
+            if (p.tag() == .lifetime and !p.beginsAt(1, .plus)) {
+                return p.fail("expected type, found lifetime");
+            }
+            return p.add(at, .{ .ty_dyn = .{ .bounds = try objectBounds(p, plus), .bare = .yes } });
+        },
         else => {},
     }
     if (p.word("_")) return p.add(p.bump(), .{ .ty_infer = .{} });

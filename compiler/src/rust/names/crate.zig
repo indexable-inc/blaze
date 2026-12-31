@@ -548,8 +548,12 @@ pub const Crate = struct {
 
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
-    pub fn whence(c: *const Crate, span: ids.Span) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
-        var at = span;
+    pub fn whence(
+        c: *const Crate,
+        buffer: ids.Buffer,
+        token: u32,
+    ) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
+        var at: ids.Span = .{ .buffer = buffer, .token = token };
         var before: usize = std.math.maxInt(usize);
         while (true) {
             // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this
@@ -558,11 +562,7 @@ pub const Crate = struct {
             before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
-            if (src.from != .call or c.texts.contains(at.buffer)) {
-                if (at.token >= src.tokens.tags.len) return error.InvalidOffset;
-                if (at.part.len != 0 and @backingInt(src.tokens.tags[at.token]) != at.part.whole) at.part = .{};
-                return at;
-            }
+            if (src.from != .call or c.texts.contains(at.buffer)) return at;
             if (src.tokens.origin.len()) |n| {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
@@ -578,6 +578,35 @@ pub const Crate = struct {
         }
     }
 
+    const Written = struct { span: ids.Span, offset: u32, len: usize };
+
+    pub fn writtenRange(c: *const Crate, span: ids.Span) error{ InvalidOffset, ExpansionTraceOrder }!Written {
+        const origin = try c.whence(span.buffer, span.token);
+        const at = if (origin.buffer == span.buffer) span else tt.within(origin, span.part);
+        const v = c.view(at.buffer);
+        const starts = v.tokens.starts orelse return error.InvalidOffset;
+        if (at.token >= starts.len()) return error.InvalidOffset;
+        const part = at.part;
+        const tag = v.tokens.tags[at.token];
+        var offset = starts.at(at.token);
+        var len = v.word(at.token).len;
+        var split = part.len != 0 and @backingInt(tag) == part.whole;
+        if (part.last != 0) {
+            if (part.last >= starts.len() or part.last <= at.token) return error.InvalidOffset;
+            const last = v.tokens.tags[part.last];
+            const last_len = v.word(part.last).len;
+            if (tt.punctuation(tag) and part.skip < len) offset += part.skip;
+            const cut = if (tt.punctuation(last) and part.cut < last_len) part.cut else 0;
+            const end = starts.at(part.last) + last_len - cut;
+            if (end <= offset) return error.InvalidOffset;
+            len = end - offset;
+            split = part.len != 0 and tt.punctuation(tag) and tt.punctuation(last) and
+                len == tt.spelling(@fromBackingInt(part.whole)).len;
+        }
+        if (split) return .{ .span = at, .offset = offset + part.offset, .len = part.len };
+        return .{ .span = at, .offset = offset, .len = len };
+    }
+
     /// Where a person finds `place`, or its token `first`.
     pub fn find(c: *const Crate, place: Place, first: ?u32) !?Spot {
         const token = first orelse
@@ -586,19 +615,17 @@ pub const Crate = struct {
     }
 
     pub fn findSpan(c: *const Crate, span: ids.Span) !?Spot {
-        const at = c.whence(span) catch |err| return if (err == error.InvalidOffset) null else err;
-        const src = &c.sources()[@backingInt(at.buffer)];
-        const written = c.texts.getPtr(at.buffer) orelse return null;
-        const starts = src.tokens.starts orelse return null;
-        if (at.token >= starts.len() or starts.at(at.token) >= written.len) return null;
+        const at = c.writtenRange(span) catch |err| return if (err == error.InvalidOffset) null else err;
+        const written = c.texts.getPtr(at.span.buffer) orelse return null;
+        if (at.offset >= written.len) return null;
         // An argument is where the person wrote it, whatever macro it went through.
         const o = c.view(span.buffer).origin(span.token);
-        const added = span.buffer != at.buffer and (o.context != .root or o.span.buffer == span.buffer);
+        const added = span.buffer != at.span.buffer and (o.context != .root or o.span.buffer == span.buffer);
         return .{
             .file = written.file,
             .text = written,
-            .offset = starts.at(at.token) + at.part.offset,
-            .len = if (at.part.len == 0) c.view(at.buffer).word(at.token).len else at.part.len,
+            .offset = at.offset,
+            .len = at.len,
             .expanded = added,
         };
     }

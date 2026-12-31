@@ -9,6 +9,7 @@ const tokens = @import("../syntax/tokens.zig");
 const Tag = tokens.Tag;
 const View = tt.View;
 const Symbol = ids.Symbol;
+const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
@@ -511,23 +512,20 @@ fn isLiteral(t: Tag) bool {
         t == .kw_false;
 }
 
-fn canStart(kind: Fragment, tag: Tag, input: View, start: u32, edition: ids.Edition) bool {
-    var t = tag;
-    var at = start;
-    while (t == .open_none and kind == .ty) {
-        if (input.origin(at).wrap == .statement or at + 1 >= input.tokens.tags.len) return false;
-        at += 1;
-        t = input.tokens.tags[at];
-    }
+fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
     if (t == .eof) return kind == .vis;
     if (t == .open_none) return switch (kind) {
+        .ty => switch (input.origin(at).wrap) {
+            .ty, .path => true,
+            else => false,
+        },
         .tt, .expr, .expr_2021, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal, .vis => true,
         else => false,
     };
     if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;
     const ident = tt.ident(t);
     const path = ident or t == .colon_colon;
-    const ty = (path and beginsType(t, edition)) or switch (t) {
+    const type_prefix = switch (t) {
         .l_paren, .l_bracket, .bang, .star, .amp, .amp_amp, .lt, .shl, .question => true,
         else => false,
     };
@@ -537,12 +535,12 @@ fn canStart(kind: Fragment, tag: Tag, input: View, start: u32, edition: ids.Edit
         .lifetime => t == .lifetime,
         .block => t == .l_brace,
         .path, .meta => path,
-        .vis => t == .comma or path or ty,
-        .ty => ty,
+        .vis => t == .comma or path or type_prefix,
+        .ty => type_prefix or t == .lifetime or (path and beginsType(&input.tokens, at)),
         .literal => t == .minus or isLiteral(t),
         .item, .stmt => true,
         .pat, .pat_param => path or
-            ty or
+            type_prefix or
             t == .minus or
             isLiteral(t) or
             t == .dot_dot or
@@ -552,7 +550,7 @@ fn canStart(kind: Fragment, tag: Tag, input: View, start: u32, edition: ids.Edit
             if ((kind == .expr_2021 or @backingInt(edition) < @backingInt(ids.Edition.rust2024)) and
                 (t == .kw_const or (t == .ident and mem.eql(u8, input.word(at), "_")))) break :blk false;
             break :blk (path and beginsExpr(t, edition)) or
-                (ty and !path and t != .question) or
+                (type_prefix and t != .question) or
                 isLiteral(t) or
                 switch (t) {
                     .l_brace, .minus, .pipe, .pipe_pipe, .lifetime, .dot_dot, .dot_dot_eq, .pound => true,
@@ -564,7 +562,8 @@ fn canStart(kind: Fragment, tag: Tag, input: View, start: u32, edition: ids.Edit
 
 /// Whether a name or a keyword begins a type. One that does not ends the arm: `const` is no type
 /// that fails to parse.
-fn beginsType(t: Tag, edition: ids.Edition) bool {
+fn beginsType(input: *const tokens.Tokens, at: u32) bool {
+    const t = input.classify(at);
     return switch (t) {
         .colon_colon,
         .kw_self,
@@ -578,7 +577,11 @@ fn beginsType(t: Tag, edition: ids.Edition) bool {
         .kw_extern,
         .kw_dyn,
         => true,
-        .kw_async, .kw_await => edition == .rust2015,
+        .kw_try, .kw_gen => false,
+        .ident => switch (input.text.at(at)) {
+            known("_"), known("typeof") => true,
+            else => |word| !tokens.reserved(word),
+        },
         else => tokens.isIdentLike(t),
     };
 }
@@ -659,7 +662,7 @@ const Projection = struct {
 
     fn wrapper(v: View, i: u32) bool {
         const tag = v.tokens.tags[i];
-        return (tag == .open_none or tag == .close_none) and v.origin(i).wrap != .syntax;
+        return (tag == .open_none or tag == .close_none) and !v.origin(i).wrap.groups();
     }
 
     fn init(a: A, v: View, first: u32, last: u32) !Projection {

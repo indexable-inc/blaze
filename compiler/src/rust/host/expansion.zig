@@ -96,15 +96,47 @@ pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
 }
 
 fn joinPunctuation(first: ids.Span, next: ids.Span) ids.Span {
-    if (first.part.len == 0 or first.buffer != next.buffer or first.token != next.token or
-        first.part.whole != next.part.whole)
-        return first;
+    if (first.buffer != next.buffer) return first;
+    if (first.token != next.token or first.part.entire() != next.part.entire()) {
+        const left = extent(first);
+        const right = extent(next);
+        const begin = @min(first.token, next.token);
+        const last = @max(left.last, right.last);
+        return .{
+            .buffer = first.buffer,
+            .token = begin,
+            .part = .{
+                .last = last,
+                .skip = if (first.token == next.token)
+                    @min(left.skip, right.skip)
+                else if (begin == first.token)
+                    left.skip
+                else
+                    right.skip,
+                .cut = if (left.last == right.last)
+                    @min(left.cut, right.cut)
+                else if (last == left.last)
+                    left.cut
+                else
+                    right.cut,
+            },
+        };
+    }
+    if (first.part.len == 0 or first.part.whole != next.part.whole) return first;
     const end = @max(first.part.offset + first.part.len, next.part.offset + next.part.len);
     var joined = first;
     joined.part.offset = @min(first.part.offset, next.part.offset);
     joined.part.len = end - joined.part.offset;
-    if (joined.part.len == tt.spelling(@fromBackingInt(joined.part.whole)).len) joined.part = .{};
+    if (joined.part.len == tt.spelling(@fromBackingInt(joined.part.whole)).len) joined.part = joined.part.entire();
     return joined;
+}
+
+fn extent(span: ids.Span) ids.Span.Part {
+    const part = span.part;
+    if (part.last != 0) return part.entire();
+    if (part.len == 0) return .{ .last = span.token };
+    const len = tt.spelling(@fromBackingInt(part.whole)).len;
+    return .{ .last = span.token, .skip = part.offset, .cut = @intCast(len - part.offset - part.len) };
 }
 
 pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin, call: Tokens.Origin) !Tokens {
@@ -230,7 +262,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
             .group => |g| {
                 const origin = try originFor(spans, g.open);
                 var group = g;
-                if (g.delimiter == .fragment and origin.wrap == .forward and consumed > arguments) {
+                if (g.delimiter == .fragment and origin.wrap.forwardOnly() and consumed > arguments) {
                     group.delimiter = .none;
                 }
                 try stack.push(group, consumed, count);

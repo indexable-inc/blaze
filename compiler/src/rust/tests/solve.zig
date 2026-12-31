@@ -2420,6 +2420,8 @@ test "rust.body a type capture starts with an unreserved name or a lifetime" {
     t.row("const CHECK: [(); 1] = [(); choose!('static += 1)];", null);
     t.row("const CHECK: [(); 1] = [(); choose!('static + Send += 1)];", null);
     t.row("const CHECK: [(); 1] = [(); choose!(Send + 'static += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Fn() -> 'static + Send += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Fn() -> 'static += 1)];", null);
     t.row("const CHECK: [(); 2] = [(); choose!('static = 1)];", error.NameFault);
     t.row("const CHECK: [(); 2] = [(); forward!(meta x)];", null);
     t.row("const CHECK: [(); 2] = [(); forward!(expr x)];", null);
