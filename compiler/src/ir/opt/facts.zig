@@ -14,6 +14,8 @@ const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 const math = std.math;
 const ArrayList = std.ArrayList;
+const mem = std.mem;
+const assert = std.debug.assert;
 const full = math.maxInt(u64);
 const lowest = math.minInt(i64);
 const highest = math.maxInt(i64);
@@ -160,6 +162,8 @@ f: *const F,
 tree: *const ssa.DomInfo,
 /// Block of each definition.
 home: []const Block,
+/// Parameter instruction ID by parameter index (`NONE` if unread).
+params: []Id,
 ranges: []Range,
 /// The range at the definition, which later branches do not narrow.
 settled: []Range,
@@ -173,8 +177,12 @@ taken: []Id,
 sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
 /// Words that a value was compared with and is not, where its range has room for them, as for the tag of an enum.
 bars: ArrayList(struct { id: Id, not: u64 }) = .empty,
+/// Non-constant value pairs proved unequal (`a != b`) along the current path.
+ne_pairs: ArrayList(struct { a: Id, b: Id }) = .empty,
 /// Signed intervals proved for sign-extended narrow integers (`asr(shl(id, shift), shift)`).
 narrow: ArrayList(struct { id: Id, shift: u6, smin: i64, smax: i64 }) = .empty,
+/// Unsigned products `(a, b)` proved not to overflow 64 bits (`umulh(a, b) == 0`), with optional `mul(a, b)` value.
+mul_safe: ArrayList(struct { a: Id, b: Id, prod: Id }) = .empty,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
 /// The arms of a `select` when its condition is false and when it is true, as its definition found them.
@@ -185,12 +193,22 @@ block: Block = 0,
 supposing: bool = false,
 
 const Undo = struct { id: Id, range: Range, because: Because };
-pub const Mark = struct { undo: usize, bars: usize, narrow: usize, block: Block };
+pub const Mark = struct { undo: usize, bars: usize, ne_pairs: usize, narrow: usize, mul_safe: usize, block: Block };
 
 pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const n = f.insts.len;
     const home = try a.alloc(Block, n);
     for (f.blocks.items, 0..) |b, i| @memset(home[b.inst_start..b.inst_end], @intCast(i));
+    const params = try a.alloc(Id, f.param_count);
+    @memset(params, NONE);
+    if (f.blocks.items.len != 0) {
+        const start = f.blocks.items[0];
+        const ops = f.insts.items(.op);
+        const auxs = f.insts.items(.aux);
+        for (start.inst_start + 1..start.inst_end) |i| {
+            if (ops[i] == .param and auxs[i] < params.len) params[auxs[i]] = @intCast(i);
+        }
+    }
     const ranges = try a.alloc(Range, n);
     const settled = try a.alloc(Range, n);
     const why = try a.alloc(Because, n);
@@ -212,6 +230,7 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
         .f = f,
         .tree = tree,
         .home = home,
+        .params = params,
         .ranges = ranges,
         .settled = settled,
         .why = why,
@@ -226,9 +245,12 @@ pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
     s.arms.deinit(s.a);
     s.bars.deinit(s.a);
+    s.ne_pairs.deinit(s.a);
     s.narrow.deinit(s.a);
+    s.mul_safe.deinit(s.a);
     s.undo.deinit(s.a);
     s.a.free(s.home);
+    s.a.free(s.params);
     s.a.free(s.ranges);
     s.a.free(s.settled);
     s.a.free(s.why);
@@ -240,7 +262,14 @@ pub fn deinit(s: *Store) void {
 }
 
 pub fn mark(s: *const Store) Mark {
-    return .{ .undo = s.undo.items.len, .bars = s.bars.items.len, .narrow = s.narrow.items.len, .block = s.block };
+    return .{
+        .undo = s.undo.items.len,
+        .bars = s.bars.items.len,
+        .ne_pairs = s.ne_pairs.items.len,
+        .narrow = s.narrow.items.len,
+        .mul_safe = s.mul_safe.items.len,
+        .block = s.block,
+    };
 }
 
 pub fn leave(s: *Store, m: Mark) void {
@@ -250,7 +279,9 @@ pub fn leave(s: *Store, m: Mark) void {
         s.why[u.id] = u.because;
     }
     s.bars.shrinkRetainingCapacity(m.bars);
+    s.ne_pairs.shrinkRetainingCapacity(m.ne_pairs);
     s.narrow.shrinkRetainingCapacity(m.narrow);
+    s.mul_safe.shrinkRetainingCapacity(m.mul_safe);
     s.block = m.block;
 }
 
@@ -264,11 +295,11 @@ pub fn suppose(s: *Store) Case {
 }
 
 pub fn forget(s: *Store, c: Case) void {
-    std.debug.assert(s.supposing);
+    assert(s.supposing);
     s.supposing = c.inside;
     while (s.orders.items.len > c.orders) {
         const o = s.orders.pop().?;
-        std.debug.assert(o.block == null);
+        assert(o.block == null);
         s.first[o.a] = o.next;
         s.last[o.b] = o.before;
     }
@@ -387,18 +418,24 @@ pub fn define(s: *Store, id: Id) !void {
         try s.rememberSelect(id, x);
     }
     s.settled[id] = s.settled[id].meet(s.ranges[id]);
+    if (x.op.isCompare() and !s.supposing) {
+        if (s.of(id).single()) |c| try s.assume(id, c != 0, .operation);
+    }
     try s.remember(id, x);
-    if (x.op == .sub and
-        !s.supposing and
-        !s.wide(x) and
-        s.word(x.rhs) and
-        s.of(x.rhs).single() == null and
-        s.taken[x.rhs] != id)
-    {
-        const entry = try s.sooner.getOrPut(s.a, id);
-        if (entry.found_existing) return;
-        entry.value_ptr.* = s.taken[x.rhs];
-        s.taken[x.rhs] = id;
+    if (x.op == .add and !s.supposing and x.ty == .u64 and s.word(x.lhs) and s.word(x.rhs)) {
+        if (s.boundedMulAdd(x.lhs, x.rhs)) |info| {
+            try s.precede(id, info.prod, -1, .operation);
+            try s.precede(info.mul_side, id, 0, .operation);
+        }
+    }
+    if (x.op == .sub and !s.supposing and !s.wide(x) and s.word(x.rhs) and s.of(x.rhs).single() == null) {
+        const rhs_base = s.plain(x.rhs);
+        if (s.taken[rhs_base] != id) {
+            const entry = try s.sooner.getOrPut(s.a, id);
+            if (entry.found_existing) return;
+            entry.value_ptr.* = s.taken[rhs_base];
+            s.taken[rhs_base] = id;
+        }
     }
 }
 
@@ -425,22 +462,21 @@ fn rememberSelect(s: *Store, id: Id, x: ssa.Inst) !void {
     }
 }
 
-/// What a sum or a difference is to its left side, if it cannot wrap here and later nobody could tell: that a branch
+/// What a sum or a difference is to its base, if it cannot wrap here and later nobody could tell: that a branch
 /// let control come to the definition is true wherever the value is read.
 fn remember(s: *Store, id: Id, x: ssa.Inst) !void {
-    if (x.op != .add and x.op != .sub or s.supposing or s.wide(x) or !s.word(x.lhs) or !s.word(x.rhs)) return;
-    var next = s.first[id];
-    while (next != NONE) : (next = s.orders.items[next].next) {
-        // An earlier walk came by.
-        if (s.orders.items[next].b == x.lhs) return;
+    if ((x.op != .add and x.op != .sub and x.op != .gep) or
+        s.supposing or s.wide(x) or !s.word(x.lhs) or !s.word(x.rhs)) return;
+    if (s.shiftOf(id, x, s.block) != null) return;
+    if (s.shiftOf(id, x, null)) |sh| {
+        if (!s.ordered(id, sh.base, sh.step, false, null)) try s.precede(id, sh.base, sh.step, .operation);
+        if (!s.ordered(sh.base, id, -sh.step, false, null)) try s.precede(sh.base, id, -sh.step, .operation);
+        return;
     }
-    if (s.settledOf(x.rhs).single() != null) {
-        if (s.shift(x, s.block) != null) return;
-        const step = s.shift(x, null) orelse return;
-        try s.precede(id, x.lhs, step, .operation);
-        try s.precede(x.lhs, id, -step, .operation);
-    } else if (x.op == .sub and !s.fits(id, x, s.block) and s.fits(id, x, null))
-        try s.precede(id, x.lhs, -@as(i128, s.of(x.rhs).umin), .operation);
+    if (x.op == .sub and !s.fits(id, x, s.block) and s.fits(id, x, null)) {
+        const gap = -@as(i128, s.of(x.rhs).umin);
+        if (!s.ordered(id, x.lhs, gap, false, null)) try s.precede(id, x.lhs, gap, .operation);
+    }
 }
 
 /// A proof about a definition as such, for all places below it.
@@ -451,12 +487,29 @@ pub fn settle(s: *Store, id: Id, r: Range, because: Because) !void {
 }
 
 pub fn precede(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
-    return s.order(x, y, gap, false, because);
+    return s.orderAt(x, y, gap, false, s.block, because);
+}
+
+pub fn precedeAt(s: *Store, x: Id, y: Id, gap: i128, at: Block, because: Because) !void {
+    assert(s.tree.dominates(s.block, at));
+    return s.orderAt(x, y, gap, false, at, because);
 }
 
 fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !void {
+    return s.orderAt(x, y, gap, signed, s.block, because);
+}
+
+fn orderAt(s: *Store, x: Id, y: Id, gap: i128, signed: bool, at: Block, because: Because) !void {
     if (x == y or !s.word(x) or !s.word(y)) return;
-    const place = if (s.supposing) null else s.block;
+    const place = if (s.supposing) null else at;
+    // Skip recent equal-or-weaker duplicates so repeated checks do not starve `Walk.fuel` or hide older orders.
+    var next = s.first[x];
+    var steps: u8 = 0;
+    while (next != NONE and steps < 16) : (steps += 1) {
+        const o = s.orders.items[next];
+        next = o.next;
+        if (o.b == y and o.gap <= gap and o.signed == signed and s.holds(o, place)) return;
+    }
     try s.orders.append(s.a, .{
         .a = x,
         .b = y,
@@ -540,8 +593,24 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
             } else try s.unequal(x.lhs, x.rhs, because),
             .cmp_ult, .cmp_ule => {
                 const strict = (x.op == .cmp_ult) == at.truth;
-                try s.less(if (at.truth) x.lhs else x.rhs, if (at.truth) x.rhs else x.lhs, strict, because);
-                for ([_]Id{ x.lhs, x.rhs }) |side| try s.moved(side, because);
+                const small = if (at.truth) x.lhs else x.rhs;
+                const great = if (at.truth) x.rhs else x.lhs;
+                try s.less(small, great, strict, because);
+                for ([_]Id{ small, great }) |side| {
+                    try s.moved(side, because);
+                    const ps = s.plain(side);
+                    if (s.word(ps) and s.f.insts.items(.op)[ps] == .select) {
+                        if (s.arm(ps, s.of(side))) |taken| {
+                            const sel = s.f.insts.get(ps);
+                            const arm_val = if (taken) sel.rhs else sel.aux;
+                            if (n < list.len and s.word(sel.lhs)) {
+                                list[n] = .{ .id = sel.lhs, .truth = taken };
+                                n += 1;
+                            }
+                            try s.equal(side, arm_val, because);
+                        }
+                    }
+                }
             },
             .cmp_lt, .cmp_le => {
                 const gap = -@as(i128, @intFromBool((x.op == .cmp_lt) == at.truth));
@@ -553,6 +622,7 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
                 if (!at.truth) {
                     if (r.umin > 0) try s.learn(x.lhs, .upTo(full - r.umin), because);
                     if (l.umin > 0) try s.learn(x.rhs, .upTo(full - l.umin), because);
+                    try s.linkAddsNoCarry(at.id, x, l, r, because);
                 } else {
                     if (r.umax > 0) try s.learn(x.lhs, .{ .umin = (full - r.umax) + 1 }, because);
                     if (l.umax > 0) try s.learn(x.rhs, .{ .umin = (full - l.umax) + 1 }, because);
@@ -616,6 +686,22 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
                 if (one.id == s.plain(p[0])) try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
             }
         }
+        const before_ne = s.ne_pairs.items.len;
+        for (before_ne -| barred_most..before_ne) |i| {
+            const one = s.ne_pairs.items[i];
+            for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
+                const src = s.plain(p[0]);
+                const dst = s.plain(p[1]);
+                if (src == dst) continue;
+                if (one.a == src and one.b != dst) try s.ne_pairs.append(s.a, .{ .a = dst, .b = one.b });
+                if (one.b == src and one.a != dst) try s.ne_pairs.append(s.a, .{ .a = one.a, .b = dst });
+            }
+        }
+        for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
+            if (s.threeWayExcluded(p[0])) |not_val| {
+                try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = not_val });
+            }
+        }
     }
     try s.precede(x, y, 0, because);
     try s.precede(y, x, 0, because);
@@ -641,7 +727,7 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
             const low_mask: u64 = if (k == 0) 0 else (@as(u64, 1) << k) - 1;
             // High bits from k up match `c`; left-shifting fills the low k bits with 0 (unconstrained in both masks).
             const high_zeros = (~c) << k;
-            std.debug.assert(high_zeros & low_mask == 0);
+            assert(high_zeros & low_mask == 0);
             var r: Range = .{
                 .umin = c << k,
                 .umax = (c << k) | low_mask,
@@ -655,6 +741,19 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
             const lb = s.of(v.rhs);
             if (lb.umin > 0) try s.learn(v.lhs, .upTo(full / lb.umin), because);
             if (la.umin > 0) try s.learn(v.rhs, .upTo(full / la.umin), because);
+            // Record relational no-overflow product `(a, b)` and any adjacent `mul(a, b)` value.
+            const blk = s.f.blocks.items[s.home[pair[0]]];
+            const lo = @max(blk.inst_start + 1, pair[0] -| 3);
+            const hi = @min(blk.inst_end - 1, pair[0] + 4);
+            var prod: Id = NONE;
+            for (lo..hi) |k| {
+                const m = s.f.insts.get(k);
+                if (m.op == .mul and m.ty == .u64 and pairs(m, v.lhs, v.rhs)) {
+                    prod = @intCast(k);
+                    break;
+                }
+            }
+            try s.mul_safe.append(s.a, .{ .a = s.plain(v.lhs), .b = s.plain(v.rhs), .prod = prod });
         }
     }
 }
@@ -698,15 +797,125 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
     }
     // Different and in order is strictly in order.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.less(p[0], p[1], true, because);
+    if (s.word(x) and s.word(y) and s.of(x).single() == null and s.of(y).single() == null) {
+        const px = s.plain(x);
+        const py = s.plain(y);
+        if (px != py) try s.ne_pairs.append(s.a, .{ .a = px, .b = py });
+    }
 }
 
 /// How many of the newest are looked at.
 const barred_most = 64;
 
+fn hasExplicitBar(s: *const Store, id: Id, c: u64) bool {
+    for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    return false;
+}
+
+fn areUnequal(s: *const Store, x: Id, y: Id) bool {
+    if (!s.word(x) or !s.word(y)) return false;
+    const a = s.plain(x);
+    const b = s.plain(y);
+    if (a == b) return false;
+    if (disjoint(s.of(x), s.of(y)) or disjoint(s.of(a), s.of(b))) return true;
+    if (s.of(x).single()) |c| if (s.hasExplicitBar(b, c)) return true;
+    if (s.of(y).single()) |c| if (s.hasExplicitBar(a, c)) return true;
+    if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return true;
+    if ((a != x or b != y) and (s.bounded(a, b, -1) or s.bounded(b, a, -1))) return true;
+    for (s.ne_pairs.items[s.ne_pairs.items.len -| barred_most..]) |pair| {
+        if ((pair.a == a and pair.b == b) or (pair.a == b and pair.b == a)) return true;
+    }
+    return false;
+}
+
+/// If `id` is a materialized three-way comparison `(a < b) - (b < a)` (with optional mask,
+/// sign-extension, or negation wrappers) whose operands are known unequal along this path,
+/// returns its unique equality sentinel whenever it differs from both ordered outcomes.
+fn threeWayExcluded(s: *const Store, id: Id) ?u64 {
+    const Wrap = union(enum) { mask: u64, sext: u6, neg };
+    var wraps: [4]Wrap = undefined;
+    var n_wraps: usize = 0;
+    var v = s.plain(id);
+    const ops = s.f.insts.items(.op);
+    const tys = s.f.insts.items(.ty);
+    const lhs = s.f.insts.items(.lhs);
+    const rhs = s.f.insts.items(.rhs);
+    while (n_wraps < wraps.len and v < ops.len and tys[v] == .u64) {
+        switch (ops[v]) {
+            .bit_and => {
+                if (s.of(rhs[v]).single()) |m| {
+                    wraps[n_wraps] = .{ .mask = m };
+                    n_wraps += 1;
+                    v = s.plain(lhs[v]);
+                } else if (s.of(lhs[v]).single()) |m| {
+                    wraps[n_wraps] = .{ .mask = m };
+                    n_wraps += 1;
+                    v = s.plain(rhs[v]);
+                } else break;
+            },
+            .asr => {
+                const by = s.of(rhs[v]).single() orelse break;
+                const up = s.plain(lhs[v]);
+                if (up >= ops.len or ops[up] != .shl or tys[up] != .u64) break;
+                const sh = s.of(rhs[up]).single() orelse break;
+                const k: u6 = @intCast(by & 63);
+                if (k == 0 or k != @as(u6, @intCast(sh & 63))) break;
+                wraps[n_wraps] = .{ .sext = k };
+                n_wraps += 1;
+                v = s.plain(lhs[up]);
+            },
+            .sub => {
+                if (lhs[v] < ops.len and ops[lhs[v]] == .const_u64 and s.f.constValueAt(lhs[v]) == 0) {
+                    wraps[n_wraps] = .neg;
+                    n_wraps += 1;
+                    v = s.plain(rhs[v]);
+                } else break;
+            },
+            else => break,
+        }
+    }
+    if (v >= ops.len or ops[v] != .sub or tys[v] != .u64) return null;
+    const c0 = lhs[v];
+    const c1 = rhs[v];
+    if (c0 >= ops.len or c1 >= ops.len) return null;
+    const op0 = ops[c0];
+    if (op0 != ops[c1]) return null;
+    switch (op0) {
+        .cmp_ult, .cmp_ule, .cmp_lt, .cmp_le => {},
+        else => return null,
+    }
+    const a = lhs[c0];
+    const b = rhs[c0];
+    if (a >= ops.len or b >= ops.len) return null;
+    if ((tys[a] != .u64 and tys[a] != .ptr) or (tys[b] != .u64 and tys[b] != .ptr)) return null;
+    if (lhs[c1] >= ops.len or rhs[c1] >= ops.len) return null;
+    if ((tys[lhs[c1]] != .u64 and tys[lhs[c1]] != .ptr) or (tys[rhs[c1]] != .u64 and tys[rhs[c1]] != .ptr)) {
+        return null;
+    }
+    if (s.plain(lhs[c1]) != s.plain(b) or s.plain(rhs[c1]) != s.plain(a)) return null;
+    if (!s.areUnequal(a, b)) return null;
+    var lt_val: u64 = 1;
+    var eq_val: u64 = 0;
+    var gt_val: u64 = full;
+    while (n_wraps > 0) {
+        n_wraps -= 1;
+        const w = wraps[n_wraps];
+        inline for (.{ &lt_val, &eq_val, &gt_val }) |slot| {
+            slot.* = switch (w) {
+                .mask => |m| slot.* & m,
+                .sext => |k| @bitCast(@as(i64, @bitCast(slot.* << k)) >> k),
+                .neg => 0 -% slot.*,
+            };
+        }
+    }
+    return if (eq_val != lt_val and eq_val != gt_val) eq_val else null;
+}
+
 fn barred(s: *const Store, x: Id, c: u64) bool {
     if (!s.word(x)) return false;
     const id = s.plain(x);
-    for (s.bars.items[s.bars.items.len -| barred_most..]) |one| if (one.id == id and one.not == c) return true;
+    if (s.hasExplicitBar(id, c)) return true;
+    if (s.threeWayExcluded(id)) |not_val| if (not_val == c) return true;
     // A signed interval can straddle zero. From its start, the distance to the
     // first value with low bits c is (c - start) modulo (mask + 1).
     const bits = checks.made(s.f, id, .bit_and) orelse return false;
@@ -737,59 +946,206 @@ fn moved(s: *Store, id: Id, because: Because) !void {
 
 fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {
     if (!s.word(x) or !s.word(y)) return;
-    const step = @intFromBool(strict);
+    const step: u64 = @intFromBool(strict);
     const high = s.of(y).umax;
     const low = s.of(x).umin;
     if (high >= step) try s.learn(x, .upTo(high - step), because);
-    if (low <= full - @as(u64, step)) try s.learn(y, .{ .umin = low + step }, because);
+    if (low <= full - step) try s.learn(y, .{ .umin = low + step }, because);
     try s.precede(x, y, -@as(i128, step), because);
     try s.checkedOrder(x, y, strict, because);
+    try s.propagateAffine(x, y, step, because);
     // What is left of p without q is at least that: q is as far below p.
-    if (s.remainder(y)) |v| if (s.of(y).umin > 0) try s.precede(v.rhs, v.lhs, -@as(i128, s.of(y).umin), because);
+    if (s.remainder(y)) |v| {
+        const min_rem = s.of(y).umin;
+        if (min_rem > 0) {
+            try s.learnShiftedOrder(v.rhs, v.lhs, -@as(i128, min_rem), because);
+            const pr = s.plain(v.rhs);
+            if (s.word(pr)) {
+                if (s.shiftOf(pr, s.f.insts.get(pr), null)) |sh| {
+                    try s.learnShiftedOrder(sh.base, v.lhs, -@as(i128, min_rem) - sh.step, because);
+                }
+            }
+        }
+    }
     if (s.remainder(x)) |v| if (s.of(x).umax <= highest) try s.precede(v.lhs, v.rhs, s.of(x).umax, because);
+}
+
+/// Links a proven-no-carry `adds_c(a, b) == 0` to an adjacent `add(a, b)` in the same block so
+/// non-constant sums know `a <= sum` and `b <= sum` without wrapping.
+fn linkAddsNoCarry(s: *Store, carry_id: Id, x: ssa.Inst, l: Range, r: Range, because: Because) !void {
+    const blk = s.f.blocks.items[s.home[carry_id]];
+    const lo = @max(blk.inst_start + 1, carry_id -| 4);
+    const hi = @min(blk.inst_end - 1, carry_id + 5);
+    for (lo..hi) |k| {
+        const m = s.f.insts.get(k);
+        if (m.op != .add or s.wide(m) or !pairs(m, x.lhs, x.rhs)) continue;
+        const sum_id: Id = @intCast(k);
+        if (!s.ordered(x.lhs, sum_id, -@as(i128, r.umin), false, null)) {
+            try s.precede(x.lhs, sum_id, -@as(i128, r.umin), because);
+        }
+        if (!s.ordered(x.rhs, sum_id, -@as(i128, l.umin), false, null)) {
+            try s.precede(x.rhs, sum_id, -@as(i128, l.umin), because);
+        }
+        if (r.single()) |c| {
+            if (!s.ordered(sum_id, x.lhs, c, false, null)) try s.precede(sum_id, x.lhs, c, because);
+        }
+        if (l.single()) |c| {
+            if (!s.ordered(sum_id, x.rhs, c, false, null)) try s.precede(sum_id, x.rhs, c, because);
+        }
+        return;
+    }
+}
+
+/// Records `a - b <= gap` over unsigned integers and tightens `a.umax` / `b.umin` when representable.
+fn learnShiftedOrder(s: *Store, a: Id, b: Id, gap: i128, because: Because) !void {
+    if (!s.word(a) or !s.word(b)) return;
+    const high = @as(i128, s.of(b).umax) + gap;
+    if (high >= 0 and high <= full) try s.learn(a, .upTo(@intCast(high)), because);
+    const low = @as(i128, s.of(a).umin) - gap;
+    if (low >= 0 and low <= full) try s.learn(b, .{ .umin = @intCast(low) }, because);
+    if (a != b and !s.ordered(a, b, gap, false, null)) try s.precede(a, b, gap, because);
+}
+
+/// Propagates `x - y <= -step` through proven non-wrapping constant shifts and non-wrapping sums.
+fn propagateAffine(s: *Store, x: Id, y: Id, step: u64, because: Because) !void {
+    const gap0: i128 = -@as(i128, step);
+    var bx = s.plain(x);
+    var sx: i128 = 0;
+    for (0..2) |_| {
+        if (!s.word(bx)) break;
+        const sh = s.shiftOf(bx, s.f.insts.get(bx), null) orelse break;
+        sx += sh.step;
+        bx = s.plain(sh.base);
+        try s.learnShiftedOrder(bx, y, gap0 - sx, because);
+    }
+    var by = s.plain(y);
+    var sy: i128 = 0;
+    for (0..2) |_| {
+        if (!s.word(by)) break;
+        const sh = s.shiftOf(by, s.f.insts.get(by), null) orelse break;
+        sy += sh.step;
+        by = s.plain(sh.base);
+        try s.learnShiftedOrder(x, by, gap0 + sy, because);
+    }
+    if (sx != 0 and sy != 0) try s.learnShiftedOrder(bx, by, gap0 - sx + sy, because);
+    const px = s.plain(x);
+    if (s.word(px)) {
+        const xv = s.f.insts.get(px);
+        if (xv.op == .add and !s.wide(xv) and s.word(xv.lhs) and s.word(xv.rhs) and s.fits(px, xv, null)) {
+            const la = s.of(xv.lhs);
+            const lb = s.of(xv.rhs);
+            if (la.single() == null and lb.single() == null) {
+                const high = s.of(y).umax;
+                const need_a: u128 = @as(u128, lb.umin) + step;
+                if (high >= need_a) try s.learn(xv.lhs, .upTo(@intCast(high - need_a)), because);
+                const need_b: u128 = @as(u128, la.umin) + step;
+                if (high >= need_b) try s.learn(xv.rhs, .upTo(@intCast(high - need_b)), because);
+            }
+        }
+    }
+}
+
+fn constAddOf(s: *const Store, id: Id) ?struct { base: Id, off: u64 } {
+    if (!s.word(id)) return null;
+    const v = s.f.insts.get(id);
+    if (v.op != .add or v.ty != .u64 or !s.word(v.lhs) or !s.word(v.rhs)) return null;
+    if (s.of(v.rhs).single()) |c| return .{ .base = s.plain(v.lhs), .off = c };
+    if (s.of(v.lhs).single()) |c| return .{ .base = s.plain(v.rhs), .off = c };
+    return null;
 }
 
 /// Unsigned wrap checks for `low < high` (`strict`) or `low <= high` (`!strict`):
 /// - `a <= a +% b` (and `a < a +% b`) iff `a + b <= full` (no unsigned wrap)
+/// - `(p +% c1) <= (p +% c2)` (`c1 != c2`, `d = c2 -% c1`) iff `(p +% c1) + d <= full`
 /// - `(a +% b) < a` iff `a + b >= 2^64` (unsigned wrap)
-/// - `(a -% b) <= a` iff `b <= a` (no unsigned underflow)
+/// - `(a -% b) <= a` (and `< a`) iff `b <= a` (no unsigned underflow)
 fn checkedOrder(s: *Store, low: Id, high: Id, strict: bool, because: Because) !void {
-    if (!strict) {
-        const yv = s.f.insts.get(high);
-        if (yv.op == .add and yv.ty == .u64 and s.word(yv.lhs) and s.word(yv.rhs) and
-            (s.plain(low) == s.plain(yv.lhs) or s.plain(low) == s.plain(yv.rhs)))
-        {
-            const la = s.of(yv.lhs);
-            const lb = s.of(yv.rhs);
-            if (lb.umin > 0) try s.learn(yv.lhs, .upTo(full - lb.umin), because);
-            if (la.umin > 0) try s.learn(yv.rhs, .upTo(full - la.umin), because);
-            try s.precede(yv.lhs, high, -@as(i128, lb.umin), because);
-            try s.precede(yv.rhs, high, -@as(i128, la.umin), because);
-            if (lb.single()) |c| try s.precede(high, yv.lhs, c, because);
-            if (la.single()) |c| try s.precede(high, yv.rhs, c, because);
-            const sum_min = @as(u128, la.umin) + lb.umin;
-            const sum_max = @as(u128, la.umax) + lb.umax;
-            if (sum_min <= full) {
-                var yr: Range = .{ .umin = @intCast(sum_min), .umax = @intCast(@min(sum_max, full)) };
-                yr.tighten();
-                try s.learn(high, yr, because);
+    const plow = s.plain(low);
+    const phigh = s.plain(high);
+    const yv = s.f.insts.get(phigh);
+    if (yv.op == .add and yv.ty == .u64 and s.word(yv.lhs) and s.word(yv.rhs) and
+        (plow == s.plain(yv.lhs) or plow == s.plain(yv.rhs)))
+    {
+        if (strict) {
+            const other = if (plow == s.plain(yv.lhs)) yv.rhs else yv.lhs;
+            try s.learn(other, .{ .umin = 1 }, because);
+        }
+        const la = s.of(yv.lhs);
+        const lb = s.of(yv.rhs);
+        if (lb.umin > 0) try s.learn(yv.lhs, .upTo(full - lb.umin), because);
+        if (la.umin > 0) try s.learn(yv.rhs, .upTo(full - la.umin), because);
+        if (!s.ordered(yv.lhs, phigh, -@as(i128, lb.umin), false, null)) {
+            try s.precede(yv.lhs, phigh, -@as(i128, lb.umin), because);
+        }
+        if (!s.ordered(yv.rhs, phigh, -@as(i128, la.umin), false, null)) {
+            try s.precede(yv.rhs, phigh, -@as(i128, la.umin), because);
+        }
+        if (lb.single()) |c| {
+            if (!s.ordered(phigh, yv.lhs, c, false, null)) try s.precede(phigh, yv.lhs, c, because);
+        }
+        if (la.single()) |c| {
+            if (!s.ordered(phigh, yv.rhs, c, false, null)) try s.precede(phigh, yv.rhs, c, because);
+        }
+        const sum_min = @as(u128, la.umin) + lb.umin;
+        const sum_max = @as(u128, la.umax) + lb.umax;
+        if (sum_min <= full) {
+            var yr: Range = .{ .umin = @intCast(sum_min), .umax = @intCast(@min(sum_max, full)) };
+            yr.tighten();
+            try s.learn(phigh, yr, because);
+        }
+    } else if (s.constAddOf(plow)) |la_off| {
+        if (s.constAddOf(phigh)) |ha_off| {
+            if (la_off.base == ha_off.base and la_off.off != ha_off.off) {
+                const d = ha_off.off -% la_off.off;
+                try s.learn(plow, .upTo(full - d), because);
+                const lr = s.of(plow);
+                const sum_min = @as(u128, lr.umin) + d;
+                const sum_max = @as(u128, lr.umax) + d;
+                if (sum_min <= full) {
+                    var hr: Range = .{ .umin = @intCast(sum_min), .umax = @intCast(@min(sum_max, full)) };
+                    hr.tighten();
+                    try s.learn(phigh, hr, because);
+                }
+                if (!s.ordered(plow, phigh, -@as(i128, d), false, null)) {
+                    try s.precede(plow, phigh, -@as(i128, d), because);
+                }
+                if (!s.ordered(phigh, plow, d, false, null)) {
+                    try s.precede(phigh, plow, d, because);
+                }
+                // Only if `base + c1` itself cannot wrap does `base + c1 <= full - (c2 - c1)` imply `base <= full -
+                // c2`.
+                const base = la_off.base;
+                if (la_off.off < ha_off.off and
+                    (s.of(base).umax <= full - la_off.off or s.most(base, null) <= full - la_off.off or
+                        s.ordered(base, plow, 0, false, null)))
+                {
+                    try s.learn(base, .upTo(full - ha_off.off), because);
+                    if (!s.ordered(base, phigh, -@as(i128, ha_off.off), false, null)) {
+                        try s.precede(base, phigh, -@as(i128, ha_off.off), because);
+                    }
+                    if (!s.ordered(phigh, base, ha_off.off, false, null)) {
+                        try s.precede(phigh, base, ha_off.off, because);
+                    }
+                }
             }
         }
-        const xv = s.f.insts.get(low);
-        if (xv.op == .sub and xv.ty == .u64 and s.word(xv.lhs) and s.word(xv.rhs) and
-            s.plain(high) == s.plain(xv.lhs))
-        {
-            const lb = s.of(xv.rhs);
-            try s.precede(xv.rhs, xv.lhs, 0, because);
-            try s.precede(low, xv.lhs, -@as(i128, lb.umin), because);
-            if (lb.single()) |c| try s.precede(xv.lhs, low, c, because);
-        }
-        return;
     }
+    const xv = s.f.insts.get(plow);
+    if (xv.op == .sub and xv.ty == .u64 and s.word(xv.lhs) and s.word(xv.rhs) and phigh == s.plain(xv.lhs)) {
+        if (strict) try s.learn(xv.rhs, .{ .umin = 1 }, because);
+        const lb = s.of(xv.rhs);
+        if (!s.ordered(xv.rhs, xv.lhs, 0, false, null)) try s.precede(xv.rhs, xv.lhs, 0, because);
+        if (!s.ordered(plow, xv.lhs, -@as(i128, lb.umin), false, null)) {
+            try s.precede(plow, xv.lhs, -@as(i128, lb.umin), because);
+        }
+        if (lb.single()) |c| {
+            if (!s.ordered(xv.lhs, plow, c, false, null)) try s.precede(xv.lhs, plow, c, because);
+        }
+    }
+    if (!strict) return;
     // `low < high` with `low == add(a, b)` and `high == a` (or `b`) means `(a +% b) < a`, i.e. `a + b >= 2^64`.
-    const xv = s.f.insts.get(low);
     if (xv.op == .add and xv.ty == .u64 and s.word(xv.lhs) and s.word(xv.rhs) and
-        (s.plain(high) == s.plain(xv.lhs) or s.plain(high) == s.plain(xv.rhs)))
+        (phigh == s.plain(xv.lhs) or phigh == s.plain(xv.rhs)))
     {
         const la = s.of(xv.lhs);
         const lb = s.of(xv.rhs);
@@ -801,16 +1157,19 @@ fn checkedOrder(s: *Store, low: Id, high: Id, strict: bool, because: Because) !v
 /// A value from before that is `p - q`.
 pub fn difference(s: *const Store, p: Id, q: Id) ?Id {
     if (!s.word(q)) return null;
-    var next = s.taken[q];
+    const pp = s.plain(p);
+    var next = s.taken[s.plain(q)];
     while (next != NONE) : (next = s.sooner.get(next).?) {
-        if (s.f.insts.items(.lhs)[next] == p and s.tree.dominates(s.home[next], s.block)) return next;
+        if (s.plain(s.f.insts.items(.lhs)[next]) == pp and s.tree.dominates(s.home[next], s.block)) return next;
     }
     return null;
 }
 
 /// The difference of two values that `id` is over the integers too.
 fn remainder(s: *const Store, id: Id) ?ssa.Inst {
-    const v = s.f.insts.get(id);
+    const pid = s.plain(id);
+    if (!s.word(pid)) return null;
+    const v = s.f.insts.get(pid);
     if (v.op != .sub or s.wide(v) or !s.word(v.lhs) or !s.word(v.rhs) or s.of(v.rhs).single() != null) return null;
     return if (s.bounded(v.rhs, v.lhs, 0)) v else null;
 }
@@ -931,7 +1290,7 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
             if (l.umin == l.umax and s.barred(y, l.umin) or r.umin == r.umax and s.barred(x, r.umin)) {
                 return op == .cmp_ne;
             }
-            if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return op == .cmp_ne;
+            if (s.areUnequal(x, y)) return op == .cmp_ne;
             if (s.bounded(x, y, 0) and s.bounded(y, x, 0)) return op == .cmp_eq;
             return null;
         },
@@ -955,6 +1314,7 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
         },
         .adds_c => {
             if (@as(u128, s.most(x, null)) + s.most(y, null) <= full) return false;
+            if (s.boundedMulAdd(x, y) != null) return false;
             return if (@as(u128, l.umin) + r.umin > full) true else null;
         },
         else => return null,
@@ -1000,7 +1360,7 @@ const Walk = struct {
     s: *const Store,
     goal: Id,
     fuel: u16,
-    active: [4]struct { phi: Id, y: Id, gap: i128 } = undefined,
+    active: [4]struct { x: Id, y: Id, gap: i128, block: Block } = undefined,
     depth: usize = 0,
 
     /// `at` is the block whose end is meant, null for where the pass stands.
@@ -1008,11 +1368,17 @@ const Walk = struct {
         const s = w.s;
         if (x == y) return gap >= 0;
         if (!s.word(x) or !s.word(y)) return false;
+        const here = at orelse s.block;
+        for (w.active[0..w.depth]) |a| {
+            if (a.x == x and a.y == y and gap >= a.gap and s.tree.dominates(a.block, here)) return true;
+        }
         const l = if (at == null) s.of(x) else s.settled[x];
         const r = if (at == null) s.of(y) else s.settled[y];
         if (@as(i128, l.umax) - r.umin <= gap or @as(i128, l.umax) - s.least(y, at) <= gap) return true;
+        if (at) |blk| if (s.domEdgeHolds(x, y, gap, blk)) return true;
         if (left == 0 or w.fuel == 0) return false;
         w.fuel -= 1;
+        if (w.cancel(x, y, gap, at, left)) return true;
         var next = s.first[x];
         while (next != NONE) {
             const o = s.orders.items[next];
@@ -1028,6 +1394,40 @@ const Walk = struct {
         return w.above(x, y, gap, at, left) or w.below(x, y, gap, at, left);
     }
 
+    /// Cancels a shared addend or subtrahend/minuend between `x` and `y` when non-wrapping.
+    fn cancel(w: *Walk, x: Id, y: Id, gap: i128, at: ?Block, left: u8) bool {
+        const s = w.s;
+        const px = s.plain(x);
+        const py = s.plain(y);
+        const xv = s.f.insts.get(px);
+        const yv = s.f.insts.get(py);
+        if (s.wide(xv) or s.wide(yv)) return false;
+        if (xv.op == .add and yv.op == .add and s.word(xv.lhs) and s.word(xv.rhs) and
+            s.word(yv.lhs) and s.word(yv.rhs))
+        {
+            // When `y = a + c` does not wrap, `x = (a +% b) <= a + b`, so `b - c <= gap`
+            // implies `x - y <= (a + b) - (a + c) = b - c <= gap`.
+            if (!s.fits(py, yv, at)) return false;
+            const xl = s.plain(xv.lhs);
+            const xr = s.plain(xv.rhs);
+            const yl = s.plain(yv.lhs);
+            const yr = s.plain(yv.rhs);
+            if (xl == yl and w.show(xv.rhs, yv.rhs, gap, at, left - 1)) return true;
+            if (xl == yr and w.show(xv.rhs, yv.lhs, gap, at, left - 1)) return true;
+            if (xr == yl and w.show(xv.lhs, yv.rhs, gap, at, left - 1)) return true;
+            if (xr == yr and w.show(xv.lhs, yv.lhs, gap, at, left - 1)) return true;
+            return false;
+        }
+        if (xv.op == .sub and yv.op == .sub and s.word(xv.lhs) and s.word(xv.rhs) and
+            s.word(yv.lhs) and s.word(yv.rhs) and s.fits(px, xv, at))
+        {
+            // When `x = a - b` does not underflow, `y = (c -% d) >= c - d` unconditionally.
+            if (s.plain(xv.rhs) == s.plain(yv.rhs)) return w.show(xv.lhs, yv.lhs, gap, at, left - 1);
+            if (s.plain(xv.lhs) == s.plain(yv.lhs)) return w.show(yv.rhs, xv.rhs, gap, at, left - 1);
+        }
+        return false;
+    }
+
     /// From what `x` was made of.
     fn above(w: *Walk, x: Id, y: Id, gap: i128, at: ?Block, left: u8) bool {
         const s = w.s;
@@ -1036,13 +1436,15 @@ const Walk = struct {
         switch (v.op) {
             .copy => return w.show(v.lhs, y, gap, at, left),
             .add, .sub => {
-                const step = s.shift(v, at) orelse {
+                const sh = s.shiftOf(x, v, at) orelse {
                     if (v.op == .sub) {
                         return s.fits(x, v, at) and
                             w.show(v.lhs, y, gap + @as(i128, s.rangeAt(v.rhs, at).umin), at, left - 1);
                     }
-                    if (w.room(v, at, left)) |p| if (w.show(p, y, gap, at, left - 1)) return true;
-                    if (!s.fits(x, v, at)) return false;
+                    const need = @min(gap, 0);
+                    if (w.room(v, need, at, left)) |p| if (w.show(p, y, gap - need, at, left - 1)) return true;
+                    if (!s.word(v.lhs) or !s.word(v.rhs)) return false;
+                    // Modular unsigned addition only wraps down, so `u(a +% b) <= u(a) + u(b)` unconditionally.
                     const r_max = s.rangeAt(v.rhs, at).umax;
                     if (r_max < full and w.show(v.lhs, y, gap - @as(i128, r_max), at, left - 1)) return true;
                     const l_max = s.rangeAt(v.lhs, at).umax;
@@ -1056,7 +1458,14 @@ const Walk = struct {
                     }
                     return false;
                 };
-                return w.show(v.lhs, y, gap - step, at, left - 1);
+                return w.show(sh.base, y, gap - sh.step, at, left - 1);
+            },
+            .gep => {
+                if (s.shiftOf(x, v, at)) |sh| return w.show(sh.base, y, gap - sh.step, at, left - 1);
+                if (!s.word(v.lhs) or !s.word(v.rhs)) return false;
+                const c = s.rangeAt(v.rhs, at).single() orelse return false;
+                const off = c *% @as(u64, v.aux);
+                return off < full and w.show(v.lhs, y, gap - @as(i128, off), at, left - 1);
             },
             .bit_and => return w.show(v.lhs, y, gap, at, left - 1) or w.show(v.rhs, y, gap, at, left - 1),
             .lsr, .udiv => return w.show(v.lhs, y, gap, at, left - 1),
@@ -1078,7 +1487,7 @@ const Walk = struct {
                 }
                 return true;
             },
-            .phi => return w.merge(x, v, y, gap, left),
+            .phi => return w.merge(x, y, gap, at, left, true),
             else => return false,
         }
     }
@@ -1087,15 +1496,29 @@ const Walk = struct {
     fn below(w: *Walk, x: Id, y: Id, gap: i128, at: ?Block, left: u8) bool {
         const s = w.s;
         const v = s.f.insts.get(y);
-        if (s.wide(v)) return false;
+        if (v.op != .phi and s.wide(v)) return false;
         switch (v.op) {
             .copy => return w.show(x, v.lhs, gap, at, left),
             .add, .sub => {
-                const step = s.shift(v, at) orelse
-                    return v.op == .add and (s.fits(y, v, at) or w.room(v, at, left) != null) and
+                const sh = s.shiftOf(y, v, at) orelse {
+                    if (v.op == .sub) {
+                        if (!s.word(v.lhs) or !s.word(v.rhs)) return false;
+                        // Modular unsigned subtraction only wraps up, so `u(a -% b) >= u(a) - u(b)` unconditionally.
+                        const r_max = s.rangeAt(v.rhs, at).umax;
+                        return r_max < full and w.show(x, v.lhs, gap - @as(i128, r_max), at, left - 1);
+                    }
+                    return (s.fits(y, v, at) or w.room(v, 0, at, left) != null) and
                         (w.show(x, v.lhs, gap + @as(i128, s.rangeAt(v.rhs, at).umin), at, left - 1) or
                             w.show(x, v.rhs, gap + @as(i128, s.rangeAt(v.lhs, at).umin), at, left - 1));
-                return w.show(x, v.lhs, gap + step, at, left - 1);
+                };
+                return w.show(x, sh.base, gap + sh.step, at, left - 1);
+            },
+            .gep => {
+                if (s.shiftOf(y, v, at)) |sh| return w.show(x, sh.base, gap + sh.step, at, left - 1);
+                if (!s.word(v.lhs) or !s.word(v.rhs)) return false;
+                const c = s.rangeAt(v.rhs, at).single() orelse return false;
+                const down = 0 -% (c *% @as(u64, v.aux));
+                return down != 0 and down <= highest and w.show(x, v.lhs, gap - @as(i128, down), at, left - 1);
             },
             .select => {
                 if (s.rangeAt(v.lhs, at).single()) |c| {
@@ -1112,52 +1535,126 @@ const Walk = struct {
                 }
                 return true;
             },
+            .phi => return w.merge(x, y, gap, at, left, false),
             else => return false,
         }
     }
 
-    /// For `v = a + b`: a p that has at least b left without a. Then the sum does not wrap, and is at most p. The same
-    /// if a is what is left of p without a q that is at least b.
-    fn room(w: *Walk, v: ssa.Inst, at: ?Block, left: u8) ?Id {
+    /// For `v = a + b` and `need <= 0`: a `p` with `a <= p` and `b <= (p - a) + need` (or `a = p - q`
+    /// with `q <= p` and `b <= q + need`). Then `a + b <= p + need <= p <= full`, so the sum cannot wrap.
+    fn room(w: *Walk, v: ssa.Inst, need: i128, at: ?Block, left: u8) ?Id {
+        assert(need <= 0);
         const s = w.s;
         for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
             if (!s.word(pair[0])) continue;
-            const rest = s.f.insts.get(pair[0]);
+            const p0 = s.plain(pair[0]);
+            const rest = s.f.insts.get(p0);
             if (rest.op == .sub and !s.wide(rest) and s.word(rest.lhs) and s.word(rest.rhs) and
-                w.show(rest.rhs, rest.lhs, 0, at, left - 1) and w.show(pair[1], rest.rhs, 0, at, left - 1))
+                w.show(rest.rhs, rest.lhs, 0, at, left - 1) and w.show(pair[1], rest.rhs, need, at, left - 1))
             {
                 return rest.lhs;
             }
             // Those are about where the pass stands.
             if (at != null) continue;
-            var next = s.taken[pair[0]];
+            var next = s.taken[p0];
             while (next != NONE) : (next = s.sooner.get(next).?) {
                 // An earlier walk may have met one that has not run yet here.
                 const home = s.home[next];
                 if (!s.tree.dominates(home, s.block) or home == s.block and !s.supposing) continue;
                 const p = s.f.insts.items(.lhs)[next];
-                if (w.show(pair[0], p, 0, at, left - 1) and w.show(pair[1], next, 0, at, left - 1)) return p;
+                if (w.show(p0, p, 0, at, left - 1) and w.show(pair[1], next, need, at, left - 1)) return p;
             }
         }
         return null;
     }
 
-    /// Every way into the block. `y` must be one value for all of them.
-    fn merge(w: *Walk, x: Id, v: ssa.Inst, y: Id, gap: i128, left: u8) bool {
+    const max_phi_fallback_scan: usize = 32;
+
+    /// Finds `pred` in `args`, trying `hint` first for O(1) lookup when phis share predecessor order.
+    fn phiIncoming(args: []const ssa.PhiIncoming, pred: Block, hint: usize) ?Id {
+        if (hint < args.len and args[hint].block == pred) return args[hint].value;
+        if (args.len > max_phi_fallback_scan) return null;
+        for (args) |inc| {
+            if (inc.block == pred) return inc.value;
+        }
+        return null;
+    }
+
+    /// True when edge facts `inc_block -> block` prove `inc_x - inc_y <= gap`.
+    fn matchEdge(w: *Walk, inc_block: Block, block: Block, inc_x: Id, inc_y: Id, gap: i128, left: u8) bool {
         const s = w.s;
-        const block = s.home[x];
-        if (s.home[y] == block or !s.tree.dominates(s.home[y], block)) return false;
-        for (w.active[0..w.depth]) |a| if (a.phi == x and a.y == y) return gap >= a.gap;
+        var edges: [4]EdgeOrder = undefined;
+        const n_edges = s.edgeOrders(inc_block, block, &edges);
+        if (n_edges == 0) return false;
+        const px = s.plain(inc_x);
+        const py = s.plain(inc_y);
+        for (edges[0..n_edges]) |e| {
+            if (e.a == px and w.show(e.b, inc_y, gap - e.gap, inc_block, left - 1)) return true;
+            if (e.b == py and w.show(inc_x, e.a, gap - e.gap, inc_block, left - 1)) return true;
+        }
+        if (n_edges > 1) {
+            for (edges[0..n_edges]) |e1| {
+                if (e1.a != px) continue;
+                for (edges[0..n_edges]) |e2| {
+                    if (e2.a == e1.b and e2.b == py and e1.gap + e2.gap <= gap) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Every way into the phi's block. When both `x` and `y` are phis in that same block, matches
+    /// their incoming values per predecessor edge in lockstep; otherwise the non-phi operand must
+    /// strictly dominate the block so it holds one value across all incoming edges.
+    fn merge(w: *Walk, x: Id, y: Id, gap: i128, at: ?Block, left: u8, from_x: bool) bool {
+        const s = w.s;
+        const primary = if (from_x) x else y;
+        const other = if (from_x) y else x;
+        const block = s.home[primary];
+        if (!s.tree.dominates(block, at orelse s.block)) return false;
+        const both_phi = s.home[other] == block and s.f.insts.items(.op)[other] == .phi;
+        if (both_phi) {
+            if (!from_x) return false;
+        } else if (s.home[other] == block or !s.tree.dominates(s.home[other], block)) {
+            return false;
+        }
+        for (w.active[0..w.depth]) |a| {
+            if (a.x == x and a.y == y and a.block == block) return gap >= a.gap;
+        }
         if (w.depth == w.active.len) return false;
-        w.active[w.depth] = .{ .phi = x, .y = y, .gap = gap };
+        const pv = s.f.insts.get(primary);
+        assert(pv.op == .phi);
+        const p_args = s.f.phi_incomings.items[pv.lhs..][0..pv.rhs];
+        var y_args: []const ssa.PhiIncoming = &.{};
+        if (both_phi) {
+            const yv = s.f.insts.get(y);
+            assert(yv.op == .phi);
+            y_args = s.f.phi_incomings.items[yv.lhs..][0..yv.rhs];
+        }
+        w.active[w.depth] = .{ .x = x, .y = y, .gap = gap, .block = block };
         w.depth += 1;
         defer w.depth -= 1;
-        for (s.f.phi_incomings.items[v.lhs..][0..v.rhs]) |inc| {
+        var saw_pred: usize = 0;
+        for (p_args, 0..) |inc, idx| {
             if (s.tree.rpo_num[inc.block] == NONE) continue;
-            if (s.edge(inc.block, block)) |e| {
-                if (e.a == s.plain(inc.value) and w.show(e.b, y, gap - e.gap, inc.block, left - 1)) continue;
+            saw_pred += 1;
+            const inc_x, const inc_y = if (both_phi) blk: {
+                const y_val = phiIncoming(y_args, inc.block, idx) orelse return false;
+                break :blk .{ inc.value, y_val };
+            } else if (from_x)
+                .{ inc.value, y }
+            else
+                .{ x, inc.value };
+            if (w.matchEdge(inc.block, block, inc_x, inc_y, gap, left)) continue;
+            if (!w.show(inc_x, inc_y, gap, inc.block, left - 1)) return false;
+        }
+        if (saw_pred == 0) return false;
+        if (both_phi) {
+            var y_live: usize = 0;
+            for (y_args) |y_inc| {
+                if (s.tree.rpo_num[y_inc.block] != NONE) y_live += 1;
             }
-            if (!w.show(inc.value, y, gap, inc.block, left - 1)) return false;
+            if (y_live != saw_pred) return false;
         }
         return true;
     }
@@ -1193,15 +1690,51 @@ fn unwrapped(s: *const Store, op: Op, asked: Id, truth: bool, id: Id) ?ssa.Inst 
         null;
 }
 
-/// The step of `v = lhs + step` over the integers, if it is a constant and cannot wrap.
-fn shift(s: *const Store, v: ssa.Inst, at: ?Block) ?i128 {
-    const c = s.settledOf(v.rhs).single() orelse return null;
-    const x = s.rangeAt(v.lhs, at);
-    if (v.op == .sub) return if (x.umin >= c) -@as(i128, c) else null;
-    if (x.umax <= full - c or s.most(v.lhs, at) <= full - c) return c;
-    // Adding 2^64 - k takes k away.
+const Shift = struct { base: Id, step: i128 };
+
+/// The step of `v = base + step` over the integers, if one operand is a constant and the operation cannot wrap.
+fn shiftOf(s: *const Store, id: Id, v: ssa.Inst, at: ?Block) ?Shift {
+    if ((v.op != .add and v.op != .sub and v.op != .gep) or s.wide(v) or !s.word(v.lhs) or !s.word(v.rhs)) {
+        return null;
+    }
+    if (v.op == .gep) {
+        const c = s.rangeAt(v.rhs, at).single() orelse return null;
+        const off = c *% @as(u64, v.aux);
+        if (off == 0) return .{ .base = v.lhs, .step = 0 };
+        return s.addShift(id, v.lhs, off, at);
+    }
+    if (v.op == .sub) {
+        const c = s.rangeAt(v.rhs, at).single() orelse return null;
+        const x = s.rangeAt(v.lhs, at);
+        if (x.umin >= c or s.least(v.lhs, at) >= c or (id != NONE and s.ordered(id, v.lhs, 0, false, at))) {
+            return .{ .base = v.lhs, .step = -@as(i128, c) };
+        }
+        return null;
+    }
+    const base, const c = if (s.rangeAt(v.rhs, at).single()) |c|
+        .{ v.lhs, c }
+    else if (s.rangeAt(v.lhs, at).single()) |c|
+        .{ v.rhs, c }
+    else
+        return null;
+    return s.addShift(id, base, c, at);
+}
+
+fn addShift(s: *const Store, id: Id, base: Id, c: u64, at: ?Block) ?Shift {
+    const x = s.rangeAt(base, at);
+    if (x.umax <= full - c or s.most(base, at) <= full - c or
+        (id != NONE and s.ordered(base, id, 0, false, at)))
+    {
+        return .{ .base = base, .step = c };
+    }
+    // Adding 2^64 - k takes k away when `base >= k` (equivalently `id <= base` when `c != 0`).
     const down = 0 -% c;
-    return if (down != 0 and x.umin >= down) -@as(i128, down) else null;
+    if (down != 0 and (x.umin >= down or s.least(base, at) >= down or
+        (id != NONE and s.ordered(id, base, 0, false, at))))
+    {
+        return .{ .base = base, .step = -@as(i128, down) };
+    }
+    return null;
 }
 
 /// Whether the result is what the integers give.
@@ -1211,7 +1744,7 @@ fn fits(s: *const Store, id: Id, v: ssa.Inst, at: ?Block) bool {
     if (v.op == .add) {
         if (@as(u128, l.umax) + r.umax <= full) return true;
         if (id != NONE and (s.ordered(v.lhs, id, 0, false, at) or s.ordered(v.rhs, id, 0, false, at))) return true;
-        return @as(i128, s.most(v.lhs, at)) + r.umax <= full or @as(i128, s.most(v.rhs, at)) + l.umax <= full;
+        return @as(u128, s.most(v.lhs, at)) + s.most(v.rhs, at) <= full;
     }
     if (l.umin >= r.umax) return true;
     if (v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false, at)) return true;
@@ -1219,20 +1752,32 @@ fn fits(s: *const Store, id: Id, v: ssa.Inst, at: ?Block) bool {
 }
 
 /// The greatest that `id` can be at the end of `at` or where the pass stands, also by what it is known to be below.
-fn most(s: *const Store, id: Id, at: ?Block) u64 {
-    return s.mostDepth(id, at, 2);
+pub fn most(s: *const Store, id: Id, at: ?Block) u64 {
+    var fuel: u8 = 24;
+    return s.mostDepth(id, at, 3, &fuel);
 }
 
-fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8) u64 {
+fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8, fuel: *u8) u64 {
     var all: i128 = s.rangeAt(id, at).umax;
-    if (depth == 0 or id >= s.first.len) return @intCast(@max(all, 0));
+    if (depth == 0 or fuel.* == 0 or id >= s.first.len) return @intCast(@max(all, 0));
+    fuel.* -= 1;
+    const v = s.f.insts.get(id);
+    if (v.op == .copy and s.word(v.lhs)) {
+        all = @min(all, s.mostDepth(v.lhs, at, depth - 1, fuel));
+    } else if (v.op == .sub and !s.wide(v) and s.word(v.lhs) and s.word(v.rhs)) {
+        if (s.rangeAt(v.rhs, at).single()) |c| {
+            if (s.rangeAt(v.lhs, at).umin >= c or s.least(v.lhs, at) >= c) {
+                all = @min(all, @as(i128, s.mostDepth(v.lhs, at, depth - 1, fuel)) - c);
+            }
+        }
+    }
     var next = s.first[id];
     var steps: u8 = 0;
-    while (next != NONE and steps < 16) : (steps += 1) {
+    while (next != NONE and steps < 16 and fuel.* != 0) : (steps += 1) {
         const o = s.orders.items[next];
         next = o.next;
         if (!o.signed and s.holds(o, at)) {
-            all = @min(all, @as(i128, s.mostDepth(o.b, at, depth - 1)) + o.gap);
+            all = @min(all, @as(i128, s.mostDepth(o.b, at, depth - 1, fuel)) + o.gap);
         }
     }
     return @intCast(@max(all, 0));
@@ -1247,7 +1792,46 @@ fn least(s: *const Store, id: Id, at: ?Block) i128 {
         next = o.before;
         if (!o.signed and s.holds(o, at)) all = @max(all, @as(i128, s.rangeAt(o.a, at).umin) - o.gap);
     }
+    if (at) |blk| {
+        const pid = s.plain(id);
+        var cur = blk;
+        for (0..8) |_| {
+            if (cur == 0 or cur == NONE) break;
+            const parent = s.tree.idom[cur];
+            if (parent == NONE) break;
+            const preds = s.f.predsOf(cur);
+            if (preds.len == 1 and preds[0] == parent) {
+                var edges: [4]EdgeOrder = undefined;
+                for (edges[0..s.edgeOrders(parent, cur, &edges)]) |e| {
+                    if (e.b == pid) all = @max(all, @as(i128, s.settledOf(e.a).umin) - e.gap);
+                }
+            }
+            cur = parent;
+        }
+    }
     return all;
+}
+
+/// True when a single-predecessor branch dominating `at` directly implies `x - y <= gap`,
+/// even if the dominator-tree walk has not yet visited that branch's target block.
+fn domEdgeHolds(s: *const Store, x: Id, y: Id, gap: i128, at: Block) bool {
+    const px = s.plain(x);
+    const py = s.plain(y);
+    var cur = at;
+    for (0..8) |_| {
+        if (cur == 0 or cur == NONE) break;
+        const parent = s.tree.idom[cur];
+        if (parent == NONE) break;
+        const preds = s.f.predsOf(cur);
+        if (preds.len == 1 and preds[0] == parent) {
+            var edges: [4]EdgeOrder = undefined;
+            for (edges[0..s.edgeOrders(parent, cur, &edges)]) |e| {
+                if (e.a == px and e.b == py and e.gap <= gap) return true;
+            }
+        }
+        cur = parent;
+    }
+    return false;
 }
 
 /// Whether a branch said just this, on every way to the end of `at` or to where the pass stands.
@@ -1262,7 +1846,7 @@ fn ordered(s: *const Store, x: Id, y: Id, gap: i128, signed: bool, at: ?Block) b
 }
 
 /// Whether the order was learned on every way to the end of `at`, or to where the pass stands.
-fn holds(s: *const Store, o: Order, at: ?Block) bool {
+pub fn holds(s: *const Store, o: Order, at: ?Block) bool {
     const block = o.block orelse return at == null;
     return s.tree.dominates(block, at orelse s.block);
 }
@@ -1275,29 +1859,60 @@ fn minimum(s: *const Store, v: ssa.Inst) bool {
     return c.lhs == v.rhs and c.rhs == v.aux;
 }
 
+/// Operand-independent range guaranteed by the instruction opcode itself.
+pub fn opRange(f: *const F, id: Id) Range {
+    if (id >= f.insts.len) return .top;
+    const x = f.insts.get(id);
+    if (x.ty != .u64 and x.ty != .ptr and x.ty != .i1) return .top;
+    return switch (x.op) {
+        .const_u64 => .exact(x.constVal()),
+        .load8 => .upTo(0xff),
+        .load16 => .upTo(0xffff),
+        .load32 => .upTo(0xffffffff),
+        // Numbers that are made from 16, 32, or 64 bytes.
+        .v128, .vector => switch (ssa.VectorOp.decode(x.aux) orelse return .top) {
+            .max, .min => .upTo(0xff),
+            .vmask_u8x16 => if (ssa.VectorOp.isWide512(x.aux))
+                .top
+            else if (ssa.VectorOp.isWide(x.aux))
+                .upTo(0xffff_ffff)
+            else
+                .upTo(0xffff),
+            .vpopcnt128 => .upTo(128),
+            else => .top,
+        },
+        .cmp_eq,
+        .cmp_ne,
+        .cmp_lt,
+        .cmp_le,
+        .cmp_ult,
+        .cmp_ule,
+        .adds_c,
+        .subs_b,
+        .fcmp_eq,
+        .fcmp_ne,
+        .fcmp_lt,
+        .fcmp_le,
+        => .upTo(1),
+        else => .top,
+    };
+}
+
 /// The range of an instruction from the ranges of its operands.
 pub fn transfer(s: *const Store, id: Id) Range {
     const x = s.f.insts.get(id);
     switch (x.op) {
-        .const_u64 => return .exact(x.constVal()),
+        .const_u64, .load8, .load16, .load32, .v128, .vector, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => return opRange(
+            s.f,
+            id,
+        ),
         .param => return s.written(id).meet(.upTo(s.elements(x))),
         .copy => return s.of(x.lhs).meet(s.written(id)),
-        .load8 => return .upTo(0xff),
-        .load16 => return .upTo(0xffff),
-        .load32 => return .upTo(0xffffffff),
-        // Numbers that are made from 16 bytes.
-        .v128, .vector => return switch (ssa.VectorOp.decode(x.aux) orelse return .top) {
-            .max, .min => .upTo(0xff),
-            .vmask_u8x16 => .upTo(0xffff),
-            .vpopcnt128 => .upTo(128),
-            else => .top,
-        },
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .adds_c, .subs_b => {
             if (s.decide(x.op, x.lhs, x.rhs)) |v| return .exact(@intFromBool(v));
             if (s.overflowTest(x)) |test_| if (s.overflows(test_)) |v| return .exact(@intFromBool(v == test_.truth));
             return .upTo(1);
         },
-        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => return .upTo(1),
         .select => return s.choice(x),
         .reinterpret => return if (x.ty == .u64 and s.f.insts.items(.ty)[x.lhs] == .f32)
             .upTo(0xffffffff)
@@ -1315,7 +1930,17 @@ pub fn transfer(s: *const Store, id: Id) Range {
             return r;
         },
         .global_addr, .str_ptr => return .{ .umin = 1 },
-        .gep => return if (s.within(x.lhs, x.rhs, x.aux)) .{ .umin = 1 } else .top,
+        .gep => {
+            const base_r = s.of(x.lhs);
+            if (x.aux == 0 or s.of(x.rhs).single() == 0) return base_r;
+            const off_r = arithmetic(.mul, s.of(x.rhs), .exact(x.aux));
+            var r = arithmetic(.add, base_r, off_r);
+            if (r.umin == 0 and s.within(x.lhs, x.rhs, x.aux)) {
+                r.umin = 1;
+                r.tighten();
+            }
+            return r;
+        },
         else => return .top,
     }
     if (x.ty != .u64 and x.ty != .i1 and x.ty != .ptr) return .top;
@@ -1329,12 +1954,16 @@ pub fn transfer(s: *const Store, id: Id) Range {
         }
     }
     if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
-    if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+    if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) {
+        r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
+        if (s.bounded(x.rhs, x.lhs, -1)) r.umin = @max(r.umin, 1);
+    }
     // For any power-of-two mask M = 2^k - 1, `((p +% M) & ~M) -% p == (-%p) & M <= M` for all 64-bit `p`.
     if (x.op == .sub and (x.ty == .u64 or x.ty == .ptr)) {
         if (alignSlackMask(s, x.lhs, x.rhs)) |mask| r.umax = @min(r.umax, mask);
     }
     if (x.op == .umulh or x.op == .mul) {
+        if (x.op == .umulh and s.mulNoOverflow(x.lhs, x.rhs)) return .exact(0);
         const l_max = @min(s.of(x.lhs).umax, s.most(x.lhs, null));
         const r_max = @min(s.of(x.rhs).umax, s.most(x.rhs, null));
         const prod = @as(u128, l_max) * r_max;
@@ -1368,14 +1997,111 @@ fn alignSlackMask(s: *const Store, lhs: Id, rhs: Id) ?u64 {
     return null;
 }
 
-/// Whether `base + at * size` is the address of an element of a slice that the caller lent. Such an address is not
-/// zero: the elements lie one after the other below the end of memory, and nothing is at zero.
+/// True when an active dominating `umulh(a, b) == 0` proves `x * y <= a * b <= full`.
+fn mulNoOverflow(s: *const Store, x: Id, y: Id) bool {
+    const items = s.mul_safe.items;
+    const start = items.len -| 32;
+    var i = items.len;
+    while (i > start) {
+        i -= 1;
+        const e = items[i];
+        if ((s.bounded(x, e.a, 0) and s.bounded(y, e.b, 0)) or
+            (s.bounded(x, e.b, 0) and s.bounded(y, e.a, 0))) return true;
+    }
+    return false;
+}
+
+/// Recognizes `mul(r, stride) + col` where an active dominating `umulh(a, b) == 0` with `prod = mul(a, b)` proves
+/// `r < a`, `stride == b`, `col < b` (or symmetric), hence `r * b + col <= a * b - 1 = prod - 1 < 2^64`.
+fn boundedMulAdd(s: *const Store, lhs: Id, rhs: Id) ?struct { prod: Id, mul_side: Id } {
+    const items = s.mul_safe.items;
+    if (items.len == 0) return null;
+    const start = items.len -| 32;
+    for ([_][2]Id{ .{ lhs, rhs }, .{ rhs, lhs } }) |pair| {
+        const m_id = s.plain(pair[0]);
+        if (m_id >= s.f.insts.len) continue;
+        const m = s.f.insts.get(m_id);
+        if (m.op != .mul or m.ty != .u64) continue;
+        const col = pair[1];
+        var i = items.len;
+        while (i > start) {
+            i -= 1;
+            const e = items[i];
+            if (e.prod == NONE or !s.tree.dominates(s.home[e.prod], s.block)) continue;
+            if (s.of(e.a).umax == 0 or s.of(e.b).umax == 0) continue;
+            for ([_][2]Id{ .{ m.lhs, m.rhs }, .{ m.rhs, m.lhs } }) |mp| {
+                const r = mp[0];
+                const stride = s.plain(mp[1]);
+                if (stride == e.b and s.bounded(r, e.a, -1) and s.bounded(col, e.b, -1)) {
+                    return .{ .prod = e.prod, .mul_side = pair[0] };
+                }
+                if (stride == e.a and s.bounded(r, e.b, -1) and s.bounded(col, e.a, -1)) {
+                    return .{ .prod = e.prod, .mul_side = pair[0] };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Whether `base + at * size` lies strictly within a live non-null object (slice, borrowed aggregate, stack slot,
+/// string literal, or field inside a valid slice element). Such an address cannot wrap to zero.
 fn within(s: *const Store, base: Id, at: Id, size: u32) bool {
-    if (base >= s.f.insts.len or s.f.insts.items(.op)[base] != .param) return false;
-    const proof = s.f.borrow(base) orelse return false;
-    if (!proof.counted or proof.bytes != size) return false;
-    const count = s.input(@as(u32, proof.input) + 1) orelse return false;
-    return s.bounded(at, count, -1);
+    if (size == 0) return false;
+    if (withinBase(s, base, at, size, 0)) return true;
+    // Field offset within a valid element of a slice/object: `gep(gep(base, idx, elem_size), field, size)`.
+    const root = s.plain(base);
+    if (root < s.f.insts.len) {
+        const x = s.f.insts.get(root);
+        if (x.op == .gep and x.aux > 0) {
+            const field_bytes = @as(u128, s.of(at).umax) * size;
+            if (field_bytes < x.aux and withinBase(s, x.lhs, x.rhs, x.aux, field_bytes)) return true;
+        }
+    }
+    return false;
+}
+
+fn withinBase(s: *const Store, base: Id, at: Id, size: u32, extra_bytes: u128) bool {
+    if (base >= s.f.insts.len or size == 0) return false;
+    // Check borrow annotations on `base` directly before peeling plain copies.
+    if (s.f.borrow(base)) |proof| {
+        if (withinBorrow(s, base, proof, at, size, extra_bytes)) return true;
+    }
+    const root = s.plain(base);
+    if (root != base) {
+        if (s.f.borrow(root)) |proof| {
+            if (withinBorrow(s, root, proof, at, size, extra_bytes)) return true;
+        }
+    }
+    const x = s.f.insts.get(root);
+    const total_bytes = (@as(u128, s.of(at).umax) * size) +| extra_bytes;
+    return switch (x.op) {
+        .stack_alloc => total_bytes < x.lhs,
+        .str_ptr => total_bytes < x.rhs,
+        else => false,
+    };
+}
+
+fn withinBorrow(s: *const Store, base: Id, proof: ssa.Borrow, at: Id, size: u32, extra_bytes: u128) bool {
+    if (proof.counted) {
+        if (s.f.insts.items(.op)[base] != .param) return false;
+        const count = s.input(@as(u32, proof.input) + 1) orelse return false;
+        if (proof.bytes == size and extra_bytes < size) return s.bounded(at, count, -1);
+        // Byte offset `idx * elem_size` into a counted slice parameter.
+        if (size == 1 and proof.bytes > 0 and extra_bytes < proof.bytes) {
+            const at_root = s.plain(at);
+            if (at_root < s.f.insts.len) {
+                const mx = s.f.insts.get(at_root);
+                if (mx.op == .mul and mx.ty == .u64) {
+                    if (s.of(mx.rhs).single() == proof.bytes and s.bounded(mx.lhs, count, -1)) return true;
+                    if (s.of(mx.lhs).single() == proof.bytes and s.bounded(mx.rhs, count, -1)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    const whole = proof.whole();
+    return whole > 0 and (@as(u128, s.of(at).umax) * size) +| extra_bytes < whole;
 }
 
 /// How many elements there are at most in the slice whose length the parameter is: no value is larger than half of
@@ -1388,13 +2114,9 @@ fn elements(s: *const Store, x: ssa.Inst) u64 {
 
 /// The parameter with this index, if anything reads it.
 fn input(s: *const Store, index: u32) ?Id {
-    const start = s.f.blocks.items[0];
-    for (start.inst_start + 1..start.inst_end) |i| {
-        const x = s.f.insts.get(i);
-        if (x.op != .param) break;
-        if (x.aux == index) return @intCast(i);
-    }
-    return null;
+    if (index >= s.params.len) return null;
+    const id = s.params[index];
+    return if (id == NONE) null else id;
 }
 
 /// Nothing is known of a phi before every way into its block was seen, unless a proof by induction settled it.
@@ -1427,21 +2149,70 @@ fn across(s: *const Store, inc: ssa.PhiIncoming, to: Block) ?Range {
     return if (r.eql(.top)) null else r;
 }
 
+const EdgeOrder = struct { a: Id, b: Id, gap: i128 };
+
 /// The order `a - b <= gap` that a branch asks for on its way from one block to the other.
-fn edge(s: *const Store, from: Block, to: Block) ?struct { a: Id, b: Id, gap: i128 } {
+fn edge(s: *const Store, from: Block, to: Block) ?EdgeOrder {
+    var edges: [4]EdgeOrder = undefined;
+    return if (s.edgeOrders(from, to, &edges) != 0) edges[0] else null;
+}
+
+/// Extracts up to 4 unsigned order facts `a - b <= gap` implied by taking edge `from -> to`.
+fn edgeOrders(s: *const Store, from: Block, to: Block, out: *[4]EdgeOrder) usize {
     const end = s.f.terminator(from);
-    if (end.op != .branch or end.rhs == end.aux or end.lhs >= s.f.insts.len) return null;
-    const x = s.f.insts.get(end.lhs);
-    if (x.op != .cmp_ult and x.op != .cmp_ule) return null;
-    const l = s.plain(x.lhs);
-    const r = s.plain(x.rhs);
-    if (!s.word(l) or !s.word(r)) return null;
-    const strict = -@as(i128, @intFromBool((x.op == .cmp_ult) == (end.rhs == to)));
-    return if (end.rhs == to) .{ .a = l, .b = r, .gap = strict } else .{ .a = r, .b = l, .gap = strict };
+    if (end.op != .branch or end.rhs == end.aux or end.lhs >= s.f.insts.len) return 0;
+    if (end.rhs != to and end.aux != to) return 0;
+    var work: [4]struct { id: Id, truth: bool } = undefined;
+    work[0] = .{ .id = end.lhs, .truth = end.rhs == to };
+    var top: usize = 1;
+    var n: usize = 0;
+    for (0..8) |_| {
+        if (top == 0 or n >= out.len) break;
+        top -= 1;
+        const item = work[top];
+        const id = s.plain(item.id);
+        if (id >= s.f.insts.len) continue;
+        const x = s.f.insts.get(id);
+        if (s.flag(x)) |fl| {
+            if (top < work.len) {
+                work[top] = .{ .id = fl.id, .truth = fl.truth == item.truth };
+                top += 1;
+            }
+            continue;
+        }
+        if (x.op == .bit_xor and s.settledOf(x.lhs).meet(opRange(s.f, x.lhs)).umax <= 1 and
+            s.settledOf(x.rhs).single() == 1)
+        {
+            if (top < work.len) {
+                work[top] = .{ .id = x.lhs, .truth = !item.truth };
+                top += 1;
+            }
+            continue;
+        }
+        if ((x.op == .bit_and or x.op == .bit_or) and (x.op == .bit_and) == item.truth and
+            s.settledOf(x.lhs).meet(opRange(s.f, x.lhs)).umax <= 1 and
+            s.settledOf(x.rhs).meet(opRange(s.f, x.rhs)).umax <= 1)
+        {
+            if (top + 2 <= work.len) {
+                work[top] = .{ .id = x.lhs, .truth = item.truth };
+                work[top + 1] = .{ .id = x.rhs, .truth = item.truth };
+                top += 2;
+            }
+            continue;
+        }
+        if (x.op != .cmp_ult and x.op != .cmp_ule) continue;
+        const l = s.plain(x.lhs);
+        const r = s.plain(x.rhs);
+        if (!s.word(l) or !s.word(r)) continue;
+        const strict = -@as(i128, @intFromBool((x.op == .cmp_ult) == item.truth));
+        out[n] = if (item.truth) .{ .a = l, .b = r, .gap = strict } else .{ .a = r, .b = l, .gap = strict };
+        n += 1;
+    }
+    return n;
 }
 
 /// The word that a copy is.
-fn plain(s: *const Store, id: Id) Id {
+pub fn plain(s: *const Store, id: Id) Id {
     var at = id;
     for (0..8) |_| {
         if (!s.word(at) or s.f.insts.items(.op)[at] != .copy) return at;
@@ -1616,4 +2387,656 @@ test "facts arithmetic holds for every word of small ranges" {
             }
         }
     }
+}
+
+test "facts proves relational umulh zero, bounded 2D index and non-null stack gep" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "grid_safe", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const checked = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    const fail = try b.createBlock();
+    b.switchToBlock(entry);
+    const rows = try b.param(0);
+    const cols = try b.param(1);
+    const col = try b.param(2);
+    const len = try b.param(3);
+    const prod = try b.mul(rows, cols);
+    const hi = try b.umulh(rows, cols);
+    const no_ovf = try b.cmp(.cmp_eq, hi, try b.constU64(0));
+    const col_ok = try b.cmp(.cmp_ult, col, cols);
+    const len_ok = try b.cmp(.cmp_ule, prod, len);
+    try b.branch(try b.bitAnd(try b.bitAnd(no_ovf, col_ok), len_ok), checked, fail);
+    b.switchToBlock(checked);
+    const slot = try b.stackAlloc(64, 8);
+    try b.writeVar(0, checked, try b.constU64(0));
+    try b.writeVar(1, checked, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const r = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    try b.branch(try b.cmp(.cmp_ult, r, rows), body, exit);
+    b.switchToBlock(body);
+    const r_hi = try b.umulh(r, cols);
+    const idx = try b.add(try b.mul(r, cols), col);
+    const carry = try b.addsC(try b.mul(r, cols), col);
+    const in_bounds = try b.cmp(.cmp_ult, idx, len);
+    const slot_elem = try b.gep(slot, try b.bitAnd(r, try b.constU64(7)), 8);
+    const ptr_nonnull = try b.cmp(.cmp_ne, try b.reinterpret(slot_elem, .u64), try b.constU64(0));
+    const next_acc = try b.add(acc, try b.add(try b.add(r_hi, carry), try b.add(in_bounds, ptr_nonnull)));
+    try b.writeVar(1, body, next_acc);
+    try b.writeVar(0, body, try b.add(r, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    b.switchToBlock(fail);
+    try b.ret(try b.constU64(0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("flow.zig").run(a, &f, a, false);
+    try ssa.validateFunc(a, &f, null);
+    // `r_hi` folds to 0, `carry` folds to 0, `in_bounds` folds to 1, `ptr_nonnull` folds to 1.
+    try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .umulh));
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .adds_c));
+}
+
+test "signed narrow i32 counted loop proves 7 * i < 64" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "i32_shift_bound", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    const i_sext = try b.asr(try b.shl(i, try b.constU64(32)), try b.constU64(32));
+    try b.branch(try b.cmp(.cmp_lt, i_sext, try b.constU64(10)), body, exit);
+    b.switchToBlock(body);
+    const shift_amt = try b.mul(i, try b.constU64(7));
+    const shift_ok = try b.cmp(.cmp_ult, shift_amt, try b.constU64(64));
+    try b.writeVar(1, body, try b.add(acc, try b.add(x, shift_ok)));
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("flow.zig").run(a, &f, a, false);
+    try ssa.validateFunc(a, &f, null);
+    // Header `cmp_lt` narrows to signless `cmp_ult`; body `cmp_ult(7 * i, 64)` folds away to constant 1.
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .cmp_lt));
+    try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .cmp_ult));
+}
+
+test "nested gep exceeding fixed-size object extent is not claimed non-null" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "oob_nested_gep", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const slot = try b.stackAlloc(9, 1);
+    const inner = try b.gep(slot, try b.constU64(1), 8); // byte offset 8 < 9
+    const outer = try b.gep(inner, try b.constU64(1), 4); // combined offset 12 >= 9
+    const cmp = try b.cmp(.cmp_ne, try b.reinterpret(outer, .u64), try b.constU64(0));
+    try b.ret(cmp);
+    var f = try b.finish();
+    defer f.deinit(a);
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+    var st = try init(a, &f, &tree);
+    defer st.deinit();
+    const info = f.blocks.items[0];
+    var outer_id: Id = NONE;
+    for (info.inst_start + 1..info.inst_end - 1) |i| {
+        try st.define(@intCast(i));
+        if (f.insts.items(.op)[i] == .gep and f.insts.items(.aux)[i] == 4) outer_id = @intCast(i);
+    }
+    try t.expect(outer_id != NONE);
+    try t.expectEqual(@as(u64, 0), st.of(outer_id).umin);
+}
+
+test "chained three-way tuple comparison threads both equality and ordering branches" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "tuple_cmp_branch", &.{ .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const b0 = try b.createBlock();
+    const b_eq = try b.createBlock();
+    const b_ne = try b.createBlock();
+    const b_join = try b.createBlock();
+    const b_not_gt = try b.createBlock();
+    const b_gt = try b.createBlock();
+    const b_lt = try b.createBlock();
+    const b_found = try b.createBlock();
+    b.switchToBlock(b0);
+    const a0 = try b.param(0);
+    const a1 = try b.param(1);
+    const k0 = try b.param(2);
+    const k1 = try b.param(3);
+    const c_255 = try b.constU64(255);
+    const c_0 = try b.constU64(0);
+    const c_1 = try b.constU64(1);
+    const ord0 = try b.sub(try b.cmp(.cmp_ult, k0, a0), try b.cmp(.cmp_ult, a0, k0));
+    try b.branch(try b.cmp(.cmp_eq, a0, k0), b_eq, b_ne);
+    b.switchToBlock(b_ne);
+    const m0 = try b.bitAnd(ord0, c_255);
+    try b.writeVar(0, b_ne, m0);
+    try b.jump(b_join);
+    b.switchToBlock(b_eq);
+    const ord1 = try b.sub(try b.cmp(.cmp_ult, k1, a1), try b.cmp(.cmp_ult, a1, k1));
+    const m1 = try b.bitAnd(ord1, c_255);
+    try b.writeVar(0, b_eq, m1);
+    try b.jump(b_join);
+    b.switchToBlock(b_join);
+    try b.sealBlock(b_join);
+    const ord = try b.readVar(0, b_join);
+    try b.branch(try b.cmp(.cmp_eq, ord, c_1), b_gt, b_not_gt);
+    b.switchToBlock(b_not_gt);
+    try b.branch(try b.cmp(.cmp_ne, ord, c_0), b_lt, b_found);
+    b.switchToBlock(b_gt);
+    try b.ret(try b.constU64(10));
+    b.switchToBlock(b_lt);
+    try b.ret(try b.constU64(20));
+    b.switchToBlock(b_found);
+    try b.ret(try b.constU64(30));
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const orig_id = try m.addFunction(a, try b.finish());
+    const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+    const f = &m.functions.items[opt_id];
+    _ = try @import("pipeline.zig").optimizeFunc(a, f);
+    try ssa.validateFunc(a, f, null);
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .sub));
+    try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .bit_and));
+    var interp = ssa.Interp.init(a, &m, .{});
+    const vals = [_]u64{ 0, 5, 10 };
+    for (vals) |va0| {
+        for (vals) |vk0| {
+            for (vals) |va1| {
+                for (vals) |vk1| {
+                    const want = try interp.call(
+                        orig_id,
+                        &.{ .{ .word = va0 }, .{ .word = va1 }, .{ .word = vk0 }, .{ .word = vk1 } },
+                    );
+                    const got = try interp.call(
+                        opt_id,
+                        &.{ .{ .word = va0 }, .{ .word = va1 }, .{ .word = vk0 }, .{ .word = vk1 } },
+                    );
+                    try t.expectEqual(want.word, got.word);
+                }
+            }
+        }
+    }
+}
+
+test "three-way exclusion rejects collapsing masks and narrow u16 operands" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Collapsing masks `& 0` and `& 2` map at least one ordered outcome onto `eq_val` (0), so `a != b` cannot bar 0.
+    for ([_]u64{ 0, 2 }) |mask| {
+        var b = try ssa.SsaBuilder.init(a, "collapse_mask", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const ord = try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y));
+        const masked = try b.bitAnd(ord, try b.constU64(mask));
+        _ = try b.cmp(.cmp_ne, x, y);
+        try b.ret(masked);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const ne_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .cmp_ne).?);
+        const mask_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .bit_and).?);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        var st = try init(a, &f, &tree);
+        defer st.deinit();
+        try st.assume(ne_id, true, .operation);
+        try t.expectEqual(@as(?u64, null), st.threeWayExcluded(mask_id));
+        try t.expect(!st.barred(mask_id, 0));
+    }
+    // Non-collapsing mask `& 1` maps lt -> 1, eq -> 0, gt -> 1, so `a != b` still excludes 0.
+    {
+        var b = try ssa.SsaBuilder.init(a, "noncollapse_mask", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const ord = try b.sub(try b.cmp(.cmp_lt, y, x), try b.cmp(.cmp_lt, x, y));
+        const masked = try b.bitAnd(ord, try b.constU64(1));
+        _ = try b.cmp(.cmp_ne, x, y);
+        try b.ret(masked);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const ne_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .cmp_ne).?);
+        const mask_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .bit_and).?);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        var st = try init(a, &f, &tree);
+        defer st.deinit();
+        try st.assume(ne_id, true, .operation);
+        try t.expectEqual(@as(?u64, 0), st.threeWayExcluded(mask_id));
+        try t.expect(st.barred(mask_id, 0));
+    }
+    // Narrow `.u16` operands are not full-word values and must never be claimed excluded.
+    {
+        var b = try ssa.SsaBuilder.init(a, "narrow_u16", &.{ .u16, .u16 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const ord = try b.sub(try b.cmp(.cmp_ult, y, x), try b.cmp(.cmp_ult, x, y));
+        const masked = try b.bitAnd(ord, try b.constU64(0xff));
+        _ = try b.cmp(.cmp_ne, x, y);
+        try b.ret(masked);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const ne_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .cmp_ne).?);
+        const mask_id: Id = @intCast(mem.findScalar(Op, f.insts.items(.op), .bit_and).?);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        var st = try init(a, &f, &tree);
+        defer st.deinit();
+        try st.assume(ne_id, true, .operation);
+        try t.expectEqual(@as(?u64, null), st.threeWayExcluded(mask_id));
+    }
+}
+
+test "facts proves two-cursor phi pair bounds in backward match and filter loops" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Backward match extension: `cand < ip <= n`, both decrement under `cand > 0 && ip > anchor`.
+    {
+        var b = try ssa.SsaBuilder.init(a, "backward_match", &.{ .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const check_cand = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const c0 = try b.param(0);
+        const ip0 = try b.param(1);
+        const anchor = try b.param(2);
+        const n = try b.param(3);
+        const pre = try b.bitAnd(try b.cmp(.cmp_ult, c0, ip0), try b.cmp(.cmp_ule, ip0, n));
+        try b.writeVar(0, entry, c0);
+        try b.writeVar(1, entry, ip0);
+        try b.writeVar(2, entry, try b.constU64(0));
+        try b.branch(pre, head, exit);
+        b.switchToBlock(head);
+        const cand = try b.readVar(0, head);
+        const ip = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, anchor, ip), check_cand, exit);
+        b.switchToBlock(check_cand);
+        try b.branch(try b.cmp(.cmp_ult, try b.constU64(0), cand), body, exit);
+        b.switchToBlock(body);
+        const c1 = try b.sub(cand, try b.constU64(1));
+        const ip1 = try b.sub(ip, try b.constU64(1));
+        // Both checks follow from `cand < ip <= n` across every iteration of the loop.
+        const pair_ok = try b.cmp(.cmp_ult, cand, ip);
+        const cand_in = try b.cmp(.cmp_ult, c1, n);
+        try b.writeVar(0, body, c1);
+        try b.writeVar(1, body, ip1);
+        try b.writeVar(2, body, try b.add(acc, try b.add(pair_ok, cand_in)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.constU64(0));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("flow.zig").run(a, f, a, false);
+        try ssa.validateFunc(a, f, null);
+        // Only the 3 real guards (`c0 < ip0`, `anchor < ip`, `0 < cand`) remain as `cmp_ult`.
+        try t.expectEqual(@as(usize, 3), mem.countScalar(Op, f.insts.items(.op), .cmp_ult));
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_][4]u64{ .{ 3, 7, 1, 10 }, .{ 0, 5, 0, 5 }, .{ 8, 4, 0, 10 } }) |args| {
+            const want = try vm.call(
+                orig_id,
+                &.{ .{ .word = args[0] }, .{ .word = args[1] }, .{ .word = args[2] }, .{ .word = args[3] } },
+            );
+            const got = try vm.call(
+                opt_id,
+                &.{ .{ .word = args[0] }, .{ .word = args[1] }, .{ .word = args[2] }, .{ .word = args[3] } },
+            );
+            try t.expectEqual(want.word, got.word);
+        }
+    }
+    // Diamond two-cursor filter: `write <= read < n` with conditional `write += 1` and `read += 1`
+    // without relying on counted-loop induction (`read` has a variable step 1 or 2 under `n <= 1000`).
+    {
+        var b = try ssa.SsaBuilder.init(a, "filter_diamond", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const pre = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const keep = try b.createBlock();
+        const skip = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const mask = try b.param(1);
+        const c0 = try b.constU64(0);
+        const c1 = try b.constU64(1);
+        const c2 = try b.constU64(2);
+        const safe_n = try b.cmp(.cmp_ule, n, try b.constU64(1000));
+        try b.writeVar(2, entry, c0);
+        try b.branch(safe_n, pre, exit);
+        b.switchToBlock(pre);
+        try b.writeVar(0, pre, c0);
+        try b.writeVar(1, pre, c0);
+        try b.writeVar(2, pre, c0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const read = try b.readVar(0, head);
+        const write = try b.readVar(1, head);
+        const acc = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, read, n), body, exit);
+        b.switchToBlock(body);
+        const write_ok = try b.cmp(.cmp_ult, write, n);
+        const bit = try b.bitAnd(try b.add(read, mask), c1);
+        try b.branch(bit, keep, skip);
+        b.switchToBlock(keep);
+        const write_ovf = try b.addsC(write, c1);
+        try b.writeVar(0, keep, try b.add(read, c1));
+        try b.writeVar(1, keep, try b.add(write, c1));
+        try b.writeVar(2, keep, try b.add(acc, try b.add(write_ok, write_ovf)));
+        try b.jump(latch);
+        b.switchToBlock(skip);
+        try b.writeVar(0, skip, try b.add(read, c2));
+        try b.writeVar(1, skip, write);
+        try b.writeVar(2, skip, try b.add(acc, write_ok));
+        try b.jump(latch);
+        b.switchToBlock(latch);
+        try b.sealBlock(latch);
+        const r_next = try b.readVar(0, latch);
+        const w_next = try b.readVar(1, latch);
+        const acc_next = try b.readVar(2, latch);
+        try b.writeVar(0, latch, r_next);
+        try b.writeVar(1, latch, w_next);
+        try b.writeVar(2, latch, acc_next);
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.readVar(2, exit));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("flow.zig").run(a, f, a, false);
+        try ssa.validateFunc(a, f, null);
+        // `write_ok = cmp_ult(write, n)` folds to 1 and propagates `write < n`, folding `adds_c(write, 1)` to 0.
+        try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .cmp_ult));
+        try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .adds_c));
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_][2]u64{ .{ 0, 0 }, .{ 7, 1 }, .{ 12, 0 } }) |args| {
+            const want = try vm.call(orig_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } });
+            const got = try vm.call(opt_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } });
+            try t.expectEqual(want.word, got.word);
+        }
+    }
+}
+
+test "facts proves two-pointer partition phi pair, right-phi bound, and gep shift" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Two-pointer partition: `lo` increments on one arm, `hi` decrements on the other under `lo < hi`.
+    {
+        var b = try ssa.SsaBuilder.init(a, "partition_pair", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const left_arm = try b.createBlock();
+        const right_arm = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const mask = try b.param(1);
+        const c0 = try b.constU64(0);
+        const c1 = try b.constU64(1);
+        try b.writeVar(0, entry, c0);
+        try b.writeVar(1, entry, n);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const lo = try b.readVar(0, head);
+        const hi = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, lo, hi), body, exit);
+        b.switchToBlock(body);
+        const take_left = try b.bitAnd(try b.add(lo, mask), c1);
+        try b.branch(take_left, left_arm, right_arm);
+        b.switchToBlock(left_arm);
+        try b.writeVar(0, left_arm, try b.add(lo, c1));
+        try b.writeVar(1, left_arm, hi);
+        try b.jump(latch);
+        b.switchToBlock(right_arm);
+        try b.writeVar(0, right_arm, lo);
+        try b.writeVar(1, right_arm, try b.sub(hi, c1));
+        try b.jump(latch);
+        b.switchToBlock(latch);
+        try b.sealBlock(latch);
+        const lo_n = try b.readVar(0, latch);
+        const hi_n = try b.readVar(1, latch);
+        try b.writeVar(0, latch, lo_n);
+        try b.writeVar(1, latch, hi_n);
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        // At loop exit, `lo <= hi` (by phi pair induction) and `!(lo < hi)` imply `lo == hi`.
+        try b.ret(try b.cmp(.cmp_eq, lo, hi));
+
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("flow.zig").run(a, f, a, false);
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .cmp_eq));
+        var vm = ssa.Interp.init(a, &m, .{});
+        for ([_][2]u64{ .{ 0, 0 }, .{ 5, 1 }, .{ 9, 0 } }) |args| {
+            const want = try vm.call(orig_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } });
+            const got = try vm.call(opt_id, &.{ .{ .word = args[0] }, .{ .word = args[1] } });
+            try t.expectEqual(@as(u64, 1), want.word);
+            try t.expectEqual(want.word, got.word);
+        }
+    }
+    // Right-phi lower bound (`base <= hi` where `hi` steps down under `base < hi`) and `gep` shift (`p + 4*8 <= end =>
+    // p < end`).
+    {
+        var b = try ssa.SsaBuilder.init(a, "right_phi_and_gep", &.{ .u64, .u64, .ptr, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        const ptr_ok = try b.createBlock();
+        const ptr_fail = try b.createBlock();
+        b.switchToBlock(entry);
+        const base = try b.param(0);
+        const start = try b.param(1);
+        const p = try b.param(2);
+        const end_p = try b.param(3);
+        const c1 = try b.constU64(1);
+        try b.writeVar(0, entry, start);
+        try b.branch(try b.cmp(.cmp_ule, base, start), head, ptr_fail);
+        b.switchToBlock(head);
+        const hi = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, base, hi), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(0, body, try b.sub(hi, c1));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        const eq_base = try b.cmp(.cmp_eq, base, hi);
+        const p_plus = try b.gep(p, try b.constU64(4), 8);
+        const guard = try b.bitAnd(try b.cmp(.cmp_ule, p, p_plus), try b.cmp(.cmp_ule, p_plus, end_p));
+        try b.branch(guard, ptr_ok, ptr_fail);
+        b.switchToBlock(ptr_ok);
+        const p_lt = try b.cmp(.cmp_ult, p, end_p);
+        try b.ret(try b.add(eq_base, p_lt));
+        b.switchToBlock(ptr_fail);
+        try b.ret(try b.constU64(0));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("flow.zig").run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        // `eq_base` folds to 1 via right-phi join; `p_lt` folds to 1 via non-wrapping `gep` affine propagation.
+        try t.expectEqual(@as(usize, 0), mem.countScalar(Op, f.insts.items(.op), .cmp_eq));
+        try t.expectEqual(@as(usize, 1), mem.countScalar(Op, f.insts.items(.op), .cmp_ult));
+    }
+}
+
+test "facts phi pair rejects swapped, diverging, wrapping, underflowing, and partial loops" {
+    const t = std.testing;
+    const a = t.allocator;
+    const BadCase = enum { swapped, diverging, wrap_right, underflow_left, bad_second_backedge, non_phi_same_block };
+    for ([_]BadCase{
+        .swapped,            .diverging, .wrap_right, .underflow_left, .bad_second_backedge,
+        .non_phi_same_block,
+    }) |kind| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(kind), &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const alt = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const flag_p = try b.param(0);
+        const c0 = try b.constU64(0);
+        const c1 = try b.constU64(1);
+        const c2 = try b.constU64(2);
+        const c10 = try b.constU64(10);
+        const y0 = if (kind == .wrap_right) try b.constU64(full - 1) else c10;
+        try b.writeVar(0, entry, c0);
+        try b.writeVar(1, entry, y0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const x = try b.readVar(0, head);
+        const y_phi = try b.readVar(1, head);
+        const y = if (kind == .non_phi_same_block) try b.sub(x, c1) else y_phi;
+        const cond = try b.cmp(.cmp_ne, flag_p, c0);
+        try b.branch(cond, body, exit);
+        b.switchToBlock(body);
+        switch (kind) {
+            .swapped => {
+                try b.writeVar(0, body, y_phi);
+                try b.writeVar(1, body, x);
+                try b.jump(head);
+            },
+            .diverging => {
+                try b.writeVar(0, body, try b.add(x, c2));
+                try b.writeVar(1, body, try b.add(y_phi, c1));
+                try b.jump(head);
+            },
+            .wrap_right => {
+                try b.writeVar(0, body, try b.add(x, c1));
+                try b.writeVar(1, body, try b.add(y_phi, c2));
+                try b.jump(head);
+            },
+            .underflow_left => {
+                try b.writeVar(0, body, try b.sub(x, c1));
+                try b.writeVar(1, body, try b.sub(y_phi, c1));
+                try b.jump(head);
+            },
+            .bad_second_backedge => {
+                const pick = try b.bitAnd(flag_p, c1);
+                try b.writeVar(0, body, try b.add(x, c1));
+                try b.writeVar(1, body, try b.add(y_phi, c1));
+                try b.branch(pick, head, alt);
+                b.switchToBlock(alt);
+                try b.writeVar(0, alt, try b.add(x, c2));
+                try b.writeVar(1, alt, try b.add(y_phi, c1));
+                try b.jump(head);
+            },
+            .non_phi_same_block => {
+                try b.writeVar(0, body, x);
+                try b.writeVar(1, body, y_phi);
+                try b.jump(head);
+            },
+        }
+        try b.sealBlock(head);
+        if (kind != .bad_second_backedge) {
+            b.switchToBlock(alt);
+            try b.ret(c0);
+        }
+        b.switchToBlock(exit);
+        try b.ret(try b.cmp(.cmp_ule, x, y));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        try ssa.validateFunc(a, &f, null);
+        var tree = try ssa.computeDominators(a, &f);
+        defer tree.deinit(a);
+        var st = try init(a, &f, &tree);
+        defer st.deinit();
+        st.block = head;
+        try t.expect(!st.bounded(x, y, 0));
+    }
+}
+
+test "facts.opRange respects 128-, 256-, and 512-bit vmask_u8x16 widths" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "wide_mask_ranges", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const v16 = try b.load128(.u8x16, p, 0);
+    const m16 = try b.v128(.vmask_u8x16, v16, NONE);
+    try b.ret(m16);
+    var f = try b.finish();
+    defer f.deinit(a);
+    const m16_id = f.insts.items(.lhs)[f.insts.len - 1];
+    try t.expectEqual(@as(u64, 0xffff), opRange(&f, m16_id).umax);
+
+    const slot = try f.insts.append(a, .{ .op = .stack_alloc, .ty = .ptr, .lhs = 64, .rhs = 16 });
+    _ = slot;
+    const arg_idx: u32 = @intCast(f.call_args.items.len);
+    try f.call_args.append(a, @intCast(f.insts.len - 1));
+    const m32: Id = @intCast(f.insts.len);
+    try f.insts.append(a, .{
+        .op = .vector,
+        .ty = .u64,
+        .lhs = arg_idx,
+        .rhs = 1,
+        .aux = ssa.VectorOp.vmask_u8x16.encodeWide(),
+    });
+    const m64: Id = @intCast(f.insts.len);
+    try f.insts.append(a, .{
+        .op = .vector,
+        .ty = .u64,
+        .lhs = arg_idx,
+        .rhs = 1,
+        .aux = ssa.VectorOp.vmask_u8x16.encodeWide512(),
+    });
+    try t.expectEqual(@as(u64, 0xffff_ffff), opRange(&f, m32).umax);
+    try t.expectEqual(math.maxInt(u64), opRange(&f, m64).umax);
 }

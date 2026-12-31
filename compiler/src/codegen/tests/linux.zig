@@ -673,3 +673,78 @@ test "elf64 debugLayout extracts text bounds and digest for x86_64 and aarch64 e
     @memset(bad_str_nul[str_off..][0..str_size], 'x');
     try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_str_nul));
 }
+
+test "Linux x86-64 ELF64 with cold-tail splitting runs both hot and split cold paths cleanly" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    // 0: cold helper (also serves as personality placeholder for `.eh_frame` verification)
+    var cb = try fixture.builder("cold_add", &.{.u64});
+    defer cb.deinit();
+    try cb.ret(try cb.add(try cb.param(0), try cb.constU64(40)));
+    var cold_fn = try cb.finish();
+    cold_fn.attrs.cold = true;
+    const cold_id = try m.addFunction(a, cold_fn);
+    m.personality = cold_id;
+
+    // 1: worker with hot fast path and cold slow path calling `cold_add` and rejoining
+    var wb = try fixture.builder("worker", &.{.u64});
+    defer wb.deinit();
+    const hot_done = try wb.createBlock();
+    const cold_slow = try wb.createBlock();
+    const x = try wb.param(0);
+    try wb.writeVar(0, 0, try wb.add(x, try wb.constU64(3)));
+    try wb.branch(try wb.cmp(.cmp_ult, x, try wb.constU64(10)), hot_done, cold_slow);
+    wb.switchToBlock(hot_done);
+    try wb.ret(try wb.readVar(0, hot_done));
+    wb.switchToBlock(cold_slow);
+    const slow_val = try wb.call(cold_id, .u64, &.{x});
+    try wb.writeVar(0, cold_slow, slow_val);
+    try wb.jump(hot_done);
+    const worker_id = try m.addFunction(a, try wb.finish());
+
+    // 2: main invokes worker(5) [hot -> 8] + worker(12) [cold tail -> 52] = 60
+    var mb = try fixture.builder("main", &.{});
+    defer mb.deinit();
+    const r1 = try mb.call(worker_id, .u64, &.{try mb.constU64(5)});
+    const r2 = try mb.call(worker_id, .u64, &.{try mb.constU64(12)});
+    try mb.ret(try mb.add(r1, r2));
+    const main_id = try m.addFunction(a, try mb.finish());
+    try ssa.validateModule(a, &m);
+
+    const names = [_][]const u8{ "cold_add", "worker", "main" };
+    var compiled_a = try x86_64.compileStoredWithLayout(alloc, &m, .native, .{}, null, true);
+    var compiled_b = try x86_64.compileStoredWithLayout(alloc, &m, .native, .{}, null, true);
+    compiled_a.names = &names;
+    compiled_b.names = &names;
+    try testing.expect(compiled_a.cold_code_offset > 0);
+    try testing.expect(compiled_a.cold_code_offset < compiled_a.code_len);
+
+    const exe_a = try elf64.emitExecutable(alloc, .{ .x86_64 = &compiled_a }, main_id);
+    const exe_b = try elf64.emitExecutable(alloc, .{ .x86_64 = &compiled_b }, main_id);
+    try testing.expectEqualSlices(u8, exe_a, exe_b);
+    try (try Reader.init(exe_a)).check(.x86_64);
+
+    if (here == .x86_64) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "split_prog",
+            .data = exe_a,
+            .flags = .{ .permissions = .executable_file },
+        });
+        const path = try std.fs.path.join(
+            alloc,
+            &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", alloc), "split_prog" },
+        );
+        const got = try std.process.run(alloc, testing.io, .{ .argv = &.{path} });
+        try exits.expect(alloc, path, &.{}, got.term, 60);
+        try testing.expectEqualStrings("", got.stdout);
+        try testing.expectEqualStrings("", got.stderr);
+    }
+}

@@ -50,6 +50,7 @@ pub const Definitions = struct {
             .cache = &queue.solve_cache,
             .keep = null,
             .question = .contract,
+            .target = queue.out.target,
             .program = .{ .context = queue, .by_value = by_value, .find = find },
         } };
     }

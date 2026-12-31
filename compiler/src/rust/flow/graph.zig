@@ -250,6 +250,12 @@ pub const Asm = struct {
     operands: []const Asm.Operand,
 
     const written = @import("../names/builtin/asm.zig");
+
+    /// Its author says that the outputs come from the inputs alone, as the row of a C function is its author's word.
+    pub fn declaredPure(x: *const Asm) bool {
+        return x.options.pure and x.options.nomem and !x.options.may_unwind;
+    }
+
     pub const Operand = union(enum) {
         /// `input` counts the arguments, `output` the fields of the result. An output may be thrown away.
         reg: struct { reg: written.Reg, written: bool, late: bool, input: ?u32, output: ?u32 },
@@ -298,6 +304,9 @@ pub const Frame = struct {
     states: u32,
     /// Which function of the coroutine the body is.
     entry: enum { resume_, drop },
+    /// Packed upper-triangular conflict matrix over saved locals (`fields[2..]`, up to
+    /// `layout.max_overlap_locals`). Empty means every saved local conflicts with every other.
+    conflicts: []const u8 = &.{},
 };
 
 /// Bindings (and storage borrowed for their lifetime), then their drop flags.

@@ -482,6 +482,7 @@ const Graph = struct {
                 },
                 .vector,
                 .v128,
+                .vfma,
                 .encoded,
                 .load128,
                 .store128,

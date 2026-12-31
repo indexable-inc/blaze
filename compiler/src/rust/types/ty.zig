@@ -178,7 +178,8 @@ pub const Kind = union(enum(u8)) {
     re_placeholder: struct { universe: u32, index: u32 },
 
     ct_param: struct { index: u32, name: ids.Symbol },
-    /// An evaluated integer, bool or char, two's complement in 128 bits.
+    /// An evaluated scalar: an integer, a bool or a char in two's complement of 128 bits, the bits of a float, or an
+    /// address. Ask `ty` before you compare two.
     ct_int: struct { ty: Ty, w0: u32, w1: u32, w2: u32, w3: u32 },
     /// Evaluated aggregates, for `adt_const_params`.
     ct_tree: struct { ty: Ty, fields: List },
@@ -255,6 +256,10 @@ pub fn isKnown(t: Term) bool {
 /// The primitive type `t` is, from its number alone.
 pub fn primOf(t: Term) ?Prim {
     return if (@backingInt(t) < first_other) @fromBackingInt(@intCast(@backingInt(t))) else null;
+}
+
+pub fn floating(t: Term) bool {
+    return t == Term.prim(.f16) or t == Term.prim(.f32) or t == Term.prim(.f64) or t == Term.prim(.f128);
 }
 
 const known: []const []const u32 = blk: {

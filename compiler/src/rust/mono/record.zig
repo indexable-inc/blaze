@@ -49,6 +49,7 @@ pub const Ask = union(enum) {
     /// By the item that the queue made up for it.
     machine: T,
     table: Table,
+    recast: Table,
     routine: soft.Routine,
     static: ids.Def,
     personality,
@@ -78,6 +79,8 @@ pub const Need = union(enum) {
     bounds,
     machine: struct { code: ssa.Machine, signature: ty.FnShape },
     table: Table,
+    recast: Table,
+    virtual_site: T,
     routine: struct { name: soft.Routine, symbol: bool },
     static: struct { def: ids.Def, form: Form },
     personality,
@@ -171,6 +174,10 @@ pub const Options = struct {
     code: bool,
     /// `DB.obligations` of the layer. The library's own bodies never have them.
     obligations: bool = false,
+    /// Whether the program enables inherited overflow checks (`#[rustc_inherit_overflow_checks]`).
+    overflow: bool = false,
+    /// Whether the program enables preserved UB checks (`#![rustc_preserve_ub_checks]`).
+    ub_checks: bool = false,
 };
 
 /// The layer below programs of one process, each with a database of its own. The crates in it keep their numbers as
@@ -276,8 +283,13 @@ pub const Source = struct {
     }
 };
 
-/// Where an instance of a program's own crates comes from: a lane of this build, or a place among those of the last.
-pub const From = union(enum) { made: struct { lane: usize, ref: @import("../types/reads.zig").Ref }, held: u32 };
+/// Where an instance of a program's own crates comes from: a lane of this build, a place among those of the last,
+/// or a validated donor graph borrowed from an earlier target on the same shelf.
+pub const From = union(enum) {
+    made: struct { lane: usize, ref: @import("../types/reads.zig").Ref },
+    held: u32,
+    donor: struct { id: u32, unit: u32 },
+};
 
 /// Who keeps the instances of a program's own crates from one build to the next: `rust/kept.zig`.
 pub const Keeper = struct {
@@ -343,6 +355,8 @@ pub const Ahead = struct {
                     .target = queue.out.target,
                     .code = true,
                     .obligations = db.obligations,
+                    .overflow = queue.overflow,
+                    .ub_checks = queue.ub_checks,
                 },
             },
         };
@@ -357,8 +371,12 @@ pub const Ahead = struct {
         const queue = h.queue;
         const own = queue.ts.global.own;
         for (h.threads, 0..) |*all, i| {
-            if (all[own] == null) {
-                all[own] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
+            // Any lower layer whose shared store is disabled (e.g., due to lang items or crate identity clashes)
+            // falls back to this program's own variant and `Kept` cache instead of serializing on the main thread.
+            for (0..own + 1) |layer| {
+                if (all[layer] == null) {
+                    all[layer] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
+                }
             }
         }
         var keys: ArrayList(T) = .empty;
@@ -387,7 +405,7 @@ pub const Ahead = struct {
             const key = w.keys[i];
             const source = &w.ahead.threads[worker.worker_id][ty.layerOf(key)].?;
             const queue = w.ahead.queue;
-            const kept = if (ty.layerOf(key) == queue.ts.global.own) queue.out.kept else null;
+            const kept = if (source.variant == &w.ahead.own) queue.out.kept else null;
             // The program meets the same reason when it makes this one.
             if (kept) |k| {
                 if (k.take(k.of, worker.worker_id, key) catch return) |x| {
@@ -593,6 +611,8 @@ pub const Lane = struct {
             .ts = .{ .global = l.worker.types.global, .local = &l.local },
             .pool = .{ .allocator = a, .module = &l.out.module, .traced = true },
             .panic = v.options.panic,
+            .overflow = v.options.overflow,
+            .ub_checks = v.options.ub_checks,
         };
         if (l.worker.reads != null) {
             for ([_]*Cache{ &l.queue.solve_cache, &l.queue.proof_cache }) |c| {
@@ -698,6 +718,7 @@ const Writer = struct {
     addresses: IdMap(T, void) = .empty,
     pure_constants: ArrayList(T) = .empty,
     tables: IdMap(u32, u32) = .empty,
+    virtual_sites: IdMap(u32, u32) = .empty,
     /// Images that have a name of their own.
     named: IdMap(constants.ImageId, u32) = .empty,
     data: ArrayList(Datum) = .empty,
@@ -729,6 +750,7 @@ const Writer = struct {
                 );
             },
             .table => |t| try w.table(t),
+            .recast => |t| _ = try w.need(.{ .recast = t }),
             .routine => |name| {
                 const instance = queue.routines.get(name) orelse continue;
                 const at = try w.need(.{ .routine = .{ .name = name, .symbol = instance.symbol() != null } });
@@ -773,7 +795,13 @@ const Writer = struct {
         const queue = w.queue;
         if ((try w.keys.getOrPut(w.a, key)).found_existing) return;
         // An object finds these in its vtable.
-        if (queue.dispatch.vtables.methods.contains(key)) return;
+        if (queue.dispatch.vtables.methods.contains(key)) {
+            if (queue.dispatch.vtables.siteOf(key)) |site_id| {
+                const slot = try w.virtual_sites.getOrPut(w.a, site_id);
+                if (!slot.found_existing) slot.value_ptr.* = try w.need(.{ .virtual_site = key });
+            }
+            return;
+        }
         // `prepare` failed at this one.
         const instance = queue.ids.get(key) orelse return;
         const chosen = try declared(queue, key);
@@ -888,6 +916,7 @@ const Writer = struct {
         for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux), 0..) |op, *lhs, *aux, i| {
             const operand = switch (op) {
                 .call, .fn_ptr => aux,
+                .load32 => if (aux.* != ssa.NONE) aux else continue,
                 .str_ptr, .global_addr, .extern_addr, .thread_addr => lhs,
                 else => continue,
             };
@@ -895,6 +924,7 @@ const Writer = struct {
             operand.* = 0;
             try sites.append(w.a, .{ .at = @intCast(i), .to = switch (op) {
                 .call, .fn_ptr => .{ .need = w.functions.get(n) orelse return error.InvalidRecord },
+                .load32 => .{ .need = w.virtual_sites.get(n) orelse return error.InvalidRecord },
                 .extern_addr => .{ .symbol = symbols[n] },
                 .thread_addr => .{ .need = for (w.needs.items, 0..) |x, at| {
                     if (x == .static and
@@ -981,7 +1011,7 @@ pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
     try mono.retain(a, &f);
     const ops = f.insts.items(.op);
     for (c.sites, numbers) |site, n| switch (ops[site.at]) {
-        .call, .fn_ptr => f.insts.items(.aux)[site.at] = n,
+        .call, .fn_ptr, .load32 => f.insts.items(.aux)[site.at] = n,
         else => f.insts.items(.lhs)[site.at] = n,
     };
     return f;

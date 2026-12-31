@@ -687,7 +687,15 @@ test "rust.code scalar fields retain static displacements without truncating lar
     const base = try b.param(0);
     var homes = [_]Home{.{ .base = base }};
     const body = try @import("native_test.zig").parse(a, "0 u64; ret");
-    var c: C = .{ .ts = .{ .global = global }, .body = &body, .b = &b, .direct = null, .homes = &homes };
+    var c: C = .{
+        .ts = .{ .global = global },
+        .body = &body,
+        .b = &b,
+        .direct = null,
+        .homes = &homes,
+        .exception = 0,
+        .next_var = 1,
+    };
     for ([_]u64{ 0, 1, 4, 8, math.maxInt(i32), 1 << 31, 1 << 32 }) |off| {
         const home = if (math.cast(u32, off)) |small|
             try (Slot{ .id = 0, .t = .prim(.f32), .offset = small }).scalarHome(&c)

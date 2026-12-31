@@ -54,6 +54,8 @@ pub const Settings = struct {
     panic: ?@import("../package/cfg.zig").Panic,
     /// `+` and the like panic in this crate's code where the result does not fit.
     overflow: bool,
+    /// Runtime checks for undefined behavior are enabled in this crate's code.
+    ub_checks: bool,
     /// `target_os`.
     os: ?Str,
     /// Bytes of an address on the machine that the crate is made for.
@@ -75,6 +77,7 @@ pub const Settings = struct {
             .features = o.cfg.features,
             .panic = o.cfg.panic() catch null,
             .overflow = o.cfg.overflow(),
+            .ub_checks = o.cfg.ubChecks(),
             .os = o.cfg.first("target_os"),
             .word = @as(u8, if (mem.eql(u8, o.cfg.first("target_pointer_width") orelse "64", "32")) 4 else 8),
             .processor = @as([]const Str, processor.items),

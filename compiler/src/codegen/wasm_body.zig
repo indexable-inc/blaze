@@ -89,6 +89,7 @@ const Choice = union(enum) { ordinary, dead, mask_input, count: Count, compare: 
 
 const Count = enum(u8) {
     low_ones,
+    low_ones32,
     clz32 = 0x67,
     popcnt32 = 0x69,
     clz64 = 0x79,
@@ -104,7 +105,7 @@ const Count = enum(u8) {
         return switch (count.kind) {
             .ones => if (count.wide) .popcnt64 else .popcnt32,
             .leading => if (count.wide) .clz64 else .clz32,
-            .trailing => .low_ones,
+            .trailing => if (count.wide) .low_ones else .low_ones32,
         };
     }
 
@@ -120,6 +121,14 @@ const Count = enum(u8) {
             try b.get(x.lhs, .u64);
             try b.w.byte(@backingInt(Count.clz64));
             return b.w.byte(code.i64_sub);
+        }
+        if (count == .low_ones32) {
+            try b.w.byte(code.i32_const);
+            try b.w.sleb(32);
+            try b.get(x.lhs, .u32);
+            try b.w.byte(@backingInt(Count.clz32));
+            try b.w.byte(code.i32_sub);
+            return b.w.byte(code.extend_u);
         }
         const narrow = @backingInt(count) <= @backingInt(Count.popcnt32);
         try b.get(x.lhs, if (narrow) .u32 else .u64);
@@ -972,6 +981,7 @@ pub const Body = struct {
             .stack_alloc,
             => return error.UnsupportedWasmControlFlow,
             .encoded,
+            .vfma,
             .argument_area,
             .sfi_load8,
             .sfi_load64,
@@ -1001,7 +1011,7 @@ pub const Body = struct {
             try w.slice(&.{ code.if_, try wasm.valueType(t) });
             try b.number(t, 0);
             try b.get(x.lhs, t);
-            try w.byte(if (wide) code.i64_sub else 0x6b);
+            try w.byte(if (wide) code.i64_sub else code.i32_sub);
             try w.byte(code.else_);
         }
         // What was just made is on the stack already, and may as well come first.

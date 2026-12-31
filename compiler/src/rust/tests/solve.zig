@@ -20,14 +20,14 @@ fn say(comptime fmt: []const u8, args: anytype) void {
 }
 
 /// A table whose rows all run. `before` and `after` go around each source.
-const Table = struct {
+pub const Table = struct {
     rows: @import("programs.zig").Rows = .{},
     in: In = .{},
     before: []const u8 = "",
     after: []const u8 = "",
 
     /// `want` is the code or null, whether any code is there, or the error.
-    fn row(t: *Table, source: []const u8, want: anytype) void {
+    pub fn row(t: *Table, source: []const u8, want: anytype) void {
         const text = mem.concat(testing.allocator, u8, &.{ t.before, source, t.after }) catch @panic("OOM");
         defer testing.allocator.free(text);
         t.judge(source, text, want);
@@ -61,7 +61,7 @@ const Table = struct {
         }
     }
 
-    fn end(t: *Table) !void {
+    pub fn end(t: *Table) !void {
         return t.rows.end();
     }
 };
@@ -413,6 +413,23 @@ else
         .proofs = answers.proofs.load(.monotonic),
         .normalized = answers.normalizations.load(.monotonic),
     };
+}
+
+test "rust.types.solve an auto trait holds for a type that holds thousands of others" {
+    const a = testing.allocator;
+    var fields: ArrayList(u8) = .empty;
+    defer fields.deinit(a);
+    for (0..10_000) |i| try fields.print(a, "N<{d}>,", .{i});
+    const source = try mem.concat(a, u8, &.{
+        "#[lang=\"sized\"] trait Sized{} fn f(){n::<S>()} fn n<T:U>(){} auto trait U{} struct N<const I:usize>; struct S(",
+        fields.items,
+        ");",
+    });
+    defer a.free(source);
+    try testing.expectEqual(null, try check(source));
+    try testing.expectEqual(.endless_goal, try check(
+        "#[lang=\"sized\"] trait Sized{} fn f(){n::<S<u8>>()} fn n<T:U>(){} auto trait U{} struct S<T:'static>(&'static S<(T,u8)>,&'static S<(T,u16)>,T);",
+    ));
 }
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
@@ -1664,13 +1681,57 @@ test "rust.body a trait gives str its operators" {
     inline for (.{
         .{ "fn f(a:&str,b:&str)->bool{*a==*b}", null },
         .{ "fn f(a:&&str,b:&str)->bool{**a!=*b}", null },
-        .{ "fn f(a:&str)->bool{*a==1u8}", .unsatisfied_bound },
+        .{ "fn f(a:&str)->bool{*a==1u8}", .mismatched_types },
         .{ "fn f(a:&str,b:&str)->bool{*a<*b}", .invalid_operand },
         // `!` has impls too; only `&&` and `||` take an operand that ends the function.
         .{ "fn f(a:&N,b:&N)->bool{a.0==b.0} struct N(!); impl Eq for !{fn eq(&self,r:&!)->bool{*self}}", null },
         .{ "fn f(a:&N,b:&N)->bool{a.0==b.0} struct N(!);", .invalid_operand },
         .{ "fn f(a:bool)->bool{(return a) && (a || return a)}", null },
         .{ "fn f(a:u8)->bool{(return true) && a}", .mismatched_types },
+    }) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
+test "rust.body comparison operand coerces to the right side of the only impl" {
+    const defs =
+        \\ #[lang="sized"] trait Sized{}
+        \\ #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized; fn deref(&self)->&Self::Target;}
+        \\ #[lang="eq"] trait PartialEq<R:?Sized=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}}
+        \\ #[lang="partial_ord"] trait PartialOrd<R:?Sized=Self>{fn lt(&self,r:&R)->bool;fn le(&self,r:&R)->bool;fn gt(&self,r:&R)->bool;fn ge(&self,r:&R)->bool;}
+        \\ impl<A:?Sized,B:?Sized> PartialOrd<&B> for &A where A:PartialOrd<B>{fn lt(&self,r:&&B)->bool{loop{}} fn le(&self,r:&&B)->bool{loop{}} fn gt(&self,r:&&B)->bool{loop{}} fn ge(&self,r:&&B)->bool{loop{}}}
+        \\ impl<A:?Sized,B:?Sized> PartialOrd<&mut B> for &mut A where A:PartialOrd<B>{fn lt(&self,r:&&mut B)->bool{loop{}} fn le(&self,r:&&mut B)->bool{loop{}} fn gt(&self,r:&&mut B)->bool{loop{}} fn ge(&self,r:&&mut B)->bool{loop{}}}
+        \\ impl<A:?Sized,B:?Sized> PartialEq<&B> for &A where A:PartialEq<B>{fn eq(&self,r:&&B)->bool{true}}
+        \\ impl<A:?Sized,B:?Sized> PartialEq<&mut B> for &A where A:PartialEq<B>{fn eq(&self,r:&&mut B)->bool{true}}
+        \\ impl PartialOrd for str{fn lt(&self,r:&str)->bool{true} fn le(&self,r:&str)->bool{true} fn gt(&self,r:&str)->bool{true} fn ge(&self,r:&str)->bool{true}}
+        \\ impl PartialOrd for u32{fn lt(&self,r:&u32)->bool{true} fn le(&self,r:&u32)->bool{true} fn gt(&self,r:&u32)->bool{true} fn ge(&self,r:&u32)->bool{true}}
+        \\ impl PartialOrd for bool{fn lt(&self,r:&bool)->bool{true} fn le(&self,r:&bool)->bool{true} fn gt(&self,r:&bool)->bool{true} fn ge(&self,r:&bool)->bool{true}}
+        \\ impl<T> PartialOrd for *const T{fn lt(&self,r:&*const T)->bool{true} fn le(&self,r:&*const T)->bool{true} fn gt(&self,r:&*const T)->bool{true} fn ge(&self,r:&*const T)->bool{true}}
+        \\ impl PartialOrd for fn(){fn lt(&self,r:&fn())->bool{true} fn le(&self,r:&fn())->bool{true} fn gt(&self,r:&fn())->bool{true} fn ge(&self,r:&fn())->bool{true}}
+        \\ impl PartialEq for str{fn eq(&self,r:&str)->bool{true}}
+        \\ struct Other;
+        \\ impl PartialEq<Other> for str{fn eq(&self,r:&Other)->bool{true}}
+        \\ impl PartialEq for u32{fn eq(&self,r:&u32)->bool{true}}
+        \\ struct Text;
+        \\ impl Deref for Text{type Target=str; fn deref(&self)->&str{loop{}}}
+        \\ struct Wrap<T>(T);
+        \\ impl<T> Deref for Wrap<T>{type Target=T; fn deref(&self)->&T{&self.0}}
+    ;
+    var table: Table = .{ .after = defs };
+    inline for (.{
+        .{ "fn f(a:&str,b:&Text)->bool{a>b}", null },
+        .{ "fn f(a:&str,b:&mut Text)->bool{a>b}", null },
+        .{ "fn f(a:&str,b:&&str)->bool{a>b}", null },
+        .{ "fn f(a:&u32,b:&Wrap<u32>)->bool{a>b}", null },
+        .{ "fn f(a:&u32,b:&Wrap<u32>)->bool{a==b}", .unsatisfied_bound },
+        .{ "fn f(a:&u32)->bool{*a==1u8}", .mismatched_types },
+        .{ "fn f(a:&bool,b:&Wrap<bool>)->bool{a<b}", null },
+        .{ "fn f(a:&*const u8,b:&Wrap<*const u8>)->bool{a<=b}", null },
+        .{ "fn f(a:&fn(),b:&Wrap<fn()>)->bool{a>=b}", null },
+        .{ "fn f(a:&str,b:&u32)->bool{a>b}", .mismatched_types },
+        .{ "fn f(a:&&str,b:&&Text)->bool{a>b}", .mismatched_types },
+        .{ "fn f(a:&Text,b:&str)->bool{a>b}", .invalid_operand },
+        .{ "fn f(a:&str,b:&Text)->bool{a==b}", .unsatisfied_bound },
+        .{ "fn f(a:&str)->bool{*a==1u8}", .unsatisfied_bound },
     }) |case| table.row(case[0], case[1]);
     try table.end();
 }
@@ -2040,6 +2101,44 @@ test "rust.items `?Sized + PointeeSized` asks for no metadata, and an impl's tra
         null,
     );
     try t.end();
+}
+
+const size_traits =
+    \\#[lang="pointee_sized"] trait PointeeSized {}
+    \\#[lang="meta_sized"] trait MetaSized: PointeeSized {}
+    \\#[lang="sized"] trait Sized: MetaSized {}
+;
+
+test "rust.body a trait alias supplies and requires its own size bound" {
+    var t: Table = .{ .after = size_traits ++
+        \\auto trait Au {}
+        \\trait Al = Au;
+        \\trait Empty = ;
+        \\trait Weak = Au + PointeeSized;
+        \\fn meta<T: MetaSized>() {}
+        \\fn alias<T: Al + PointeeSized>() {}
+        \\fn empty<T: Empty + PointeeSized>() {}
+        \\fn weak<T: Weak + PointeeSized>() {}
+    };
+    t.row("fn f<T:Al+PointeeSized>() { meta::<T>(); }", null);
+    t.row("fn f<T:Empty+PointeeSized>() { meta::<T>(); }", null);
+    t.row("fn f<T:Weak+PointeeSized>() { meta::<T>(); }", .unsatisfied_bound);
+    t.row("fn f<T:Au+PointeeSized>() { alias::<T>(); }", .unsatisfied_bound);
+    t.row("fn f<T:PointeeSized>() { empty::<T>(); }", .unsatisfied_bound);
+    t.row("fn f<T:Au+PointeeSized>() { weak::<T>(); }", null);
+    t.row("fn f<T:Au+MetaSized>() { alias::<T>(); empty::<T>(); }", null);
+    try t.end();
+}
+
+test "rust.items an impl reports each missing supertrait once" {
+    inline for (.{
+        "trait N {} trait S: N {}",
+        "trait N<'a> {} trait S: for<'a> N<'a> {}",
+    }) |traits| {
+        const code = try items(size_traits ++ "unsafe extern \"C\" { type E; }" ++ traits ++ "impl S for E {}");
+        try testing.expectEqualStrings("E0277", code orelse return error.ExpectedRejection);
+        try testing.expectEqual(2, mem.count(u8, said.items, "E0277"));
+    }
 }
 
 test "rust.body `[x; _]` takes its length from where it goes" {

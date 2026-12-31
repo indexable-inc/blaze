@@ -209,7 +209,7 @@ const Builder = struct {
             const text = try b.r.quoted();
             try b.r.expect(" ");
             const p = std.meta.stringToEnum(ty.Prim, try b.r.atom()) orelse return b.bad(pos, "unknown float type");
-            if (p != .f16 and p != .f32 and p != .f64 and p != .f128) return b.bad(pos, "expected float type");
+            if (!ty.floating(T.prim(p))) return b.bad(pos, "expected float type");
             _ = fmt.parseFloat(f64, text) catch return b.bad(pos, "invalid float");
             const sym = try b.queue.q.symbol(text);
             return b.node(pos, .{ .lit = .{ .float = .{ .text = sym, .suffix = p } } }, T.prim(p), .builtin);
@@ -413,16 +413,12 @@ const Builder = struct {
         return @backingInt(p) >= @backingInt(ty.Prim.i8) and @backingInt(p) <= @backingInt(ty.Prim.usize);
     }
 
-    fn floating(t: T) bool {
-        return t == T.prim(.f16) or t == T.prim(.f32) or t == T.prim(.f64) or t == T.prim(.f128);
-    }
-
     fn binary(b: *Builder, pos: usize, depth: usize, op: h.Op) anyerror!Value {
         const x = try b.read(try b.base(try b.expr(depth)));
         try b.r.expect(" ");
         const y = try b.read(try b.base(try b.expr(depth)));
         const int = integer(x.t) or b.ts.tag(x.t) == .arbitrary_int;
-        const num = int or floating(x.t);
+        const num = int or ty.floating(x.t);
         const shift = op == .shl or op == .shr;
         if (!shift and x.t != y.t) return b.bad(pos, "operand type mismatch");
         const valid = switch (op) {
@@ -477,7 +473,7 @@ const Builder = struct {
                 if (!int and x.t != T.bool) return b.bad(pos, "invalid not");
                 return b.node(pos, .{ .unary = .{ .op = .not, .value = x.e } }, x.t, .builtin);
             }
-            if (!floating(x.t) and (!int or !(try @import("bits.zig").int(b.ts, x.t)).signed)) {
+            if (!ty.floating(x.t) and (!int or !(try @import("bits.zig").int(b.ts, x.t)).signed)) {
                 return b.bad(pos, "invalid negation");
             }
             return b.node(pos, .{ .unary = .{ .op = .neg, .value = x.e } }, x.t, .builtin);

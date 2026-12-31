@@ -2,9 +2,11 @@
 comptime {
     _ = @import("ir/opt/address.zig");
     _ = @import("ir/opt/aligned_slots.zig");
+    _ = @import("ir/opt/bit_count.zig");
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/cfg.zig");
     _ = @import("ir/opt/choices.zig");
+    _ = @import("ir/opt/cross_round.zig");
     _ = @import("ir/opt/dce_layout.zig");
     _ = @import("ir/opt/devirt.zig");
     _ = @import("ir/opt/divide.zig");
@@ -13,10 +15,12 @@ comptime {
     _ = @import("ir/opt/facts.zig");
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/first_lane.zig");
+    _ = @import("ir/opt/flow.zig");
     _ = @import("ir/opt/gather.zig");
     _ = @import("ir/opt/halves.zig");
     _ = @import("ir/opt/honest.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/ivsr.zig");
     _ = @import("ir/opt/joined_branches.zig");
     _ = @import("ir/opt/joins.zig");
     _ = @import("ir/opt/landing.zig");
@@ -26,12 +30,14 @@ comptime {
     _ = @import("ir/opt/loop_fields.zig");
     _ = @import("ir/opt/loop_lanes.zig");
     _ = @import("ir/opt/loop_unroll.zig");
+    _ = @import("ir/opt/loop_unswitch.zig");
     _ = @import("ir/opt/mem2reg.zig");
     _ = @import("ir/opt/memory_ssa.zig");
     _ = @import("ir/opt/one_test.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/reach.zig");
+    _ = @import("ir/opt/repair.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rotate.zig");
     _ = @import("ir/opt/rule_text.zig");
@@ -46,6 +52,7 @@ comptime {
     _ = @import("ir/opt/slp.zig");
     _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/sroa.zig");
+    _ = @import("ir/opt/stack_coloring.zig");
     _ = @import("ir/opt/temporary.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
@@ -63,6 +70,7 @@ comptime {
     _ = @import("ir/opt/vector_rules.zig");
     _ = @import("ir/opt/wanted.zig");
     _ = @import("ir/passes.zig");
+    _ = @import("ir/ssa/dom.zig");
     _ = @import("ir/ssa/frequency.zig");
     _ = @import("ir/ssa/interp.zig");
     _ = @import("ir/ssa/jobs.zig");

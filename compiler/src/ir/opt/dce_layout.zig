@@ -16,6 +16,7 @@ const Added = @import("scalar.zig").Added;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const mem = std.mem;
 const assert = std.debug.assert;
+const math = std.math;
 
 const BlockOrder = struct {
     order: []BlockId = &.{},
@@ -80,38 +81,13 @@ fn callsRareCallee(func: *const Function, blk_id: BlockId, callees: ssa.CalleeFa
     return false;
 }
 
-fn coldBlocks(
-    scratch: Allocator,
+fn closeColdBlocks(
     func: *const Function,
-    callees: ssa.CalleeFacts,
     rpo: []const BlockId,
     queue: []BlockId,
-    sink_returns: bool,
-    depth: []const u32,
-) !Bitset {
+    cold: *Bitset,
+) void {
     const blocks = func.blocks.items;
-    const cold = try Bitset.init(scratch, blocks.len);
-    var seeded = false;
-    for (rpo) |b| {
-        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
-        const term = func.terminator(b);
-        if (term.op == .unwind and term.rhs != 0) {
-            cold.set(term.rhs);
-            seeded = true;
-        }
-        if (b != 0 and
-            (term.op == .trap or
-                (sink_returns and term.op == .ret) or
-                func.isColdBlock(b, callees) or
-                callsRareCallee(func, b, callees) or
-                (depth[b] != 0 and guardedCall(func, b))))
-        {
-            cold.set(b);
-            seeded = true;
-        }
-    }
-    if (!seeded) return cold;
-
     // Walk from entry with the cold seeds blocked. Keep shared joins hot,
     // but move entire loops reached only through a cold edge to the tail.
     queue[0] = 0;
@@ -128,7 +104,7 @@ fn coldBlocks(
         }
     }
     // Reuse the visited bits and the permutation buffer for both walks.
-    @memset(cold.words, std.math.maxInt(u64));
+    @memset(cold.words, math.maxInt(u64));
     for (queue[0..count]) |b| cold.clear(b);
 
     // Pull in guards whose every successor is cold. Each block enters once.
@@ -149,6 +125,103 @@ fn coldBlocks(
                 queue[count] = p;
                 count += 1;
             }
+        }
+    }
+}
+
+fn coldBlocks(
+    scratch: Allocator,
+    func: *const Function,
+    callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
+    rpo: []const BlockId,
+    rpo_num: []const u32,
+    queue: []BlockId,
+    sink_returns: bool,
+    depth: []const u32,
+    loop_head: []const u32,
+) !Bitset {
+    const blocks = func.blocks.items;
+    var cold = try Bitset.init(scratch, blocks.len);
+    var seeded = false;
+    for (rpo) |b| {
+        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
+        const term = func.terminator(b);
+        if (term.op == .unwind and term.rhs != 0) {
+            cold.set(term.rhs);
+            seeded = true;
+        }
+        if (b != 0 and
+            (term.op == .trap or
+                (sink_returns and term.op == .ret) or
+                func.isColdBlock(b, callees) or
+                callsRareCallee(func, b, callees) or
+                (depth[b] != 0 and guardedCall(func, b))))
+        {
+            cold.set(b);
+            seeded = true;
+        }
+    }
+    if (seeded) closeColdBlocks(func, rpo, queue, &cold);
+
+    if (func.profile_count != 0 and callee_counts.len != 0) {
+        const n = blocks.len;
+        const has_call = try scratch.alloc(bool, n);
+        @memset(has_call, false);
+        const has_profiled_call = try scratch.alloc(bool, n);
+        @memset(has_profiled_call, false);
+        const block_heat = try scratch.alloc(u6, n);
+        @memset(block_heat, 0);
+        const ops = func.insts.items(.op);
+        const auxs = func.insts.items(.aux);
+        for (rpo) |b| {
+            const blk = blocks[b];
+            var max_heat: u6 = 0;
+            var calls = false;
+            var profiled_call = false;
+            var unknown_call = false;
+            for (blk.inst_start..blk.inst_end) |idx| {
+                switch (ops[idx]) {
+                    .call => {
+                        calls = true;
+                        if (auxs[idx] < callee_counts.len) {
+                            profiled_call = true;
+                            const h = ssa.frequency.encodeHeat(callee_counts[auxs[idx]]);
+                            if (h > max_heat) max_heat = h;
+                        } else {
+                            unknown_call = true;
+                        }
+                    },
+                    .call_indirect => {
+                        calls = true;
+                        unknown_call = true;
+                    },
+                    else => {},
+                }
+            }
+            has_call[b] = calls;
+            has_profiled_call[b] = profiled_call and !unknown_call;
+            block_heat[b] = max_heat;
+        }
+        const cold_bool = try scratch.alloc(bool, n);
+        for (0..n) |b| cold_bool[b] = cold.get(b);
+        if (try ssa.frequency.markProfileColdArms(
+            scratch,
+            func,
+            rpo,
+            rpo_num,
+            depth,
+            loop_head,
+            has_call,
+            has_profiled_call,
+            block_heat,
+            cold_bool,
+            queue,
+        )) {
+            for (0..n) |b| {
+                if (cold_bool[b]) cold.set(b);
+            }
+            closeColdBlocks(func, rpo, queue, &cold);
         }
     }
     return cold;
@@ -245,7 +318,7 @@ const MergeCandidate = struct {
     head_src: u32,
     mode: MergeMode,
 
-    fn order(_: void, a: MergeCandidate, b: MergeCandidate) std.math.Order {
+    fn order(_: void, a: MergeCandidate, b: MergeCandidate) math.Order {
         if (a.gain != b.gain) return if (a.gain > b.gain) .lt else .gt;
         if (a.mode != b.mode) return if (a.mode == .concat) .lt else .gt;
         const a_fwd = a.head_dst < a.head_src;
@@ -263,6 +336,8 @@ const ExtTspChain = struct {
     offsets: ArrayListUnmanaged(u32) = .empty,
     total_size: u32 = 0,
     total_freq: u64 = 0,
+    max_depth: u32 = 0,
+    has_loop_header: bool = false,
     gen: u32 = 0,
     alive: bool = true,
 };
@@ -283,7 +358,6 @@ fn edgeScore(weight: u64, dist: i64) i64 {
 
 const BlockSummary = struct {
     size_bytes: u32,
-    has_call: bool,
     profile_heat: u64,
 };
 
@@ -292,7 +366,6 @@ fn summarizeBlock(func: *const Function, blk_id: BlockId, callee_counts: []const
     const ops = func.insts.items(.op);
     const auxs = func.insts.items(.aux);
     var inst_count: u32 = 0;
-    var has_call = false;
     var heat: u64 = 0;
     for (blk.inst_start..blk.inst_end) |i| {
         const op = ops[i];
@@ -300,19 +373,83 @@ fn summarizeBlock(func: *const Function, blk_id: BlockId, callee_counts: []const
             .block, .phi, .nop, .param => {},
             else => inst_count += 1,
         }
-        if (op == .call or op == .call_indirect) has_call = true;
         if (op == .call and auxs[i] < callee_counts.len) {
             heat = @max(heat, callee_counts[auxs[i]]);
         }
     }
     return .{
         .size_bytes = @max(@as(u32, 4), @min(@as(u32, 4096), inst_count * 4)),
-        .has_call = has_call,
         .profile_heat = heat,
     };
 }
 
+/// Follow at most two forwarding blocks containing only a `.block` header and an unconditional `.jump`.
+fn skipEmptyJump(func: *const Function, blk_id: BlockId) BlockId {
+    var cur = blk_id;
+    for (0..2) |_| {
+        const blk = func.blocks.items[cur];
+        if (blk.inst_end != blk.inst_start + 2) break;
+        const term = func.terminator(cur);
+        if (term.op != .jump or term.aux >= func.blocks.items.len or term.aux == cur) break;
+        cur = term.aux;
+    }
+    return cur;
+}
+
+fn isImmediateRet(func: *const Function, blk_id: BlockId) bool {
+    const target = skipEmptyJump(func, blk_id);
+    const blk = func.blocks.items[target];
+    return blk.inst_end > blk.inst_start and func.terminator(target).op == .ret;
+}
+
+/// True when `target` is a high-fan-in merge/bailout block (`preds >= 3`, e.g. a shared error
+/// handler in a `?` or guard cascade) while `sibling` is a unique continuation that does not
+/// jump straight to `target`.
+fn isSharedBailout(func: *const Function, target: BlockId, sibling: BlockId) bool {
+    const resolved_target = skipEmptyJump(func, target);
+    const resolved_sibling = skipEmptyJump(func, sibling);
+    if (resolved_target == resolved_sibling) return false;
+    if (func.predsOf(resolved_sibling).len != 1 or func.predsOf(resolved_target).len < 3) return false;
+    const sib_blk = func.blocks.items[resolved_sibling];
+    if (sib_blk.inst_end <= sib_blk.inst_start) return false;
+    const sib_term = func.terminator(resolved_sibling);
+    if (sib_term.op == .jump and skipEmptyJump(func, sib_term.aux) == resolved_target) return false;
+    if (sib_term.op == .unwind and sib_term.aux < func.blocks.items.len) {
+        const after_blk = func.blocks.items[sib_term.aux];
+        if (after_blk.inst_end > after_blk.inst_start) {
+            const after = func.terminator(sib_term.aux);
+            if (after.op == .jump and skipEmptyJump(func, after.aux) == resolved_target) return false;
+        }
+    }
+    return true;
+}
+
+/// Equality against a non-zero sentinel or another runtime value is usually false;
+/// zero comparisons frequently test booleans or discriminants (such as `Ok == 0`) and stay neutral.
+/// Returns the share (out of 1024) for `first_blk`, or `null` when neutral.
+fn eqBranchShare(func: *const Function, src_blk: BlockId, first_blk: BlockId, second_blk: BlockId) ?u64 {
+    const blk = func.blocks.items[src_blk];
+    if (blk.inst_end <= blk.inst_start) return null;
+    const term = func.terminator(src_blk);
+    if (term.op != .branch or term.lhs >= func.insts.len) return null;
+    const cmp = func.insts.get(term.lhs);
+    const true_is_eq = switch (cmp.op) {
+        .cmp_eq => true,
+        .cmp_ne => false,
+        else => return null,
+    };
+    const ops = func.insts.items(.op);
+    const lhs_zero = cmp.lhs < ops.len and ops[cmp.lhs] == .const_u64 and func.insts.get(cmp.lhs).constVal() == 0;
+    const rhs_zero = cmp.rhs < ops.len and ops[cmp.rhs] == .const_u64 and func.insts.get(cmp.rhs).constVal() == 0;
+    if (lhs_zero or rhs_zero) return null;
+    const eq_blk = if (true_is_eq) term.rhs else term.aux;
+    if (first_blk == eq_blk) return 341;
+    if (second_blk == eq_blk) return 683;
+    return null;
+}
+
 fn branchShare(
+    func: *const Function,
     src_blk: BlockId,
     t_blk: BlockId,
     f_blk: BlockId,
@@ -320,7 +457,6 @@ fn branchShare(
     t_h: u32,
     f_h: u32,
     loop_depth: []const u32,
-    has_call: []const bool,
     profile_heat: []const u64,
     any_profile: bool,
 ) u64 {
@@ -344,9 +480,13 @@ fn branchShare(
     const t_back = t_h <= src_h;
     const f_back = f_h <= src_h;
     if (t_back != f_back) return if (t_back) 819 else 205;
-    const t_calls = has_call[t_h];
-    const f_calls = has_call[f_h];
-    if (t_calls != f_calls) return if (t_calls) 256 else 768;
+    const t_ret = isImmediateRet(func, t_blk);
+    const f_ret = isImmediateRet(func, f_blk);
+    if (t_ret != f_ret) return if (t_ret) 256 else 768;
+    if (eqBranchShare(func, src_blk, t_blk, f_blk)) |share| return share;
+    const t_bail = isSharedBailout(func, t_blk, f_blk);
+    const f_bail = isSharedBailout(func, f_blk, t_blk);
+    if (t_bail != f_bail) return if (t_bail) 128 else 896;
     return 512;
 }
 
@@ -354,6 +494,10 @@ const ExtTspGraph = struct {
     hot_count: usize,
     sizes: []const u32,
     freqs: []const u64,
+    self_back_weight: []const u64,
+    loop_depth: []const u32,
+    loop_head: []const u32,
+    loop_parent: []const u32,
     edges: []const HotEdge,
     out_start: []const u32,
     out_idx: []const u32,
@@ -367,6 +511,8 @@ fn buildExtTspGraph(
     hot_rpo: []const BlockId,
     block_to_hot: []const u32,
     loop_depth: []const u32,
+    loop_head: []const u32,
+    loop_parent: []const u32,
     callee_counts: []const u64,
 ) Allocator.Error!?ExtTspGraph {
     const hot_count = hot_rpo.len;
@@ -376,17 +522,25 @@ fn buildExtTspGraph(
 
     const any_profile = callee_counts.len != 0;
     const sizes = try scratch.alloc(u32, hot_count);
-    const has_call = try scratch.alloc(bool, hot_count);
     const profile_heat = try scratch.alloc(u64, hot_count);
+    const hot_depth = try scratch.alloc(u32, hot_count);
+    const hot_loop_head = try scratch.alloc(u32, hot_count);
+    const hot_loop_parent = try scratch.alloc(u32, hot_count);
     for (hot_rpo, 0..) |b, h_idx| {
         const summary = summarizeBlock(func, b, callee_counts);
         sizes[h_idx] = summary.size_bytes;
-        has_call[h_idx] = summary.has_call;
         profile_heat[h_idx] = summary.profile_heat;
+        hot_depth[h_idx] = loop_depth[b];
+        const lh = loop_head[b];
+        hot_loop_head[h_idx] = if (lh != NONE) block_to_hot[lh] else NONE;
+        const lp = loop_parent[b];
+        hot_loop_parent[h_idx] = if (lp != NONE) block_to_hot[lp] else NONE;
     }
 
     const freqs = try scratch.alloc(u64, hot_count);
+    const self_back_weight = try scratch.alloc(u64, hot_count);
     const into = try scratch.alloc(u64, hot_count);
+    @memset(self_back_weight, 0);
     @memset(into, 0);
     into[0] = base_block_freq;
 
@@ -417,7 +571,7 @@ fn buildExtTspGraph(
         const f_h: u32 = if (e[1] < block_to_hot.len) block_to_hot[e[1]] else NONE;
         if (t_h == NONE and f_h == NONE) continue;
         if (t_h != NONE and f_h != NONE and t_h != f_h) {
-            const share = branchShare(b, e[0], e[1], h, t_h, f_h, loop_depth, has_call, profile_heat, any_profile);
+            const share = branchShare(func, b, e[0], e[1], h, t_h, f_h, loop_depth, profile_heat, any_profile);
             const wt = @max(@as(u64, 1), (here * share) >> 10);
             const wf = @max(@as(u64, 1), here -| wt);
             if (t_h > h) into[t_h] = @min(max_block_freq, into[t_h] +| wt);
@@ -425,10 +579,14 @@ fn buildExtTspGraph(
             if (t_h != h) {
                 if (edges.items.len >= max_ext_tsp_edges) return null;
                 try edges.append(scratch, .{ .from = h, .to = t_h, .weight = wt });
+            } else {
+                self_back_weight[h_idx] +|= wt;
             }
             if (f_h != h) {
                 if (edges.items.len >= max_ext_tsp_edges) return null;
                 try edges.append(scratch, .{ .from = h, .to = f_h, .weight = wf });
+            } else {
+                self_back_weight[h_idx] +|= wf;
             }
         } else {
             const dst = if (t_h != NONE) t_h else f_h;
@@ -472,12 +630,109 @@ fn buildExtTspGraph(
         .hot_count = hot_count,
         .sizes = sizes,
         .freqs = freqs,
+        .self_back_weight = self_back_weight,
+        .loop_depth = hot_depth,
+        .loop_head = hot_loop_head,
+        .loop_parent = hot_loop_parent,
         .edges = edges.items,
         .out_start = out_start,
         .out_idx = out_idx,
         .in_start = in_start,
         .in_idx = in_idx,
     };
+}
+
+fn inLoop(g: *const ExtTspGraph, h: u32, header_h: u32) bool {
+    assert(header_h != NONE);
+    var cur = g.loop_head[h];
+    var steps: usize = 0;
+    while (cur != NONE and steps < g.hot_count) : (steps += 1) {
+        if (cur == header_h) return true;
+        cur = g.loop_parent[cur];
+    }
+    return false;
+}
+
+fn commonLoop(g: *const ExtTspGraph, a: u32, b: u32) u32 {
+    var ca = g.loop_head[a];
+    var cb = g.loop_head[b];
+    var steps: usize = 0;
+    while (ca != NONE and cb != NONE and steps < g.hot_count) : (steps += 1) {
+        if (ca == cb) return ca;
+        if (g.loop_depth[ca] > g.loop_depth[cb]) {
+            ca = g.loop_parent[ca];
+        } else if (g.loop_depth[cb] > g.loop_depth[ca]) {
+            cb = g.loop_parent[cb];
+        } else {
+            ca = g.loop_parent[ca];
+            cb = g.loop_parent[cb];
+        }
+    }
+    return NONE;
+}
+
+/// If `tail_h` branches to two targets where one is already in `cx` (including a self-loop)
+/// and the other is `head_h`, placing `head_h` immediately after `tail_h` lets codegen invert
+/// the branch so `tail_h` falls through to `head_h` and drops the unconditional `jmp` to the
+/// already-placed arm.
+fn branchInversionWeight(
+    g: *const ExtTspGraph,
+    tail_h: u32,
+    head_h: u32,
+    cx: u32,
+    block_chain: []const u32,
+) u64 {
+    const out_edges = g.out_idx[g.out_start[tail_h]..g.out_start[tail_h + 1]];
+    if (g.self_back_weight[tail_h] != 0) {
+        if (out_edges.len == 1 and g.edges[out_edges[0]].to == head_h) {
+            return g.self_back_weight[tail_h];
+        }
+        return 0;
+    }
+    if (out_edges.len != 2) return 0;
+    const e0 = g.edges[out_edges[0]];
+    const e1 = g.edges[out_edges[1]];
+    if (e0.to == head_h and block_chain[e1.to] == cx) return e1.weight;
+    if (e1.to == head_h and block_chain[e0.to] == cx) return e0.weight;
+    return 0;
+}
+
+fn hasDirectEdge(g: *const ExtTspGraph, from_h: u32, to_h: u32) bool {
+    for (g.out_idx[g.out_start[from_h]..g.out_start[from_h + 1]]) |ei| {
+        if (g.edges[ei].to == to_h) return true;
+    }
+    return false;
+}
+
+fn blocksPrecedeHeaderInChain(
+    g: *const ExtTspGraph,
+    before: []const u32,
+    block_chain: []const u32,
+    after_cid: u32,
+) bool {
+    for (before) |u| {
+        var cur = g.loop_head[u];
+        var steps: usize = 0;
+        while (cur != NONE and steps < g.hot_count) : (steps += 1) {
+            if (block_chain[cur] == after_cid) return true;
+            cur = g.loop_parent[cur];
+        }
+    }
+    return false;
+}
+
+fn splitBreaksLoopContiguity(
+    g: *const ExtTspGraph,
+    x: *const ExtTspChain,
+    y: *const ExtTspChain,
+    split_idx: usize,
+) bool {
+    const enclosing = commonLoop(g, x.blocks.items[split_idx - 1], x.blocks.items[split_idx]);
+    if (enclosing == NONE) return false;
+    for (y.blocks.items) |v| {
+        if (!inLoop(g, v, enclosing)) return true;
+    }
+    return false;
 }
 
 fn evalConcatGain(
@@ -528,6 +783,14 @@ fn evalConcatGain(
             }
         }
     }
+    const inv_w = branchInversionWeight(
+        g,
+        x.blocks.items[x.blocks.items.len - 1],
+        y.blocks.items[0],
+        cx,
+        block_chain,
+    );
+    if (inv_w != 0) gain += edgeScore(inv_w, 0);
     return gain;
 }
 
@@ -583,6 +846,14 @@ fn evalSplitInsertGain(
             delta += edgeScore(e.weight, new_dist) - edgeScore(e.weight, old_dist);
         }
     }
+    const lost_inv_w = branchInversionWeight(
+        g,
+        x.blocks.items[split_idx - 1],
+        x.blocks.items[split_idx],
+        cx,
+        block_chain,
+    );
+    if (lost_inv_w != 0) delta -= edgeScore(lost_inv_w, 0);
     return delta;
 }
 
@@ -596,8 +867,16 @@ fn evalBestMerge(
 ) ?MergeCandidate {
     const x = &chains[cx];
     const y = &chains[cy];
+    // Never rotate a loop block ahead of its loop header unless the merge creates a direct
+    // tail-to-head fallthrough edge; non-fallthrough rotations eliminate zero jumps and can
+    // lift inner-loop exits above their loops.
+    const x_tail = x.blocks.items[x.blocks.items.len - 1];
+    const y_head = y.blocks.items[0];
+    const concat_blocked = y.has_loop_header and x.max_depth != 0 and
+        !hasDirectEdge(g, x_tail, y_head) and
+        blocksPrecedeHeaderInChain(g, x.blocks.items, block_chain, cy);
     var best: MergeCandidate = .{
-        .gain = evalConcatGain(g, chains, block_chain, block_pos, cx, cy),
+        .gain = if (concat_blocked) 0 else evalConcatGain(g, chains, block_chain, block_pos, cx, cy),
         .dst = cx,
         .src = cy,
         .split_idx = 0,
@@ -635,6 +914,7 @@ fn evalBestMerge(
         }
         mem.sort(u32, splits[0..split_len], {}, std.sort.asc(u32));
         for (splits[0..split_len]) |split_idx| {
+            if (splitBreaksLoopContiguity(g, x, y, split_idx)) continue;
             const cand: MergeCandidate = .{
                 .gain = evalSplitInsertGain(g, chains, block_chain, block_pos, cx, cy, split_idx),
                 .dst = cx,
@@ -698,6 +978,8 @@ fn applyChainMerge(
         },
     }
     dst.total_freq = @min(max_block_freq * 64, dst.total_freq +| src.total_freq);
+    dst.max_depth = @max(dst.max_depth, src.max_depth);
+    dst.has_loop_header = dst.has_loop_header or src.has_loop_header;
     dst.gen += 1;
     src.alive = false;
     recomputeChainOffsets(g, dst, block_chain, block_pos, cand.dst);
@@ -773,22 +1055,43 @@ fn emitExtTspChains(
     var last_chain = entry_chain;
 
     while (remaining.items.len != 0) {
+        const last_blocks = chains[last_chain].blocks.items;
+        const last_tail = last_blocks[last_blocks.len - 1];
+        const tail_loop = g.loop_head[last_tail];
         var best_idx: usize = 0;
+        var best_ft_w: u64 = 0;
+        var best_in_loop = false;
         var best_edge_w: u64 = 0;
         for (remaining.items, 0..) |cid, idx| {
+            const cand_head = chains[cid].blocks.items[0];
+            var ft_w: u64 = branchInversionWeight(g, last_tail, cand_head, last_chain, block_chain);
+            for (g.out_idx[g.out_start[last_tail]..g.out_start[last_tail + 1]]) |ei| {
+                const e = g.edges[ei];
+                if (e.to == cand_head) ft_w +|= e.weight;
+            }
+            const stays_in_loop = tail_loop != NONE and inLoop(g, cand_head, tail_loop);
             var edge_w: u64 = 0;
-            for (chains[last_chain].blocks.items) |u| {
+            for (last_blocks) |u| {
                 for (g.out_idx[g.out_start[u]..g.out_start[u + 1]]) |ei| {
                     const e = g.edges[ei];
                     if (block_chain[e.to] == cid) edge_w +|= e.weight;
                 }
             }
             if (idx == 0) {
+                best_ft_w = ft_w;
+                best_in_loop = stays_in_loop;
                 best_edge_w = edge_w;
                 continue;
             }
             const cur_best = remaining.items[best_idx];
-            const better = if (edge_w != best_edge_w)
+            // Prefer a direct tail-to-head fallthrough edge first so a loop latch stays adjacent
+            // to its exit; otherwise finish remaining blocks of the current loop before emitting
+            // outside-loop epilogues.
+            const better = if (ft_w != best_ft_w)
+                ft_w > best_ft_w
+            else if (stays_in_loop != best_in_loop)
+                stays_in_loop
+            else if (edge_w != best_edge_w)
                 edge_w > best_edge_w
             else blk: {
                 const a = &chains[cid];
@@ -799,6 +1102,8 @@ fn emitExtTspChains(
             };
             if (better) {
                 best_idx = idx;
+                best_ft_w = ft_w;
+                best_in_loop = stays_in_loop;
                 best_edge_w = edge_w;
             }
         }
@@ -819,14 +1124,24 @@ fn orderHotExtTsp(
     hot_rpo: []const BlockId,
     block_to_hot: []const u32,
     loop_depth: []const u32,
+    loop_head: []const u32,
+    loop_parent: []const u32,
     callee_counts: []const u64,
     out_order: []BlockId,
 ) Allocator.Error!bool {
     const hot_count = hot_rpo.len;
     assert(out_order.len == hot_count);
     if (hot_count <= 2) return false;
-    const g = (try buildExtTspGraph(scratch, func, hot_rpo, block_to_hot, loop_depth, callee_counts)) orelse
-        return false;
+    const g = (try buildExtTspGraph(
+        scratch,
+        func,
+        hot_rpo,
+        block_to_hot,
+        loop_depth,
+        loop_head,
+        loop_parent,
+        callee_counts,
+    )) orelse return false;
     if (g.edges.len == 0) return false;
 
     const chains = try scratch.alloc(ExtTspChain, hot_count);
@@ -834,7 +1149,12 @@ fn orderHotExtTsp(
     const block_pos = try scratch.alloc(u32, hot_count);
     for (chains, 0..) |*c, i| {
         const id: u32 = @intCast(i);
-        c.* = .{ .total_size = g.sizes[i], .total_freq = g.freqs[i] };
+        c.* = .{
+            .total_size = g.sizes[i],
+            .total_freq = g.freqs[i],
+            .max_depth = g.loop_depth[i],
+            .has_loop_header = g.loop_head[i] == id,
+        };
         try c.blocks.append(scratch, id);
         try c.offsets.append(scratch, 0);
         block_chain[i] = id;
@@ -888,16 +1208,22 @@ fn computeHotColdBlockOrder(
         break :blk ids[0..len];
     };
     const loop_depth = try scratch.alloc(u32, n);
-    try ssa.loopDepths(scratch, func, order, loop_depth);
-    const cold = try coldBlocks(scratch, func, callees, rpo, order, sink_returns, loop_depth);
-    var has_loop = false;
-    for (loop_depth) |d| {
-        if (d > 0) {
-            has_loop = true;
-            break;
-        }
-    }
-    if (has_loop or cold.popCount() != 0) {
+    const loop_head = try scratch.alloc(u32, n);
+    const loop_parent = try scratch.alloc(u32, n);
+    const max_loop_depth = try ssa.loopForest(scratch, func, order, loop_depth, loop_head, loop_parent);
+    const cold = try coldBlocks(
+        scratch,
+        func,
+        callees,
+        callee_counts,
+        rpo,
+        nums,
+        order,
+        sink_returns,
+        loop_depth,
+        loop_head,
+    );
+    if (max_loop_depth != 0 or cold.popCount() != 0) {
         const loop_rpo = try scratch.alloc(BlockId, n);
         const loop_nums = try scratch.alloc(u32, n);
         const len = try computeLoopRpo(scratch, func, cold, loop_depth, loop_rpo, loop_nums);
@@ -924,6 +1250,8 @@ fn computeHotColdBlockOrder(
             hot_rpo[0..hot_count],
             block_to_hot,
             loop_depth,
+            loop_head,
+            loop_parent,
             callee_counts,
             order[0..hot_count],
         ))
@@ -1126,7 +1454,7 @@ pub fn compactAndDce(
                 const rhs = canonical[rhss[i]];
                 const divisor = if (rhs < orig_n) func.insts.get(rhs) else added[rhs - orig_n].inst;
                 if (divisor.op != .const_u64 or divisor.constVal() == 0) break :blk true;
-                if (op != .sdiv or divisor.constVal() != std.math.maxInt(u64)) break :blk false;
+                if (op != .sdiv or divisor.constVal() != math.maxInt(u64)) break :blk false;
                 const lhs = canonical[lhss[i]];
                 const dividend = if (lhs < orig_n) func.insts.get(lhs) else added[lhs - orig_n].inst;
                 break :blk dividend.op != .const_u64 or dividend.constVal() == 1 << 63;
@@ -1143,7 +1471,8 @@ pub fn compactAndDce(
         const id = worklist.pop().?;
         if (id >= orig_n) {
             const x = added[id - orig_n].inst;
-            if (x.op != .const_u64) for ([_]ValueId{ x.lhs, x.rhs }) |v| mark(live, &worklist, canonical, v);
+            var inputs = x.directOperands();
+            while (inputs.next()) |input| mark(live, &worklist, canonical, input.value);
             continue;
         }
         if (ops[id] == .load8 or
@@ -1702,4 +2031,348 @@ test "ext-tsp large-CFG cap falls back cleanly while preserving entry and cold t
     try t.expectEqual(ssa.Op.branch, f.terminator(0).op);
     try t.expectEqual(ssa.Op.trap, f.terminator(@intCast(n_hot)).op);
     try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
+}
+
+test "ext-tsp keeps result-style call chain contiguous and function epilogue outside loop" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "result_chain", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const c1 = try b.createBlock();
+    const e1 = try b.createBlock();
+    const c2 = try b.createBlock();
+    const e2 = try b.createBlock();
+    const c3 = try b.createBlock();
+    const e3 = try b.createBlock();
+    const c4 = try b.createBlock();
+    const e4 = try b.createBlock();
+    const ok_join = try b.createBlock();
+    const err_blk = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const zero = try b.constU64(0);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const acc = try b.readVar(1, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), c1, exit);
+
+    const calls = [_]BlockId{ c1, c2, c3, c4 };
+    const errs = [_]BlockId{ e1, e2, e3, e4 };
+    const nexts = [_]BlockId{ c2, c3, c4, ok_join };
+    var v = acc;
+    for (calls, errs, nexts) |cb, eb, nb| {
+        b.switchToBlock(cb);
+        v = try b.call(0, .u64, &.{ v, i });
+        try b.branch(try b.cmp(.cmp_eq, v, zero), nb, eb);
+        b.switchToBlock(eb);
+        try b.writeVar(2, eb, v);
+        try b.jump(err_blk);
+    }
+
+    b.switchToBlock(ok_join);
+    try b.writeVar(3, ok_join, try b.add(acc, v));
+    try b.jump(latch);
+
+    b.switchToBlock(err_blk);
+    try b.writeVar(3, err_blk, try b.add(acc, try b.readVar(2, err_blk)));
+    try b.jump(latch);
+
+    b.switchToBlock(latch);
+    try b.writeVar(0, latch, try b.add(i, try b.constU64(1)));
+    try b.writeVar(1, latch, try b.readVar(3, latch));
+    try b.jump(head);
+
+    b.switchToBlock(exit);
+    try b.ret(acc);
+
+    var f = try b.finish();
+    defer f.deinit(a);
+
+    _ = try orderHotColdBlocks(a, &f, &.{});
+    try ssa.validateFunc(a, &f, null);
+    // Find the loop header (reached from entry) and verify the entire 4-call Ok chain is contiguous.
+    const head_new = f.terminator(0).aux;
+    const c1_new = f.terminator(head_new).rhs;
+    const exit_new = f.terminator(head_new).aux;
+    const c2_new = f.terminator(c1_new).rhs;
+    const c3_new = f.terminator(c2_new).rhs;
+    const c4_new = f.terminator(c3_new).rhs;
+    try t.expectEqual(head_new + 1, c1_new);
+    try t.expectEqual(c1_new + 1, c2_new);
+    try t.expectEqual(c2_new + 1, c3_new);
+    try t.expectEqual(c3_new + 1, c4_new);
+    // The `ret` epilogue must never be placed inside the loop chain.
+    try t.expectEqual(ssa.Op.ret, f.terminator(exit_new).op);
+    try t.expect(exit_new > c4_new);
+    try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
+}
+
+test "ext-tsp keeps continuing arm fallthrough for sentinel equality and early return" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Case 1: Both arms return, `cmp_eq(x, u64::MAX)` predicts the non-sentinel arm as fallthrough.
+    {
+        var b = try ssa.SsaBuilder.init(a, "sentinel_ret", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const err_ret = try b.createBlock();
+        const ok_ret = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(try b.cmp(.cmp_eq, x, try b.constU64(math.maxInt(u64))), err_ret, ok_ret);
+        b.switchToBlock(err_ret);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(ok_ret);
+        try b.ret(try b.add(x, try b.constU64(7)));
+        var f = try b.finish();
+        defer f.deinit(a);
+
+        try t.expect(try orderHotColdBlocks(a, &f, &.{}));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
+        try t.expectEqual(@as(BlockId, 2), f.terminator(0).rhs);
+        try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
+    }
+    // Case 2: `cmp_eq(x, 0)` early return vs continuing multi-block computation.
+    {
+        var b = try ssa.SsaBuilder.init(a, "zero_early_ret", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const early_ret = try b.createBlock();
+        const step = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(try b.cmp(.cmp_eq, x, try b.constU64(0)), early_ret, step);
+        b.switchToBlock(early_ret);
+        try b.ret(try b.constU64(0));
+        b.switchToBlock(step);
+        const y = try b.add(x, try b.constU64(3));
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.ret(y);
+        var f = try b.finish();
+        defer f.deinit(a);
+
+        try t.expect(try orderHotColdBlocks(a, &f, &.{}));
+        try ssa.validateFunc(a, &f, null);
+        // Continuing path `entry -> step -> done` is laid out first; `early_ret` moves to block 3.
+        try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
+        try t.expectEqual(@as(BlockId, 2), f.terminator(1).aux);
+        try t.expectEqual(@as(BlockId, 3), f.terminator(0).rhs);
+        try t.expectEqual(ssa.Op.ret, f.terminator(3).op);
+        try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
+    }
+}
+
+test "ext-tsp keeps self-loop latch adjacent to its exit for branch inversion" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "self_loop_exit", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const outer = try b.createBlock();
+    const detour = try b.createBlock();
+    const inner = try b.createBlock();
+    const inner_exit = try b.createBlock();
+    const done = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const m = try b.param(1);
+    const zero = try b.constU64(0);
+    try b.writeVar(0, entry, zero);
+    try b.jump(outer);
+
+    b.switchToBlock(outer);
+    const k = try b.readVar(0, outer);
+    try b.writeVar(1, outer, zero);
+    try b.branch(try b.cmp(.cmp_eq, k, try b.constU64(1)), detour, inner);
+
+    b.switchToBlock(detour);
+    _ = try b.call(0, .u64, &.{k});
+    try b.writeVar(1, detour, zero);
+    try b.jump(inner);
+
+    b.switchToBlock(inner);
+    const j = try b.readVar(1, inner);
+    const j_next = try b.add(j, try b.constU64(1));
+    try b.writeVar(1, inner, j_next);
+    try b.branch(try b.cmp(.cmp_ult, j_next, m), inner, inner_exit);
+
+    b.switchToBlock(inner_exit);
+    const k_next = try b.add(k, try b.constU64(1));
+    try b.writeVar(0, inner_exit, k_next);
+    try b.branch(try b.cmp(.cmp_ult, k_next, n), outer, done);
+
+    b.switchToBlock(done);
+    try b.ret(k_next);
+
+    var f = try b.finish();
+    defer f.deinit(a);
+
+    _ = try orderHotColdBlocks(a, &f, &.{});
+    try ssa.validateFunc(a, &f, null);
+    // Find the inner self-loop block (`term.rhs == self`) and verify its exit immediately follows it.
+    var self_loop: ?BlockId = null;
+    for (0..f.blocks.items.len) |idx| {
+        const bid: BlockId = @intCast(idx);
+        const term = f.terminator(bid);
+        if (term.op == .branch and term.rhs == bid) {
+            self_loop = bid;
+            break;
+        }
+    }
+    try t.expect(self_loop != null);
+    const inner_new = self_loop.?;
+    try t.expectEqual(inner_new + 1, f.terminator(inner_new).aux);
+    try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
+}
+
+test "ext-tsp PGO counts override early-return and sentinel equality heuristics" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "pgo_early_ret", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const hot_ret = try b.createBlock();
+    const cold_cont = try b.createBlock();
+    const cold_done = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.branch(try b.cmp(.cmp_eq, x, try b.constU64(math.maxInt(u64))), hot_ret, cold_cont);
+    b.switchToBlock(hot_ret);
+    try b.ret(try b.call(0, .u64, &.{x}));
+    b.switchToBlock(cold_cont);
+    const y = try b.call(1, .u64, &.{x});
+    try b.jump(cold_done);
+    b.switchToBlock(cold_done);
+    try b.ret(y);
+
+    var f = try b.finish();
+    defer f.deinit(a);
+
+    // Without PGO, static heuristics place `cold_cont` at block 1; with PGO, `hot_ret` wins.
+    const counts = [_]u64{ 5000, 5 };
+    _ = try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts);
+    try ssa.validateFunc(a, &f, null);
+    try t.expectEqual(@as(BlockId, 1), f.terminator(0).rhs);
+    try t.expectEqual(ssa.Op.ret, f.terminator(1).op);
+    try t.expect(!try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts));
+}
+
+test "ext-tsp keeps cold and unwind calls in cold tail while normal calls stay hot" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "cold_vs_normal_call", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const cold_arm = try b.createBlock();
+    const normal_arm = try b.createBlock();
+    const join = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.branch(x, cold_arm, normal_arm);
+    b.switchToBlock(cold_arm);
+    try b.writeVar(0, cold_arm, try b.call(0, .u64, &.{x}));
+    try b.jump(join);
+    b.switchToBlock(normal_arm);
+    try b.writeVar(0, normal_arm, try b.call(1, .u64, &.{x}));
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+
+    var f = try b.finish();
+    defer f.deinit(a);
+
+    const facts = [_]ssa.Attributes{ .{ .cold = true }, .{} };
+    try t.expect(try orderHotColdBlocks(a, &f, &facts));
+    try ssa.validateFunc(a, &f, null);
+    // Normal call arm stays hot at block 1 -> join at block 2; cold call moves to tail (block 3).
+    try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
+    try t.expectEqual(@as(BlockId, 2), f.terminator(1).aux);
+    try t.expectEqual(ssa.Op.ret, f.terminator(2).op);
+    try t.expect(f.isColdBlock(3, &facts));
+    try t.expect(!try orderHotColdBlocks(a, &f, &facts));
+}
+
+test "ext-tsp sinks 0-sample callee arm to cold tail in sampled callers without moving unconditional setup" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. Hot caller branching between hot computation and a 0-sample callee arm sinks the 0-sample arm last.
+    {
+        var b = try ssa.SsaBuilder.init(a, "pgo_zero_tail", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const zero_arm = try b.createBlock();
+        const hot_arm = try b.createBlock();
+        const join = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(x, zero_arm, hot_arm);
+        b.switchToBlock(zero_arm);
+        try b.writeVar(0, zero_arm, try b.call(0, .u64, &.{x}));
+        try b.jump(join);
+        b.switchToBlock(hot_arm);
+        try b.writeVar(0, hot_arm, try b.add(x, try b.constU64(7)));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.profile_count = 2000;
+        const counts = [_]u64{0};
+        _ = try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts);
+        try ssa.validateFunc(a, &f, null);
+        // Hot arm at block 1 -> join at block 2; 0-sample arm sunk to block 3.
+        try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
+        try t.expectEqual(@as(BlockId, 2), f.terminator(1).aux);
+        try t.expectEqual(ssa.Op.ret, f.terminator(2).op);
+        try t.expectEqual(ssa.Op.call, f.insts.get(f.bodyOf(3)).op);
+        try t.expect(!try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts));
+    }
+
+    // 2. Unconditional 0-sample setup before a hot loop stays ahead of the loop.
+    {
+        var b = try ssa.SsaBuilder.init(a, "pgo_setup_loop", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const setup = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.jump(setup);
+        b.switchToBlock(setup);
+        const y = try b.call(0, .u64, &.{x});
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        try b.branch(y, loop, exit);
+        b.switchToBlock(exit);
+        try b.ret(y);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.profile_count = 2000;
+        const counts = [_]u64{0};
+        _ = try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
+        try t.expectEqual(ssa.Op.call, f.insts.get(f.bodyOf(1)).op);
+    }
 }

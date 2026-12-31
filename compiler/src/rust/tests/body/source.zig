@@ -262,6 +262,7 @@ test "rust.body source to erased columns and rustc UI codes" {
             "fn f(){let a=1u8.none();a.b;a.c();a+1;a[0];*a;a();-a;g(a,true);let b:u8=true;b+1;let c=a;c.d;match a{1=>c.e,_=>()}}fn g(_:u8,_:bool){}",
             &.{ .no_method, .mismatched_types },
         },
+        .{ "fn f(){let _=&raw const (1u8,2u8).5;let _=&raw const 1u8.none();}", &.{ .no_field, .no_method } },
         .{ "fn f(){let a=1u8.none();let g=|x|{x};g(a);for_(a);if a{}}fn for_<T>(_:T){}", &.{.no_method} },
         .{
             "fn f(){let a=1u8.none();a.b(1u8.c());a(1u8.d());a+1u8.e();a[1u8.g()];(a as u8).h();}",

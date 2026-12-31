@@ -745,7 +745,7 @@ fn withProgram(a: A, io: Io, packages: S) ![]const S {
 /// Packages with a program that cannot be built yet, and why. A name goes as soon as its programs are built on the Mac.
 const waiting = [_][2]S{
     .{ "bfind", "a pointer inside the formatting of a panic counts as state" },
-    .{ "bgit", "slices made inside derived formatting count as state" },
+    .{ "bgit", "casts of pointers inside iterators count as state" },
     .{ "gpu", "casts of pointers inside iterators count as state" },
     .{ "shell", "core sorts, and own ends vectors of triples, without using up what has to be" },
     .{ "site-gen", "casts and slices count as state, and the end of a capability as alloc, in limited functions" },

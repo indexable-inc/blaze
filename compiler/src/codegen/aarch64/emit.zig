@@ -343,7 +343,23 @@ pub fn emitMemchr(allocator: Allocator, code: *ArrayListUnmanaged(u32)) !void {
     code.items[miss] = enc.b(@intCast(code.items.len - miss));
 }
 
-pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, rev, rev32, abs };
+pub const Scalar = union(enum) {
+    ordinary,
+    dead,
+    cnt,
+    ctz,
+    clz,
+    cnt32,
+    ctz32,
+    clz32,
+    rbit,
+    rbit32,
+    rev,
+    rev32,
+    rev16,
+    rev16_mask,
+    abs,
+};
 
 pub fn emitScalar(
     a: Allocator,
@@ -380,6 +396,10 @@ pub fn emitScalar(
         },
         else => {},
     };
+    if (kind == .rev16_mask) {
+        try code.appendSlice(a, &.{ enc.rev16W(rd, rn), enc.andHalfW(rd, rd) });
+        return emitStoreToLoc(a, code, dst, rd);
+    }
     try code.append(a, switch (kind) {
         .cnt => enc.cnt(rd, rn),
         .ctz => enc.ctz(rd, rn),
@@ -391,8 +411,9 @@ pub fn emitScalar(
         .rbit32 => enc.rbitW(rd, rn),
         .rev => enc.rev(rd, rn),
         .rev32 => enc.revW(rd, rn),
+        .rev16 => enc.rev16W(rd, rn),
         .abs => enc.abs(rd, rn),
-        .ordinary, .dead => unreachable,
+        .rev16_mask, .ordinary, .dead => unreachable,
     });
     try emitStoreToLoc(a, code, dst, rd);
 }

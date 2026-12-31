@@ -286,8 +286,7 @@ const Walk = struct {
                             {
                                 continue;
                             }
-                            const segments = t.list(t.as(.path, x.path).segments);
-                            const args = t.as(.segment, segments[segments.len - 1]).args;
+                            const args = t.lastArgs(x.path);
                             if (args == .none or t.tag(args) != .angle_args) return w.unknown(receiver_type);
                             const list = t.list(t.as(.angle_args, args).args);
                             if (list.len != 1) return w.unknown(receiver_type);

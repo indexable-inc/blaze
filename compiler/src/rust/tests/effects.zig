@@ -1,11 +1,18 @@
 const std = @import("std");
 const rust = @import("../mod.zig");
+const effect = @import("../effect.zig");
+const Edition = @import("../ids.zig").Edition;
 const mono = rust.mono;
 const debug = std.debug;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const effects = @import("../mono/effects/mod.zig");
 const header = mono.fixture[0..mem.indexOf(u8, mono.fixture, "fn leaf").?];
+/// With closures, and a block of assembly.
+const closures = mono.closure_fixture[0..mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+    "#[lang=\"drop\"] trait Dispose { fn drop(&mut self); } #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} " ++
+    "#[rustc_builtin_macro] macro_rules! asm{()=>{}} unsafe extern \"C\" { fn leaf()->u32; } ";
 const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 const leaf = "unsafe extern \"C\" { fn leaf()->i32; } fn bridge()->i32 { unsafe(ffi) {leaf()} } ";
 
@@ -78,7 +85,6 @@ test "rust.ext_effects instances and witnesses" {
 }
 
 test "rust.ext_effects all three-function graphs agree with transitive closure" {
-    const row = @import("../effect.zig");
     const graph = @import("../mono/effects/graph.zig");
     for (0..512) |pattern| {
         var arena = heap.ArenaAllocator.init(testing.allocator);
@@ -104,22 +110,22 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
                 }
             }
         }
-        const seeds = [_]row.Row{ row.bit(.io), row.bit(.alloc), row.bit(.panic) };
+        const seeds = [_]effect.Row{ effect.bit(.io), effect.bit(.alloc), effect.bit(.panic) };
         var local = seeds;
         const actual = try graph.settle(
-            @import("../effect.zig").Row,
+            effect.Row,
             arena.allocator(),
             &starts,
             edges[0..n],
             &local,
-            @import("../effect.zig").cycle,
+            effect.cycle,
         );
         for (0..3) |i| {
             var expected = seeds[i];
             for (0..3) |j| {
                 if (reach[i][j]) {
                     expected |= seeds[j];
-                    if (reach[j][j]) expected |= row.cycle;
+                    if (reach[j][j]) expected |= effect.cycle;
                 }
             }
             try testing.expectEqual(expected, actual[i]);
@@ -203,7 +209,6 @@ test "rust.ext_effects trust requires one nonempty reason" {
 }
 
 test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
-    const row = @import("../effect.zig");
     const graph = @import("../mono/effects/graph.zig");
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -211,29 +216,29 @@ test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
     // 0 calls both 1 and 2. 1 and 2 call each other and 3.
     const starts = [_]usize{ 0, 2, 4, 6, 6 };
     const edges = [_]u32{ 1, 2, 2, 3, 1, 3 };
-    const panic = row.bit(.panic);
-    const alloc = row.bit(.alloc);
-    var local = [_]row.Row{ 0, 0, 0, panic | alloc };
-    const rows = try graph.settleMasked(row.Row, a, &starts, &edges, &local, row.cycle, &.{ 0, panic, 0, 0 });
+    const panic = effect.bit(.panic);
+    const alloc = effect.bit(.alloc);
+    var local = [_]effect.Row{ 0, 0, 0, panic | alloc };
+    const rows = try graph.settleMasked(effect.Row, a, &starts, &edges, &local, effect.cycle, &.{ 0, panic, 0, 0 });
     try testing.expectEqualSlices(
-        row.Row,
-        &.{ panic | alloc | row.cycle, alloc | row.cycle, panic | alloc | row.cycle, panic | alloc },
+        effect.Row,
+        &.{ panic | alloc | effect.cycle, alloc | effect.cycle, panic | alloc | effect.cycle, panic | alloc },
         rows,
     );
     try testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, try graph.witness(a, &starts, &edges, &local, rows, 0, panic));
     // A panic that allocates and an allocation that panics are no cycle of the program, since both are trusted for the
     // rest.
-    var ends = [_]row.Row{ 0, panic, alloc };
+    var ends = [_]effect.Row{ 0, panic, alloc };
     const settled = try graph.settleMasked(
-        row.Row,
+        effect.Row,
         a,
         &.{ 0, 1, 2, 3 },
         &.{ 1, 2, 1 },
         &ends,
-        row.cycle,
+        effect.cycle,
         &.{ 0, ~panic, ~alloc },
     );
-    try testing.expectEqualSlices(row.Row, &.{ panic, panic, alloc }, settled);
+    try testing.expectEqualSlices(effect.Row, &.{ panic, panic, alloc }, settled);
 }
 
 test "rust.ext_effects pure pointers check targets and widen only to ordinary pointers" {
@@ -561,41 +566,157 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
     }
 }
 
-test "rust.ext_effects assembly that only asks the processor does no io, and any other may do all" {
-    const io = "Forbidden effect io in f -> <assembly> (limit at entry.rs:7)";
-    for ([_]struct { []const u8, ?[]const u8 }{
+const Assembled = struct {
+    head: []const u8,
+    value: []const u8 = "x",
+    call: []const u8,
+
+    const plain: Assembled = .{ .head = "fn f()->u32", .call = "f()" };
+    /// The definition of a generic function has no code, so there the text is all that says what it does.
+    const generic: Assembled = .{
+        .head = "fn f<G:Fn()->u32>(g:G)->u32",
+        .value = "g() ^ x",
+        .call = "f(|| unsafe {leaf()})",
+    };
+    const with_number: Assembled = .{
+        .head = "fn f<G:Fn()->u32,const N:u32>(g:G)->u32",
+        .value = "g() ^ x",
+        .call = "f::<_,208>(|| unsafe {leaf()})",
+    };
+
+    /// Compiles this function with a `limit` and `text` as its block, and says whether the block broke it.
+    fn breaks(
+        f: Assembled,
+        a: mem.Allocator,
+        out: *mono.Product,
+        before: []const u8,
+        limit: []const u8,
+        text: []const u8,
+    ) !bool {
+        out.cfg = &.{.{ .key = "target_arch", .value = "x86_64" }};
+        errdefer debug.print("{s} {s} {s}\n", .{ f.head, text, out.fault orelse "" });
+        const source = try mem.concat(a, u8, &.{
+            closures, before, "#[blaze::limit(", limit, ")] ",         f.head, " { let x: u32; unsafe { ",
+            text,     " } ",  f.value,           " } ", entry ++ "{ ", f.call, " as i32 }",
+        });
+        rust.compile.single(a, source, null, out) catch |err| {
+            if (err != error.EffectViolation) return err;
+            const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", limit, " in f" });
+            try testing.expect(mem.startsWith(u8, out.fault.?, fault));
+            return true;
+        };
+        return false;
+    }
+};
+
+const Does = enum { moves, asks, declared, anything };
+
+/// Checks what a block of assembly counts as, alone and in a generic definition.
+fn does(before: []const u8, text: []const u8, want: Does) !void {
+    for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
+        for ([_]Assembled{ .plain, .generic }, 0..) |f, calls_leaf| {
+            for ([_][]const u8{ "io", "state" }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                var out: mono.Product = .{ .target = target, .audit_caps = true };
+                const broken = try f.breaks(arena.allocator(), &out, before, limit, text);
+                errdefer debug.print("{s} {s} {s}\n", .{ f.head, limit, text });
+                try testing.expectEqual(switch (want) {
+                    .asks => mem.eql(u8, limit, "state"),
+                    .moves, .declared => false,
+                    .anything => true,
+                }, broken);
+                if (broken) continue;
+                // Who asks what a program may reach hears of code that nobody checked. The closure calls such code too.
+                var unchecked = false;
+                for (out.capabilities) |x| unchecked = unchecked or x & effects.opaque_call != 0;
+                try testing.expectEqual(calls_leaf == 1 or want == .declared, unchecked);
+            }
+        }
+    }
+}
+
+test "rust.ext_effects assembly does what its bytes say, then what its author says, and else anything" {
+    // The last byte of `xgetbv`.
+    const last = "const LAST: u32 = 208; ";
+    for ([_]struct { []const u8, Does }{
         // As in `core::arch`: rbx is not for a text to name as an operand.
         .{
             "asm!(\"mov {0:r}, rbx\", \"cpuid\", \"xchg {0:r}, rbx\", out(reg) x, inout(\"eax\") 7u32 => _, inout(\"ecx\") 0u32 => _, out(\"edx\") _);",
-            null,
+            .asks,
         },
-        .{ "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", null },
-        .{ "asm!(\"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
-        .{ "asm!(\"cpuid\", \"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
-        .{ "asm!(\"rdtsc\", out(\"eax\") x, out(\"edx\") _);", io },
+        .{ "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", .asks },
+        .{ "asm!(\"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
+        .{ "asm!(\"cpuid\", \"syscall\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
+        .{ "asm!(\"rdtsc\", out(\"eax\") x, out(\"edx\") _);", .anything },
+        .{ "asm!(\"shl {0:e}, 3\", inout(reg) 39u32 => x, options(pure, nomem, nostack));", .moves },
+        .{ "asm!(\"mov {0:e}, {1:e}\", out(reg) x, in(reg) 39u32);", .moves },
         // The bytes decide, not the words of the text.
-        .{ "asm!(\".byte 0x0f, 0x01, 0xd0\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", null },
-        .{ "asm!(\".byte 0x0f, 0x05\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", io },
-    }) |case| {
-        var arena = heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .win64 }) |target| {
-            var out: mono.Product = .{ .target = target, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
-            errdefer debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
-            const source = try mem.concat(a, u8, &.{
-                header,
-                "#[rustc_builtin_macro] macro_rules! asm{()=>{}} #[blaze::limit(io)] fn f()->u32{ let x: u32; unsafe { ",
-                case[0],
-                " } x } ",
-                entry,
-                "{ f() as i32 }",
-            });
-            const result = rust.compile.single(a, source, null, &out);
-            if (case[1]) |expected| {
-                try testing.expectError(error.EffectViolation, result);
-                try testing.expectEqualStrings(expected, out.fault.?);
-            } else try result;
+        .{ "asm!(\".byte 0x0f, 0x01, 0xd0\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);", .asks },
+        .{ "asm!(\".byte 0x0f, 0x05\", inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);", .anything },
+        // Nor does the word of the author, where they answer.
+        .{
+            "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _, options(pure, nomem, nostack));",
+            .asks,
+        },
+        .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, nomem, nostack));", .declared },
+        .{
+            "asm!(\"2:\", \"dec {0:e}\", \"jnz 2b\", inout(reg) 39u32 => x, options(pure, nomem, nostack));",
+            .declared,
+        },
+        .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(nomem, nostack));", .anything },
+        .{ "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, readonly, nostack));", .anything },
+        // A number that names no parameter is known in the definition too.
+        .{ "asm!(\"add {0:e}, {1}\", inout(reg) 39u32 => x, const 4, options(pure, nomem, nostack));", .declared },
+        .{
+            "asm!(\"add {0:e}, {1}\", inout(reg) 39u32 => x, const LAST - 5, options(pure, nomem, nostack));",
+            .declared,
+        },
+        .{
+            "asm!(\".byte 0x0f, 0x01, {n}\", n = const LAST, out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _);",
+            .asks,
+        },
+        .{
+            "asm!(\".byte 0x0f, {n}\", n = const 5u32, inout(\"eax\") 39u32 => x, out(\"rcx\") _, out(\"r11\") _);",
+            .anything,
+        },
+        // One that may unwind does what its instructions say, but the author's word is not taken for it.
+        .{
+            "asm!(\"xgetbv\", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _, options(may_unwind));",
+            .asks,
+        },
+        .{ "asm!(\"shl {0:e}, 3\", inout(reg) 39u32 => x, options(may_unwind));", .moves },
+        .{
+            "asm!(\"add {0:e}, 1\", inout(reg) 39u32 => x, options(pure, nomem, may_unwind));",
+            .anything,
+        },
+    }) |case| try does(last, case[0], case[1]);
+}
+
+test "rust.ext_effects assembly that names a function or a static counts as anything" {
+    // An exported function is part of every program, and so is what it calls.
+    const outside = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} " ++
+        "global_asm!(\".globl outside\", \"outside:\", \"syscall\", \"ret\"); #[unsafe(no_mangle)] extern \"C\" fn named()->u32 { unsafe {leaf()}; 3 } ";
+    for ([_][]const u8{
+        "asm!(\"call {g}\", g = sym named, out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"call named\", out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"call outside\", out(\"eax\") x, options(pure, nomem));",
+        "asm!(\"lea {0:r}, [rip + named]\", \"call {0:r}\", out(reg) _, out(\"eax\") x, options(pure, nomem));",
+    }) |text| try does(outside, text, .anything);
+}
+
+test "rust.ext_effects assembly with a number that only the instance knows counts as anything in the definition" {
+    // `xgetbv`, and with another number `syscall`.
+    inline for (.{ "N", "{ N + 1 - 1 }" }) |number| {
+        inline for (.{ "", ", options(pure, nomem, nostack)" }) |options| {
+            for ([_][]const u8{ "io", "state" }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                var out: mono.Product = .{ .target = .sysv };
+                const text = "asm!(\".byte 0x0f, 0x01, {n}\", n = const " ++ number ++
+                    ", out(\"eax\") x, in(\"ecx\") 0u32, out(\"edx\") _" ++ options ++ ");";
+                try testing.expect(try Assembled.with_number.breaks(arena.allocator(), &out, "", limit, text));
+            }
         }
     }
 }
@@ -646,6 +767,59 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
             try testing.expect(mem.startsWith(u8, out.fault.?, expected));
             try testing.expect(mem.indexOf(u8, out.fault.?, "limit at ") != null);
         } else try result;
+    }
+}
+
+test "rust.ext_effects the limit of a file or a package leaves what a derive makes to its callers" {
+    const prefix = header ++
+        "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose { fn drop(&mut self); } " ++
+        "#[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] trait Clone { fn clone(&self)->Self; } " ++
+        "#[rustc_builtin_macro] macro Clone($i:item) {} unsafe extern \"C\" { fn leaf()->i32; } struct Deep(i32); " ++
+        // The name in front of `may` is a word, not a path that the crate can take.
+        "mod blaze { pub mod may {} } " ++
+        "impl Clone for Deep { #[blaze::may(alloc, block)] fn clone(&self)->Deep {Deep(unsafe {leaf()})} } ";
+    const by_hand = "impl Clone for S {fn clone(&self)->S {S(self.0.clone())}} ";
+    const calls = "#[blaze::may(alloc, block)] " ++ entry ++ "{S(Deep(1)).clone().0.0}";
+    const refused = "Forbidden effect alloc in clone -> clone -> leaf (limit at ";
+    const bits = effect.bit(.alloc) | effect.bit(.block);
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "#[derive(Clone)] struct S(Deep); " ++ calls, null },
+        // Nobody else gets the exception without a word: not who says that something derived an impl.
+        .{ "struct S(Deep); #[automatically_derived] " ++ by_hand ++ calls, refused },
+        .{
+            "macro_rules! made {($s:ident) => {#[automatically_derived] impl Clone for $s {fn clone(&self)->$s {$s(self.0.clone())}}}} struct S(Deep); made!(S); " ++ calls,
+            refused,
+        },
+        .{
+            "#[derive(Clone)] struct S(Deep); fn twice(s:&S)->S {s.clone().clone()} #[blaze::may(alloc, block)] " ++
+                entry ++
+                "{twice(&S(Deep(1))).0.0}",
+            "Forbidden effect alloc in twice -> clone -> clone -> leaf (limit at ",
+        },
+    }) |case| {
+        for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze }) |edition| {
+            for ([_]effect.PackageLimit{ .{}, .{ .bits = bits, .file = "package.bl", .line = 7 } }) |limit| {
+                var arena = heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const inner = if (limit.bits == 0) "#![blaze::limit(alloc, block)]\n" else "";
+                var src = try mem.concat(a, u8, &.{ inner, prefix, case[0] });
+                if (edition == .blaze) src = try mem.replaceOwned(u8, a, src, "unsafe {", "unsafe(ffi) {");
+                var out: mono.Product = .{ .limit = limit };
+                errdefer debug.print("{s} {d} {s}: {s}\n", .{
+                    @tagName(edition),
+                    limit.bits,
+                    case[0],
+                    out.fault orelse "",
+                });
+                const result = rust.compile.singleEdition(a, src, null, &out, edition);
+                if (case[1]) |expected| {
+                    try testing.expectError(error.EffectViolation, result);
+                    try testing.expect(mem.startsWith(u8, out.fault.?, expected));
+                    if (limit.bits != 0) try testing.expect(mem.endsWith(u8, out.fault.?, "package.bl:7)"));
+                } else try result;
+            }
+        }
     }
 }
 
@@ -700,7 +874,6 @@ test "rust.ext_effects a generic function answers for its walk and not for what 
 
 test "rust.ext_effects changing a leaf invalidates its recursive callers only" {
     const graph = @import("../mono/effects/graph.zig");
-    const effect = @import("../effect.zig");
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
