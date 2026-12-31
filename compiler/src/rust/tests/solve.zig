@@ -2439,6 +2439,25 @@ test "rust.body a type capture starts with an unreserved name or a lifetime" {
     try t.end();
 }
 
+test "rust.body a forwarded path but not metadata can extend a type bound" {
+    var t: Table = .{ .before =
+        \\#[lang="sized"] trait Sized {}
+        \\macro_rules! choose {
+        \\    ($t:ty = $e:expr) => { 1 };
+        \\    ($($x:tt)*) => { 2 };
+        \\}
+        \\macro_rules! forward {
+        \\    ($m:meta) => { choose!(Send + $m += 1) };
+        \\}
+        \\macro_rules! path {
+        \\    ($m:path) => { choose!(Send + $m += 1) };
+        \\}
+    };
+    t.row("const META: [(); 2] = [(); forward!(x)];", null);
+    t.row("const PATH: [(); 1] = [(); path!(x)];", null);
+    try t.end();
+}
+
 test "rust.body a forwarded statement cannot start a type capture" {
     var t: Table = .{ .before =
         \\#[lang="sized"] trait Sized {}

@@ -279,6 +279,7 @@ fn outlives(p: *P) E!t.List {
 }
 
 fn beginsBound(p: *const P) bool {
+    if (p.tokens.origin != .file and p.tokens.origin.at(p.pos).wrap == .forward) return false;
     return switch (p.tag()) {
         .lt,
         .shl,

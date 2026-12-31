@@ -590,20 +590,20 @@ pub const Crate = struct {
         const tag = v.tokens.tags[at.token];
         var offset = starts.at(at.token);
         var len = v.word(at.token).len;
-        var split = part.len != 0 and @backingInt(tag) == part.whole;
+        var last = tag;
         if (part.last != 0) {
             if (part.last >= starts.len() or part.last <= at.token) return error.InvalidOffset;
-            const last = v.tokens.tags[part.last];
+            last = v.tokens.tags[part.last];
             const last_len = v.word(part.last).len;
             if (tt.punctuation(tag) and part.skip < len) offset += part.skip;
             const cut = if (tt.punctuation(last) and part.cut < last_len) part.cut else 0;
             const end = starts.at(part.last) + last_len - cut;
             if (end <= offset) return error.InvalidOffset;
             len = end - offset;
-            split = part.len != 0 and tt.punctuation(tag) and tt.punctuation(last) and
-                len == tt.spelling(@fromBackingInt(part.whole)).len;
         }
-        if (split) return .{ .span = at, .offset = offset + part.offset, .len = part.len };
+        if (part.len != 0 and tt.punctuation(tag) and tt.punctuation(last) and
+            len == tt.spelling(@fromBackingInt(part.whole)).len)
+            return .{ .span = at, .offset = offset + part.offset, .len = part.len };
         return .{ .span = at, .offset = offset, .len = len };
     }
 

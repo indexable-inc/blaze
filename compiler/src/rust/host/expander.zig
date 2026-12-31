@@ -360,7 +360,7 @@ const Run = struct {
         const input = try spans.encode(call.input);
         const args = if (call.args) |x| try spans.encode(x) else null;
         const empty = if (call.kind == .attribute and args == null) try spans.nothing() else null;
-        const variables = try spans.finish(&r.c.macros.variables);
+        const variables = try spans.finish(r.c, &r.c.macros.variables);
         return .{
             .variables = variables,
             .call = at,
@@ -966,15 +966,33 @@ const Spans = struct {
         return expansion.input(try s.a.alloc(u8, 64 + 128 * spans.len + 8 * bytes), v, input.first, spans);
     }
 
-    fn finish(s: *Spans, known: *const Variables) ![]const u32 {
+    fn finish(s: *Spans, c: *const Crate, known: *const Variables) ![]const u32 {
         const variables = try s.through(known);
         for (s.compounds.items) |op| {
             const len = tt.spelling(op.tag).len;
             for (s.origins.items[op.first..][0..len], 0..) |*o, i| {
                 o.span = tt.within(o.span, tt.punctuationPart(op.tag, i, 1));
+                if (o.context == .root and o.span.part.last != 0) o.span = try character(c, o.span);
             }
         }
         return variables;
+    }
+
+    // A later macro may join this character to another token. Keep the character's source token
+    // when the joined operator has the same width as its written span.
+    fn character(c: *const Crate, span: ids.Span) !ids.Span {
+        const written = c.writtenRange(span) catch |err| return if (err == error.InvalidOffset) span else err;
+        if (written.len != 1) return span;
+        const src = written.span;
+        const tokens = c.view(src.buffer).tokens;
+        const starts = tokens.starts.?;
+        var at = src.token;
+        while (at < src.part.last and starts.at(at + 1) <= written.offset) at += 1;
+        const tag = tokens.tags[at];
+        if (!tt.punctuation(tag)) return span;
+        const offset = written.offset - starts.at(at);
+        if (offset >= tt.spelling(tag).len) return span;
+        return .{ .buffer = src.buffer, .token = at, .part = tt.punctuationPart(tag, offset, 1) };
     }
 
     /// Adds the variables that the tokens came through, each once.
@@ -1031,7 +1049,7 @@ test "rust.host split captures send a source span for each punctuation character
             var known: Spans.Variables = .empty;
             try known.put(a, .{ .span = token.span, .context = token.context }, marker);
             const frame = try spans.encode(.{ .view = view, .first = at, .last = at + 1 });
-            const variables = try spans.finish(&known);
+            const variables = try spans.finish(&c, &known);
             var storage: [2]b.Tree = undefined;
             const trees = try b.decode(frame, &storage);
             try t.expectEqual(2, trees.len);
@@ -1057,6 +1075,7 @@ test "rust.host split captures send a source span for each punctuation character
 }
 
 test "rust.host reassembled punctuation spans the missing middle character" {
+    try checkReassembled(">=+", .fat_arrow, .{ 1, 0 }, ">=");
     try checkReassembled(">>=", .gt_eq, .{ 0, 2 }, ">>=");
     try checkReassembled(">> =", .gt_eq, .{ 0, 2 }, ">> =");
     try checkReassembled(">> ==", .gt_eq, .{ 0, 2 }, ">> =");
@@ -1067,6 +1086,35 @@ test "rust.host reassembled punctuation spans two source tokens without whitespa
     try checkReassembled("+==", .plus_eq, .{ 0, 2 }, "+==");
     try checkReassembled("++=", .plus_eq, .{ 0, 2 }, "++=");
     try checkReassembled("+==", .eq_eq, .{ 1, 2 }, "==");
+}
+
+test "rust.host reassembled punctuation keeps the narrower span after two macros" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "macro_rules! sink { ($($x:tt)*) => {} } sink!(+==>);";
+    const c = try Fixture.example(a, src);
+    defer c.symbols.deinit();
+    const file = c.view(@fromBackingInt(0));
+    const open: u32 = @intCast(mem.findLast(TokenTag, file.tokens.tags, &.{.l_paren}).?);
+    var input: proc.Input = .{ .view = file, .first = open + 1, .last = file.mate(open) };
+    for (1..3) |round| {
+        var spans: Spans = .{ .a = a };
+        const frame = try spans.encode(input);
+        _ = try spans.finish(&c, &.empty);
+        var storage: [4]b.Tree = undefined;
+        const trees = try b.decode(frame, &storage);
+        try t.expectEqual(5 - round, trees.len);
+        var bytes: [128]u8 = undefined;
+        const answer = try b.encode(&bytes, trees[1..]);
+        const out = try expansion.tokens(a, c.symbols, answer, spans.origins.items, file.origin(open));
+        const view = try tt.index(a, c.symbols, try out.keep(a), @fromBackingInt(@as(u32, @intCast(round))));
+        input = .{ .view = view, .first = 0, .last = @intCast(out.tags.len - 1) };
+    }
+    try t.expectEqual(TokenTag.fat_arrow, input.view.tokens.tags[0]);
+    const spot = try c.findSpan(input.view.origin(0).span) orelse return error.MissingLocation;
+    try t.expectEqualStrings("=>", src[spot.offset..][0..spot.len]);
 }
 
 fn checkReassembled(comptime original: S, expected: TokenTag, keep: [2]usize, source: S) !void {
@@ -1081,7 +1129,7 @@ fn checkReassembled(comptime original: S, expected: TokenTag, keep: [2]usize, so
     const open: u32 = @intCast(mem.findLast(TokenTag, file.tokens.tags, &.{.l_paren}).?);
     var first: Spans = .{ .a = a };
     const frame = try first.encode(.{ .view = file, .first = open + 1, .last = file.mate(open) });
-    _ = try first.finish(&.empty);
+    _ = try first.finish(&c, &.empty);
     var storage: [4]b.Tree = undefined;
     const trees = try b.decode(frame, &storage);
     try t.expect(trees.len > keep[1]);
@@ -1092,7 +1140,7 @@ fn checkReassembled(comptime original: S, expected: TokenTag, keep: [2]usize, so
     const view = try tt.index(a, c.symbols, try out.keep(a), @fromBackingInt(1));
     var second: Spans = .{ .a = a };
     const next = try second.encode(.{ .view = view, .first = 0, .last = 1 });
-    _ = try second.finish(&.empty);
+    _ = try second.finish(&c, &.empty);
     const puncts = try b.decode(next, &storage);
     try t.expectEqual(2, puncts.len);
     for (puncts, tt.spelling(expected), 0..) |tree, ch, i| {

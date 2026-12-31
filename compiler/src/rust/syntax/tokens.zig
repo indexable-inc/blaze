@@ -152,7 +152,8 @@ pub const Tokens = struct {
         joint: bool = false,
         /// What `stringify!` knows of the space before the next token, of any kind.
         spacing: Spacing = .alone,
-        /// What an `open_none` or `close_none` is for. Other tokens are only `syntax` or `bare`.
+        /// What an `open_none` or `close_none` is for. The fragment parser keeps `forward` on the first
+        /// token of an opaque capture when it removes its delimiters.
         wrap: Wrap = .syntax,
         /// A `$crate`. A matcher does not take a written `crate` for it.
         dollar: bool = false,

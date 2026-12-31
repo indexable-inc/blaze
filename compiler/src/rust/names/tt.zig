@@ -263,8 +263,7 @@ pub fn within(span: ids.Span, part: ids.Span.Part) ids.Span {
         result.part.offset = part.offset;
         result.part.len = part.len;
     } else {
-        const outer = spelling(@fromBackingInt(span.part.whole))[span.part.offset..][0..span.part.len];
-        if (!mem.eql(u8, outer, spelling(@fromBackingInt(part.whole)))) return span;
+        if (span.part.len != spelling(@fromBackingInt(part.whole)).len) return span;
         result.part.offset += part.offset;
         result.part.len = part.len;
     }

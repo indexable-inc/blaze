@@ -683,9 +683,12 @@ const Projection = struct {
         // and body arrived as separate opaque captures. End offsets include
         // trailing closing wrappers but never the next fragment's opener.
         back[0] = first;
+        var opaque_start = false;
         while (i < last) {
             if (wrapper(v, i)) {
                 forward[i - first] = n;
+                if (v.tokens.tags[i] == .open_none and v.mate(i) > i + 1 and v.origin(i).wrap != .path)
+                    opaque_start = true;
                 if (v.tokens.tags[i] == .close_none and v.mate(i) >= first and forward[v.mate(i) - first] < n) {
                     back[n] = i + 1;
                 }
@@ -700,6 +703,8 @@ const Projection = struct {
             tags[n] = v.tokens.tags[pos];
             text[n] = v.tokens.text.at(pos);
             origins[n] = v.origin(pos);
+            if (opaque_start) origins[n].wrap = .forward;
+            opaque_start = false;
             n += 1;
             back[n] = end;
             i = end;
