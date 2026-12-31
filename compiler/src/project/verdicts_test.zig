@@ -805,13 +805,19 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
     try t.expect(changed != 0);
 }
 
-/// Programs that use one library, which a build script gives its `cfg`s, above a base that is checked before.
+/// Programs that use one library, which a build script gives its `cfg`s, above a base that is built before.
 const Programs = struct {
-    threadlocal var lib: []const u8 = "";
-    threadlocal var bin: []const u8 = "";
-    /// What the build script of the library says.
-    threadlocal var printed: []const Directive = &.{};
+    threadlocal var given: Given = undefined;
 
+    const Given = struct {
+        /// Of the program.
+        name: []const u8,
+        bin: []const u8,
+        lib: []const u8 = plain,
+        /// What the build script of the library says.
+        printed: []const Directive = &.{},
+        depth: check.Depth = .flow,
+    };
     const plain =
         \\pub fn alpha(x: i32) -> i32 { x + 1 }
         \\pub fn beta(x: i32) -> i32 { x + 2 }
@@ -819,8 +825,8 @@ const Programs = struct {
     ;
 
     fn read(_: A, file: []const u8) ![]const u8 {
-        if (mem.eql(u8, file, "dep")) return lib;
-        if (!mem.eql(u8, file, "base")) return bin;
+        if (mem.eql(u8, file, "dep")) return given.lib;
+        if (!mem.eql(u8, file, "base")) return given.bin;
         return prelude ++
             \\#[lang="copy"] pub trait Copy {}
             \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
@@ -841,8 +847,9 @@ const Programs = struct {
         ;
     }
 
-    /// Checks the library, which is crate 1, and a program of this name that uses it.
-    fn run(a: A, at: At, name: []const u8, depth: check.Depth) !Judged {
+    /// Checks the library, which is crate 1, and the program that uses it.
+    fn run(a: A, at: At, what: Given) !Judged {
+        given = what;
         var below = try session.Session.init(a, &.{});
         _ = try below.add(.{
             .symbols = below.symbols,
@@ -856,13 +863,13 @@ const Programs = struct {
         var worker = base.worker(a, 0);
         try worker.buildIndex();
         var program = library;
-        program.target = .{ .kind = .bin, .name = name, .path = name };
-        program.crate_name = name;
-        program.root = name;
+        program.target = .{ .kind = .bin, .name = what.name, .path = what.name };
+        program.crate_name = what.name;
+        program.root = what.name;
         program.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
         var plan = try session.Plan.init(a, &.{ script_unit, built_by_script, program }, &.{2});
-        plan.scripts = &.{scriptOutput(printed)};
-        return .above(a, &base, at, &plan, read, depth);
+        plan.scripts = &.{scriptOutput(what.printed)};
+        return .above(a, &base, at, &plan, read, what.depth);
     }
 };
 
@@ -875,7 +882,6 @@ test "rust.reuse programs share the bodies of a library, and an edit checks only
     const a = arena.allocator();
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(5) };
     const edited = try mem.replaceOwned(u8, a, Programs.plain, "x + 2", "x + 20");
-    Programs.printed = &.{};
     // How many bodies of the library are checked. A check of the types alone keeps less than the shared file has, and
     // must not write over it.
     var shared: ?Own.Shared = null;
@@ -886,10 +892,10 @@ test "rust.reuse programs share the bodies of a library, and an edit checks only
         .{ "four", edited, .types, null },
         .{ "five", edited, .flow, 0 },
     }, 1..) |case, n| {
-        const name, Programs.lib, const depth, const checked = case;
+        const name, const lib, const depth, const checked = case;
         errdefer debug.print("{s}\n", .{name});
-        Programs.bin = try std.fmt.allocPrint(a, "pub fn main() {{ let _ = dep::gamma({d}); }}", .{n});
-        const judged = try Programs.run(a, at, name, depth);
+        const bin = try std.fmt.allocPrint(a, "pub fn main() {{ let _ = dep::gamma({d}); }}", .{n});
+        const judged = try Programs.run(a, at, .{ .name = name, .bin = bin, .lib = lib, .depth = depth });
         try t.expectEqual(0, judged.status);
         if (checked) |count| {
             try t.expectEqual(count, judged.checkedIn(1));
@@ -910,8 +916,6 @@ test "rust.reuse programs share a body only while the build script of its librar
     defer arena.deinit();
     const a = arena.allocator();
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(5) };
-    Programs.lib = "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn gamma(_: i32) -> u8 { 256 }";
-    Programs.bin = "pub fn main() { let _ = dep::gamma(1); }";
     var shared: ?Own.Shared = null;
     for ([_]struct { []const u8, bool, usize }{
         .{ "relaxed", true, 1 },
@@ -920,8 +924,12 @@ test "rust.reuse programs share a body only while the build script of its librar
     }) |case| {
         const name, const relaxed, const checked = case;
         errdefer debug.print("{s}\n", .{name});
-        Programs.printed = if (relaxed) &.{.{ .cfg = "relaxed" }} else &.{};
-        const judged = try Programs.run(a, at, name, .flow);
+        const judged = try Programs.run(a, at, .{
+            .name = name,
+            .bin = "pub fn main() { let _ = dep::gamma(1); }",
+            .lib = "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn gamma(_: i32) -> u8 { 256 }",
+            .printed = if (relaxed) &.{.{ .cfg = "relaxed" }} else &.{},
+        });
         try t.expectEqual(relaxed, judged.status == 0);
         try t.expectEqual(checked, judged.checkedIn(1));
         const place = judged.own.place.?.shared.?;
@@ -938,8 +946,6 @@ test "rust.reuse a program that defines something for all crates shares no bodie
     defer arena.deinit();
     const a = arena.allocator();
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(5) };
-    Programs.lib = Programs.plain;
-    Programs.printed = &.{};
     for ([_]struct { hook: []const u8, allocator: bool = false }{
         .{ .hook = "#![feature(lang_items)] #[lang=\"blaze_auto_copy\"] pub trait L {}" },
         .{ .hook = "#[panic_handler] fn stop() -> ! { loop {} }" },
@@ -956,8 +962,10 @@ test "rust.reuse a program that defines something for all crates shares no bodie
         },
     }, 0..) |case, n| {
         errdefer debug.print("{s}\n", .{case.hook});
-        Programs.bin = try mem.concat(a, u8, &.{ case.hook, " pub fn main() {}" });
-        const judged = try Programs.run(a, at, try std.fmt.allocPrint(a, "hook{d}", .{n}), .flow);
+        const judged = try Programs.run(a, at, .{
+            .name = try std.fmt.allocPrint(a, "hook{d}", .{n}),
+            .bin = try mem.concat(a, u8, &.{ case.hook, " pub fn main() {}" }),
+        });
         // `S` is no allocator, which only a check of the types says.
         if (!case.allocator) try t.expectEqual(0, judged.status);
         try t.expectEqual(case.allocator, judged.crates[2].builtins.attributes.allocator != null);
