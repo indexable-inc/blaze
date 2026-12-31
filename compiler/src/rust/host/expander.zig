@@ -979,6 +979,60 @@ const Spans = struct {
     }
 };
 
+test "rust.host split captures send a source span for each punctuation character" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const src =
+        \\macro_rules! sink { ($($x:tt)*) => {} }
+        \\macro_rules! rest { ($($n:tt : $t:ty)*) => { sink!{$($n $t)*} } }
+        \\rest!(x:Vec<u8>>=:Vec<Vec<u8>>=:u8);
+    ;
+    const c = try Fixture.names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "example",
+        .file = src,
+        .read = proc.Fake.read,
+        .edition = .rust2021,
+    });
+    try t.expectEqual(0, c.faults().len);
+    const suffix = mem.find(u8, src, ">>=").? + 1;
+    const prefix = mem.findLast(u8, src, ">>=").?;
+    var seen: usize = 0;
+    for (c.sources(), 0..) |source, buffer| {
+        if (source.from != .call) continue;
+        const view = c.view(@fromBackingInt(@as(u32, @intCast(buffer))));
+        for (source.tokens.tags, 0..) |tag, i| {
+            if (tag != .gt_eq and tag != .shr) continue;
+            var spans: Spans = .{ .a = a };
+            const at: u32 = @intCast(i);
+            const frame = try spans.encode(.{ .view = view, .first = at, .last = at + 1 });
+            var storage: [2]b.Tree = undefined;
+            const trees = try b.decode(frame, &storage);
+            try t.expectEqual(2, trees.len);
+            for (trees, 0..) |tree, j| {
+                const punct = tree.punct;
+                const origin = spans.origins.items[@backingInt(punct.span) - 1];
+                const spot = try c.findSpan(origin.span) orelse return error.MissingLocation;
+                try t.expectEqual((if (tag == .gt_eq) suffix else prefix) + j, spot.offset);
+                try t.expectEqual(1, spot.len);
+                try t.expectEqual(src[spot.offset], punct.ch);
+                try t.expect(punct.joint);
+            }
+            const out = try expansion.tokens(a, symbols, frame, spans.origins.items, view.origin(at));
+            try t.expectEqual(tag, out.tags[0]);
+            try t.expectEqualDeep(view.origin(at).span, out.origin.at(0).span);
+            seen += 1;
+        }
+    }
+    try t.expectEqual(2, seen);
+}
+
 const Fixture = struct {
     const names = @import("../names/crate.zig");
 

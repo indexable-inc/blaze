@@ -1637,12 +1637,17 @@ test "project a type where a trait belongs is reported at the type" {
         \\    P>(_: T::X) {}
         \\pub fn primitive<T:
         \\    u32>(_: T::X) {}
+        \\pub fn qualified() {
+        \\    let _x: <u8 as
+        \\        P>::X;
+        \\}
     , &.{
         .{ .line = 7, .code = "E0404" },
         .{ .line = 10, .code = "E0404" },
         .{ .line = 13, .code = "E0404" },
         .{ .line = 16, .code = "E0404" },
         .{ .line = 18, .code = "E0404" },
+        .{ .line = 21, .code = "E0404" },
     });
 }
 

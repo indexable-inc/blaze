@@ -101,6 +101,24 @@ test "rust.syntax split captures preserve a parenthesized trait's binder and mod
     }
 }
 
+test "rust.syntax a return type with ambiguous bounds needs parentheses" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_][]const u8{
+        "Fn() -> dyn A+=0",
+        "Fn() -> impl A + B=0",
+        "dyn Fn() -> &dyn A+=0",
+        "Fn() -> fn() -> dyn A+=0",
+    }) |src| _ = try fixture.read(.rust2021, .ty, src, "ambiguous");
+    for ([_][]const u8{
+        "Fn() -> dyn A=0",
+        "Fn() -> (impl A + B)+=0",
+        "dyn Fn() -> &(dyn A)+=0",
+        "Fn() -> for<'a> A+=0",
+    }) |src| _ = try fixture.read(.rust2021, .ty, src, null);
+}
+
 test "rust.syntax count ranges use the existing pattern type only in 2027" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

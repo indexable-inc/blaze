@@ -740,7 +740,7 @@ test "rust.names split captures point at the source of each part" {
     const src =
         \\macro_rules! sink { ($($x:tt)*) => {} }
         \\macro_rules! rest { ($($n:tt : $t:ty)*) => { sink!{$($n $t)*} } }
-        \\rest!(x: u8+=:Vec<Vec<u8>>=:u8);
+        \\rest!(é: u8+=:Vec<Vec<u8>>=:u8);
     ;
     const c = try @import("crate.zig").build(a, .{
         .symbols = symbols,
@@ -753,6 +753,10 @@ test "rust.names split captures point at the source of each part" {
     try t.expectEqual(0, c.faults().len);
     const plus = mem.find(u8, src, "+=").?;
     const angles = mem.find(u8, src, ">>=").?;
+    const file = c.view(@fromBackingInt(0));
+    const name = for (0..file.tokens.tags.len) |i| {
+        if (mem.eql(u8, file.word(@intCast(i)), "é")) break i;
+    } else return error.MissingName;
     const offsets = [_]usize{ plus, plus + 1, angles, angles + 2 };
     var seen: usize = 0;
     for (c.sources(), 0..) |source, buffer| {
@@ -768,6 +772,10 @@ test "rust.names split captures point at the source of each part" {
             const sent = try c.findSpan(view.origin(@intCast(at)).span) orelse return error.MissingLocation;
             try t.expectEqual(spot.offset, sent.offset);
             try t.expectEqual(spot.len, sent.len);
+            var synthetic = view.origin(@intCast(at)).span;
+            synthetic.token = @intCast(name);
+            const whole = try c.findSpan(synthetic) orelse return error.MissingLocation;
+            try t.expectEqualStrings("é", src[whole.offset..][0..whole.len]);
             seen += 1;
         }
     }
@@ -786,6 +794,7 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
     const many = .{ "$($n:tt : $t:ty)*", "$($n$t)*" };
     inline for (.{
         .{ one, "dyn Send+=1", "dyn Send+" },
+        .{ one, "dyn Send+=-1", "dyn Send+" },
         .{ one, "dyn Send + = 1", "dyn Send +" },
         .{ one, "Vec<u8>=1", "Vec<u8>" },
         .{ one, "Vec<Vec<u8>>= 1", "Vec<Vec<u8>>" },
@@ -820,6 +829,10 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
         const view = try tt.index(a, symbols, out, @fromBackingInt(1));
         const text = try @import("builtin.zig").stringify(a, view, 0, @intCast(out.tags.len - 1));
         try t.expectEqualStrings(case[2], text);
+        if (mem.indexOfScalar(Tag, out.tags, .plus)) |at| {
+            const joint = mem.endsWith(u8, case[1], "=-1") or mem.endsWith(u8, case[1], "=:u8");
+            try t.expectEqual(joint, out.origin.at(at).joint);
+        }
         if (mem.indexOfScalar(Tag, out.tags, .eq)) |at| {
             const eq = out.origin.at(at);
             try t.expectEqual(mem.endsWith(u8, case[2], "=u8"), eq.joint);
