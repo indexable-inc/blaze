@@ -855,7 +855,14 @@ const Late = struct {
         if (count == 0 or count * blocks.len > 1 << 22) return null;
         const tree = try ssa.computeDominators(a, f);
         const nodes = try loop_tree.build(a, f, &tree);
-        const often = try ssa.frequency.run(a, f, u32, masks, ssa.frequency.marked);
+        const often = try ssa.frequency.runWithHeat(
+            a,
+            f,
+            u32,
+            masks,
+            ssa.frequency.marked,
+            ssa.frequency.maskHeat,
+        );
         const calls = try a.alloc(bool, blocks.len);
         @memset(calls, false);
         const lost = try a.alloc(u64, blocks.len);
@@ -1062,7 +1069,14 @@ pub fn splitFor(bank: Bank, a: Allocator, scratch: Allocator, f: *const Function
     } else return null;
     const counts = try useCounts(scratch, f);
     var v = try survey(scratch, f, counts) orelse return null;
-    const often = try ssa.frequency.run(scratch, f, u32, masks, ssa.frequency.marked);
+    const often = try ssa.frequency.runWithHeat(
+        scratch,
+        f,
+        u32,
+        masks,
+        ssa.frequency.marked,
+        ssa.frequency.maskHeat,
+    );
     const given = (try v.assign(bank, often, .{})).registers;
     const splits = try Splits.look(scratch, &v, given, often) orelse return null;
     // One that finds no free register would only add moves. Without it others may find one.

@@ -1768,6 +1768,7 @@ fn vectorWide(
     args: []const u32,
     mem_addr: ?VecMemAddr,
     mem_fold: ?VecMemFold,
+    dst: common.Loc,
 ) !void {
     const is_512 = ssa.VectorOp.isWide512(aux);
     const vl: evex.VL = if (is_512) .v512 else .v256;
@@ -2336,6 +2337,62 @@ fn vectorWide(
             if (c.vecReg(args[2]) == null) try storeVec(c, vl, args[2], 0);
             return;
         },
+        .vmask_u8x16 => {
+            const dst_reg: enc.Reg = gpHome(dst) orelse .rax;
+            if (vl == .v512) {
+                if (!c.cpu.avx512bw) return error.UnsupportedOp;
+                const sr = try operandVec(c, .v512, args[0], 0);
+                try evex.vpmovb2m(b, a, .v512, 1, sr);
+                try evex.kmovqGpr(b, a, dst_reg, 1);
+            } else {
+                const sr = try operandVec(c, .v256, args[0], 0);
+                if (sr >= 16) {
+                    if (c.cpu.avx512bw and c.cpu.avx512vl) {
+                        try evex.vpmovb2m(b, a, .v256, 1, sr);
+                        try evex.kmovdGpr(b, a, dst_reg, 1);
+                    } else {
+                        try ymmMov(c, 0, sr);
+                        try vexRRW(c, 1, 1, false, true, 0xd7, @intCast(@backingInt(dst_reg)), 0, 0);
+                    }
+                } else {
+                    try vexRRW(c, 1, 1, false, true, 0xd7, @intCast(@backingInt(dst_reg)), 0, @intCast(sr));
+                }
+            }
+            return c.emitMove(dst, .{ .tag = .reg, .val = @backingInt(dst_reg) });
+        },
+        .tbl => {
+            const tbl = try operandVec(c, vl, args[0], 0);
+            const idx = try operandVec(c, vl, args[1], 1);
+            const out: u5 = c.vecReg(args[2]) orelse 0;
+            try broadcastMaskVec(c, vl, 2, 0x7070_7070);
+            if (vl == .v512) {
+                if (!c.cpu.avx512bw) return error.UnsupportedOp;
+                try evex.rr(b, a, 1, 1, false, .v512, 0xdc, 1, idx, 2);
+                try evex.rr(b, a, 2, 1, false, .v512, 0x00, out, tbl, 1);
+            } else if (out < 16 and tbl < 16 and idx < 16) {
+                try vexRRW(c, 1, 1, false, true, 0xdc, 1, @intCast(idx), 2);
+                try vexRRW(c, 2, 1, false, true, 0x00, @intCast(out), @intCast(tbl), 1);
+            } else if (c.cpu.avx512bw) {
+                assert(c.cpu.avx512f and c.cpu.avx512vl);
+                try evex.rr(b, a, 1, 1, false, .v256, 0xdc, 1, idx, 2);
+                try evex.rr(b, a, 2, 1, false, .v256, 0x00, out, tbl, 1);
+            } else {
+                const t_lo: u4 = if (tbl >= 16) blk: {
+                    try ymmMov(c, 0, tbl);
+                    break :blk 0;
+                } else @intCast(tbl);
+                const i_lo: u4 = if (idx >= 16) blk: {
+                    try ymmMov(c, 1, idx);
+                    break :blk 1;
+                } else @intCast(idx);
+                const d_lo: u4 = if (out >= 16) 0 else @intCast(out);
+                try vexRRW(c, 1, 1, false, true, 0xdc, 1, i_lo, 2);
+                try vexRRW(c, 2, 1, false, true, 0x00, d_lo, t_lo, 1);
+                if (out >= 16) try ymmMov(c, out, 0);
+            }
+            if (c.vecReg(args[2]) == null) try storeVec(c, vl, args[2], 0);
+            return;
+        },
         else => return error.UnsupportedOp,
     }
 }
@@ -2358,7 +2415,7 @@ pub fn vector(
     if (ssa.VectorOp.isWideAny(aux) or op == .vpair256 or op == .vlo128 or op == .vhi128 or
         op == .vpair512 or op == .vlo256 or op == .vhi256)
     {
-        return vectorWide(c, op, aux, args, mem_addr, mem_fold);
+        return vectorWide(c, op, aux, args, mem_addr, mem_fold, dst);
     }
     assert(mem_fold == null);
     if (op == .cas128) {

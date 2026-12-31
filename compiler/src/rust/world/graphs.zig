@@ -14,8 +14,7 @@ const flows = @import("../flow/mod.zig");
 const stored = @import("../body/mod.zig").stored;
 const check = @import("../check.zig");
 const mono = @import("../mono/mod.zig");
-const signed = @import("../mono/effects/certain.zig").signed;
-const bitsOf = @import("../mono/effects/certain.zig").bitsOf;
+const numbers = @import("../types/numbers.zig");
 const Crate = @import("../names/crate.zig").Crate;
 const Database = @import("../session.zig").Database;
 const Map = @import("../map.zig").Map;
@@ -231,15 +230,17 @@ pub const Graphs = struct {
         }
         try w.generics(d);
         try w.to.writeAll(",\"variants\":[");
-        var next: ?i128 = 0;
+        var next: ?i130 = 0;
         for (x.variants, 0..) |v, i| {
             if (i != 0) try w.to.writeByte(',');
             try w.to.writeAll("{\"name\":");
             try w.string(w.q.text(w.q.name(v.def)));
             if (v.discriminant == .explicit) next = try w.integer(v.discriminant.explicit, .no_args);
             // A string, for no reader of JSON has to hold more than 53 bits.
-            if (next) |n| try w.to.print(",\"value\":\"{d}\"", .{n});
-            if (next) |n| next = std.math.add(i128, n, 1) catch null;
+            if (next) |n| {
+                try w.to.print(",\"value\":\"{d}\"", .{n});
+                next = n + 1;
+            }
             try w.to.writeAll(",\"fields\":[");
             for (v.fields, 0..) |f, k| {
                 if (k != 0) try w.to.writeByte(',');
@@ -288,11 +289,11 @@ pub const Graphs = struct {
     }
 
     /// The value of a constant without parameters.
-    fn integer(w: *Graphs, d: Def, args: ty.List) !?i128 {
+    fn integer(w: *Graphs, d: Def, args: ty.List) !?i130 {
         const f = w.ts.flags(args);
         if (f.has_param or f.has_infer) return null;
         switch (try mono.above.constant(w.q, d, args)) {
-            .value => |t| if (w.ts.tag(t) == .ct_int) return signed(w.ts, w.ts.get(t).ct_int) catch null,
+            .value => |t| if (w.ts.tag(t) == .ct_int) return numbers.value(w.ts, w.ts.get(t).ct_int),
             .open, .cycle, .fault => {},
         }
         return null;
@@ -460,11 +461,7 @@ pub const Graphs = struct {
             .param => |x| try to.print("{{\"param\":{d}}}", .{x.index}),
             .ct_param => |x| try to.print("{{\"param\":{d}}}", .{x.index}),
             .ct_int => |x| {
-                if (signed(w.ts, x)) |n| {
-                    try to.print("{{\"int\":\"{d}\",\"ty\":", .{n});
-                } else |_| {
-                    try to.print("{{\"int\":\"{d}\",\"ty\":", .{bitsOf(x)});
-                }
+                try to.print("{{\"int\":\"{d}\",\"ty\":", .{numbers.value(w.ts, x)});
                 try w.term(x.ty);
                 try to.writeByte('}');
             },
