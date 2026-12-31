@@ -635,10 +635,7 @@ fn writerExtensions(projected: *const tokens.Tokens, start: u32) bool {
     var first = start;
     while (first < tags.len and (tags[first] == .open_none or tags[first] == .close_none)) first += 1;
     if (first == tags.len) return false;
-    if (projected.origin == .file)
-        return projected.blaze_file or editions.enabled(.macro_extensions, projected.edition);
-    const origin = projected.origin.at(first);
-    return origin.blaze_file or editions.enabled(.macro_extensions, origin.edition);
+    return projected.blazeFileAt(first) or editions.enabled(.macro_extensions, projected.editionAt(first));
 }
 
 const Projection = struct {

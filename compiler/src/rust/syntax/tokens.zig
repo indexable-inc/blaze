@@ -299,6 +299,10 @@ pub const Tokens = struct {
             .kept => |k| k.runs[k.words[token].run].edition,
         };
     }
+
+    pub fn blazeFileAt(self: *const Tokens, token: u32) bool {
+        return if (self.origin == .file) self.blaze_file else self.origin.at(token).blaze_file;
+    }
 };
 
 test "rust.syntax kept origins are the ones that were made" {

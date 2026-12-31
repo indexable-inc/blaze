@@ -19,7 +19,6 @@ const mem = std.mem;
 const meta = std.meta;
 const testing = std.testing;
 const Bytes = std.ArrayList(u8);
-const paths = @import("../paths.zig");
 
 pub const Env = struct { key: []const u8, value: []const u8 };
 pub const Options = struct {
@@ -100,9 +99,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             );
             if (opts.included) |dest| dest.* = included;
             if (key == .include) {
-                var included_tokens = (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
-                included_tokens.blaze_file = paths.isBlazeFile(included.file);
-                return included_tokens;
+                return (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },

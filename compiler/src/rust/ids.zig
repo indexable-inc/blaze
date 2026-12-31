@@ -69,8 +69,7 @@ pub const Span = struct {
     buffer: Buffer,
     token: u32,
 
-    /// Whether this span names a token of an older buffer. Each buffer comes from an older one, so a span
-    /// that is not older was added in the buffer that holds it.
+    /// Whether this span names a buffer with a smaller id than `buffer`.
     pub fn olderThan(self: Span, buffer: Buffer) bool {
         return @backingInt(self.buffer) < @backingInt(buffer);
     }

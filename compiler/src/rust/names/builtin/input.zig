@@ -120,7 +120,7 @@ pub fn lang(c: *const Crate, h: *const Crate, word: Str) ?ids.Def {
     return null;
 }
 
-fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end: u32) !Tokens {
+fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end: u32, target: ids.Buffer) !Tokens {
     const name = try c.intern(key);
     const id: Diagnostic = .{ .owner = h.options.id, .name = name };
     const d = c.builtins.legacy.get(id) orelse blk: {
@@ -131,7 +131,7 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end
         }
         return error.MissingEditionPanic;
     };
-    return @import("../collect.zig").declarative(c, d, v, start, end);
+    return @import("../collect.zig").declarative(c, d, v, start, end, target);
 }
 
 pub fn expand(
@@ -194,7 +194,7 @@ pub fn expand(
                     .unreachable_ => "unreachable_2015_macro",
                     else => null,
                 };
-                if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end);
+                if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end, target);
             }
             var msg = start;
             var predicate_end = start;
@@ -221,7 +221,7 @@ pub fn expand(
                 if (msg != end and (edition == .rust2015 or edition == .rust2018)) {
                     const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
-                    const made = try legacyPanic(c, provider, v, item, msg, end);
+                    const made = try legacyPanic(c, provider, v, item, msg, end, target);
                     // Without the token that ends it.
                     const last: u32 = @intCast(made.tags.len - 1);
                     try b.copy(.{ .tokens = made, .symbols = c.symbols, .buffer = target, .mates = .{} }, 0, last);
@@ -488,7 +488,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("../collect.zig").declarative(c, d, v, begin, stop);
+            try @import("../collect.zig").declarative(c, d, v, begin, stop, try c.nextBuffer());
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));

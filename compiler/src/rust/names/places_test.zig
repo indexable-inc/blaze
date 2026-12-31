@@ -106,24 +106,24 @@ test "rust.names `line!` in what a macro of another crate adds is the line of it
     const caller = "#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} } pub(crate) use concat;" ++
         "#[rustc_builtin_macro(line)] macro_rules! line { () => {} } pub(crate) use line;" ++
         "macro_rules! own { () => { line!() } }\n";
-    for ([_]struct { Str, Str }{
-        .{ "line!()", "2" },
-        .{ "own!()", "2" },
-        .{ "provider::here!()", "2" },
-        .{ "provider::pass!(\nline!())", "3" },
-        .{ "provider::pass!(\nown!())", "3" },
-        .{ "provider::pass!(\nprovider::here!())", "3" },
-        .{ "concat!(\nline!())", "3" },
+    for ([_]struct { call: Str, line: Str }{
+        .{ .call = "line!()", .line = "2" },
+        .{ .call = "own!()", .line = "2" },
+        .{ .call = "provider::here!()", .line = "2" },
+        .{ .call = "provider::pass!(\nline!())", .line = "3" },
+        .{ .call = "provider::pass!(\nown!())", .line = "3" },
+        .{ .call = "provider::pass!(\nprovider::here!())", .line = "3" },
+        .{ .call = "concat!(\nline!())", .line = "3" },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
+        errdefer debug.print("{s}\n", .{case.call});
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const c = try client(a, provider, try mem.concat(a, u8, &.{ caller, "const X: u8 = ", case[0], ";" }));
+        const c = try client(a, provider, try mem.concat(a, u8, &.{ caller, "const X: u8 = ", case.call, ";" }));
         errdefer for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
         try t.expectEqual(0, c.faults().len);
         const word = c.view(newest(c)).word(0);
         // `concat!` gives a text, and `line!` a number.
-        try t.expectEqualStrings(case[1], mem.cutSuffix(u8, word, "u32") orelse mem.trim(u8, word, "\""));
+        try t.expectEqualStrings(case.line, mem.cutSuffix(u8, word, "u32") orelse mem.trim(u8, word, "\""));
     }
 }

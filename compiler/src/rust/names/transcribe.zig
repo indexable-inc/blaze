@@ -63,7 +63,7 @@ const Marks = struct {
         /// When the template is another crate's. Contexts and buffers are numbered per crate.
         foreign: ?struct {
             marks: []const ids.Mark,
-            /// The buffer that the answer becomes. One that a builtin reads at once becomes none.
+            /// The buffer that the answer becomes, including one that a builtin pastes into its own answer.
             target: ids.Buffer,
         },
     } = null,

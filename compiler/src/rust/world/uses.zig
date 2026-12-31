@@ -355,8 +355,7 @@ pub const Uses = struct {
             {
                 return null;
             }
-            // A token that stands in this very buffer is one that the macro added. A span that is not older
-            // cannot be followed: each buffer comes from an older one.
+            // A token that stands in this very buffer, or whose span is not older, was added here.
             if (!o.span.olderThan(at.buffer)) return null;
             at = o.span;
         }
@@ -400,26 +399,26 @@ test "rust.world a word is in the body of the macro that wrote it, if that is of
     const both = "#[macro_export] macro_rules! make { () => { macro_rules! made { () => { struct S(Word); } } } }" ++
         "#[macro_export] macro_rules! plain { () => { struct S(crate::Word); } }" ++
         "#[rustc_macro_transparency = \"transparent\"] pub macro clear() { struct S(Word); } struct Word;";
-    for ([_]struct { Str, Str, bool }{
-        .{ "make!(); made!();", "Word", true },
-        .{ "provider::make!(); made!();", "Word", false },
-        .{ "provider::plain!();", "crate", false },
-        .{ "provider::clear!();", "Word", false },
+    for ([_]struct { call: Str, word: Str, written: bool }{
+        .{ .call = "make!(); made!();", .word = "Word", .written = true },
+        .{ .call = "provider::make!(); made!();", .word = "Word", .written = false },
+        .{ .call = "provider::plain!();", .word = "crate", .written = false },
+        .{ .call = "provider::clear!();", .word = "Word", .written = false },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer std.debug.print("{s}\n", .{case.call});
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const c = try places.client(a, both, try std.mem.concat(a, u8, &.{ both, case[0] }));
+        const c = try places.client(a, both, try std.mem.concat(a, u8, &.{ both, case.call }));
         try t.expectEqual(0, c.faults().len);
         var o: Outline = try .of(a, c, "", places.read);
         const u: Uses = try .of(a, &o);
         const last = places.newest(c);
         const v = c.view(last);
         const n: u32 = for (0..v.tokens.tags.len) |i| {
-            if (std.mem.eql(u8, v.word(@intCast(i)), case[1])) break @intCast(i);
+            if (std.mem.eql(u8, v.word(@intCast(i)), case.word)) break @intCast(i);
         } else return error.NoSuchWord;
         try t.expectEqual(null, u.source(last, n));
-        try t.expectEqual(case[2], u.written(last, n) != null);
+        try t.expectEqual(case.written, u.written(last, n) != null);
     }
 }

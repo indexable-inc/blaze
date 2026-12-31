@@ -216,11 +216,18 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens
         const name = c.text(if (key == .empty) r.name else key);
         return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    return declarative(c, d, c.view(p.buffer), raw_first, raw_last);
+    return declarative(c, d, c.view(p.buffer), raw_first, raw_last, try c.nextBuffer());
 }
 
-pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !tokens.Tokens {
-    return rules(c, d, source, raw_first, raw_last, null);
+pub fn declarative(
+    c: *Crate,
+    d: Def,
+    source: tt.View,
+    raw_first: u32,
+    raw_last: u32,
+    target: ids.Buffer,
+) !tokens.Tokens {
+    return rules(c, d, source, raw_first, raw_last, null, target);
 }
 
 fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {
@@ -241,7 +248,15 @@ pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
     return false;
 }
 
-pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: ?Place) !tokens.Tokens {
+pub fn rules(
+    c: *Crate,
+    d: Def,
+    source: tt.View,
+    raw_first: u32,
+    raw_last: u32,
+    attribute: ?Place,
+    target: ids.Buffer,
+) !tokens.Tokens {
     const h = c.home(d);
     const r = c.row(d);
     // Matching keeps nothing but the winning arm's output.
@@ -327,7 +342,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
                     .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
-                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = try c.nextBuffer() },
+                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = target },
                 },
             });
         }
@@ -646,16 +661,12 @@ test "rust.names the writer of an expression or an item decides whether it can u
         .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "clear.bl", .fragment = false },
         .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "clear.rs", .fragment = true },
     }) |case| {
-        const lib = case.lib;
-        const between = case.middle;
-        const file = case.caller;
-        const fragment = case.fragment;
-        errdefer debug.print("{s} and {s}, called in {s}\n", .{ lib, between, file });
+        errdefer debug.print("{s} and {s}, called in {s}\n", .{ case.lib, case.middle, case.caller });
         const dep = try front.build(a, .{
             .symbols = syms,
             .id = @fromBackingInt(0),
             .name = "dep",
-            .file = lib,
+            .file = case.lib,
             .read = fixture.read,
             .edition = .rust2024,
         });
@@ -664,7 +675,7 @@ test "rust.names the writer of an expression or an item decides whether it can u
             .symbols = syms,
             .id = @fromBackingInt(1),
             .name = "middle",
-            .file = between,
+            .file = case.middle,
             .read = fixture.read,
             .edition = .rust2024,
             .deps = &.{.{ .name = "dep", .crate = &dep }},
@@ -674,13 +685,13 @@ test "rust.names the writer of an expression or an item decides whether it can u
             .symbols = syms,
             .id = @fromBackingInt(2),
             .name = "caller",
-            .file = file,
+            .file = case.caller,
             .read = fixture.read,
             .edition = .rust2024,
             .deps = &.{ .{ .name = "dep", .crate = &dep }, .{ .name = "middle", .crate = &middle } },
         });
         try testing.expectEqual(0, c.faults().len);
-        const expected = if (fragment) "Fragment" else "Tokens";
+        const expected = if (case.fragment) "Fragment" else "Tokens";
         try testing.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
     }
 }

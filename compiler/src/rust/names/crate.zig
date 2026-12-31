@@ -548,7 +548,7 @@ pub const Crate = struct {
 
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
-    /// `added`: a macro added the token, or an argument that it came from.
+    /// `added`: the walk reached a call, so the token stands at that call.
     pub const Whence = struct { at: ids.Span, added: bool };
 
     pub fn whence(
@@ -1332,8 +1332,11 @@ pub const Crate = struct {
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
         tokens.buffer = try c.nextBuffer();
-        // A file owns its language. An `include!` already set the same bit from the included name.
-        if (from == .file) tokens.tokens.blaze_file = paths.isBlazeFile(from.file);
+        // A file owns its language. An `include!` is a call whose text is already in `texts`.
+        if (from == .file)
+            tokens.tokens.blaze_file = paths.isBlazeFile(from.file)
+        else if (c.texts.getPtr(tokens.buffer)) |written|
+            tokens.tokens.blaze_file = paths.isBlazeFile(written.file);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
