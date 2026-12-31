@@ -898,6 +898,8 @@ test "names lose what a compiler adds" {
     try testing.expectEqualStrings("$ua$", try readable(a, "_ZN4$ua$E"));
     try testing.expectEqualStrings("$u1b$::$u85$::$u2028$", try readable(a, "_ZN5$u1b$5$u85$7$u2028$E"));
     try testing.expectEqualStrings("$u202e$::$u200b$::$u301$", try readable(a, "_ZN7$u202e$7$u200b$6$u301$E"));
+    try testing.expectEqualStrings("x$u4_1$::x$u+41$::xA", try readable(a, "_ZN7x$u4_1$7x$u+41$6x$u41$E"));
+    try testing.expectEqualStrings("$u2_d$::$u+2d$::-", try readable(a, "_ZN6$u2_d$6$u+2d$5$u2d$E"));
     // No character has these numbers.
     try testing.expectEqualStrings("$u$ud800$$uzz$", try readable(a, "_ZN15_$u$ud800$$uzz$E"));
     try testing.expectEqualStrings("rows::main::{closure}", try readable(a, "_RNCNvCs8agbAogSGIG_4rows4main0B3_"));

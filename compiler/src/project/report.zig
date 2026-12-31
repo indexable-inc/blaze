@@ -1581,22 +1581,24 @@ test "project one overlap names both impls across crates" {
 
 /// The rows of a crate whose root is `source`. `read` gives its other files.
 fn expectRows(
+    edition: @FieldType(names.Options, "edition"),
     read: fn (A, S) anyerror!S,
     source: S,
-    expected: []const struct { file: S = "lib.rs", line: usize, code: S, says: []const S = &.{} },
+    expected: []const struct { file: ?S = null, line: usize, code: S, says: []const S = &.{} },
 ) !void {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const file: S = if (edition.isBlaze()) "src/lib.bl" else "src/lib.rs";
     const app = try front.add(.{
         .symbols = front.symbols,
         .id = @fromBackingInt(0),
         .name = "app",
-        .file = "src/lib.rs",
+        .file = file,
         .read = read,
-        .edition = .rust2021,
+        .edition = edition,
         .source = source,
     });
     var db = try front.queries(1);
@@ -1609,7 +1611,7 @@ fn expectRows(
     try t.expectEqual(expected.len, rows.items.items.len);
     for (expected, rows.items.items) |want, row| {
         try t.expectEqualStrings(want.code, row.code);
-        try t.expect(mem.endsWith(u8, row.file, want.file));
+        try t.expect(mem.endsWith(u8, row.file, want.file orelse file));
         try t.expectEqual(want.line, row.line);
         for (want.says) |words| try t.expect(mem.find(u8, row.message, words) != null);
     }
@@ -1619,8 +1621,25 @@ fn noOther(_: A, _: S) !S {
     return error.FileNotFound;
 }
 
+test "project a literal panic keeps its message in a constant that calls the function" {
+    const message = "the literal constructor panicked with expected a relative path";
+    try expectRows(.blaze2027, noOther,
+        \\#[lang="sized"] trait Sized {}
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="panic_display"] #[rustc_do_not_const_check] const fn fail<T>(_: &T)->! {loop{}}
+        \\type Path()
+        \\impl Path { #[blaze::literal] const fn parse(_: &'static str)->Self { fail(&"expected a relative path") } }
+        \\const fn bad() -> Path { "/etc" }
+        \\const ROOT: Path = bad();
+    , &.{
+        .{ .line = 7, .code = "E0080", .says = &.{message} },
+        .{ .line = 8, .code = "E0080", .says = &.{message ++ ", while evaluating `bad`"} },
+    });
+}
+
 test "project a wrong field of a literal is reported at the field" {
-    try expectRows(noOther,
+    try expectRows(.rust2021, noOther,
         \\#![feature(no_core, lang_items)]
         \\#![no_core]
         \\#[lang = "sized"] pub trait Sized {}
@@ -1645,7 +1664,7 @@ test "project a wrong field of a literal is reported at the field" {
 
 test "project a bound where none can stand is reported at the bound" {
     const value = "a trait object gives an associated type a value: `X = T`, not a bound";
-    try expectRows(noOther,
+    try expectRows(.rust2021, noOther,
         \\#![feature(no_core, lang_items)]
         \\#![no_core]
         \\#[lang = "sized"] pub trait Sized {}
@@ -1678,6 +1697,7 @@ test "project a second definition is reported at its own place, and names the fi
     };
     // `Other` is a type and a constructor both times: one line for each place.
     try expectRows(
+        .rust2021,
         inner.read,
         "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\nmod inner;\n",
         &.{
