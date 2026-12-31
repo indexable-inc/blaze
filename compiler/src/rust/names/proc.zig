@@ -575,6 +575,8 @@ pub const Fake = struct {
 test "rust.names procedural macros run in batches, and see their input after cfg" {
     const t = std.testing;
     const front = @import("crate.zig");
+    const generated_block =
+        " macro_rules! outer { () => {{ struct Local; m::build!{} }} } fn f() { let _ = outer!(); }";
     for ([_]struct { Str, u32, []const Str, []const Str }{
         .{ "use m::Show; #[derive(Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
         .{
@@ -914,6 +916,18 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 3, &.{ "", "", "" }, &.{"item macro call"} },
+        .{
+            "#![recursion_limit = \"1\"]" ++ generated_block,
+            0,
+            &.{},
+            &.{"macro call"},
+        },
+        .{
+            "#![recursion_limit = \"2\"]" ++ generated_block,
+            1,
+            &.{""},
+            &.{},
+        },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(t.allocator);

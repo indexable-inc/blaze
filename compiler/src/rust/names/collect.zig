@@ -312,7 +312,12 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
         .{},
     );
     try c.table.block(d, outer);
-    const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };
+    const ctx: Context = .{
+        .parent = d,
+        .scope = d,
+        .dir = Dir.root(from.file),
+        .macro_depth = around.macro_depth,
+    };
     var w: Walk = .{ .c = c, .boundary = d, .around = around };
     const outside = c.reader;
     defer c.reader = outside;

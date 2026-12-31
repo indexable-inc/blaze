@@ -898,7 +898,7 @@ test "rust.reuse programs share a body only while the build script of its librar
             .lib = "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn gamma(_: i32) -> u8 { 256 }",
             .printed = if (relaxed) &.{.{ .cfg = "relaxed" }} else &.{},
         });
-        try t.expectEqual(relaxed, judged.status == 0);
+        try t.expectEqual(@as(u8, @intFromBool(!relaxed)), judged.status);
         try t.expectEqual(checked, judged.checkedIn(1));
         const place = judged.own.place.?.shared.?;
         if (shared) |before| try t.expectEqual(before, place);
