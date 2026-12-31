@@ -1342,13 +1342,10 @@ pub const Crate = struct {
         // A call already wrote spans against the id `parse` peeked. A file was indexed as buffer 0.
         if (from == .call) debug.assert(parsed.view.buffer == id);
         tokens.buffer = id;
-        const named: ?[]const u8 = if (from == .file)
-            from.file
+        if (from == .file)
+            tokens.tokens.stampNamedFile(from.file)
         else if (c.texts.getPtr(id)) |written|
-            written.file
-        else
-            null;
-        if (named) |file| debug.assert(tokens.tokens.matchesNamedFile(file));
+            tokens.tokens.stampNamedFile(written.file);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;

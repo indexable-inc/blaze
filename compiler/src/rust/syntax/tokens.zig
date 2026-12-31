@@ -303,15 +303,7 @@ pub const Tokens = struct {
 
     /// A named file owns this bit. Lexing does not see the name.
     pub fn stampNamedFile(self: *Tokens, file: []const u8) void {
-        self.stampWriter(paths.isBlazeFile(file));
-    }
-
-    pub fn stampWriter(self: *Tokens, blaze_file: bool) void {
-        self.blaze_file = blaze_file;
-    }
-
-    pub fn matchesNamedFile(self: Tokens, file: []const u8) bool {
-        return self.blaze_file == paths.isBlazeFile(file);
+        self.blaze_file = paths.isBlazeFile(file);
     }
 };
 

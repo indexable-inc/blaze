@@ -44,8 +44,8 @@ pub fn parse(
         src,
         edition,
         .unspelled,
+        file,
     );
-    tokens.stampNamedFile(file);
     var view = tt.index(texts, symbols, tokens, @fromBackingInt(0)) catch |err| switch (err) {
         error.MismatchedDelimiter, error.UnclosedDelimiter, error.InvalidToken => return lose(
             keep,

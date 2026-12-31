@@ -609,7 +609,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .target = .{ .kind = .bin, .name = name, .path = file },
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),
-        .edition = if (paths.isBlazeFile(file)) .blaze2027 else .rust2024,
+        .edition = if (paths.plannedBlaze(file)) .blaze2027 else .rust2024,
         .features = features,
         .cfgs = flags.items,
         .env = &.{},

@@ -134,7 +134,7 @@ pub fn lexInto(
     return index(
         keep,
         symbols,
-        try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs),
+        try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs, null),
         @fromBackingInt(0),
     );
 }

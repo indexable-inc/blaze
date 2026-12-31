@@ -128,7 +128,18 @@ pub fn lex(
     bytes: []const u8,
     edition: ids.Edition,
 ) (A.Error || error{SourceTooLarge})!tokens.Tokens {
-    return lexInto(a, a, syms, bytes, edition, .spelled);
+    return lexInto(a, a, syms, bytes, edition, .spelled, null);
+}
+
+/// Lex a named file and stamp its language.
+pub fn lexNamed(
+    a: A,
+    syms: *symbols.Symbols,
+    bytes: []const u8,
+    edition: ids.Edition,
+    file: []const u8,
+) (A.Error || error{SourceTooLarge})!tokens.Tokens {
+    return lexInto(a, a, syms, bytes, edition, .spelled, file);
 }
 
 /// The columns live in `keep`, written once. `scratch` holds the raw tokens.
@@ -139,6 +150,7 @@ pub fn lexInto(
     bytes: []const u8,
     edition: ids.Edition,
     docs: Docs,
+    file: ?[]const u8,
 ) (A.Error || error{SourceTooLarge})!tokens.Tokens {
     if (bytes.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
     var result = try lexer.lex(scratch, bytes);
@@ -183,13 +195,15 @@ pub fn lexInto(
     }
     const near = try keep.create(@import("../../store/near.zig").Near);
     near.* = try .of(keep, c.starts[0..c.n]);
-    return .{
+    var out: tokens.Tokens = .{
         .symbols = syms,
         .tags = c.tags[0..c.n],
         .text = .{ .all = c.text[0..c.n] },
         .starts = near,
         .edition = edition,
     };
+    if (file) |name| out.stampNamedFile(name);
+    return out;
 }
 
 /// Two files with one digest give the same tokens, which touch each other in the same places. Only where the tokens
