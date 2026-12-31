@@ -151,7 +151,8 @@ test "rust.names a call beyond the recursion limit leaves nothing to the next on
             \\#![no_core] #![recursion_limit="4"]
             \\#[lang="Option"] pub enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) }
             \\#[rustc_builtin_macro] macro_rules! option_env {()=>{}} macro_rules! last { () => { option_env!("X"); } }
-            \\macro_rules! a { () => { b!(); } } macro_rules! b { () => { c!(); } } macro_rules! c { () => { last!(); } }
+            \\macro_rules! a { () => { b!(); } } macro_rules! b { () => { c!(); } }
+            \\macro_rules! c { () => { last!(); } }
             \\macro_rules! next { () => { absent } }
             \\a!(); pub fn f() { let _ = next!(); }
             ,

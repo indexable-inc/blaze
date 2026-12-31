@@ -245,7 +245,9 @@ test "rust.kept a message quotes the source as it is now, also where only the sp
         \\#[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A: Tuple>: FnOnce<A> {}
         \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A: Tuple>: FnMut<A> {}
         \\#[rustc_diagnostic_item="blaze_assert"] fn assert<F: FnOnce() -> bool>(code holds: F) { holds(); }
-        \\#[rustc_diagnostic_item="blaze_assert_failed"] fn failed(text: &str, l: &i32, r: &i32) -> bool { unsafe { said(text) } }
+        \\#[rustc_diagnostic_item="blaze_assert_failed"] fn failed(text: &str, l: &i32, r: &i32) -> bool {
+        \\    unsafe { said(text) }
+        \\}
         \\extern "C" { fn said(text: &str) -> bool; }
         \\
     ;
