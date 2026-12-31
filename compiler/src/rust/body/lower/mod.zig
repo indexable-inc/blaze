@@ -62,6 +62,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
 
 pub const Choices = struct {
     const Site = struct { literal: Place, operands: Place };
+    unsupported: ?h.Origin = null,
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
     widen: IdMap(Place, void) = .empty,
@@ -1584,6 +1585,12 @@ fn Builder(comptime Names: type) type {
             return b.expression(i, false);
         }
 
+        /// A probe may already have refused this exact expression at its feature gate.
+        pub fn unsupported(b: *B, i: I, err: Error) Error {
+            if (b.choices) |choices| choices.unsupported = b.origin(i);
+            return err;
+        }
+
         pub fn expression(b: *B, i: I, condition: bool) Error!E {
             if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
@@ -1735,7 +1742,7 @@ fn Builder(comptime Names: type) type {
                 .expr_array => |x| .{ .array = try b.sequence(E, x.elems, null) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| try b.structure(i, x),
-                .expr_yeet => return error.YeetExpression,
+                .expr_yeet => return b.unsupported(i, error.YeetExpression),
                 .expr_with => |x| return b.with(i, x),
                 .expr_for => |x| if (x.kind == .@"inline")
                     return @import("comptime.zig").loop(b, i, x)

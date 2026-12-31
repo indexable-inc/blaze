@@ -35,6 +35,16 @@ pub const Table = struct {
         return null;
     }
 
+    pub fn unique(t: Table, key: S) error{DuplicateField}!?Field {
+        var found: ?Field = null;
+        for (t.fields) |f| {
+            if (!eq(f.key, key)) continue;
+            if (found != null) return error.DuplicateField;
+            found = f;
+        }
+        return found;
+    }
+
     pub fn get(t: Table, key: S) ?S {
         const f = t.field(key) orelse return null;
         return if (f.array == null) f.value else null;
