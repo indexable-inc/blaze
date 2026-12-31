@@ -21,7 +21,6 @@ pub const Included = struct { file: Str, source: Str };
 const Diagnostic = struct { owner: ids.Crate, name: ids.Symbol };
 pub const State = struct {
     legacy: IdMap(Diagnostic, ids.Def) = .empty,
-    macro_targets: IdMap(ids.Span, ids.Def) = .empty,
     attributes: @import("attributes.zig").State = .{},
     diagnostics: @import("special.zig").Diagnostics = .{},
     offsets: IdMap(Place, Offset) = .empty,
@@ -129,7 +128,7 @@ fn legacyPanic(b: *Builder, h: *const Crate, key: Str, start: u32, end: u32) !vo
     };
     // The diagnostic item selects the macro. Its invocation is an expression even in statement position.
     try b.one(.l_paren, .empty, start);
-    try c.builtins.macro_targets.put(c.a, b.mark(), d);
+    try c.direct.put(c.a, b.mark(), d);
     try b.one(.ident, c.column(d, .name), start);
     try b.one(.bang, .empty, start);
     try b.one(.l_paren, .empty, start);
@@ -769,6 +768,51 @@ test "rust.builtin legacy panic payloads count the diagnostic macro without char
         for (c.faults()) |fault| try testing.expectEqual(.recursion_limit, fault.code);
         if (expected == 1) try testing.expectEqualStrings("true", fake.inputs.items[0]);
     }
+}
+
+test "rust.builtin a wrapped legacy panic may use its unstable helper but a caller may not" {
+    const front = @import("../crate.zig");
+    const stability = @import("../stability.zig");
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const lib = try a.create(Crate);
+    lib.* = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "support",
+        .file = "support.rs",
+        .source =
+        \\#[rustc_builtin_macro(std_panic)] pub macro stop($t:tt){}
+        \\#[unstable(feature="edition_panic", issue="none")]
+        \\#[rustc_diagnostic_item="std_panic_2015_macro"] pub macro old($x:expr){$x}
+        ,
+        .read = proc.Fake.read,
+        .edition = .rust2018,
+    });
+    try testing.expectEqual(0, lib.faults().len);
+    const c = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "app",
+        .file = "lib.rs",
+        .source =
+        \\macro_rules! wrap { () => { support::stop!("oops") } }
+        \\fn f() { wrap!(); support::old!("direct"); }
+        ,
+        .read = proc.Fake.read,
+        .edition = .rust2018,
+        .deps = &.{.{ .name = "support", .crate = lib }},
+    });
+    try testing.expectEqual(0, c.faults().len);
+    var uses: ArrayList(stability.Use) = .empty;
+    try stability.uses(a, &c, &uses);
+    try testing.expectEqual(1, uses.items.len);
+    try testing.expectEqualStrings("edition_panic", c.text(uses.items[0].feature));
+    try testing.expectEqual(0, @backingInt(uses.items[0].place.buffer));
 }
 
 test "rust.builtin environment arguments expand keys and diagnostics before lookup" {

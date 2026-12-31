@@ -1233,7 +1233,7 @@ pub fn expandBody(
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
     const tokens = c.proc(p) orelse blk: {
         const name = t.token(t.list(q.segments)[0]);
-        var target = c.builtins.macro_targets.get(.{ .buffer = p.buffer, .token = @backingInt(name) });
+        var target = c.direct.get(.{ .buffer = p.buffer, .token = @backingInt(name) });
         if (target == null and seg.len == 1 and q.global == .no and !isOpaque(c, p, n))
             target = local orelse c.textual(owner, seg[0]);
         if (target == null) {
