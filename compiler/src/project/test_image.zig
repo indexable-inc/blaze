@@ -9,6 +9,7 @@ const add = ssa.digest.add;
 const publication = @import("../store/publication.zig");
 const work_pool = @import("../fast/work_pool.zig");
 const Hash = std.crypto.hash.Blake3;
+const BufBlake3 = @import("../codegen/native_store.zig").BufBlake3;
 const assert = std.debug.assert;
 const heap = std.heap;
 const mem = std.mem;
@@ -30,7 +31,7 @@ comptime {
     assert(name_chunk > 0);
 }
 
-fn finish(h: *Hash) Key {
+fn finish(h: anytype) Key {
     var out: Key = undefined;
     h.final(&out);
     return out;
@@ -42,7 +43,7 @@ fn chunkCount(len: usize, comptime chunk: usize) usize {
 }
 
 /// Deterministic chunked byte hash whose digest is independent of worker count.
-fn addBytesChunked(h: *Hash, bytes: S, team: ?*work_pool.WorkPool) void {
+fn addBytesChunked(h: anytype, bytes: S, team: ?*work_pool.WorkPool) void {
     add(h, bytes.len);
     if (bytes.len <= chunk_bytes) {
         h.update(bytes);
@@ -85,7 +86,7 @@ fn addBytesChunked(h: *Hash, bytes: S, team: ?*work_pool.WorkPool) void {
 }
 
 /// Deterministic chunked slice hash whose digest is independent of worker count.
-fn addSliceChunked(comptime chunk_len: usize, h: *Hash, items: anytype, team: ?*work_pool.WorkPool) void {
+fn addSliceChunked(comptime chunk_len: usize, h: anytype, items: anytype, team: ?*work_pool.WorkPool) void {
     comptime assert(chunk_len > 0);
     add(h, items.len);
     if (items.len <= chunk_len) {
@@ -98,7 +99,7 @@ fn addSliceChunked(comptime chunk_len: usize, h: *Hash, items: anytype, team: ?*
         var off: usize = 0;
         while (off < items.len) : (off += chunk_len) {
             const end = @min(off + chunk_len, items.len);
-            var ch = Hash.init(.{});
+            var ch: BufBlake3 = .{};
             for (items[off..end]) |*item| add(&ch, item.*);
             var d: Key = undefined;
             ch.final(&d);
@@ -115,7 +116,7 @@ fn addSliceChunked(comptime chunk_len: usize, h: *Hash, items: anytype, team: ?*
         fn run(ctx: *const @This(), i: usize, _: *work_pool.WorkerCtx) void {
             const off = i * chunk_len;
             const end = @min(off + chunk_len, ctx.slice.len);
-            var ch = Hash.init(.{});
+            var ch: BufBlake3 = .{};
             for (ctx.slice[off..end]) |*item| add(&ch, item.*);
             ch.final(&ctx.out[i]);
         }
@@ -215,7 +216,7 @@ pub const Output = struct {
         entry: u32,
         team: ?*work_pool.WorkPool,
     ) !Key {
-        var h = Hash.init(.{});
+        var h: BufBlake3 = .{};
         h.update("blaze.test-image.holds.v3");
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         h.update(&@import("sources").native);

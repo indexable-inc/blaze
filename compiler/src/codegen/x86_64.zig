@@ -11040,7 +11040,7 @@ test "x86 forwards cold-callee masks to vector_homes and preserves call-site ide
     const caller_f = &second.m.functions.items[second.caller];
     const row = store2.pack.rows.get(store2.pack.keys[second.caller].?).?;
     var reader: @import("../fast/squeeze.zig").Reader = .{ .by = {}, .bytes = row.bytes };
-    const restored = try reader.one(sa, image.FunctionCode.Saved);
+    const restored = try image.FunctionCode.Saved.decodeRow(&reader, sa);
     try t.expect(restored.rebind(caller_f));
     const seen_sites = try sa.alloc(u32, caller_f.insts.len);
     @memset(seen_sites, 0);
