@@ -55,8 +55,9 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         .param_impl,
         => return,
     }
-    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place };
+    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place, .heard = .{ .a = a } };
     defer {
+        w.heard.places.deinit(a);
         w.heads.deinit(a);
         w.stack.deinit(a);
         w.regions.deinit(a);
@@ -113,7 +114,7 @@ pub const Walk = struct {
     enclosing: ?ids.Def = null,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
-    heard: lints.Heard = .{},
+    heard: lints.Heard,
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
@@ -1025,8 +1026,8 @@ pub const Walk = struct {
         defer walker.barrier = barrier;
         const constants = walker.constants;
         defer walker.constants = constants;
-        const heard = walker.heard;
-        defer walker.heard = heard;
+        const heard = walker.heard.mark();
+        defer walker.heard.restore(heard);
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1212,7 +1213,7 @@ pub const Walk = struct {
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (walker.pattern == null) return;
                 // `listen` left the numbers out, for the type.
-                walker.heard.hearNumbers(walker.c, walker.heard.since(heard));
+                walker.heard.hearNumbers(walker.c, walker.heard.places.items[heard.count..]);
                 try walker.visit(p.pat);
             },
             .param_self => |p| {

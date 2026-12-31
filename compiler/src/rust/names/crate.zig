@@ -229,6 +229,7 @@ pub const Crate = struct {
     /// By file: what `line!()` and `column!()` in it gave.
     lines: Map(ids.Buffer, List(Line)) = .empty,
     inactive: defs.Inactive = .empty,
+    conditional_exprs: Map(Place, void) = .empty,
     /// By literal: what the attributes around it, up to the item, say of one that its type cannot hold. See `lints.zig`.
     numbers: Map(Place, @import("../package/model.zig").Ruling) = .empty,
     params: Map(Key, Def) = .empty,
