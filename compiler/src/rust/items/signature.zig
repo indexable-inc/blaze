@@ -250,13 +250,14 @@ fn inputs(
     };
 }
 
-/// Why a method has no signature if its result leaves a lifetime out and the type of its receiver has an `impl Trait`,
-/// whose bounds are not read here. Most such receivers are refused whatever the bounds say.
+/// Why a method has no signature if its result leaves a lifetime out and the type of its receiver has an `impl Trait`
+/// with arguments, which are not read here. Most such receivers are refused whatever these say.
 fn unread(q: anytype, d: Def, receiver: ty.Ty) Error {
     if (!q.db.indexed) return q.gap(d, "a receiver with `impl Trait` in its type requires the impl index");
     const broken = @import("wf.zig").receiver(q, d, receiver) catch |err| return propagate(q, d, err);
-    if (broken) |code| return q.fail(d, code);
-    return q.gap(d, "a result that leaves its lifetime out, with `impl Trait` in the type of the receiver");
+    // What the signature implies is not known yet and could allow any receiver but a parameter.
+    if (broken) |code| if (mem.eql(u8, code, "E0801") or !try q.impliedBounds(d)) return q.fail(d, code);
+    return q.gap(d, "a result that leaves its lifetime out, with `impl Trait<..>` in the type of the receiver");
 }
 
 fn function(

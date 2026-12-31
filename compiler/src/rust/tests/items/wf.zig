@@ -717,7 +717,7 @@ test "rust.items a receiver leads to the type of its impl" {
         .{ more ++ "trait T{fn m(self:&impl A);}", "E0801" },
         .{ more ++ "impl S{fn m(self:&impl De<Target=Self>,x:&u8)->&u8{x}}", "E0801" },
         .{ more ++ "impl S{fn m(self:P<impl A>,x:&u8)->&u8{x}}", "E0801" },
-        .{ more ++ "impl S{fn m(self:G<impl A>,x:&u8)->&u8{x}}", "E0307" },
+        .{ more ++ "impl S{fn m(self:G<impl De<Target=u8>>,x:&u8)->&u8{x}}", "E0307" },
         .{ more ++ "impl S{fn m(self:P<G<impl A>>,x:&u8)->&u8{x}}", "E0307" },
         .{ more ++ "impl<X> G<X>{fn m(self:G<X>){}}", null },
         .{ more ++ "impl<X> G<X>{fn m(self:G<u8>){}}", "E0307" },

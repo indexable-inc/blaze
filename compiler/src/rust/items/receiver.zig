@@ -13,9 +13,17 @@ const bad_receiver = "E0307";
 /// Which types a program can step through, by the features of its crate.
 const Steps = enum { listed, any, raw };
 
-/// The code of the rule that the receiver of `d` breaks, whose type is `from`, under the clauses `env`.
-/// Does not ask for the signature of `d`, which can ask for this.
-pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, d: Def, from: Term) anyerror!?[]const u8 {
+/// The code of the rule that the receiver of `d` breaks, whose type is `from`, under the clauses `env`. `own_clauses`
+/// are those of `d` itself. Does not ask for the signature of `d`, which can ask for this.
+pub fn refused(
+    q: anytype,
+    a: std.mem.Allocator,
+    ts: ty.Types,
+    env: Term,
+    own_clauses: []const ty.Pred,
+    d: Def,
+    from: Term,
+) anyerror!?[]const u8 {
     const owner = q.parent(d).?;
     const own = if (q.kind(owner) == .impl)
         (try q.impl(owner)).self
@@ -41,8 +49,8 @@ pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, d: Def
     const code = try w.reaches(start, to, steps) orelse {
         if (!try w.differs(from, own, to)) return null;
         // Two lifetimes that outlive each other are one.
-        for ([_]Def{ owner, d }) |x| {
-            for (try q.predicates(x)) |p| if (ts.tag(p) == .outlives_region) return error.GapReceiverLifetimes;
+        for ([_][]const ty.Pred{ try q.predicates(owner), own_clauses }) |clauses| {
+            for (clauses) |p| if (ts.tag(p) == .outlives_region) return error.GapReceiverLifetimes;
         }
         return "E0308";
     };

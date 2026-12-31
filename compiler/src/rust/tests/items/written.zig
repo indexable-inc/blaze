@@ -480,29 +480,35 @@ test "rust.items `impl Trait` in a receiver matters only to a result that leaves
         "impl S{fn f(self:Fst<Self,&'static impl Copy>,x:&u8)->u8{0}}",
         "impl S{fn f<'a>(self:Fst<Self,impl Copy>,x:&'a u8)->&'a u8{x}}",
         "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->fn(&u8)->&u8{loop{}}}",
-    }) |case| try expectItems(.rust2021, defs ++ case, null);
-    // The code is of the receiver, whatever the result leaves out. rustc has E0106 for the lifetime as well.
-    try expectItems(.rust2021, defs ++ "impl S{fn f(self:&impl Copy)->&u8{loop{}}}", "E0801");
-    // rustc says E0562: it does not allow `impl Trait` in a function pointer.
-    inline for (.{ "V<fn(impl Tr<u8>)>", "fn(impl Copy)" }) |receiver|
-        try expectItems(.rust2021, defs ++ "impl S{fn f(self:" ++ receiver ++ "){}}", "E0307");
-    // rustc accepts all but the first, for which it says E0621. Blaze does not read the bounds here, so it cannot tell.
-    inline for (.{
-        "impl S{fn f<'a>(self:Fst<Self,&'a impl Tr<Self>>,x:&u8)->&u8{x}}",
+        // A bound without arguments holds no reference to `Self`.
         "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->&u8{x}}",
         "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->R<'_>{R(x)}}",
         "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->R{R(x)}}",
-    }) |case| try expectItems(
-        .rust2021,
-        defs ++ case,
-        "a result that leaves its lifetime out, with `impl Trait` in the type of the receiver",
-    );
-    // What a signature implies cannot be asked for while it is made.
-    try expectItems(
-        .rust2021,
-        "#![feature(blaze_implied_bounds)] " ++ defs ++ "impl S{fn f(self:&impl Copy,x:&u8)->&u8{x}}",
-        "E0801",
-    );
+    }) |case| try expectItems(.rust2021, defs ++ case, null);
+    // rustc has both codes for each: one is of the receiver, the other of the lifetime that the result leaves out.
+    try expectItems(.rust2021, defs ++ "impl S{fn f(self:&impl Copy)->&u8{loop{}}}", "E0106");
+    try expectItems(.rust2021, defs ++ "impl S{fn f(self:&impl Tr<u8>)->&u8{loop{}}}", "E0801");
+    // rustc says E0562: it does not allow `impl Trait` in a function pointer.
+    inline for (.{ "V<fn(impl Tr<u8>)>", "fn(impl Copy)" }) |receiver|
+        try expectItems(.rust2021, defs ++ "impl S{fn f(self:" ++ receiver ++ "){}}", "E0307");
+    const unread = "a result that leaves its lifetime out, with `impl Trait<..>` in the type of the receiver";
+    // rustc says E0621 for the first and accepts the second. Blaze does not read the arguments here, so it cannot tell.
+    inline for (.{
+        "impl S{fn f<'a>(self:Fst<Self,&'a impl Tr<Self>>,x:&u8)->&u8{x}}",
+        "impl S{fn f(self:Fst<Self,impl Tr<u8>>,x:&u8)->&u8{x}}",
+    }) |case| try expectItems(.rust2021, defs ++ case, unread);
+    // What a signature implies cannot be asked for while it is made. It could allow a receiver that nothing else does.
+    const implied = "#![feature(blaze_implied_bounds)] " ++ defs ++
+        "struct W<T,X>(T,*const X); impl<T,X> Lr for W<T,X>{} impl<T,X> De for W<T,X>{type Target=T;} trait Q{} " ++
+        "struct B<T:Q,X>(T,*const X); impl<T:Q,X> Lr for B<T,X>{} impl<T:Q,X> De for B<T,X>{type Target=T;} ";
+    inline for (.{
+        .{ "impl S{fn f(self:&impl Copy,x:&u8)->&u8{x}}", "E0801" },
+        .{ "impl S{fn f(self:&impl Tr<u8>,x:&u8)->&u8{x}}", "E0801" },
+        .{ "trait T:Sized{fn f(self:B<Self,impl Copy>,x:&u8)->&u8;}", null },
+        .{ "trait T:Sized{fn f(self:B<Self,impl Tr<u8>>,x:&u8)->&u8;}", unread },
+        .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Copy>,x:&u8)->&u8{x}}", "E0308" },
+        .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Tr<u8>>,x:&u8)->&u8{x}}", unread },
+    }) |row| try expectItems(.rust2021, implied ++ row[0], row[1]);
 }
 
 test "rust.items an async function and an impl may leave a lifetime out of a path in places" {
