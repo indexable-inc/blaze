@@ -3,6 +3,7 @@
 //! (`$e:expr`, `$t:ty`) sit between `open_none` and `close_none`.
 const std = @import("std");
 const ids = @import("../ids.zig");
+const paths = @import("../paths.zig");
 const lexer = @import("lexer.zig");
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
@@ -298,6 +299,11 @@ pub const Tokens = struct {
 
     pub fn blazeFileAt(self: *const Tokens, token: u32) bool {
         return if (self.origin == .file) self.blaze_file else self.origin.at(token).blaze_file;
+    }
+
+    /// A named file owns this bit. Lexing does not see the name.
+    pub fn stampNamedFile(self: *Tokens, file: []const u8) void {
+        self.blaze_file = paths.isBlazeFile(file);
     }
 };
 

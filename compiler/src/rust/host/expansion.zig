@@ -11,12 +11,12 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// `site`, of a call, for what a macro of the crate `maker` makes there. The maker decides the edition.
-/// A procedural macro has no per-token file, so the maker crate's root file is the writer.
-pub fn siteOf(maker: *const names.Crate, site: Tokens.Origin) Tokens.Origin {
+/// `file` is the file that defines the macro, or the crate root when that file is unknown.
+pub fn siteOf(maker: *const names.Crate, file: S, site: Tokens.Origin) Tokens.Origin {
     var out = site;
     out.joint = false;
     out.edition = maker.options.edition;
-    out.blaze_file = paths.isBlazeFile(maker.options.file);
+    out.blaze_file = paths.isBlazeFile(file);
     return out;
 }
 
@@ -449,7 +449,7 @@ test "rust.host a macro crate is the writer of what its macros make" {
     }
     for (&crates, [_]bool{ false, true }) |*maker, blaze| {
         for ([_]bool{ false, true }) |caller| {
-            const got = siteOf(maker, .{
+            const got = siteOf(maker, maker.options.file, .{
                 .context = .root,
                 .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
                 .edition = .rust2024,
@@ -462,6 +462,13 @@ test "rust.host a macro crate is the writer of what its macros make" {
             try t.expect(!got.joint);
         }
     }
+    const rust_root = siteOf(&crates[0], "mod.bl", .{
+        .context = .root,
+        .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
+        .edition = .rust2024,
+        .blaze_file = false,
+    });
+    try t.expect(rust_root.blaze_file);
 }
 
 test "rust.host $crate keeps its macro, and a written crate has none" {

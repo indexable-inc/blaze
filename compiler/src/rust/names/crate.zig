@@ -1338,9 +1338,9 @@ pub const Crate = struct {
         tokens.buffer = id;
         // A file owns its language. An `include!` is a call whose text is already in `texts`.
         if (from == .file)
-            tokens.tokens.blaze_file = paths.isBlazeFile(from.file)
+            tokens.tokens.stampNamedFile(from.file)
         else if (c.texts.getPtr(id)) |written|
-            tokens.tokens.blaze_file = paths.isBlazeFile(written.file);
+            tokens.tokens.stampNamedFile(written.file);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
@@ -2226,7 +2226,7 @@ test "rust.names a .bl crate uses what is unstable without naming a feature" {
             .edition = .rust2024,
         });
         try @import("gates.zig").check(a, &c);
-        try testing.expectEqual(mem.endsWith(u8, file, ".rs"), c.faults().len != 0);
+        try testing.expectEqual(!paths.isBlazeFile(file), c.faults().len != 0);
         for (c.faults()) |f| try testing.expectEqual(defs.Code.feature_gate, f.code);
     }
 }

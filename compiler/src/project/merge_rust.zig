@@ -14,15 +14,13 @@ pub fn read(a: A, path: S, text: S) !?Piece {
     const symbols = try a.create(@import("../rust/symbols.zig").Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const edition: @import("../rust/edition.zig").Edition = if (paths.isBlazeFile(path))
-        .blaze2027
-    else
-        .rust2024;
+    const blaze = paths.isBlazeFile(path);
+    const edition: @import("../rust/edition.zig").Edition = if (blaze) .blaze2027 else .rust2024;
     var tokens = @import("../rust/syntax/source.zig").lex(a, symbols, text, edition) catch |err| switch (err) {
         error.SourceTooLarge => return null,
         error.OutOfMemory => return err,
     };
-    tokens.blaze_file = paths.isBlazeFile(path);
+    tokens.blaze_file = blaze;
     // The two sides and their base can be from before and after `type` took the place of `struct` and `enum`.
     const parsed = try @import("../rust/syntax/parse.zig").parseOlder(a, &tokens);
     const tree = &parsed.tree;
