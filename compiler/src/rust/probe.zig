@@ -1147,4 +1147,8 @@ test "rust.host a compiler probe needs the feature of what it uses" {
         ),
         .stdout, .gap => return error.NotRejected,
     }
+    Files.text = "pub fn f(a: u8) { let _ = #[cfg(any())] a; }\npub async fn later() {}";
+    const both = try run(a, &.{ "--crate-type=lib", "--edition=2021", "--cap-lints=allow", "-" }, ctx);
+    try t.expect(both == .gap);
+    try t.expectStringStartsWith(both.gap, "GapAsyncProbe ");
 }
