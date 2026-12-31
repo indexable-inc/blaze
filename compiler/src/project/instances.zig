@@ -1269,3 +1269,164 @@ test "project.instances isolated targets hit own instances-1 across --bin list c
     try t.expectEqual(@as(usize, 0), run5[0].made_lib);
     try t.expectEqualSlices(u8, fresh5[0].code, run5[0].code);
 }
+
+test "project.instances shared library prefix isolates target-defined symbol providers" {
+    const t = std.testing;
+    const check = @import("../rust/check.zig");
+    const work = @import("../fast/work_pool.zig");
+    const Unit = @import("../rust/package/mod.zig").Unit;
+
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fresh_tmp = t.tmpDir(.{});
+    defer fresh_tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const base_src = @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
+    ;
+    const lib_src =
+        \\extern "C" { fn target_hook(x: i32) -> i32; }
+        \\pub fn call_hook(x: i32) -> i32 { unsafe { target_hook(x) } }
+        \\pub fn lib_plain(x: i32) -> i32 { x + 3 }
+    ;
+    const bin_a_src =
+        \\#![no_main]
+        \\#[no_mangle]
+        \\pub extern "C" fn target_hook(x: i32) -> i32 { x + 10 }
+        \\pub fn start(x: i32) -> i32 { demo::call_hook(x) + demo::lib_plain(x) }
+    ;
+    const bin_b_src =
+        \\#![no_main]
+        \\#[no_mangle]
+        \\pub extern "C" fn target_hook(x: i32) -> i32 { x + 200 }
+        \\pub fn start(x: i32) -> i32 { demo::call_hook(x) + demo::lib_plain(x) }
+    ;
+    const State = struct {
+        threadlocal var bin: []const u8 = "";
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "base")) return base_src;
+            if (mem.endsWith(u8, file, "src/lib.rs")) return lib_src;
+            return bin;
+        }
+    };
+    const Run = struct {
+        fn build(
+            out_a: A,
+            io: Io,
+            pool: *work.WorkPool,
+            home: []const u8,
+            bin_name: []const u8,
+            bin_src: []const u8,
+        ) !struct { code: []const u8, lost: u32, from_seed: bool } {
+            var m_arena = heap.ArenaAllocator.init(t.allocator);
+            defer m_arena.deinit();
+            const m = m_arena.allocator();
+
+            var base_s = try session.Session.init(m, &.{});
+            const base_c = try base_s.add(.{
+                .symbols = base_s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "base",
+                .file = "base",
+                .read = State.read,
+                .edition = .rust2024,
+            });
+            var base_db = try base_s.queries(@intCast(pool.threadCount()));
+            var base_q = base_db.worker(m, 0);
+            try base_q.buildIndex();
+
+            const bin_path = try fmt.allocPrint(m, "src/bin/{s}.rs", .{bin_name});
+            const lib_unit: Unit = .{
+                .package = .{ .dir = "/ws", .workspace = "/ws", .name = "demo", .version = "1.0.0" },
+                .primary = true,
+                .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
+                .crate_name = "demo",
+                .root = "/ws/src/lib.rs",
+                .edition = .rust2024,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = false,
+                .harness = false,
+            };
+            var bin_unit = lib_unit;
+            bin_unit.target = .{ .kind = .bin, .name = bin_name, .path = bin_path };
+            bin_unit.crate_name = bin_name;
+            bin_unit.root = try fmt.allocPrint(m, "/ws/{s}", .{bin_path});
+            bin_unit.dependencies = &.{.{ .unit = 0, .extern_name = "demo" }};
+            const units = [_]Unit{ lib_unit, bin_unit };
+
+            var plan = try session.Plan.init(m, &units, &.{1});
+            plan.printed = .{ .dir = "/ws", .as = "" };
+            State.bin = bin_src;
+            var front = try session.Session.init(m, &.{base_c});
+            front.base = &base_db;
+            var roots: ArrayList(check.Root) = .empty;
+            while (try plan.next(&front, State.read)) |c| try roots.append(m, .{ .crate = c });
+            var db = try front.queries(@intCast(pool.threadCount()));
+            const at: verdicts.At = .{ .home = home, .base = @splat(17) };
+            var own: verdicts.Own = .{};
+            const report = try verdicts.judge(
+                m,
+                t.allocator,
+                io,
+                &db,
+                roots.items,
+                &plan,
+                at,
+                &own,
+                .{ .pool = pool },
+                .graph,
+                null,
+                null,
+            );
+            try t.expectEqual(0, report.status());
+
+            var shelf: Shelf = .{ .a = m, .io = io, .home = home, .own = &own, .share = false };
+            const root = plan.built[1].?;
+            var product: mono.Product = .{
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            };
+            const place = (try shelf.open(m, t.allocator, &db, root, &product, .{ .pool = pool }, null)).?;
+            product.kept = try place.kept.keeper();
+            try mono.fromDatabase(m, &db, root, pool, &product, null);
+            const from_seed = place.kept.reuse.from_seed;
+            const lost = place.kept.lost;
+            try Shelf.close(place, m, true);
+            const code = (try @import("../codegen/x86_64.zig").compileModule(m, &product.module, .native)).bytes.items;
+            return .{ .code = try out_a.dupe(u8, code), .lost = lost, .from_seed = from_seed };
+        }
+    };
+
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const fresh_home = try fresh_tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    // 1. Cold build of bin_a saves lib-* (excluding bin_a-specific `call_hook`) and bin_a's own file (lost == 0).
+    const a1 = try Run.build(a, t.io, lease.pool, home, "bin_a", bin_a_src);
+    const a_fresh = try Run.build(a, t.io, lease.pool, fresh_home, "bin_a", bin_a_src);
+    try t.expectEqualSlices(u8, a_fresh.code, a1.code);
+
+    // 2. Warm rebuild of bin_a hits bin_a's own instances-1 with lost == 0.
+    const a2 = try Run.build(a, t.io, lease.pool, home, "bin_a", bin_a_src);
+    try t.expect(!a2.from_seed);
+    try t.expectEqual(@as(u32, 0), a2.lost);
+    try t.expectEqualSlices(u8, a_fresh.code, a2.code);
+
+    // 3. Switching to bin_b (which defines a different `target_hook`) seeds `lib_plain` from lib-* and
+    //    produces bit-identical code to a fresh bin_b build (not poisoned by bin_a's provider!).
+    const b1 = try Run.build(a, t.io, lease.pool, home, "bin_b", bin_b_src);
+    const b_fresh = try Run.build(a, t.io, lease.pool, fresh_home, "bin_b", bin_b_src);
+    try t.expect(b1.from_seed);
+    try t.expectEqualSlices(u8, b_fresh.code, b1.code);
+    try t.expect(!mem.eql(u8, a_fresh.code, b_fresh.code));
+}
