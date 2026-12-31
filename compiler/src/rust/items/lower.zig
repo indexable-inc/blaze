@@ -128,13 +128,8 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
                 at = inner.around;
                 depth += 1;
             }) {
-                if (inner.binder.names.len == 0) continue;
-                const of = q.src(d, .{ .buffer = inner.binder.buffer, .node = .none });
-                for (of.tree.list(inner.binder.names), 0..) |param, i| {
-                    if (of.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
-                    if (of.tokens.text.at(@backingInt(of.tree.as(.param_lifetime, param).name)) == name)
-                        return q.types.make(.{ .re_bound = .{ .depth = depth, .index = @intCast(i) } });
-                }
+                if (try inner.binder.find(q, d, name)) |index|
+                    return q.types.make(.{ .re_bound = .{ .depth = depth, .index = index } });
             }
             var g = c.generics orelse try q.generics(d);
             while (true) {
@@ -505,12 +500,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
                         return q.param(target);
                     },
                     .const_ => {
-                        const segments = tr.list(tr.as(.path, p).segments);
-                        if (segments.len == 0) return q.fail(d, "empty const path");
-                        const arguments = tr.as(.segment, segments[segments.len - 1]).args;
                         return q.types.make(.{ .ct_unevaluated = .{
                             .def = target,
-                            .args = try paths.args(q, d, c, target, arguments, .no_args),
+                            .args = try paths.args(q, d, c, target, tr.lastArgs(p), .no_args),
                         } });
                     },
                     else => {},

@@ -1306,7 +1306,7 @@ test "pruned dead zero-shift passes regalloc_check on x86-64 and aarch64 while u
         try b.jump(exit);
         b.switchToBlock(exit);
         try b.sealBlock(exit);
-        try b.ret(try b.add(sum0, s));
+        try b.ret(try b.add(try b.add(sum0, s), p1));
         _ = try m.addFunction(a, try b.finish());
         var probe: DropShift = .{ .a = a };
         x_decode.witness = &probe.witness;

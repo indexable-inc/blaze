@@ -609,7 +609,12 @@ pub fn For(comptime Config: type) type {
                         if (self.placing.slots.items.len != 0) best_order = try self.promoteSpills(best_order);
                     }
                     try self.amortizeKept(best_order);
-                    if (self.placing.slots.items.len != 0) try self.evictForSpills(best_order);
+                    if (self.placing.slots.items.len != 0 or self.saves.len != 0) try self.evictForSpills(best_order);
+                }
+                if (two_address and !mode.isSfi() and func.insts.len <= max_retry_insts and
+                    (self.placing.first_hint.len != 0 or self.wishes.len != 0))
+                {
+                    try self.recolorTwoAddress(order);
                 }
                 return self;
             }
@@ -621,6 +626,9 @@ pub fn For(comptime Config: type) type {
             const max_evict_victims: usize = 16;
             const max_eviction_steps: usize = 512;
             const max_evict_passes: usize = 2;
+            const max_recolor_steps: usize = 512;
+            const max_recolor_victims: usize = 4;
+            const max_recolor_passes: usize = 2;
             const no_alt_reg: u8 = math.maxInt(u8);
 
             fn applyOrder(self: *Plan, order: []const u32, given: []const webs_.Given) CodegenError!void {
@@ -693,19 +701,21 @@ pub fn For(comptime Config: type) type {
             }
 
             /// Finds the cheapest free register `alt != avoid_r` for relocating conflicting web `v`,
-            /// measured in `Plan.cost()` units (2x memory/save cost + 1x fixed-wish delta).
+            /// measured in `Plan.cost()` units (2x memory/save cost, 1x remat reload cost, + 1x fixed-wish delta).
             fn findRelocation(self: *const Plan, v: u32, avoid_r: u5, max_cost: i64) ?Relocation {
                 const p = &self.placing;
                 const v_spans = p.webs.web[v].spans;
                 const v_prices = p.prices(v, v_spans);
+                const v_remat = p.isRematWeb(v);
                 const old_wish = self.fixedWishPenalty(v, avoid_r);
                 var best_cost = max_cost;
                 var best_reg: ?u5 = null;
-                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                for ([_][]const u5{ p.pool, p.kept }, 0..) |pool, pool_idx| {
                     for (pool) |alt| {
                         if (alt == avoid_r or v_prices[alt] >= Placing.never) continue;
                         const wish_delta = self.fixedWishPenalty(v, alt) - old_wish;
-                        const move_cost = @max(@as(i64, 0), (2 *| v_prices[alt]) +| wish_delta);
+                        const save_cost = if (v_remat and pool_idx == 0) v_prices[alt] else 2 *| v_prices[alt];
+                        const move_cost = @max(@as(i64, 0), save_cost +| wish_delta);
                         if (move_cost >= best_cost or !p.free(alt, v_spans)) continue;
                         best_cost = move_cost;
                         best_reg = alt;
@@ -718,6 +728,9 @@ pub fn For(comptime Config: type) type {
             fn findEviction(
                 self: *const Plan,
                 w: u32,
+                budget_limit: i64,
+                avoid_r: u8,
+                kept_only: bool,
                 owners: *const [Config.MAX_REGS]ArrayListUnmanaged(Owner),
                 evicted_times: []const u8,
             ) ?EvictPick {
@@ -727,12 +740,12 @@ pub fn For(comptime Config: type) type {
                 const w_first = web.spans[0].chunk;
                 const w_last = web.spans[web.spans.len - 1].chunk;
                 const preserve_cost = p.prices(w, web.spans);
-                const w_worth2: i64 = @intCast(@min(2 *| web.worth, Placing.never - 1));
-                var best_cost: i64 = w_worth2;
+                var best_cost: i64 = budget_limit;
                 var best_pick: ?EvictPick = null;
-                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                const pools: []const []const u5 = if (kept_only) &.{p.kept} else &.{ p.pool, p.kept };
+                for (pools) |pool| {
                     for (pool) |r| {
-                        if (!p.allowed(r) or preserve_cost[r] >= Placing.never) continue;
+                        if (r == avoid_r or !p.allowed(r) or preserve_cost[r] >= Placing.never) continue;
                         const base_r = (2 *| preserve_cost[r]) +| self.fixedWishPenalty(w, r);
                         if (base_r >= best_cost) continue;
                         var victims: [max_evict_victims]u32 = undefined;
@@ -882,16 +895,34 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
-            /// Recoloring-aware greedy eviction for spilled webs in straight-line and loop code.
-            /// Relocates conflicting webs to free alternative registers (zero spill cost) or evicts
-            /// strictly lower-worth webs, keeping each pass only when exact `Plan.cost()` strictly decreases.
+            /// Recoloring-aware greedy eviction for spilled and call-saving webs in straight-line and loop code.
+            /// Relocates conflicting webs to free alternative registers (zero spill cost, including vacating a
+            /// caller-saved register for a call-crossing swap into a callee-saved register) or evicts strictly
+            /// lower-worth webs, keeping each pass only when exact `Plan.cost()` strictly decreases.
             fn evictForSpills(self: *Plan, order: []const u32) CodegenError!void {
                 const p = &self.placing;
                 const a = p.a;
                 var best_cost = self.cost();
                 const saved_where = try a.dupe(Loc, p.where);
                 var owners: [Config.MAX_REGS]ArrayListUnmanaged(Owner) = @splat(.empty);
-                var spilled: ArrayListUnmanaged(u32) = .empty;
+                const EvictCand = struct {
+                    web: u32,
+                    budget: i64,
+
+                    fn before(_: void, x: @This(), y: @This()) bool {
+                        return if (x.budget != y.budget) x.budget > y.budget else x.web < y.web;
+                    }
+                };
+                var cands: ArrayListUnmanaged(EvictCand) = .empty;
+                var pool_mask: u32 = 0;
+                for (p.pool) |r| pool_mask |= @as(u32, 1) << r;
+                var has_allowed_kept = false;
+                for (p.kept) |r| {
+                    if (p.allowed(r)) {
+                        has_allowed_kept = true;
+                        break;
+                    }
+                }
                 // Exclude cold-only temporaries (`worth <= 2 * cold_weight`) while allowing branch-decayed
                 // normal-path webs to relocate victims or claim newly opened callee-saved registers.
                 const min_evict_worth: u64 = 2 * @as(u64, frequency.cold_weight) + 1;
@@ -901,7 +932,7 @@ pub fn For(comptime Config: type) type {
 
                 for (0..max_evict_passes) |_| {
                     for (&owners) |*list| list.items.len = 0;
-                    spilled.items.len = 0;
+                    cands.items.len = 0;
                     for (order) |w| {
                         const loc = p.where[w];
                         if (loc.tag == .reg and loc.val < Config.MAX_REGS) {
@@ -911,29 +942,80 @@ pub fn For(comptime Config: type) type {
                                 .first_chunk = sp[0].chunk,
                                 .last_chunk = sp[sp.len - 1].chunk,
                             });
+                            if (has_allowed_kept and !p.isRematWeb(w) and !self.folded[w] and
+                                !(has_fp_bank and tys[w].isFloat()) and
+                                (pool_mask >> @intCast(loc.val)) & 1 != 0)
+                            {
+                                const cur_r: u5 = @intCast(loc.val);
+                                var save_cost: i64 = 0;
+                                var calls = p.crossed(w);
+                                while (calls.next()) |c| {
+                                    if (c.lost >> @intCast(cur_r) & 1 != 0) {
+                                        save_cost = @min(Placing.never, save_cost + p.savePrice(w, sp, c));
+                                    }
+                                }
+                                if (save_cost > 0 and @as(u64, @intCast(save_cost)) >= min_evict_worth) {
+                                    const budget = @min(
+                                        Placing.never - 1,
+                                        (2 *| save_cost) +| self.fixedWishPenalty(w, cur_r),
+                                    );
+                                    try cands.append(a, .{ .web = w, .budget = budget });
+                                }
+                            }
                         } else if (loc.tag == .spill and p.webs.web[w].worth >= min_evict_worth and
                             !(has_fp_bank and tys[w].isFloat()))
                         {
-                            try spilled.append(a, w);
+                            const w_worth2: i64 = @intCast(@min(2 *| p.webs.web[w].worth, Placing.never - 1));
+                            try cands.append(a, .{ .web = w, .budget = w_worth2 });
                         }
                     }
-                    if (spilled.items.len == 0) break;
-                    mem.sort(u32, spilled.items, p.webs, struct {
-                        fn before(webs: webs_.Webs, x: u32, y: u32) bool {
-                            const l = webs.web[x].worth;
-                            const r = webs.web[y].worth;
-                            return if (l != r) l > r else x < y;
-                        }
-                    }.before);
+                    if (cands.items.len == 0) break;
+                    mem.sort(EvictCand, cands.items, {}, EvictCand.before);
 
                     @memset(evicted_times, 0);
                     var steps: usize = 0;
                     var changed = false;
-                    for (spilled.items) |w| {
+                    for (cands.items) |cand| {
                         if (steps >= step_limit) break;
-                        if (p.where[w].tag != .spill) continue;
+                        const w = cand.web;
+                        const cur_loc = p.where[w];
+                        const is_spill = cur_loc.tag == .spill;
+                        const old_reg: ?u5 = if (!is_spill and cur_loc.tag == .reg and cur_loc.val < Config.MAX_REGS and
+                            (pool_mask >> @intCast(cur_loc.val)) & 1 != 0)
+                            @intCast(cur_loc.val)
+                        else
+                            null;
+                        if (!is_spill and old_reg == null) continue;
                         steps += 1;
-                        const pick = self.findEviction(w, &owners, evicted_times) orelse continue;
+                        const wsp = p.webs.web[w].spans;
+                        // Vacate `w`'s current caller-saved register while searching so a non-call-crossing
+                        // victim in a callee-saved register can swap directly into `old_reg`.
+                        if (old_reg) |or_| {
+                            const old_row = p.taken[@as(usize, or_) * p.chunks ..][0..p.chunks];
+                            for (wsp) |s| old_row[s.chunk] &= ~s.bits;
+                        }
+                        const pick = self.findEviction(
+                            w,
+                            cand.budget,
+                            if (old_reg) |or_| or_ else no_alt_reg,
+                            old_reg != null,
+                            &owners,
+                            evicted_times,
+                        ) orelse {
+                            if (old_reg) |or_| {
+                                const old_row = p.taken[@as(usize, or_) * p.chunks ..][0..p.chunks];
+                                for (wsp) |s| old_row[s.chunk] |= s.bits;
+                            }
+                            continue;
+                        };
+                        if (old_reg) |or_| {
+                            for (owners[or_].items, 0..) |o, idx| {
+                                if (o.web == w) {
+                                    _ = owners[or_].swapRemove(idx);
+                                    break;
+                                }
+                            }
+                        }
                         changed = true;
                         const r = pick.reg;
                         const row = p.taken[@as(usize, r) * p.chunks ..][0..p.chunks];
@@ -948,9 +1030,8 @@ pub fn For(comptime Config: type) type {
                             p.where[v] = .{};
                             evicted_times[v] += 1;
                         }
-                        assert(p.free(r, p.webs.web[w].spans));
+                        assert(p.free(r, wsp));
                         p.take(w, r);
-                        const wsp = p.webs.web[w].spans;
                         try owners[r].append(a, .{
                             .web = w,
                             .first_chunk = wsp[0].chunk,
@@ -991,11 +1072,267 @@ pub fn For(comptime Config: type) type {
                     if (now_cost < best_cost) {
                         best_cost = now_cost;
                         @memcpy(saved_where, p.where);
-                        if (p.slots.items.len == 0) break;
+                        if (p.slots.items.len == 0 and self.saves.len == 0) break;
                     } else {
                         try self.restoreWhere(order, saved_where);
                         assert(self.cost() == best_cost);
                         break;
+                    }
+                }
+            }
+
+            const Affinity = struct { wish: i64, hint: i64 };
+
+            fn allRegAffinities(self: *const Plan, w: u32) [Config.MAX_REGS]Affinity {
+                const p = &self.placing;
+                var aff: [Config.MAX_REGS]Affinity = @splat(.{ .wish = 0, .hint = 0 });
+                for (p.wishes[p.first_wish[w]..p.first_wish[w + 1]]) |x| {
+                    const target_r: u32 = if (x.other >= webs_.Wish.fixed)
+                        x.other - webs_.Wish.fixed
+                    else blk: {
+                        const loc = p.where[p.webs.find(x.other)];
+                        break :blk if (loc.tag == .reg) loc.val else continue;
+                    };
+                    if (target_r < Config.MAX_REGS) aff[target_r].wish = aff[target_r].wish +| @as(i64, x.often);
+                }
+                if (p.first_hint.len != 0) {
+                    for (p.hints[p.first_hint[w]..p.first_hint[w + 1]]) |h| {
+                        const loc = p.where[h.other];
+                        if (loc.tag == .reg and loc.val < Config.MAX_REGS) {
+                            aff[loc.val].hint = aff[loc.val].hint +| h.bonus;
+                        }
+                    }
+                }
+                return aff;
+            }
+
+            fn webHasRelation(self: *const Plan, a_web: u32, b_web: u32) bool {
+                const p = &self.placing;
+                for (p.wishes[p.first_wish[a_web]..p.first_wish[a_web + 1]]) |x| {
+                    if (x.other < webs_.Wish.fixed and p.webs.find(x.other) == b_web) return true;
+                }
+                if (p.first_hint.len != 0) {
+                    for (p.hints[p.first_hint[a_web]..p.first_hint[a_web + 1]]) |h| {
+                        if (h.other == b_web) return true;
+                    }
+                }
+                return false;
+            }
+
+            /// Post-placement two-address and wish recoloring across already-open GP registers.
+            /// Moves or swaps register-resident webs to match now-placed copy/phi/ABI wishes and
+            /// two-address hints without ever opening a new callee-saved register, increasing
+            /// call-save cost, or regressing `Plan.cost()`.
+            fn recolorTwoAddress(self: *Plan, order: []const u32) CodegenError!void {
+                const p = &self.placing;
+                const a = p.a;
+                const cost_before = self.cost();
+                const saved_where = try a.dupe(Loc, p.where);
+                var owners: [Config.MAX_REGS]ArrayListUnmanaged(Owner) = @splat(.empty);
+                var reg_webs: ArrayListUnmanaged(u32) = .empty;
+                for (order) |w| {
+                    const loc = p.where[w];
+                    if (loc.tag != .reg or loc.val >= Config.MAX_REGS) continue;
+                    const sp = p.webs.web[w].spans;
+                    try owners[loc.val].append(a, .{
+                        .web = w,
+                        .first_chunk = sp[0].chunk,
+                        .last_chunk = sp[sp.len - 1].chunk,
+                    });
+                    const has_wish = p.first_wish[w] != p.first_wish[w + 1];
+                    const has_hint = p.first_hint.len != 0 and p.first_hint[w] != p.first_hint[w + 1];
+                    if (has_wish or has_hint) try reg_webs.append(a, w);
+                }
+                if (reg_webs.items.len == 0) return;
+                mem.sort(u32, reg_webs.items, p.webs, struct {
+                    fn before(webs: webs_.Webs, x: u32, y: u32) bool {
+                        const l = webs.web[x].worth;
+                        const r = webs.web[y].worth;
+                        return if (l != r) l > r else x < y;
+                    }
+                }.before);
+
+                var any_changed = false;
+                const step_limit = @min(max_recolor_steps, reg_webs.items.len);
+                for (0..max_recolor_passes) |_| {
+                    var pass_changed = false;
+                    for (reg_webs.items[0..step_limit]) |w| {
+                        const cur_loc = p.where[w];
+                        if (cur_loc.tag != .reg or cur_loc.val >= Config.MAX_REGS) continue;
+                        const cur_r: u5 = @intCast(cur_loc.val);
+                        const w_affs = self.allRegAffinities(w);
+                        const cur_aff = w_affs[cur_r];
+                        var has_cand = false;
+                        for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                            for (pool) |alt| {
+                                if (alt == cur_r or !p.allowed(alt) or (p.used >> alt) & 1 == 0) continue;
+                                const wd = w_affs[alt].wish -| cur_aff.wish;
+                                const hd = w_affs[alt].hint -| cur_aff.hint;
+                                if (wd > 0 or (wd == 0 and hd > 0)) {
+                                    has_cand = true;
+                                    break;
+                                }
+                            }
+                            if (has_cand) break;
+                        }
+                        if (!has_cand) continue;
+
+                        const wsp = p.webs.web[w].spans;
+                        const w_first = wsp[0].chunk;
+                        const w_last = wsp[wsp.len - 1].chunk;
+                        const w_prices = p.prices(w, wsp);
+                        const cur_price = w_prices[cur_r];
+
+                        // Clear `w` temporarily so single/disjoint conflicting owners can swap into `cur_r`.
+                        const cur_row = p.taken[@as(usize, cur_r) * p.chunks ..][0..p.chunks];
+                        for (wsp) |s| cur_row[s.chunk] &= ~s.bits;
+                        p.where[w] = .{};
+
+                        var best_alt: ?u5 = null;
+                        var best_wish_delta: i64 = 0;
+                        var best_hint_delta: i64 = 0;
+                        var best_victims: [max_recolor_victims]u32 = undefined;
+                        var best_v_alts: [max_recolor_victims]u5 = undefined;
+                        var best_vlen: usize = 0;
+
+                        for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                            for (pool) |alt| {
+                                if (alt == cur_r or !p.allowed(alt) or (p.used >> alt) & 1 == 0) continue;
+                                if (w_prices[alt] > cur_price) continue;
+                                const alt_aff = w_affs[alt];
+                                const w_wish_d = alt_aff.wish -| cur_aff.wish;
+                                const w_hint_d = alt_aff.hint -| cur_aff.hint;
+                                if (w_wish_d < 0 or (w_wish_d == 0 and w_hint_d <= 0)) continue;
+
+                                var victims: [max_recolor_victims]u32 = undefined;
+                                var v_alts: [max_recolor_victims]u5 = undefined;
+                                var vlen: usize = 0;
+                                var net_wish: i64 = w_wish_d;
+                                var net_hint: i64 = w_hint_d;
+                                var ok = true;
+                                if (!p.free(alt, wsp)) {
+                                    for (owners[alt].items) |o| {
+                                        if (o.last_chunk < w_first or o.first_chunk > w_last) continue;
+                                        const v = o.web;
+                                        if (!alive_.meet(p.webs.web[v].spans, wsp)) continue;
+                                        if (vlen == max_recolor_victims or self.webHasRelation(w, v)) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        // Skip if `v` shares a wish/hint with another victim in `alt`.
+                                        for (victims[0..vlen]) |prev_v| {
+                                            if (self.webHasRelation(v, prev_v)) {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if (!ok) break;
+                                        const vsp = p.webs.web[v].spans;
+                                        const v_prices = p.prices(v, vsp);
+                                        const v_affs = self.allRegAffinities(v);
+                                        const v_cur_aff = v_affs[alt];
+                                        var v_best: ?u5 = null;
+                                        var v_best_w: i64 = math.minInt(i64);
+                                        var v_best_h: i64 = math.minInt(i64);
+                                        for ([_][]const u5{ p.pool, p.kept }) |vpool| {
+                                            for (vpool) |vr| {
+                                                if (vr == alt or !p.allowed(vr) or (p.used >> vr) & 1 == 0) continue;
+                                                if (v_prices[vr] > v_prices[alt]) continue;
+                                                if (!p.free(vr, vsp)) continue;
+                                                const v_aff = v_affs[vr];
+                                                const vw = v_aff.wish -| v_cur_aff.wish;
+                                                const vh = v_aff.hint -| v_cur_aff.hint;
+                                                if (v_best == null or vw > v_best_w or
+                                                    (vw == v_best_w and vh > v_best_h))
+                                                {
+                                                    v_best = vr;
+                                                    v_best_w = vw;
+                                                    v_best_h = vh;
+                                                }
+                                            }
+                                        }
+                                        if (v_best) |vr| {
+                                            victims[vlen] = v;
+                                            v_alts[vlen] = vr;
+                                            vlen += 1;
+                                            net_wish = net_wish +| v_best_w;
+                                            net_hint = net_hint +| v_best_h;
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!ok or net_wish < 0 or (net_wish == 0 and net_hint <= 0)) continue;
+                                if (best_alt == null or net_wish > best_wish_delta or
+                                    (net_wish == best_wish_delta and net_hint > best_hint_delta))
+                                {
+                                    best_alt = alt;
+                                    best_wish_delta = net_wish;
+                                    best_hint_delta = net_hint;
+                                    best_victims = victims;
+                                    best_v_alts = v_alts;
+                                    best_vlen = vlen;
+                                }
+                            }
+                        }
+
+                        if (best_alt) |alt| {
+                            for (owners[cur_r].items, 0..) |o, idx| {
+                                if (o.web == w) {
+                                    _ = owners[cur_r].swapRemove(idx);
+                                    break;
+                                }
+                            }
+                            const alt_row = p.taken[@as(usize, alt) * p.chunks ..][0..p.chunks];
+                            for (best_victims[0..best_vlen]) |v| {
+                                for (p.webs.web[v].spans) |s| alt_row[s.chunk] &= ~s.bits;
+                                for (owners[alt].items, 0..) |o, idx| {
+                                    if (o.web == v) {
+                                        _ = owners[alt].swapRemove(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            assert(p.free(alt, wsp));
+                            p.take(w, alt);
+                            try owners[alt].append(a, .{
+                                .web = w,
+                                .first_chunk = w_first,
+                                .last_chunk = w_last,
+                            });
+                            // All victims came from `owners[alt]`, so they are pairwise disjoint.
+                            for (best_victims[0..best_vlen], best_v_alts[0..best_vlen]) |v, vr| {
+                                const vsp = p.webs.web[v].spans;
+                                assert(p.free(vr, vsp));
+                                p.take(v, vr);
+                                try owners[vr].append(a, .{
+                                    .web = v,
+                                    .first_chunk = vsp[0].chunk,
+                                    .last_chunk = vsp[vsp.len - 1].chunk,
+                                });
+                            }
+                            pass_changed = true;
+                            any_changed = true;
+                        } else {
+                            for (wsp) |s| cur_row[s.chunk] |= s.bits;
+                            p.where[w] = cur_loc;
+                        }
+                    }
+                    if (!pass_changed) break;
+                }
+                if (any_changed) {
+                    p.used = 0;
+                    for (order) |w| {
+                        const loc = p.where[w];
+                        if (loc.tag == .reg and loc.val < Config.MAX_REGS) {
+                            p.used |= @as(u32, 1) << @intCast(loc.val);
+                        }
+                    }
+                    self.saves = try p.saves(order);
+                    if (self.cost() > cost_before) {
+                        try self.restoreWhere(order, saved_where);
+                        assert(self.cost() == cost_before);
                     }
                 }
             }
@@ -2007,14 +2344,25 @@ pub fn For(comptime Config: type) type {
             const HintPair = struct { a: u32, b: u32, bonus: i32 };
 
             fn hintSpec(func: *const Function, i: usize, here: u32) ?HintSpec {
-                const op = func.insts.items(.op)[i];
+                const ops = func.insts.items(.op);
+                const op = ops[i];
                 const ty = func.insts.items(.ty)[i];
                 return switch (op) {
-                    .add => if (ty == .u16 or ty.isFloat()) null else .{
-                        .commutative = true,
-                        .is_fp = false,
-                        // 3-op LEA handles reg+reg and reg+imm32 without a mov, so use a lighter tie-break.
-                        .bonus = @max(1, here / 8),
+                    .add => blk: {
+                        if (ty == .u16 or ty.isFloat()) break :blk null;
+                        const lhs = func.insts.items(.lhs)[i];
+                        const rhs = func.insts.items(.rhs)[i];
+                        // Overflow-checked `add` (needs CF) and memory-folded `add` (single-use load)
+                        // cannot use 3-op LEA and lower as destructive 2-address `add`.
+                        const sets_ovf = i + 1 < ops.len and ops[i + 1] == .cmp_ult and
+                            (func.insts.items(.lhs)[i + 1] == i or func.insts.items(.rhs)[i + 1] == i);
+                        const mem_op = (lhs + 1 == i and (ops[lhs] == .load64 or ops[lhs] == .load32)) or
+                            (rhs + 1 == i and (ops[rhs] == .load64 or ops[rhs] == .load32));
+                        break :blk .{
+                            .commutative = true,
+                            .is_fp = false,
+                            .bonus = @max(1, here / @as(u32, if (sets_ovf or mem_op) 2 else 8)),
+                        };
                     },
                     .mul => blk: {
                         if (ty == .u16 or ty.isFloat()) break :blk null;
@@ -2026,7 +2374,12 @@ pub fn For(comptime Config: type) type {
                             .bonus = @max(1, here / @as(u32, if (has_imm) 8 else 2)),
                         };
                     },
-                    .bit_and, .bit_or, .bit_xor => if (ty == .u16 or ty.isFloat()) null else .{
+                    .bit_and => if (ty == .u16 or ty.isFloat() or
+                        isZeroExtendMaskOp(func, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]))
+                        null
+                    else
+                        .{ .commutative = true, .is_fp = false, .bonus = @max(1, here / 2) },
+                    .bit_or, .bit_xor => if (ty == .u16 or ty.isFloat()) null else .{
                         .commutative = true,
                         .is_fp = false,
                         .bonus = @max(1, here / 2),
@@ -2074,6 +2427,30 @@ pub fn For(comptime Config: type) type {
                     for (candidates) |opnd| {
                         if (opnd >= ops.len or self.alive.of(opnd).len == 0) continue;
                         if (ops[opnd] == .const_u64 or tys[opnd].isFloat() != spec.is_fp) continue;
+                        // Skip immediately-preceding loads that `tryFoldMemAlu` can fold as a memory operand:
+                        // coalescing the destination with the loaded web can block folding, while placing the
+                        // destination in the dying load base forces a scratch detour (`mov rax, other; op rax,
+                        // [base]`).
+                        if (!spec.is_fp and opnd + 1 == v and
+                            (ops[opnd] == .load64 or ops[opnd] == .load32) and
+                            switch (ops[i]) {
+                                .add, .sub, .bit_and, .bit_or, .bit_xor => true,
+                                else => false,
+                            })
+                        {
+                            const base = lhss[opnd];
+                            if (base < ops.len and self.alive.of(base).len != 0 and !tys[base].isFloat()) {
+                                const base_web = self.webs.find(base);
+                                if (base_web != dst_web) {
+                                    const base_spans = self.webs.web[base_web].spans;
+                                    if (!alive_.holds(base_spans, 2 * v + 1) and !alive_.meet(dst_spans, base_spans)) {
+                                        const pen: i32 = @intCast(@min(spec.bonus, @as(u32, math.maxInt(i32))));
+                                        try pairs.append(self.a, .{ .a = dst_web, .b = base_web, .bonus = -pen });
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         const src_web = self.webs.find(opnd);
                         if (src_web == dst_web) continue;
                         const src_spans = self.webs.web[src_web].spans;
@@ -2088,7 +2465,8 @@ pub fn For(comptime Config: type) type {
                     if (ops[i] == .sub and !neg_sub and !spec.is_fp and rhss[i] != lhss[i] and
                         rhss[i] < ops.len and !isImm32Const(func, rhss[i]) and
                         ops[rhss[i]] != .const_u64 and self.alive.of(rhss[i]).len != 0 and
-                        !tys[rhss[i]].isFloat())
+                        !tys[rhss[i]].isFloat() and
+                        !(rhss[i] + 1 == v and (ops[rhss[i]] == .load64 or ops[rhss[i]] == .load32)))
                     {
                         const rhs_web = self.webs.find(rhss[i]);
                         if (rhs_web != dst_web) {
@@ -2179,6 +2557,11 @@ pub fn For(comptime Config: type) type {
                 self.fp_used = 0;
             }
 
+            fn effectiveWorth(self: *const Placing, web: u32) u64 {
+                const w = self.webs.web[web].worth;
+                return if (self.isRematWeb(web)) w else 2 *| w;
+            }
+
             fn byWorth(self: *Placing, loose: []const bool) ![]const u32 {
                 return self.byWorthWith(loose, false);
             }
@@ -2191,7 +2574,8 @@ pub fn For(comptime Config: type) type {
                     // A block that no way leads to never runs, so what lives only there takes no room.
                     const metrics = self.spanMetrics(web.spans);
                     const denom: u128 = @max(1, metrics.room);
-                    const w: u128 = web.worth;
+                    // Scale non-remat webs 2x to match `Plan.cost()` (memory spill = 2x vs remat = 1x).
+                    const w: u128 = self.effectiveWorth(@intCast(v));
                     const rate: u128 = if (weight_worth)
                         (w *| w *| 1024) / denom
                     else
@@ -4463,6 +4847,179 @@ test "regalloc two-address coalescing, sub anti-hint, pair wishes, and remat cal
                 a1 = (a1 ^ a0) +% 5;
             }
             try t.expectEqual(a0 +% a1, run(&val, 7, 11, 29, 3, 5));
+        }
+    }
+}
+
+test "x86 regalloc remat worth, call-save swap eviction, and two-address recoloring" {
+    const builtin = @import("builtin");
+    const t = testing;
+    const x86 = @import("x86_64.zig");
+    const JitArena = @import("jit.zig").JitArena;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Remat effective worth: under a 2-register budget, a non-remat loop variable (`acc`) beats a
+    //    64-bit non-imm32 constant with equal use count so the loop has zero `[rsp+disp]` spill accesses.
+    {
+        var b = try ssa.SsaBuilder.init(a, "remat_vs_var_loop", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const init_v = try b.param(1);
+        const big_k = try b.constU64(0x1234_5678_9abc_def0);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.writeVar(0, entry, n);
+        try b.writeVar(1, entry, init_v);
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const acc = try b.readVar(1, loop);
+        const acc_next = try b.bitXor(acc, big_k);
+        const i_next = try b.sub(i, try b.constU64(1));
+        try b.writeVar(0, loop, i_next);
+        try b.writeVar(1, loop, acc_next);
+        try b.branch(i_next, loop, exit);
+        try b.sealBlock(loop);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.readVar(1, exit));
+        const f = try b.finish();
+
+        const prev = withheld;
+        defer withheld = prev;
+        // Leave only rdi (7) and rsi (6) allocatable: 2 regs for {i, acc, big_k}.
+        withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 6));
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        var img = try x86.compileModule(a, &m, .native);
+        defer img.deinit(a);
+        const bytes = img.functionBytes(0);
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var sp_ops: u32 = 0;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            if (s.base == @import("regalloc_check.zig").SP) sp_ops += 1;
+            pos = s.next;
+        }
+        try t.expectEqual(@as(u32, 0), sp_ops);
+        if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+            var jit = try JitArena.load(a, &img);
+            defer jit.deinit();
+            const run = try jit.getFn(*const fn (u64, u64) callconv(.c) u64, 0);
+            try t.expectEqual(@as(u64, 7 ^ 0x1234_5678_9abc_def0), run(3, 7));
+            try t.expectEqual(@as(u64, 7), run(4, 7));
+        }
+    }
+
+    // 2. Call-save swap eviction: with 1 caller-saved (`rdi`) + 1 callee-saved (`rbx`), a call-crossing
+    //    accumulator (`acc`) and a non-call-crossing loop counter (`i`) settle cleanly with zero call saves.
+    {
+        var b = try ssa.SsaBuilder.init(a, "call_swap_evict", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const fptr = try b.param(0);
+        const n = try b.param(1);
+        const seed = try b.param(2);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.writeVar(0, entry, n);
+        try b.writeVar(1, entry, seed);
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const acc = try b.readVar(1, loop);
+        const r = try b.callIndirect(fptr, .u64, &.{acc});
+        const acc_next = try b.add(acc, r);
+        const i_next = try b.sub(i, try b.constU64(1));
+        try b.writeVar(0, loop, i_next);
+        try b.writeVar(1, loop, acc_next);
+        try b.branch(i_next, loop, exit);
+        try b.sealBlock(loop);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.readVar(1, exit));
+        const f = try b.finish();
+
+        const prev = withheld;
+        defer withheld = prev;
+        // Leave rdi (7, caller-saved) and rbx (3, callee-saved) + r12 (12, callee-saved) + r13 (13, callee-saved).
+        withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 3) | (@as(u32, 1) << 12) | (@as(u32, 1) << 13));
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        var img = try x86.compileModule(a, &m, .native);
+        defer img.deinit(a);
+        const bytes = img.functionBytes(0);
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var pushes: u32 = 0;
+        var loop_start: u32 = 0;
+        var loop_end: u32 = 0;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            if (s.kind == .push) pushes += 1;
+            if ((s.kind == .cond or s.kind == .jump) and s.target >= 0 and s.target < pos) {
+                loop_start = @intCast(s.target);
+                loop_end = pos;
+                break;
+            }
+            pos = s.next;
+        }
+        try t.expect(loop_end > loop_start);
+        try t.expect(pushes >= 2);
+        var loop_spills: u32 = 0;
+        pos = loop_start;
+        while (pos < loop_end) {
+            const s = dec.decode(pos).?;
+            if (s.base == @import("regalloc_check.zig").SP) loop_spills += 1;
+            pos = s.next;
+        }
+        try t.expectEqual(@as(u32, 0), loop_spills);
+    }
+
+    // 3. Two-address recoloring + folded memory-load base avoidance: `t1 = add(y, load64(p, 0)); ret(add(t1, y))`
+    //    avoids placing `t1` in dying base `rdi` (no scratch `rax` detour).
+    {
+        var b = try ssa.SsaBuilder.init(a, "mem_alu_base_avoid", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const y = try b.param(1);
+        const t1 = try b.add(y, try b.load64(p, 0));
+        try b.ret(try b.add(t1, y));
+        const f = try b.finish();
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        var img = try x86.compileModule(a, &m, .native);
+        defer img.deinit(a);
+        const bytes = img.functionBytes(0);
+        const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+        var folded_add: u32 = 0;
+        var mov_to_rax_before_add: u32 = 0;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const s = dec.decode(pos).?;
+            if (s.kind == .move and s.rd == 0 and s.a == 6 and folded_add == 0) mov_to_rax_before_add += 1;
+            if (s.kind == .load and s.mem_arith == .any and s.base == 7) folded_add += 1;
+            pos = s.next;
+        }
+        try t.expectEqual(@as(u32, 1), folded_add);
+        try t.expectEqual(@as(u32, 0), mov_to_rax_before_add);
+        if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+            var jit = try JitArena.load(a, &img);
+            defer jit.deinit();
+            const run = try jit.getFn(*const fn (*const u64, u64) callconv(.c) u64, 0);
+            const v: u64 = 100;
+            try t.expectEqual(@as(u64, 142), run(&v, 21));
         }
     }
 }
