@@ -99,7 +99,9 @@ fn protect(a: A, io: Io, dir: S) !void {
     var walk = try root.walk(a);
     defer walk.deinit();
     while (try walk.next(io)) |entry| {
-        if (entry.kind == .file) try entry.dir.setFilePermissions(io, entry.basename, .fromMode(0o444), .{});
+        if (entry.kind != .file) continue;
+        const stat = try entry.dir.statFile(io, entry.basename, .{});
+        try entry.dir.setFilePermissions(io, entry.basename, stat.permissions.setReadOnly(true), .{});
     }
 }
 
@@ -115,7 +117,7 @@ test "inputs: an archive with another checksum changes nothing" {
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "one", .{}));
 }
 
-/// A library of one file, and what pins it.
+/// A source archive and its pin.
 fn small(a: A) !struct { bytes: S, input: pins.Input } {
     var packed_: Io.Writer.Allocating = try .initCapacity(a, 1 << 16);
     var gzip: compress.flate.Compress = try .init(
@@ -126,6 +128,7 @@ fn small(a: A) !struct { bytes: S, input: pins.Input } {
     );
     var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
     try tar.writeFileBytes("library/core/lib.rs", "one", .{ .mode = 0o644 });
+    try tar.writeFileBytes("library/tool", "two", .{ .mode = 0o755 });
     try gzip.finish();
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(packed_.written(), &digest, .{});
@@ -218,7 +221,7 @@ test "inputs: commands that start at once fetch once" {
     try tmp.dir.access(t.io, "digest/library/core/lib.rs", .{});
 }
 
-test "inputs: a placed library refuses an edit, and placing it again leaves no staging directory" {
+test "inputs: placing a library twice keeps its files read-only and leaves no staging directory" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var arena: heap.ArenaAllocator = .init(t.allocator);
@@ -229,7 +232,12 @@ test "inputs: a placed library refuses an edit, and placing it again leaves no s
     defer tmp.cleanup();
     const to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "library" });
     for (0..2) |_| try place(a, t.io, packed_.bytes, packed_.input, to);
-    try t.expectError(error.AccessDenied, tmp.dir.openFile(t.io, "library/core/lib.rs", .{ .mode = .write_only }));
+    const source = try tmp.dir.statFile(t.io, "library/core/lib.rs", .{});
+    const tool = try tmp.dir.statFile(t.io, "library/tool", .{});
+    try t.expect(source.permissions.readOnly());
+    try t.expectEqual(0, source.permissions.toMode() & 0o111);
+    try t.expect(tool.permissions.readOnly());
+    try t.expect(tool.permissions.toMode() & 0o100 != 0);
     var it = tmp.dir.iterate();
     try t.expectEqualStrings("library", (try it.next(t.io)).?.name);
     try t.expectEqual(null, try it.next(t.io));

@@ -223,6 +223,8 @@ pub const Trace = struct {
     sites: ArrayList(Site) = .empty,
     /// The last word on each function that the inliner left a call to.
     refused: std.array_hash_map.Auto(u32, Refused) = .empty,
+    /// Whole-program devirtualization decisions on virtual call sites in this function.
+    devirt: ArrayList(DevirtEvent) = .empty,
     /// What became of the calls to this function, if its source says `inline(always)` or `inline(never)`.
     asked: struct { decisions: usize = 0, changed: usize = 0 } = .{},
     enabled: bool = true,
@@ -233,6 +235,17 @@ pub const Trace = struct {
     lowered: ?F = null,
 
     const Refused = struct { why: S, cost: usize, limit: usize };
+
+    pub const DevirtEvent = struct {
+        site: u32,
+        kind: enum { direct, guarded, kept },
+        targets: u32,
+        reason: ssa.Devirt.OpenReason,
+    };
+
+    pub fn recordDevirt(t: *Trace, event: DevirtEvent) !void {
+        try t.devirt.append(t.arena.allocator(), event);
+    }
 
     /// `why` lives as long as the program.
     pub fn refuse(t: *Trace, callee: u32, why: S, cost: usize, limit: usize) !void {
@@ -593,6 +606,19 @@ pub fn write(
             if (!callsTo(&after.f, callee)) continue;
             try comma(w, &first);
             try json(w, .{ .callee = callee, .why = no.why, .cost = no.cost, .limit = no.limit });
+        }
+        if (t.devirt.items.len != 0) {
+            try w.writeAll("],\"devirt\":[");
+            first = true;
+            for (t.devirt.items) |ev| {
+                try comma(w, &first);
+                try json(w, .{
+                    .site = ev.site,
+                    .kind = @tagName(ev.kind),
+                    .targets = ev.targets,
+                    .reason = @tagName(ev.reason),
+                });
+            }
         }
         try w.writeAll("],\"leaves\":[");
         first = true;

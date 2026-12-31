@@ -218,7 +218,17 @@ pub fn runLicmWithScratch(a: Allocator, func: *ssa.Function, scratch: Allocator)
     return runLicmWithFacts(a, func, scratch, &.{});
 }
 
-pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, callees: ssa.CalleeFacts) !bool {
+pub fn runLicmWithFacts(a: Allocator, func: *ssa.Function, scratch: Allocator, callees: ssa.CalleeFacts) !bool {
+    return runLicmWithModule(a, func, scratch, callees, null);
+}
+
+pub fn runLicmWithModule(
+    _: Allocator,
+    func: *ssa.Function,
+    scratch: Allocator,
+    callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
+) !bool {
     const blocks = func.blocks.items;
     if (blocks.len < 2) return false;
     // Cold-block layout creates backward edges even in acyclic functions.
@@ -241,7 +251,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
     var order = try Order.init(scratch, blocks, func.insts.len);
     const owner = order.owner;
     const memory = memory_ssa;
-    const private = try memory.Private.init(scratch, func, callees);
+    const private = try memory.Private.init(scratch, func, callees, module);
 
     const ops = func.insts.items(.op);
     const aux = func.insts.items(.aux);
@@ -280,7 +290,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
         const members = body[0..count];
         // Movable instructions never write. The dense scan remains valid
         // after an enclosing loop has lifted some of the original loads.
-        const writes = memory.LoopWrites.collect(func, members, callees);
+        const writes = memory.LoopWrites.collect(func, members, callees, module);
         const read_only = writes != null and writes.?.isReadOnly();
 
         // Dominators precede uses in RPO. Phis never move, so one sweep
@@ -300,6 +310,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     .encoded => b == mandatory and for (func.callArgsOf(i)) |arg| {
                         if (inside.get(owner[arg])) break false;
                     } else true,
+                    .vfma => b == mandatory and invariantOperands(inst, owner, inside),
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         const raw_ptr = inst.lhs;
                         const width = inst.op.accessWidth();

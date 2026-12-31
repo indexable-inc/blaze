@@ -29,7 +29,7 @@ fn adjusts(b: *const h.Body, node: h.PatNode) bool {
                 .int, .float, .char, .byte, .bool => true,
             },
             .unary => true,
-            else => false,
+            else => unreachable, // A value pattern is a literal, negated or not.
         },
         .wild, .bind, .guard, .rest, .ref, .deref, .box, .or_, .never, .err => false,
     };

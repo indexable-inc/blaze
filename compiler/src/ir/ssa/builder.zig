@@ -812,6 +812,19 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = b, .aux = op.encode() });
     }
 
+    /// Fused multiply-add on 128-bit float vectors (`a * b + c`, single rounding, `.f32x4` or `.f64x2`).
+    pub fn vfma(self: *SsaBuilder, t: IrType, lhs: ValueId, rhs: ValueId, acc: ValueId) !ValueId {
+        if (t != .f32x4 and t != .f64x2) return error.InvalidNeonOperands;
+        const a = self.resolve(lhs);
+        const b = self.resolve(rhs);
+        const c = self.resolve(acc);
+        for ([3]ValueId{ a, b, c }) |v| {
+            const vt = self.insts.items(.ty)[v];
+            if (!vt.isVector() or vt.byteWidth() != 16) return error.InvalidNeonOperands;
+        }
+        return self.emitBody(.{ .op = .vfma, .ty = t, .lhs = a, .rhs = b, .aux = c });
+    }
+
     /// One instruction of the processor. `t`: the type of the result, a vector or a word as the operands are.
     pub fn encoded(self: *SsaBuilder, x: ssa.Encoded, t: IrType, args: []const ValueId) !ValueId {
         if (!x.takes(args.len) or (t.isVector() and t.byteWidth() != 16)) return error.InvalidNeonOperands;
@@ -826,8 +839,11 @@ pub const SsaBuilder = struct {
 
     /// The same from the memory at each of `sources` to that at `dest`, which with `onto` is an operand too.
     pub fn encodedAt(self: *SsaBuilder, x: ssa.Encoded, sources: []const ValueId, dest: ValueId) !void {
+        if (ssa.Encoded.X86.decode(x)) |x86| {
+            if (x86.isWide256()) return error.InvalidNeonOperands;
+        }
         const count = sources.len + @intFromBool(x.onto);
-        if (sources.len == 0 or !x.takes(count)) return error.InvalidNeonOperands;
+        if (sources.len == 0 or sources.len > ssa.Encoded.most or !x.takes(count)) return error.InvalidNeonOperands;
         var all: [ssa.Encoded.most + 2]ValueId = undefined;
         @memcpy(all[0..sources.len], sources);
         all[sources.len..][0..2].* = .{ try self.constU64(x.encode()), dest };

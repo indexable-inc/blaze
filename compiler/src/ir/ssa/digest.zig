@@ -69,7 +69,7 @@ pub fn add(h: anytype, x: anytype) void {
 const Instructions = @FieldType(ssa.Function, "insts");
 
 /// Only the native store rebinds module references by instruction site on read.
-pub fn nativeBody(h: anytype, f: ssa.Function) void {
+pub fn nativeBody(h: anytype, f: *const ssa.Function) void {
     inline for (comptime meta.fieldNames(ssa.Function)) |name| {
         if (comptime mem.eql(u8, name, "name")) continue;
         if (comptime mem.eql(u8, name, "insts")) {
@@ -88,10 +88,10 @@ fn instructions(h: anytype, x: Instructions, comptime relocate: bool) void {
             var start: usize = 0;
             for (columns.items(.op), 0..) |op, i| {
                 if (op != .call and op != .fn_ptr) continue;
-                h.update(mem.sliceAsBytes(aux[start..i]));
+                if (i > start) h.update(mem.sliceAsBytes(aux[start..i]));
                 start = i + 1;
             }
-            h.update(mem.sliceAsBytes(aux[start..]));
+            if (start < aux.len) h.update(mem.sliceAsBytes(aux[start..]));
             continue;
         }
         if (comptime relocate and field == .lhs) {
@@ -99,10 +99,10 @@ fn instructions(h: anytype, x: Instructions, comptime relocate: bool) void {
             var start: usize = 0;
             for (columns.items(.op), 0..) |op, i| {
                 if (op != .str_ptr and op != .global_addr and op != .extern_addr and op != .thread_addr) continue;
-                h.update(mem.sliceAsBytes(lhs[start..i]));
+                if (i > start) h.update(mem.sliceAsBytes(lhs[start..i]));
                 start = i + 1;
             }
-            h.update(mem.sliceAsBytes(lhs[start..]));
+            if (start < lhs.len) h.update(mem.sliceAsBytes(lhs[start..]));
             continue;
         }
         const T = @FieldType(ssa.Inst, @tagName(field));

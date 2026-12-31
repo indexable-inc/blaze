@@ -398,6 +398,9 @@ const Opened = struct {
 /// A type that the goal's answer fixes, and what it must equal.
 pub const Expansion = struct { value: ?Term = null, expected: Term = .err };
 
+/// What a goal takes of `remaining`. One such as `T: Send` takes 1: it does not branch, and its answer is kept.
+const branching = 128;
+
 pub fn Solver(comptime Q: type) type {
     return struct {
         const Self = @This();
@@ -589,7 +592,7 @@ pub fn Solver(comptime Q: type) type {
                 if (hit == rejected) return no(resolved_goal);
             }
             if (self.depth == 0) {
-                self.remaining = self.goal_limit;
+                self.remaining = self.goal_limit * branching;
                 try self.table.newSearch();
                 self.low = settled;
                 self.turns = 0;
@@ -732,11 +735,12 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             // Only a goal that opens is work: an answer that is there costs nothing.
-            if (self.remaining == 0) {
+            const cost: usize = if (global and cycle == .holds) 1 else branching;
+            if (self.remaining < cost) {
                 self.cut = true;
                 return overflow(resolved_goal);
             }
-            self.remaining -= 1;
+            self.remaining -= cost;
             const above_asked = self.asked;
             self.asked = .none;
             // Without room for the set it depends on more than one can say.
@@ -2250,12 +2254,10 @@ pub fn Solver(comptime Q: type) type {
                 },
                 // The language supplies impls that the index does not list.
                 else => |tag| if (solver.q.langOf(goal_trait)) |lang| switch (lang) {
-                    .unsize, .index, .index_mut => {},
+                    .unsize, .index, .index_mut, .eq, .partial_ord => {},
                     // Of these only a coroutine has it without an impl.
                     .iterator => if (tag == .coroutine or tag == .coroutine_closure) return null,
                     .deref,
-                    .eq,
-                    .partial_ord,
                     .add,
                     .sub,
                     .mul,
@@ -2266,9 +2268,7 @@ pub fn Solver(comptime Q: type) type {
                     .bitxor,
                     .shl,
                     .shr,
-                    => if (tag != .ref and
-                        !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice or tag == .tuple)))
-                        return null,
+                    => if (tag != .ref) return null,
                     .add_assign,
                     .sub_assign,
                     .mul_assign,
@@ -2285,7 +2285,7 @@ pub fn Solver(comptime Q: type) type {
             }
             const flags = (try solver.q.trait(goal_trait)).flags;
             if (flags.auto or flags.specialization or flags.marker) return null;
-            solver.remaining = solver.goal_limit;
+            solver.remaining = solver.goal_limit * branching;
             {
                 const probe = solver.table.snapshot();
                 defer solver.table.rollback(probe);

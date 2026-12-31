@@ -187,12 +187,17 @@ fn returnsCall(f: *const F, site: usize) bool {
 }
 
 pub fn run(a: A, scratch: A, module: *ssa.Module, dirty: []bool) !void {
+    return runRestricted(a, scratch, module, dirty, null);
+}
+
+pub fn runRestricted(a: A, scratch: A, module: *ssa.Module, dirty: []bool, restrict: ?[]const bool) !void {
     const Change = struct { id: u32, body: F };
     var changes: std.ArrayList(Change) = .empty;
     defer changes.deinit(scratch);
     errdefer for (changes.items) |*c| c.body.deinit(a);
     const fs = module.functions.items;
     for (fs, 0..) |*f, i| {
+        if (restrict) |r| if (i >= r.len or !r[i]) continue;
         if (f.insts.len > max_insts or std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) == null) continue;
         var plan: Plan = .{};
         const id: u32 = @intCast(i);

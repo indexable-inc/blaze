@@ -21,6 +21,7 @@ const Identity = files.Witness.Identity;
 const ArrayList = std.ArrayList;
 const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
 const mem = std.mem;
+const fs = std.fs;
 const slots = 1 << 12;
 const Head = extern struct {
     /// Of all that follows.
@@ -63,6 +64,14 @@ const Row = extern struct {
                 .missing, .file, .program, .started, .module => false,
             };
         }
+
+        /// Outputs written by a build rather than source inputs read by the front end.
+        pub fn isOutput(k: Kind) bool {
+            return switch (k) {
+                .program, .started, .module => true,
+                .missing, .file, .tokens, .lines => false,
+            };
+        }
     };
 };
 
@@ -88,6 +97,8 @@ pub const Settled = struct {
     built: Programs = .{},
     /// A check with no errors can still owe the user a warning on every hit.
     unchecked_lints: bool = false,
+    /// Front-end plain sources snapshotted before lowering queries line numbers for panic locations.
+    noted_plain: ?StringHashMapUnmanaged(Source) = null,
 
     /// `base` is the key of the library's names, and `by` the compiler. Files and what the library's own scripts left
     /// are not part of the key, but in the record. `build` says what was built, and is empty for a check.
@@ -257,8 +268,13 @@ pub const Settled = struct {
         return out;
     }
 
-    /// Only for a check that found and skipped nothing. With `built`, the programs of a build, the tokens of a file
-    /// stand for nothing: a program has the lines of its panics.
+    /// Snapshots front-end plain sources before code generation calls `Crate.find` for panic locations.
+    pub fn noteSources(s: *Settled, a: A, crates: []const *const Crate) !void {
+        s.noted_plain = try plain(a, crates);
+    }
+
+    /// Only for a check that found and skipped nothing. With `built`, the programs of a build, a source file's tokens
+    /// cannot stand for it because a program embeds line numbers, so editable sources are marked `.lines` instead.
     pub fn keep(
         s: *const Settled,
         a: A,
@@ -268,7 +284,7 @@ pub const Settled = struct {
         built: ?Programs,
     ) !void {
         if (w.unsure) return;
-        const shapes = if (built == null) try plain(a, crates) else StringHashMapUnmanaged(Source).empty;
+        const shapes = s.noted_plain orelse try plain(a, crates);
         var out: ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
         try out.appendSlice(a, mem.asBytes(&Head{
@@ -286,7 +302,7 @@ pub const Settled = struct {
                 row.is = x;
                 row.kind = .file;
                 if (shapes.get(file)) |source| {
-                    if (source.lines) {
+                    if (built != null or source.lines) {
                         row.kind = .lines;
                     } else {
                         const old = s.known.get(file);
@@ -408,7 +424,7 @@ test "rust.check a package is settled until a file that its check read or missed
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io, null);
-        const dir = try std.fs.path.join(a, &.{ root, "app" });
+        const dir = try fs.path.join(a, &.{ root, "app" });
         const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
         const before: project.Ready = try .of(a, &cache, null, o);
         const uses: Uses = if (case.asked)
@@ -462,7 +478,7 @@ test "rust.check a build is settled until a byte of its sources or its program c
     });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "fn main() {}" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app", .data = "program" });
-    const program = try std.fs.path.join(a, &.{ root, "app" });
+    const program = try fs.path.join(a, &.{ root, "app" });
     for ([_]struct { file: ?S = null, data: ?S = "", build: S = "one", settled: bool = false }{
         .{ .settled = true },
         .{ .build = "" },
@@ -495,4 +511,61 @@ test "rust.check a build is settled until a byte of its sources or its program c
             for ([_][]const S{ now.built.made, now.built.started }) |one| try t.expectEqualStrings(program, one[0]);
         }
     }
+}
+
+test "rust.reuse a built settled record marks plain sources as editable lines without skipping byte edits" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app", .data = "program" });
+    const program = try fs.path.join(a, &.{ root, "app" });
+    const main_rs = try fs.path.join(a, &.{ root, "src", "main.rs" });
+
+    var cache = try project.registry(a, t.io, null);
+    const o: project.Options = .{ .dir = root, .backing = t.allocator, .goal = .targets };
+    const ready: project.Ready = try .of(a, &cache, null, o);
+    var witness: files.Witness = .{ .a = a, .io = t.io };
+    var opened = try ready.open(a, null, t.io, o, &witness);
+    opened.release();
+    var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
+    const made_crates = try opened.made(a);
+    try record.noteSources(a, made_crates);
+    // Simulate lowering querying panic locations (`Text.place`), which mutates `placed` after front-end checking.
+    for (made_crates) |c| {
+        var texts = c.texts.valueIterator();
+        while (texts.next()) |x| _ = x.place(0);
+    }
+    try record.keep(a, .{}, &witness, made_crates, .{ .made = &.{program} });
+
+    // Unchanged build still hits `.yes`.
+    var same: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
+    try t.expect(try same.holds(a, root, ready.reader(t.io), .{}) == .yes);
+
+    // Leading newline changes line numbers: must NOT hit `.yes`, and must yield `.edited` so ProgramImage can splice.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "\nfn main() {}" });
+    var shifted: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
+    switch (try shifted.holds(a, root, ready.reader(t.io), .{})) {
+        .edited => |cmp| {
+            try t.expectEqual(1, cmp.edited.count());
+            try t.expect(cmp.edited.contains(main_rs));
+            try t.expectEqual(Row.Kind.lines, cmp.files.get(main_rs).?.kind);
+            try t.expect(cmp.files.get(program).?.kind.isOutput());
+        },
+        else => return error.ExpectedEdited,
+    }
+
+    // Modifying the built output binary must reject splicing (`.no`).
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app", .data = "changed-program" });
+    var changed_bin: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
+    try t.expect(try changed_bin.holds(a, root, ready.reader(t.io), .{}) == .no);
 }

@@ -4,7 +4,6 @@
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
-const ssa = @import("../../ir/ssa/mod.zig");
 const lower = @import("lower.zig");
 const dispatch = @import("dispatch.zig");
 const floats = @import("floats.zig");
@@ -101,12 +100,6 @@ fn pad(unwind: g.Unwind) ?g.Block {
     return if (unwind == .cleanup) unwind.cleanup else null;
 }
 
-/// The variable after those of the locals. Cleanup blocks share their pads, so the exception reaches
-/// `resume` as any other value does.
-fn exception(c: *Context) ssa.VarId {
-    return @intCast(c.body.locals.len * lower.stride);
-}
-
 /// Splits the block right after the call just made. What follows runs only if that call returns.
 pub fn leave(c: *Context, unwind: g.Unwind) !void {
     const to = switch (unwind) {
@@ -123,7 +116,7 @@ pub fn leave(c: *Context, unwind: g.Unwind) !void {
     b.switchToBlock(landing);
     const caught = try b.caught(.cleanup);
     // Read before it is written counts as a word, so it is one everywhere.
-    if (unwind == .cleanup) try b.writeVar(exception(c), landing, try b.reinterpret(caught, .u64));
+    if (unwind == .cleanup) try b.writeVar(c.exception, landing, try b.reinterpret(caught, .u64));
     try b.jump(to);
     b.switchToBlock(normal);
 }
@@ -132,7 +125,7 @@ pub fn leave(c: *Context, unwind: g.Unwind) !void {
 pub fn onward(c: *Context, runtime: Runtime) !void {
     const b = c.b;
     const routine = try b.externAddr(runtime.@"resume" orelse return error.GapUnwindRuntime);
-    const value = try b.readVar(exception(c), b.current_block);
+    const value = try b.readVar(c.exception, b.current_block);
     _ = try b.invoke(.{ .indirect = routine }, .{ .params = &.{.u64}, .result = .void }, &.{value});
     try b.trap();
 }

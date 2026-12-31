@@ -1,5 +1,6 @@
 const std = @import("std");
 const ids = @import("../../ids.zig");
+const effect = @import("../../effect.zig");
 const tree = @import("../../syntax/tree.zig");
 const tt = @import("../tt.zig");
 const Tokens = @import("../../syntax/tokens.zig").Tokens;
@@ -299,6 +300,17 @@ fn packedRepr(c: *const Crate, d: Def) bool {
 /// Each field's type must have the trait. The impl may be const although the field's is not.
 const check = "if false{const fn __is<T:__Trait+?__Sized>(_:&T){}";
 
+/// In front of each function of a derived impl. A limit on a file or a package covers its text, and nobody but the
+/// derive can write an exception into it. Whoever calls the function still has its effects.
+pub const may_all = blk: {
+    var words: Str = "";
+    for (std.enums.values(effect.Effect)) |e| {
+        // No limit on a file or a package forbids this one.
+        if (e != .given) words = words ++ (if (words.len == 0) "" else ",") ++ effect.word(e);
+    }
+    break :blk "#[blaze::may(" ++ words ++ ")]";
+};
+
 fn derive(
     c: *Crate,
     library: *const Crate,
@@ -366,6 +378,7 @@ fn derive(
         if (structural) try out.appendSlice(a, "{}");
     }
     try out.appendSlice(a, " {");
+    if (key != .Copy and key != .ConstParamTy) try out.appendSlice(a, may_all);
     var helpers: Helpers = .{};
     var method = Def.none;
     var state = Def.none;
@@ -863,6 +876,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         try t.expectEqual(0, c.faults().len);
         const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;
         var count: usize = 0;
+        var functions: usize = 0;
         var matched = false;
         for (c.rows.items(.kind), c.rows.items(.place)) |kind, p| {
             if (kind != .impl or @backingInt(p.buffer) == 0) continue;
@@ -877,7 +891,16 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
             const tr = c.ast(p.buffer);
             const impl = tr.as(.item_impl, p.node);
             for (tr.list(impl.items)) |n| {
-                for (tr.list(tr.as(.item_fn, n).params)) |param| {
+                functions += 1;
+                const made = tr.as(.item_fn, n);
+                // A limit on the file has no hold on it.
+                try t.expect(for (tr.list(made.attrs)) |attr| {
+                    const segments = tr.list(tr.as(.path, tr.as(.attr, attr).path).segments);
+                    if (mem.eql(u8, c.view(p.buffer).word(@backingInt(tr.token(segments[segments.len - 1]))), "may")) {
+                        break true;
+                    }
+                } else false);
+                for (tr.list(made.params)) |param| {
                     if (tr.tag(param) == .param) try t.expectEqual(tree.Mode.rust, tr.as(.param, param).mode);
                 }
             }
@@ -885,5 +908,6 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         // Each target adds a structural marker, and each pointee emits three impls.
         try t.expectEqual(2 * (13 + 1 + 3) + 1, count);
         try t.expect(matched);
+        try t.expect(functions != 0);
     }
 }

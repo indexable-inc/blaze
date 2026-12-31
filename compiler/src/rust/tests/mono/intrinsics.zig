@@ -980,3 +980,67 @@ test "rust.code reflection walks generic arguments, indirect types and function 
         \\const K:i32=probe(); fn f()->i32 { K }
     , 37);
 }
+
+test "rust.mono overflow_checks and ub_checks honor crate options, edition and const eval" {
+    const mono = @import("../../mono/mod.zig");
+    const compile = @import("../../compile.zig");
+    const src =
+        \\#![no_main]
+        \\#[lang="pointee_sized"] trait PointeeSized {}
+        \\#[lang="meta_sized"] trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] trait Sized: MetaSized {}
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="panic_const_add_overflow"] fn add_overflow() -> ! { loop {} }
+        \\#[lang="panic_const_shl_overflow"] fn shl_overflow() -> ! { loop {} }
+        \\#[rustc_intrinsic] const fn overflow_checks() -> bool;
+        \\#[rustc_intrinsic] const fn ub_checks() -> bool;
+        \\const CONST_CHECKS: (bool, bool) = (overflow_checks(), ub_checks());
+        \\#[inline(never)]
+        \\#[rustc_inherit_overflow_checks]
+        \\fn inherited_add(a: u8, b: u8) -> u8 { a + b }
+        \\#[unsafe(no_mangle)]
+        \\pub extern "C" fn main() -> i32 {
+        \\    let c = (CONST_CHECKS.0 as i32) | ((CONST_CHECKS.1 as i32) << 1);
+        \\    let r = (overflow_checks() as i32) << 2 | ((ub_checks() as i32) << 3);
+        \\    let sum = if overflow_checks() { inherited_add(10, 20) } else { inherited_add(250, 10) };
+        \\    c | r | ((sum as i32) << 4)
+        \\}
+    ;
+    const cases = [_]struct {
+        edition: @import("../../ids.zig").Edition,
+        flags: []const []const u8,
+        want: i32,
+        want_panic_call: bool,
+    }{
+        .{ .edition = .rust2024, .flags = &.{}, .want = 3 | (4 << 4), .want_panic_call = false },
+        .{ .edition = .rust2024, .flags = &.{"overflow_checks"}, .want = 3 | 4 | (30 << 4), .want_panic_call = true },
+        .{ .edition = .rust2024, .flags = &.{"ub_checks"}, .want = 3 | 8 | (4 << 4), .want_panic_call = false },
+        .{
+            .edition = .rust2024,
+            .flags = &.{ "overflow_checks", "ub_checks" },
+            .want = 3 | 12 | (30 << 4),
+            .want_panic_call = true,
+        },
+        .{ .edition = .blaze2027, .flags = &.{}, .want = 3 | 4 | (30 << 4), .want_panic_call = true },
+    };
+    for (cases) |c| {
+        var arena = heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{ .cfg_flags = c.flags };
+        try compile.singleEdition(a, src, null, &product, c.edition);
+        var has_panic_call = false;
+        for (product.module.functions.items) |*f| {
+            if (f.param_count != 2) continue;
+            for (f.insts.items(.op)) |op| {
+                if (op == .call) has_panic_call = true;
+            }
+        }
+        try testing.expectEqual(c.want_panic_call, has_panic_call);
+        var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
+        try testing.expectEqual(c.want, run());
+    }
+}
