@@ -1582,6 +1582,8 @@ test "project a wrong field of a literal, and a type where a trait belongs, are 
         \\}
         \\pub fn member<T:
         \\    P>(_: T::X) {}
+        \\pub fn primitive<T:
+        \\    u32>(_: T::X) {}
         ,
     });
     var db = try front.queries(1);
@@ -1591,8 +1593,16 @@ test "project a wrong field of a literal, and a type where a trait belongs, are 
     try writeRows(a, &out.writer, ".", "app", report, &rows);
     errdefer std.debug.print("{s}", .{out.written()});
     const E = "E0404";
-    try t.expectEqual(6, rows.items.items.len);
-    for (rows.items.items, [_]usize{ 8, 17, 22, 25, 28, 31 }, [_]S{ "E0560", "E0062", E, E, E, E }) |row, line, code| {
+    try t.expectEqual(7, rows.items.items.len);
+    for (rows.items.items, [_]usize{ 8, 17, 22, 25, 28, 31, 33 }, [_]S{
+        "E0560",
+        "E0062",
+        E,
+        E,
+        E,
+        E,
+        E,
+    }) |row, line, code| {
         try t.expectEqualStrings(code, row.code);
         try t.expectEqual(line, row.line);
     }

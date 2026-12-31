@@ -272,6 +272,14 @@ const State = struct {
         if (!slot.found_existing) slot.value_ptr.* = variable;
     }
 
+    /// The tokens of a fragment, without a pair of invisible delimiters around all of them.
+    fn inside(s: *const State, f: anytype) struct { u32, u32 } {
+        const whole = .{ f.start, f.end };
+        if (f.kind == .tt or f.tail != null or f.start >= f.end) return whole;
+        if (s.input.tokens.tags[f.start] != .open_none or s.input.mate(f.start) != f.end - 1) return whole;
+        return .{ f.start + 1, f.end - 1 };
+    }
+
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
         // Macro arguments preserve nonterminals. In ordinary syntax only
         // precedence-sensitive fragments still require invisible parentheses.
@@ -280,17 +288,7 @@ const State = struct {
             .expr, .expr_2021, .ty, .pat, .pat_param => .syntax,
             .vis, .stmt, .block, .path, .meta, .literal, .item => .forward,
         };
-        var start = f.start;
-        var end = f.end;
-        if (f.tail == null and
-            f.kind != .tt and
-            start < end and
-            s.input.tokens.tags[start] == .open_none and
-            s.input.mate(start) == end - 1)
-        {
-            start += 1;
-            end -= 1;
-        }
+        const start, const end = s.inside(f);
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
         // A statement keeps its group: no `;` has to follow it.
@@ -298,6 +296,7 @@ const State = struct {
         var marker = try s.mark(i);
         marker.wrap = if (f.kind == .stmt) .statement else if (grouping == .forward) .forward else .syntax;
         if (grouped) try s.append(.open_none, .empty, marker);
+        const first = s.rows.len;
         // Of a tree in delimiters, those and not what is inside.
         if (start < end and (f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare))) {
             try s.note(s.input.origin(start), marker);
@@ -323,9 +322,7 @@ const State = struct {
                 continue;
             }
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
-                var origin = s.input.origin(k + 1);
-                if (k + 3 >= end) origin.spacing = .alone;
-                try s.append(tags[k + 1], s.input.tokens.text.at(k + 1), origin);
+                try s.append(tags[k + 1], s.input.tokens.text.at(k + 1), s.input.origin(k + 1));
                 k += 2;
                 continue;
             }
@@ -339,20 +336,17 @@ const State = struct {
                 .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
                 else => {},
             };
-            // The last token of a capture stands alone. With a tail, that is the tail below.
-            if (f.kind != .tt and f.tail == null and k + 1 == end) {
-                origin.spacing = if (f.kind == .ident) .captured else .alone;
-            }
             try s.append(s.input.tokens.tags[k], s.input.tokens.text.at(k), origin);
         }
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);
             // A type ends before the rest of the token. A `tt` is that rest and is spaced as the token was.
-            if (f.kind != .tt) {
-                origin.joint = false;
-                origin.spacing = .alone;
-            }
+            origin.joint = origin.joint and f.kind == .tt;
             try s.append(prefix, .empty, origin);
+        }
+        // The last token of a capture stands alone.
+        if (f.kind != .tt and s.rows.len != first) {
+            s.rows.items(.origin)[s.rows.len - 1].spacing = if (f.kind == .ident) .captured else .alone;
         }
         if (grouped) try s.append(.close_none, .empty, marker);
     }

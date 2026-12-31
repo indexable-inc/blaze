@@ -4,6 +4,8 @@ const P = @import("parse.zig").Parser;
 const E = @import("parse.zig").Error;
 const t = @import("tree.zig");
 const Tag = @import("tokens.zig").Tag;
+const Symbol = @import("../ids.zig").Symbol;
+const known = @import("../symbols.zig").known;
 const types = @import("types.zig");
 const expr = @import("expr.zig");
 const attrs = @import("attrs.zig").attrs;
@@ -280,6 +282,8 @@ fn outlives(p: *P) E!t.List {
 /// Whether a bound can begin here. After a `+`, anything else ends the list.
 fn beginsBound(p: *const P) bool {
     return switch (p.tag()) {
+        .lt,
+        .shl,
         .lifetime,
         .l_paren,
         .question,
@@ -294,9 +298,31 @@ fn beginsBound(p: *const P) bool {
         .kw_Self,
         .kw_super,
         .kw_crate,
+        .raw_ident,
         => true,
         .l_bracket => p.peek(1) == .kw_const and p.peek(2) == .r_bracket,
-        else => lt(p.tag()) or p.ident(),
+        else => p.ident() and !reserved(p.tokens.text.at(p.pos)),
+    };
+}
+
+/// A word that Rust reserves and that has no tag of its own.
+fn reserved(word: Symbol) bool {
+    return switch (word) {
+        known("_"),
+        known("abstract"),
+        known("become"),
+        known("box"),
+        known("do"),
+        known("final"),
+        known("macro"),
+        known("override"),
+        known("priv"),
+        known("typeof"),
+        known("unsized"),
+        known("virtual"),
+        known("yield"),
+        => true,
+        else => false,
     };
 }
 

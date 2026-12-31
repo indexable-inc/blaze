@@ -607,6 +607,7 @@ pub const Input = struct {
     first: u32,
     last: u32,
     caller: ?*const @import("crate.zig").Crate = null,
+    /// Where the last fragment ended inside of a token. Only `take` reads it.
     split: ?entry.Split = null,
     projection: ?Projection = null,
 
@@ -899,7 +900,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
     try t.expect(try run(a, pattern, 0, end, single, 0, 1, null) == null);
     // A keyword that begins no type ends the arm, and a path or a pattern takes it as before.
     const parse = @import("../syntax/parse.zig").parse;
-    for ([_]struct { []const u8, []const u8, bool }{
+    for ([_]struct { []const u8, []const u8, error{InvalidFragment}!bool }{
         .{ "$ty:path { $($field:ident : $fty:ty),* $(,)? }", "Block(bytes: [u8; 16])", false },
         .{ "$ty:ident ( $($bind:ident : $fty:ty),* $(,)? )", "Block(bytes: [u8; 16])", true },
         .{ "$ty:path", "::m::Block(bytes: [u8; 16])", false },
@@ -917,6 +918,13 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         .{ "$t:ty [ const $b:block ]", "dyn A + [const { 1 }]", true },
         .{ "$($n:tt : $t:ty)*", "x: u8 += : u8", true },
         .{ "$($n:tt : $t:ty)*", "x: u8 += 1", false },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + yield : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + _ : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + <- : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + r#yield : u8", false },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + + : u8", error.InvalidFragment },
+        .{ "$($n:tt : $t:ty)*", "x: A + += : u8", error.InvalidFragment },
+        .{ "$($n:tt : $t:ty)*", "x: &u8 + : u8", error.InvalidFragment },
         .{ "$x:expr", "const { 1 }", false },
         .{ "$x:expr", "if a {} else {}", true },
         .{ "$x:expr", "pub struct", false },
@@ -927,7 +935,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         errdefer std.debug.print("{s} on {s}\n", .{ case[0], case[1] });
         const rule = try tt.lex(a, symbols, case[0], .rust2021);
         const input = try tt.lex(a, symbols, case[1], .rust2021);
-        const caps = try run(
+        const caps = run(
             a,
             rule,
             0,
@@ -937,6 +945,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
             @intCast(input.tokens.tags.len - 1),
             parse,
         );
-        try t.expectEqual(case[2], caps != null);
+        const got = if (caps) |found| found != null else |e| e;
+        try t.expectEqual(@as(anyerror!bool, case[2]), got);
     }
 }

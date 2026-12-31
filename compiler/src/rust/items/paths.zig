@@ -209,10 +209,10 @@ fn argumentsFor(
 }
 
 /// The name that says what a path is.
-fn lastSegment(q: anytype, d: Def, n: Index) Index {
+fn lastSegment(q: anytype, d: Def, n: Index) ?Index {
     const tr = &q.source(d).tree;
     const segments = tr.list(tr.as(.path, n).segments);
-    return if (segments.len == 0) n else segments[segments.len - 1];
+    return if (segments.len == 0) null else segments[segments.len - 1];
 }
 
 pub fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
@@ -231,10 +231,19 @@ pub fn resolved(q: anytype, d: Def, n: Index, what: []const u8) Error!@import(".
 }
 
 pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!TraitRef {
-    const name = lastSegment(q, d, n);
+    const named = try namedTrait(q, d, n);
+    return makeRef(q, d, c, named.def, named.segment, subject);
+}
+
+/// The trait that a path names, before its arguments are read.
+fn namedTrait(q: anytype, d: Def, n: Index) Error!struct { def: Def, segment: Index } {
+    const segment = lastSegment(q, d, n) orelse return q.fail(d, not_a_trait);
     const r = try resolved(q, d, n, "unresolved trait");
-    if (name == n or r.unresolved != 0 or r.res != .def) return q.failAt(d, name, not_a_trait);
-    return makeRef(q, d, c, r.res.def, name, subject);
+    if (r.res != .def or r.unresolved != 0) return q.failAt(d, segment, not_a_trait);
+    return switch (q.kind(r.res.def)) {
+        .trait, .trait_alias => .{ .def = r.res.def, .segment = segment },
+        else => q.failAt(d, segment, not_a_trait),
+    };
 }
 
 /// `list` without the binder around it, whose lifetimes join another binder after its first `into`.
@@ -436,19 +445,15 @@ pub const Search = struct {
     // Decide whether the trait contributes before lowering any argument.
     // Otherwise T: A<T::X> + B recurses into A while searching B for X.
     fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
-        const name = lastSegment(q, d, n);
-        const r = try resolved(q, d, n, "unresolved projection bound");
-        if (r.res != .def or r.unresolved != 0) return q.failAt(d, name, not_a_trait);
-        const target = r.res.def;
-        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.failAt(d, name, not_a_trait);
+        const named = try namedTrait(q, d, n);
         var probe: Search = .{ .name = s.name };
-        try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
+        try probe.visit(q, d, .{ .def = named.def, .args = try q.identity(named.def) });
         if (probe.found == null) return;
-        const written = try traitRef(q, d, c, n, subject);
+        const written = try makeRef(q, d, c, named.def, named.segment, subject);
         // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a
         // cycle.
         const tr = &q.source(d).tree;
-        const given = tr.as(.segment, name).args;
+        const given = tr.as(.segment, named.segment).args;
         if (given != .none and tr.tag(given) == .angle_args) {
             for (tr.list(tr.as(.angle_args, given).args)) |child| {
                 if (tr.tag(child) != .assoc_eq) continue;
@@ -471,8 +476,7 @@ pub const Search = struct {
             if (b.flags.maybe or b.flags.negative) continue;
             if (b.binder.len != 0 and binder.len != 0) return q.fail(d, "E0316");
             const names = if (b.binder.len != 0) b.binder else binder;
-            const segments = tr.list(tr.as(.path, b.path).segments);
-            const a = if (segments.len == 0) .none else tr.as(.segment, segments[segments.len - 1]).args;
+            const a = if (lastSegment(q, d, b.path)) |segment| tr.as(.segment, segment).args else .none;
             const input = a != .none and tr.tag(a) == .paren_args;
             var ctx: Context = .{
                 .binder = .of(q, d, names),

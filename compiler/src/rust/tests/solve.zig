@@ -2402,6 +2402,11 @@ test "rust.body a list of bounds takes the `+` of a `+=`" {
     t.row("fn f(x:P<dyn A>){put!(dyn A+ =x)}", null);
     t.row("fn f(){put!(&u8+=1)}", error.NameFault);
     t.row("fn f(x:S)->u8{x.0} struct S<T:A+=u8>(T);", null);
+    // A captured type is whole, so the `+` after it is a token of the macro.
+    t.row(
+        "fn f(){} macro_rules! rest{($($n:tt:$t:ty)*)=>{}} macro_rules! w{($t:ty)=>{rest!(x:$t+:u8);}} w!(u8);",
+        null,
+    );
     try t.end();
 }
 

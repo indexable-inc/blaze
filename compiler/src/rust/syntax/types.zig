@@ -128,7 +128,10 @@ fn parse(p: *P, plus: bool) E!t.Index {
     const at = p.at();
     const bound = p.bound;
     p.bound = false;
+    const captured = p.tag() == .open_none;
     const base = try primary(p, plus);
+    // Bounds took every `+` that they can have. A captured type is whole, and what follows it is the macro's.
+    if (plus and !captured and p.begins(.plus)) return p.fail("expected a path on the left-hand side of `+`");
     if (bound and p.tree.tag(base) == .ty_pattern) {
         return p.add(at, .{ .ty_pattern = .{
             .ty = .none,
