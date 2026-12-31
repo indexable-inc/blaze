@@ -467,7 +467,7 @@ pub const Kept = struct {
     ) !?*Kept {
         const f = parseFile(bytes) orelse return null;
         const key = passKey(given);
-        const verified = reuse.Reuse.readMatchingScoped(db, &facts, key, f.graph, scope) orelse return null;
+        const verified = reuse.Reuse.readMatchingScoped(db, &facts, key, f.graph, scope, team) orelse return null;
         return try finishOpen(a, backing, db, past, facts, lookup, key, scope, verified, false, f, team);
     }
 
@@ -491,6 +491,7 @@ pub const Kept = struct {
             passKey(seed.key),
             sf.graph,
             seed.limit,
+            team,
         ) orelse return null;
         return try finishOpen(a, backing, db, past, facts, lookup, passKey(given), scope, verified, true, sf, team);
     }
