@@ -2393,6 +2393,22 @@ test "rust.body an object is called through a supertrait whose arguments bind a 
     try t.end();
 }
 
+test "rust.body a forwarded statement cannot start a type capture" {
+    var t: Table = .{ .before =
+        \\#[lang="sized"] trait Sized {}
+        \\macro_rules! choose {
+        \\    ($t:ty = $e:expr) => { 1 };
+        \\    ($s:stmt) => { 2 };
+        \\}
+        \\macro_rules! forward {
+        \\    ($s:stmt) => { choose!($s) };
+        \\}
+    };
+    t.row("const CHECK: [(); 2] = [(); forward!(x += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(x += 1)];", null);
+    try t.end();
+}
+
 test "rust.body a list of bounds takes the `+` of a `+=`" {
     var t: Table = .{
         .before = "macro_rules! put{($t:ty=$e:expr)=>{{let x:P<$t>=$e;}}} ",

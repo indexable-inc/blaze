@@ -29,6 +29,7 @@ const Crate = @import("../names/crate.zig").Crate;
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
+const TokenTag = @import("../syntax/tokens.zig").Tag;
 const Transcript = @import("records.zig").Transcript;
 const Location = host.server.Location;
 const S = []const u8;
@@ -923,7 +924,7 @@ const Run = struct {
 const Spans = struct {
     const Variables = @import("../names/transcribe.zig").Variables;
     const Written = @import("../names/transcribe.zig").Written;
-    const Compound = struct { first: u32, tag: @import("../syntax/tokens.zig").Tag };
+    const Compound = struct { first: u32, tag: TokenTag };
 
     a: A,
     origins: ArrayList(Tokens.Origin) = .empty,
@@ -1007,23 +1008,13 @@ test "rust.host split captures send a source span for each punctuation character
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const symbols = try a.create(tt.Symbols);
-    try symbols.init(a);
-    defer symbols.deinit();
     const src =
         \\macro_rules! sink { ($($x:tt)*) => {} }
         \\macro_rules! rest { ($($n:tt : $t:ty)*) => { sink!{$($n $t)*} } }
         \\rest!(x:Vec<u8>>=:Vec<Vec<u8>>=:u8);
     ;
-    const c = try Fixture.names.build(a, .{
-        .symbols = symbols,
-        .id = @fromBackingInt(0),
-        .name = "example",
-        .file = src,
-        .read = proc.Fake.read,
-        .edition = .rust2021,
-    });
-    try t.expectEqual(0, c.faults().len);
+    const c = try Fixture.example(a, src);
+    defer c.symbols.deinit();
     const suffix = mem.find(u8, src, ">>=").? + 1;
     const prefix = mem.findLast(u8, src, ">>=").?;
     var seen: usize = 0;
@@ -1056,7 +1047,7 @@ test "rust.host split captures send a source span for each punctuation character
                 try t.expectEqual(src[spot.offset], punct.ch);
                 try t.expect(punct.joint);
             }
-            const out = try expansion.tokens(a, symbols, frame, spans.origins.items, marker);
+            const out = try expansion.tokens(a, c.symbols, frame, spans.origins.items, marker);
             try t.expectEqual(tag, out.tags[0]);
             try t.expectEqualDeep(token.span, out.origin.at(0).span);
             seen += 1;
@@ -1065,8 +1056,59 @@ test "rust.host split captures send a source span for each punctuation character
     try t.expectEqual(2, seen);
 }
 
+test "rust.host reassembled punctuation spans the missing middle character" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "macro_rules! sink { ($x:tt) => {} } sink!(>>=);";
+    const c = try Fixture.example(a, src);
+    defer c.symbols.deinit();
+    const file = c.view(@fromBackingInt(0));
+    const at: u32 = @intCast(mem.findScalar(TokenTag, file.tokens.tags, .shr_eq).?);
+    var first: Spans = .{ .a = a };
+    const frame = try first.encode(.{ .view = file, .first = at, .last = at + 1 });
+    _ = try first.finish(&.empty);
+    var storage: [3]b.Tree = undefined;
+    const trees = try b.decode(frame, &storage);
+    try t.expectEqual(3, trees.len);
+    var bytes: [128]u8 = undefined;
+    const answer = try b.encode(&bytes, &.{ trees[0], trees[2] });
+    const out = try expansion.tokens(a, c.symbols, answer, first.origins.items, file.origin(at));
+    try t.expectEqual(.gt_eq, out.tags[0]);
+    const view = try tt.index(a, c.symbols, out, @fromBackingInt(1));
+    var second: Spans = .{ .a = a };
+    const next = try second.encode(.{ .view = view, .first = 0, .last = 1 });
+    _ = try second.finish(&.empty);
+    const puncts = try b.decode(next, &storage);
+    try t.expectEqual(2, puncts.len);
+    for (puncts, ">=") |tree, ch| {
+        try t.expectEqual(ch, tree.punct.ch);
+        const origin = second.origins.items[@backingInt(tree.punct.span) - 1];
+        const spot = try c.findSpan(origin.span) orelse return error.MissingLocation;
+        try t.expectEqualStrings(">>=", src[spot.offset..][0..spot.len]);
+    }
+}
+
 const Fixture = struct {
     const names = @import("../names/crate.zig");
+
+    fn example(a: A, src: S) !Crate {
+        const t = std.testing;
+        const symbols = try a.create(tt.Symbols);
+        try symbols.init(a);
+        errdefer symbols.deinit();
+        const c = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "example",
+            .file = src,
+            .read = proc.Fake.read,
+            .edition = .rust2021,
+        });
+        try t.expectEqual(0, c.faults().len);
+        return c;
+    }
 
     fn read(a: A, path: S) anyerror!S {
         return Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1 << 20));
