@@ -26,6 +26,7 @@ const mem = std.mem;
 const query = @import("types/query.zig");
 const assert = std.debug.assert;
 const meta = std.meta;
+pub const Scope = @import("types/portable.zig").CrateScope;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
@@ -480,14 +481,56 @@ pub const Reuse = struct {
         return .{ out[0].items, out[1].items, out[2].items };
     }
 
-    /// With what no question says that it reads, covering crates in `facts.crates .. limit`.
+    fn hashCrate(h: *std.crypto.hash.Blake3, facts: *const Facts, c: *const @import("names/crate.zig").Crate) void {
+        c.options.hash(h);
+        h.update(&.{@intFromBool(c.quotes)});
+        // Knowing a dependency does not load its impls. A path can load it without changing any impl.
+        h.update(mem.asBytes(&c.loaded.items.len));
+        h.update(mem.sliceAsBytes(c.loaded.items));
+        h.update(&.{@intFromBool(c.procedural)});
+        // Foreign hooks are declarations, absent from the provider index above.
+        for (c.langItems()) |entry| {
+            const parent = c.column(entry.def, .parent);
+            if (parent == Def.none or c.column(parent, .kind) != .foreign_mod) continue;
+            h.update(mem.asBytes(&facts.name(entry.def)));
+            const name = c.symbols.get(entry.name);
+            h.update(mem.asBytes(&name.len));
+            h.update(name);
+        }
+        h.update(mem.asBytes(&@as(u128, 0)));
+        for (c.foreign.items) |other| {
+            h.update(mem.asBytes(&if (other) |x|
+                @as(u32, @backingInt(x.options.id))
+            else
+                @as(u32, math.maxInt(u32))));
+        }
+        // What a wrong name hides can be missing anywhere.
+        for (c.faults()) |f| {
+            h.update(mem.asBytes(&[2]u32{ @backingInt(f.code), @intCast(f.text.len) }));
+            h.update(f.text);
+        }
+        // Its attributes switch features on, everywhere in the crate.
+        if (c.rootModule()) |root| {
+            h.update(mem.asBytes(&facts.digests[
+                facts.position(root).? * facts_mod.parts +
+                    @backingInt(reads.Part.shell)
+            ]));
+        }
+    }
+
+    /// With what no question says that it reads, covering crates in `facts.crates .. scope.limit` plus optional
+    /// isolated target crate `scope.extra`.
     /// A crate's settings are in it whole, and what only its expansion read is not: that is in the definitions,
     /// which `facts.zig` compares.
-    pub fn worldKey(db: *const Database, facts: *const Facts, key: Key, limit: usize) Key {
-        assert(limit >= facts.crates);
-        assert(limit <= db.crates.unkept.len);
-        if (limit < db.crates.unkept.len) {
-            for (db.crates.unkept[limit..]) |c| assert(c.langItems().len == 0);
+    pub fn worldKeyScoped(db: *const Database, facts: *const Facts, key: Key, scope: Scope) Key {
+        assert(scope.limit >= facts.crates);
+        assert(scope.limit <= db.crates.unkept.len);
+        if (scope.extra) |extra| {
+            assert(extra >= scope.limit);
+            assert(extra < db.crates.unkept.len);
+        }
+        if (scope.limit < db.crates.unkept.len) {
+            for (db.crates.unkept[scope.limit..]) |c| assert(c.langItems().len == 0);
         }
         var h = std.crypto.hash.Blake3.init(.{});
         h.update(&.{ version, @intFromBool(db.obligations), @intFromBool(db.quotes) });
@@ -497,45 +540,28 @@ pub const Reuse = struct {
         }
         h.update(mem.asBytes(&db.teardowns.items.len));
         for (db.teardowns.items) |d| h.update(mem.asBytes(&@as(u128, facts.name(d))));
-        for (db.crates.unkept[facts.crates..limit]) |c| {
-            c.options.hash(&h);
-            h.update(&.{@intFromBool(c.quotes)});
-            // Knowing a dependency does not load its impls. A path can load it without changing any impl.
-            h.update(mem.asBytes(&c.loaded.items.len));
-            h.update(mem.sliceAsBytes(c.loaded.items));
-            h.update(&.{@intFromBool(c.procedural)});
-            // Foreign hooks are declarations, absent from the provider index above.
-            for (c.langItems()) |entry| {
-                const parent = c.column(entry.def, .parent);
-                if (parent == Def.none or c.column(parent, .kind) != .foreign_mod) continue;
-                h.update(mem.asBytes(&facts.name(entry.def)));
-                const name = c.symbols.get(entry.name);
-                h.update(mem.asBytes(&name.len));
-                h.update(name);
-            }
-            h.update(mem.asBytes(&@as(u128, 0)));
-            for (c.foreign.items) |other| {
-                h.update(mem.asBytes(&if (other) |x|
-                    @as(u32, @backingInt(x.options.id))
-                else
-                    @as(u32, math.maxInt(u32))));
-            }
-            // What a wrong name hides can be missing anywhere.
-            for (c.faults()) |f| {
-                h.update(mem.asBytes(&[2]u32{ @backingInt(f.code), @intCast(f.text.len) }));
-                h.update(f.text);
-            }
-            // Its attributes switch features on, everywhere in the crate.
-            if (c.rootModule()) |root| {
-                h.update(mem.asBytes(&facts.digests[
-                    facts.position(root).? * facts_mod.parts +
-                        @backingInt(reads.Part.shell)
-                ]));
-            }
-        }
+        for (db.crates.unkept[facts.crates..scope.limit]) |c| hashCrate(&h, facts, c);
+        if (scope.extra) |extra| hashCrate(&h, facts, db.crates.unkept[extra]);
         var out: Key = undefined;
         h.final(&out);
         return out;
+    }
+
+    pub fn worldKey(db: *const Database, facts: *const Facts, key: Key, limit: usize) Key {
+        return worldKeyScoped(db, facts, key, .{ .limit = limit });
+    }
+
+    /// Validates `bytes` once against `worldKeyScoped(db, facts, key, scope)` without copying or running `redden`.
+    pub fn readMatchingScoped(
+        db: *const Database,
+        facts: *const Facts,
+        key: Key,
+        bytes: []align(16) const u8,
+        scope: Scope,
+    ) ?VerifiedGraph {
+        const expected = worldKeyScoped(db, facts, key, scope);
+        const g = Graph.read(bytes, expected) orelse return null;
+        return .{ .key = expected, .graph = g };
     }
 
     /// Validates `bytes` once against `worldKey(db, facts, key, limit)` without copying or running `redden`.
@@ -546,9 +572,7 @@ pub const Reuse = struct {
         bytes: []align(16) const u8,
         limit: usize,
     ) ?VerifiedGraph {
-        const expected = worldKey(db, facts, key, limit);
-        const g = Graph.read(bytes, expected) orelse return null;
-        return .{ .key = expected, .graph = g };
+        return readMatchingScoped(db, facts, key, bytes, .{ .limit = limit });
     }
 
     /// Returns the unit count from a graph header if `bytes` starts with a header matching `key`
@@ -588,10 +612,11 @@ pub const Reuse = struct {
         key: Key,
         verified: VerifiedGraph,
         from_seed: bool,
+        own_scope: Scope,
         workers: []const *Database.Worker,
         team: Team,
     ) !Reuse {
-        const own_key = if (from_seed) worldKey(db, &known, key, db.crates.unkept.len) else verified.key;
+        const own_key = if (from_seed) worldKeyScoped(db, &known, key, own_scope) else verified.key;
         var r: Reuse = .{
             .a = a,
             .backing = backing,
@@ -617,8 +642,9 @@ pub const Reuse = struct {
         known: Facts,
         buckets: IdMap(u128, u128),
         key: Key,
+        own_scope: Scope,
     ) Reuse {
-        const own_key = worldKey(db, &known, key, db.crates.unkept.len);
+        const own_key = worldKeyScoped(db, &known, key, own_scope);
         return .{
             .a = a,
             .backing = backing,
@@ -654,6 +680,7 @@ pub const Reuse = struct {
             seed.key,
             verified,
             true,
+            .{ .limit = db.crates.unkept.len },
             workers,
             team,
         );
@@ -674,6 +701,7 @@ pub const Reuse = struct {
         db: *Database,
         known: Facts,
         key: Key,
+        own_scope: Scope,
         loaded: *const LoadedSeed,
     ) Reuse {
         return .{
@@ -682,7 +710,7 @@ pub const Reuse = struct {
             .db = db,
             .facts = known,
             .buckets = loaded.buckets,
-            .key = worldKey(db, &known, key, db.crates.unkept.len),
+            .key = worldKeyScoped(db, &known, key, own_scope),
             .read_key = loaded.read_key,
             .from_seed = true,
             .seed_units = loaded.old.units.len,
@@ -943,15 +971,27 @@ pub const Reuse = struct {
     }
 
     /// Clears unreachable faulty nodes and steps after stripping faulty units so future zero-edit loads skip `Turned.of`.
-    fn clearBadVertices(k: *Keep, bad: *const DynamicBitSetUnmanaged) void {
+    fn clearBadVertices(k: *Keep, bad: *const DynamicBitSetUnmanaged, only_new: bool) void {
         const node_count = k.nodes.items.len;
-        for (k.nodes.items, 0..) |*n, ni| {
-            if (!bad.isSet(ni)) continue;
-            @memset(k.edges.items[n.start..][0..n.len], .nothing);
-            n.* = .{ .start = 0, .len = 0 };
-        }
-        for (k.steps.items, 0..) |*s, si| {
-            if (bad.isSet(node_count + si)) s.from = .nothing;
+        if (only_new) {
+            for (k.new_nodes.items) |ni| {
+                if (!bad.isSet(ni)) continue;
+                const n = &k.nodes.items[ni];
+                @memset(k.edges.items[n.start..][0..n.len], .nothing);
+                n.* = .{ .start = 0, .len = 0 };
+            }
+            for (k.fresh.items) |f| {
+                if (bad.isSet(node_count + f.step)) k.steps.items[f.step].from = .nothing;
+            }
+        } else {
+            for (k.nodes.items, 0..) |*n, ni| {
+                if (!bad.isSet(ni)) continue;
+                @memset(k.edges.items[n.start..][0..n.len], .nothing);
+                n.* = .{ .start = 0, .len = 0 };
+            }
+            for (k.steps.items, 0..) |*s, si| {
+                if (bad.isSet(node_count + si)) s.from = .nothing;
+            }
         }
         assert(!hasFaultyReader(&.{
             .steps = k.steps.items,
@@ -959,6 +999,57 @@ pub const Reuse = struct {
             .pieces = k.pieces.items,
             .edges = k.edges.items,
         }));
+    }
+
+    /// Fast path when no old/donor vertex directly references `.faulty`: propagates `.faulty` over `new_nodes` and
+    /// `fresh_steps` only. Returns null if any fresh step reaches `.faulty` (which could taint old vertices) or if
+    /// fixed point is not reached within `max_passes`.
+    fn badNewVertices(
+        a: A,
+        g: *const Graph,
+        new_nodes: []const u32,
+        fresh_steps: []const Keep.Fresh,
+    ) A.Error!?DynamicBitSetUnmanaged {
+        var bad: DynamicBitSetUnmanaged = try .initEmpty(a, g.nodes.len + g.steps.len);
+        const max_passes = 8;
+        var converged = false;
+        for (0..max_passes) |_| {
+            var changed = false;
+            var i = new_nodes.len;
+            while (i > 0) {
+                i -= 1;
+                const ni = new_nodes[i];
+                if (bad.isSet(ni)) continue;
+                const n = g.nodes[ni];
+                for (g.edges[n.start..][0..n.len]) |e| {
+                    if (isFaulty(g, &bad, e)) {
+                        bad.set(ni);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            i = fresh_steps.len;
+            while (i > 0) {
+                i -= 1;
+                const si = fresh_steps[i].step;
+                const bit = g.nodes.len + si;
+                if (bad.isSet(bit)) continue;
+                if (isFaulty(g, &bad, g.steps[si].from)) {
+                    bad.set(bit);
+                    changed = true;
+                }
+            }
+            if (!changed) {
+                converged = true;
+                break;
+            }
+        }
+        if (!converged) return null;
+        for (fresh_steps) |f| {
+            if (bad.isSet(g.nodes.len + f.step)) return null;
+        }
+        return bad;
     }
 
     fn isFaulty(g: *const Graph, bad: *const DynamicBitSetUnmanaged, v: Vertex) bool {
@@ -1185,7 +1276,7 @@ pub const Reuse = struct {
         if (r.unchanged(lanes)) return null;
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes, &.{}, null);
+        var k: Keep = try .init(arena.allocator(), r, lanes, &.{}, null, false);
         for (lanes, 0..) |l, lane| {
             for (l.units.items) |u| {
                 const at = u.position * 4 + @backingInt(u.ask);
@@ -1248,7 +1339,7 @@ pub const Reuse = struct {
         }
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes, &.{}, limit);
+        var k: Keep = try .init(arena.allocator(), r, lanes, &.{}, .{ .limit = limit }, false);
         var seen: DynamicBitSetUnmanaged = try .initEmpty(k.a, r.facts.names.len * 4);
         for (lanes, 0..) |l, lane| {
             for (l.units.items) |u| {
@@ -1295,7 +1386,7 @@ pub const Reuse = struct {
             }
             k.units.shrinkRetainingCapacity(n);
             if (n == 0) return null;
-            clearBadVertices(&k, &bad);
+            clearBadVertices(&k, &bad, false);
         }
         const seed_world_key = r.worldUpTo(seed.key, limit);
         if (r.seed_units) |existing| {
@@ -1347,8 +1438,9 @@ pub const Reuse = struct {
         donors: []const Donor,
         workers: []const *Database.Worker,
         team: Team,
+        scope: ?Scope,
     ) !?[]align(16) const u8 {
-        const out = try r.saveBesideWith(a, list, keep, lanes, donors, workers, team, r.key, null) orelse return null;
+        const out = try r.saveBesideWith(a, list, keep, lanes, donors, workers, team, r.key, scope) orelse return null;
         r.old = .{};
         return out;
     }
@@ -1369,7 +1461,17 @@ pub const Reuse = struct {
     ) !?[]align(16) const u8 {
         assert(limit > r.facts.crates);
         assert(limit < r.db.crates.unkept.len);
-        return r.saveBesideWith(a, list, keep, lanes, donors, workers, team, r.worldUpTo(shared_key, limit), limit);
+        return r.saveBesideWith(
+            a,
+            list,
+            keep,
+            lanes,
+            donors,
+            workers,
+            team,
+            r.worldUpTo(shared_key, limit),
+            .{ .limit = limit },
+        );
     }
 
     fn saveBesideWith(
@@ -1382,26 +1484,54 @@ pub const Reuse = struct {
         workers: []const *Database.Worker,
         team: Team,
         out_key: Key,
-        crate_limit: ?usize,
+        scope: ?Scope,
     ) !?[]align(16) const u8 {
         for (lanes) |l| if (l.broken) return null;
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes, donors, crate_limit);
-        for (list, keep) |x, yes| {
-            if (yes) {
-                const from = switch (x.from) {
-                    .made => |m| try k.now(m.lane, m.ref),
-                    .held => |i| try k.before(0, r.old.units[i].from),
-                    .donor => |d| blk: {
-                        assert(d.id < donors.len);
-                        assert(d.unit < donors[d.id].graph.units.len);
-                        break :blk try k.before(1 + d.id, donors[d.id].graph.units[d.unit].from);
+        const try_prefix = r.all_held and r.old.units.len != 0 and r.old.facts.len != 0 and
+            r.places.len == r.old.names.len and blk: {
+            const old_src: Donor = .{ .graph = r.old, .places = r.places };
+            var from_old: usize = 0;
+            for (list, keep) |x, yes| {
+                if (!yes) continue;
+                switch (x.from) {
+                    .held => from_old += 1,
+                    .donor => |d| {
+                        if (d.id < donors.len and Keep.sameDonorSource(&old_src, &donors[d.id])) from_old += 1;
                     },
-                };
-                try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
-                try k.names.append(k.a, x.name);
+                    .made => {},
+                }
             }
+            break :blk from_old * 2 >= r.old.units.len;
+        };
+        var k: Keep = try .init(arena.allocator(), r, lanes, donors, scope, try_prefix);
+        for (list, keep) |x, yes| {
+            if (!yes) continue;
+            if (k.identity_source_0) {
+                const old_unit: ?u32 = switch (x.from) {
+                    .held => |i| i,
+                    .donor => |d| if (k.source_alias[1 + d.id] == 0) d.unit else null,
+                    .made => null,
+                };
+                if (old_unit) |i| {
+                    const old_u = r.old.units[i];
+                    assert(k.names.items[old_u.what / 4] == x.name);
+                    try k.units.append(k.a, old_u);
+                    continue;
+                }
+            }
+            const from = switch (x.from) {
+                .made => |m| try k.now(m.lane, m.ref),
+                .held => |i| try k.before(0, r.old.units[i].from),
+                .donor => |d| blk: {
+                    assert(d.id < donors.len);
+                    assert(d.unit < donors[d.id].graph.units.len);
+                    break :blk try k.before(1 + d.id, donors[d.id].graph.units[d.unit].from);
+                },
+            };
+            try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
+            try k.names.append(k.a, x.name);
         }
         try k.drain();
         const g: Graph = .{
@@ -1414,7 +1544,11 @@ pub const Reuse = struct {
             .edges = k.edges.items,
         };
         if (k.saw_faulty) {
-            const bad = try badVertices(k.a, &g);
+            const fast_bad = if (!k.old_saw_faulty)
+                try badNewVertices(k.a, &g, k.new_nodes.items, k.fresh.items)
+            else
+                null;
+            const bad = fast_bad orelse try badVertices(k.a, &g);
             var n: usize = 0;
             var i: usize = 0;
             for (keep) |*yes| {
@@ -1428,9 +1562,9 @@ pub const Reuse = struct {
                 }
             }
             k.units.shrinkRetainingCapacity(n);
-            clearBadVertices(&k, &bad);
+            clearBadVertices(&k, &bad, fast_bad != null);
         }
-        if (crate_limit != null and k.units.items.len == 0) return null;
+        if (scope != null and scope.?.extra == null and k.units.items.len == 0) return null;
         return try r.writtenWithKey(a, &k, workers, team, out_key);
     }
 
@@ -1547,7 +1681,9 @@ const Keep = struct {
     pieces: List(Piece) = .empty,
     text: List(u8) = .empty,
     /// Steps whose answers this run made.
-    fresh: List(struct { slot: u32, step: u32 }) = .empty,
+    fresh: List(Fresh) = .empty,
+    /// Indices of nodes created from `lanes` (`.node`), excluding copied `.old_node` and bulk-prefix nodes.
+    new_nodes: List(u32) = .empty,
     work: List(Work) = .empty,
     /// Where each thing stands in the new graph, or `none`: definitions by position, facts by position and part,
     /// steps by slot, nodes and buckets by their number in the lane or in the old graph.
@@ -1558,37 +1694,51 @@ const Keep = struct {
     lane_bucket: [][]u32,
     /// Source 0 is `r.old`; sources `1..` are borrowed `Donor` graphs from earlier targets on the same shelf.
     sources: []const Donor,
+    /// Maps each source index to the first identical source index `<= s` so shared graphs are never duplicated.
+    source_alias: []u32,
     source_node: [][]u32,
     source_bucket: [][]u32,
     bucket_at: IdMap(u128, u32) = .empty,
     /// By slot: the lane that made the answer, and the place in its `steps`.
     made: []Made,
-    /// Optional exclusive crate upper bound for shared library-prefix graphs.
-    crate_limit: ?usize = null,
-    /// Indexed bucket names whose owner or self-key definition lies at or above `crate_limit`.
+    /// Optional crate scope restricting facts, buckets, and steps to permitted crates.
+    scope: ?Scope = null,
+    /// Indexed bucket names whose owner or self-key definition lies outside `scope`.
     forbidden_buckets: IdMap(u128, void) = .empty,
+    /// True when `r.old` was bulk-copied as the identity prefix of `k`'s columns.
+    identity_source_0: bool = false,
     saw_faulty: bool = false,
+    old_saw_faulty: bool = false,
 
     fn markFaulty(k: *Keep) Vertex {
         k.saw_faulty = true;
         return .faulty;
     }
 
-    fn defInLimit(limit: usize, d: Def) bool {
-        return d == Def.none or (!d.isMade() and d.crate < limit);
+    fn inScope(k: *const Keep, d: Def) bool {
+        const s = k.scope orelse return true;
+        return s.allowsDef(d);
     }
 
-    fn inLimit(k: *const Keep, d: Def) bool {
-        const limit = k.crate_limit orelse return true;
-        return defInLimit(limit, d);
-    }
-
-    fn posInLimit(k: *const Keep, position: usize) bool {
-        const limit = k.crate_limit orelse return true;
+    fn posInScope(k: *const Keep, position: usize) bool {
+        const s = k.scope orelse return true;
         const d = k.r.db.definitions[k.r.facts.below + position];
-        return d != Def.none and d.crate < limit;
+        return d != Def.none and s.allowsCrate(d.crate);
     }
 
+    fn sameDonorSource(a: *const Donor, b: *const Donor) bool {
+        return a.graph.nodes.ptr == b.graph.nodes.ptr and
+            a.graph.nodes.len == b.graph.nodes.len and
+            a.graph.edges.ptr == b.graph.edges.ptr and
+            a.graph.edges.len == b.graph.edges.len and
+            a.graph.steps.ptr == b.graph.steps.ptr and
+            a.graph.facts.ptr == b.graph.facts.ptr and
+            a.graph.buckets.ptr == b.graph.buckets.ptr and
+            a.places.ptr == b.places.ptr and
+            a.places.len == b.places.len;
+    }
+
+    const Fresh = struct { slot: u32, step: u32 };
     const none = math.maxInt(u32);
     const Made = struct { lane: u32 = none, at: u32 = 0 };
     const SourceRef = struct { source: u32, index: u32 };
@@ -1611,7 +1761,8 @@ const Keep = struct {
         r: *const Reuse,
         lanes: []const *const Reads,
         donors: []const Donor,
-        crate_limit: ?usize,
+        scope: ?Scope,
+        try_prefix: bool,
     ) A.Error!Keep {
         const count = r.facts.names.len;
         const made = try a.alloc(Made, count * width);
@@ -1627,6 +1778,7 @@ const Keep = struct {
         const sources = try a.alloc(Donor, 1 + donors.len);
         sources[0] = .{ .graph = r.old, .places = r.places };
         @memcpy(sources[1..], donors);
+        const source_alias = try a.alloc(u32, sources.len);
         const source_node = try a.alloc([]u32, sources.len);
         const source_bucket = try a.alloc([]u32, sources.len);
         var cap_names: usize = 0;
@@ -1636,10 +1788,17 @@ const Keep = struct {
         var cap_units: usize = 0;
         var cap_nodes: usize = 0;
         var cap_edges: usize = 0;
-        for (sources, source_node, source_bucket) |src, *sn, *sb| {
+        for (sources, 0..) |src, s| {
             assert(src.graph.units.len == 0 or src.places.len == src.graph.names.len);
-            sn.* = try blank(a, src.graph.nodes.len);
-            sb.* = try blank(a, src.graph.buckets.len);
+            source_alias[s] = @intCast(s);
+            for (0..s) |prev| {
+                if (sameDonorSource(&sources[prev], &src)) {
+                    source_alias[s] = source_alias[prev];
+                    break;
+                }
+            }
+            source_node[s] = &.{};
+            source_bucket[s] = &.{};
             cap_names = @max(cap_names, src.graph.names.len);
             cap_facts = @max(cap_facts, src.graph.facts.len);
             cap_buckets = @max(cap_buckets, src.graph.buckets.len);
@@ -1648,6 +1807,10 @@ const Keep = struct {
             cap_nodes = @max(cap_nodes, src.graph.nodes.len);
             cap_edges = @max(cap_edges, src.graph.edges.len);
         }
+        const effective_scope: ?Scope = if (scope) |sc|
+            if (sc.restricts(r.db.crates.unkept.len)) sc else null
+        else
+            null;
         var k: Keep = .{
             .a = a,
             .r = r,
@@ -1658,12 +1821,13 @@ const Keep = struct {
             .lane_node = nodes,
             .lane_bucket = buckets,
             .sources = sources,
+            .source_alias = source_alias,
             .source_node = source_node,
             .source_bucket = source_bucket,
             .made = made,
-            .crate_limit = crate_limit,
+            .scope = effective_scope,
         };
-        if (crate_limit) |limit| {
+        if (effective_scope) |sc| {
             if (cap_buckets != 0) {
                 const Tag = meta.Tag(query.SelfKey);
                 var it = r.db.index.ranges.iterator();
@@ -1671,8 +1835,8 @@ const Keep = struct {
                     const owner = Def.fromRaw(e.key_ptr.owner);
                     const payload_bad = (e.key_ptr.tag == @backingInt(Tag.def) or
                         e.key_ptr.tag == @backingInt(Tag.dynamic)) and
-                        !defInLimit(limit, Def.fromRaw(e.key_ptr.payload));
-                    if (!defInLimit(limit, owner) or payload_bad) {
+                        !sc.allowsDef(Def.fromRaw(e.key_ptr.payload));
+                    if (!sc.allowsDef(owner) or payload_bad) {
                         const key: reads.Bucket = .{
                             e.key_ptr.owner,
                             e.key_ptr.tag,
@@ -1692,9 +1856,111 @@ const Keep = struct {
         try k.units.ensureTotalCapacity(a, cap_units + cap_units / 8);
         try k.nodes.ensureTotalCapacity(a, cap_nodes + cap_nodes / 8);
         try k.edges.ensureTotalCapacity(a, cap_edges + cap_edges / 8);
-        try k.work.ensureTotalCapacity(a, cap_nodes + cap_steps);
-        try k.facts.append(a, .{ .digest = 0, .what = none });
+        if (try_prefix and try k.trySeedPrefix()) {
+            k.identity_source_0 = true;
+        } else {
+            try k.work.ensureTotalCapacity(a, cap_nodes + cap_steps);
+            try k.facts.append(a, .{ .digest = 0, .what = none });
+        }
+        for (sources, 0..) |src, s| {
+            const canon = source_alias[s];
+            if (k.identity_source_0 and canon == 0) continue;
+            if (canon == s) {
+                source_node[s] = try blank(a, src.graph.nodes.len);
+                source_bucket[s] = try blank(a, src.graph.buckets.len);
+            } else {
+                source_node[s] = source_node[canon];
+                source_bucket[s] = source_bucket[canon];
+            }
+        }
         return k;
+    }
+
+    /// Bulk-copies `r.old` directly as the identity prefix of `k` when every fact, bucket, and step is valid and
+    /// unique in `k.scope`, skipping per-node worklist traversal for all vertices in `r.old`.
+    fn trySeedPrefix(k: *Keep) A.Error!bool {
+        const g = &k.r.old;
+        const places = k.r.places;
+        assert(k.r.all_held);
+        assert(g.facts.len != 0);
+        assert(places.len == g.names.len);
+        // Validate every fact, bucket, and step before committing any column copy.
+        for (g.facts[1..], 1..) |f, i| {
+            const pos = places[f.what / 4];
+            if (pos == Reuse.gone or !k.posInScope(pos)) {
+                k.rollbackSeedPrefix(i, 0);
+                return false;
+            }
+            const fi = pos * facts_mod.parts + f.what % 4;
+            if (k.r.facts.digests[fi] != f.digest or k.fact_at[fi] != none) {
+                k.rollbackSeedPrefix(i, 0);
+                return false;
+            }
+            k.fact_at[fi] = @intCast(i);
+        }
+        for (g.steps, 0..) |s, i| {
+            const pos = places[s.what / width];
+            if (pos == Reuse.gone or !k.posInScope(pos)) {
+                k.rollbackSeedPrefix(g.facts.len, i);
+                return false;
+            }
+            const slot = pos * width + s.what % width;
+            if (k.step_at[slot] != none) {
+                k.rollbackSeedPrefix(g.facts.len, i);
+                return false;
+            }
+            k.step_at[slot] = @intCast(i);
+        }
+        if (k.forbidden_buckets.count() != 0) {
+            for (g.buckets) |b| {
+                if (k.forbidden_buckets.contains(b.name)) {
+                    k.rollbackSeedPrefix(g.facts.len, g.steps.len);
+                    return false;
+                }
+            }
+        }
+        try k.bucket_at.ensureTotalCapacity(k.a, @intCast(g.buckets.len + g.buckets.len / 8));
+        for (g.buckets, 0..) |b, i| {
+            const slot = k.bucket_at.getOrPutAssumeCapacity(b.name);
+            if (slot.found_existing) {
+                k.bucket_at.clearRetainingCapacity();
+                k.rollbackSeedPrefix(g.facts.len, g.steps.len);
+                return false;
+            }
+            slot.value_ptr.* = @intCast(i);
+        }
+        for (places, 0..) |pos, i| {
+            if (pos != Reuse.gone and k.name_at[pos] == none) k.name_at[pos] = @intCast(i);
+        }
+        k.names.appendSliceAssumeCapacity(g.names);
+        k.facts.appendSliceAssumeCapacity(g.facts);
+        k.buckets.appendSliceAssumeCapacity(g.buckets);
+        k.steps.appendSliceAssumeCapacity(g.steps);
+        k.nodes.appendSliceAssumeCapacity(g.nodes);
+        k.edges.appendSliceAssumeCapacity(g.edges);
+        for (g.steps, 0..) |s, i| {
+            const slot: u32 = @intCast(places[s.what / width] * width + s.what % width);
+            if (k.made[slot].lane != none) {
+                k.steps.items[i].digest = 0;
+                k.steps.items[i].from = .nothing;
+                try k.fresh.append(k.a, .{ .slot = slot, .step = @intCast(i) });
+                try k.work.append(k.a, .{ .step = .{ .slot = slot, .to = @intCast(i) } });
+            }
+        }
+        return true;
+    }
+
+    fn rollbackSeedPrefix(k: *Keep, facts_done: usize, steps_done: usize) void {
+        const g = &k.r.old;
+        const places = k.r.places;
+        for (g.facts[1..facts_done]) |f| {
+            const pos = places[f.what / 4];
+            k.fact_at[pos * facts_mod.parts + f.what % 4] = none;
+        }
+        for (g.steps[0..steps_done]) |s| {
+            const pos = places[s.what / width];
+            k.step_at[pos * width + s.what % width] = none;
+        }
     }
 
     fn name(k: *Keep, position: usize) A.Error!u32 {
@@ -1722,7 +1988,7 @@ const Keep = struct {
     }
 
     fn fact(k: *Keep, position: usize, part: usize) A.Error!Vertex {
-        if (!k.posInLimit(position)) return k.markFaulty();
+        if (!k.posInScope(position)) return k.markFaulty();
         const i = position * facts_mod.parts + part;
         const at = &k.fact_at[i];
         if (at.* == none) {
@@ -1751,6 +2017,7 @@ const Keep = struct {
         if (at.* == none) {
             at.* = @intCast(k.nodes.items.len);
             try k.nodes.append(k.a, .{ .start = 0, .len = 0 });
+            if (comptime tag == .node) try k.new_nodes.append(k.a, at.*);
             var w = work;
             w.to = at.*;
             try k.work.append(k.a, @unionInit(Work, @tagName(tag), w));
@@ -1760,7 +2027,7 @@ const Keep = struct {
 
     /// An answer that this run made is taken before an old one, which can hold and still have read other things.
     fn step(k: *Keep, slot: u32, old: ?SourceRef) A.Error!Vertex {
-        if (!k.posInLimit(slot / width)) return k.markFaulty();
+        if (!k.posInScope(slot / width)) return k.markFaulty();
         const at = &k.step_at[slot];
         if (at.* == none) {
             const fresh = k.made[slot].lane != none;
@@ -1798,11 +2065,11 @@ const Keep = struct {
             .fact => k.fact((ref.index - 1) / facts_mod.parts, (ref.index - 1) % facts_mod.parts),
             .bucket => blk: {
                 const key = k.lanes[lane].buckets.keys()[ref.index];
-                if (k.crate_limit != null) {
-                    if (!k.inLimit(.fromRaw(key[0]))) break :blk k.markFaulty();
+                if (k.scope != null) {
+                    if (!k.inScope(.fromRaw(key[0]))) break :blk k.markFaulty();
                     const Tag = meta.Tag(query.SelfKey);
                     if (key[1] == @backingInt(Tag.def) or key[1] == @backingInt(Tag.dynamic)) {
-                        if (!k.inLimit(.fromRaw(key[2]))) break :blk k.markFaulty();
+                        if (!k.inScope(.fromRaw(key[2]))) break :blk k.markFaulty();
                     }
                 }
                 break :blk k.bucket(&k.lane_bucket[lane][ref.index], k.r.facts.bucketName(key));
@@ -1814,7 +2081,9 @@ const Keep = struct {
     fn before(k: *Keep, source: u32, v: Vertex) (A.Error || error{StaleRead})!Vertex {
         if (v == Vertex.nothing) return v;
         assert(source < k.sources.len);
-        const src = &k.sources[source];
+        const canon = k.source_alias[source];
+        if (k.identity_source_0 and canon == 0) return v;
+        const src = &k.sources[canon];
         const g = &src.graph;
         switch (v.kind) {
             .fact => {
@@ -1825,11 +2094,11 @@ const Keep = struct {
             .bucket => {
                 const called = g.buckets[v.index].name;
                 if (k.forbidden_buckets.contains(called)) return k.markFaulty();
-                return k.bucket(&k.source_bucket[source][v.index], called);
+                return k.bucket(&k.source_bucket[canon][v.index], called);
             },
             .node => return k.node(
-                &k.source_node[source][v.index],
-                @as(@FieldType(Work, "old_node"), .{ .source = source, .from = v.index, .to = 0 }),
+                &k.source_node[canon][v.index],
+                @as(@FieldType(Work, "old_node"), .{ .source = canon, .from = v.index, .to = 0 }),
                 .old_node,
             ),
             .step => {
@@ -1837,7 +2106,7 @@ const Keep = struct {
                 if (src.places[what / width] == Reuse.gone) return error.StaleRead;
                 return k.step(
                     @intCast(src.places[what / width] * width + what % width),
-                    .{ .source = source, .index = v.index },
+                    .{ .source = canon, .index = v.index },
                 );
             },
             .unit, .piece => return error.StaleRead,
@@ -1849,9 +2118,10 @@ const Keep = struct {
             .node => |x| {
                 const from = k.lanes[x.lane].of(@intCast(x.from));
                 const first = k.edges.items.len;
+                try k.edges.ensureUnusedCapacity(k.a, from.len);
                 for (from) |ref| {
                     const to = try k.now(x.lane, ref);
-                    if (to != Vertex.nothing) try k.edges.append(k.a, to);
+                    if (to != Vertex.nothing) k.edges.appendAssumeCapacity(to);
                 }
                 k.nodes.items[x.to] = .{ .start = @intCast(first), .len = @intCast(k.edges.items.len - first) };
             },
@@ -1859,7 +2129,12 @@ const Keep = struct {
                 const g = &k.sources[x.source].graph;
                 const n = g.nodes[x.from];
                 const first = k.edges.items.len;
-                for (g.edges[n.start..][0..n.len]) |v| try k.edges.append(k.a, try k.before(x.source, v));
+                try k.edges.ensureUnusedCapacity(k.a, n.len);
+                for (g.edges[n.start..][0..n.len]) |v| {
+                    const to = try k.before(x.source, v);
+                    if (to == Vertex.faulty) k.old_saw_faulty = true;
+                    k.edges.appendAssumeCapacity(to);
+                }
                 k.nodes.items[x.to] = .{ .start = @intCast(first), .len = n.len };
             },
             .step => |x| {
@@ -1869,6 +2144,7 @@ const Keep = struct {
             },
             .old_step => |x| {
                 const from = try k.before(x.source, k.sources[x.source].graph.steps[x.from].from);
+                if (from == Vertex.faulty) k.old_saw_faulty = true;
                 k.steps.items[x.to].from = from;
             },
         };
@@ -1925,4 +2201,47 @@ test "rust.reuse badVertices matches reverse-BFS on DAGs, deep reverse chains, a
     const clean_nodes = [_]Node{.{ .start = 0, .len = 1 }};
     const clean_g: Graph = .{ .facts = &facts, .nodes = &clean_nodes, .edges = &clean_edges };
     try t.expect(!Reuse.hasFaultyReader(&clean_g));
+}
+
+test "rust.reuse badNewVertices matches badVertices when fresh steps are clean and falls back when tainted" {
+    const t = std.testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Old nodes 0, 1: node 0 -> fact 1 (clean), node 1 -> step 0.
+    // New nodes 2, 3, 4: node 2 -> faulty, node 3 -> node 2 (bad), node 4 -> fact 1 (clean).
+    const facts = [_]Fact{ .{ .digest = 0, .what = 0 }, .{ .digest = 1, .what = 0 } };
+    const edges = [_]Vertex{
+        .{ .kind = .fact, .index = 1 },
+        .{ .kind = .step, .index = 0 },
+        .faulty,
+        .{ .kind = .node, .index = 2 },
+        .{ .kind = .fact, .index = 1 },
+    };
+    const nodes = [_]Node{
+        .{ .start = 0, .len = 1 },
+        .{ .start = 1, .len = 1 },
+        .{ .start = 2, .len = 1 },
+        .{ .start = 3, .len = 1 },
+        .{ .start = 4, .len = 1 },
+    };
+    const new_nodes = [_]u32{ 2, 3, 4 };
+    const fresh = [_]Keep.Fresh{.{ .slot = 0, .step = 0 }};
+
+    // Case A: fresh step 0 points to clean node 4 -> fast path succeeds and matches full badVertices.
+    const clean_steps = [_]Step{.{ .digest = 0, .what = 0, .from = .{ .kind = .node, .index = 4 } }};
+    const g_clean: Graph = .{ .facts = &facts, .nodes = &nodes, .edges = &edges, .steps = &clean_steps };
+    const fast = (try Reuse.badNewVertices(a, &g_clean, &new_nodes, &fresh)).?;
+    const full = try Reuse.badVertices(a, &g_clean);
+    for (0..nodes.len + clean_steps.len) |bit| try t.expectEqual(full.isSet(bit), fast.isSet(bit));
+    try t.expect(!fast.isSet(0) and !fast.isSet(1) and fast.isSet(2) and fast.isSet(3) and !fast.isSet(4));
+
+    // Case B: fresh step 0 points to bad node 3 -> fast path returns null so caller falls back and taints old node 1.
+    const tainted_steps = [_]Step{.{ .digest = 0, .what = 0, .from = .{ .kind = .node, .index = 3 } }};
+    const g_tainted: Graph = .{ .facts = &facts, .nodes = &nodes, .edges = &edges, .steps = &tainted_steps };
+    try t.expectEqual(@as(?DynamicBitSetUnmanaged, null), try Reuse.badNewVertices(a, &g_tainted, &new_nodes, &fresh));
+    const full_tainted = try Reuse.badVertices(a, &g_tainted);
+    try t.expect(!full_tainted.isSet(0) and full_tainted.isSet(1));
+    try t.expect(full_tainted.isSet(2) and full_tainted.isSet(3) and !full_tainted.isSet(4));
 }
