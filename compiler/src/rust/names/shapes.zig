@@ -210,6 +210,15 @@ pub fn hostLink(v: tt.View, start: u32, end: u32) bool {
         (tags[3] == .str_lit or tags[3] == .raw_str_lit) and eq(u8, inside(v.word(start + 3)), "host");
 }
 
+pub fn hasLint(v: tt.View, args: Range, name: Str) bool {
+    const r: Reader = .{ .v = v, .all = args };
+    var items = r.list(args) orelse return false;
+    while (items.next()) |item| {
+        if (tt.ident(r.single(item) orelse continue) and eq(u8, v.word(item.start), name)) return true;
+    }
+    return false;
+}
+
 pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool) ?Code {
     const shape = shapes.get(name) orelse return null;
     const r: Reader = .{ .v = v, .all = .{ .start = start, .end = end } };

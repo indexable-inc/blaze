@@ -211,11 +211,8 @@ pub fn wordOf(c: *const Crate, at: Place) ?ids.Symbol {
 pub fn overflowing(c: *const Crate, at: Place) ?model.Overflowing {
     const level = model.Overflowing.of(c.text(wordOf(c, at) orelse return null)) orelse return null;
     const args = c.ast(at.buffer).as(.attr, at.node).args;
-    const v = c.view(at.buffer);
-    for (@backingInt(args.start)..@backingInt(args.end)) |i| {
-        if (eq(v.word(@intCast(i)), model.overflowing_lint)) return level;
-    }
-    return null;
+    const range: cfg.Range = .{ .start = @backingInt(args.start), .end = @backingInt(args.end) };
+    return if (@import("shapes.zig").hasLint(c.view(at.buffer), range, model.overflowing_lint)) level else null;
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {

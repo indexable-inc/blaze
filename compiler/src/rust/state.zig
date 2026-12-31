@@ -37,7 +37,6 @@ pub const Kept = struct {
     pub fn inBody(
         q: anytype,
         from: Def,
-        comptime step: std.meta.Tag(Refusal.Code),
         code: anytype,
         left: []const u8,
     ) Allocator.Error!Kept {
@@ -48,7 +47,7 @@ pub const Kept = struct {
             .from = from,
             .reason = try q.symbol(reason),
             .within = .{
-                .code = @unionInit(Refusal.Code, @tagName(step), @backingInt(code)),
+                .code = @unionInit(Refusal.Code, @tagName(@TypeOf(code).stage), @backingInt(code)),
                 .left = try q.symbol(left),
             },
         };

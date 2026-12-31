@@ -62,7 +62,6 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         w.stack.deinit(a);
         w.regions.deinit(a);
         w.pending.deinit(a);
-        w.levels.deinit(a);
     }
     const outer = c.reader;
     defer c.reader = outer;
@@ -115,8 +114,8 @@ pub const Walk = struct {
     enclosing: ?ids.Def = null,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
-    /// The attributes in the body around this place that set the level of a lint, the outer ones first.
-    levels: ArrayList(Place) = .empty,
+    /// Nested definitions inherit the winning attribute from the crate's expanded list.
+    lint: ?struct { level: Overflowing, attr: *const [1]Place } = null,
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
@@ -366,7 +365,7 @@ pub const Walk = struct {
     /// an attribute says of a lint counts for all of it, and what those before it say does not. rustc then forgets
     /// those of the function too, which is not copied.
     fn heedSignature(w: *Walk, params: tree.List) !void {
-        const around = w.levels.items.len;
+        const around = w.lint;
         for (0..params.len) |i| {
             // The attributes that a `cfg_attr` gives can move the lists.
             const n = w.ast().list(params)[i];
@@ -376,7 +375,7 @@ pub const Walk = struct {
             const attrs = try w.enabled(place, written) orelse continue;
             // rustc drops the `...` of a declaration.
             if (w.ast().tag(n) == .param and w.ast().as(.param, n).ty == .none) continue;
-            w.levels.shrinkRetainingCapacity(around);
+            w.lint = around;
             try w.heed(place, attrs);
         }
     }
@@ -822,18 +821,17 @@ pub const Walk = struct {
 
     fn heed(w: *Walk, place: Place, attrs: []const Place) !void {
         var level: ?Overflowing = null;
-        for (attrs) |at| {
+        for (attrs, 0..) |at, i| {
             const inner = attributes.overflowing(w.c, at) orelse continue;
-            try w.levels.append(w.a, at);
             level = Overflowing.scoped(level, inner);
+            if (w.lint == null or Overflowing.scoped(w.lint.?.level, inner) == inner)
+                w.lint = .{ .level = inner, .attr = attrs[i..][0..1] };
         }
         if (level) |local| try w.c.body_levels.put(w.c.a, place, local);
     }
 
-    /// `levels` as the attributes of a new definition in this body. Its own body or items are read without the body
-    /// around it.
-    pub fn leveled(w: *const Walk) !attributes.Attrs {
-        return if (w.levels.items.len == 0) .{} else .{ .places = try w.c.a.dupe(Place, w.levels.items) };
+    pub fn leveled(w: *const Walk) attributes.Attrs {
+        return if (w.lint) |lint| .{ .places = lint.attr } else .{};
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
@@ -883,7 +881,7 @@ pub const Walk = struct {
     }
 
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
-        return w.attributed(n, kind, if (kind == .anon_const) try w.leveled() else .{});
+        return w.attributed(n, kind, if (kind == .anon_const) w.leveled() else .{});
     }
 
     fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: attributes.Attrs) !ids.Def {
@@ -1002,8 +1000,8 @@ pub const Walk = struct {
         defer walker.barrier = barrier;
         const constants = walker.constants;
         defer walker.constants = constants;
-        const levels = walker.levels.items.len;
-        defer walker.levels.shrinkRetainingCapacity(levels);
+        const lint = walker.lint;
+        defer walker.lint = lint;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.

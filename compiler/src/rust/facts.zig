@@ -525,6 +525,7 @@ fn Walk(comptime To: type) type {
             const input = 8;
             const definition = 9;
             const found = 10;
+            const overflow = 11;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -616,6 +617,10 @@ fn Walk(comptime To: type) type {
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
+            if (c.body_levels.get(p)) |level| {
+                w.out.word(marks.overflow);
+                w.out.word(@backingInt(level));
+            }
             if (c.owners.path(p)) |x| try w.partial(x);
             if (c.found_paths.count() != 0) {
                 if (c.found_paths.get(p)) |paths| {

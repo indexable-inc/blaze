@@ -310,7 +310,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const outer = c.scope(owner);
     const d = try c.add(
         .{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } },
-        try around.leveled(),
+        around.leveled(),
     );
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };

@@ -1710,7 +1710,7 @@ pub const Queue = struct {
     }
 
     fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {
-        const kept = Kept.inBody(self.q, d, .flow, fault.code, "") catch |err| return err;
+        const kept = Kept.inBody(self.q, d, fault.code, "") catch |err| return err;
         self.inBody(d, kept) catch |err| return err;
         self.out.said.flow_site = .{ .crate = d.crate, .origin = fault.origin };
         return self.refused(.flow, if (fault.code.state() == .gap) error.GapFlow else error.FlowFault);
