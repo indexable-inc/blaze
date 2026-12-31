@@ -1661,3 +1661,121 @@ test "rust.reuse built settled record splices via ProgramImage and matches fresh
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib_v2 });
     try t.expectEqual(@as(?usize, 2), try BuiltRun.go(rig, out_bin, true));
 }
+
+test "rust.reuse generic associated type binding in a spliced body and new function" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head =
+        "mod part; pub trait Plain { type Out; } pub trait Map { type Item<T>; } pub struct Unit; impl Plain for Unit { type Out = i32; } impl Map for Unit { type Item<T> = T; }\n";
+    const base = head ++ "pub fn run() -> i32 { 1 }";
+    try compareSteps(4, &.{
+        .{ .lib = head ++ "pub fn run() -> i32 { 0 }", .part = "", .edited = null, .faults = false },
+        .{ .lib = base, .part = "", .edited = null, .faults = false },
+        .{
+            .lib = head ++
+                "pub fn run() -> i32 { fn take<M: Plain<Out = i32> + Map<Item<i32> = i32>>(_: M) -> i32 { 2 } take(Unit) }",
+            .part = "",
+            .edited = 1,
+            .faults = false,
+        },
+        .{
+            .lib = head ++
+                "pub fn run() -> i32 { fn bound<M: Map<Item<i32>: Copy>>(_: M) -> i32 { 3 } bound(Unit) }",
+            .part = "",
+            .edited = 1,
+            .faults = false,
+        },
+        .{
+            .lib = base ++ "\npub fn added<M: Map<Item<i32> = i32>>(_: M) -> i32 { 4 }",
+            .part = "",
+            .edited = 1,
+            .faults = false,
+        },
+    });
+}
+
+test "rust.reuse outer local lookup in a spliced body stays inside that body and its parameters" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head =
+        "mod part;\npub fn earlier(stale: i32) -> i32 { stale }\npub fn target(param: i32, #[cfg(any())] off: i32) -> i32 {";
+    const tail = "}\npub fn later(other: i32) -> i32 { other }";
+    try compareSteps(4, &.{
+        .{ .lib = head ++ " let gone = 1; gone + param " ++ tail, .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ " let gone = 2; gone + param " ++ tail, .part = "", .edited = null, .faults = false },
+        // Unrelated bindings in other functions (including parameters after target, before eof) and cfg-disabled
+        // parameters must not report outer_local.
+        .{
+            .lib = head ++ " fn inner() { stale; gone; other; off; } 1 " ++ tail,
+            .part = "",
+            .edited = 1,
+            .faults = true,
+        },
+        // A live binding in the same spliced body reports outer_local; one in a closed block does not.
+        .{
+            .lib = head ++ " let live = 1; { let closed = 2; } fn inner() { live; closed; } 1 " ++ tail,
+            .part = "",
+            .edited = 1,
+            .faults = true,
+        },
+        // A parameter of the spliced function still reports outer_local.
+        .{
+            .lib = head ++ " fn inner() { param; } 1 " ++ tail,
+            .part = "",
+            .edited = 1,
+            .faults = true,
+        },
+        // A binding declared after the local item does not report outer_local.
+        .{
+            .lib = head ++ " fn inner() { after; } let after = 1; after " ++ tail,
+            .part = "",
+            .edited = 1,
+            .faults = true,
+        },
+    });
+}
+
+test "rust.reuse edition 2015 splice classifies leading contextual keywords as identifiers" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const core_2015 =
+        \\#![feature(no_core,lang_items)] #![no_core] #[prelude_import] use prelude::rust_2021::*; pub mod prelude { pub mod rust_2015 { pub use crate::{Copy,Sized,Fn,FnMut,FnOnce}; } pub mod rust_2021 { pub use crate::{Copy,Sized,Fn,FnMut,FnOnce}; } }
+        \\#[lang="pointee_sized"] pub trait PointeeSized {} #[lang="meta_sized"] pub trait MetaSized: PointeeSized {} #[lang="sized"] pub trait Sized: MetaSized {}
+        \\#[lang="copy"] pub trait Copy {} impl Copy for i32 {} impl Copy for bool {} impl<T> Copy for &T {} #[lang="tuple_trait"] pub trait Tuple {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] pub trait FnOnce<A:Tuple> { #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self,a:A)->Self::Output; }
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] pub trait FnMut<A:Tuple>: FnOnce<A> { extern "rust-call" fn call_mut(&mut self,a:A)->Self::Output; }
+        \\#[lang="fn"] #[rustc_paren_sugar] pub trait Fn<A:Tuple>: FnMut<A> { extern "rust-call" fn call(&self,a:A)->Self::Output; } #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core_2015 });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/Cargo.toml",
+        .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2015'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    for ([_]S{
+        "pub fn first() -> i32 { 1 }",
+        "pub fn first() -> i32 { 2 }",
+    }) |lib| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
+        const said = try rig.check(a, true);
+        errdefer debug.print("{s}\n", .{said.text});
+        try t.expect(!said.faults);
+        try t.expectEqual(null, said.edited);
+    }
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/lib.rs",
+        .data = "pub fn first() -> i32 { 2 }\nasync fn added() {}",
+    });
+    const whole = try rig.check(a, false);
+    const kept_ = try rig.check(a, true);
+    errdefer debug.print("whole:\n{s}\nkept ({?d}):\n{s}\n", .{ whole.text, kept_.edited, kept_.text });
+    try t.expect(whole.faults);
+    try t.expect(kept_.faults);
+    try t.expectEqual(null, kept_.edited);
+    try t.expectEqualStrings(whole.text, kept_.text);
+}
