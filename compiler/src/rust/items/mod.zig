@@ -533,9 +533,10 @@ pub fn Database(comptime Names: type) type {
                 return q.report(d, .gap, reason);
             }
 
-            /// As `fail`, at a node of the source of `d`.
+            /// As `fail`, at a node of `source(d)`. In what a macro gave, the place is that of `d`.
             pub fn failAt(q: *Q, d: Def, n: tree.Index, reason: []const u8) Error {
-                try q.note(.{ .def = d, .state = .wrong, .reason = try q.symbol(reason), .node = n });
+                const place = if (q.bufferOf(d) == q.column(d, .place).buffer) n else .none;
+                try q.note(.{ .def = d, .state = .wrong, .reason = try q.symbol(reason), .node = place });
                 return error.Reported;
             }
 

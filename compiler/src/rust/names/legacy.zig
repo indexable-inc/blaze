@@ -37,8 +37,7 @@ pub fn of(c: *const Crate, callee: defs.Place, buf: *[16]u8) error{InvalidLegacy
     const target = r.res.def;
     if (target.owner() == c.options.id or c.column(target, .kind) != .fn_) return null;
     const at = @import("stability.zig").attribute(c, target, "rustc_legacy_const_generics") orelse return null;
-    const segments = t.list(t.as(.path, path).segments);
-    if (t.as(.segment, segments[segments.len - 1]).args != .none) return null;
+    if (t.lastArgs(path) != .none) return null;
     const h = c.home(target);
     const args = h.ast(at.buffer).as(.attr, at.node).args;
     const tokens = h.view(at.buffer).tokens;
