@@ -1294,6 +1294,7 @@ pub const Crate = struct {
     }
 
     pub fn parse(c: *Crate, v: tt.View, at: Place, origin: enum { expansion, fragment }, kind: entry.Entry) !Place {
+        debug.assert(origin == .fragment or !c.atMacroLimit(at.buffer));
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const top = c.scratch.mark();

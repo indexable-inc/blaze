@@ -15,7 +15,6 @@ const Symbol = ids.Symbol;
 const List = std.ArrayList;
 const Vis = defs.Visibility;
 const imports = @import("imports.zig");
-const recursion = @import("../recursion.zig");
 const mem = std.mem;
 const assert = std.debug.assert;
 const Context = struct {
@@ -295,10 +294,6 @@ fn writtenFile(c: *const Crate, buf: ids.Buffer) []const u8 {
 /// this one, up to here: their own sites say nothing of where in them this block is.
 pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import("late.zig").Walk) !Def {
     const buf = at.buffer;
-    if (c.macroDepth(buf) > recursion.ofCrate(c)) {
-        try c.fault(at, .recursion_limit, "block item expansion");
-        return owner;
-    }
     const outer = c.scope(owner);
     const d = try c.add(
         .{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } },
@@ -1021,7 +1016,6 @@ const Walk = struct {
     }
 
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
-        assert(!w.c.atMacroLimit(p.buffer));
         const c = w.c;
         const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
             return c.fault(p, .syntax, @errorName(err));
