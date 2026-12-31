@@ -54,8 +54,7 @@ pub const Sample = struct {
 
     /// For an `errdefer`: the source and what is wrong with it.
     pub fn print(s: *const Sample) void {
-        debug.print("{s}\n", .{s.crate.options.file});
-        for (s.crate.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
+        printCrate(&s.crate);
     }
 
     fn read(_: std.mem.Allocator, source: Str) anyerror!Str {
@@ -68,8 +67,18 @@ pub fn expectCodes(source: Str, edition: ids.Edition, want: []const Code) !void 
     var sample: Sample = undefined;
     try sample.init(source, edition);
     defer sample.deinit();
-    errdefer sample.print();
-    const faults = sample.crate.faults();
+    try expectFaults(&sample.crate, want);
+}
+
+/// Compares the codes of the faults of `crate`, in their order, and prints the crate if they differ.
+pub fn expectFaults(crate: *const front.Crate, want: []const Code) !void {
+    errdefer printCrate(crate);
+    const faults = crate.faults();
     try testing.expectEqual(want.len, faults.len);
     for (want, faults) |code, fault| try testing.expectEqual(code, fault.code);
+}
+
+fn printCrate(crate: *const front.Crate) void {
+    debug.print("{s}\n", .{crate.options.file});
+    for (crate.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
 }

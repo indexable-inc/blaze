@@ -17,6 +17,7 @@ const Crate = @import("crate.zig").Crate;
 const Walk = @import("late.zig").Walk;
 const Sample = @import("sample.zig").Sample;
 const expectCodes = @import("sample.zig").expectCodes;
+const expectFaults = @import("sample.zig").expectFaults;
 const ArrayList = std.ArrayList;
 const Place = defs.Place;
 const Str = []const u8;
@@ -96,8 +97,7 @@ pub fn discriminant(w: *Walk, n: tree.Index) anyerror!void {
 fn walk(w: *Walk, n: tree.Index, context: defs.ConstContext, scope: Scope) anyerror!void {
     const outer = w.constant_scope;
     defer w.constant_scope = outer;
-    // A constant inside a stricter one stays as strict.
-    if (scope != .ordinary or outer == .unchecked) w.constant_scope = scope;
+    w.constant_scope = scope;
     try w.constant(n, context);
 }
 
@@ -431,12 +431,9 @@ test "rust.names the crate that is checked decides what a constant can name, not
         var sample: Sample = undefined;
         try sample.init(macros, case[0]);
         defer sample.deinit();
-        errdefer sample.print();
-        try testing.expectEqual(0, sample.crate.faults().len);
+        try expectFaults(&sample.crate, &.{});
         const user = try sample.user(uses, case[1]);
-        const faults = user.faults();
-        try testing.expectEqual(case[2].len, faults.len);
-        for (case[2], faults) |code, fault| try testing.expectEqual(code, fault.code);
+        try expectFaults(&user, case[2]);
     }
 }
 
