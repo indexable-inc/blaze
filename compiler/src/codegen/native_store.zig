@@ -15,6 +15,7 @@ const opt = @import("../ir/opt.zig");
 const work_pool = @import("../fast/work_pool.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
+pub const Shelf = pack.Shelf;
 pub const TestFiles = pack.Files;
 
 /// Bit flags mixed into per-function native cache keys.
@@ -131,7 +132,7 @@ pub const Store = struct {
         for (order) |i| {
             std.debug.assert(i < m.functions.items.len);
             const key = s.keyOf(&m.functions.items[i], masks, fp_masks, flags) orelse continue;
-            if (!s.pack.rows.contains(key)) try batch.want(a, key);
+            if (!s.pack.hasRow(key)) try batch.want(a, key);
         }
         return batch;
     }
