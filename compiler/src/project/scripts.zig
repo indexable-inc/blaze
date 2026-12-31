@@ -83,7 +83,8 @@ fn usable(a: A, io: Io, home: S, store: host.images.Store) !?host.images.Parts {
 fn zigPresent(a: A, io: Io, root: S) !bool {
     for ([_]struct { S, Io.File.Kind }{ .{ "zig", .file }, .{ "lib", .directory } }) |part| {
         const name, const kind = part;
-        const stat = Io.Dir.cwd().statFile(io, try path.join(a, &.{ root, name }), .{}) catch |err|
+        const file = try path.join(a, &.{ root, name });
+        const stat = Io.Dir.cwd().statFile(io, file, .{ .follow_symlinks = false }) catch |err|
             return switch (err) {
                 error.FileNotFound,
                 error.NotDir,
@@ -1044,11 +1045,18 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     try t.expect(!try wanted.same(a, brought));
     var ordinary = brought;
     ordinary.roots = 0;
+    const away = try path.join(a, &.{ base, "away" });
+    const pinned = try host.images.Parts.compiler(a, base);
     for ([_]S{ "zig/zig", "zig/lib" }) |component| {
         try tmp.dir.rename(component, tmp.dir, "away", t.io);
-        const fallback = (try usable(a, t.io, base, ordinary)).?;
-        try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fallback.zig);
+        try t.expectEqualStrings(pinned, (try usable(a, t.io, base, ordinary)).?.zig);
         try t.expect(!try Command.staleOrdinary(a, ordinary, wanted, true));
+        if (@import("builtin").os.tag != .windows) {
+            try tmp.dir.symLink(t.io, away, component, .{ .is_directory = mem.eql(u8, component, "zig/lib") });
+            try t.expectEqualStrings(pinned, (try usable(a, t.io, base, ordinary)).?.zig);
+            try t.expect(!try Command.staleOrdinary(a, ordinary, wanted, true));
+            try tmp.dir.deleteFile(t.io, component);
+        }
         try tmp.dir.rename("away", tmp.dir, component, t.io);
     }
     try t.expect(try Command.staleOrdinary(a, ordinary, wanted, true));
@@ -1074,7 +1082,7 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     }
     try tmp.dir.rename("zig", tmp.dir, "away", t.io);
     const fetched = (try usable(a, t.io, base, brought)).?;
-    try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fetched.zig);
+    try t.expectEqualStrings(pinned, fetched.zig);
     // Until it is there, the outputs are read as they are.
     try t.expect(!try fetched.same(a, brought));
     try t.expect(!try Command.stale(a, brought, fetched, true));
