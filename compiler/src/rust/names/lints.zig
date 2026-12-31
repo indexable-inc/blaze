@@ -313,6 +313,10 @@ test "rust.names an item of a block has the lints of what is around the block" {
         .{ "fn g() { " ++ lint ++ "{ fn f() {} } }", true },
         .{ "fn g() { " ++ lint ++ "{ #[deny(overflowing_literals)] fn f() {} } }", false },
         .{ "fn g() { " ++ lint ++ "let _x = { fn f() {} }; }", true },
+        .{ "fn g() { #[allow(overflowing_literals, future_incompatible)] #[deny(overflowing_literals)] " ++
+            "{ trait T { fn m(mut self); } fn f() {} } }", false },
+        .{ "fn g() { #[forbid(overflowing_literals)] #[allow(overflowing_literals, future_incompatible)] " ++
+            "{ trait T { fn m(mut self); } fn f() {} } }", false },
         .{ "macro_rules! m { () => { { fn f() {} } } } fn g() { " ++ lint ++ "m!(); }", false },
     };
     for (cases) |case| {
@@ -343,6 +347,24 @@ test "rust.names the lint attributes of a statement do not retain every prefix o
     const f = try Fixture.function(&c);
     try testing.expect(!allowed(.overflowing_literals, &c, &c, f, c.column(f, .place), null));
     try testing.expect(fixture.arena.queryCapacity() < 4 * 1024 * 1024);
+}
+
+test "rust.names sibling blocks with items share repeated lint attributes" {
+    const lint = "#[allow(overflowing_literals)] ";
+    const block = "{ fn f() {} } ";
+    const attrs: [2048][lint.len]u8 = @splat(lint.*);
+    const siblings: [1024][block.len]u8 = @splat(block.*);
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const source = try mem.concat(fixture.arena.allocator(), u8, &.{
+        "fn g() { ", mem.sliceAsBytes(&attrs), "{ ", mem.sliceAsBytes(&siblings), "} }",
+    });
+    const c = try fixture.crate(source, .rust2021, .unsaid, null);
+    try testing.expectEqual(0, c.faults().len);
+    const f = try Fixture.function(&c);
+    try testing.expect(allowed(.overflowing_literals, &c, &c, f, c.column(f, .place), null));
+    try testing.expect(fixture.arena.queryCapacity() < attrs.len * siblings.len * @sizeOf(Place));
 }
 
 test "rust.names the attributes in the body of a function and on a parameter are read once" {
