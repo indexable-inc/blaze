@@ -545,7 +545,7 @@ pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan)
     if (start >= view.tokens.tags.len or spans.len > view.tokens.tags.len - 1 - start) return error.InvalidMacroRange;
     if (spans.len > 4_000_000) return error.MacroTokenBudgetExceeded;
     const Level = struct { close: u32, offset: usize, first: u32 };
-    var levels: [256]Level = undefined;
+    var levels: [@import("../nesting.zig").limit]Level = undefined;
     var depth: usize = 0;
     var w = b.Writer{ .rest = storage };
     try w.number(u64, 0);
