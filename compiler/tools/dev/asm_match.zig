@@ -864,7 +864,10 @@ fn spelled(gpa: Allocator, word: S, out: *ArrayList(u8)) !void {
             }
         }
         if (numbered(rest)) |escape| {
-            try out.print(gpa, "{u}", .{escape.char});
+            switch (escape.char) {
+                0...0x1f, 0x7f...0x9f, 0x2028, 0x2029 => try out.appendSlice(gpa, rest[0..escape.len]),
+                else => try out.print(gpa, "{u}", .{escape.char}),
+            }
             rest = rest[escape.len..];
             continue;
         }
