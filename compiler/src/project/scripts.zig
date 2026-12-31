@@ -271,14 +271,7 @@ pub const Command = struct {
                 replayed.close();
                 opened = null;
             } else if (shipped) |parts| {
-                if (try brokenStore(a, replayed.store)) {
-                    if (replayed.store.roots == 0) {
-                        replayed.close();
-                        opened = null;
-                    } else {
-                        try replacePublished(making, replayed, parts);
-                    }
-                }
+                if (try brokenStore(a, replayed.store)) try replacePublished(making, replayed, parts);
             }
         }
         var published = opened orelse first: {
