@@ -526,6 +526,7 @@ fn Walk(comptime To: type) type {
             const definition = 9;
             const found = 10;
             const lint = 11;
+            const foreign_literal = 12;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -616,7 +617,8 @@ fn Walk(comptime To: type) type {
                 }
             }
             w.out.word(@backingInt(kind));
-            w.token(p, @backingInt(t.token(p.node)));
+            const at = @backingInt(t.token(p.node));
+            w.token(p, at);
             if (c.owners.path(p)) |x| try w.partial(x);
             if (c.found_paths.count() != 0) {
                 if (c.found_paths.get(p)) |paths| {
@@ -626,6 +628,9 @@ fn Walk(comptime To: type) type {
             }
             // The attributes in the braces of a function also speak of the numbers before them.
             if (kind == .lit) {
+                if (@import("names/lints.zig").foreign(c, w.d, c.view(p.buffer).tokens.context(at))) {
+                    w.out.word(marks.foreign_literal);
+                }
                 if (c.numbers.get(p)) |ruling| {
                     w.out.word(marks.lint);
                     w.out.word(@backingInt(ruling));

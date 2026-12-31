@@ -1184,6 +1184,16 @@ test "rust.reuse types, traits and impls in an edited body count everywhere" {
     });
 }
 
+test "rust.reuse the overflow lint distinguishes macro text from a caller's literal" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const lib = "#[macro_export] macro_rules! make { () => { type T = S<256>; }; ($n:tt) => { type T = S<$n>; }; }";
+    const main = "struct S<const N: u8>; fn main() {} app::make!";
+    try compareSteps(4, &.{
+        .{ .lib = lib, .part = "", .main = main ++ "();", .edited = null, .faults = false },
+        .{ .lib = lib, .part = "", .main = main ++ "(256);", .edited = null, .faults = true },
+    });
+}
+
 test "rust.reuse a number that its type cannot hold hears the attributes that are there now" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const lint = "#[allow(overflowing_literals)] ";
