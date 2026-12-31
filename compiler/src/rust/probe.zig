@@ -11,6 +11,7 @@ const flow = @import("flow/mod.zig");
 const check = @import("check.zig");
 const data = @import("items/data.zig");
 const tree = @import("syntax/tree.zig");
+const Map = @import("map.zig").Map;
 const system_libraries = @import("../fast/system_libraries.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -53,6 +54,9 @@ const Verdict = struct {
     a: A,
     crates: []const *const names.Crate,
     root: ids.Crate,
+    gated: Map(defs.Place, void) = .empty,
+    /// A closure query can report its owner's lowering failure again.
+    explained: Map(ids.Def, ids.Symbol) = .empty,
     gap: ?S = null,
     rejected: ?S = null,
 
@@ -73,6 +77,7 @@ const Verdict = struct {
 
     fn itemFaults(v: *Verdict, faults: anytype) !void {
         for (faults) |f| {
+            if (v.explained.get(f.def) == f.reason) continue;
             const reason = v.crates[f.def.crate].options.symbols.get(f.reason);
             try v.note(coded(reason), reason, f.def, null, null);
         }
@@ -396,6 +401,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var written: ArrayList(gates.Use) = .empty;
     try gates.uses(mem, root, &written);
     for (written.items) |use| {
+        if (use.kind == .feature) try verdict.gated.put(mem, use.place, {});
         const word = switch (use.kind) {
             .feature => "E0658",
             .refused => "invalid_attribute",
@@ -428,7 +434,6 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             &verdict,
         ) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            error.RemovedExpression => try verdict.note(true, "invalid_attribute", d, null, null),
             // The query recorded why. Every other error names a construct.
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
         };
@@ -654,7 +659,14 @@ fn judge(
         .refused => |r| {
             try r.list(q);
             // `run` ends with every fault of the worker.
-            if (r.cause == null) return r.err;
+            if (r.cause != null) return;
+            if (r.err == error.RemovedExpression) {
+                try verdict.note(true, "invalid_attribute", d, null, null);
+            } else {
+                const origin = r.unsupported orelse return r.err;
+                if (!verdict.gated.contains(origin.place)) return r.err;
+            }
+            try verdict.explained.put(mem, d, try q.symbol(@errorName(r.err)));
             return;
         },
     };
@@ -881,14 +893,19 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     try t.expectError(error.InvalidProbeEdition, run(a, &.{"--edition=2050"}, ctx));
 }
 
-test "rust.host a compiler probe without libraries rejects cfg on a required expression" {
-    const t = std.testing;
-    const Input = struct {
+const inline_source: Context = .{
+    .host = "host",
+    .target = "target",
+    .out_dir = "/out",
+    .read = struct {
         fn read(_: A, source: S) !S {
             return source;
         }
-    };
-    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.read };
+    }.read,
+};
+
+test "rust.host a compiler probe without libraries rejects cfg on a required expression" {
+    const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -899,35 +916,29 @@ test "rust.host a compiler probe without libraries rejects cfg on a required exp
         variable,
         "pub fn f(mut a: u8) { #[cfg(any())] a = 1; }",
     }) |source| {
-        const answer = try run(a, &(args ++ [_]S{source}), ctx);
+        const answer = try run(a, &(args ++ [_]S{source}), inline_source);
         try t.expect(answer == .rejected);
         try t.expectStringStartsWith(answer.rejected, "invalid_attribute ");
     }
     const moved = "pub fn f(a: u8) { #[cfg(any())] let _ = a; }";
-    try t.expect(try run(a, &(args ++ [_]S{moved}), ctx) == .stdout);
+    try t.expect(try run(a, &(args ++ [_]S{moved}), inline_source) == .stdout);
     const both = variable ++ "\npub async fn later() {}";
-    const answer = try run(a, &(args ++ [_]S{both}), ctx);
+    const answer = try run(a, &(args ++ [_]S{both}), inline_source);
     try t.expect(answer == .gap);
     try t.expectStringStartsWith(answer.gap, "GapAsyncProbe ");
 }
 
 test "rust.host a compiler probe ignores attributes of a removed macro statement" {
     const t = std.testing;
-    const Input = struct {
-        fn read(_: A, source: S) !S {
-            return source;
-        }
-    };
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.read };
     const args = [_]S{ "--crate-type=lib", "--edition=2021" };
     const source = "macro_rules! m { () => { #[cfg(any())] { 1 } } } pub fn f() { #[allow(unused)] m!() }";
-    const answer = try run(a, &(args ++ [_]S{source}), ctx);
+    const answer = try run(a, &(args ++ [_]S{source}), inline_source);
     try t.expect(answer == .stdout);
     const active = try std.mem.replaceOwned(u8, a, source, "any()", "all()");
-    const kept = try run(a, &(args ++ [_]S{active}), ctx);
+    const kept = try run(a, &(args ++ [_]S{active}), inline_source);
     try t.expect(kept == .gap);
     try t.expectStringStartsWith(kept.gap, "unjudged attribute of an expression ");
 }
@@ -1176,6 +1187,9 @@ test "rust.host a compiler probe needs the feature of what it uses" {
     const args: []const S = &.{ "--crate-type=lib", "--edition=2021", "-" };
     for ([_]struct { S, S }{
         .{ yeet, "E0658 yeet_expr " },
+        .{ "pub enum Option<T> { None, Some(T) } pub fn f() -> Option<u8> { do yeet; }", "E0658 yeet_expr " },
+        .{ "pub fn f() { let _ = || #[cfg(any())] 1; }", "invalid_attribute " },
+        .{ "pub fn f() { let _ = || do yeet; }", "E0658 yeet_expr " },
         .{ "pub fn f() { for await x in 0 {} }", "E0658 async_for_loop " },
         .{ "pub fn f() { let _ = for<'a> |x: &'a u8| -> &'a u8 { x }; }", "E0658 closure_lifetime_binder " },
     }) |case| {
@@ -1188,6 +1202,7 @@ test "rust.host a compiler probe needs the feature of what it uses" {
         .{ yeet ++ "\npub async fn later() {}", "GapAsyncProbe " },
         .{ "#![feature(yeet_expr)] " ++ yeet, "YeetExpression " },
         .{ "#![feature(yeet_expr)] #[coverage(off)] " ++ yeet, "YeetExpression " },
+        .{ "#![feature(yeet_expr)] pub fn a() { for await x in 0 {} } " ++ yeet, "YeetExpression " },
     }) |case| {
         Files.text = case[0];
         const gap = try run(a, args, ctx);

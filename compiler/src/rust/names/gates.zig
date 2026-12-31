@@ -529,8 +529,16 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
         var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, t.len());
         for (0..t.len()) |i| {
             const at: defs.Place = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
-            // Not `active`, which also says so of the parentheses around it.
-            if (!c.inactive.contains(at)) continue;
+            // Only a statement or list element disappears with its expansion. An invisible
+            // delimiter around a required expression must leave its cfg refusal visible.
+            if (!c.inactive.contains(at)) {
+                const tag = t.tag(at.node);
+                if (tag != .stmt_expr and tag != .expr_attrs) continue;
+                if (!c.active(at) and (tag == .stmt_expr or try free.find(a, c, at) == .element)) {
+                    try bury(a, t, at.node, &dead);
+                }
+                continue;
+            }
             // What `judge` says of a removed expression is about its place, so only what is in it is gone.
             if (t.tag(at.node) == .expr_attrs) {
                 const x = t.as(.expr_attrs, at.node);
@@ -676,7 +684,7 @@ test "rust.names cfg removes elements and statements, and no other expression" {
         .{ "macro_rules! n { () => { #[cfg(all())] m!(#[cfg(false)] 1) } } let _=[n!()];", 0, 0 },
         .{ "let _=[#[cfg(all())] m!(#[cfg(any())] { Gone::B })];", 0, 0 },
         .{ "let _=[#[coverage(off)] m!(#[cfg(any())] 1),2];", 0, 0 },
-        .{ "let _=#[allow(unused)] m!(#[cfg(false)] 1);", 1, 0 },
+        .{ "let _=#[allow(unused)] m!(#[cfg(false)] 1);", 1, 1 },
         .{ "g2(#[cfg(all())] m!(#[cfg(false)] 1)); let _=(#[cfg(all())] m!(#[cfg(false)] 1),);", 0, 0 },
         .{ "let _=[(#[allow(unused)] m!(#[cfg(false)] 1))];", 1, 1 },
         .{ "#[cfg(false)] {let _=(#[cfg(false)] 1);}", 0, 1 },
