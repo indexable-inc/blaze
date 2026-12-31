@@ -4,7 +4,7 @@ index 0000000000000000000000000000000000000000..73880858581c3463c7d3c98bd6ee7341
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+cc8a2d4e2143cdab1828be7c6b5f845112baa5c25d0ba085931b5217c4e23157
++709530214a4fd5cd22173b0261f1f6a7bc9f9c8b54610aa74a2bdd6c62a9c489
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -8036,7 +8036,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..5206ed2a5da5fd432dc23fc0a485ad9ae83eaa0f
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,311 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -8177,7 +8177,10 @@ index 0000000000000000000000000000000000000000..5206ed2a5da5fd432dc23fc0a485ad9a
 +    if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0)
 +        || value.is_some_and(|v| v.as_encoded_bytes().contains(&0))
 +    {
++        #[cfg(unix)]
 +        return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
++        #[cfg(not(unix))]
++        return Some(Err(io::Error::from(io::ErrorKind::InvalidInput)));
 +    }
 +    let mut vars = world.env.lock().unwrap();
 +    vars.retain(|(k, _)| k != key);
@@ -8252,7 +8255,10 @@ index 0000000000000000000000000000000000000000..5206ed2a5da5fd432dc23fc0a485ad9a
 +#[blaze::footprint(world_files, trusted = "a refused write outside the test's folders discards the test log")]
 +pub(crate) fn refused<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
 +    let Err(error) = &result else { return result };
++    #[cfg(unix)]
 +    if !matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::EROFS)) { return result; }
++    #[cfg(not(unix))]
++    if !matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) { return result; }
 +    if let Some(say) = REFUSED.get() {
 +        let _native = schedule::native();
 +        say(path);
@@ -8304,7 +8310,10 @@ index 0000000000000000000000000000000000000000..5206ed2a5da5fd432dc23fc0a485ad9a
 +    };
 +    let (missing, bytes) = match result {
 +        Ok(bytes) => (0, bytes),
++        #[cfg(unix)]
 +        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => (1, &[][..]),
++        #[cfg(not(unix))]
++        Err(e) if e.kind() == io::ErrorKind::NotFound => (1, &[][..]),
 +        Err(_) => return unsupported(),
 +    };
 +    let mut files = world.files.lock().unwrap();
