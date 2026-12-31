@@ -88,9 +88,10 @@ fn reachable(io: Io, file: S) !bool {
     return true;
 }
 
-/// The tools beside this program. Null when not all of them are there.
-pub fn tools(a: A, io: Io, home: S, w: *Io.Writer) !?host.images.Parts {
-    return provision(a, io, try beside(a, io, home) orelse return null, w);
+/// The tools beside this program.
+pub fn tools(a: A, io: Io, home: S, w: *Io.Writer) !host.images.Parts {
+    const parts = try beside(a, io, home) orelse return error.MissingScriptTools;
+    return try provision(a, io, parts, w) orelse error.NoPinnedZig;
 }
 
 /// What a command makes missing outputs with.
@@ -1130,6 +1131,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
     try t.expect(try Command.brokenStore(a, opened_own));
     try t.expect(try Command.stale(a, opened_own, without_zig));
+    try t.expect(!try Command.brokenStore(a, try making.installParts(own_store.home, new_parts, null)));
 
     // 5. Offline replay vs live execution through `Command.outputs` when the local Zig directory is absent:
     // a real cached build script replays with zero provisioning calls, while a cache miss triggers provisioning before
@@ -1243,6 +1245,10 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
             ensure_calls += 1;
             return error.ProvisionTriggered;
         }
+
+        fn unpinned(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return null;
+        }
     };
     Spy.ensure_calls = 0;
 
@@ -1271,7 +1277,9 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try t.expectError(error.ProvisionTriggered, command.outputsWith(a, &plan, Spy.ensure));
     try t.expectEqual(@as(usize, 1), Spy.ensure_calls);
 
-    // Without all tools no script runs, as the worker in the store can be another blaze's.
+    // Without a pinned Zig or all tools no script runs, as the worker in the store can be another blaze's.
+    command.published.cache.records.clearRetainingCapacity();
+    try t.expectError(error.NoPinnedZig, command.outputsWith(a, &plan, Spy.unpinned));
     command.wanted = null;
     command.published.cache.records.clearRetainingCapacity();
     try t.expectError(error.MissingScriptTools, command.outputsWith(a, &plan, Spy.ensure));
