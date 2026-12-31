@@ -560,8 +560,7 @@ pub const Crate = struct {
             const src = &c.sources()[@backingInt(at.buffer)];
             if (src.from != .call or c.texts.contains(at.buffer)) {
                 if (at.token >= src.tokens.tags.len) return error.InvalidOffset;
-                // A procedural macro can give new punctuation the span of a shorter token.
-                if (at.part.len != 0 and !at.part.fits(c.view(at.buffer).word(at.token).len)) at.part = .{};
+                if (at.part.len != 0 and @backingInt(src.tokens.tags[at.token]) != at.part.whole) at.part = .{};
                 return at;
             }
             if (src.tokens.origin.len()) |n| {
@@ -570,7 +569,7 @@ pub const Crate = struct {
                 // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir`
                 // wrote the token.
                 if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
-                    at = o.span.within(at.part);
+                    at = tt.within(o.span, at.part);
                     continue;
                 }
             }

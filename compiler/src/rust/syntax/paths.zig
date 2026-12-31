@@ -369,7 +369,12 @@ pub fn singleBound(p: *P) E!t.Index {
     if (bind.len == 0 and p.tag() == .kw_for) bind = try binder(p);
     const trait = try path(p, .ty);
     if (paren) _ = try p.expect(.r_paren);
-    return p.add(at, .{ .bound_trait = .{ .binder = bind, .flags = flags, .path = trait } });
+    return traitBound(p, at, .{ .binder = bind, .flags = flags, .path = trait });
+}
+
+pub fn traitBound(p: *P, at: t.Token, bound: @FieldType(t.Node, "bound_trait")) E!t.Index {
+    if (p.tree.as(.path, bound.path).qself != .none) return p.fail("expected a trait path, found a qualified type");
+    return p.add(at, .{ .bound_trait = bound });
 }
 
 pub fn atUsing(p: *P) bool {

@@ -342,10 +342,8 @@ const State = struct {
             var origin = s.input.origin(end);
             const len = tt.spelling(part).len;
             const offset = if (f.kind == .tt) s.input.word(end).len - len else 0;
-            origin.span = origin.span.within(.{ .offset = @intCast(offset), .len = @intCast(len) });
-            if (f.kind == .tt) {
-                if (!s.bare) try s.note(origin, marker);
-            } else origin.joint = false;
+            origin.span = tt.within(origin.span, tt.punctuationPart(s.input.tokens.tags[end], offset, len));
+            if (f.kind == .tt and !s.bare) try s.note(origin, marker);
             try s.append(part, .empty, origin);
         }
         if (f.kind != .tt and s.rows.len != first) {
@@ -793,15 +791,15 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
     const one = .{ "$t:ty = $e:expr", "$t" };
     const many = .{ "$($n:tt : $t:ty)*", "$($n$t)*" };
     inline for (.{
-        .{ one, "dyn Send+=1", "dyn Send+" },
-        .{ one, "dyn Send+=-1", "dyn Send+" },
-        .{ one, "dyn Send + = 1", "dyn Send +" },
-        .{ one, "Vec<u8>=1", "Vec<u8>" },
-        .{ one, "Vec<Vec<u8>>= 1", "Vec<Vec<u8>>" },
-        .{ many, "x : Vec<u8>=:u8", "x Vec<u8> =u8" },
-        .{ many, "x : dyn Send+=:u8", "x dyn Send+ =u8" },
-        .{ many, "x : Vec<Vec<u8>>= : u8", "x Vec<Vec<u8>> = u8" },
-        .{ many, "x : u8 =:u8", "x u8 =u8" },
+        .{ one, "dyn Send+=1", "dyn Send+", false },
+        .{ one, "dyn Send+=-1", "dyn Send+", true },
+        .{ one, "dyn Send + = 1", "dyn Send +", false },
+        .{ one, "Vec<u8>=1", "Vec<u8>", false },
+        .{ one, "Vec<Vec<u8>>= 1", "Vec<Vec<u8>>", false },
+        .{ many, "x : Vec<u8>=:u8", "x Vec<u8> =u8", true },
+        .{ many, "x : dyn Send+=:u8", "x dyn Send+ =u8", true },
+        .{ many, "x : Vec<Vec<u8>>= : u8", "x Vec<Vec<u8>> = u8", false },
+        .{ many, "x : u8 =:u8", "x u8 =u8", true },
     }) |case| {
         const pattern = try tt.lex(a, symbols, case[0][0], .rust2021);
         const input = try tt.lex(a, symbols, case[1], .rust2021);
@@ -829,14 +827,11 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
         const view = try tt.index(a, symbols, out, @fromBackingInt(1));
         const text = try @import("builtin.zig").stringify(a, view, 0, @intCast(out.tags.len - 1));
         try t.expectEqualStrings(case[2], text);
-        if (mem.indexOfScalar(Tag, out.tags, .plus)) |at| {
-            const joint = mem.endsWith(u8, case[1], "=-1") or mem.endsWith(u8, case[1], "=:u8");
-            try t.expectEqual(joint, out.origin.at(at).joint);
-        }
-        if (mem.indexOfScalar(Tag, out.tags, .eq)) |at| {
-            const eq = out.origin.at(at);
-            try t.expectEqual(mem.endsWith(u8, case[2], "=u8"), eq.joint);
-            try t.expect(variables.contains(.{ .span = eq.span, .context = eq.context }));
+        for (out.tags, 0..) |tag, i| {
+            if (tag != .plus and tag != .gt and tag != .shr and tag != .eq) continue;
+            const origin = out.origin.at(i);
+            try t.expectEqual(case[3], origin.joint);
+            if (tag == .eq) try t.expect(variables.contains(.{ .span = origin.span, .context = origin.context }));
         }
     }
 }

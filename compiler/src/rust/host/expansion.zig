@@ -95,6 +95,16 @@ pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
     return spec.tag;
 }
 
+fn joinPunctuation(first: ids.Span, next: ids.Span) ids.Span {
+    if (first.part.len == 0 or first.buffer != next.buffer or first.token != next.token or
+        first.part.whole != next.part.whole or first.part.offset + first.part.len != next.part.offset)
+        return first;
+    var joined = first;
+    joined.part.len += next.part.len;
+    if (joined.part.len == tt.spelling(@fromBackingInt(joined.part.whole)).len) joined.part = .{};
+    return joined;
+}
+
 pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin, call: Tokens.Origin) !Tokens {
     var r = b.Reader{ .rest = frame };
     const n = try r.number(u64);
@@ -207,7 +217,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 first.joint = v.joint;
                 for (1..tok.end) |_| {
                     const part = (try r.tree()).punct;
-                    _ = try originFor(spans, part.span);
+                    first.span = joinPunctuation(first.span, (try originFor(spans, part.span)).span);
                     first.joint = part.joint;
                     consumed += 1;
                 }
@@ -526,6 +536,7 @@ pub fn checkGenerated(a: A, frames: []const S) !void {
 pub const InputSpan = struct {
     token: b.Span,
     entire: ?b.Span = null,
+    by_char: bool = false,
 };
 
 /// Write a half-open token range. The caller supplies the entire group
@@ -589,15 +600,16 @@ pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan)
                 .span = span.token,
             } });
             count += 1;
-        } else if (@backingInt(tag) >= @backingInt(TokenTag.comma) and
-            @backingInt(tag) <= @backingInt(TokenTag.caret_eq))
-        {
+        } else if (tt.punctuation(tag)) {
             if (word.len == 0 or word.len > 3) return error.InvalidBridgePunctuation;
             for (word, 0..) |ch, j| {
                 try w.tree(.{ .punct = .{
                     .ch = ch,
-                    .joint = j + 1 < word.len or (n + 1 < spans.len and view.origin(i).joint),
-                    .span = span.token,
+                    .joint = j + 1 < word.len or view.origin(i).joint,
+                    .span = if (span.by_char)
+                        @fromBackingInt(@backingInt(span.token) + @as(u32, @intCast(j)))
+                    else
+                        span.token,
                 } });
             }
             count += @intCast(word.len - 1);

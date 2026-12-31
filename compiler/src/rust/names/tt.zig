@@ -9,6 +9,7 @@ const A = std.mem.Allocator;
 
 pub const Symbols = @import("../symbols.zig").Symbols;
 const math = std.math;
+const mem = std.mem;
 
 pub const View = struct {
     tokens: Tokens,
@@ -193,7 +194,7 @@ pub fn broken(tokens: *const Tokens, symbols: *const Symbols) ?@import("../synta
         if (tag == .invalid) {
             return .{
                 .token = @fromBackingInt(i),
-                .message = if (std.mem.startsWith(u8, text, "/*"))
+                .message = if (mem.startsWith(u8, text, "/*"))
                     "this comment has no end"
                 else
                     "no token starts with this",
@@ -246,6 +247,26 @@ fn isClose(tag: Tag) bool {
 
 pub fn punctuation(tag: Tag) bool {
     return @backingInt(tag) >= @backingInt(Tag.comma) and @backingInt(tag) <= @backingInt(Tag.caret_eq);
+}
+
+pub fn punctuationPart(whole: Tag, offset: usize, len: usize) ids.Span.Part {
+    std.debug.assert(punctuation(whole));
+    std.debug.assert(offset + len <= spelling(whole).len);
+    return .{ .whole = @backingInt(whole), .offset = @intCast(offset), .len = @intCast(len) };
+}
+
+pub fn within(span: ids.Span, part: ids.Span.Part) ids.Span {
+    if (part.len == 0) return span;
+    var result = span;
+    if (span.part.len == 0) {
+        result.part = part;
+    } else {
+        const outer = spelling(@fromBackingInt(span.part.whole))[span.part.offset..][0..span.part.len];
+        if (!mem.eql(u8, outer, spelling(@fromBackingInt(part.whole)))) return span;
+        result.part.offset += part.offset;
+        result.part.len = part.len;
+    }
+    return result;
 }
 
 pub fn spelling(tag: Tag) []const u8 {
@@ -388,8 +409,8 @@ pub fn docLiteral(a: A, comment: []const u8, as: Doc) ![]u8 {
 /// Doc comments are attributes by the time a macro sees them.
 pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
     const tags = v.tokens.tags[first..last];
-    const outer = std.mem.countScalar(Tag, tags, .doc_outer);
-    const inner = std.mem.countScalar(Tag, tags, .doc_inner);
+    const outer = mem.countScalar(Tag, tags, .doc_outer);
+    const inner = mem.countScalar(Tag, tags, .doc_inner);
     if (outer + inner == 0) return .{ .view = v, .start = first, .end = last };
     const count = @as(u64, tags.len) + 5 * @as(u64, outer) + 6 * @as(u64, inner);
     if (count >= math.maxInt(u32)) return error.InvalidTokenBuffer;

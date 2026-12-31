@@ -208,19 +208,37 @@ fn argumentsFor(
     return q.types.list(all);
 }
 
-fn lastSegment(q: anytype, d: Def, n: Index) ?Index {
-    const tr = &q.source(d).tree;
-    const segments = tr.list(tr.as(.path, n).segments);
-    return if (segments.len == 0) null else segments[segments.len - 1];
-}
+const NamedTrait = struct {
+    def: Def,
+    segment: Index,
+
+    fn checked(q: anytype, d: Def, target: Def, segment: Index) Error!NamedTrait {
+        return switch (q.kind(target)) {
+            .trait, .trait_alias => .{ .def = target, .segment = segment },
+            else => q.failAt(d, segment, not_a_trait),
+        };
+    }
+
+    fn resolve(q: anytype, d: Def, n: Index) Error!NamedTrait {
+        const tr = &q.source(d).tree;
+        const segments = tr.list(tr.as(.path, n).segments);
+        if (segments.len == 0) return q.fail(d, not_a_trait);
+        const segment = segments[segments.len - 1];
+        const r = try resolved(q, d, n, "unresolved trait");
+        if (r.res != .def or r.unresolved != 0) return q.failAt(d, segment, not_a_trait);
+        return checked(q, d, r.res.def, segment);
+    }
+
+    fn lower(named: NamedTrait, q: anytype, d: Def, c: *Context, subject: ty.Ty) Error!TraitRef {
+        const prefix = try q.types.list(&.{.of(.ty, subject)});
+        const given = segmentArgs(q, d, named.segment);
+        return .{ .def = named.def, .args = try args(q, d, c, named.def, given, prefix) };
+    }
+};
 
 pub fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
-    switch (q.kind(target)) {
-        .trait, .trait_alias => {},
-        else => return q.failAt(d, seg, not_a_trait),
-    }
-    const prefix = try q.types.list(&.{.of(.ty, subject)});
-    return .{ .def = target, .args = try args(q, d, c, target, segmentArgs(q, d, seg), prefix) };
+    const named = try NamedTrait.checked(q, d, target, seg);
+    return named.lower(q, d, c, subject);
 }
 
 /// What the names step says of a path. `what` is for a path it does not know, which is a fault of ours.
@@ -230,18 +248,8 @@ pub fn resolved(q: anytype, d: Def, n: Index, what: []const u8) Error!@import(".
 }
 
 pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!TraitRef {
-    const named = try namedTrait(q, d, n);
-    return makeRef(q, d, c, named.def, named.segment, subject);
-}
-
-fn namedTrait(q: anytype, d: Def, n: Index) Error!struct { def: Def, segment: Index } {
-    const segment = lastSegment(q, d, n) orelse return q.fail(d, not_a_trait);
-    const r = try resolved(q, d, n, "unresolved trait");
-    if (r.res != .def or r.unresolved != 0) return q.failAt(d, segment, not_a_trait);
-    return switch (q.kind(r.res.def)) {
-        .trait, .trait_alias => .{ .def = r.res.def, .segment = segment },
-        else => q.failAt(d, segment, not_a_trait),
-    };
+    const named = try NamedTrait.resolve(q, d, n);
+    return named.lower(q, d, c, subject);
 }
 
 /// `list` without the binder around it, whose lifetimes join another binder after its first `into`.
@@ -443,11 +451,11 @@ pub const Search = struct {
     // Decide whether the trait contributes before lowering any argument.
     // Otherwise T: A<T::X> + B recurses into A while searching B for X.
     fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
-        const named = try namedTrait(q, d, n);
+        const named = try NamedTrait.resolve(q, d, n);
         var probe: Search = .{ .name = s.name };
         try probe.visit(q, d, .{ .def = named.def, .args = try q.identity(named.def) });
         if (probe.found == null) return;
-        const written = try makeRef(q, d, c, named.def, named.segment, subject);
+        const written = try named.lower(q, d, c, subject);
         // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a
         // cycle.
         const tr = &q.source(d).tree;

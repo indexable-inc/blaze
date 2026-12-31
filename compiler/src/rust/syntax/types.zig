@@ -262,7 +262,7 @@ fn primary(p: *P, plus: bool) E!t.Index {
         },
         .kw_impl => {
             _ = p.bump();
-            return p.add(at, .{ .ty_impl = .{ .bounds = try objectBounds(p, plus) } });
+            return p.add(at, .{ .ty_impl = .{ .bounds = try explicitBounds(p, plus) } });
         },
         .kw_unsafe => if (p.peek(1) == .lt) {
             _ = p.bump();
@@ -286,7 +286,7 @@ fn primary(p: *P, plus: bool) E!t.Index {
     if (p.tag() == .kw_dyn or (p.word("dyn") and dynIn2015(p.peek(1)))) {
         _ = p.bump();
         if (p.tag() == .star) return p.fail("unsupported dyn* type");
-        return p.add(at, .{ .ty_dyn = .{ .bounds = try objectBounds(p, plus), .bare = .no } });
+        return p.add(at, .{ .ty_dyn = .{ .bounds = try explicitBounds(p, plus), .bare = .no } });
     }
     const has_binder = p.tag() == .kw_for;
     const binder = if (has_binder) try paths.binder(p) else t.List{};
@@ -303,7 +303,8 @@ fn primary(p: *P, plus: bool) E!t.Index {
         return p.add(at, .{ .ty_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
     if (has_binder or (plus and p.begins(.plus))) {
-        return bareObject(p, plus, at, try pathBound(p, at, path, binder));
+        const bound = try paths.traitBound(p, at, .{ .binder = binder, .flags = .{}, .path = path });
+        return bareObject(p, plus, at, bound);
     }
     return p.add(at, .{ .ty_path = .{ .path = path } });
 }
@@ -342,12 +343,11 @@ fn tuple(p: *P, plus: bool) E!t.Index {
 
 const expected_path = "expected a path on the left-hand side of `+`";
 
-fn pathBound(p: *P, at: t.Token, path: t.Index, binder: t.List) E!t.Index {
-    return p.add(at, .{ .bound_trait = .{ .binder = binder, .flags = .{}, .path = path } });
-}
-
 fn parenthesizedBound(p: *P, at: t.Token, inner: t.Index) E!t.Index {
-    if (p.tree.tag(inner) == .ty_path) return pathBound(p, at, p.tree.as(.ty_path, inner).path, .{});
+    if (p.tree.tag(inner) == .ty_path) {
+        const path = p.tree.as(.ty_path, inner).path;
+        return paths.traitBound(p, at, .{ .binder = .{}, .flags = .{}, .path = path });
+    }
     if (p.tree.tag(inner) != .ty_dyn) return p.fail(expected_path);
     const object = p.tree.as(.ty_dyn, inner);
     // `(A +)` has one bound too, but the parentheses contain a list.
@@ -359,10 +359,14 @@ fn parenthesizedBound(p: *P, at: t.Token, inner: t.Index) E!t.Index {
 }
 
 fn bareObject(p: *P, plus: bool, at: t.Token, first: t.Index) E!t.Index {
-    const path = p.tree.as(.bound_trait, first).path;
-    if (p.tree.as(.path, path).qself != .none) return p.fail(expected_path);
     const bounds = if (plus) try paths.moreBounds(p, first) else try p.tree.addList(p.a, &.{first});
     return p.add(at, .{ .ty_dyn = .{ .bounds = bounds, .bare = .yes } });
+}
+
+fn explicitBounds(p: *P, plus: bool) E!t.List {
+    const bounds = try objectBounds(p, plus);
+    if (!plus and p.begins(.plus)) return p.fail("ambiguous `+` in a type: put the type in parentheses");
+    return bounds;
 }
 
 fn objectBounds(p: *P, plus: bool) E!t.List {

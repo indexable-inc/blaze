@@ -359,7 +359,7 @@ const Run = struct {
         const input = try spans.encode(call.input);
         const args = if (call.args) |x| try spans.encode(x) else null;
         const empty = if (call.kind == .attribute and args == null) try spans.nothing() else null;
-        const variables = try spans.through(&r.c.macros.variables);
+        const variables = try spans.finish(&r.c.macros.variables);
         return .{
             .variables = variables,
             .call = at,
@@ -923,10 +923,12 @@ const Run = struct {
 const Spans = struct {
     const Variables = @import("../names/transcribe.zig").Variables;
     const Written = @import("../names/transcribe.zig").Written;
+    const Compound = struct { first: u32, tag: @import("../syntax/tokens.zig").Tag };
 
     a: A,
     origins: ArrayList(Tokens.Origin) = .empty,
     until: ArrayList(u32) = .empty,
+    compounds: ArrayList(Compound) = .empty,
 
     fn add(s: *Spans, origin: Tokens.Origin) !b.Span {
         try s.origins.append(s.a, origin);
@@ -940,9 +942,19 @@ const Spans = struct {
         const spans = try s.a.alloc(expansion.InputSpan, input.last - input.first);
         var bytes: usize = 0;
         for (spans, input.first..) |*span, i| {
-            bytes += v.word(@intCast(i)).len;
-            span.* = .{ .token = try s.add(v.origin(@intCast(i))) };
-            if (v.mate(@intCast(i)) > i) span.entire = try s.add(v.origin(@intCast(i)));
+            const at: u32 = @intCast(i);
+            const len = v.word(at).len;
+            bytes += len;
+            const origin = v.origin(at);
+            span.* = .{ .token = try s.add(origin) };
+            const tag = v.tokens.tags[i];
+            if (v.mate(at) > i) {
+                span.entire = try s.add(origin);
+            } else if (len > 1 and tt.punctuation(tag)) {
+                span.by_char = true;
+                try s.compounds.append(s.a, .{ .first = @backingInt(span.token) - 1, .tag = tag });
+                for (1..len) |_| _ = try s.add(origin);
+            }
         }
         for (spans, input.first..) |span, i| {
             if (span.entire) |entire| {
@@ -951,6 +963,17 @@ const Spans = struct {
             }
         }
         return expansion.input(try s.a.alloc(u8, 64 + 128 * spans.len + 8 * bytes), v, input.first, spans);
+    }
+
+    fn finish(s: *Spans, known: *const Variables) ![]const u32 {
+        const variables = try s.through(known);
+        for (s.compounds.items) |op| {
+            const len = tt.spelling(op.tag).len;
+            for (s.origins.items[op.first..][0..len], 0..) |*o, i| {
+                o.span = tt.within(o.span, tt.punctuationPart(op.tag, i, 1));
+            }
+        }
+        return variables;
     }
 
     /// Adds the variables that the tokens came through, each once.
@@ -1011,22 +1034,31 @@ test "rust.host split captures send a source span for each punctuation character
             if (tag != .gt_eq and tag != .shr) continue;
             var spans: Spans = .{ .a = a };
             const at: u32 = @intCast(i);
+            const marker = view.origin(0);
+            for (0..3) |_| _ = try spans.add(marker);
+            const token = view.origin(at);
+            var known: Spans.Variables = .empty;
+            try known.put(a, .{ .span = token.span, .context = token.context }, marker);
             const frame = try spans.encode(.{ .view = view, .first = at, .last = at + 1 });
+            const variables = try spans.finish(&known);
             var storage: [2]b.Tree = undefined;
             const trees = try b.decode(frame, &storage);
             try t.expectEqual(2, trees.len);
             for (trees, 0..) |tree, j| {
                 const punct = tree.punct;
-                const origin = spans.origins.items[@backingInt(punct.span) - 1];
+                const index = @backingInt(punct.span) - 1;
+                try t.expect(variables[index] != 0);
+                try t.expectEqualDeep(marker, spans.origins.items[variables[index] - 1]);
+                const origin = spans.origins.items[index];
                 const spot = try c.findSpan(origin.span) orelse return error.MissingLocation;
                 try t.expectEqual((if (tag == .gt_eq) suffix else prefix) + j, spot.offset);
                 try t.expectEqual(1, spot.len);
                 try t.expectEqual(src[spot.offset], punct.ch);
                 try t.expect(punct.joint);
             }
-            const out = try expansion.tokens(a, symbols, frame, spans.origins.items, view.origin(at));
+            const out = try expansion.tokens(a, symbols, frame, spans.origins.items, marker);
             try t.expectEqual(tag, out.tags[0]);
-            try t.expectEqualDeep(view.origin(at).span, out.origin.at(0).span);
+            try t.expectEqualDeep(token.span, out.origin.at(0).span);
             seen += 1;
         }
     }
