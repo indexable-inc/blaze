@@ -1779,3 +1779,357 @@ test "rust.reuse edition 2015 splice classifies leading contextual keywords as i
     try t.expectEqual(null, kept_.edited);
     try t.expectEqualStrings(whole.text, kept_.text);
 }
+
+test "rust.reuse test harness crate splices body edits and falls back when test positions shift" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const core_with_test_attr =
+        \\#![feature(no_core,lang_items,rustc_attrs,decl_macro)] #![no_core] #[prelude_import] use prelude::rust_2021::*; pub mod prelude { pub mod rust_2021 { pub use crate::{Copy,Sized,Fn,FnMut,FnOnce,test}; } }
+        \\#[lang="pointee_sized"] pub trait PointeeSized {} #[lang="meta_sized"] pub trait MetaSized: PointeeSized {} #[lang="sized"] pub trait Sized: MetaSized {}
+        \\#[lang="copy"] pub trait Copy {} impl Copy for i32 {} impl Copy for bool {} impl<T> Copy for &T {} #[lang="tuple_trait"] pub trait Tuple {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] pub trait FnOnce<A:Tuple> { #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self,a:A)->Self::Output; }
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] pub trait FnMut<A:Tuple>: FnOnce<A> { extern "rust-call" fn call_mut(&mut self,a:A)->Self::Output; }
+        \\#[lang="fn"] #[rustc_paren_sugar] pub trait Fn<A:Tuple>: FnMut<A> { extern "rust-call" fn call(&self,a:A)->Self::Output; } #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro(test)] pub macro test($t:item){}
+    ;
+    const test_lib =
+        \\#![no_core]
+        \\pub struct ExitCode;
+        \\pub struct TestDescAndFn { pub desc: TestDesc, pub testfn: StaticTestFn }
+        \\pub struct TestDesc {
+        \\    pub name: StaticTestName,
+        \\    pub ignore: bool,
+        \\    pub ignore_message: Opt,
+        \\    pub source_file: &'static str,
+        \\    pub start_line: usize,
+        \\    pub start_col: usize,
+        \\    pub end_line: usize,
+        \\    pub end_col: usize,
+        \\    pub should_panic: ShouldPanic,
+        \\    pub compile_fail: bool,
+        \\    pub no_run: bool,
+        \\    pub test_type: TestType,
+        \\}
+        \\pub struct StaticTestName(pub &'static str);
+        \\pub struct StaticTestFn(pub fn() -> ());
+        \\pub struct StaticBenchFn(pub fn(&mut ()) -> ());
+        \\pub enum TestType { Unknown }
+        \\pub enum ShouldPanic { No, Yes, YesWithMessage(&'static str) }
+        \\pub enum Opt { None, Some(&'static str) }
+        \\pub use Opt::*;
+        \\pub fn assert_test_result(_: ()) {}
+        \\pub fn test_main_env_args(_: &[&TestDescAndFn]) -> ExitCode { ExitCode }
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core_with_test_attr });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "core/test.rs", .data = test_lib });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/out_test", .data = "test-bin" });
+    const out_bin = try fs.path.join(a, &.{ rig.root, "app", "out_test" });
+    const lib_rs = try fs.path.join(a, &.{ rig.root, "app", "src", "lib.rs" });
+
+    const HarnessMaker = struct {
+        dir: S,
+
+        pub fn read(m: @This(), memory: A) !library_names.Read {
+            var made = try @import("../rust/front.zig").Names.init(memory, &.{});
+            const before = files.enter(.{ .io = t.io, .roots = &.{m.dir} });
+            defer _ = files.enter(before);
+            const core_crate = try made.add(.{
+                .id = @fromBackingInt(0),
+                .symbols = made.symbols,
+                .edition = .rust2021,
+                .name = "core",
+                .file = try fs.path.join(memory, &.{ m.dir, "lib.rs" }),
+                .read = files.Reader.read,
+            });
+            const core_libs = try memory.dupe(*const names.Crate, &.{core_crate});
+            _ = try made.add(.{
+                .id = @fromBackingInt(1),
+                .symbols = made.symbols,
+                .edition = .rust2021,
+                .name = "test",
+                .file = try fs.path.join(memory, &.{ m.dir, "test.rs" }),
+                .read = files.Reader.read,
+                .libraries = core_libs,
+            });
+            return .{ .front = made, .plan = null };
+        }
+
+        pub fn current(_: @This(), _: Rig.Uses) !bool {
+            return true;
+        }
+    };
+
+    const RunResult = struct { edited: ?usize, harness_nums: S };
+    const HarnessRun = struct {
+        fn go(alloc: A, r: Rig, bin_path: S, checked_lib_path: S) !RunResult {
+            var held = heap.ArenaAllocator.init(t.allocator);
+            defer held.deinit();
+            const m = held.allocator();
+            const dir = try fs.path.join(m, &.{ r.root, "core" });
+            const place: Place = try .of(m, t.io, try fs.path.join(m, &.{ r.root, "home" }), dir, .own, "");
+            var l: Library = try .on(m, m, place, HarnessMaker{ .dir = dir }, r.lanes);
+            defer l.close();
+            var cache: Rig.graph.Cache = .{
+                .until = null,
+                .a = m,
+                .io = t.io,
+                .src_dir = try fs.path.join(m, &.{ r.root, "src" }),
+                .index_dir = r.root,
+            };
+            const app = try fs.path.join(m, &.{ r.root, "app" });
+            var options: Rig.project.Options = .{
+                .dir = app,
+                .goal = .targets,
+                .graph = .{ .host = Rig.graph.machine, .target = Rig.graph.machine, .testing = true },
+                .backing = t.allocator,
+                .pool = r.pool,
+                .kept = .{ .library = &l, .published = cache.src_dir },
+            };
+            const ready: Rig.project.Ready = try .of(m, &cache, null, options);
+            var witness: files.Witness = .{ .a = m, .io = t.io };
+            var record: Settled = .of(t.io, r.root, @splat(0), @splat(0), &ready, app, null, "harness-build");
+            const compared: ?Settled.Compared = switch (try record.holds(m, r.root, ready.reader(t.io), .{
+                .pool = r.pool,
+            })) {
+                .no, .yes => null,
+                .edited => |x| blk: {
+                    try t.expect(x.files.get(checked_lib_path).?.kind.editable());
+                    break :blk x;
+                },
+            };
+            var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
+            defer program.close();
+            options.program = &program;
+            var p = try ready.open(m, &l, t.io, options, &witness);
+            defer p.release();
+            const db = program.db orelse blk: {
+                const db = try m.create(session.Database);
+                db.* = try p.front.queries(r.lanes);
+                break :blk db;
+            };
+            const at: verdicts.At = .{
+                .home = r.root,
+                .base = place.key,
+                .contents = if (l.dependencies) |d| d.contents else &.{},
+            };
+            const report = try verdicts.judge(
+                m,
+                t.allocator,
+                t.io,
+                db,
+                try p.crates(m),
+                &p.plan,
+                at,
+                &program.own,
+                .{ .pool = r.pool },
+                .graph,
+                null,
+                null,
+            );
+            try t.expectEqual(0, report.status());
+            var nums: ArrayList(u8) = .empty;
+            for (p.plan.units, p.plan.built) |unit, built| {
+                if (!unit.harness or unit.target.kind != .lib) continue;
+                const c = built.?;
+                const v = c.view(c.column(c.harness, .place).buffer);
+                for (v.tokens.tags, 0..) |tag, i| {
+                    if (tag == .int_lit) try nums.print(alloc, "{s} ", .{v.word(@intCast(i))});
+                }
+            }
+            const made_crates = try p.made(m);
+            try record.noteSources(m, made_crates);
+            var front = p.front;
+            try program.keep(m, t.allocator, &l, &front, db, &report, r.lanes);
+            try record.keep(m, l.uses, &witness, made_crates, .{ .made = &.{bin_path} });
+            _ = try l.keep(t.allocator);
+            return .{
+                .edited = if (program.own.edit) |e| e.edited.len else null,
+                .harness_nums = nums.items,
+            };
+        }
+    };
+
+    const head = "pub fn helper() -> i32 { 1 }\n";
+    const v1 = head ++ "#[test] fn first() { let _x = 1; }\n#[test] fn second() { let _y = 2; }\n";
+    const v2 = head ++ "#[test] fn first() { let _x = 2; }\n#[test] fn second() { let _y = 2; }\n";
+    const v3_same_lines = head ++ "#[test] fn first() { let _x = 3; }\n#[test] fn second() { let _y = 2; }\n";
+    const v4_last_multiline = head ++ "#[test] fn first() { let _x = 3; }\n#[test] fn second() {\n    let _y = 4;\n}\n";
+    const v5_shifted = head ++ "#[test] fn first() {\n    let _x = 5;\n}\n#[test] fn second() { let _y = 2; }\n";
+    const v6_nested = head ++ "#[test] fn first() { #[test] fn inner() {} }\n#[test] fn second() { let _y = 2; }\n";
+
+    // Run 1 warms Library image; Run 2 writes ProgramImage + built Settled record.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = v1 });
+    try t.expectEqual(@as(?usize, null), (try HarnessRun.go(a, rig, out_bin, lib_rs)).edited);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = v2 });
+    const baseline = try HarnessRun.go(a, rig, out_bin, lib_rs);
+    try t.expectEqual(@as(?usize, null), baseline.edited);
+    // `first` is line 2 cols 12..17; `second` is line 3 cols 12..18.
+    try t.expectEqualStrings("2 12 2 17 3 12 3 18 ", baseline.harness_nums);
+
+    // Editing `first` without moving `second` splices cleanly (both lib and harness crate share lib.rs, so 1 body in
+    // each or 1 in harness: lib has no #[test] active, harness has `first`).
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = v3_same_lines });
+    const spliced = try HarnessRun.go(a, rig, out_bin, lib_rs);
+    try t.expectEqual(@as(?usize, 1), spliced.edited);
+    try t.expectEqualStrings("2 12 2 17 3 12 3 18 ", spliced.harness_nums);
+
+    // Adding newlines inside the last `#[test]` body does not move any test's name span, so it also splices cleanly.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = v4_last_multiline });
+    const last_multiline = try HarnessRun.go(a, rig, out_bin, lib_rs);
+    try t.expectEqual(@as(?usize, 2), last_multiline.edited);
+    try t.expectEqualStrings("2 12 2 17 3 12 3 18 ", last_multiline.harness_nums);
+
+    // Adding newlines inside `first` shifts `second` to line 5 -> must reject splice and regenerate `__test_main`.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = v5_shifted });
+    const shifted = try HarnessRun.go(a, rig, out_bin, lib_rs);
+    try t.expectEqual(@as(?usize, null), shifted.edited);
+    try t.expectEqualStrings("2 12 2 17 5 12 5 18 ", shifted.harness_nums);
+
+    // Re-establish baseline ProgramImage at v2, then add a nested `#[test]` inside `first`'s body -> must reject
+    // splice.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = v2 });
+    try t.expectEqual(@as(?usize, null), (try HarnessRun.go(a, rig, out_bin, lib_rs)).edited);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = v6_nested });
+    const nested = try HarnessRun.go(a, rig, out_bin, lib_rs);
+    try t.expectEqual(@as(?usize, null), nested.edited);
+    try t.expectEqualStrings("2 12 2 17 3 12 3 18 ", nested.harness_nums);
+}
+
+test "rust.reuse zero-edit compared reuses ProgramImage for unread test builds" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const lib_v1 = "pub fn a(x: i32) -> i32 { x + 1 }\npub fn b(x: i32) -> i32 { x + 2 }";
+    const lib_v2 = "pub fn a(x: i32) -> i32 { x + 10 }\npub fn b(x: i32) -> i32 { x + 20 }";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib_v1 });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() { let _ = app::a(1) + app::b(2); }",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/out_bin", .data = "bin" });
+    const out_bin = try fs.path.join(a, &.{ rig.root, "app", "out_bin" });
+
+    const Out = struct { edited: ?usize, bodies: usize };
+    const Rerun = struct {
+        fn go(r: Rig, bin_path: S, reuse_on_yes: bool, verify_facts: bool) !Out {
+            var held = heap.ArenaAllocator.init(t.allocator);
+            defer held.deinit();
+            const m = held.allocator();
+            const dir = try fs.path.join(m, &.{ r.root, "core" });
+            const place: Place = try .of(m, t.io, try fs.path.join(m, &.{ r.root, "home" }), dir, .own, "");
+            var l: Library = try .on(m, m, place, Rig.Maker{ .dir = dir }, r.lanes);
+            defer l.close();
+            var cache: Rig.graph.Cache = .{
+                .until = null,
+                .a = m,
+                .io = t.io,
+                .src_dir = try fs.path.join(m, &.{ r.root, "src" }),
+                .index_dir = r.root,
+            };
+            const app = try fs.path.join(m, &.{ r.root, "app" });
+            var options: Rig.project.Options = .{
+                .dir = app,
+                .goal = .targets,
+                .backing = t.allocator,
+                .pool = r.pool,
+                .kept = .{ .library = &l, .published = cache.src_dir },
+            };
+            const ready: Rig.project.Ready = try .of(m, &cache, null, options);
+            var witness: files.Witness = .{ .a = m, .io = t.io };
+            var record: Settled = .of(t.io, r.root, @splat(0), @splat(0), &ready, app, null, "rerun-test");
+            const compared: ?Settled.Compared = switch (try record.holds(m, r.root, ready.reader(t.io), .{
+                .pool = r.pool,
+            })) {
+                .no => null,
+                .yes => if (reuse_on_yes) .{ .files = record.known, .edited = .empty } else null,
+                .edited => |x| x,
+            };
+            var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
+            defer program.close();
+            options.program = &program;
+            var p = try ready.open(m, &l, t.io, options, &witness);
+            defer p.release();
+            const db = program.db orelse blk: {
+                const db = try m.create(session.Database);
+                db.* = try p.front.queries(r.lanes);
+                break :blk db;
+            };
+            const at: verdicts.At = .{
+                .home = r.root,
+                .base = place.key,
+                .contents = if (l.dependencies) |d| d.contents else &.{},
+            };
+            const report = try verdicts.judge(
+                m,
+                t.allocator,
+                t.io,
+                db,
+                try p.crates(m),
+                &p.plan,
+                at,
+                &program.own,
+                .{ .pool = r.pool },
+                .graph,
+                null,
+                null,
+            );
+            try t.expectEqual(0, report.status());
+            try t.expect(program.own.place != null);
+            if (verify_facts) {
+                try t.expect(program.own.past != null);
+                try t.expect(program.own.past.?.facts != null);
+                const fresh = try @import("../rust/facts.zig").Facts.read(m, t.allocator, db, .{ .pool = r.pool });
+                const edited_facts = program.own.past.?.facts.?;
+                try t.expectEqualSlices(u128, fresh.names, edited_facts.names);
+                try t.expectEqualSlices(u128, fresh.digests, edited_facts.digests);
+                try t.expectEqual(r.lanes, program.own.past.?.lanes.len);
+            }
+            const made_crates = try p.made(m);
+            try record.noteSources(m, made_crates);
+            var front = p.front;
+            try program.keep(m, t.allocator, &l, &front, db, &report, r.lanes);
+            try record.keep(m, l.uses, &witness, made_crates, .{ .made = &.{bin_path} });
+            _ = try l.keep(t.allocator);
+            return .{
+                .edited = if (program.own.edit) |e| e.edited.len else null,
+                .bodies = db.memo.bodies.load(.monotonic),
+            };
+        }
+    };
+
+    // Run 1 warms Library image; Run 2 writes ProgramImage + built Settled record.
+    try t.expectEqual(@as(?usize, null), (try Rerun.go(rig, out_bin, false, false)).edited);
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/lib.rs",
+        .data = "pub fn a(x: i32) -> i32 { x + 3 }\npub fn b(x: i32) -> i32 { x + 2 }",
+    });
+    try t.expectEqual(@as(?usize, null), (try Rerun.go(rig, out_bin, false, false)).edited);
+
+    // Run 3: zero source edits (`.yes`), reusing ProgramImage for an unread/rerun test build -> 0 edited, 0 bodies!
+    const zero_edit = try Rerun.go(rig, out_bin, true, true);
+    try t.expectEqual(@as(?usize, 0), zero_edit.edited);
+    try t.expectEqual(@as(usize, 0), zero_edit.bodies);
+
+    // Run 4: spliced edit updates Settled on disk to lib_v2 while ProgramImage still holds Run 2's snapshot.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib_v2 });
+    const spliced = try Rerun.go(rig, out_bin, true, true);
+    try t.expectEqual(@as(?usize, 2), spliced.edited);
+
+    // Run 5: zero source edits since Run 4 (`.yes`) still reuses ProgramImage by splicing the diff from Run 2 -> v2.
+    const rerun_after_splice = try Rerun.go(rig, out_bin, true, true);
+    try t.expectEqual(@as(?usize, 2), rerun_after_splice.edited);
+}

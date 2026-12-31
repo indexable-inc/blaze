@@ -260,12 +260,12 @@ pub const Crate = struct {
     /// While the body of a function is replaced in a crate that is done.
     splice: ?*@import("splice.zig").Splice = null,
 
-    /// The token of the file where the call stands, and its number.
+    /// The token of the file where the call or test stands, and its number.
     pub const Line = struct {
         token: u32,
         what: What,
         is: u32,
-        pub const What = enum { line, column };
+        pub const What = enum { line, column, harness_line, harness_column };
     };
     const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
