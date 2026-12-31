@@ -20,7 +20,7 @@ fn eq(x: S, y: S) bool {
 }
 
 fn boolean(t: Table, key: S) !?bool {
-    const field = t.field(key) orelse return null;
+    const field = (t.unique(key) catch return error.ManifestBoolean) orelse return null;
     if (!field.quoted and field.array == null) {
         if (eq(field.value, "true")) return true;
         if (eq(field.value, "false")) return false;
@@ -204,13 +204,15 @@ pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
 
 /// Whether the package has the lints of its workspace.
 fn inherits(tables: []const Table) !bool {
+    var shared = false;
     for (tables) |t| {
+        if (t.below(&.{ "lints", workspace_key }) != null) return error.ManifestBoolean;
         if (t.is("lints")) {
             if (t.multiple) return error.LintLevel;
-            if (t.get(workspace_key)) |x| return eq(x, "true");
+            shared = try boolean(t, workspace_key) orelse false;
         }
     }
-    return false;
+    return shared;
 }
 
 /// `name = "allow"`, or a table with a level, below the header of rustc's lints.
@@ -262,11 +264,16 @@ fn linesBelow(a: A, tables: []const Table, header: []const S) ![]const Line {
             0 => for (t.fields) |f| try out.append(a, .{ .name = f.key, .level = try Line.levelOf(f) }),
             1 => try out.append(a, .{
                 .name = rest[0],
-                .level = try Line.levelOf(t.field("level")),
-                .priority = try Line.priorityOf(t.field("priority")),
+                .level = try Line.levelOf(t.unique("level") catch return error.LintLevel),
+                .priority = try Line.priorityOf(t.unique("priority") catch return error.LintPriority),
             }),
             else => if (eq(rest[1], "level")) return error.LintLevel,
         }
+    }
+    // A shorthand level and a table for the same lint occupy different rows.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (out.items) |line| {
+        if ((try seen.getOrPut(a, line.name)).found_existing) return error.LintLevel;
     }
     mem.sort(Line, out.items, {}, Line.before);
     return out.items;

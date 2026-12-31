@@ -244,7 +244,7 @@ pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
 }
 
 pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node {
-    if (x.kind == .await) return error.ForAwait;
+    if (x.kind == .await) return b.unsupported(i, error.ForAwait);
     const input = try call(b, i, .into_iter, try b.push(i, .{ .use_temp = try b.iterable(i, x.iter) }));
     const iter = try temp(b, i, true);
     const id = try b.push(i, .err);
@@ -308,8 +308,8 @@ pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
 }
 
 pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.Node {
-    if (x.binder.len != 0) return error.ClosureBinder;
-    if (x.flags.is_static or x.flags.is_gen) return error.ClosureFlags;
+    if (x.binder.len != 0) return b.unsupported(i, error.ClosureBinder);
+    if (x.flags.is_static or x.flags.is_gen) return b.unsupported(i, error.ClosureFlags);
     const def = try b.child(i);
     const saved = b.enter(def);
     defer b.scope = saved;
