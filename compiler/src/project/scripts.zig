@@ -70,6 +70,7 @@ fn whole(io: Io, parts: host.images.Parts) !?host.images.Parts {
 fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.images.Parts {
     const zig = inputs.zig orelse return null;
     try inputs.need(a, io, zig, parts.zig, w);
+    if (!try zigPresent(a, io, parts.zig)) return error.MissingScriptCompiler;
     return parts;
 }
 
@@ -95,6 +96,12 @@ fn zigPresent(a: A, io: Io, root: S) !bool {
                 else => err,
             };
         if (stat.kind != kind) return false;
+        if (@import("builtin").os.tag != .windows) {
+            Io.Dir.cwd().access(io, file, .{ .read = true, .execute = true }) catch |err| switch (err) {
+                error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.SymLinkLoop => return false,
+                else => return err,
+            };
+        }
     }
     return true;
 }
@@ -239,6 +246,8 @@ pub const Command = struct {
         var scratch: Arena = .init(heap.smp_allocator);
         defer scratch.deinit();
         _ = host.tool_broker.Tools.measure(scratch.allocator(), store.io, parts.zig) catch |err| switch (err) {
+            error.UnsupportedHostFile,
+            error.HostTreeTooLarge,
             error.AccessDenied,
             error.PermissionDenied,
             error.FileNotFound,
@@ -333,7 +342,7 @@ pub const Command = struct {
             var store = madeBy(found, native);
             store.known = known;
             if (store.macro_files == null) try store.bring(a, try self.published.store.macroFiles());
-            if (!try stale(a, store, wanted, inputs.zig != null)) self.own = try .open(a, store);
+            self.own = try .open(a, store);
         }
         try known.keep();
         return self;
@@ -353,6 +362,14 @@ pub const Command = struct {
     /// `anyerror`, as making an output can load the library, which reads outputs itself.
     pub fn outputs(self: *Command, a: A, plan: *session.Plan) anyerror!void {
         return self.outputsWith(a, plan, provision);
+    }
+
+    fn needsWorkspace(store: host.images.Store, base: S, plan: *const session.Plan, called: []const bool) bool {
+        for (plan.units, plan.needed, called) |unit, needed, macro| {
+            if (!needed or (unit.build_script == null and !macro)) continue;
+            if (!isPublished(store, base, unit)) return true;
+        }
+        return false;
     }
 
     fn outputsWith(self: *Command, a: A, plan: *session.Plan, comptime ensure: anytype) anyerror!void {
@@ -403,8 +420,16 @@ pub const Command = struct {
         self.published.store.known = known;
         self.published.cache.known = known;
         self.published.cache.script_inputs = self.script_inputs;
-        if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
+        const called = try calledMacros(a, plan.units, plan.needed);
+        const mine = needsWorkspace(self.published.store, base, plan, called);
+        if (self.own) |*own| {
+            own.store.known = known;
+            if (mine and try stale(a, own.store, self.wanted, inputs.zig != null)) {
+                own.close();
+                self.own = null;
+            }
+        }
         var effective_build = self.build;
         var rerun_scopes: ?[]const ?[32]u8 = null;
         if (effective_build.goal != .build) {
@@ -430,7 +455,6 @@ pub const Command = struct {
         };
         const making = self.making;
         var why: []const S = &.{};
-        const called = try calledMacros(a, plan.units, plan.needed);
         if (self.stored_macros) {
             for (called, plan.units) |*yes, unit| {
                 yes.* = yes.* and !isPublished(self.published.store, base, unit);
@@ -438,9 +462,6 @@ pub const Command = struct {
         }
         if (try self.lacks(a, plan, called, found, base)) {
             const hashes = self.published.cache.hashes;
-            const mine = for (plan.units, plan.needed) |unit, needed| {
-                if (needed and !isPublished(self.published.store, base, unit)) break true;
-            } else false;
             // A store without all of its tools can have the worker of another blaze, which reads other limits.
             const wanted = self.wanted orelse return error.MissingScriptTools;
             const parts = try ensure(making.a, making.io, wanted, making.w) orelse return error.NoPinnedZig;
@@ -1018,6 +1039,7 @@ fn sampleParts(a: A, dir: Io.Dir) ![2]host.images.Parts {
         .{ "lib", host.bridge.text ++ "1" },
         .{ "zig/zig", "z1" },
     }) |file| try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    if (@import("builtin").os.tag != .windows) try dir.setFilePermissions(io, "zig/zig", .fromMode(0o755), .{});
     const base = try dir.realPathFileAlloc(io, ".", a);
     var parts: [2]host.images.Parts = undefined;
     for (&parts, [_]S{ "worker1", "worker2" }) |*p, worker| p.* = .{
@@ -1072,6 +1094,13 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
         }
         try tmp.dir.rename("away", tmp.dir, component, t.io);
     }
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.setFilePermissions(t.io, "zig/zig", .fromMode(0o644), .{});
+        try t.expectEqualStrings(pinned, (try usable(a, t.io, base, ordinary)).?.zig);
+        try t.expect(!try Command.staleOrdinary(a, ordinary, wanted, true));
+        if (inputs.zig != null) try t.expectError(error.MissingScriptCompiler, provision(a, t.io, wanted, &out.writer));
+        try tmp.dir.setFilePermissions(t.io, "zig/zig", .fromMode(0o755), .{});
+    }
     try t.expect(try Command.staleOrdinary(a, ordinary, wanted, true));
     ordinary = try making.installParts(home, wanted, null);
     try t.expect(!try Command.staleOrdinary(a, ordinary, try usable(a, t.io, base, ordinary), true));
@@ -1115,6 +1144,9 @@ test "rust.check stale host tools keep replay when the new Zig cannot be measure
     const home = try tmp.dir.realPathFileAlloc(t.io, "host", a);
     const store = (try host.images.Builder.install(a, t.io, home, older)).store;
     try t.expect(try Command.staleOrdinary(a, store, newer, true));
+    try tmp.dir.symLink(t.io, "missing", "zig/lib/dangling", .{});
+    try t.expect(!try Command.staleOrdinary(a, store, newer, true));
+    try tmp.dir.deleteFile(t.io, "zig/lib/dangling");
     for ([_]S{ "zig/zig", "zig/lib", "zig/lib/std.zig" }) |component| {
         const permissions = (try tmp.dir.statFile(t.io, component, .{})).permissions;
         try tmp.dir.setFilePermissions(t.io, component, .fromMode(0), .{});
@@ -1250,6 +1282,14 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
         .ns = &ns,
         .instructions = &instructions,
     };
+    const called = try calledMacros(a, plan.units, plan.needed);
+    const library_root = try session.pinned(a);
+    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &plan, called));
+    units[1].package.dir = base;
+    try t.expect(Command.needsWorkspace(reopened_ordinary, library_root, &plan, called));
+    units[1].build_script = null;
+    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &plan, called));
+    units[1] = lib_unit;
 
     // Seed a valid compiled script image and cached transcript for `units[0]` under `reopened_ordinary`.
     var planner: host.modules.Planner = .{ .a = a, .io = t.io };
