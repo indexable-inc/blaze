@@ -1336,11 +1336,16 @@ pub const Crate = struct {
         // A call already wrote spans against the id `parse` peeked. A file was indexed as buffer 0.
         if (from == .call) debug.assert(parsed.view.buffer == id);
         tokens.buffer = id;
-        // A file owns its language. An `include!` is a call whose text is already in `texts`.
-        if (from == .file)
-            tokens.tokens.stampNamedFile(from.file)
+        const named: ?[]const u8 = if (from == .file)
+            from.file
         else if (c.texts.getPtr(id)) |written|
-            tokens.tokens.stampNamedFile(written.file);
+            written.file
+        else
+            null;
+        if (named) |file| {
+            debug.assert(tokens.tokens.blaze_file == paths.isBlazeFile(file));
+            tokens.tokens.stampNamedFile(file);
+        }
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
@@ -1576,6 +1581,7 @@ pub fn build(a: A, o: Options) !Crate {
         c.scratch,
         o.symbols,
         o.source orelse try o.read(files.texts.allocator(), o.file),
+        o.file,
         o.edition,
     );
     try files.ask(c.scratch, &first, .root(o.file));

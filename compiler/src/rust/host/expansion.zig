@@ -10,12 +10,12 @@ const paths = @import("../paths.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
-/// `site`, of a call, for what a macro of the crate `maker` makes there. The maker decides the edition.
+/// `site`, of a call, for what a macro makes there. The maker crate decides the edition.
 /// `file` is the file that defines the macro, or the crate root when that file is unknown.
-pub fn siteOf(maker: *const names.Crate, file: S, site: Tokens.Origin) Tokens.Origin {
+pub fn siteOf(edition: ids.Edition, file: S, site: Tokens.Origin) Tokens.Origin {
     var out = site;
     out.joint = false;
-    out.edition = maker.options.edition;
+    out.edition = edition;
     out.blaze_file = paths.isBlazeFile(file);
     return out;
 }
@@ -424,45 +424,25 @@ test "rust.host a parser sees through the groups that a program made or handed b
 
 test "rust.host a macro crate is the writer of what its macros make" {
     const t = std.testing;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const files = struct {
-        fn read(_: A, _: S) anyerror!S {
-            return error.FileNotFound;
-        }
-    };
-    const syms = try a.create(tt.Symbols);
-    try syms.init(a);
-    var crates: [2]names.Crate = undefined;
-    for (&crates, [_]S{ "lib.rs", "lib.bl" }, [_]ids.Edition{ .rust2018, .rust2021 }, 0..) |*c, file, edition, i| {
-        c.* = try names.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(@as(u32, @intCast(i))),
-            .name = "sample",
-            .file = file,
-            .source = "",
-            .read = files.read,
-            .edition = edition,
-        });
-        try t.expectEqual(0, c.faults().len);
-    }
-    for (&crates, [_]bool{ false, true }) |*maker, blaze| {
+    for ([_]struct { edition: ids.Edition, file: S, blaze: bool }{
+        .{ .edition = .rust2018, .file = "lib.rs", .blaze = false },
+        .{ .edition = .rust2021, .file = "lib.bl", .blaze = true },
+    }) |maker| {
         for ([_]bool{ false, true }) |caller| {
-            const got = siteOf(maker, maker.options.file, .{
+            const got = siteOf(maker.edition, maker.file, .{
                 .context = .root,
                 .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
                 .edition = .rust2024,
                 .joint = true,
                 .blaze_file = caller,
             });
-            try t.expectEqual(blaze, got.blaze_file);
-            try t.expectEqual(maker.options.edition, got.edition);
+            try t.expectEqual(maker.blaze, got.blaze_file);
+            try t.expectEqual(maker.edition, got.edition);
             try t.expectEqual(4, got.span.token);
             try t.expect(!got.joint);
         }
     }
-    const rust_root = siteOf(&crates[0], "mod.bl", .{
+    const rust_root = siteOf(.rust2018, "mod.bl", .{
         .context = .root,
         .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
         .edition = .rust2024,

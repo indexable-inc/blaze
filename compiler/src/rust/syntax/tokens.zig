@@ -119,6 +119,8 @@ pub const Tokens = struct {
         span: ids.Span,
         /// Decides keywords and the meaning of paths, per token.
         edition: ids.Edition,
+        /// Written in a `.bl` file, by the caller or by a macro of any crate.
+        blaze_file: bool,
         /// No space before the next punctuation token.
         joint: bool = false,
         /// What `stringify!` knows of the space before the next token, of any kind.
@@ -129,8 +131,6 @@ pub const Tokens = struct {
         dollar: bool = false,
         /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
         arguments: bool = false,
-        /// Written in a `.bl` file, by the caller or by a macro of any crate.
-        blaze_file: bool,
     };
 
     pub const Origins = union(enum) {

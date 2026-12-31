@@ -54,13 +54,15 @@ const Builder = struct {
     fn copy(b: *Builder, from: tt.View, start: u32, end: u32) !void {
         try b.tags.appendSlice(b.c.work, from.tokens.tags[start..end]);
         from.tokens.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
-        for (start..end) |i| {
-            var o = from.origin(@intCast(i));
-            // What a macro added for `target` stands where it is now. An inner expansion that was pasted here
-            // never became a buffer, so its tokens still name `target` and take the index they have now.
-            if (o.span.buffer == b.target) o.span.token = @intCast(b.origins.items.len);
-            try b.origins.append(b.c.work, o);
-        }
+        for (start..end) |i| try b.origins.append(b.c.work, b.pasted(from.origin(@intCast(i))));
+    }
+
+    /// What a macro added for `target` stands where it is now. An inner expansion that was pasted here
+    /// never became a buffer, so its tokens still name `target` and take the index they have now.
+    fn pasted(b: *Builder, origin: Tokens.Origin) Tokens.Origin {
+        var o = origin;
+        if (o.span.buffer == b.target) o.span.token = @intCast(b.origins.items.len);
+        return o;
     }
 
     fn mark(b: *Builder) ids.Span {

@@ -99,7 +99,9 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             );
             if (opts.included) |dest| dest.* = included;
             if (key == .include) {
-                return (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
+                var included_tokens = (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
+                included_tokens.stampNamedFile(included.file);
+                return included_tokens;
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },

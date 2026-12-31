@@ -216,7 +216,7 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens
         const name = c.text(if (key == .empty) r.name else key);
         return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    return declarative(c, d, c.view(p.buffer), raw_first, raw_last, try c.nextBuffer());
+    return declarative(c, d, c.view(p.buffer), raw_first, raw_last, null);
 }
 
 pub fn declarative(
@@ -225,7 +225,7 @@ pub fn declarative(
     source: tt.View,
     raw_first: u32,
     raw_last: u32,
-    target: ids.Buffer,
+    target: ?ids.Buffer,
 ) !tokens.Tokens {
     return rules(c, d, source, raw_first, raw_last, null, target);
 }
@@ -255,8 +255,9 @@ pub fn rules(
     raw_first: u32,
     raw_last: u32,
     attribute: ?Place,
-    target: ids.Buffer,
+    target: ?ids.Buffer,
 ) !tokens.Tokens {
+    const into = target orelse try c.nextBuffer();
     const h = c.home(d);
     const r = c.row(d);
     // Matching keeps nothing but the winning arm's output.
@@ -342,7 +343,7 @@ pub fn rules(
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
                     .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
-                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = target },
+                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = into },
                 },
             });
         }
