@@ -6,6 +6,7 @@ comptime {
     _ = @import("ir/opt/call_graph.zig");
     _ = @import("ir/opt/cfg.zig");
     _ = @import("ir/opt/choices.zig");
+    _ = @import("ir/opt/cross_round.zig");
     _ = @import("ir/opt/dce_layout.zig");
     _ = @import("ir/opt/devirt.zig");
     _ = @import("ir/opt/divide.zig");

@@ -1228,6 +1228,11 @@ fn either(
             lane.q.reads = null;
             to.* = &lane.reads;
         }
+        if (all_open and indexed) {
+            if (past.?.shared) |seed| {
+                past.?.shared_left = try past_answers.saveShared(a, all_reads, workers, team, seed);
+            }
+        }
         past.?.left = try past_answers.save(a, all_reads, workers, team);
         past.?.bodies = shared.defs;
         past.?.lanes = all_reads;

@@ -37,6 +37,8 @@ pub const Own = struct {
     offsets: []const usize,
     below: usize,
     names: []const u128,
+    /// Optional exclusive crate upper bound. Any definition with `crate >= limit` is rejected.
+    limit: ?usize = null,
 
     fn position(o: Own, d: Def) ?usize {
         if (d.isMade() or d == Def.none or d.crate >= o.offsets.len) return null;
@@ -98,6 +100,46 @@ pub const Header = extern struct {
     }
 };
 
+/// Whether `bytes` begins a structurally valid `Record` header for `key` whose declared size equals `total_bytes`.
+pub fn headerMatches(bytes: []align(8) const u8, key: Key, total_bytes: usize) bool {
+    if (bytes.len < @sizeOf(Header) or total_bytes < @sizeOf(Header)) return false;
+    const head: *const Header = @ptrCast(bytes.ptr);
+    if (head.magic != magic or !mem.eql(u8, &head.key, &key)) return false;
+    const at = head.plan();
+    return at[6] <= total_bytes and total_bytes - at[6] == head.bodies;
+}
+
+/// Returns whether every `Def` reachable inside `root` is `Def.none` or lies strictly below crate `limit`.
+/// Iterative (no recursion on type depth).
+pub fn termInLimit(a: A, ts: ty.Types, root: Term, limit: usize) A.Error!bool {
+    if (ty.isKnown(root)) return true;
+    var seen: IdMap(Term, void) = .empty;
+    defer seen.deinit(a);
+    var work: ArrayList(Term) = .empty;
+    defer work.deinit(a);
+    try work.append(a, root);
+    while (work.pop()) |t| {
+        if (ty.isKnown(t)) continue;
+        std.debug.assert(!t.isLocal());
+        if ((try seen.getOrPut(a, t)).found_existing) continue;
+        const kind = ts.get(t);
+        switch (kind) {
+            .list => |items| for (items) |x| try work.append(a, x.term()),
+            inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct")
+                inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| {
+                    const F = @FieldType(@TypeOf(x), name);
+                    if (F == Term) try work.append(a, @field(x, name));
+                    if (F == Arg) try work.append(a, @field(x, name).term());
+                    if (F == Def) {
+                        const d = @field(x, name);
+                        if (d != Def.none and (d.isMade() or d.crate >= limit)) return false;
+                    }
+                },
+        }
+    }
+    return true;
+}
+
 pub const Writer = struct {
     /// Freed all at once.
     a: A,
@@ -118,16 +160,17 @@ pub const Writer = struct {
     own_names: ArrayList(u128) = .empty,
     own_of: IdMap(u32, u32) = .empty,
     /// `squeeze` asks for numbers where nothing can fail.
-    failed: ?error{ OutOfMemory, GapMadeItem, TooManyDefinitions } = null,
+    failed: ?error{ OutOfMemory, GapMadeItem, TooManyDefinitions, CrateOutOfBounds } = null,
 
     const Bytes = squeeze.WriterBy(*Writer);
-    pub const Error = error{ OutOfMemory, GapMadeItem, TooManyDefinitions, GapBodySize, TornRecord };
+    pub const Error = error{ OutOfMemory, GapMadeItem, TooManyDefinitions, CrateOutOfBounds, GapBodySize, TornRecord };
 
     pub fn moves(comptime V: type) bool {
         return numbered(V);
     }
 
     pub fn out(w: *Writer, comptime V: type, v: V) V {
+        if (w.failed != null) return v;
         return w.number(V, v) catch |err| {
             w.failed = err;
             return v;
@@ -140,6 +183,9 @@ pub const Writer = struct {
         if (V == Def) {
             if (v == Def.none) return v;
             if (v.isMade()) return error.GapMadeItem;
+            if (w.own) |own| {
+                if (own.limit) |limit| if (v.crate >= limit) return error.CrateOutOfBounds;
+            }
             const mine = if (w.own) |own| own.position(v) else null;
             const slot = try w.crate_of.getOrPut(w.a, if (mine != null) own_crate else v.crate);
             if (!slot.found_existing) {
@@ -168,7 +214,7 @@ pub const Writer = struct {
         return @fromBackingInt(slot.value_ptr.*);
     }
 
-    fn term(w: *Writer, t: Term) error{ OutOfMemory, GapMadeItem, TooManyDefinitions }!Term {
+    fn term(w: *Writer, t: Term) error{ OutOfMemory, GapMadeItem, TooManyDefinitions, CrateOutOfBounds }!Term {
         if (ty.isKnown(t)) return t;
         std.debug.assert(!t.isLocal());
         if (w.term_of.get(t)) |n| return @fromBackingInt(n);

@@ -106,10 +106,16 @@ pub const Work = struct {
         };
     }
 
-    pub fn syncEdges(w: *Work, funcs: []const ssa.Function, dirty: ?[]const bool) !void {
+    pub fn syncEdgesRestricted(
+        w: *Work,
+        funcs: []const ssa.Function,
+        dirty: ?[]const bool,
+        restrict: ?[]const bool,
+    ) !void {
         assert(funcs.len <= std.math.maxInt(u30));
         assert(funcs.len <= w.edges.len);
         for (funcs, 0..) |*f, i| {
+            if (restrict) |r| if (i >= r.len or !r[i]) continue;
             if (w.edges_ready[i] and (dirty == null or i >= dirty.?.len or !dirty.?[i])) continue;
             const list = &w.edges[i];
             list.clearRetainingCapacity();
@@ -131,9 +137,24 @@ pub const Work = struct {
         }
     }
 
-    pub fn refresh(w: *Work, _: A, funcs: []const ssa.Function, changed: []const bool) !void {
-        try w.syncEdges(funcs, changed);
+    pub fn syncEdges(w: *Work, funcs: []const ssa.Function, dirty: ?[]const bool) !void {
+        return w.syncEdgesRestricted(funcs, dirty, null);
+    }
+
+    pub fn refreshRestricted(
+        w: *Work,
+        funcs: []const ssa.Function,
+        changed: []const bool,
+        restrict: ?[]const bool,
+    ) !void {
+        try w.syncEdgesRestricted(funcs, changed, restrict);
         for (0..funcs.len) |i| {
+            if (restrict) |r| {
+                if (i >= r.len or !r[i]) {
+                    w.active[i] = false;
+                    continue;
+                }
+            }
             const dirty = changed[i];
             w.active[i] = dirty;
             if (dirty) continue;
@@ -144,6 +165,10 @@ pub const Work = struct {
                 break;
             }
         }
+    }
+
+    pub fn refresh(w: *Work, _: A, funcs: []const ssa.Function, changed: []const bool) !void {
+        return w.refreshRestricted(funcs, changed, null);
     }
 };
 
@@ -197,13 +222,23 @@ pub fn stopCycles(a: A, graphs: []Graph) !void {
 
 /// Cached-edge variant of `findRecursive`, reading pre-extracted `Work.edges` instead of rescanning instructions.
 pub fn findRecursiveEdges(a: A, edge_lists: []const ArrayList(Edge), n: usize) !Bitset {
-    return findRecursiveImpl(a, n, .{ .edges = edge_lists });
+    return findRecursiveImpl(a, n, .{ .edges = edge_lists }, null);
+}
+
+/// Restricted cached-edge variant of `findRecursive` scanning only nodes marked in `restrict`.
+pub fn findRecursiveEdgesRestricted(
+    a: A,
+    edge_lists: []const ArrayList(Edge),
+    n: usize,
+    restrict: ?[]const bool,
+) !Bitset {
+    return findRecursiveImpl(a, n, .{ .edges = edge_lists }, restrict);
 }
 
 /// Returns a bitset of functions participating in a direct call cycle with at least one
 /// non-tail call (growing the stack per cycle iteration). Iterative Tarjan SCC, O(V + E).
 pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
-    return findRecursiveImpl(a, funcs.len, .{ .funcs = funcs });
+    return findRecursiveImpl(a, funcs.len, .{ .funcs = funcs }, null);
 }
 
 const RecursiveSource = union(enum) {
@@ -211,7 +246,7 @@ const RecursiveSource = union(enum) {
     funcs: []const ssa.Function,
 };
 
-fn findRecursiveImpl(a: A, n: usize, source: RecursiveSource) !Bitset {
+fn findRecursiveImpl(a: A, n: usize, source: RecursiveSource, restrict: ?[]const bool) !Bitset {
     var recursive = try Bitset.init(a, n);
     errdefer recursive.deinit(a);
     if (n == 0) return recursive;
@@ -239,6 +274,7 @@ fn findRecursiveImpl(a: A, n: usize, source: RecursiveSource) !Bitset {
     var next_index: u32 = 0;
     var next_comp: u32 = 0;
     for (0..n) |start| {
+        if (restrict) |r| if (start >= r.len or !r[start]) continue;
         if (index[start] != unvisited) continue;
         index[start] = next_index;
         low[start] = next_index;
@@ -277,6 +313,7 @@ fn findRecursiveImpl(a: A, n: usize, source: RecursiveSource) !Bitset {
             if (next_edge) |edge| {
                 const target = edge.target;
                 if (target >= n) continue;
+                if (restrict) |r| if (target >= r.len or !r[target]) continue;
                 if (target == u) {
                     if (!edge.is_tail) recursive.set(u);
                     continue;
@@ -337,7 +374,7 @@ fn findRecursiveImpl(a: A, n: usize, source: RecursiveSource) !Bitset {
         }
     }
     assert(tarjan_len == 0);
-    assert(next_index == n);
+    if (restrict == null) assert(next_index == n);
     return recursive;
 }
 

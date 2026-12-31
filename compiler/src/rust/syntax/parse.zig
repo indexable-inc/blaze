@@ -227,7 +227,7 @@ pub const Parser = struct {
         return p.classify(i);
     }
 
-    fn classify(p: *const Parser, i: u32) Tag {
+    pub fn classify(p: *const Parser, i: u32) Tag {
         const k = p.tokens.tags[i];
         return switch (k) {
             .kw_async, .kw_await, .kw_try, .kw_dyn => if (p.tokens.editionAt(i) == .rust2015) .ident else k,
@@ -389,7 +389,9 @@ pub const Parser = struct {
 
     pub fn add(p: *Parser, start: t.Token, node: t.Node) Error!t.Index {
         const g = try p.tree.more(p.a);
-        if (g.rows.len >= math.maxInt(u32) or g.payloads.items.len > math.maxInt(u32) - 32) {
+        if (p.tree.len() >= math.maxInt(u32) or
+            p.tree.kept.payloads.len() + g.payloads.items.len > math.maxInt(u32) - 32)
+        {
             return p.fail("syntax tree too large");
         }
         return p.tree.add(p.a, start, node);

@@ -113,9 +113,87 @@ const CallSite = struct {
     inst: u32,
 };
 
+pub const AbiHook = struct {
+    pub const root_pin: u32 = NONE - 1;
+    pub const self_blocked: u32 = NONE - 2;
+
+    pub const FnRecord = struct {
+        abi_changed: bool = false,
+        pin_witness: u32 = NONE,
+        blockers_complete: bool = true,
+        had_sites: bool = false,
+        witnesses_start: u32 = 0,
+        witnesses_len: u32 = 0,
+        plan_hash: u64 = 0,
+    };
+
+    mode: enum { record, restrict, verify },
+    a: A = undefined,
+    records: []FnRecord = &.{},
+    witness_pool: ArrayListUnmanaged(u32) = .empty,
+    plan_hashes: []u64 = &.{},
+    restrict: ?[]const bool = null,
+};
+
+fn hashPlan(prev: u64, round_idx: usize, p: FnPlan) u64 {
+    var h = std.hash.Wyhash.init(prev);
+    ssa.digest.add(&h, .{
+        round_idx,
+        p.changed,
+        p.param_count,
+        p.sret_param,
+        p.sret_zero_mask,
+        std.meta.activeTag(p.ret),
+    });
+    switch (p.ret) {
+        .keep, .drop_scalar => {},
+        .sret_to_scalar => |fs| ssa.digest.add(&h, fs),
+        .sret_to_pair => |pair| ssa.digest.add(&h, pair),
+    }
+    for (p.params[0..p.param_count]) |pa| {
+        ssa.digest.add(&h, std.meta.activeTag(pa));
+        switch (pa) {
+            .keep, .dead => {},
+            .constant => |v| ssa.digest.add(&h, v),
+            .promote => |pr| {
+                ssa.digest.add(&h, pr.count);
+                ssa.digest.add(&h, pr.fields[0..pr.count]);
+            },
+            .sret_promote => |sr| {
+                ssa.digest.add(&h, .{ sr.count, sr.zero_mask });
+                ssa.digest.add(&h, sr.fields[0..sr.count]);
+            },
+        }
+    }
+    return h.final();
+}
+
+const CalleeWitnesses = struct {
+    buf: [ssa.MAX_PARAMS * 4 + 2]u32 = undefined,
+    len: u16 = 0,
+    complete: bool = true,
+
+    fn add(self: *CalleeWitnesses, caller: u32) void {
+        if (caller == AbiHook.self_blocked or caller == AbiHook.root_pin) return;
+        if (caller == NONE) {
+            self.complete = false;
+            return;
+        }
+        for (self.buf[0..self.len]) |prev| if (prev == caller) return;
+        if (self.len < self.buf.len) {
+            self.buf[self.len] = caller;
+            self.len += 1;
+        } else {
+            self.complete = false;
+        }
+    }
+};
+
 const CallIndex = struct {
     pinned: []bool,
+    pin_witness: []u32,
     result_used: []bool,
+    result_witness: []u32,
     offsets: []u32,
     sites: []CallSite,
 
@@ -123,28 +201,45 @@ const CallIndex = struct {
         return self.sites[self.offsets[callee]..self.offsets[callee + 1]];
     }
 
-    fn build(scratch: A, module: *const Module, team: ?*work_pool.WorkPool) !CallIndex {
+    fn build(
+        scratch: A,
+        module: *const Module,
+        restrict: ?[]const bool,
+        record_witnesses: bool,
+        team: ?*work_pool.WorkPool,
+    ) !CallIndex {
         const funcs = module.functions.items;
         const n = funcs.len;
         const pinned = try scratch.alloc(bool, n);
         @memset(pinned, false);
+        const pin_witness = try scratch.alloc(u32, if (record_witnesses) n else 0);
+        if (record_witnesses) @memset(pin_witness, NONE);
         const result_used = try scratch.alloc(bool, n);
         @memset(result_used, false);
+        const result_witness = try scratch.alloc(u32, if (record_witnesses) n else 0);
+        if (record_witnesses) @memset(result_witness, NONE);
         const counts = try scratch.alloc(u32, n);
         @memset(counts, 0);
 
-        pinModuleRoots(module, pinned);
+        pinModuleRoots(module, pinned, pin_witness);
         var live: ArrayListUnmanaged(u32) = .empty;
         try live.ensureTotalCapacity(scratch, n);
         for (funcs, 0..) |*f, fi| {
+            if (restrict) |r| {
+                if (fi >= r.len or !r[fi]) {
+                    pinned[fi] = true;
+                    continue;
+                }
+            }
             if (f.absent()) {
                 pinned[fi] = true;
+                if (record_witnesses) pin_witness[fi] = AbiHook.root_pin;
                 continue;
             }
             live.appendAssumeCapacity(@intCast(fi));
         }
 
-        if (team != null and live.items.len >= 16) {
+        if (team != null and live.items.len >= 16 and !record_witnesses) {
             const threads = team.?.threadCount();
             const lane_pinned = try scratch.alloc(bool, threads * n);
             @memset(lane_pinned, false);
@@ -168,7 +263,9 @@ const CallIndex = struct {
                         &self.funcs[fi],
                         fi,
                         self.pinned[off..][0..self.n],
+                        &.{},
                         self.used[off..][0..self.n],
+                        &.{},
                         self.counts[off..][0..self.n],
                     );
                 }
@@ -190,8 +287,79 @@ const CallIndex = struct {
                     counts[i] += lane_counts[off + i];
                 }
             }
+        } else if (team != null and live.items.len >= 16 and record_witnesses) {
+            const threads = team.?.threadCount();
+            const lane_pinned = try scratch.alloc(bool, threads * n);
+            @memset(lane_pinned, false);
+            const lane_pin_w = try scratch.alloc(u32, threads * n);
+            @memset(lane_pin_w, NONE);
+            const lane_used = try scratch.alloc(bool, threads * n);
+            @memset(lane_used, false);
+            const lane_used_w = try scratch.alloc(u32, threads * n);
+            @memset(lane_used_w, NONE);
+            const lane_counts = try scratch.alloc(u32, threads * n);
+            @memset(lane_counts, 0);
+            const Batch = struct {
+                funcs: []const Function,
+                live: []const u32,
+                n: usize,
+                pinned: []bool,
+                pin_w: []u32,
+                used: []bool,
+                used_w: []u32,
+                counts: []u32,
+
+                fn run(self: *const @This(), idx: usize, ctx: *work_pool.WorkerCtx) void {
+                    const fi = self.live[idx];
+                    const off = ctx.worker_id * self.n;
+                    scanFunction(
+                        self.funcs,
+                        &self.funcs[fi],
+                        fi,
+                        self.pinned[off..][0..self.n],
+                        self.pin_w[off..][0..self.n],
+                        self.used[off..][0..self.n],
+                        self.used_w[off..][0..self.n],
+                        self.counts[off..][0..self.n],
+                    );
+                }
+            };
+            const batch: Batch = .{
+                .funcs = funcs,
+                .live = live.items,
+                .n = n,
+                .pinned = lane_pinned,
+                .pin_w = lane_pin_w,
+                .used = lane_used,
+                .used_w = lane_used_w,
+                .counts = lane_counts,
+            };
+            team.?.parallelFor(live.items.len, &batch, Batch.run);
+            for (0..threads) |tid| {
+                const off = tid * n;
+                for (0..n) |i| {
+                    if (lane_pinned[off + i]) {
+                        pinned[i] = true;
+                        const w = lane_pin_w[off + i];
+                        if (w == AbiHook.root_pin or
+                            pin_witness[i] == NONE or
+                            (pin_witness[i] != AbiHook.root_pin and w < pin_witness[i]))
+                        {
+                            pin_witness[i] = w;
+                        }
+                    }
+                    if (lane_used[off + i]) {
+                        result_used[i] = true;
+                        const w = lane_used_w[off + i];
+                        if (result_witness[i] == NONE or w < result_witness[i]) result_witness[i] = w;
+                    }
+                    counts[i] += lane_counts[off + i];
+                }
+            }
         } else {
-            for (live.items) |fi| scanFunction(funcs, &funcs[fi], fi, pinned, result_used, counts);
+            for (live.items) |fi| {
+                scanFunction(funcs, &funcs[fi], fi, pinned, pin_witness, result_used, result_witness, counts);
+            }
         }
 
         const offsets = try scratch.alloc(u32, n + 1);
@@ -215,39 +383,52 @@ const CallIndex = struct {
                 cursor[target] += 1;
             }
         }
-        return .{ .pinned = pinned, .result_used = result_used, .offsets = offsets, .sites = sites };
+        return .{
+            .pinned = pinned,
+            .pin_witness = pin_witness,
+            .result_used = result_used,
+            .result_witness = result_witness,
+            .offsets = offsets,
+            .sites = sites,
+        };
     }
 };
 
-fn pinModuleRoots(module: *const Module, pinned: []bool) void {
+fn markPin(pinned: []bool, pin_witness: []u32, id: usize, witness: u32) void {
+    pinned[id] = true;
+    if (pin_witness.len != 0) {
+        const cur = pin_witness[id];
+        if (witness == AbiHook.root_pin or cur == NONE or (cur != AbiHook.root_pin and witness < cur)) {
+            pin_witness[id] = witness;
+        }
+    }
+}
+
+fn pinModuleRoots(module: *const Module, pinned: []bool, pin_witness: []u32) void {
     const n = pinned.len;
     if (module.entries) |entries| {
         for (entries) |id| {
-            if (id < n) {
-                pinned[id] = true;
-            }
+            if (id < n) markPin(pinned, pin_witness, id, AbiHook.root_pin);
         }
     }
     for (module.exports) |exp| {
-        if (exp.function < n) {
-            pinned[exp.function] = true;
-        }
+        if (exp.function < n) markPin(pinned, pin_witness, exp.function, AbiHook.root_pin);
     }
     if (module.personality) |id| {
-        if (id < n) {
-            pinned[id] = true;
-        }
+        if (id < n) markPin(pinned, pin_witness, id, AbiHook.root_pin);
     }
     for (module.vtable_entries.items) |entry| {
-        if (entry.callee < n) {
-            pinned[entry.callee] = true;
-        }
+        if (entry.callee < n) markPin(pinned, pin_witness, entry.callee, AbiHook.root_pin);
     }
     for (module.data_pointers.items) |p| {
-        if (p.target == .function and p.target.function < n) pinned[p.target.function] = true;
+        if (p.target == .function and p.target.function < n) {
+            markPin(pinned, pin_witness, p.target.function, AbiHook.root_pin);
+        }
     }
     for (module.definitions.items) |d| {
-        if (d.at == .code and d.at.code.function < n) pinned[d.at.code.function] = true;
+        if (d.at == .code and d.at.code.function < n) {
+            markPin(pinned, pin_witness, d.at.code.function, AbiHook.root_pin);
+        }
     }
 }
 
@@ -265,21 +446,22 @@ fn scanFunction(
     f: *const Function,
     fi: usize,
     pinned: []bool,
+    pin_witness: []u32,
     result_used: []bool,
+    result_witness: []u32,
     counts: []u32,
 ) void {
     const n = funcs.len;
+    const caller_id: u32 = @intCast(fi);
     if (f.absent()) {
-        pinned[fi] = true;
+        markPin(pinned, pin_witness, fi, AbiHook.root_pin);
         return;
     }
     if (f.machine) |m| {
-        pinned[fi] = true;
+        markPin(pinned, pin_witness, fi, AbiHook.root_pin);
         for (m.refs) |*r| {
             if (r.target()) |id| {
-                if (id.* < n) {
-                    pinned[id.*] = true;
-                }
+                if (id.* < n) markPin(pinned, pin_witness, id.*, caller_id);
             }
         }
         return;
@@ -291,10 +473,10 @@ fn scanFunction(
         choices.sleeps(fi) or
         (f.ret_type.isPair() and f.ret_type != .pair64))
     {
-        pinned[fi] = true;
+        markPin(pinned, pin_witness, fi, AbiHook.root_pin);
     }
     for (f.param_types[0..@min(f.param_count, ssa.MAX_PARAMS)]) |pty| {
-        if (!simpleScalarParam(pty)) pinned[fi] = true;
+        if (!simpleScalarParam(pty)) markPin(pinned, pin_witness, fi, AbiHook.root_pin);
     }
     const ops = f.insts.items(.op);
     const tys = f.insts.items(.ty);
@@ -308,14 +490,21 @@ fn scanFunction(
             while (inputs.next()) |u| {
                 if (u.value < ops.len and ops[u.value] == .call) {
                     const target = auxs[u.value];
-                    if (target < n) result_used[target] = true;
+                    if (target < n) {
+                        result_used[target] = true;
+                        if (result_witness.len != 0 and
+                            (result_witness[target] == NONE or caller_id < result_witness[target]))
+                        {
+                            result_witness[target] = caller_id;
+                        }
+                    }
                 }
             }
         }
         if (op == .argument_area or (op == .ret and rhss[i] == ssa.TAIL)) {
-            pinned[fi] = true;
+            markPin(pinned, pin_witness, fi, AbiHook.root_pin);
         } else if (op == .fn_ptr) {
-            if (auxs[i] < n) pinned[auxs[i]] = true;
+            if (auxs[i] < n) markPin(pinned, pin_witness, auxs[i], caller_id);
         } else if (op == .call) {
             const target = auxs[i];
             if (target >= n) continue;
@@ -328,12 +517,12 @@ fn scanFunction(
                 tys[i] != callee.ret_type or
                 args.len != @as(usize, callee.param_count) + @intFromBool(pair);
             if (bad_sig) {
-                pinned[target] = true;
+                markPin(pinned, pin_witness, target, caller_id);
                 continue;
             }
             for (args[@intFromBool(pair)..], 0..) |arg, k| {
                 if (arg >= tys.len or !argTypeMatches(tys[arg], callee.param_types[k])) {
-                    pinned[target] = true;
+                    markPin(pinned, pin_witness, target, caller_id);
                     break;
                 }
             }
@@ -359,6 +548,19 @@ pub fn runWith(
     effects_dirty: ?[]bool,
     team: ?*work_pool.WorkPool,
 ) !Stats {
+    return runWithTracked(a, scratch, module, dirty, effects_cache, effects_dirty, team, null);
+}
+
+pub fn runWithTracked(
+    a: A,
+    scratch: A,
+    module: *Module,
+    dirty: []bool,
+    effects_cache: ?*effects.Cache,
+    effects_dirty: ?[]bool,
+    team: ?*work_pool.WorkPool,
+    hook: ?*AbiHook,
+) !Stats {
     if (module.entries == null) return .{};
     const funcs = module.functions.items;
     if (funcs.len == 0) return .{};
@@ -368,12 +570,47 @@ pub fn runWith(
     defer local_arena.deinit();
     var total: Stats = .{};
 
-    for (0..max_opt_rounds) |_| {
+    var rec_witness_lists: []ArrayListUnmanaged(u32) = &.{};
+    if (hook) |h| {
+        if (h.mode == .record) {
+            h.records = try h.a.alloc(AbiHook.FnRecord, funcs.len);
+            @memset(h.records, .{});
+            rec_witness_lists = try scratch.alloc(ArrayListUnmanaged(u32), funcs.len);
+            @memset(rec_witness_lists, .empty);
+        } else if (h.mode == .verify) {
+            h.plan_hashes = try h.a.alloc(u64, funcs.len);
+            @memset(h.plan_hashes, 0);
+        }
+    }
+
+    for (0..max_opt_rounds) |round_idx| {
         _ = local_arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         const s = local_arena.allocator();
-        const round_stats = try runOnce(a, s, module, dirty, effects_cache, effects_dirty, team);
+        const round_stats = try runOnce(
+            a,
+            s,
+            module,
+            dirty,
+            effects_cache,
+            effects_dirty,
+            team,
+            hook,
+            round_idx,
+            scratch,
+            rec_witness_lists,
+        );
         if (round_stats.functions_changed == 0) break;
         mergeStats(&total, round_stats);
+    }
+
+    if (hook) |h| {
+        if (h.mode == .record) {
+            for (h.records, rec_witness_lists) |*rec, *list| {
+                rec.witnesses_start = @intCast(h.witness_pool.items.len);
+                rec.witnesses_len = @intCast(list.items.len);
+                try h.witness_pool.appendSlice(h.a, list.items);
+            }
+        }
     }
     return total;
 }
@@ -525,14 +762,28 @@ fn runOnce(
     effects_cache: ?*effects.Cache,
     effects_dirty: ?[]bool,
     team: ?*work_pool.WorkPool,
+    hook: ?*AbiHook,
+    round_idx: usize,
+    rec_alloc: A,
+    rec_witness_lists: []ArrayListUnmanaged(u32),
 ) !Stats {
     const funcs = module.functions.items;
-    const index = try CallIndex.build(s, module, team);
+    const record_w = hook != null and hook.?.mode == .record;
+    const restrict = if (hook) |h| if (h.mode == .restrict) h.restrict else null else null;
+    const index = try CallIndex.build(s, module, restrict, record_w, team);
     const callees = if (effects_cache) |ec| blk: {
-        const res = try ec.refresh(module, effects_dirty, team);
+        const res = try ec.refreshRestricted(module, effects_dirty, restrict, team);
         if (effects_dirty) |ed| @memset(ed[0..@min(ed.len, funcs.len)], false);
         break :blk res;
     } else try effects.infer(s, module);
+
+    if (record_w and round_idx == 0) {
+        const recs = hook.?.records;
+        for (0..funcs.len) |id| {
+            recs[id].pin_witness = index.pin_witness[id];
+            recs[id].had_sites = index.sitesOf(id).len != 0;
+        }
+    }
 
     const needed_callers = try s.alloc(bool, funcs.len);
     @memset(needed_callers, false);
@@ -549,6 +800,8 @@ fn runOnce(
 
     const plans = try s.alloc(FnPlan, funcs.len);
     for (funcs, plans) |*f, *p| p.* = .{ .param_count = f.param_count };
+    const witnesses = try s.alloc(CalleeWitnesses, if (record_w) funcs.len else 0);
+    if (record_w) @memset(witnesses, .{});
 
     if (team != null and candidates.items.len >= 16) {
         const Batch = struct {
@@ -558,20 +811,24 @@ fn runOnce(
             caller_slots: *const CallerSlots,
             candidates: []const u32,
             plans: []FnPlan,
+            witnesses: []CalleeWitnesses,
             oom: std.atomic.Value(bool) = .init(false),
 
             fn run(self: *const @This(), idx: usize, _: *work_pool.WorkerCtx) void {
                 const id = self.candidates[idx];
                 var local = heap.ArenaAllocator.init(heap.smp_allocator);
                 defer local.deinit();
+                const w_ptr: ?*CalleeWitnesses = if (self.witnesses.len != 0) &self.witnesses[id] else null;
                 self.plans[id] = analyzeCallee(
                     local.allocator(),
                     self.module,
                     self.callees,
                     self.caller_slots,
                     self.index.result_used[id],
+                    if (self.index.result_witness.len != 0) self.index.result_witness[id] else NONE,
                     id,
                     self.index.sitesOf(id),
+                    w_ptr,
                 ) catch {
                     @constCast(&self.oom).store(true, .monotonic);
                     return;
@@ -585,20 +842,98 @@ fn runOnce(
             .caller_slots = &caller_slots,
             .candidates = candidates.items,
             .plans = plans,
+            .witnesses = witnesses,
         };
         team.?.parallelFor(candidates.items.len, &batch, Batch.run);
         if (batch.oom.load(.monotonic)) return error.OutOfMemory;
     } else {
         for (candidates.items) |id| {
+            const w_ptr: ?*CalleeWitnesses = if (witnesses.len != 0) &witnesses[id] else null;
             plans[id] = try analyzeCallee(
                 s,
                 module,
                 callees,
                 &caller_slots,
                 index.result_used[id],
+                if (index.result_witness.len != 0) index.result_witness[id] else NONE,
                 id,
                 index.sitesOf(id),
+                w_ptr,
             );
+        }
+    }
+
+    if (record_w) {
+        const recs = hook.?.records;
+        for (candidates.items) |id| {
+            const list = &rec_witness_lists[id];
+            if (plans[id].changed) {
+                recs[id].plan_hash = hashPlan(recs[id].plan_hash, round_idx, plans[id]);
+                if (!recs[id].abi_changed) {
+                    list.clearRetainingCapacity();
+                    recs[id].abi_changed = true;
+                    recs[id].blockers_complete = true;
+                }
+                for (index.sitesOf(id)) |site| {
+                    var dup = false;
+                    for (list.items) |prev| {
+                        if (prev == site.caller) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try list.append(rec_alloc, site.caller);
+                }
+            } else if (!recs[id].abi_changed) {
+                const w = &witnesses[id];
+                if (!w.complete) {
+                    // Fall back to exact caller set check (all callers must remain live and untouched by dirty).
+                    recs[id].abi_changed = true;
+                    recs[id].blockers_complete = true;
+                    list.clearRetainingCapacity();
+                    for (index.sitesOf(id)) |site| {
+                        var dup = false;
+                        for (list.items) |prev| {
+                            if (prev == site.caller) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try list.append(rec_alloc, site.caller);
+                    }
+                } else {
+                    for (w.buf[0..w.len]) |caller_id| {
+                        var dup = false;
+                        for (list.items) |prev| {
+                            if (prev == caller_id) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try list.append(rec_alloc, caller_id);
+                    }
+                }
+            } else {
+                // Already changed in an earlier round; keep recording all callers across rounds.
+                for (index.sitesOf(id)) |site| {
+                    var dup = false;
+                    for (list.items) |prev| {
+                        if (prev == site.caller) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try list.append(rec_alloc, site.caller);
+                }
+            }
+        }
+    } else if (hook) |h| {
+        if (h.mode == .verify) {
+            for (candidates.items) |id| {
+                if (plans[id].changed and id < h.plan_hashes.len) {
+                    h.plan_hashes[id] = hashPlan(h.plan_hashes[id], round_idx, plans[id]);
+                }
+            }
         }
     }
 
@@ -763,8 +1098,10 @@ fn analyzeCallee(
     callees: ssa.CalleeFacts,
     caller_slots: *const CallerSlots,
     result_used: bool,
+    result_witness: u32,
     id: usize,
     sites: []const CallSite,
+    witnesses: ?*CalleeWitnesses,
 ) !FnPlan {
     const f = &module.functions.items[id];
     var plan: FnPlan = .{ .param_count = f.param_count };
@@ -779,10 +1116,16 @@ fn analyzeCallee(
             continue;
         }
         if (f.param_types[p].isInt()) {
-            if (findUniformConstant(module, id, p, f.param_types[p], sites)) |val| {
+            var b1: u32 = NONE;
+            var b2: u32 = NONE;
+            if (findUniformConstant(module, id, p, f.param_types[p], sites, &b1, &b2)) |val| {
                 plan.params[p] = .{ .constant = val };
                 plan.changed = true;
                 continue;
+            }
+            if (witnesses) |w| {
+                w.add(b1);
+                if (b2 != NONE) w.add(b2);
             }
         }
         live_params += 1;
@@ -809,7 +1152,11 @@ fn analyzeCallee(
         for (0..f.param_count) |p| {
             if (plan.params[p] != .keep or !isPtrWord(f.param_types[p])) continue;
             const offsets = try getOffsets(s, f, &param_offsets, p);
-            const spec = (try analyzeOutParam(module, callees, caller_slots, id, p, offsets, sites)) orelse continue;
+            var blocker: u32 = NONE;
+            const spec = (try analyzeOutParam(module, callees, caller_slots, id, p, offsets, sites, &blocker)) orelse {
+                if (witnesses) |w| w.add(blocker);
+                continue;
+            };
             plan.params[p] = .{ .sret_promote = spec };
             plan.sret_param = @intCast(p);
             plan.sret_zero_mask = spec.zero_mask;
@@ -824,16 +1171,24 @@ fn analyzeCallee(
     }
 
     // Check unused scalar return elimination.
-    if (plan.ret == .keep and f.ret_type != .void and !f.ret_type.isPair() and !result_used) {
-        plan.ret = .drop_scalar;
-        plan.changed = true;
+    if (plan.ret == .keep and f.ret_type != .void and !f.ret_type.isPair()) {
+        if (!result_used) {
+            plan.ret = .drop_scalar;
+            plan.changed = true;
+        } else if (witnesses) |w| {
+            w.add(result_witness);
+        }
     }
 
     // Check read-only by-reference aggregate argument promotion.
     for (0..f.param_count) |p| {
         if (plan.params[p] != .keep or !isPtrWord(f.param_types[p])) continue;
         const offsets = try getOffsets(s, f, &param_offsets, p);
-        const spec = (try analyzeArgPromote(module, callees, caller_slots, id, p, offsets, sites)) orelse continue;
+        var blocker: u32 = NONE;
+        const spec = (try analyzeArgPromote(module, callees, caller_slots, id, p, offsets, sites, &blocker)) orelse {
+            if (witnesses) |w| w.add(blocker);
+            continue;
+        };
         const delta: u8 = spec.count - 1;
         if (delta != 0 and @as(u16, live_params) + delta > max_register_params) continue;
         if (@as(u16, live_params) + delta > ssa.MAX_PARAMS) continue;
@@ -871,23 +1226,36 @@ fn findUniformConstant(
     param: usize,
     param_ty: IrType,
     sites: []const CallSite,
+    blocker1: *u32,
+    blocker2: *u32,
 ) ?u64 {
     const funcs = module.functions.items;
     var value: ?u64 = null;
+    var first_caller: u32 = NONE;
     for (sites) |site| {
         const caller = &funcs[site.caller];
         const arg = caller.physicalArgs(site.inst)[param];
         const orig = caller.original(arg);
         const inst = caller.insts.get(orig);
         if (site.caller == callee_id and inst.op == .param and inst.aux == param) continue;
-        if (inst.op != .const_u64 or inst.ty != param_ty) return null;
+        if (inst.op != .const_u64 or inst.ty != param_ty) {
+            blocker1.* = site.caller;
+            blocker2.* = NONE;
+            return null;
+        }
         const v = inst.constVal();
         if (value) |prev| {
-            if (prev != v) return null;
+            if (prev != v) {
+                blocker1.* = first_caller;
+                blocker2.* = site.caller;
+                return null;
+            }
         } else {
             value = v;
+            first_caller = site.caller;
         }
     }
+    if (value == null) blocker1.* = AbiHook.self_blocked;
     return value;
 }
 
@@ -1019,6 +1387,7 @@ fn analyzeArgPromote(
     param: usize,
     offsets: []const DerivedOffset,
     sites: []const CallSite,
+    blocker: *u32,
 ) !?PromoteSpec {
     const f = &module.functions.items[id];
     var spec: PromoteSpec = .{};
@@ -1029,15 +1398,33 @@ fn analyzeArgPromote(
         if (ops[i] == .nop or offsets[i].valid) continue;
         if (!usesAnyDerived(f, i, offsets)) continue;
         const inst = f.insts.get(i);
-        if (!isScalarLoadOp(inst.op) or !offsets[inst.lhs].valid) return null;
-        if (!promotableLoadType(inst.ty)) return null;
-        const total = math.add(u64, offsets[inst.lhs].offset, inst.rhs) catch return null;
+        if (!isScalarLoadOp(inst.op) or !offsets[inst.lhs].valid) {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        }
+        if (!promotableLoadType(inst.ty)) {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        }
+        const total = math.add(u64, offsets[inst.lhs].offset, inst.rhs) catch {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        };
         const w = inst.op.accessWidth();
-        if (total > max_field_end or w > max_field_end - total) return null;
+        if (total > max_field_end or w > max_field_end - total) {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        }
         max_end = @max(max_end, total + w);
-        if (!addPromotedField(&spec, @intCast(total), w, inst.ty)) return null;
+        if (!addPromotedField(&spec, @intCast(total), w, inst.ty)) {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        }
     }
-    if (spec.count == 0) return null;
+    if (spec.count == 0) {
+        blocker.* = AbiHook.self_blocked;
+        return null;
+    }
     sortFields(spec.fields[0..spec.count]);
 
     const borrow = paramBorrowProof(f, param);
@@ -1051,11 +1438,20 @@ fn analyzeArgPromote(
         const arg = caller.physicalArgs(site.inst)[param];
         const arg_kind = callerArgSafety(caller, site.caller, site.inst, param, arg, max_end, caller_slots);
         if (arg_kind == .local_private or arg_kind == .rodata) any_local_slot = true;
-        if (!callee_no_alias and arg_kind != .local_private and arg_kind != .rodata) return null;
-        if (!entry_safe and arg_kind == .unknown) return null;
+        if (!callee_no_alias and arg_kind != .local_private and arg_kind != .rodata) {
+            blocker.* = site.caller;
+            return null;
+        }
+        if (!entry_safe and arg_kind == .unknown) {
+            blocker.* = site.caller;
+            return null;
+        }
     }
 
-    if (spec.count > 1 and !any_local_slot and sites.len > 4 and f.blocks.items.len <= 1) return null;
+    if (spec.count > 1 and !any_local_slot and sites.len > 4 and f.blocks.items.len <= 1) {
+        blocker.* = NONE;
+        return null;
+    }
     return spec;
 }
 
@@ -1158,6 +1554,7 @@ fn analyzeOutParam(
     param: usize,
     offsets: []const DerivedOffset,
     sites: []const CallSite,
+    blocker: *u32,
 ) !?SretSpec {
     const f = &module.functions.items[id];
     var spec: SretSpec = .{};
@@ -1168,16 +1565,34 @@ fn analyzeOutParam(
         if (ops[i] == .nop or offsets[i].valid) continue;
         if (!usesAnyDerived(f, i, offsets)) continue;
         const inst = f.insts.get(i);
-        if (!isScalarStoreOp(inst.op) or !offsets[inst.lhs].valid or offsets[inst.rhs].valid) return null;
-        const total = math.add(u64, offsets[inst.lhs].offset, inst.aux) catch return null;
+        if (!isScalarStoreOp(inst.op) or !offsets[inst.lhs].valid or offsets[inst.rhs].valid) {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        }
+        const total = math.add(u64, offsets[inst.lhs].offset, inst.aux) catch {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        };
         const w = inst.op.accessWidth();
-        if (total > max_field_end or w > max_field_end - total) return null;
+        if (total > max_field_end or w > max_field_end - total) {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        }
         max_end = @max(max_end, total + w);
-        if (!addSretField(&spec, @intCast(total), w)) return null;
+        if (!addSretField(&spec, @intCast(total), w)) {
+            blocker.* = AbiHook.self_blocked;
+            return null;
+        }
     }
-    if (spec.count == 0) return null;
+    if (spec.count == 0) {
+        blocker.* = AbiHook.self_blocked;
+        return null;
+    }
     sortFields(spec.fields[0..spec.count]);
-    if (spec.count == 2 and spec.fields[0].offset + spec.fields[0].width > spec.fields[1].offset) return null;
+    if (spec.count == 2 and spec.fields[0].offset + spec.fields[0].width > spec.fields[1].offset) {
+        blocker.* = AbiHook.self_blocked;
+        return null;
+    }
 
     // Soundness for aliasing, unwritten fields & unwinding:
     // - `Borrow.made` (`exclusive` return place): caller storage is uninitialized and unread on unwind.
@@ -1190,7 +1605,10 @@ fn analyzeOutParam(
         allRetBlocksWriteAllFields(f, offsets, &spec)
     else
         lateWriteOnlyBeforeRet(f, offsets, &spec);
-    if (!is_made and !all_written) return null;
+    if (!is_made and !all_written) {
+        blocker.* = AbiHook.self_blocked;
+        return null;
+    }
     spec.zero_mask = 0;
     for (spec.fields[0..spec.count], 0..) |field, fi| {
         if (!all_written or field.width < 8) spec.zero_mask |= @as(u2, 1) << @intCast(fi);
@@ -1201,12 +1619,16 @@ fn analyzeOutParam(
         if (!exclusive) {
             const arg = caller.physicalArgs(site.inst)[param];
             if (callerArgSafety(caller, site.caller, site.inst, param, arg, max_end, caller_slots) != .local_private) {
+                blocker.* = site.caller;
                 return null;
             }
         }
         if (caller.unwinds(site.inst)) {
             const normal = caller.insts.items(.aux)[site.inst + 1];
-            if (normal == 0 or normal >= caller.blocks.items.len or caller.predsOf(normal).len != 1) return null;
+            if (normal == 0 or normal >= caller.blocks.items.len or caller.predsOf(normal).len != 1) {
+                blocker.* = site.caller;
+                return null;
+            }
         }
     }
     return spec;

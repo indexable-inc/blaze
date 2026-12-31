@@ -23,6 +23,9 @@ const DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged;
 const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
+const query = @import("types/query.zig");
+const assert = std.debug.assert;
+const meta = std.meta;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
@@ -57,6 +60,14 @@ const Head = extern struct {
     last: [3]u32 = @splat(0),
 };
 pub const Key = [32]u8;
+pub const head_size = @sizeOf(Head);
+
+/// Fallback reuse graph covering only a contiguous shared library prefix `below .. limit`.
+pub const Seed = struct {
+    key: Key,
+    bytes: []align(16) const u8,
+    limit: usize,
+};
 
 /// The columns of a file, in its order: larger alignments first.
 const Graph = struct {
@@ -70,7 +81,7 @@ const Graph = struct {
     edges: []const Vertex = &.{},
     text: []const u8 = &.{},
 
-    const columns = std.meta.fieldNames(Graph);
+    const columns = meta.fieldNames(Graph);
 
     fn bytes(g: *const Graph, a: A, key: Key) A.Error![]align(16) u8 {
         var head: Head = .{ .key = key, .counts = undefined };
@@ -100,7 +111,7 @@ const Graph = struct {
         var g: Graph = .{};
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
-            const T = std.meta.Elem(@FieldType(Graph, name));
+            const T = meta.Elem(@FieldType(Graph, name));
             const len = @as(usize, n) * @sizeOf(T);
             if (from.len - at < len) return null;
             @field(g, name) = @as([*]const T, @ptrCast(@alignCast(from[at..].ptr)))[0..n];
@@ -116,8 +127,12 @@ pub const Past = struct {
     key: Key,
     /// What the last check left, of this program or of another one.
     bytes: []align(16) const u8 = &.{},
+    /// Optional shared library-prefix graph to seed from on miss and write back when updated.
+    shared: ?Seed = null,
     /// What to leave for the next. Null when the old stays as it is.
     left: ?[]align(16) const u8 = null,
+    /// What to leave for the shared library-prefix cache. Null when unchanged or inapplicable.
+    shared_left: ?[]align(16) const u8 = null,
     counts: Counts = .{},
     /// The bodies that were checked.
     bodies: []const Def = &.{},
@@ -235,6 +250,12 @@ pub const Reuse = struct {
     /// Of this run, by name.
     buckets: IdMap(u128, u128),
     key: Key,
+    /// Key matching `old`: equals `key` for a full-world file, or `worldUpTo(seed.key, seed.limit)` for a seed.
+    read_key: Key = undefined,
+    /// True when `old` was loaded from the shared library-prefix seed rather than the target's own file.
+    from_seed: bool = false,
+    /// Unit count of the existing valid shared library-prefix seed file, or null if absent/mismatched.
+    seed_units: ?usize = null,
     old: Graph = .{},
     /// By a place in `old.names`.
     places: []const u32 = &.{},
@@ -261,8 +282,23 @@ pub const Reuse = struct {
             .key = undefined,
             .holds = try .initEmpty(a, facts.names.len * 4),
         };
-        r.key = try r.world(past.key);
-        r.old = Graph.read(past.bytes, r.key) orelse .{};
+        r.key = r.world(past.key);
+        r.read_key = r.key;
+        if (Graph.read(past.bytes, r.key)) |g| {
+            r.old = g;
+            if (past.shared) |seed| {
+                const seed_key = r.worldUpTo(seed.key, seed.limit);
+                if (Graph.read(seed.bytes, seed_key)) |sg| r.seed_units = sg.units.len;
+            }
+        } else if (past.shared) |seed| {
+            const seed_key = r.worldUpTo(seed.key, seed.limit);
+            if (Graph.read(seed.bytes, seed_key)) |g| {
+                r.old = g;
+                r.read_key = seed_key;
+                r.from_seed = true;
+                r.seed_units = g.units.len;
+            }
+        }
         try r.piece_at.ensureTotalCapacity(a, @intCast(r.old.pieces.len));
         for (r.old.pieces, 0..) |p, i| r.piece_at.putAssumeCapacity(p.name, @intCast(i));
         return r;
@@ -383,19 +419,24 @@ pub const Reuse = struct {
         return .{ out[0].items, out[1].items, out[2].items };
     }
 
-    /// With what no question says that it reads. A crate's settings are in it whole, and what only its expansion read
-    /// is not: that is in the definitions, which `facts.zig` compares.
-    fn world(r: *const Reuse, key: Key) A.Error!Key {
-        const db = r.db;
+    /// With what no question says that it reads, covering crates in `facts.crates .. limit`.
+    /// A crate's settings are in it whole, and what only its expansion read is not: that is in the definitions,
+    /// which `facts.zig` compares.
+    pub fn worldKey(db: *const Database, facts: *const Facts, key: Key, limit: usize) Key {
+        assert(limit >= facts.crates);
+        assert(limit <= db.crates.unkept.len);
+        if (limit < db.crates.unkept.len) {
+            for (db.crates.unkept[limit..]) |c| assert(c.langItems().len == 0);
+        }
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update(&.{ version, @intFromBool(db.obligations) });
+        h.update(&.{ version, @intFromBool(db.obligations), @intFromBool(db.quotes) });
         h.update(&key);
-        for (std.enums.values(@import("types/query.zig").LangItem)) |item| {
-            h.update(mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
+        for (std.enums.values(query.LangItem)) |item| {
+            h.update(mem.asBytes(&if (db.langs.get(item)) |d| facts.name(d) else @as(u128, 0)));
         }
         h.update(mem.asBytes(&db.teardowns.items.len));
-        for (db.teardowns.items) |d| h.update(mem.asBytes(&@as(u128, r.facts.name(d))));
-        for (db.crates.unkept[r.facts.crates..]) |c| {
+        for (db.teardowns.items) |d| h.update(mem.asBytes(&@as(u128, facts.name(d))));
+        for (db.crates.unkept[facts.crates..limit]) |c| {
             c.options.hash(&h);
             h.update(&.{@intFromBool(c.quotes)});
             // Knowing a dependency does not load its impls. A path can load it without changing any impl.
@@ -406,7 +447,7 @@ pub const Reuse = struct {
             for (c.langItems()) |entry| {
                 const parent = c.column(entry.def, .parent);
                 if (parent == Def.none or c.column(parent, .kind) != .foreign_mod) continue;
-                h.update(mem.asBytes(&r.facts.name(entry.def)));
+                h.update(mem.asBytes(&facts.name(entry.def)));
                 const name = c.symbols.get(entry.name);
                 h.update(mem.asBytes(&name.len));
                 h.update(name);
@@ -425,8 +466,8 @@ pub const Reuse = struct {
             }
             // Its attributes switch features on, everywhere in the crate.
             if (c.rootModule()) |root| {
-                h.update(mem.asBytes(&r.facts.digests[
-                    r.facts.position(root).? * facts_mod.parts +
+                h.update(mem.asBytes(&facts.digests[
+                    facts.position(root).? * facts_mod.parts +
                         @backingInt(reads.Part.shell)
                 ]));
             }
@@ -434,6 +475,36 @@ pub const Reuse = struct {
         var out: Key = undefined;
         h.final(&out);
         return out;
+    }
+
+    pub fn graphMatches(bytes: []align(16) const u8, key: Key) bool {
+        return Graph.read(bytes, key) != null;
+    }
+
+    /// Returns the unit count from a graph header if `bytes` starts with a header matching `key`
+    /// and its declared column sizes exactly equal `total_graph_bytes`.
+    pub fn graphHeaderUnits(bytes: []align(16) const u8, key: Key, total_graph_bytes: usize) ?usize {
+        if (bytes.len < @sizeOf(Head) or total_graph_bytes < @sizeOf(Head)) return null;
+        const head: *const Head = @ptrCast(bytes.ptr);
+        if (!mem.eql(u8, &head.key, &key)) return null;
+        var at: usize = @sizeOf(Head);
+        inline for (Graph.columns, head.counts) |name, n| {
+            const T = meta.Elem(@FieldType(Graph, name));
+            const len = @as(usize, n) * @sizeOf(T);
+            if (total_graph_bytes - at < len) return null;
+            at += len;
+        }
+        if (at != total_graph_bytes) return null;
+        const unit_column = comptime meta.fieldIndex(Graph, "units").?;
+        return head.counts[unit_column];
+    }
+
+    fn worldUpTo(r: *const Reuse, key: Key, limit: usize) Key {
+        return worldKey(r.db, &r.facts, key, limit);
+    }
+
+    fn world(r: *const Reuse, key: Key) Key {
+        return r.worldUpTo(key, r.db.crates.unkept.len);
     }
 
     /// For other answers about the same program, which have a file of their own: `old` is what it has of them, and `red`
@@ -446,6 +517,7 @@ pub const Reuse = struct {
         known: ?Facts,
         key: Key,
         bytes: []align(16) const u8,
+        seed: ?Seed,
         workers: []const *Database.Worker,
         team: Team,
     ) !Reuse {
@@ -459,8 +531,23 @@ pub const Reuse = struct {
             .key = undefined,
             .holds = .{},
         };
-        r.key = try r.world(key);
-        r.old = Graph.read(bytes, r.key) orelse .{};
+        r.key = r.world(key);
+        r.read_key = r.key;
+        if (Graph.read(bytes, r.key)) |g| {
+            r.old = g;
+            if (seed) |s| {
+                const seed_key = r.worldUpTo(s.key, s.limit);
+                if (Graph.read(s.bytes, seed_key)) |sg| r.seed_units = sg.units.len;
+            }
+        } else if (seed) |s| {
+            const seed_key = r.worldUpTo(s.key, s.limit);
+            if (Graph.read(s.bytes, seed_key)) |g| {
+                r.old = g;
+                r.read_key = seed_key;
+                r.from_seed = true;
+                r.seed_units = g.units.len;
+            }
+        }
         try r.redden(workers, team);
         return r;
     }
@@ -788,7 +875,119 @@ pub const Reuse = struct {
             try k.piece(p.name, try k.before(p.from), g.text[p.start..][0..p.len]);
         }
         try k.drain();
-        return try r.written(a, &k, workers, team);
+        const out = try r.writtenWithKey(a, &k, workers, team, r.key);
+        r.old = .{};
+        return out;
+    }
+
+    /// Keeps only checked units whose definitions and reads lie strictly below crate `limit`.
+    /// Never overwrites a valid shared seed with fewer surviving units (e.g. a partial or type-only check).
+    /// Must be called before `save`, which clears `r.old`.
+    pub fn saveShared(
+        r: *const Reuse,
+        a: A,
+        lanes: []const *const Reads,
+        workers: []const *Database.Worker,
+        team: Team,
+        seed: Seed,
+    ) !?[]align(16) const u8 {
+        const limit = seed.limit;
+        assert(limit > r.facts.crates);
+        assert(limit < r.db.crates.unkept.len);
+        for (lanes) |l| if (l.broken) return null;
+        var has_new_shared = false;
+        for (lanes) |l| {
+            for (l.units.items) |u| {
+                const d = r.db.definitions[r.facts.below + u.position];
+                if (d != Def.none and d.crate < limit) {
+                    has_new_shared = true;
+                    break;
+                }
+            }
+            if (has_new_shared) break;
+        }
+        if (r.seed_units != null and !has_new_shared) {
+            if (!r.from_seed) return null;
+            if (r.old.facts.len != 0 and r.red.bit_length != 0 and r.red.count() == 1) return null;
+        }
+        var arena: heap.ArenaAllocator = .init(r.backing);
+        defer arena.deinit();
+        var k: Keep = try .init(arena.allocator(), r, lanes);
+        k.crate_limit = limit;
+        var seen: DynamicBitSetUnmanaged = try .initEmpty(k.a, r.facts.names.len * 4);
+        for (lanes, 0..) |l, lane| {
+            for (l.units.items) |u| {
+                const d = r.db.definitions[r.facts.below + u.position];
+                if (d == Def.none or d.crate >= limit) continue;
+                const at = u.position * 4 + @backingInt(u.ask);
+                if (seen.isSet(at)) continue;
+                seen.set(at);
+                try k.unit(u.position, u.ask, try k.now(lane, u.from));
+            }
+        }
+        const g = &r.old;
+        for (g.units, 0..) |u, i| {
+            if (r.places.len != 0 and !r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
+                const pos = r.places[u.what / 4];
+                if (pos == gone) continue;
+                const d = r.db.definitions[r.facts.below + pos];
+                if (d == Def.none or d.crate >= limit) continue;
+                const at = pos * 4 + u.what % 4;
+                if (seen.isSet(at)) continue;
+                seen.set(at);
+                try k.unit(pos, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(u.from));
+            }
+        }
+        if (k.units.items.len == 0) return null;
+        try k.drain();
+        if (k.saw_faulty) {
+            const built: Graph = .{
+                .names = k.names.items,
+                .facts = k.facts.items,
+                .buckets = k.buckets.items,
+                .steps = k.steps.items,
+                .units = k.units.items,
+                .nodes = k.nodes.items,
+                .edges = k.edges.items,
+            };
+            const bad = try badVertices(k.a, &built);
+            var n: usize = 0;
+            for (k.units.items) |u| {
+                if (!isFaulty(&built, &bad, u.from)) {
+                    k.units.items[n] = u;
+                    n += 1;
+                }
+            }
+            k.units.shrinkRetainingCapacity(n);
+            if (n == 0) return null;
+        }
+        const seed_world_key = r.worldUpTo(seed.key, limit);
+        if (r.seed_units) |existing| {
+            if (k.units.items.len < existing) {
+                const surviving = try r.survivingUnits(k.a, seed.bytes, seed_world_key, limit);
+                if (k.units.items.len < surviving) return null;
+            }
+        }
+        return try r.writtenWithKey(a, &k, workers, team, seed_world_key);
+    }
+
+    fn survivingUnits(
+        r: *const Reuse,
+        a: A,
+        bytes: []align(16) const u8,
+        key: Key,
+        limit: usize,
+    ) A.Error!usize {
+        const sg = Graph.read(bytes, key) orelse return 0;
+        const places = if (r.from_seed) r.places else try placesOf(a, r.backing, &r.facts, &sg);
+        var count: usize = 0;
+        for (sg.units) |u| {
+            const pos = places[u.what / 4];
+            if (pos == gone) continue;
+            const d = r.db.definitions[r.facts.below + pos];
+            if (d != Def.none and d.crate < limit) count += 1;
+        }
+        return count;
     }
 
     /// An answer of `beside`: one that a lane made, or an old one by its number.
@@ -808,10 +1007,45 @@ pub const Reuse = struct {
         workers: []const *Database.Worker,
         team: Team,
     ) !?[]align(16) const u8 {
+        const out = try r.saveBesideWith(a, list, keep, lanes, workers, team, r.key, null) orelse return null;
+        r.old = .{};
+        return out;
+    }
+
+    /// Like `saveBeside`, keeping only entries whose reads stay strictly below crate `limit`.
+    /// Must be called before `saveBeside`, which clears `r.old`.
+    pub fn saveBesideShared(
+        r: *const Reuse,
+        a: A,
+        list: []const Beside,
+        keep: []bool,
+        lanes: []const *const Reads,
+        workers: []const *Database.Worker,
+        team: Team,
+        shared_key: Key,
+        limit: usize,
+    ) !?[]align(16) const u8 {
+        assert(limit > r.facts.crates);
+        assert(limit < r.db.crates.unkept.len);
+        return r.saveBesideWith(a, list, keep, lanes, workers, team, r.worldUpTo(shared_key, limit), limit);
+    }
+
+    fn saveBesideWith(
+        r: *const Reuse,
+        a: A,
+        list: []const Beside,
+        keep: []bool,
+        lanes: []const *const Reads,
+        workers: []const *Database.Worker,
+        team: Team,
+        out_key: Key,
+        crate_limit: ?usize,
+    ) !?[]align(16) const u8 {
         for (lanes) |l| if (l.broken) return null;
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         var k: Keep = try .init(arena.allocator(), r, lanes);
+        k.crate_limit = crate_limit;
         for (list, keep) |x, yes| {
             if (yes) {
                 const from = switch (x.from) {
@@ -848,10 +1082,18 @@ pub const Reuse = struct {
             }
             k.units.shrinkRetainingCapacity(n);
         }
-        return try r.written(a, &k, workers, team);
+        if (crate_limit != null and k.units.items.len == 0) return null;
+        return try r.writtenWithKey(a, &k, workers, team, out_key);
     }
 
-    fn written(r: *Reuse, a: A, k: *Keep, workers: []const *Database.Worker, team: Team) ![]align(16) const u8 {
+    fn writtenWithKey(
+        r: *const Reuse,
+        a: A,
+        k: *Keep,
+        workers: []const *Database.Worker,
+        team: Team,
+        out_key: Key,
+    ) ![]align(16) const u8 {
         // Digests of the new answers.
         const walks = try k.a.alloc(Answers, workers.len);
         for (walks, workers) |*w, q| w.* = .init(q.a, r, q);
@@ -869,12 +1111,12 @@ pub const Reuse = struct {
             .edges = k.edges.items,
             .text = k.text.items,
         };
-        r.old = .{};
-        return try out.bytes(a, r.key);
+        return try out.bytes(a, out_key);
     }
 
     /// Whether the old graph says all that a new one would.
     fn unchanged(r: *const Reuse, lanes: []const *const Reads) bool {
+        if (r.from_seed) return false;
         for (lanes) |l| if (l.units.items.len != 0) return false;
         // The first fact is always red.
         if (r.old.facts.len == 0 or r.red.bit_length == 0 or r.red.count() != 1 or r.made.items.len != 0) return false;
@@ -930,7 +1172,7 @@ const Answers = struct {
 
     /// Zero for an answer that cannot be compared.
     fn of(w: *Answers, comptime topic: cache.Topic, d: Def) A.Error!u128 {
-        if (cache.Answer(topic) == @import("types/query.zig").Stored) return 0;
+        if (cache.Answer(topic) == query.Stored) return 0;
         const db = w.q.db;
         const x = db.memo.clean(topic, db.position(d)) orelse return 0;
         var h: digest.Quick = .{};
@@ -971,11 +1213,24 @@ const Keep = struct {
     bucket_at: IdMap(u128, u32) = .empty,
     /// By slot: the lane that made the answer, and the place in its `steps`.
     made: []Made,
+    /// Optional exclusive crate upper bound for shared library-prefix graphs.
+    crate_limit: ?usize = null,
     saw_faulty: bool = false,
 
     fn markFaulty(k: *Keep) Vertex {
         k.saw_faulty = true;
         return .faulty;
+    }
+
+    fn inLimit(k: *const Keep, d: Def) bool {
+        const limit = k.crate_limit orelse return true;
+        return d == Def.none or (!d.isMade() and d.crate < limit);
+    }
+
+    fn posInLimit(k: *const Keep, position: usize) bool {
+        const limit = k.crate_limit orelse return true;
+        const d = k.r.db.definitions[k.r.facts.below + position];
+        return d != Def.none and d.crate < limit;
     }
 
     const none = math.maxInt(u32);
@@ -1058,6 +1313,7 @@ const Keep = struct {
     }
 
     fn fact(k: *Keep, position: usize, part: usize) A.Error!Vertex {
+        if (!k.posInLimit(position)) return k.markFaulty();
         const i = position * facts_mod.parts + part;
         const at = &k.fact_at[i];
         if (at.* == none) {
@@ -1082,7 +1338,7 @@ const Keep = struct {
         return .{ .kind = .bucket, .index = @intCast(at.*) };
     }
 
-    fn node(k: *Keep, at: *u32, work: anytype, comptime tag: std.meta.Tag(Work)) A.Error!Vertex {
+    fn node(k: *Keep, at: *u32, work: anytype, comptime tag: meta.Tag(Work)) A.Error!Vertex {
         if (at.* == none) {
             at.* = @intCast(k.nodes.items.len);
             try k.nodes.append(k.a, .{ .start = 0, .len = 0 });
@@ -1095,6 +1351,7 @@ const Keep = struct {
 
     /// An answer that this run made is taken before an old one, which can hold and still have read other things.
     fn step(k: *Keep, slot: u32, old: ?u32) A.Error!Vertex {
+        if (!k.posInLimit(slot / width)) return k.markFaulty();
         const at = &k.step_at[slot];
         if (at.* == none) {
             const fresh = k.made[slot].lane != none;
@@ -1130,10 +1387,17 @@ const Keep = struct {
             ),
             .step => k.step(ref.index, null),
             .fact => k.fact((ref.index - 1) / facts_mod.parts, (ref.index - 1) % facts_mod.parts),
-            .bucket => k.bucket(
-                &k.lane_bucket[lane][ref.index],
-                k.r.facts.bucketName(k.lanes[lane].buckets.keys()[ref.index]),
-            ),
+            .bucket => blk: {
+                const key = k.lanes[lane].buckets.keys()[ref.index];
+                if (k.crate_limit != null) {
+                    if (!k.inLimit(.fromRaw(key[0]))) break :blk k.markFaulty();
+                    const Tag = meta.Tag(query.SelfKey);
+                    if (key[1] == @backingInt(Tag.def) or key[1] == @backingInt(Tag.dynamic)) {
+                        if (!k.inLimit(.fromRaw(key[2]))) break :blk k.markFaulty();
+                    }
+                }
+                break :blk k.bucket(&k.lane_bucket[lane][ref.index], k.r.facts.bucketName(key));
+            },
         };
     }
 
