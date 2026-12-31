@@ -44,6 +44,14 @@ pub const Said = union(enum) {
     }
 };
 
+/// What the inputs of a function offer to its output.
+pub const Offered = struct {
+    receiver: Said = .none,
+    others: Said = .none,
+    /// See `SelfBorrow.unread`.
+    unread: bool = false,
+};
+
 /// The references of a receiver with `Self` in them, as in `Pin<&mut Self>` and `&Box<Self>`. Only what is written
 /// counts: `Self`, or the type that the header of the impl names. An alias of that type does not lead to `Self`.
 /// Blaze 2027 goes by the type instead: `typeLends`.
@@ -51,14 +59,18 @@ pub const SelfBorrow = struct {
     /// How often the type has named `Self` so far.
     mentions: u32 = 0,
     lent: Said = .none,
+    /// The type has an `impl Trait`. Its bounds are read elsewhere and can hold more of these references, so `lent` is
+    /// not all that the receiver says.
+    unread: bool = false,
 
     /// Reads one node of the type.
     pub fn read(b: *SelfBorrow, q: anytype, d: Def, n: tree.Index) void {
-        b.mentions += @intFromBool(switch (q.source(d).tree.get(n)) {
-            .ty_self_implicit => true,
-            .ty_path => |x| writesSelf(q, d, x.path),
-            else => false,
-        });
+        switch (q.source(d).tree.get(n)) {
+            .ty_self_implicit => b.mentions += 1,
+            .ty_path => |x| b.mentions += @intFromBool(writesSelf(q, d, x.path)),
+            .ty_impl => b.unread = true,
+            else => {},
+        }
     }
 
     /// Notes such a reference with the lifetime `r`, `depth` binders inside of the signature.

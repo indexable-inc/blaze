@@ -333,8 +333,6 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_never => return .never,
         .ty_infer => return if (c.errors != .none and c.errors == n) .never else placeholder(q, d, c, n, .ty),
         .ty_impl => {
-            // Its bounds are read elsewhere, and a reference to `Self` can be in them.
-            if (c.receiver != null) return q.gap(d, "a receiver with `impl Trait` in its type");
             const target = q.find(d, n) orelse return q.fail(d, "E0562");
             return switch (q.kind(target)) {
                 .param_impl => q.param(target),

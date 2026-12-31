@@ -11,10 +11,11 @@ const Said = elision.Said;
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
 const error_set = @import("error_set.zig");
+const generics = @import("generics.zig");
+const propagate = @import("coherence.zig").propagate;
 const Def = ids.Def;
 const Error = query.Error;
 const mem = std.mem;
-const generics = @import("generics.zig");
 
 const no_source = "body source unavailable";
 
@@ -205,7 +206,7 @@ fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, nativ
     };
 }
 
-/// Reads the parameters. Gives what a receiver lends, and in `said` what the others say.
+/// Reads the parameters. With `carried`, what each of them says goes there, and `others` stays empty.
 fn inputs(
     q: anytype,
     d: Def,
@@ -214,33 +215,48 @@ fn inputs(
     args: []ty.Arg,
     has_self: bool,
     native: bool,
-    said: *Said,
     carried: ?[]?ty.Region,
-) Error!Said {
+) Error!elision.Offered {
     // Rust goes by what the receiver says, Blaze 2027 by its type, whatever the convention.
     const by_type = has_self and generics.modes(q, d);
     var written: elision.SelfBorrow = .{};
     if (has_self and !by_type) c.receiver = &written;
+    var said: Said = .none;
     c.input = true;
-    c.said = said;
+    c.said = &said;
     c.said_depth = 0;
     for (params, args, 0..) |param, *arg, i| {
         const input = try parameter(q, d, c, param, i, native);
         if (carried) |slots| {
             slots[i] = said.output();
-            said.* = .none;
+            said = .none;
         }
         if (has_self and i == 0) {
             // Of a receiver only what its reference to Self says counts.
-            said.* = .none;
+            said = .none;
             c.receiver = null;
         }
         arg.* = .of(.ty, input);
     }
     c.input = false;
     c.said = null;
-    if (!by_type) return written.lent;
-    return elision.typeLends(q, d, args[0].term(), try lower.selfType(q, d));
+    return .{
+        .receiver = if (by_type)
+            try elision.typeLends(q, d, args[0].term(), try lower.selfType(q, d))
+        else
+            written.lent,
+        .others = said,
+        .unread = written.unread,
+    };
+}
+
+/// Why a method has no signature if its result leaves a lifetime out and the type of its receiver has an `impl Trait`,
+/// whose bounds are not read here. Most such receivers are refused whatever the bounds say.
+fn unread(q: anytype, d: Def, receiver: ty.Ty) Error {
+    if (!q.db.indexed) return q.gap(d, "a receiver with `impl Trait` in its type requires the impl index");
+    const broken = @import("wf.zig").receiver(q, d, receiver) catch |err| return propagate(q, d, err);
+    if (broken) |code| return q.fail(d, code);
+    return q.gap(d, "a result that leaves its lifetime out, with `impl Trait` in the type of the receiver");
 }
 
 fn function(
@@ -260,11 +276,11 @@ fn function(
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
     const has_self = count != 0 and q.source(d).tree.tag(params[0]) == .param_self;
     const first = c.regions;
-    var said: Said = .none;
     // With explicit sources even a moved tuple can name the sole borrow it carries.
     const carried = if (from != null and from.?.len != 0) try q.a.alloc(?ty.Region, count) else null;
     defer if (carried) |slots| q.a.free(slots);
-    const lent = try inputs(q, d, c, params[0..count], args[0..count], has_self, abi == .empty, &said, carried);
+    const offered = try inputs(q, d, c, params[0..count], args[0..count], has_self, abi == .empty, carried);
+    if (offered.unread and generics.leavesOut(q, d, ret)) return unread(q, d, args[0].term());
     const named_view = if (q.source(d).tree.lengthPath(ret)) |path|
         if (q.path(d, path)) |r| r.res == .local else false
     else
@@ -279,12 +295,11 @@ fn function(
                 sources,
                 first,
                 &c.regions,
-                lent,
-                said,
+                offered,
                 carried,
             ) orelse return q.fail(d, "E0106");
         } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
-    } else c.output = lent.orElse(said).output();
+    } else c.output = offered.receiver.orElse(offered.others).output();
     const result_ty = if (named_view)
         try lower.reference(q, d, c, ret, .none, .not)
     else if (ret != .none)

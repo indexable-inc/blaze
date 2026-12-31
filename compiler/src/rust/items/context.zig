@@ -40,7 +40,8 @@ pub const Context = struct {
     /// alias. Nor is one inside a function pointer or `Fn(..)`, or bound by a `for<..>`.
     said: ?*elision.Said = null,
     said_depth: u32 = 0,
-    /// Set in the type of a receiver.
+    /// Where to note the references to `Self` in the type of a receiver. Null in Blaze 2027, which goes by the type
+    /// instead of by what is written.
     receiver: ?*elision.SelfBorrow = null,
     generics: ?*const query.Generics = null,
     /// Where `_` gets its variable. A declaration has none.

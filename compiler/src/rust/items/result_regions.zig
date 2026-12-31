@@ -6,7 +6,8 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
-const Said = @import("elision.zig").Said;
+const elision = @import("elision.zig");
+const Said = elision.Said;
 
 pub fn select(
     q: anytype,
@@ -16,10 +17,10 @@ pub fn select(
     from: tree.List,
     first: u32,
     count: *u32,
-    lent: Said,
-    said: Said,
+    offered: elision.Offered,
     carried: ?[]const ?ty.Region,
 ) Error!?ty.Region {
+    const lent = offered.receiver;
     if (from.len == 0 and lent == .unique) return lent.unique;
     var buf: [16]bool = undefined;
     const selected = if (count.* <= buf.len) buf[0..count.*] else try q.a.alloc(bool, count.*);
@@ -36,7 +37,7 @@ pub fn select(
         }
         if (outer == .none) @memset(selected[first..], true);
         if (std.mem.findScalar(bool, selected, true) == null) {
-            return outer.orElse(said).output();
+            return outer.orElse(offered.others).output();
         }
     } else {
         const src = q.source(d);
