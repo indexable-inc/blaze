@@ -17,11 +17,65 @@ const heap = std.heap;
 const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const atomic = std.atomic;
 const debug = std.debug;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
 pub const Key = [32]u8;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
 const chunk_bytes: usize = 256 << 10;
+
+/// Stack-buffered streaming Blake3 wrapper producing the exact same digest as `std.crypto.hash.Blake3`.
+/// Coalesces tiny field writes into 8 KiB (8-chunk) blocks so SIMD multi-chunk compression activates.
+pub const BufBlake3 = struct {
+    const buf_len: usize = 8192;
+
+    comptime {
+        debug.assert(buf_len > 0);
+        debug.assert((buf_len & (buf_len - 1)) == 0);
+    }
+
+    h: Hash = Hash.init(.{}),
+    buf: [buf_len]u8 = undefined,
+    len: usize = 0,
+
+    pub inline fn update(self: *BufBlake3, bytes: S) void {
+        if (bytes.len <= buf_len - self.len) {
+            @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+            return;
+        }
+        self.updateSlow(bytes);
+    }
+
+    noinline fn updateSlow(self: *BufBlake3, bytes: S) void {
+        var rest = bytes;
+        if (self.len != 0) {
+            const take = buf_len - self.len;
+            debug.assert(take < rest.len);
+            @memcpy(self.buf[self.len..][0..take], rest[0..take]);
+            self.h.update(&self.buf);
+            self.len = 0;
+            rest = rest[take..];
+        }
+        if (rest.len >= buf_len) {
+            const full = rest.len & ~(buf_len - 1);
+            self.h.update(rest[0..full]);
+            rest = rest[full..];
+        }
+        if (rest.len != 0) {
+            @memcpy(self.buf[0..rest.len], rest);
+            self.len = rest.len;
+        }
+    }
+
+    pub fn final(self: *BufBlake3, out: *Key) void {
+        if (self.len != 0) {
+            self.h.update(self.buf[0..self.len]);
+            self.len = 0;
+        }
+        self.h.final(out);
+    }
+};
 
 pub const Goal = enum { build, speed, size };
 
@@ -58,17 +112,26 @@ pub const Options = struct {
 pub const Shelf = struct {
     backing: A,
     a: A,
-    entries: std.ArrayListUnmanaged(*Entry) = .empty,
+    entries: ArrayListUnmanaged(*Entry) = .empty,
 
     const Entry = struct {
         path: S,
         domain: Key,
         rows: RowMap = .empty,
+        base_rows_count: usize = 0,
+        base_bytes_total: usize = 0,
+        changes_keys: ArrayListUnmanaged(Key) = .empty,
+        mapped: ArrayListUnmanaged(work_pool.MappedFile) = .empty,
         had_changes: bool = false,
     };
 
     pub fn deinit(shelf: *Shelf) void {
-        for (shelf.entries.items) |entry| entry.rows.deinit(shelf.backing);
+        for (shelf.entries.items) |entry| {
+            entry.rows.deinit(shelf.backing);
+            entry.changes_keys.deinit(shelf.backing);
+            for (entry.mapped.items) |*mf| mf.deinit();
+            entry.mapped.deinit(shelf.backing);
+        }
         shelf.entries.deinit(shelf.backing);
         shelf.entries = .empty;
     }
@@ -140,9 +203,26 @@ const PublishLock = struct {
     }
 };
 
+const KeyContext = struct {
+    pub fn hash(_: @This(), k: Key) u32 {
+        const w0 = mem.readInt(u64, k[0..8], .little);
+        const w1 = mem.readInt(u64, k[8..16], .little);
+        const w2 = mem.readInt(u64, k[16..24], .little);
+        const w3 = mem.readInt(u64, k[24..32], .little);
+        var x = w0 ^ (w1 *% 0x9e3779b97f4a7c15) +% (w2 *% 0xbf58476d1ce4e5b9) ^ (w3 *% 0x94d049bb133111eb);
+        x ^= x >> 30;
+        x *%= 0xbf58476d1ce4e5b9;
+        return @truncate(x ^ (x >> 32));
+    }
+
+    pub fn eql(_: @This(), a: Key, b: Key, _: usize) bool {
+        return mem.eql(u8, &a, &b);
+    }
+};
+
 const Row = struct { bytes: S, base: bool };
-const RowMap = std.AutoArrayHashMapUnmanaged(Key, Row);
-const WrittenSet = std.AutoArrayHashMapUnmanaged(Key, void);
+const RowMap = std.ArrayHashMapUnmanaged(Key, Row, KeyContext, false);
+const WrittenSet = std.ArrayHashMapUnmanaged(Key, void, KeyContext, false);
 const min_changes_byte_limit: usize = 16 << 20;
 const min_carry_rows: usize = 64;
 const min_carry_bytes: usize = 1 << 20;
@@ -203,6 +283,9 @@ pub const Store = struct {
     paths: [2]S,
     sidecar_path: S = "",
     rows: RowMap = .empty,
+    base_rows_count: usize = 0,
+    base_bytes_total: usize = 0,
+    changes_keys: ArrayListUnmanaged(Key) = .empty,
     shelf_entry: ?*Shelf.Entry = null,
     keys: []?Key,
     hits: usize = 0,
@@ -214,6 +297,32 @@ pub const Store = struct {
 
     fn rowMapConst(s: *const Store) *const RowMap {
         return if (s.shelf_entry) |entry| &entry.rows else &s.rows;
+    }
+
+    fn changesKeys(s: *Store) *ArrayListUnmanaged(Key) {
+        return if (s.shelf_entry) |entry| &entry.changes_keys else &s.changes_keys;
+    }
+
+    fn changesKeysConst(s: *const Store) []const Key {
+        return if (s.shelf_entry) |entry| entry.changes_keys.items else s.changes_keys.items;
+    }
+
+    fn baseRowsCount(s: *const Store) usize {
+        return if (s.shelf_entry) |entry| entry.base_rows_count else s.base_rows_count;
+    }
+
+    fn baseBytesTotal(s: *const Store) usize {
+        return if (s.shelf_entry) |entry| entry.base_bytes_total else s.base_bytes_total;
+    }
+
+    fn recordBaseRow(s: *Store, byte_len: usize) void {
+        if (s.shelf_entry) |entry| {
+            entry.base_rows_count += 1;
+            entry.base_bytes_total += byte_len;
+        } else {
+            s.base_rows_count += 1;
+            s.base_bytes_total += byte_len;
+        }
     }
 
     fn rowMapAlloc(s: *const Store) A {
@@ -331,6 +440,9 @@ pub const Store = struct {
                 s.shelf_entry = entry;
                 errdefer {
                     entry.rows.deinit(shelf.backing);
+                    entry.changes_keys.deinit(shelf.backing);
+                    for (entry.mapped.items) |*mf| mf.deinit();
+                    entry.mapped.deinit(shelf.backing);
                     s.shelf_entry = null;
                 }
                 for (s.paths, 0..) |file, i| {
@@ -475,12 +587,35 @@ pub const Store = struct {
                 if (!locked) try files.mu.lock(s.io);
                 defer if (!locked) files.mu.unlock(s.io);
                 const raw = files.contents.get(file) orelse return false;
-                try s.readRows(try raw_alloc.dupe(u8, raw), base, team, dupe_new);
+                _ = try s.readRows(try raw_alloc.dupe(u8, raw), base, team, dupe_new);
                 return true;
             }
         }
+        // On POSIX shelf initial loads, map the read-only pack directly from page cache to avoid
+        // allocating and copying tens of megabytes into the shelf arena; `Shelf.deinit` unmaps it.
+        const use_mmap = !dupe_new and
+            s.shelf_entry != null and
+            (builtin.os.tag == .linux or builtin.os.tag == .macos);
+        if (use_mmap) {
+            if (work_pool.readFileMmap(file)) |mapped| {
+                var mf = mapped;
+                var keep_map = false;
+                defer if (!keep_map) mf.deinit();
+                const entry = s.shelf_entry.?;
+                if (mf.data.len != 0) try entry.mapped.ensureUnusedCapacity(s.options.shelf.?.backing, 1);
+                const valid = try s.readRows(mf.data, base, team, false);
+                if (valid and mf.data.len != 0) {
+                    entry.mapped.appendAssumeCapacity(mf);
+                    keep_map = true;
+                }
+                return true;
+            } else |err| switch (err) {
+                error.FileNotFound => return false,
+                else => {},
+            }
+        }
         const raw = try publication.read(s.io, Io.Dir.cwd(), file, raw_alloc, .@"1") orelse return false;
-        try s.readRows(raw, base, team, dupe_new);
+        _ = try s.readRows(raw, base, team, dupe_new);
         return true;
     }
 
@@ -563,14 +698,15 @@ pub const Store = struct {
     }
 
     fn read(s: *Store, bytes: S, base: bool, team: ?*work_pool.WorkPool) !void {
-        return s.readRows(bytes, base, team, false);
+        _ = try s.readRows(bytes, base, team, false);
     }
 
-    fn readRows(s: *Store, bytes: S, base: bool, team: ?*work_pool.WorkPool, dupe_new: bool) !void {
-        if (bytes.len < 32 or !mem.eql(u8, bytes[0..32], &s.sum(bytes[32..], team))) return;
+    fn readRows(s: *Store, bytes: S, base: bool, team: ?*work_pool.WorkPool, dupe_new: bool) !bool {
+        if (bytes.len < 32 or !mem.eql(u8, bytes[0..32], &s.sum(bytes[32..], team))) return false;
         const map_alloc = s.rowMapAlloc();
         const bytes_alloc = s.rowBytesAlloc();
         const rows = s.rowMap();
+        const changes = s.changesKeys();
         const cap = if (s.keys.len != 0) @min(s.keys.len, bytes.len / 64) else @min(@as(usize, 65536), bytes.len / 512);
         const estimate: u32 = @intCast(cap);
         if (estimate != 0) try rows.ensureUnusedCapacity(map_alloc, estimate);
@@ -579,14 +715,21 @@ pub const Store = struct {
             const n = mem.readInt(u32, rest[32..36], .little);
             const key = rest[0..32].*;
             rest = rest[36..];
-            if (n > rest.len) return;
+            if (n > rest.len) return true;
+            if (!base) try changes.ensureUnusedCapacity(map_alloc, 1);
+            const payload = if (dupe_new and !rows.contains(key)) try bytes_alloc.dupe(u8, rest[0..n]) else rest[0..n];
             const slot = try rows.getOrPut(map_alloc, key);
             if (!slot.found_existing) {
-                const payload = if (dupe_new) try bytes_alloc.dupe(u8, rest[0..n]) else rest[0..n];
                 slot.value_ptr.* = .{ .bytes = payload, .base = base };
+                if (base) {
+                    s.recordBaseRow(payload.len);
+                } else {
+                    changes.appendAssumeCapacity(key);
+                }
             }
             rest = rest[n..];
         }
+        return true;
     }
 
     pub fn writePack(s: *const Store, replace: bool, payload: S, team: ?*work_pool.WorkPool) A.Error!bool {
@@ -637,8 +780,10 @@ pub const Store = struct {
     ) A.Error!void {
         const rows = s.rowMapConst();
         if (!replace) {
-            for (rows.keys(), rows.values()) |key, row| {
-                if (row.base or written.contains(key)) continue;
+            for (s.changesKeysConst()) |key| {
+                if (written.contains(key)) continue;
+                const row = rows.get(key) orelse continue;
+                debug.assert(!row.base);
                 try appendRow(w, a, key, row.bytes);
                 try written.put(a, key, {});
             }
@@ -672,18 +817,22 @@ pub const Store = struct {
         s: *const Store,
         a: A,
         current_keys: []const Key,
+        outside_keys: ?[]const Key,
         pending: *const AutoHashMapUnmanaged(Key, S),
         checked: usize,
         outside: usize,
     ) A.Error!bool {
         if (s.paths[1].len == 0) return true;
         const rows = s.rowMapConst();
-        var current_set: AutoHashMapUnmanaged(Key, void) = .empty;
-        try current_set.ensureTotalCapacity(a, @intCast(current_keys.len));
+        // When `outside_keys` is supplied, every non-base key in `current_keys` is guaranteed to appear
+        // in `outside_keys` (existing `base` rows are never overwritten with `!base` by `refreshPath`).
+        const scan_keys = outside_keys orelse current_keys;
+        var seen_set: WrittenSet = .empty;
+        try seen_set.ensureTotalCapacity(a, @intCast(scan_keys.len));
         var current_outside_bytes: usize = 0;
         var current_outside_rows: usize = 0;
-        for (current_keys) |key| {
-            if ((try current_set.getOrPut(a, key)).found_existing) continue;
+        for (scan_keys) |key| {
+            if ((try seen_set.getOrPut(a, key)).found_existing) continue;
             if (pending.get(key)) |bytes| {
                 current_outside_rows += 1;
                 current_outside_bytes += bytes.len;
@@ -696,18 +845,15 @@ pub const Store = struct {
         }
         var prior_changes_rows: usize = 0;
         var prior_changes_bytes: usize = 0;
-        var base_rows: usize = 0;
-        var base_bytes: usize = 0;
-        for (rows.keys(), rows.values()) |key, row| {
-            if (row.base) {
-                base_rows += 1;
-                base_bytes += row.bytes.len;
-                continue;
-            }
-            if (current_set.contains(key)) continue;
+        for (s.changesKeysConst()) |key| {
+            if (seen_set.contains(key)) continue;
+            const row = rows.get(key) orelse continue;
+            debug.assert(!row.base);
             prior_changes_rows += 1;
             prior_changes_bytes += row.bytes.len;
         }
+        const base_rows = s.baseRowsCount();
+        const base_bytes = s.baseBytesTotal();
         const row_scale = if (s.options.shared_name != null) @max(checked, base_rows) else checked;
         const changes_row_limit = row_scale / 8;
         const changes_byte_limit = @max(base_bytes / 2, min_changes_byte_limit);
@@ -723,7 +869,7 @@ pub const Store = struct {
         a: A,
         w: *squeeze.Writer,
         written: *WrittenSet,
-        current_keys: []const Key,
+        keys_to_scan: []const Key,
         pending: *const AutoHashMapUnmanaged(Key, S),
         replace: bool,
     ) A.Error!usize {
@@ -731,7 +877,7 @@ pub const Store = struct {
         var misses: usize = 0;
         var current_count: usize = 0;
         var current_bytes: usize = 0;
-        for (current_keys) |key| {
+        for (keys_to_scan) |key| {
             if (written.contains(key)) continue;
             const bytes = if (pending.get(key)) |fresh| blk: {
                 misses += 1;
@@ -751,54 +897,80 @@ pub const Store = struct {
         return misses;
     }
 
-    fn updateShelfEntry(
-        s: *const Store,
+    fn updateInMemoryRows(
+        s: *Store,
         a: A,
-        entry: *Shelf.Entry,
         written_keys: []const Key,
         pending: *const AutoHashMapUnmanaged(Key, S),
         replace: bool,
         wrote: bool,
     ) A.Error!void {
-        debug.assert(s.options.shelf != null);
-        debug.assert(s.shelf_entry == entry);
-        const shelf = s.options.shelf.?;
         if (!wrote) {
-            entry.had_changes = s.had_changes;
+            if (s.shelf_entry) |entry| entry.had_changes = s.had_changes;
             return;
         }
+        const rows = s.rowMap();
+        const changes = s.changesKeys();
+        const map_alloc = s.rowMapAlloc();
+        const bytes_alloc = s.rowBytesAlloc();
         if (replace) {
             var next: RowMap = .empty;
-            errdefer next.deinit(shelf.backing);
-            try next.ensureTotalCapacity(shelf.backing, written_keys.len);
+            errdefer next.deinit(map_alloc);
+            try next.ensureTotalCapacity(map_alloc, written_keys.len);
+            var total_bytes: usize = 0;
             for (written_keys) |key| {
-                const bytes = if (entry.rows.get(key)) |old|
-                    old.bytes
-                else blk: {
-                    const fresh = pending.get(key) orelse unreachable;
-                    break :blk try shelf.a.dupe(u8, fresh);
-                };
+                // Match `serializePublish` precedence: pending bytes win over any concurrently refreshed row.
+                const bytes = if (pending.get(key)) |fresh|
+                    try bytes_alloc.dupe(u8, fresh)
+                else
+                    rows.get(key).?.bytes;
                 next.putAssumeCapacityNoClobber(key, .{ .bytes = bytes, .base = true });
+                total_bytes += bytes.len;
             }
-            entry.rows.deinit(shelf.backing);
-            entry.rows = next;
-            entry.had_changes = false;
+            rows.deinit(map_alloc);
+            rows.* = next;
+            changes.clearRetainingCapacity();
+            s.had_changes = false;
+            if (s.shelf_entry) |entry| {
+                entry.base_rows_count = written_keys.len;
+                entry.base_bytes_total = total_bytes;
+                entry.had_changes = false;
+            } else {
+                s.base_rows_count = written_keys.len;
+                s.base_bytes_total = total_bytes;
+            }
             return;
         }
-        // Stage all new payload copies and reserve map capacity before mutating `entry.rows` so OOM leaves
-        // the shelf entry uncorrupted.
-        const Staged = struct { key: Key, bytes: S };
-        var staged: std.ArrayListUnmanaged(Staged) = .empty;
+        // Stage all new payload copies and reserve map capacity before mutating `rows` so OOM leaves
+        // the in-memory table uncorrupted. Match `serializePublish` precedence for pending rows.
+        const Staged = struct { key: Key, bytes: S, existed: bool };
+        var staged: ArrayListUnmanaged(Staged) = .empty;
+        var added_count: usize = 0;
         for (written_keys) |key| {
-            if (entry.rows.contains(key)) continue;
-            const fresh = pending.get(key) orelse unreachable;
-            try staged.append(a, .{ .key = key, .bytes = try shelf.a.dupe(u8, fresh) });
+            const fresh = pending.get(key) orelse continue;
+            if (rows.get(key)) |existing| {
+                // On reload `base` is read before `.changes` and wins; leave existing base rows untouched.
+                if (existing.base) continue;
+                try staged.append(a, .{ .key = key, .bytes = try bytes_alloc.dupe(u8, fresh), .existed = true });
+            } else {
+                added_count += 1;
+                try staged.append(a, .{ .key = key, .bytes = try bytes_alloc.dupe(u8, fresh), .existed = false });
+            }
         }
-        try entry.rows.ensureUnusedCapacity(shelf.backing, staged.items.len);
+        try rows.ensureUnusedCapacity(map_alloc, added_count);
+        try changes.ensureUnusedCapacity(map_alloc, added_count);
         for (staged.items) |item| {
-            entry.rows.putAssumeCapacityNoClobber(item.key, .{ .bytes = item.bytes, .base = false });
+            if (item.existed) {
+                const slot = rows.getPtr(item.key).?;
+                debug.assert(!slot.base);
+                slot.bytes = item.bytes;
+            } else {
+                rows.putAssumeCapacityNoClobber(item.key, .{ .bytes = item.bytes, .base = false });
+                changes.appendAssumeCapacity(item.key);
+            }
         }
-        entry.had_changes = true;
+        s.had_changes = true;
+        if (s.shelf_entry) |entry| entry.had_changes = true;
     }
 
     /// Merges the current build's rows with retained prior rows from `.changes` (and `base` on compaction)
@@ -814,17 +986,55 @@ pub const Store = struct {
         pending_payload_bytes: usize,
         team: ?*work_pool.WorkPool,
     ) A.Error!void {
+        return s.publishPendingInternal(
+            a,
+            current_keys,
+            null,
+            pending,
+            checked,
+            outside,
+            made,
+            pending_payload_bytes,
+            team,
+        );
+    }
+
+    fn publishPendingInternal(
+        s: *Store,
+        a: A,
+        current_keys: []const Key,
+        outside_keys: ?[]const Key,
+        pending: *const AutoHashMapUnmanaged(Key, S),
+        checked: usize,
+        outside: usize,
+        made: usize,
+        pending_payload_bytes: usize,
+        team: ?*work_pool.WorkPool,
+    ) A.Error!void {
         if (pending.count() == 0) return;
         var guard = try s.lockPublish(a) orelse return;
         defer guard.unlock();
         if (!try s.refreshPath(false, team)) return;
 
-        const replace = try s.shouldCompact(a, current_keys, pending, checked, outside);
+        const replace = try s.shouldCompact(a, current_keys, outside_keys, pending, checked, outside);
         if (replace and !try s.refreshPath(true, team)) return;
+
+        const scan_keys: []const Key = if (!replace and outside_keys != null)
+            outside_keys.?
+        else if (current_keys.len != 0)
+            current_keys
+        else blk: {
+            var all_keys: ArrayListUnmanaged(Key) = .empty;
+            try all_keys.ensureTotalCapacity(a, checked);
+            for (s.keys) |maybe| {
+                if (maybe) |key| all_keys.appendAssumeCapacity(key);
+            }
+            break :blk all_keys.items;
+        };
 
         var w: squeeze.Writer = .{ .by = {}, .a = a };
         var written: WrittenSet = .empty;
-        const misses = try s.serializePublish(a, &w, &written, current_keys, pending, replace);
+        const misses = try s.serializePublish(a, &w, &written, scan_keys, pending, replace);
         if (misses == 0) return;
 
         if (@import("../accel/platform.zig").timing()) {
@@ -835,45 +1045,143 @@ pub const Store = struct {
         }
         const wrote = try s.writePack(replace, w.bytes.items, team);
         if (wrote and replace and s.had_changes) s.removeChanges();
-        if (s.shelf_entry) |entry| try s.updateShelfEntry(a, entry, written.keys(), pending, replace, wrote);
+        try s.updateInMemoryRows(a, written.keys(), pending, replace, wrote);
     }
 
     pub fn publish(s: *Store, results: anytype, ctx: anytype, comptime encode: anytype) A.Error!void {
         const rows = s.rowMapConst();
+        const lease = if (s.keys.len >= 4096) work_pool.acquireSharedPool() catch null else null;
+        defer if (lease) |owned| owned.release();
+        const team = if (lease) |owned| owned.pool else null;
+
+        const OutsideHit = struct { idx: usize, miss: bool };
         var checked: usize = 0;
         var outside: usize = 0;
         var made: usize = 0;
-        for (s.keys) |maybe| {
-            const key = maybe orelse continue;
-            checked += 1;
-            if (rows.get(key)) |old| {
-                s.hits += 1;
-                if (old.base) continue;
-            } else made += 1;
-            outside += 1;
-        }
-        if (made == 0) return;
+        var outside_items: ArrayListUnmanaged(OutsideHit) = .empty;
 
-        var current_keys: std.ArrayListUnmanaged(Key) = .empty;
-        try current_keys.ensureTotalCapacity(s.a, checked);
+        if (team) |pool| {
+            const lanes = pool.threadCount();
+            var lane_checked: [64]usize = @splat(0);
+            var lane_hits: [64]usize = @splat(0);
+            var lane_outside: [64]usize = @splat(0);
+            var lane_made: [64]usize = @splat(0);
+            var lane_items: [64]ArrayListUnmanaged(OutsideHit) = @splat(.empty);
+            var lane_oom: [64]bool = @splat(false);
+            defer for (lane_items[0..lanes]) |*list| list.deinit(heap.smp_allocator);
+
+            const Scan = struct {
+                keys: []const ?Key,
+                rows: *const RowMap,
+                lanes: usize,
+                checked: *[64]usize,
+                hits: *[64]usize,
+                outside: *[64]usize,
+                made: *[64]usize,
+                items: *[64]ArrayListUnmanaged(OutsideHit),
+                oom: *[64]bool,
+
+                fn run(sc: *const @This(), lane: usize, _: *work_pool.WorkerCtx) void {
+                    const lo = sc.keys.len * lane / sc.lanes;
+                    const hi = sc.keys.len * (lane + 1) / sc.lanes;
+                    var c: usize = 0;
+                    var h: usize = 0;
+                    var o: usize = 0;
+                    var m: usize = 0;
+                    const list = &sc.items[lane];
+                    for (lo..hi) |i| {
+                        const key = sc.keys[i] orelse continue;
+                        c += 1;
+                        if (sc.rows.get(key)) |old| {
+                            h += 1;
+                            if (old.base) continue;
+                            o += 1;
+                            list.append(heap.smp_allocator, .{ .idx = i, .miss = false }) catch {
+                                sc.oom[lane] = true;
+                                return;
+                            };
+                        } else {
+                            m += 1;
+                            o += 1;
+                            list.append(heap.smp_allocator, .{ .idx = i, .miss = true }) catch {
+                                sc.oom[lane] = true;
+                                return;
+                            };
+                        }
+                    }
+                    sc.checked[lane] = c;
+                    sc.hits[lane] = h;
+                    sc.outside[lane] = o;
+                    sc.made[lane] = m;
+                }
+            };
+            const scan: Scan = .{
+                .keys = s.keys,
+                .rows = rows,
+                .lanes = lanes,
+                .checked = &lane_checked,
+                .hits = &lane_hits,
+                .outside = &lane_outside,
+                .made = &lane_made,
+                .items = &lane_items,
+                .oom = &lane_oom,
+            };
+            pool.parallelFor(lanes, &scan, Scan.run);
+            for (lane_oom[0..lanes]) |failed| if (failed) return error.OutOfMemory;
+            for (0..lanes) |lane| {
+                checked += lane_checked[lane];
+                s.hits += lane_hits[lane];
+                outside += lane_outside[lane];
+                made += lane_made[lane];
+            }
+            if (made == 0) return;
+            try outside_items.ensureTotalCapacity(s.a, outside);
+            for (lane_items[0..lanes]) |list| outside_items.appendSliceAssumeCapacity(list.items);
+        } else {
+            for (s.keys, 0..) |maybe, i| {
+                const key = maybe orelse continue;
+                checked += 1;
+                if (rows.get(key)) |old| {
+                    s.hits += 1;
+                    if (old.base) continue;
+                    outside += 1;
+                    try outside_items.append(s.a, .{ .idx = i, .miss = false });
+                } else {
+                    made += 1;
+                    outside += 1;
+                    try outside_items.append(s.a, .{ .idx = i, .miss = true });
+                }
+            }
+            if (made == 0) return;
+        }
+
+        var outside_keys: ArrayListUnmanaged(Key) = .empty;
+        try outside_keys.ensureTotalCapacity(s.a, outside_items.items.len);
         var pending: AutoHashMapUnmanaged(Key, S) = .empty;
         var w: squeeze.Writer = .{ .by = {}, .a = s.a };
         var payload_bytes: usize = 0;
-        for (s.keys, results, 0..) |maybe, *result, i| {
-            const key = maybe orelse continue;
-            current_keys.appendAssumeCapacity(key);
-            if (rows.contains(key) or pending.contains(key)) continue;
+        for (outside_items.items) |item| {
+            const key = s.keys[item.idx].?;
+            outside_keys.appendAssumeCapacity(key);
+            if (!item.miss or pending.contains(key)) continue;
             w.bytes.clearRetainingCapacity();
-            if (!try encode(&w, ctx, i, result)) continue;
+            if (!try encode(&w, ctx, item.idx, &results[item.idx])) continue;
             const copy = try s.a.dupe(u8, w.bytes.items);
             try pending.put(s.a, key, copy);
             payload_bytes += copy.len;
         }
         if (pending.count() == 0) return;
-        const lease = work_pool.acquireSharedPool() catch null;
-        defer if (lease) |owned| owned.release();
-        const team = if (lease) |owned| owned.pool else null;
-        try s.publishPending(s.a, current_keys.items, &pending, checked, outside, made, payload_bytes, team);
+        try s.publishPendingInternal(
+            s.a,
+            &.{},
+            outside_keys.items,
+            &pending,
+            checked,
+            outside,
+            made,
+            payload_bytes,
+            team,
+        );
     }
 };
 
@@ -943,15 +1251,18 @@ pub const Batch = struct {
     pub fn install(b: *const Batch, dest: *Store) A.Error!void {
         debug.assert(mem.eql(u8, &b.domain, &dest.domain));
         const rows = dest.rowMap();
+        const changes = dest.changesKeys();
         const map_alloc = dest.rowMapAlloc();
         const bytes_alloc = dest.rowBytesAlloc();
         for (b.wanted.keys(), b.wanted.values()) |key, maybe| {
             const bytes = maybe orelse continue;
+            if (rows.contains(key)) continue;
+            try changes.ensureUnusedCapacity(map_alloc, 1);
+            const stored = if (dest.shelf_entry != null) try bytes_alloc.dupe(u8, bytes) else bytes;
             const slot = try rows.getOrPut(map_alloc, key);
-            if (!slot.found_existing) {
-                const stored = if (dest.shelf_entry != null) try bytes_alloc.dupe(u8, bytes) else bytes;
-                slot.value_ptr.* = .{ .bytes = stored, .base = false };
-            }
+            debug.assert(!slot.found_existing);
+            slot.value_ptr.* = .{ .bytes = stored, .base = false };
+            changes.appendAssumeCapacity(key);
         }
     }
 };
@@ -1614,5 +1925,175 @@ test "pack shelf shares loaded and published rows in RAM across freed target are
         var s = try Store.openPack(ta, t.io, home, opts, "x86_64_linux", .{}, &m, .native);
         for (0..n) |i| _ = s.lookup(i, makeKey(@intCast(10 + round), i));
         try s.publish(&results, {}, save);
+    }
+}
+
+test "BufBlake3 matches std Blake3 across chunk and tiny-write boundaries" {
+    const t = testing;
+    const lengths = [_]usize{ 0, 1, 63, 64, 65, 1023, 1024, 1025, 8191, 8192, 8193, 16384, 25000 };
+    var data: [25000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+
+    for (lengths) |len| {
+        const slice = data[0..len];
+        var ref = Hash.init(.{});
+        ref.update(slice);
+        var expected: Key = undefined;
+        ref.final(&expected);
+
+        // Single-shot update
+        var buf1: BufBlake3 = .{};
+        buf1.update(slice);
+        var got1: Key = undefined;
+        buf1.final(&got1);
+        try t.expectEqualSlices(u8, &expected, &got1);
+
+        // Mixed tiny + medium + large streaming writes
+        var buf2: BufBlake3 = .{};
+        var pos: usize = 0;
+        const steps = [_]usize{ 1, 4, 8, 17, 64, 513, 8192, 3, 9000, 7 };
+        var step_idx: usize = 0;
+        while (pos < len) {
+            const take = @min(steps[step_idx % steps.len], len - pos);
+            buf2.update(slice[pos .. pos + take]);
+            pos += take;
+            step_idx += 1;
+        }
+        var got2: Key = undefined;
+        buf2.final(&got2);
+        try t.expectEqualSlices(u8, &expected, &got2);
+    }
+}
+
+test "pack parallel publish and shelf mmap preserve bit-identical delta and compacted files" {
+    const t = testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const n: usize = 4200;
+    var m: ssa.Module = .{};
+    for (0..n) |_| _ = try m.addFunction(a, .{ .name = "" });
+    const results = try a.alloc(u32, n);
+    for (results, 0..) |*r, i| r.* = @intCast(i + 1);
+    const save = struct {
+        fn run(w: *squeeze.Writer, _: void, _: usize, x: *const u32) A.Error!bool {
+            try w.one(u32, x);
+            return true;
+        }
+    }.run;
+
+    const opts: Options = .{ .name = "par-delta", .goal = .build };
+    // Cold seed into base (>= 4096 exercises parallel publish scan).
+    {
+        var s = try Store.openPack(a, t.io, home, opts, "x86_64_linux", .{}, &m, .native);
+        for (0..n) |i| _ = s.lookup(i, makeKey(0, i));
+        try s.publish(results, {}, save);
+        try t.expectEqual(@as(usize, 0), s.hits);
+    }
+    // Reopen through a Shelf (exercises POSIX mmap initial load) and apply a 3-miss delta.
+    var shelf_arena = heap.ArenaAllocator.init(t.allocator);
+    defer shelf_arena.deinit();
+    var shelf: Shelf = .{ .backing = t.allocator, .a = shelf_arena.allocator() };
+    defer shelf.deinit();
+    const shelf_opts: Options = .{ .name = "par-delta", .goal = .build, .shelf = &shelf };
+    {
+        var s = try Store.openPack(a, t.io, home, shelf_opts, "x86_64_linux", .{}, &m, .native);
+        for (0..n) |i| {
+            const k = if (i < 3) makeKey(1, i) else makeKey(0, i);
+            const found = s.lookup(i, k) != null;
+            try t.expectEqual(i >= 3, found);
+        }
+        try s.publish(results, {}, save);
+        try t.expectEqual(n - 3, s.hits);
+    }
+    // Follow-up open on the same shelf hits 100% including the 3 delta rows, and fresh disk open also hits 100%.
+    {
+        var s = try Store.openPack(a, t.io, home, shelf_opts, "x86_64_linux", .{}, &m, .native);
+        for (0..n) |i| try t.expect(s.lookup(i, if (i < 3) makeKey(1, i) else makeKey(0, i)) != null);
+        try s.publish(results, {}, save);
+        try t.expectEqual(n, s.hits);
+    }
+    {
+        var s = try Store.openPack(a, t.io, home, opts, "x86_64_linux", .{}, &m, .native);
+        for (0..n) |i| try t.expect(s.lookup(i, if (i < 3) makeKey(1, i) else makeKey(0, i)) != null);
+        try s.publish(results, {}, save);
+        try t.expectEqual(n, s.hits);
+    }
+    // Reusing a single non-shelf Store across compaction and a subsequent delta keeps counters and `.changes` exact.
+    {
+        var reuse_files: Files = .{ .a = a };
+        defer reuse_files.deinit();
+        const n_small: usize = 64;
+        var small_m: ssa.Module = .{};
+        for (0..n_small) |_| _ = try small_m.addFunction(a, .{ .name = "" });
+        const small_res: [n_small]u32 = @splat(5);
+        const reuse_opts: Options = .{ .name = "reuse-nonshelf", .goal = .build, .files = &reuse_files };
+        var s = try Store.openPack(a, t.io, home, reuse_opts, "x86_64_linux", .{}, &small_m, .native);
+        for (0..n_small) |i| _ = s.lookup(i, makeKey(0, i));
+        try s.publish(&small_res, {}, save);
+        try t.expectEqual(n_small, s.baseRowsCount());
+        try t.expectEqual(@as(usize, 0), s.changesKeysConst().len);
+        try t.expect(!s.had_changes);
+
+        // Second publish on the same Store with 2 misses writes only those 2 rows to `.changes` (no compaction).
+        for (0..n_small) |i| _ = s.lookup(i, if (i < 2) makeKey(1, i) else makeKey(0, i));
+        try s.publish(&small_res, {}, save);
+        try t.expectEqual(n_small, s.baseRowsCount());
+        try t.expectEqual(@as(usize, 2), s.changesKeysConst().len);
+        try t.expect(s.had_changes);
+        try t.expect(reuse_files.contents.contains(s.paths[1]));
+
+        // Third publish on the same Store with 10 misses compacts into base and resets changes accounting.
+        for (0..n_small) |i| _ = s.lookup(i, if (i < 10) makeKey(2, i) else makeKey(0, i));
+        try s.publish(&small_res, {}, save);
+        try t.expectEqual(@as(usize, 0), s.changesKeysConst().len);
+        try t.expect(!s.had_changes);
+        try t.expect(!reuse_files.contents.contains(s.paths[1]));
+        try t.expectEqual(s.rows.count(), s.baseRowsCount());
+        var expected_bytes: usize = 0;
+        for (s.rows.values()) |row| {
+            try t.expect(row.base);
+            expected_bytes += row.bytes.len;
+        }
+        try t.expectEqual(expected_bytes, s.baseBytesTotal());
+        // Fourth publish with 1 miss stays in `.changes` (does not re-compact) and preserves compacted base rows.
+        for (0..n_small) |i| _ = s.lookup(i, if (i == 0) makeKey(3, i) else makeKey(0, i));
+        try s.publish(&small_res, {}, save);
+        try t.expectEqual(@as(usize, 1), s.changesKeysConst().len);
+        try t.expect(s.had_changes);
+        try t.expect(reuse_files.contents.contains(s.paths[1]));
+        try t.expect(s.getRow(makeKey(2, 5)) != null);
+
+        // Concurrent overlapping publish for the same key with different payload lengths must keep
+        // in-memory payload and `base_bytes_total` consistent with what was serialized to disk.
+        var w1 = try Store.openPack(a, t.io, home, reuse_opts, "x86_64_linux", .{}, &small_m, .native);
+        var w2 = try Store.openPack(a, t.io, home, reuse_opts, "x86_64_linux", .{}, &small_m, .native);
+        const shared_key = makeKey(4, 0);
+        const short_save = struct {
+            fn run(w: *squeeze.Writer, _: void, _: usize, _: *const u32) A.Error!bool {
+                try w.bytes.appendSlice(w.a, "short");
+                return true;
+            }
+        }.run;
+        const long_save = struct {
+            fn run(w: *squeeze.Writer, _: void, _: usize, _: *const u32) A.Error!bool {
+                try w.bytes.appendSlice(w.a, "much_longer_payload");
+                return true;
+            }
+        }.run;
+        for (0..n_small) |i| {
+            _ = w1.lookup(i, if (i == 0) shared_key else makeKey(0, i));
+            _ = w2.lookup(i, if (i < 10) (if (i == 0) shared_key else makeKey(5, i)) else makeKey(0, i));
+        }
+        try w1.publish(&small_res, {}, short_save);
+        try w2.publish(&small_res, {}, long_save);
+        try t.expectEqualStrings("much_longer_payload", w2.getRow(shared_key).?.bytes);
+        var disk_check = try Store.openPack(a, t.io, home, reuse_opts, "x86_64_linux", .{}, &small_m, .native);
+        try t.expectEqualStrings("much_longer_payload", disk_check.getRow(shared_key).?.bytes);
+        try t.expectEqual(disk_check.baseBytesTotal(), w2.baseBytesTotal());
     }
 }

@@ -447,6 +447,81 @@ fn copySurvivingModule(a: A, view: *ssa.Module, input: *const ssa.Module) !void 
     }
 }
 
+fn clearFnDevirtTagsCow(
+    out_a: A,
+    f: *ssa.Function,
+    idx: usize,
+    borrowed_from: ?*const ssa.Module,
+) A.Error!void {
+    if (f.absent()) return;
+    const ops = f.insts.items(.op);
+    const old_aux = f.insts.items(.aux);
+    var first_tag: ?usize = null;
+    for (ops, old_aux, 0..) |op, aux, i| {
+        if (op == .load32 and aux != ssa.NONE) {
+            first_tag = i;
+            break;
+        }
+    }
+    const start = first_tag orelse return;
+    const shared = if (borrowed_from) |src|
+        idx < src.functions.items.len and
+            old_aux.ptr == src.functions.items[idx].insts.items(.aux).ptr
+    else
+        true;
+    if (shared) f.insts = try f.insts.clone(out_a);
+    for (f.insts.items(.op)[start..], f.insts.items(.aux)[start..]) |op, *aux| {
+        if (op == .load32 and aux.* != ssa.NONE) aux.* = ssa.NONE;
+    }
+}
+
+/// Removes per-site `load32.aux` tags in parallel without mutating columns borrowed from `borrowed_from`.
+fn clearDevirtTagsCow(a: A, module: *ssa.Module, borrowed_from: ?*const ssa.Module) A.Error!void {
+    if (module.devirt.sites.len == 0) return;
+    const funcs = module.functions.items;
+    const chunk_fns: usize = 512;
+    const lease = if (funcs.len >= chunk_fns)
+        @import("../fast/work_pool.zig").acquireSharedPool() catch null
+    else
+        null;
+    defer if (lease) |owned| owned.release();
+    if (lease) |owned| {
+        const workers = owned.pool;
+        const n_chunks = funcs.len / chunk_fns + @intFromBool(funcs.len % chunk_fns != 0);
+        var output: ssa.jobs.Output = .{ .child = a };
+        var lane_err: [64]?A.Error = @splat(null);
+        const Clear = struct {
+            funcs: []ssa.Function,
+            borrowed_from: ?*const ssa.Module,
+            output: *ssa.jobs.Output,
+            lane_err: *[64]?A.Error,
+
+            fn run(ctx: *const @This(), chunk: usize, wc: *@import("../fast/work_pool.zig").WorkerCtx) void {
+                if (ctx.lane_err[wc.worker_id] != null) return;
+                const out_a = ctx.output.lane(wc.worker_id);
+                const lo = chunk * chunk_fns;
+                const hi = @min(lo + chunk_fns, ctx.funcs.len);
+                for (lo..hi) |idx| {
+                    clearFnDevirtTagsCow(out_a, &ctx.funcs[idx], idx, ctx.borrowed_from) catch |err| {
+                        ctx.lane_err[wc.worker_id] = err;
+                        return;
+                    };
+                }
+            }
+        };
+        const ctx: Clear = .{
+            .funcs = funcs,
+            .borrowed_from = borrowed_from,
+            .output = &output,
+            .lane_err = &lane_err,
+        };
+        workers.parallelForSteal(n_chunks, &ctx, Clear.run);
+        for (lane_err[0..workers.threadCount()]) |maybe_err| if (maybe_err) |err| return err;
+        return;
+    }
+    for (funcs, 0..) |*f, idx| try clearFnDevirtTagsCow(a, f, idx, borrowed_from);
+}
+
 /// `a` is an arena.
 fn optimizeCached(
     a: A,
@@ -458,14 +533,22 @@ fn optimizeCached(
     defer_build_local: bool,
 ) !ssa.Module {
     if (goal == .build) {
+        // Keep the pre-inline pruned function table in a short-lived arena so it is released
+        // right after `reach(.all)` replaces `vtable_entries` and `data_pointers` in `a`.
+        var prune_arena: ?heap.ArenaAllocator = if (input.entries != null)
+            heap.ArenaAllocator.init(heap.smp_allocator)
+        else
+            null;
+        defer if (prune_arena) |*pa| pa.deinit();
         var view = if (input.entries != null) blk: {
+            const pa = prune_arena.?.allocator();
             var pruned = input.*;
-            pruned.functions = try input.functions.clone(a);
+            pruned.functions = try input.functions.clone(pa);
             // Prune unreachable functions before inlining so dead code is never rewritten.
-            try opt.reach(a, &pruned, .functions);
+            try opt.reach(pa, &pruned, .functions);
             break :blk try opt.inlineSingle(a, &pruned);
         } else try opt.inlineSingle(a, input);
-        try ssa.Devirt.clearTagsCow(a, &view, input);
+        try clearDevirtTagsCow(a, &view, input);
         view.devirt = .{};
         try opt.reach(a, &view, .all);
         if (!defer_build_local) {
@@ -2507,5 +2590,50 @@ test "rust.mono sibling targets share opt-1 and native-1 packs via disk and pack
         const img2 = try measured(a2, t.io, shelf_home, .x86_64_linux, &s2.m, &h2, shelf_opts_b, null);
         try t.expect(h2 >= 7);
         try t.expectEqualSlices(u8, try fresh_b.link(a, sib_b.entry, "b"), try img2.link(a2, s2.entry, "b"));
+    }
+}
+
+test "parallel clearDevirtTagsCow preserves borrowed input and matches serial clearTagsCow" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var input: ssa.Module = .{};
+    const count: usize = 640;
+    for (0..count) |i| {
+        var b = try ssa.SsaBuilder.init(a, "f", &.{.ptr}, .u32);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const v = try b.load32(p, 0);
+        try b.ret(v);
+        var f = try b.finish();
+        if (i % 2 == 0) {
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, *aux| {
+                if (op == .load32) aux.* = @intCast(i + 1);
+            }
+        }
+        _ = try input.addFunction(a, f);
+    }
+    const sites = [_]ssa.Devirt.Site{.{ .slot = 0, .slot_offset = 0 }};
+    input.devirt.sites = &sites;
+
+    var ser = input;
+    ser.functions = try input.functions.clone(a);
+    try ssa.Devirt.clearTagsCow(a, &ser, &input);
+
+    var par = input;
+    par.functions = try input.functions.clone(a);
+    try clearDevirtTagsCow(a, &par, &input);
+
+    for (0..count) |i| {
+        try t.expectEqual(ssa.digest.of(&ser.functions.items[i]), ssa.digest.of(&par.functions.items[i]));
+        // Borrowed input retains original tags untouched.
+        const want_tag: u32 = if (i % 2 == 0) @intCast(i + 1) else ssa.NONE;
+        const in_f = &input.functions.items[i];
+        const l32 = mem.findScalar(ssa.Op, in_f.insts.items(.op), .load32).?;
+        try t.expectEqual(want_tag, in_f.insts.items(.aux)[l32]);
+        try t.expectEqual(ssa.NONE, par.functions.items[i].insts.items(.aux)[l32]);
     }
 }

@@ -6,12 +6,27 @@
 //! A function that goes keeps its number and loses its body, so that every table by function stays right.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const pool = @import("../../fast/work_pool.zig");
 const A = std.mem.Allocator;
 const Module = ssa.Module;
 const Piece = Module.Piece;
 const heap = std.heap;
 const math = std.math;
 const sort = std.sort;
+const ArrayList = std.ArrayList;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const assert = std.debug.assert;
+const mem = std.mem;
+
+const parallel_frontier_min: usize = 256;
+const parallel_chunk_fns: usize = 128;
+const close_chunk_fns: usize = 256;
+
+comptime {
+    assert(parallel_frontier_min >= parallel_chunk_fns);
+    assert(parallel_chunk_fns > 0);
+    assert(close_chunk_fns > 0);
+}
 
 pub const What = enum {
     /// Bodies, and the addresses in data that nobody can read any more.
@@ -24,19 +39,29 @@ pub const What = enum {
 /// `a` is an arena.
 pub fn run(a: A, m: *Module, what: What) !void {
     if (!@import("../passes.zig").runs(.reach)) return;
+    const lease = if (m.functions.items.len >= parallel_frontier_min)
+        pool.acquireSharedPool() catch null
+    else
+        null;
+    defer if (lease) |owned| owned.release();
+    try runWithTeam(a, m, what, if (lease) |owned| owned.pool else null);
+}
+
+fn runWithTeam(a: A, m: *Module, what: What, team: ?*pool.WorkPool) !void {
+    if (!@import("../passes.zig").runs(.reach)) return;
     const entries = m.entries orelse return;
-    std.debug.assert(entries.len != 0);
+    assert(entries.len != 0);
     var temp = heap.ArenaAllocator.init(heap.smp_allocator);
     defer temp.deinit();
     var r: Reach = try .init(temp.allocator(), m);
-    try r.walk(entries);
+    try r.walk(entries, team);
     for (m.functions.items, r.functions) |*f, there| {
         if (!there and !f.absent()) {
             f.* = .{ .name = f.name };
         }
     }
     if (what == .functions or r.fixed) return r.unlink(a);
-    try r.close(a);
+    try r.close(a, team);
 }
 
 /// Constants or globals.
@@ -44,18 +69,34 @@ const Area = struct {
     global: bool,
     /// By place. None overlap.
     pieces: []const Piece,
+    /// Dense parallel start/end columns for cache-friendly binary search.
+    starts: []const u32,
+    ends: []const u32,
     there: []bool,
     /// Where each piece comes to lie.
     to: []u32 = &.{},
 
     fn init(a: A, m: *const Module, global: bool) !Area {
-        var list: std.ArrayList(Piece) = .empty;
+        var list: ArrayList(Piece) = .empty;
         for (m.pieces.items) |p| if (p.global == global) try list.append(a, p);
-        std.mem.sortUnstable(Piece, list.items, {}, struct {
-            fn less(_: void, x: Piece, y: Piece) bool {
-                return if (x.at != y.at) x.at < y.at else x.len < y.len;
+        var is_sorted = true;
+        if (list.items.len > 1) {
+            for (1..list.items.len) |i| {
+                const prev = list.items[i - 1];
+                const cur = list.items[i];
+                if (cur.at < prev.at or (cur.at == prev.at and cur.len < prev.len)) {
+                    is_sorted = false;
+                    break;
+                }
             }
-        }.less);
+        }
+        if (!is_sorted) {
+            mem.sortUnstable(Piece, list.items, {}, struct {
+                fn less(_: void, x: Piece, y: Piece) bool {
+                    return if (x.at != y.at) x.at < y.at else x.len < y.len;
+                }
+            }.less);
+        }
         var n: usize = 0;
         for (list.items) |p| {
             if (n != 0) {
@@ -72,30 +113,37 @@ const Area = struct {
             list.items[n] = p;
             n += 1;
         }
+        const starts = try a.alloc(u32, n);
+        const ends = try a.alloc(u32, n);
+        for (list.items[0..n], starts, ends) |p, *st, *en| {
+            st.* = p.at;
+            en.* = p.at + p.len;
+        }
         const there = try a.alloc(bool, n);
         @memset(there, false);
-        return .{ .global = global, .pieces = list.items[0..n], .there = there };
+        return .{ .global = global, .pieces = list.items[0..n], .starts = starts, .ends = ends, .there = there };
     }
 
     fn holds(x: Area, at: u32) ?u32 {
         const i = x.find(at) orelse return null;
-        return if (at < x.pieces[i].at + x.pieces[i].len) i else null;
+        return if (at < x.ends[i]) i else null;
     }
 
     /// The piece that holds `at`, or else the one that ends there.
     fn find(x: Area, at: u32) ?u32 {
-        const i = sort.upperBound(Piece, x.pieces, at, struct {
-            fn order(place: u32, p: Piece) math.Order {
-                return math.order(place, p.at);
+        const i = sort.upperBound(u32, x.starts, at, struct {
+            fn order(place: u32, start: u32) math.Order {
+                return math.order(place, start);
             }
         }.order);
         if (i == 0) return null;
-        const p = x.pieces[i - 1];
-        return if (at <= p.at + p.len) @intCast(i - 1) else null;
+        return if (at <= x.ends[i - 1]) @intCast(i - 1) else null;
     }
 };
 
 const Reach = struct {
+    const DataItem = union(enum) { constant: u32, global: u32 };
+
     a: A,
     m: *Module,
     functions: []bool,
@@ -103,7 +151,8 @@ const Reach = struct {
     threads: []bool,
     constants: Area,
     globals: Area,
-    work: std.ArrayList(union(enum) { function: u32, constant: u32, global: u32 }) = .empty,
+    fn_work: ArrayList(u32) = .empty,
+    data_work: ArrayList(DataItem) = .empty,
     /// Something here holds a place that cannot change: compiled C, assembly, or an address in no piece.
     fixed: bool,
 
@@ -133,7 +182,7 @@ const Reach = struct {
         if (id >= r.functions.len) return error.InvalidFunctionReference;
         if (r.functions[id]) return;
         r.functions[id] = true;
-        try r.work.append(r.a, .{ .function = id });
+        try r.fn_work.append(r.a, id);
     }
 
     fn data(r: *Reach, global: bool, at: u32) !void {
@@ -145,7 +194,7 @@ const Reach = struct {
         };
         if (x.there[i]) return;
         x.there[i] = true;
-        try r.work.append(r.a, if (global) .{ .global = i } else .{ .constant = i });
+        try r.data_work.append(r.a, if (global) .{ .global = i } else .{ .constant = i });
     }
 
     /// The same for an address that does not say what it belongs to: also what ends there.
@@ -204,34 +253,9 @@ const Reach = struct {
         return t.offsets.len != 0 and at >= t.at;
     }
 
-    fn walk(r: *Reach, entries: []const ssa.FnId) !void {
-        const m = r.m;
-        for (entries) |id| try r.function(id);
-        if (m.personality) |id| try r.function(id);
-        for (r.constants.pieces, 0..) |p, i| if (p.kept) try r.data(false, r.constants.pieces[i].at);
-        for (r.globals.pieces, 0..) |p, i| if (p.kept) try r.data(true, r.globals.pieces[i].at);
-        for (m.data_pointers.items) |p| {
-            if (r.globals.holds(p.at) == null and !threaded(m.threads, p.at)) {
-                r.fixed = true;
-                try r.pointer(p);
-            }
-        }
-        // By place, as they are made.
-        const slots = m.vtable_entries.items;
-        std.debug.assert(sort.isSorted(ssa.VtableEntry, slots, {}, struct {
-            fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
-                return x.rodata_offset < y.rodata_offset;
-            }
-        }.less));
-        for (slots) |s| {
-            if (r.constants.holds(s.rodata_offset) == null) {
-                r.fixed = true;
-                try r.function(s.callee);
-            }
-        }
-        // Ends, as each function and each piece comes in once.
-        while (r.work.pop()) |next| switch (next) {
-            .function => |id| try r.body(&m.functions.items[id]),
+    fn drainData(r: *Reach, slots: []const ssa.VtableEntry) !void {
+        // Ends, as each piece enters `data_work` at most once.
+        while (r.data_work.pop()) |next| switch (next) {
             .global => |i| {
                 const p = r.globals.pieces[i];
                 for (r.pointersIn(p.at, p.at + p.len)) |x| try r.pointer(x);
@@ -249,6 +273,244 @@ const Reach = struct {
                 }
             },
         };
+    }
+
+    fn walk(r: *Reach, entries: []const ssa.FnId, team: ?*pool.WorkPool) !void {
+        const m = r.m;
+        for (entries) |id| try r.function(id);
+        if (m.personality) |id| try r.function(id);
+        for (r.constants.pieces, 0..) |p, i| if (p.kept) try r.data(false, r.constants.pieces[i].at);
+        for (r.globals.pieces, 0..) |p, i| if (p.kept) try r.data(true, r.globals.pieces[i].at);
+        for (m.data_pointers.items) |p| {
+            if (r.globals.holds(p.at) == null and !threaded(m.threads, p.at)) {
+                r.fixed = true;
+                try r.pointer(p);
+            }
+        }
+        // By place, as they are made.
+        const slots = m.vtable_entries.items;
+        assert(sort.isSorted(ssa.VtableEntry, slots, {}, struct {
+            fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
+                return x.rodata_offset < y.rodata_offset;
+            }
+        }.less));
+        for (slots) |s| {
+            if (r.constants.holds(s.rodata_offset) == null) {
+                r.fixed = true;
+                try r.function(s.callee);
+            }
+        }
+
+        const WalkError = error{
+            OutOfMemory,
+            InvalidFunctionReference,
+            InvalidSymbol,
+            InvalidThreadLocal,
+        };
+        const LaneBuf = struct {
+            fns: ArrayListUnmanaged(u32) = .empty,
+            consts: ArrayListUnmanaged(u32) = .empty,
+            globals: ArrayListUnmanaged(u32) = .empty,
+            imports: ArrayListUnmanaged(u32) = .empty,
+            threads: ArrayListUnmanaged(u32) = .empty,
+            machines: ArrayListUnmanaged(u32) = .empty,
+            fixed: bool = false,
+            err: ?WalkError = null,
+            err_pos: usize = math.maxInt(usize),
+
+            fn deinit(self: *@This()) void {
+                self.fns.deinit(heap.smp_allocator);
+                self.consts.deinit(heap.smp_allocator);
+                self.globals.deinit(heap.smp_allocator);
+                self.imports.deinit(heap.smp_allocator);
+                self.threads.deinit(heap.smp_allocator);
+                self.machines.deinit(heap.smp_allocator);
+            }
+
+            fn clear(self: *@This()) void {
+                self.fns.clearRetainingCapacity();
+                self.consts.clearRetainingCapacity();
+                self.globals.clearRetainingCapacity();
+                self.imports.clearRetainingCapacity();
+                self.threads.clearRetainingCapacity();
+                self.machines.clearRetainingCapacity();
+                self.fixed = false;
+                self.err = null;
+                self.err_pos = math.maxInt(usize);
+            }
+
+            fn recordError(self: *@This(), pos: usize, err: WalkError) void {
+                if (pos < self.err_pos) {
+                    self.err_pos = pos;
+                    self.err = err;
+                }
+            }
+        };
+
+        const lanes = if (team) |workers| workers.threadCount() else 0;
+        var lane_bufs: [64]LaneBuf = @splat(.{});
+        defer for (lane_bufs[0..lanes]) |*lb| lb.deinit();
+
+        var cur_fns: ArrayList(u32) = .empty;
+        // Ends, as each function and each piece is marked visited at most once.
+        while (r.fn_work.items.len != 0 or r.data_work.items.len != 0) {
+            try r.drainData(slots);
+            if (r.fn_work.items.len == 0) break;
+            mem.swap(ArrayList(u32), &cur_fns, &r.fn_work);
+            r.fn_work.clearRetainingCapacity();
+
+            if (team != null and cur_fns.items.len >= parallel_frontier_min) {
+                const workers = team.?;
+                const frontier = cur_fns.items;
+                const n_chunks = frontier.len / parallel_chunk_fns +
+                    @intFromBool(frontier.len % parallel_chunk_fns != 0);
+                const Scan = struct {
+                    reach: *const Reach,
+                    frontier: []const u32,
+                    bufs: *[64]LaneBuf,
+
+                    fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
+                        const lb = &ctx.bufs[wc.worker_id];
+                        const lo = chunk * parallel_chunk_fns;
+                        if (lo >= lb.err_pos) return;
+                        const reach = ctx.reach;
+                        const funcs = reach.m.functions.items;
+                        const fn_len = reach.functions.len;
+                        const imp_len = reach.imports.len;
+                        const thr_len = reach.threads.len;
+                        const hi = @min(lo + parallel_chunk_fns, ctx.frontier.len);
+                        var seen_fn: [256]u32 = @splat(ssa.NONE);
+                        var seen_const: [256]u32 = @splat(ssa.NONE);
+                        var seen_glob: [64]u32 = @splat(ssa.NONE);
+                        for (ctx.frontier[lo..hi], lo..) |id, pos| {
+                            const f = &funcs[id];
+                            if (f.machine != null) {
+                                lb.machines.append(heap.smp_allocator, id) catch {
+                                    lb.recordError(pos, error.OutOfMemory);
+                                    return;
+                                };
+                                continue;
+                            }
+                            const lhs = f.insts.items(.lhs);
+                            const aux = f.insts.items(.aux);
+                            for (f.insts.items(.op), 0..) |op, i| switch (op) {
+                                .call, .fn_ptr => {
+                                    const target = aux[i];
+                                    if (target >= fn_len) {
+                                        lb.recordError(pos, error.InvalidFunctionReference);
+                                        return;
+                                    }
+                                    if (!reach.functions[target]) {
+                                        const slot = &seen_fn[target & 255];
+                                        if (slot.* != target) {
+                                            slot.* = target;
+                                            lb.fns.append(heap.smp_allocator, target) catch {
+                                                lb.recordError(pos, error.OutOfMemory);
+                                                return;
+                                            };
+                                        }
+                                    }
+                                },
+                                .str_ptr => {
+                                    if (reach.constants.find(lhs[i])) |ci| {
+                                        if (!reach.constants.there[ci]) {
+                                            const slot = &seen_const[ci & 255];
+                                            if (slot.* != ci) {
+                                                slot.* = ci;
+                                                lb.consts.append(heap.smp_allocator, ci) catch {
+                                                    lb.recordError(pos, error.OutOfMemory);
+                                                    return;
+                                                };
+                                            }
+                                        }
+                                    } else {
+                                        lb.fixed = true;
+                                    }
+                                },
+                                .global_addr => {
+                                    if (reach.globals.find(lhs[i])) |gi| {
+                                        if (!reach.globals.there[gi]) {
+                                            const slot = &seen_glob[gi & 63];
+                                            if (slot.* != gi) {
+                                                slot.* = gi;
+                                                lb.globals.append(heap.smp_allocator, gi) catch {
+                                                    lb.recordError(pos, error.OutOfMemory);
+                                                    return;
+                                                };
+                                            }
+                                        }
+                                    } else {
+                                        lb.fixed = true;
+                                    }
+                                },
+                                .extern_addr => {
+                                    const sym = lhs[i];
+                                    if (sym >= imp_len) {
+                                        lb.recordError(pos, error.InvalidSymbol);
+                                        return;
+                                    }
+                                    if (!reach.imports[sym]) {
+                                        lb.imports.append(heap.smp_allocator, sym) catch {
+                                            lb.recordError(pos, error.OutOfMemory);
+                                            return;
+                                        };
+                                    }
+                                },
+                                .thread_addr => {
+                                    const num = lhs[i];
+                                    if (num >= thr_len) {
+                                        lb.recordError(pos, error.InvalidThreadLocal);
+                                        return;
+                                    }
+                                    if (!reach.threads[num]) {
+                                        lb.threads.append(heap.smp_allocator, num) catch {
+                                            lb.recordError(pos, error.OutOfMemory);
+                                            return;
+                                        };
+                                    }
+                                },
+                                else => {},
+                            };
+                        }
+                    }
+                };
+                const sctx: Scan = .{ .reach = r, .frontier = frontier, .bufs = &lane_bufs };
+                workers.parallelForSteal(n_chunks, &sctx, Scan.run);
+                var best_err: ?WalkError = null;
+                var best_pos: usize = math.maxInt(usize);
+                for (lane_bufs[0..lanes]) |*lb| {
+                    if (lb.err) |err| {
+                        if (lb.err_pos < best_pos) {
+                            best_pos = lb.err_pos;
+                            best_err = err;
+                        }
+                    }
+                }
+                if (best_err) |err| return err;
+                for (lane_bufs[0..lanes]) |*lb| {
+                    if (lb.fixed) r.fixed = true;
+                    for (lb.machines.items) |mid| try r.body(&m.functions.items[mid]);
+                    for (lb.fns.items) |fid| try r.function(fid);
+                    for (lb.consts.items) |ci| {
+                        if (!r.constants.there[ci]) {
+                            r.constants.there[ci] = true;
+                            try r.data_work.append(r.a, .{ .constant = ci });
+                        }
+                    }
+                    for (lb.globals.items) |gi| {
+                        if (!r.globals.there[gi]) {
+                            r.globals.there[gi] = true;
+                            try r.data_work.append(r.a, .{ .global = gi });
+                        }
+                    }
+                    for (lb.imports.items) |sym| try r.import(sym);
+                    for (lb.threads.items) |num| try r.thread(num);
+                    lb.clear();
+                }
+            } else {
+                for (cur_fns.items) |id| try r.body(&m.functions.items[id]);
+            }
+        }
     }
 
     fn body(r: *Reach, f: *const ssa.Function) !void {
@@ -314,10 +576,10 @@ const Reach = struct {
     /// The data stays where it is. Its addresses of functions that are gone become zeros.
     fn unlink(r: *Reach, a: A) !void {
         const m = r.m;
-        var slots: std.ArrayListUnmanaged(ssa.VtableEntry) = try .initCapacity(a, m.vtable_entries.items.len);
+        var slots: ArrayListUnmanaged(ssa.VtableEntry) = try .initCapacity(a, m.vtable_entries.items.len);
         for (m.vtable_entries.items) |s| if (r.slotStays(s)) slots.appendAssumeCapacity(s);
         m.vtable_entries = slots;
-        var pointers: std.ArrayListUnmanaged(ssa.DataPointer) = try .initCapacity(a, m.data_pointers.items.len);
+        var pointers: ArrayListUnmanaged(ssa.DataPointer) = try .initCapacity(a, m.data_pointers.items.len);
         for (m.data_pointers.items) |p| if (r.pointerStays(m.threads, p)) pointers.appendAssumeCapacity(p);
         m.data_pointers = pointers;
     }
@@ -349,11 +611,11 @@ const Reach = struct {
 
     fn moved(x: Area, at: u32) u32 {
         const i = x.find(at).?;
-        std.debug.assert(x.there[i]);
+        assert(x.there[i]);
         return x.to[i] + (at - x.pieces[i].at);
     }
 
-    fn copy(r: *Reach, a: A, x: *Area, from: []const u8) !std.ArrayListUnmanaged(u8) {
+    fn copy(r: *Reach, a: A, x: *Area, from: []const u8) !ArrayListUnmanaged(u8) {
         const out = try a.alloc(u8, try r.layout(x));
         @memset(out, 0);
         for (x.pieces, x.there, x.to) |p, there, to| if (there) @memcpy(out[to..][0..p.len], from[p.at..][0..p.len]);
@@ -370,7 +632,57 @@ const Reach = struct {
         return out;
     }
 
-    fn close(r: *Reach, a: A) !void {
+    fn rewriteFunction(
+        out_a: A,
+        constants: Area,
+        globals: Area,
+        syms: []const u32,
+        locals: []const u32,
+        constants_moved: bool,
+        globals_moved: bool,
+        syms_moved: bool,
+        locals_moved: bool,
+        f: *ssa.Function,
+    ) A.Error!void {
+        if (f.insts.len == 0) return;
+        const ops = f.insts.items(.op);
+        const old_lhs = f.insts.items(.lhs);
+        var first_diff: ?usize = null;
+        for (ops, old_lhs, 0..) |op, val, i| {
+            const changed = switch (op) {
+                .str_ptr => constants_moved and moved(constants, val) != val,
+                .global_addr => globals_moved and moved(globals, val) != val,
+                .extern_addr => syms_moved and syms[val] != val,
+                .thread_addr => locals_moved and locals[val] != val,
+                else => false,
+            };
+            if (changed) {
+                first_diff = i;
+                break;
+            }
+        }
+        const start = first_diff orelse return;
+        f.insts = try f.insts.clone(out_a);
+        const new_ops = f.insts.items(.op);
+        const new_lhs = f.insts.items(.lhs);
+        for (new_ops[start..], new_lhs[start..]) |op, *lhs| switch (op) {
+            .str_ptr => if (constants_moved) {
+                lhs.* = moved(constants, lhs.*);
+            },
+            .global_addr => if (globals_moved) {
+                lhs.* = moved(globals, lhs.*);
+            },
+            .extern_addr => if (syms_moved) {
+                lhs.* = syms[lhs.*];
+            },
+            .thread_addr => if (locals_moved) {
+                lhs.* = locals[lhs.*];
+            },
+            else => {},
+        };
+    }
+
+    fn close(r: *Reach, a: A, team: ?*pool.WorkPool) !void {
         const m = r.m;
         const old = m.*;
         m.rodata = try r.copy(a, &r.constants, old.rodata.items);
@@ -380,7 +692,7 @@ const Reach = struct {
         m.extern_sym_map = .empty;
         for (old.extern_syms.items, r.imports) |name, there| if (there) try m.extern_syms.append(a, name);
         const locals = try numbers(r.a, r.threads);
-        var images: std.ArrayList(ssa.ThreadImage) = .empty;
+        var images: ArrayList(ssa.ThreadImage) = .empty;
         for (old.threads.offsets, old.threads.shapes, r.threads) |offset, shape, there| {
             if (there) {
                 const bytes = try r.a.alloc(u8, shape.len);
@@ -455,20 +767,93 @@ const Reach = struct {
             }
         }
 
-        for (m.functions.items) |*f| {
-            const names = for (f.insts.items(.op)) |op| switch (op) {
-                .str_ptr, .global_addr, .extern_addr, .thread_addr => break true,
-                else => {},
-            } else false;
-            if (!names) continue;
-            f.insts = try f.insts.clone(a);
-            for (f.insts.items(.op), f.insts.items(.lhs)) |op, *lhs| switch (op) {
-                .str_ptr => lhs.* = moved(r.constants, lhs.*),
-                .global_addr => lhs.* = moved(r.globals, lhs.*),
-                .extern_addr => lhs.* = syms[lhs.*],
-                .thread_addr => lhs.* = locals[lhs.*],
-                else => {},
+        const constants_moved = for (r.constants.pieces, r.constants.there, r.constants.to) |p, there, to| {
+            if (there and p.at != to) break true;
+        } else false;
+        const globals_moved = for (r.globals.pieces, r.globals.there, r.globals.to) |p, there, to| {
+            if (there and p.at != to) break true;
+        } else false;
+        const syms_moved = for (syms, 0..) |to, idx| {
+            if (to != ssa.NONE and to != idx) break true;
+        } else false;
+        const locals_moved = for (locals, 0..) |to, idx| {
+            if (to != ssa.NONE and to != idx) break true;
+        } else false;
+        if (!constants_moved and !globals_moved and !syms_moved and !locals_moved) return;
+
+        const funcs = m.functions.items;
+        if (team != null and funcs.len >= close_chunk_fns) {
+            const workers = team.?;
+            const n_chunks = funcs.len / close_chunk_fns + @intFromBool(funcs.len % close_chunk_fns != 0);
+            var output: ssa.jobs.Output = .{ .child = a };
+            var lane_err: [64]?A.Error = @splat(null);
+            const Rewrite = struct {
+                funcs: []ssa.Function,
+                constants: Area,
+                globals: Area,
+                syms: []const u32,
+                locals: []const u32,
+                constants_moved: bool,
+                globals_moved: bool,
+                syms_moved: bool,
+                locals_moved: bool,
+                output: *ssa.jobs.Output,
+                lane_err: *[64]?A.Error,
+
+                fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
+                    if (ctx.lane_err[wc.worker_id] != null) return;
+                    const out_a = ctx.output.lane(wc.worker_id);
+                    const lo = chunk * close_chunk_fns;
+                    const hi = @min(lo + close_chunk_fns, ctx.funcs.len);
+                    for (lo..hi) |id| {
+                        rewriteFunction(
+                            out_a,
+                            ctx.constants,
+                            ctx.globals,
+                            ctx.syms,
+                            ctx.locals,
+                            ctx.constants_moved,
+                            ctx.globals_moved,
+                            ctx.syms_moved,
+                            ctx.locals_moved,
+                            &ctx.funcs[id],
+                        ) catch |err| {
+                            ctx.lane_err[wc.worker_id] = err;
+                            return;
+                        };
+                    }
+                }
             };
+            const rw: Rewrite = .{
+                .funcs = funcs,
+                .constants = r.constants,
+                .globals = r.globals,
+                .syms = syms,
+                .locals = locals,
+                .constants_moved = constants_moved,
+                .globals_moved = globals_moved,
+                .syms_moved = syms_moved,
+                .locals_moved = locals_moved,
+                .output = &output,
+                .lane_err = &lane_err,
+            };
+            workers.parallelForSteal(n_chunks, &rw, Rewrite.run);
+            for (lane_err[0..workers.threadCount()]) |maybe_err| if (maybe_err) |err| return err;
+        } else {
+            for (funcs) |*f| {
+                try rewriteFunction(
+                    a,
+                    r.constants,
+                    r.globals,
+                    syms,
+                    locals,
+                    constants_moved,
+                    globals_moved,
+                    syms_moved,
+                    locals_moved,
+                    f,
+                );
+            }
         }
     }
 };
@@ -515,7 +900,7 @@ fn testTable(a: A, m: *Module, callees: []const u32) !u32 {
 /// The operand of the first `op` in function `id`.
 fn testPlace(m: *const Module, id: usize, op: ssa.Op) u32 {
     const f = &m.functions.items[id];
-    return f.insts.items(.lhs)[std.mem.findScalar(ssa.Op, f.insts.items(.op), op).?];
+    return f.insts.items(.lhs)[mem.findScalar(ssa.Op, f.insts.items(.op), op).?];
 }
 
 test "reach: functions stay that calls, addresses, tables, data, imports and threads name" {
@@ -611,7 +996,7 @@ test "reach: data that stays closes up, keeps its alignment and is named by its 
     const near = testPlace(&m, 0, .str_ptr);
     try testing.expectEqualStrings("abcdefg", m.rodata.items[near..][0..7]);
     try testing.expectEqual(near + 3, testPlace(&m, 2, .str_ptr));
-    try testing.expect(std.mem.find(u8, m.rodata.items, "gone") == null);
+    try testing.expect(mem.find(u8, m.rodata.items, "gone") == null);
     const at = m.vtable_entries.items[0].rodata_offset - 8;
     try testing.expectEqual(0, at % 8);
     try testing.expectEqual(16 + 16 + 12, m.rodata.items.len);
@@ -710,4 +1095,92 @@ test "reach: used data, C and named sections keep every place" {
     try run(a, &plain, .all);
     try testing.expectEqual(0, testPlace(&plain, 0, .str_ptr));
     try testing.expectEqualStrings("used", plain.globals.items[plain.pieces.items[1].at..][0..4]);
+}
+
+test "reach: parallel frontier walk and close match serial bit-for-bit" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const buildMod = struct {
+        fn build(al: A) !Module {
+            var m: Module = .{};
+            // Dead pieces at the front force every live piece to move during `close`.
+            _ = try testPiece(al, &m, false, "dead_ro0", 8);
+            _ = try testPiece(al, &m, true, "dead_gl0", 8);
+            _ = try m.internExternSym(al, "dead_sym");
+            const live_sym = try m.internExternSym(al, "live_sym");
+            const zeros: [8]u8 = @splat(0);
+            try m.placeThreads(
+                al,
+                &.{
+                    .{ .bytes = &zeros, .alignment = 8, .linked = false },
+                    .{ .bytes = &zeros, .alignment = 8, .linked = false },
+                },
+            );
+
+            // Build 400 functions: 320 live reachable via wide fanout (triggers parallel frontier >= 256)
+            // plus 80 dead unreachable functions, plus interleaved constants and globals.
+            const live_n: usize = 320;
+            const total_n: usize = 400;
+            var ro_offs: [live_n]u32 = undefined;
+            var gl_offs: [live_n]u32 = undefined;
+            for (0..live_n) |i| {
+                const tag: [8]u8 = .{
+                    @truncate(i), @truncate(i >> 8), 'R', 'O', 'D', 'A', 'T', 'A',
+                };
+                ro_offs[i] = try testPiece(al, &m, false, try al.dupe(u8, &tag), 8);
+                gl_offs[i] = try testPiece(al, &m, true, try al.dupe(u8, &tag), 8);
+            }
+            // Root function 0 calls functions 1..300 directly to produce a wide frontier.
+            var root_steps = try al.alloc(Step, 300);
+            for (0..300) |k| root_steps[k] = .{ .call = @intCast(k + 1) };
+            try testFunction(al, &m, 0, root_steps);
+
+            for (1..live_n) |i| {
+                var steps: [5]Step = undefined;
+                var n_steps: usize = 0;
+                steps[n_steps] = .{ .constant = ro_offs[i] };
+                n_steps += 1;
+                if (i % 3 == 0) {
+                    steps[n_steps] = .{ .global = gl_offs[i] };
+                    n_steps += 1;
+                }
+                if (i % 5 == 0) {
+                    steps[n_steps] = .{ .import = live_sym };
+                    n_steps += 1;
+                }
+                if (i % 7 == 0) {
+                    steps[n_steps] = .{ .thread = 1 };
+                    n_steps += 1;
+                }
+                if (i >= 1 and i <= 19) {
+                    steps[n_steps] = .{ .call = @intCast(300 + i) };
+                    n_steps += 1;
+                }
+                try testFunction(al, &m, @intCast(i), steps[0..n_steps]);
+            }
+            for (live_n..total_n) |i| {
+                try testFunction(al, &m, @intCast(i), &.{.{ .constant = 0 }});
+            }
+            m.entries = &.{0};
+            return m;
+        }
+    }.build;
+
+    var ser = try buildMod(a);
+    var par = try buildMod(a);
+    const workers = try pool.WorkPool.init(testing.allocator, testing.io, 4);
+    defer workers.deinit();
+
+    try runWithTeam(a, &ser, .all, null);
+    try runWithTeam(a, &par, .all, workers);
+
+    try testing.expectEqual(ssa.digest.data(&ser), ssa.digest.data(&par));
+    try testing.expectEqual(ser.functions.items.len, par.functions.items.len);
+    for (ser.functions.items, par.functions.items) |*sf, *pf| {
+        try testing.expectEqual(ssa.digest.of(sf), ssa.digest.of(pf));
+    }
+    try testing.expect(!par.functions.items[319].absent());
+    try testing.expect(par.functions.items[320].absent());
 }

@@ -1677,3 +1677,37 @@ test "regalloc_check rejects swapped halves, missing narrow mask, missing upper 
         try testing.expect(shp.refused_non_contig);
     }
 }
+
+test "parallel signatures check passes valid modules and deterministically rejects mismatched calls" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m: ssa.Module = .{};
+    var leaf = try ssa.SsaBuilder.init(a, "callee", &.{.f64}, .f64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.ret(try leaf.param(0));
+    const callee_id = try m.addFunction(a, try leaf.finish());
+
+    const total: usize = 700;
+    for (0..total) |_| {
+        var b = try ssa.SsaBuilder.init(a, "ok_caller", &.{.f64}, .f64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.call(callee_id, .f64, &.{try b.param(0)}));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    try check.signatures(&m);
+
+    // Introduce mismatched argument register classes in two separate chunks and verify failure.
+    for ([_]usize{ 600, 120 }) |bad_idx| {
+        var bad = try ssa.SsaBuilder.init(a, "bad_caller", &.{.u64}, .f64);
+        defer bad.deinit();
+        bad.switchToBlock(try bad.createBlock());
+        try bad.ret(try bad.call(callee_id, .f64, &.{try bad.param(0)}));
+        const finished = try bad.finish();
+        m.functions.items[bad_idx] = finished;
+    }
+    try testing.expectError(error.WrongAllocation, check.signatures(&m));
+}
