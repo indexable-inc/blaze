@@ -46,8 +46,7 @@ pub const Proc = struct {
     derive_helpers: ?[]const Symbol = null,
 };
 
-/// All that a crate is given beside its text. `settings.zig` splits it into what the later stages read, which is in the
-/// key of what they answer, and what only the expansion reads.
+/// Crate inputs. `settings.zig` separates those keyed per body from those tracked for the whole crate.
 pub const Options = struct {
     symbols: *Symbols,
     file: Str,

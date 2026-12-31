@@ -313,9 +313,11 @@ pub fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
     return i;
 }
 
-/// The text that a builtin reads. `p` is the builtin's own call.
+/// The text of a builtin argument or attribute value. Only the builtin itself consumes a level.
 pub fn message(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32) !Str {
-    return part(c, scope, p, v, start, end, 0, false);
+    const depth = c.macroDepth(p.buffer);
+    const enclosing = if (c.ast(p.buffer).tag(p.node) == .attr) depth else depth + 1;
+    return part(c, scope, p, v, start, end, enclosing, false);
 }
 
 pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
@@ -446,22 +448,11 @@ fn eager(
     first: u32,
     begin: u32,
     stop: u32,
-    nested: usize,
+    depth: usize,
     scalar: bool,
 ) anyerror!Str {
     // The last path segment precedes the bang and opening delimiter.
     if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
-    // Eager expansions have no source buffers of their own. Count the
-    // enclosing calls once, then charge only further invocations, not literals.
-    var depth = nested;
-    if (depth == 0) {
-        depth = 1;
-        var buffer = v.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
-            depth += 1;
-        }
-    }
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
     const name = if (c.home(d).metadata.items[d.index].builtin) |key|
         c.text(if (key == .empty) c.column(d, .name) else key)

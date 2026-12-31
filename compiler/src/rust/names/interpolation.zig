@@ -147,6 +147,7 @@ fn valid(c: *Crate, p: Place, args: @import("../syntax/tree.zig").Range) !bool {
 
 pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
     if (c.output(p) != null) return;
+    if (c.atMacroLimit(p.buffer)) return c.fault(p, .recursion_limit, "macro call");
     const v = c.view(p.buffer);
     const token = @backingInt(c.ast(p.buffer).token(p.node));
     const call = split(c.work, v.word(token)) catch |err| return switch (err) {
@@ -298,6 +299,7 @@ test "rust.names text expands at the literal through the library macro and built
         library: bool = true,
     };
     for ([_]Case{
+        .{ .source = "#![recursion_limit = \"0\"] fn f(){f\"x\";}", .code = .recursion_limit, .message = "macro call" },
         .{ .source =
         \\use std::shadow as format;
         \\mod m { pub fn id(x:u8)->u8{x} }
@@ -329,6 +331,10 @@ test "rust.names text expands at the literal through the library macro and built
             const fault = c.faults()[0];
             try t.expectEqual(code, fault.code);
             if (case.message) |message| try t.expectEqualStrings(message, fault.text);
+            if (code == .recursion_limit) {
+                try t.expectEqual(1, c.faults().len);
+                try t.expect(c.output(fault.place) == null);
+            }
             if (code == .unresolved_path) {
                 const spot = try c.find(fault.place, @backingInt(fault.token)) orelse return error.NoHoleSpan;
                 try t.expectEqual(mem.indexOf(u8, case.source, "missing").?, spot.offset);

@@ -582,6 +582,13 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         \\#[rustc_builtin_macro(format_args)] macro_rules! render { () => {} }
         \\fn f() { let _ = render!("{}", { fn g() -> u8 { m::build!(7) } g() }); }
     ;
+    const concatenate = " #[rustc_builtin_macro(concat)] macro_rules! join { () => {} }";
+    const eager_mod = " macro_rules! outer { () => { mod eager; } } outer!();";
+    const eager_operand = concatenate ++
+        \\#[rustc_builtin_macro(format_args)] macro_rules! render { () => {} }
+        \\fn f() { let _ = render!("{}", join!(m::build!(7))); }
+    ;
+    const lang_value = " #[lang = m::build!(\"thing\")] struct A;";
     const generated_block =
         " macro_rules! outer { () => {{ struct Local; m::build!{} }} } fn f() { let _ = outer!(); }";
     for ([_]struct { Str, u32, []const Str, []const Str }{
@@ -933,6 +940,12 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "#![recursion_limit = \"2\"]" ++ format_operand, 1, &.{"7"}, &.{} },
         .{ "#![recursion_limit = \"1\"]" ++ generated_mod, 0, &.{}, &.{"macro call"} },
         .{ "#![recursion_limit = \"2\"]" ++ generated_mod, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"2\"]" ++ eager_mod, 0, &.{}, &.{"concat"} },
+        .{ "#![recursion_limit = \"3\"]" ++ eager_mod, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"2\"]" ++ eager_operand, 0, &.{}, &.{"concat"} },
+        .{ "#![recursion_limit = \"3\"]" ++ eager_operand, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"0\"]" ++ lang_value, 0, &.{}, &.{"lang"} },
+        .{ "#![recursion_limit = \"1\"]" ++ lang_value, 1, &.{"\"thing\""}, &.{} },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -960,7 +973,8 @@ test "rust.names procedural macros run in batches, and see their input after cfg
             .read = struct {
                 fn read(_: A, file: Str) !Str {
                     if (mem.eql(u8, file, "child.rs")) return "pub fn f() -> u8 { m::build!(7) }";
-                    if (mem.eql(u8, file, "child/mod.rs")) return error.FileNotFound;
+                    if (mem.eql(u8, file, "eager.rs")) return concatenate ++ "fn f() { let _ = join!(m::build!(7)); }";
+                    if (mem.endsWith(u8, file, "/mod.rs")) return error.FileNotFound;
                     return file;
                 }
             }.read,

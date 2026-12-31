@@ -542,9 +542,10 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
         return result;
     }
-    if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, 0), false);
+    const depth = c.macroDepth(p.buffer) + 1;
+    if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, depth), false);
     if (key == .env or key == .option_env) {
-        const resolved = try input.variable(c, scope, p, v, start, end, 0, key == .option_env);
+        const resolved = try input.variable(c, scope, p, v, start, end, depth, key == .option_env);
         if (key == .env) return string(c.work, v, start, try resolved.required(c, p), false);
         const variant = lang(h, if (resolved.value == null) "None" else "Some") orelse return error.MissingLanguageItem;
         const source = if (resolved.value) |value|

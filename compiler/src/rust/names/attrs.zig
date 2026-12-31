@@ -1167,6 +1167,10 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
         const value = @import("builtin/input.zig").message(c, c.scope(d), at, v, r.start, r.end) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.BuiltinReported) continue;
+            if (err == error.EagerRecursionLimit) {
+                try c.fault(at, .recursion_limit, name);
+                continue;
+            }
             try c.fault(at, .gap, @errorName(err));
             continue;
         };
