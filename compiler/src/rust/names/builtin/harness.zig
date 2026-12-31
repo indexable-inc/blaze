@@ -5,12 +5,16 @@ const ids = @import("../../ids.zig");
 const tt = @import("../tt.zig");
 const defs = @import("../defs.zig");
 const builtin = @import("../builtin.zig");
+const input = @import("input.zig");
 const attribute = @import("../stability.zig").attribute;
 const Crate = @import("../crate.zig").Crate;
+const Text = @import("../text.zig").Text;
 const Def = ids.Def;
 const Str = []const u8;
 const fmt = std.fmt;
 const mem = std.mem;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const heap = std.heap;
 
 const name = "__test_main";
 const ignore = "ignore";
@@ -98,10 +102,10 @@ pub fn main(c: *Crate, walk: anytype) !void {
         };
         const p = c.column(case.def, .place);
         const token = @backingInt(c.ast(p.buffer).as(.item_fn, p.node).name);
-        const at = try c.find(p, token);
-        const from = if (at) |x| x.text.place(x.offset) else null;
-        const to = if (at) |x| x.text.place(@intCast(x.offset + x.len)) else null;
-        const file = if (at) |x| (if (c.options.printed) |shown| try shown.file(c.work, x.file) else x.file) else "";
+        const span = try testSpan(c, p, token);
+        const from = span.from;
+        const to = span.to;
+        const file = span.file;
         try out.print(
             c.work,
             "static __t{d}:__Case=__Case{{desc:__Desc{{name:__name({s}),ignore:{},ignore_message:{s},source_file:{s},start_line:{d},start_col:{d},end_line:{d},end_col:{d},should_panic:{s},compile_fail:false,no_run:false,test_type:__Unknown}},testfn:",
@@ -148,6 +152,46 @@ pub fn main(c: *Crate, walk: anytype) !void {
     } else return error.MissingTestMain;
 }
 
+const Span = struct { file: Str = "", from: ?Text.At = null, to: ?Text.At = null };
+
+/// Resolves a test's name span, recording `.harness_line`/`.harness_column` in `c.lines` so `splice.zig` can splice
+/// test files whose test positions did not move instead of marking the file fixed via `Text.place`.
+fn testSpan(c: *Crate, p: defs.Place, token: u32) !Span {
+    const at = try c.find(p, token) orelse return .{};
+    const file = if (c.options.printed) |shown| try shown.file(c.work, at.file) else at.file;
+    std.debug.assert(at.offset + at.len <= at.text.len);
+    const pos: ?input.Position = input.position(c, p.buffer, token) catch |err| switch (err) {
+        error.MissingLocation, error.InvalidOffset => null,
+        else => return err,
+    };
+    if (pos) |loc| {
+        const src = &c.sources()[@backingInt(loc.at.buffer)];
+        std.debug.assert(loc.at.token < src.tokens.tags.len);
+        const tag = src.tokens.tags[loc.at.token];
+        const noted_from = at.text.noted(at.offset);
+        const noted_to = at.text.noted(@intCast(at.offset + at.len));
+        if (loc.text == at.text and
+            loc.byte == at.offset and
+            src.from == .file and
+            tag != .doc_outer and
+            tag != .doc_inner and
+            noted_from.line == noted_to.line)
+        {
+            const list = try c.lines.getOrPutValue(c.a, loc.at.buffer, .empty);
+            try list.value_ptr.appendSlice(c.a, &.{
+                .{ .token = loc.at.token, .what = .harness_line, .is = noted_from.line },
+                .{ .token = loc.at.token, .what = .harness_column, .is = noted_from.column },
+            });
+            return .{ .file = file, .from = noted_from, .to = noted_to };
+        }
+    }
+    return .{
+        .file = file,
+        .from = at.text.place(at.offset),
+        .to = at.text.place(@intCast(at.offset + at.len)),
+    };
+}
+
 /// What the attribute's string says, given to `with`, or `without` when it has none.
 fn message(c: *Crate, d: Def, attr: Str, without: Str, with: Str) !Str {
     const p = attribute(c, d, attr) orelse return without;
@@ -179,7 +223,7 @@ test "rust.builtin test declarations are reserved for the runner" {
         }
     };
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
@@ -239,7 +283,7 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
         }
     };
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]Str{ "client", "off", "old", "short" }) |file| {
@@ -287,5 +331,272 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
             "\"m::a\" \"client\" \"no\" \"m::b\" \"later\" \"client\" \"z\" \"client\" ",
             said.items,
         );
+    }
+}
+
+test "rust.builtin harness tracks test spans in Crate.lines for splicing" {
+    const splice = @import("../splice.zig");
+    const Scratch = @import("../../scratch.zig").Scratch;
+    const t = std.testing;
+    const test_lib =
+        \\pub struct ExitCode; pub struct TestDescAndFn; pub struct TestDesc; pub struct StaticTestName(u8); pub struct StaticTestFn(u8); pub struct StaticBenchFn(u8);
+        \\pub enum TestType{Unknown} pub enum ShouldPanic{No,Yes,YesWithMessage(u8)} pub enum Opt{None,Some(u8)} pub use Opt::*;
+        \\pub fn assert_test_result(){} pub fn test_main_env_args(){}
+    ;
+    const base_src =
+        \\#[rustc_builtin_macro(test)] macro test($t:item){}
+        \\#[test] fn first() { let _x = 1; }
+        \\#[test] fn second() { let _y = 2; }
+    ;
+    const Fixture = struct {
+        fn read(_: mem.Allocator, file: Str) anyerror!Str {
+            return if (mem.eql(u8, file, "test")) test_lib else base_src;
+        }
+    };
+    const buildHarness = struct {
+        fn go(a: mem.Allocator, syms: *tt.Symbols) !Crate {
+            const build = @import("../crate.zig").build;
+            const lib = try build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(0),
+                .name = "test",
+                .file = "test",
+                .read = Fixture.read,
+                .edition = .rust2024,
+            });
+            return build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(1),
+                .name = "client",
+                .file = "client.rs",
+                .read = Fixture.read,
+                .edition = .rust2021,
+                .libraries = &.{&lib},
+                .harness = true,
+                .again = true,
+                .cfg = .{ .flags = &.{"test"} },
+            });
+        }
+    }.go;
+
+    // 1. Same-line body edit succeeds and does not mark `placed` or `text.fixed`.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        var c = try buildHarness(a, syms);
+        try t.expectEqual(0, c.faults().len);
+        const buf: ids.Buffer = @fromBackingInt(0);
+        try t.expect(!c.texts.getPtr(buf).?.placed.?.load(.monotonic));
+        try t.expect(c.placed(buf));
+        const recorded = c.lines.get(buf).?.items;
+        try t.expectEqual(4, recorded.len);
+        try t.expectEqual(Crate.Line.What.harness_line, recorded[0].what);
+        try t.expectEqual(2, recorded[0].is);
+        try t.expectEqual(Crate.Line.What.harness_column, recorded[1].what);
+        try t.expectEqual(12, recorded[1].is);
+        try t.expectEqual(Crate.Line.What.harness_line, recorded[2].what);
+        try t.expectEqual(3, recorded[2].is);
+        try t.expectEqual(Crate.Line.What.harness_column, recorded[3].what);
+        try t.expectEqual(12, recorded[3].is);
+        var raw: StringHashMapUnmanaged(void) = .empty;
+        try splice.prepare(t.allocator, &c, &raw);
+        try t.expect(!c.texts.getPtr(buf).?.fixed);
+        var scratch: Scratch = .init(t.allocator);
+        defer scratch.deinit();
+        const same_line =
+            \\#[rustc_builtin_macro(test)] macro test($t:item){}
+            \\#[test] fn first() { let _x = 99; }
+            \\#[test] fn second() { let _y = 2; }
+        ;
+        const out = try splice.into(
+            a,
+            &scratch,
+            &c,
+            &.{&c},
+            try splice.Written.of(a, &.{&c}),
+            null,
+            &.{.{ .buffer = buf, .src = same_line }},
+        );
+        try t.expectEqual(1, out.functions.len);
+    }
+
+    // 2. Shifting a later test's line or column, or editing a body containing a harness token, returns NotSpliced.
+    const line_shift =
+        \\#[rustc_builtin_macro(test)] macro test($t:item){}
+        \\#[test] fn first() {
+        \\    let _x = 99;
+        \\}
+        \\#[test] fn second() { let _y = 2; }
+    ;
+    const col_shift =
+        \\#[rustc_builtin_macro(test)] macro test($t:item){}
+        \\#[test] fn first() { let _x = 1; }
+        \\  #[test] fn second() { let _y = 2; }
+    ;
+    const same_line_edit =
+        \\#[rustc_builtin_macro(test)] macro test($t:item){}
+        \\#[test] fn first() { let _x = 77; }
+        \\#[test] fn second() { let _y = 2; }
+    ;
+    for ([_]struct { src: Str, inside_body: bool }{
+        .{ .src = line_shift, .inside_body = false },
+        .{ .src = col_shift, .inside_body = false },
+        .{ .src = same_line_edit, .inside_body = true },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        var c = try buildHarness(a, syms);
+        const buf: ids.Buffer = @fromBackingInt(0);
+        if (case.inside_body) {
+            // Simulate a harness token located inside `first`'s body: editing `first` must still return NotSpliced.
+            const v = c.view(buf);
+            const fn_node = c.column(c.tests[0], .place).node;
+            const open = @backingInt(c.ast(buf).token(c.ast(buf).as(.item_fn, fn_node).body));
+            const inside_tok = open + 1;
+            const at = c.texts.getPtr(buf).?.noted(v.tokens.starts.?.at(inside_tok));
+            try c.lines.getPtr(buf).?.append(a, .{ .token = inside_tok, .what = .harness_line, .is = at.line });
+        }
+        var raw: StringHashMapUnmanaged(void) = .empty;
+        try splice.prepare(t.allocator, &c, &raw);
+        var scratch: Scratch = .init(t.allocator);
+        defer scratch.deinit();
+        try t.expectError(error.NotSpliced, splice.into(
+            a,
+            &scratch,
+            &c,
+            &.{&c},
+            try splice.Written.of(a, &.{&c}),
+            null,
+            &.{.{ .buffer = buf, .src = case.src }},
+        ));
+    }
+
+    // 3. Multi-edit splice: simultaneous edits + appending a plain helper succeeds; inserting before a test fails.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        var c = try buildHarness(a, syms);
+        const buf: ids.Buffer = @fromBackingInt(0);
+        var raw: StringHashMapUnmanaged(void) = .empty;
+        try splice.prepare(t.allocator, &c, &raw);
+        var scratch: Scratch = .init(t.allocator);
+        defer scratch.deinit();
+        const both_and_tail =
+            \\#[rustc_builtin_macro(test)] macro test($t:item){}
+            \\#[test] fn first() { let _x = 11; }
+            \\#[test] fn second() { let _y = 22; }
+            \\fn tail_helper() {}
+        ;
+        const out = try splice.into(
+            a,
+            &scratch,
+            &c,
+            &.{&c},
+            try splice.Written.of(a, &.{&c}),
+            null,
+            &.{.{ .buffer = buf, .src = both_and_tail }},
+        );
+        try t.expectEqual(3, out.functions.len);
+    }
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        var c = try buildHarness(a, syms);
+        const buf: ids.Buffer = @fromBackingInt(0);
+        var raw: StringHashMapUnmanaged(void) = .empty;
+        try splice.prepare(t.allocator, &c, &raw);
+        var scratch: Scratch = .init(t.allocator);
+        defer scratch.deinit();
+        const inserted_before =
+            \\#[rustc_builtin_macro(test)] macro test($t:item){}
+            \\fn before_helper() {}
+            \\#[test] fn first() { let _x = 1; }
+            \\#[test] fn second() { let _y = 2; }
+        ;
+        try t.expectError(error.NotSpliced, splice.into(
+            a,
+            &scratch,
+            &c,
+            &.{&c},
+            try splice.Written.of(a, &.{&c}),
+            null,
+            &.{.{ .buffer = buf, .src = inserted_before }},
+        ));
+    }
+
+    // 4. Macro-generated tests, benches, CRLF, and Blaze 2027 `test name {}` also track spans via Crate.lines, while
+    //    `include!` test files conservatively fall back to `Text.place` (`fixed == true`).
+    const Extra = struct {
+        fn read(_: mem.Allocator, file: Str) anyerror!Str {
+            if (mem.eql(u8, file, "test")) return test_lib;
+            if (mem.eql(u8, file, "macro.rs")) return "#[rustc_builtin_macro(test)] macro test($t:item){}\r\n" ++
+                "#[rustc_builtin_macro(bench)] macro bench($t:item){}\r\n" ++
+                "macro_rules! mk { ($n:ident) => { #[test] fn $n() {} }; }\r\n" ++
+                "mk!(gen);\r\n#[bench] fn speed(_: &mut u8) { let _a = 1; }\r\n";
+            if (mem.eql(u8, file, "short.rs")) return "test alpha { let _a = 1; }\ntest beta { let _b = 2; }\n";
+            if (mem.eql(u8, file, "inc.rs")) return "#[test] fn from_inc() {}\n";
+            if (mem.eql(u8, file, "with_inc.rs")) return "#[rustc_builtin_macro(test)] macro test($t:item){}\n" ++
+                "#[rustc_builtin_macro(include)] macro include($p:expr){}\ninclude!(\"inc.rs\");\n";
+            return error.FileNotFound;
+        }
+    };
+    for ([_]struct { file: Str, edition: ids.Edition, want_fixed: bool }{
+        .{ .file = "macro.rs", .edition = .rust2021, .want_fixed = false },
+        .{ .file = "short.rs", .edition = .blaze2027, .want_fixed = false },
+        .{ .file = "with_inc.rs", .edition = .rust2021, .want_fixed = true },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const build = @import("../crate.zig").build;
+        const lib = try build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "test",
+            .file = "test",
+            .read = Extra.read,
+            .edition = .rust2024,
+        });
+        var c = try build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "client",
+            .file = case.file,
+            .read = Extra.read,
+            .edition = case.edition,
+            .libraries = &.{&lib},
+            .harness = true,
+            .again = true,
+            .cfg = .{ .flags = &.{"test"} },
+        });
+        try t.expectEqual(0, c.faults().len);
+        var raw: StringHashMapUnmanaged(void) = .empty;
+        try splice.prepare(t.allocator, &c, &raw);
+        const test_buf = c.column(c.tests[0], .place).buffer;
+        const origin_buf = (try c.whence(
+            test_buf,
+            @backingInt(c.ast(test_buf).as(.item_fn, c.column(c.tests[0], .place).node).name),
+        )).buffer;
+        try t.expectEqual(case.want_fixed, c.texts.getPtr(origin_buf).?.fixed);
+        try t.expectEqual(!case.want_fixed, c.lines.contains(origin_buf));
     }
 }

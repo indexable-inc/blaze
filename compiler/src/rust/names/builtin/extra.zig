@@ -184,10 +184,9 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     if (tr.faults().len != 0 or parsed.end != after - 1 or parsed.node == .none or tr.tag(parsed.node) != .ty_path) {
         return error.InvalidSharedTarget;
     }
-    const path = tr.as(.path, tr.as(.ty_path, parsed.node).path);
-    if (path.segments.len == 0) return error.InvalidSharedTarget;
-    const segment = tr.list(path.segments)[path.segments.len - 1];
-    const args = tr.as(.segment, segment).args;
+    const path = tr.as(.ty_path, parsed.node).path;
+    if (tr.as(.path, path).segments.len == 0) return error.InvalidSharedTarget;
+    const args = tr.lastArgs(path);
     if (args == .none or tr.tag(args) != .angle_args) return error.SharedTargetRequiresGenerics;
     var taken: std.StringHashMapUnmanaged(void) = .empty;
     defer taken.deinit(c.work);

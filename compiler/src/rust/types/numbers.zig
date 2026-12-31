@@ -63,6 +63,18 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
     };
 }
 
+const Constant = @FieldType(ty.Kind, "ct_int");
+
+fn bitsOf(n: Constant) u128 {
+    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
+}
+
+/// The number that a constant is. What is no integer has its bits.
+pub fn value(ts: ty.Types, n: Constant) i130 {
+    const bits = bitsOf(n);
+    return (integer(ts, n.ty) orelse return bits).wrapped(bits, false);
+}
+
 /// The numbers of so many bits.
 pub fn span(bits: u8, signed: bool) Span {
     const n = @as(i130, 1) << @intCast(bits);

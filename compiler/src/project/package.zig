@@ -39,8 +39,10 @@ pub const Options = struct {
     goal: enum { main, targets, items },
     /// Limit an item query before opening any unrelated crate.
     member: ?S = null,
-    /// Limit a target build or test run to the named target before loading sibling targets.
-    bin: ?S = null,
+    /// Limit a target build or test run to the named targets before loading sibling targets.
+    bins: []const S = &.{},
+    /// Set to the first name in `bins` that matched no target when `Ready.of` returns `error.MissingTarget`.
+    missing_bin: ?*?S = null,
     graph: graph.Options = .own,
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
@@ -79,8 +81,14 @@ pub const Ready = struct {
             try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)})
         else
             try graph.plan(a, cache, o.dir, o.graph);
-        if (units.len == 0) return if (o.goal == .targets and o.bin != null) error.MissingTarget else error.NoTargets;
-        assert(o.bin == null or o.goal == .targets);
+        if (units.len == 0) {
+            if (o.goal == .targets and o.bins.len != 0) {
+                if (o.missing_bin) |slot| slot.* = o.bins[0];
+                return error.MissingTarget;
+            }
+            return error.NoTargets;
+        }
+        assert(o.bins.len == 0 or o.goal == .targets);
         const requested = switch (o.goal) {
             .main => if (o.file != null)
                 try session.mainUnits(a, units, o.dir)
@@ -90,11 +98,11 @@ pub const Ready = struct {
                 try session.mainUnits(a, units, o.dir)
             else
                 try itemRoots(a, units, try graph.chosenDirs(a, cache, o.dir), o.member),
-            .targets => try targetRoots(a, units, o.graph.testing, o.bin),
+            .targets => try targetRoots(a, units, o.graph.testing, o.bins, o.missing_bin),
         };
         var plan = try session.Plan.init(a, units, requested);
         // Ready.half also needs roots on the host for the macros that selected targets use.
-        const main = if (o.goal == .targets and (o.graph.testing or o.bin != null)) blk: {
+        const main = if (o.goal == .targets and (o.graph.testing or o.bins.len != 0)) blk: {
             var needed: ArrayList(usize) = .empty;
             for (plan.needed, 0..) |yes, i| if (yes) try needed.append(a, i);
             break :blk needed.items;
@@ -268,17 +276,32 @@ pub fn startsBin(units: []const Unit, selected: []const usize, unit: Unit) bool 
 
 /// A library harness defines the library's items itself. Only a dependency edge
 /// should bring in its ordinary copy. Integration tests also start binaries.
-fn targetRoots(a: A, units: []const Unit, testing: bool, bin: ?S) ![]const usize {
+fn targetRoots(a: A, units: []const Unit, testing: bool, bins: []const S, missing_bin: ?*?S) ![]const usize {
     assert(units.len != 0);
     const roots = try a.alloc(usize, units.len);
-    if (bin) |name| {
+    if (bins.len != 0) {
+        const hit = try a.alloc(bool, bins.len);
+        @memset(hit, false);
         var n: usize = 0;
         for (units, 0..) |u, i| {
             if (u.harness != testing) continue;
             if (!testing and u.target.kind != .bin) continue;
-            if (!mem.eql(u8, u.target.name, name)) continue;
+            var wanted = false;
+            for (bins, 0..) |name, bi| {
+                if (mem.eql(u8, u.target.name, name)) {
+                    hit[bi] = true;
+                    wanted = true;
+                }
+            }
+            if (!wanted) continue;
             roots[n] = i;
             n += 1;
+        }
+        for (hit, bins) |found, name| {
+            if (!found) {
+                if (missing_bin) |slot| slot.* = name;
+                return error.MissingTarget;
+            }
         }
         const matched = n;
         for (units, 0..) |u, i| {
@@ -287,7 +310,7 @@ fn targetRoots(a: A, units: []const Unit, testing: bool, bin: ?S) ![]const usize
                 n += 1;
             }
         }
-        if (n == 0) return error.MissingTarget;
+        assert(n != 0);
         assert(n <= units.len);
         return roots[0..n];
     }
@@ -374,6 +397,7 @@ test "rust.check bin target filter selects only the named target and its depende
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/bin/broken.rs", .data = "fn main() {}" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/bin/good.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/bin/extra.rs", .data = "fn main() {}" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "tests/integ.rs", .data = "" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/src/lib.rs", .data = "" });
     try tmp.dir.writeFile(t.io, .{
@@ -385,7 +409,14 @@ test "rust.check bin target filter selects only the named target and its depende
         .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nderive={path='derive'}\n",
     });
     var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
-    var o: Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets, .bin = "good" };
+    var missing: ?S = null;
+    var o: Options = .{
+        .dir = dir,
+        .backing = t.allocator,
+        .goal = .targets,
+        .bins = &.{"good"},
+        .missing_bin = &missing,
+    };
     o.graph.host = "x86_64-unknown-linux-gnu";
     o.graph.target = "aarch64-apple-darwin";
 
@@ -400,13 +431,32 @@ test "rust.check bin target filter selects only the named target and its depende
     try t.expectEqual(1, host.roots.len);
     try t.expect(host.plan.units[host.roots[0]].target.kind == .proc_macro);
 
-    // Unknown target returns MissingTarget before any compilation.
-    o.bin = "missing";
-    try t.expectError(error.MissingTarget, Ready.of(a, &cache, null, o));
+    // Multiple `--bin` names select only those binaries + dependencies, in canonical order regardless of input order.
+    o.bins = &.{ "good", "extra" };
+    const two = try Ready.of(a, &cache, null, o);
+    for (two.plan.units, two.plan.needed) |u, needed| {
+        const expected = (u.target.kind == .bin and
+            (mem.eql(u8, u.target.name, "good") or mem.eql(u8, u.target.name, "extra"))) or
+            u.target.kind == .lib or u.target.kind == .proc_macro;
+        try t.expectEqual(expected, needed);
+    }
+    o.bins = &.{ "extra", "good", "extra" };
+    const two_rev = try Ready.of(a, &cache, null, o);
+    try t.expectEqualSlices(usize, two.roots, two_rev.roots);
+    try t.expectEqual(two.inputs, two_rev.inputs);
 
-    // Test mode on a binary harness skips sibling binaries and integration tests.
+    // Unknown target returns MissingTarget before any compilation, including when mixed with a valid target.
+    o.bins = &.{"missing"};
+    try t.expectError(error.MissingTarget, Ready.of(a, &cache, null, o));
+    try t.expectEqualStrings("missing", missing.?);
+    missing = null;
+    o.bins = &.{ "good", "typo" };
+    try t.expectError(error.MissingTarget, Ready.of(a, &cache, null, o));
+    try t.expectEqualStrings("typo", missing.?);
+
+    // Test mode on binary harnesses skips sibling binaries and integration tests.
     o.graph.testing = true;
-    o.bin = "good";
+    o.bins = &.{"good"};
     const bin_test = try Ready.of(a, &cache, null, o);
     for (bin_test.plan.units, bin_test.plan.needed) |u, needed| {
         const expected = (u.harness and u.target.kind == .bin and mem.eql(u8, u.target.name, "good")) or
@@ -414,8 +464,19 @@ test "rust.check bin target filter selects only the named target and its depende
         try t.expectEqual(expected, needed);
     }
 
+    // Test mode on multiple targets including an integration test keeps selected harnesses and package binaries for
+    // CARGO_BIN_EXE_*.
+    o.bins = &.{ "good", "integ" };
+    const mixed_test = try Ready.of(a, &cache, null, o);
+    for (mixed_test.plan.units, mixed_test.plan.needed) |u, needed| {
+        const expected = (u.harness and u.target.kind == .bin and mem.eql(u8, u.target.name, "good")) or
+            (u.harness and u.target.kind == .@"test" and mem.eql(u8, u.target.name, "integ")) or
+            (!u.harness and (u.target.kind == .bin or u.target.kind == .lib or u.target.kind == .proc_macro));
+        try t.expectEqual(expected, needed);
+    }
+
     // Test mode on an integration test also keeps non-harness binaries of its package for CARGO_BIN_EXE_*.
-    o.bin = "integ";
+    o.bins = &.{"integ"};
     const integ_test = try Ready.of(a, &cache, null, o);
     for (integ_test.plan.units, integ_test.plan.needed) |u, needed| {
         const expected = (u.harness and u.target.kind == .@"test" and mem.eql(u8, u.target.name, "integ")) or
@@ -444,7 +505,7 @@ test "rust.check bin target filter selects only the named target and its depende
         .dir = ws_dir,
         .backing = t.allocator,
         .goal = .targets,
-        .bin = "integ",
+        .bins = &.{"integ"},
     };
     ws_o.graph.testing = true;
     const ws_ready = try Ready.of(a, &cache, null, ws_o);
@@ -462,10 +523,18 @@ test "rust.check bin target filter selects only the named target and its depende
     });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "empty/src/bin/gated.rs", .data = "fn main() {}" });
     const empty_dir = try tmp.dir.realPathFileAlloc(t.io, "empty", a);
+    missing = null;
     try t.expectError(
         error.MissingTarget,
-        Ready.of(a, &cache, null, .{ .dir = empty_dir, .backing = t.allocator, .goal = .targets, .bin = "gated" }),
+        Ready.of(a, &cache, null, .{
+            .dir = empty_dir,
+            .backing = t.allocator,
+            .goal = .targets,
+            .bins = &.{"gated"},
+            .missing_bin = &missing,
+        }),
     );
+    try t.expectEqualStrings("gated", missing.?);
 }
 
 /// A binary can have its own definitions even in a package with a library.
