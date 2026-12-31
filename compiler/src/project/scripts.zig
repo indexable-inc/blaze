@@ -60,7 +60,8 @@ fn beside(a: A, io: Io, home: S) !?host.images.Parts {
 
 /// `parts`, or null when one of the files is not there. Zig can be fetched.
 fn whole(io: Io, parts: host.images.Parts) !?host.images.Parts {
-    for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
+    if (!try host.images.executable(io, parts.worker)) return null;
+    for ([_]S{ parts.library, parts.shim, parts.parents }) |file| {
         if (!try files.hasFile(io, file)) return null;
     }
     return parts;
@@ -232,7 +233,7 @@ pub const Command = struct {
     /// Whether a store lacks its toolchain metadata or worker binary, so replay itself cannot succeed.
     fn brokenStore(a: A, store: host.images.Store) !bool {
         if (try host.images.Parts.installed(a, store) == null) return true;
-        return !try files.hasFile(store.io, try store.tool(a, "worker"));
+        return !try host.images.executable(store.io, try store.tool(a, "worker"));
     }
 
     /// A platform without a Zig pin can replay outputs but cannot replace the tools. With a pin, only a broken
@@ -364,10 +365,21 @@ pub const Command = struct {
         return self.outputsWith(a, plan, provision);
     }
 
-    fn needsWorkspace(store: host.images.Store, base: S, plan: *const session.Plan, called: []const bool) bool {
-        for (plan.units, plan.needed, called) |unit, needed, macro| {
-            if (!needed or (unit.build_script == null and !macro)) continue;
-            if (!isPublished(store, base, unit)) return true;
+    fn needsWorkspace(
+        store: host.images.Store,
+        base: S,
+        units: []const Unit,
+        required: []const bool,
+        called: []const bool,
+    ) bool {
+        for (units, required, called) |unit, needed, macro| {
+            if (!needed) continue;
+            if ((unit.target.kind == .build or macro) and !isPublished(store, base, unit)) return true;
+            // A script can call a macro that no target names.
+            for (unit.dependencies) |dep| {
+                const other = units[dep.unit];
+                if (other.target.kind == .proc_macro and !isPublished(store, base, other)) return true;
+            }
         }
         return false;
     }
@@ -422,7 +434,8 @@ pub const Command = struct {
         self.published.cache.script_inputs = self.script_inputs;
         const base = try session.pinned(a);
         const called = try calledMacros(a, plan.units, plan.needed);
-        const mine = needsWorkspace(self.published.store, base, plan, called);
+        const required = try host.Cache.required(a, plan.units, plan.needed);
+        const mine = needsWorkspace(self.published.store, base, plan.units, required, called);
         if (self.own) |*own| {
             own.store.known = known;
             if (mine and try stale(a, own.store, self.wanted, inputs.zig != null)) {
@@ -443,7 +456,7 @@ pub const Command = struct {
             if (reruns) |r| r.scopes = rerun_scopes;
             self.published.cache.reruns = reruns;
             defer self.published.cache.reruns = null;
-            break :collect try self.published.cache.collect(a, plan.units, plan.needed, Supply{
+            break :collect try self.published.cache.collectRequired(a, plan.units, required, Supply{
                 .a = a,
                 .store = self.published.store,
                 .own = self.own,
@@ -871,7 +884,8 @@ pub const Live = struct {
         l.why = try a.alloc(S, units.len);
         @memset(l.why, "");
         defer l.release();
-        const found = try l.cache.collect(a, units, targets, l);
+        const required = try host.Cache.required(a, units, targets);
+        const found = try l.cache.collectRequired(a, units, required, l);
         l.release();
         for (l.ran.keys(), l.ran.values()) |id, *r| {
             if (r.unit) |i| {
@@ -893,7 +907,7 @@ pub const Live = struct {
         for (found.macros, programs, 0..) |key, wanted, i| {
             if (wanted and key != null) try l.macros(units, i, found.macros, found.outputs);
         }
-        for (try host.Cache.required(a, units, targets), units, found.outputs, l.why) |need, unit, output, *why| {
+        for (required, units, found.outputs, l.why) |need, unit, output, *why| {
             if (need and unit.target.kind == .build and output == null and why.len == 0) {
                 why.* = "a script or a macro crate that it needs was refused";
             }
@@ -1039,7 +1053,11 @@ fn sampleParts(a: A, dir: Io.Dir) ![2]host.images.Parts {
         .{ "lib", host.bridge.text ++ "1" },
         .{ "zig/zig", "z1" },
     }) |file| try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
-    if (@import("builtin").os.tag != .windows) try dir.setFilePermissions(io, "zig/zig", .fromMode(0o755), .{});
+    if (@import("builtin").os.tag != .windows) {
+        for ([_]S{ "zig/zig", "worker1", "worker2" }) |file| {
+            try dir.setFilePermissions(io, file, .fromMode(0o755), .{});
+        }
+    }
     const base = try dir.realPathFileAlloc(io, ".", a);
     var parts: [2]host.images.Parts = undefined;
     for (&parts, [_]S{ "worker1", "worker2" }) |*p, worker| p.* = .{
@@ -1271,75 +1289,37 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     lib_unit.host = false;
 
     var units = [_]Unit{ script_unit, lib_unit };
-    var needed = [_]bool{ false, true };
-    var built = [_]?*const @import("../rust/names/crate.zig").Crate{ null, null };
-    var ns = [_]u64{ 0, 0 };
-    var instructions = [_]u64{ 0, 0 };
-    var plan: session.Plan = .{
-        .units = &units,
-        .needed = &needed,
-        .built = &built,
-        .ns = &ns,
-        .instructions = &instructions,
-    };
+    var plan = try session.Plan.init(a, &units, &.{1});
     const called = try calledMacros(a, plan.units, plan.needed);
     const library_root = try session.pinned(a);
-    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &plan, called));
+    const required = try host.Cache.required(a, plan.units, plan.needed);
+    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &units, required, called));
     units[1].package.dir = base;
-    try t.expect(Command.needsWorkspace(reopened_ordinary, library_root, &plan, called));
     units[1].build_script = null;
-    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &plan, called));
+    const plain = try host.Cache.required(a, plan.units, plan.needed);
+    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &units, plain, called));
     units[1] = lib_unit;
 
-    // Seed a valid compiled script image and cached transcript for `units[0]` under `reopened_ordinary`.
+    try tmp.dir.createDirPath(t.io, "local");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "local/build.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "local/lib.rs", .data = "" });
+    var nested = [_]Unit{ script_unit, lib_unit, script_unit, lib_unit };
+    for (nested[0..2]) |*unit| {
+        unit.package.dir = try at(a, base, "local");
+        unit.package.name = "local";
+        unit.root = try at(a, unit.package.dir, unit.target.path);
+        unit.host = true;
+    }
+    nested[1].crate_name = "local";
+    nested[2].dependencies = &.{.{ .extern_name = "local", .unit = 1 }};
+    nested[3].build_script = 2;
+    try checkBuildDependency(a, &making, reopened_ordinary, new_parts, &nested);
+
     var planner: host.modules.Planner = .{ .a = a, .io = t.io };
     const script_id = try planner.next(units[0], &.{}, null);
-    const dummy_bin = try at(a, base, "dummy-script-bin");
-    try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = dummy_bin, .data = "script-bin" });
-    const builder: host.images.Builder = .{ .store = reopened_ordinary };
-    try builder.adopt(a, script_id, reopened_ordinary.native.?, dummy_bin);
-    const seeded_image = (try builder.image(a, &units, 0, script_id, &.{ null, null }, .{})).?;
-    const seeded_cache = @import("../rust/host/cache.zig");
-    const generated = try seeded_cache.snapshot(
-        a,
-        t.io,
-        seeded_image.runtime.out_dir,
-        .{ .made = &.{seeded_image.source} },
-        null,
-    );
-    const transcript_key = blk: {
-        var in_h = crypto.hash.Blake3.init(.{});
-        const worker_path = try reopened_ordinary.tool(a, "worker");
-        for ([_]S{ worker_path, seeded_image.library }) |file_path| {
-            seeded_cache.add(&in_h, file_path);
-            seeded_cache.add(&in_h, &try seeded_cache.fileHash(t.io, Io.Dir.cwd(), file_path));
-        }
-        seeded_cache.add(&in_h, "program");
-        const chain = seeded_image.program.?.script.?;
-        for ([_]S{ chain.zig, chain.shims, &chain.digest }) |part| seeded_cache.add(&in_h, part);
-        for (chain.libraries) |lib| {
-            for ([_]S{ lib.name, lib.version, lib.cflags, lib.libs }) |part| seeded_cache.add(&in_h, part);
-        }
-        seeded_cache.add(&in_h, seeded_image.source);
-        seeded_cache.add(&in_h, &try seeded_cache.snapshot(a, t.io, seeded_image.source, .package, null));
-        var zero_reads: [8]u8 = @splat(0);
-        seeded_cache.add(&in_h, &zero_reads);
-        seeded_cache.add(&in_h, seeded_image.runtime.out_dir);
-        const inputs_digest = seeded_cache.finish(&in_h);
-        var key_h = crypto.hash.Blake3.init(.{});
-        seeded_cache.add(&key_h, seeded_cache.version);
-        seeded_cache.add(&key_h, &seeded_image.run);
-        seeded_cache.add(&key_h, &inputs_digest);
-        break :blk seeded_cache.finish(&key_h);
-    };
-    const Transcript = @import("../rust/host/records.zig").Transcript;
+    const transcript_key = try seedScript(a, reopened_ordinary, &units, 0, script_id, &.{ null, null });
     const records_dir = try Io.Dir.cwd().openDir(t.io, try at(a, reopened_ordinary.home, "records"), .{});
     defer records_dir.close(t.io);
-    try (Transcript{ .generated = generated, .stdout = "cargo:rustc-cfg=cached_demo\n", .stderr = "" }).publish(
-        records_dir,
-        t.io,
-        transcript_key,
-    );
 
     var populated = reopened_ordinary;
     populated.roots = 300;
@@ -1404,4 +1384,71 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     command.wanted = null;
     command.published.cache.records.clearRetainingCapacity();
     try t.expectError(error.MissingScriptTools, command.outputsWith(a, &plan, Spy.ensure));
+}
+
+fn seedScript(
+    a: A,
+    store: host.images.Store,
+    units: []const Unit,
+    index: usize,
+    id: [32]u8,
+    outputs: []const ?host.Output,
+) ![32]u8 {
+    const io = store.io;
+    const dummy = try path.join(a, &.{ store.home, "dummy-script-bin" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = dummy, .data = "script-bin" });
+    const builder: host.images.Builder = .{ .store = store };
+    try builder.adopt(a, id, store.native.?, dummy);
+    const image = (try builder.image(a, units, index, id, outputs, .{})).?;
+    var cache = try store.cached(a, true);
+    defer cache.store.?.close(io);
+    return cache.seedTranscript(a, image, "cargo:rustc-cfg=cached_demo\n");
+}
+
+fn checkBuildDependency(
+    a: A,
+    making: *Making,
+    store: host.images.Store,
+    parts: host.images.Parts,
+    units: []const Unit,
+) !void {
+    const t = std.testing;
+    var plan = try session.Plan.init(a, units, &.{3});
+    const required = try host.Cache.required(a, units, plan.needed);
+    const called = try calledMacros(a, units, plan.needed);
+    const mine = Command.needsWorkspace(store, try session.pinned(a), units, required, called);
+    try t.expect(!plan.needed[1]);
+    try t.expect(mine);
+    {
+        var first: Command = .{
+            .published = .{ .store = store, .cache = try store.cached(a, true) },
+            .wanted = parts,
+            .making = making,
+        };
+        defer first.close();
+        try first.use(parts, mine);
+        const own = first.own.?.store;
+        var planner: host.modules.Planner = .{ .a = a, .io = t.io };
+        const local_id = try planner.next(units[0], &.{}, null);
+        _ = try seedScript(a, own, units, 0, local_id, &.{ null, null, null, null });
+        var local = try session.Plan.init(a, units, &.{1});
+        first.wanted = null;
+        try first.outputs(a, &local);
+        const lib_id = try planner.next(units[1], &.{local_id}, local.scripts[0].?.digest);
+        const outer_id = try planner.next(units[2], &.{ local_id, lib_id }, null);
+        _ = try seedScript(a, store, units, 2, outer_id, &.{ local.scripts[0], null, null, null });
+        try making.commit(own);
+    }
+    const reopened = (try host.images.Store.open(a, t.io, try making.directory())).?;
+    var second: Command = .{
+        .published = .{ .store = store, .cache = try store.cached(a, true) },
+        .own = try Place.open(a, reopened),
+        .wanted = null,
+        .making = making,
+    };
+    defer second.close();
+    try second.outputs(a, &plan);
+    for ([_]usize{ 0, 2 }) |index| {
+        try t.expectEqualStrings("cargo:rustc-cfg=cached_demo\n", plan.scripts[index].?.stdout);
+    }
 }

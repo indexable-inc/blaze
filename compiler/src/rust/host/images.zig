@@ -202,6 +202,22 @@ fn exists(io: Io, path: S) !bool {
     return true;
 }
 
+pub fn executable(io: Io, path: S) !bool {
+    const cwd = Dir.cwd();
+    const info = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.PermissionDenied, error.AccessDenied, error.SymLinkLoop => return false,
+        else => return err,
+    };
+    if (info.kind != .file) return false;
+    if (@import("builtin").os.tag != .windows) {
+        cwd.access(io, path, .{ .read = true, .execute = true }) catch |err| switch (err) {
+            error.FileNotFound, error.PermissionDenied, error.AccessDenied, error.SymLinkLoop => return false,
+            else => return err,
+        };
+    }
+    return true;
+}
+
 /// The file of a program that the compiler with this digest made. The digest is in the names of its output directories
 /// too, so two compilers never share an answer.
 fn fileBy(a: A, by: Digest) !S {
@@ -297,7 +313,7 @@ pub const Store = struct {
             .library = try join(a, &.{ store.home, library }),
             .worker = try join(a, &.{ store.home, worker }),
         };
-        if (try exists(io, files.library) and try exists(io, files.worker)) store.macro_files = files;
+        if (try exists(io, files.library) and try executable(io, files.worker)) store.macro_files = files;
         return store;
     }
 
@@ -344,7 +360,6 @@ pub const Store = struct {
             .worker = try join(a, &.{ bin, shipped_worker }),
         };
         if (!try exists(self.io, from.library)) return error.MissingMacroLibrary;
-        if (!try exists(self.io, from.worker)) return error.MissingMacroWorker;
         try self.bring(a, from);
     }
 
@@ -354,6 +369,7 @@ pub const Store = struct {
     }
 
     fn bringWith(self: *Store, a: A, from: MacroFiles, exchange: Exchange) !void {
+        if (!try executable(self.io, from.worker)) return error.MissingMacroWorker;
         // One that an earlier build left there could answer with a tag that this compiler does not know, or read
         // something else.
         const files: MacroFiles = .{
@@ -378,7 +394,7 @@ pub const Store = struct {
         crypto.hash.Blake3.hash(bytes, &digest, .{});
         const name = try mem.concat(a, u8, &.{ prefix, (try hex(a, digest))[0..16] });
         const to = try join(a, &.{ self.home, name });
-        if (!try exists(self.io, to)) _ = try Dir.cwd().updateFile(self.io, file, Dir.cwd(), to, .{});
+        _ = try Dir.cwd().updateFile(self.io, file, Dir.cwd(), to, .{});
         return to;
     }
 
@@ -825,6 +841,8 @@ pub const Parts = struct {
             else => return err,
         };
         if (!mem.eql(u8, zig, other.zig)) return false;
+        if (!try executable(store.io, other.worker) or !try executable(store.io, try store.tool(a, worker_name)))
+            return false;
         for ([_][2]S{
             .{ self.worker, other.worker },
             .{ self.library, other.library },
@@ -1195,6 +1213,7 @@ test "rust.host a new macro library keeps the tools and the output directories o
         .{ "zig/zig", "z" },                .{ "moved/zig", "z" },
     }) |file|
         try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    if (@import("builtin").os.tag != .windows) try tmp.dir.setFilePermissions(t.io, "worker", .fromMode(0o755), .{});
     const home = try join(a, &.{ base, "home" });
     const Made = struct {
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
@@ -1268,6 +1287,9 @@ test "rust.host a store that an older blaze filled keeps its outputs and gets a 
         .{ "worker", protocol }, .{ "worker2", now.worker }, .{ "library", bridge.text }, .{ "shim", "s" },
         .{ "parents", "p" },     .{ "zig/zig", "z" },        .{ "made", "program" },
     }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    if (@import("builtin").os.tag != .windows) {
+        for ([_]S{ "worker", "worker2" }) |file| try tmp.dir.setFilePermissions(t.io, file, .fromMode(0o755), .{});
+    }
     const home = try join(a, &.{ base, "home" });
     const parts: Parts = .{
         .worker = try join(a, &.{ base, "worker" }),
@@ -1302,6 +1324,14 @@ test "rust.host a store that an older blaze filled keeps its outputs and gets a 
     const usable = (try Parts.installed(a, store)).?;
     try t.expectEqualStrings(macros_of.worker, usable.worker);
     try t.expect(!try usable.same(a, store));
+    if (@import("builtin").os.tag != .windows) {
+        try Dir.cwd().setFilePermissions(t.io, macros_of.worker, .fromMode(0o644), .{});
+        var partial = (try Store.openWith(a, t.io, home, now)).?;
+        try t.expectError(error.MissingMacroFiles, partial.macroFiles());
+        try partial.bringWith(a, from, now);
+        const repaired = (try Store.openWith(a, t.io, home, now)).?;
+        try Dir.cwd().access(t.io, (try repaired.macroFiles()).worker, .{ .execute = true });
+    }
     for ([_]S{ macros_of.worker, macros_of.library }) |missing| {
         try Dir.cwd().deleteFile(t.io, missing);
         var partial = (try Store.openWith(a, t.io, home, now)).?;
@@ -1339,6 +1369,7 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
         .{ "zig/zig", "z1" },
         .{ "zig2/zig", "z1" },
     }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    if (@import("builtin").os.tag != .windows) try tmp.dir.setFilePermissions(t.io, "worker", .fromMode(0o755), .{});
     const at = struct {
         fn f(b: A, root: S, name: S) !S {
             return join(b, &.{ root, name });
