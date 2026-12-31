@@ -713,6 +713,191 @@ test "rust.mono parallel optimizer cache tracks callee profile count changes wit
     }
 }
 
+test "rust.mono PGO inliner cache invalidates cleanly when profile counts flip and matches uncached" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = ssa.digest;
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const Case = struct {
+        caller: u64,
+        a_cnt: u64,
+        b_cnt: u64,
+        a_cold: bool,
+        b_cold: bool,
+        expect_hit: bool,
+        expect_a_inlined: bool,
+        expect_b_inlined: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .caller = 5000,
+            .a_cnt = 5000,
+            .b_cnt = 0,
+            .a_cold = false,
+            .b_cold = true,
+            .expect_hit = false,
+            .expect_a_inlined = true,
+            .expect_b_inlined = false,
+        },
+        .{
+            .caller = 5000,
+            .a_cnt = 5000,
+            .b_cnt = 0,
+            .a_cold = false,
+            .b_cold = true,
+            .expect_hit = true,
+            .expect_a_inlined = true,
+            .expect_b_inlined = false,
+        },
+        .{
+            .caller = 5000,
+            .a_cnt = 0,
+            .b_cnt = 5000,
+            .a_cold = true,
+            .b_cold = false,
+            .expect_hit = false,
+            .expect_a_inlined = false,
+            .expect_b_inlined = true,
+        },
+        .{
+            .caller = 5000,
+            .a_cnt = 0,
+            .b_cnt = 5000,
+            .a_cold = true,
+            .b_cold = false,
+            .expect_hit = true,
+            .expect_a_inlined = false,
+            .expect_b_inlined = true,
+        },
+        .{
+            .caller = 0,
+            .a_cnt = 0,
+            .b_cnt = 0,
+            .a_cold = false,
+            .b_cold = false,
+            .expect_hit = false,
+            .expect_a_inlined = false,
+            .expect_b_inlined = false,
+        },
+    };
+    for ([_]bool{ false, true }) |with_xround| {
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .use_cross_round = with_xround,
+            .options = .{
+                .name = if (with_xround) "pgo_inliner_xround" else "pgo_inliner_cache",
+                .goal = .speed,
+            },
+        };
+        defer session.deinit();
+        for (cases) |tc| {
+            var m: ssa.Module = .{};
+            // Two ~204-inst .auto leaves (> default leaf limit 155): inline only when profiled hot.
+            for (0..2) |k| {
+                var leaf = try ssa.SsaBuilder.init(a, if (k == 0) "leaf_a" else "leaf_b", &.{.u64}, .u64);
+                defer leaf.deinit();
+                leaf.switchToBlock(try leaf.createBlock());
+                var x = try leaf.param(0);
+                const mul_k = try leaf.constU64(if (k == 0) 3 else 5);
+                for (0..100) |_| {
+                    x = try leaf.mul(x, mul_k);
+                    x = try leaf.bitXor(x, mul_k);
+                }
+                try leaf.ret(x);
+                var f = try leaf.finish();
+                f.profile_count = if (k == 0) tc.a_cnt else tc.b_cnt;
+                if (if (k == 0) tc.a_cold else tc.b_cold) {
+                    f.attrs.cold = true;
+                    f.profile_cold = true;
+                }
+                _ = try m.addFunction(a, f);
+            }
+            // Hot loop caller calling both leaf_a and leaf_b inside its loop body.
+            var cb = try ssa.SsaBuilder.init(a, "hot_driver", &.{.u64}, .u64);
+            defer cb.deinit();
+            const entry = try cb.createBlock();
+            const head = try cb.createBlock();
+            const body = try cb.createBlock();
+            const exit = try cb.createBlock();
+            cb.switchToBlock(entry);
+            const x0 = try cb.param(0);
+            try cb.jump(head);
+            cb.switchToBlock(head);
+            try cb.branch(x0, body, exit);
+            cb.switchToBlock(body);
+            const r0 = try cb.call(0, .u64, &.{x0});
+            const r1 = try cb.call(1, .u64, &.{r0});
+            try cb.branch(r1, head, exit);
+            cb.switchToBlock(exit);
+            try cb.ret(x0);
+            var caller = try cb.finish();
+            caller.profile_count = tc.caller;
+            const caller_id = try m.addFunction(a, caller);
+
+            // Second cold caller so uses == 2 (no sole-use bonus).
+            var pin = try ssa.SsaBuilder.init(a, "pin_driver", &.{.u64}, .u64);
+            defer pin.deinit();
+            pin.switchToBlock(try pin.createBlock());
+            const px = try pin.param(0);
+            try pin.ret(try pin.call(1, .u64, &.{try pin.call(0, .u64, &.{px})}));
+            var pin_fn = try pin.finish();
+            pin_fn.attrs.cold = true;
+            const pin_id = try m.addFunction(a, pin_fn);
+
+            // In cross-round mode, add 18 untouched sibling entries so flipping the 4 PGO
+            // functions stays under the 25% dirty threshold and exercises partial `.xround` replay.
+            var entry_list: std.ArrayListUnmanaged(u32) = .empty;
+            try entry_list.appendSlice(a, &.{ @intCast(caller_id), @intCast(pin_id) });
+            if (with_xround) {
+                for (0..18) |k| {
+                    var sib = try ssa.SsaBuilder.init(a, "sib", &.{.u64}, .u64);
+                    defer sib.deinit();
+                    sib.switchToBlock(try sib.createBlock());
+                    try sib.ret(try sib.add(try sib.param(0), try sib.constU64(k + 17)));
+                    const sib_id = try m.addFunction(a, try sib.finish());
+                    try entry_list.append(a, @intCast(sib_id));
+                }
+                m.entries = entry_list.items;
+            }
+
+            session.hits = 0;
+            session.cross_round_hits = 0;
+            const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+            const expected = try optimized(a, t.allocator, &m, .speed);
+            try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
+            for (expected.functions.items, actual.functions.items) |*x, *y| {
+                try t.expectEqual(digest.of(x), digest.of(y));
+            }
+            if (!with_xround) {
+                if (tc.expect_hit) {
+                    try t.expect(session.hits > 0);
+                } else {
+                    try t.expectEqual(@as(usize, 0), session.hits);
+                }
+            } else if (tc.expect_hit) {
+                try t.expect(session.cross_round_hits > 0);
+            }
+            const got_caller = &actual.functions.items[caller_id];
+            var calls_a: usize = 0;
+            var calls_b: usize = 0;
+            for (got_caller.insts.items(.op), got_caller.insts.items(.aux)) |op, target| {
+                if (op != .call) continue;
+                if (target == 0) calls_a += 1;
+                if (target == 1) calls_b += 1;
+            }
+            try t.expectEqual(@as(usize, if (tc.expect_a_inlined) 0 else 1), calls_a);
+            try t.expectEqual(@as(usize, if (tc.expect_b_inlined) 0 else 1), calls_b);
+        }
+    }
+}
+
 test "rust.mono optimized cache survives ID shifts, caches final round, and invalidates on semantic edits" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
