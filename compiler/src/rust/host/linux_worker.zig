@@ -747,16 +747,23 @@ pub fn run(a: A, job: Job) !Status {
     return result;
 }
 
+/// Available memory required before starting a guest, given total host memory and the guest's limit.
+/// Keeps `memory + 4 GiB` headroom on >=32 GiB hosts while capping at `total / 4` so small hosts do not self-deadlock.
+pub fn requiredRoom(total: u64, memory: u64) u64 {
+    // What the person's own programs keep, at most.
+    const spare: u64 = 4 << 30;
+    const wanted = math.add(u64, memory, @min(spare, total / 8)) catch math.maxInt(u64);
+    return @min(wanted, total / 4);
+}
+
 /// What is ready for a new run, as the system estimates it. Every guest that runs counts, whoever started it.
 fn room(memory: u64) !void {
-    // What the person's own programs keep, at most.
-    const spare = 4 << 30;
     for (0..600) |_| {
         var text: [4096]u8 = undefined;
         const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
         const all = number(said, "MemTotal:") orelse return error.HostMemoryUnknown;
         const free = number(said, "MemAvailable:") orelse return error.HostMemoryUnknown;
-        if (free >= memory + @min(spare, all / 4)) return;
+        if (free >= requiredRoom(all, memory)) return;
         const pause = linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
     }
@@ -839,7 +846,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
     }
 }
 
-fn now() u64 {
+pub fn now() u64 {
     var t: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
@@ -1733,4 +1740,28 @@ test "rust.host linux worker grants non-executable +home and injects HOME and XD
         },
     };
     for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
+}
+
+test "rust.host linux worker requiredRoom preserves large-host headroom and scales on small hosts" {
+    const t = testing;
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+    const macro_mem: u64 = 512 * mib;
+    const tool_mem: u64 = 4 * gib;
+
+    // Large hosts (>=32 GiB): unchanged `memory + 4 GiB` headroom.
+    try t.expectEqual(macro_mem + 4 * gib, requiredRoom(64 * gib, macro_mem));
+    try t.expectEqual(tool_mem + 4 * gib, requiredRoom(64 * gib, tool_mem));
+    try t.expectEqual(macro_mem + 4 * gib, requiredRoom(32 * gib, macro_mem));
+    try t.expectEqual(tool_mem + 4 * gib, requiredRoom(32 * gib, tool_mem));
+
+    // Mid/small hosts (<=16 GiB): scaled headroom capped at total / 4.
+    try t.expectEqual(macro_mem + 2 * gib, requiredRoom(16 * gib, macro_mem));
+    try t.expectEqual(4 * gib, requiredRoom(16 * gib, tool_mem));
+    try t.expectEqual(macro_mem + 1 * gib, requiredRoom(8 * gib, macro_mem));
+    try t.expectEqual(2 * gib, requiredRoom(8 * gib, tool_mem));
+    try t.expectEqual(macro_mem + (7_094_124 * 1024) / 8, requiredRoom(7_094_124 * 1024, macro_mem));
+    try t.expectEqual((7_094_124 * 1024) / 4, requiredRoom(7_094_124 * 1024, tool_mem));
+    try t.expectEqual(1 * gib, requiredRoom(4 * gib, macro_mem));
+    try t.expectEqual(1 * gib, requiredRoom(4 * gib, tool_mem));
 }

@@ -184,10 +184,9 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     if (tr.faults().len != 0 or parsed.end != after - 1 or parsed.node == .none or tr.tag(parsed.node) != .ty_path) {
         return error.InvalidSharedTarget;
     }
-    const path = tr.as(.path, tr.as(.ty_path, parsed.node).path);
-    if (path.segments.len == 0) return error.InvalidSharedTarget;
-    const segment = tr.list(path.segments)[path.segments.len - 1];
-    const args = tr.as(.segment, segment).args;
+    const path = tr.as(.ty_path, parsed.node).path;
+    if (tr.as(.path, path).segments.len == 0) return error.InvalidSharedTarget;
+    const args = tr.lastArgs(path);
     if (args == .none or tr.tag(args) != .angle_args) return error.SharedTargetRequiresGenerics;
     var taken: std.StringHashMapUnmanaged(void) = .empty;
     defer taken.deinit(c.work);
@@ -260,7 +259,10 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
     if (kind == .From) {
         const method = lang(c, h, "from") orelse return error.MissingConversionMethod;
         if (c.column(method, .parent) != trait) return error.InvalidConversionMethod;
-        try out.print(a, "#[inline] fn {s}(__value:", .{c.text(c.column(method, .name))});
+        try out.print(a, "#[inline]{s} fn {s}(__value:", .{
+            @import("derive.zig").may_all,
+            c.text(c.column(method, .name)),
+        });
         const first = out.items.len;
         try input.emit(a, v, &out);
         copies[count] = .{ .start = first, .end = out.items.len };

@@ -215,8 +215,10 @@ fn Planter(comptime decode: type) type {
             var pos: u32 = 0;
             var last: ?struct { u32, Step } = null;
             var saves: std.AutoArrayHashMapUnmanaged(u8, void) = .empty;
+            var touched_spills: std.AutoHashMapUnmanaged(i64, void) = .empty;
             while (pos < in.end) {
                 const s = isa.decode(pos).?;
+                if (s.base == check.SP) try touched_spills.put(a, s.disp, {});
                 const frame = framed(in, s);
                 const kind: ?Plant = switch (s.kind) {
                     .move => .drop_move,
@@ -280,7 +282,10 @@ fn Planter(comptime decode: type) type {
                 try self.plant(.forget_clobber, bad, .{ .isa = isa, .rename = .{ @intCast(r), clobbered } });
             }
             var spills: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
-            for (in.locs) |loc| if (loc.tag == .spill) try spills.put(a, loc.val, {});
+            // Only alias spill slots actually accessed in machine code (folded compares/addresses emit no SP ops).
+            for (in.locs) |loc| {
+                if (loc.tag == .spill and touched_spills.contains(loc.val)) try spills.put(a, loc.val, {});
+            }
             if (spills.count() != 0) {
                 for (spills.keys()[1..], spills.keys()[0 .. spills.count() - 1]) |x, y| {
                     const locs = try a.dupe(@TypeOf(in.locs[0]), in.locs);
@@ -510,7 +515,7 @@ const Flipper = struct {
                 self.tried += 1;
                 var fault: proof.Fault = .{};
                 if (proof.run(self.a, bad, &fault)) |_| {
-                    if (@import("aarch64/tests/peephole.zig").harmless(word, @intCast(bit))) continue;
+                    if (@import("aarch64/tests/peephole_check.zig").harmless(word, @intCast(bit))) continue;
                     words[k] = word;
                     if (aliasFlip(words, k, @intCast(bit))) continue;
                     self.passed += 1;
@@ -978,6 +983,141 @@ test "an indexed stack load from an adjacent field is refused" {
     try testing.expect(probe.seen);
 }
 
+test "add and sub on rematerialized interior stack address pass exact offset and reject wrong offset or reversed sub" {
+    const x_decode = @import("x86_64/regalloc_decode.zig");
+    const regalloc = @import("regalloc.zig");
+    const Probe = struct {
+        witness: x_decode.Witness = .{ .see = see },
+        a: Allocator,
+        seen: bool = false,
+
+        fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            self.verify(in, isa) catch |err| debug.panic("checking remat interior addr: {t}", .{err});
+        }
+
+        fn verify(self: *@This(), in: check.Input, isa: x_decode.Decoder) !void {
+            const ops = in.f.insts.items(.op);
+            const lhs = in.f.insts.items(.lhs);
+            const rhs = in.f.insts.items(.rhs);
+            var remat_idx: ?u32 = null;
+            for (ops, 0..) |op, idx| {
+                if (op == .add and ops[lhs[idx]] == .stack_alloc and ops[rhs[idx]] == .const_u64) {
+                    remat_idx = @intCast(idx);
+                    break;
+                }
+            }
+            const p_idx = remat_idx orelse return;
+            var add0_idx: ?u32 = null;
+            var add_idx: ?u32 = null;
+            var add_rev_idx: ?u32 = null;
+            var sub_idx: ?u32 = null;
+            for (ops, 0..) |op, idx| {
+                if (op == .add and lhs[idx] == p_idx and ops[rhs[idx]] == .const_u64 and
+                    in.f.constValueAt(rhs[idx]) == 0)
+                {
+                    add0_idx = @intCast(idx);
+                } else if (op == .add and lhs[idx] == p_idx and ops[rhs[idx]] == .const_u64 and
+                    in.f.constValueAt(rhs[idx]) == 16)
+                {
+                    add_idx = @intCast(idx);
+                } else if (op == .add and rhs[idx] == p_idx and ops[lhs[idx]] == .const_u64 and
+                    in.f.constValueAt(lhs[idx]) == 24)
+                {
+                    add_rev_idx = @intCast(idx);
+                } else if (op == .sub and lhs[idx] == p_idx and ops[rhs[idx]] == .const_u64 and
+                    in.f.constValueAt(rhs[idx]) == 8)
+                {
+                    sub_idx = @intCast(idx);
+                }
+            }
+            const q_add0 = add0_idx orelse return error.TestUnexpectedResult;
+            const q_add = add_idx orelse return error.TestUnexpectedResult;
+            const q_add_rev = add_rev_idx orelse return error.TestUnexpectedResult;
+            const q_sub = sub_idx orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(.remat, in.locs[p_idx].tag);
+            try testing.expect(in.locs[q_add0].tag == .reg or in.locs[q_add0].tag == .spill);
+            try testing.expectEqual(.reg, in.locs[q_add].tag);
+            try testing.expect(in.locs[q_add_rev].tag == .reg or in.locs[q_add_rev].tag == .spill);
+            try testing.expectEqual(.reg, in.locs[q_sub].tag);
+
+            var fault: check.Fault = .{};
+            try check.For(x_decode.Decoder).run(self.a, in, isa, &fault);
+
+            // Wrong offset on `add(remat_addr, const)` must fail with `result_not_in_home`.
+            var bad_add = try in.f.clone(self.a);
+            const add_k = bad_add.insts.items(.rhs)[q_add];
+            bad_add.insts.items(.lhs)[add_k] = 24;
+            var add_in = in;
+            add_in.f = &bad_add;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, add_in, isa, &fault),
+            );
+            try testing.expectEqual(.result_not_in_home, fault.kind);
+            try testing.expectEqual(q_add, fault.inst);
+            try testing.expectEqual(.addr, fault.have.tag);
+
+            // Reversed `sub(const, remat_addr)` is not `base - const` and must fail.
+            var bad_sub = try in.f.clone(self.a);
+            const sub_lhs = bad_sub.insts.items(.lhs)[q_sub];
+            const sub_rhs = bad_sub.insts.items(.rhs)[q_sub];
+            bad_sub.insts.items(.lhs)[q_sub] = sub_rhs;
+            bad_sub.insts.items(.rhs)[q_sub] = sub_lhs;
+            var sub_in = in;
+            sub_in.f = &bad_sub;
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(x_decode.Decoder).run(self.a, sub_in, isa, &fault),
+            );
+            try testing.expectEqual(.result_not_in_home, fault.kind);
+            try testing.expectEqual(q_sub, fault.inst);
+            try testing.expectEqual(.addr, fault.have.tag);
+
+            self.seen = true;
+        }
+    };
+
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "remat_addr_arith", &.{ .u64, .u64, .u64 }, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const a0 = try b.param(0);
+    const a1 = try b.param(1);
+    const a2 = try b.param(2);
+    const slot = try b.stackAlloc(64, 8);
+    try b.store64(slot, a0, 8);
+    const p = try b.add(slot, try b.constU64(8));
+    // Keep `a0`, `a1`, `a2` live past the interior address so tight GPR pressure forces `p` to rematerialize.
+    const live = try b.add(try b.add(a0, a1), a2);
+    const q0 = try b.add(p, try b.constU64(0));
+    const q1 = try b.add(p, try b.constU64(16));
+    const q2 = try b.add(try b.constU64(24), p);
+    const q3 = try b.sub(p, try b.constU64(8));
+    const sum = try b.add(try b.add(q0, q1), try b.add(q2, q3));
+    try b.ret(try b.add(sum, live));
+    _ = try m.addFunction(a, try b.finish());
+
+    const prev_withheld = regalloc.withheld;
+    defer regalloc.withheld = prev_withheld;
+    regalloc.withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 6) | (@as(u32, 1) << 8));
+
+    var probe: Probe = .{ .a = a };
+    x_decode.witness = &probe.witness;
+    defer x_decode.witness = null;
+    var x_code = try x86.compileModule(a, &m, .native);
+    defer x_code.deinit(a);
+    try testing.expect(probe.seen);
+
+    regalloc.withheld = prev_withheld;
+    var arm_code = try arm.compileModule(a, &m, .native, .native());
+    defer arm_code.deinit(a);
+}
+
 test "a shift that stands where the whole word should be is refused, though both depend on one word" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1074,4 +1214,466 @@ test "out-of-bounds stack_alloc access accepts exact native offset and rejects S
     try testing.expect(probe.seen);
     var arm_code = try arm.compileModule(a, &m, .native, .native());
     defer arm_code.deinit(a);
+}
+
+test "pruned dead zero-shift passes regalloc_check on x86-64 and aarch64 while unemitted live zero-shift fails" {
+    const x_decode = @import("x86_64/regalloc_decode.zig");
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 1. Dead `lsr(p1, 0)` next to a u32 SWAR popcnt triggers `BitCount.prune` to mark the zero-shift `.dead`.
+    {
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "dead_zero_shift", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        _ = try b.lsr(p1, try b.constU64(0));
+        const x = try b.bitAnd(p0, try b.constU64(0xffff_ffff));
+        const sub = try b.sub(x, try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555)));
+        const pairs = try b.add(
+            try b.bitAnd(sub, try b.constU64(0x3333_3333)),
+            try b.bitAnd(try b.lsr(sub, try b.constU64(2)), try b.constU64(0x3333_3333)),
+        );
+        const sum = try b.bitAnd(
+            try b.add(pairs, try b.lsr(pairs, try b.constU64(4))),
+            try b.constU64(0x0f0f_0f0f),
+        );
+        const res = try b.lsr(try b.mul(sum, try b.constU64(0x0101_0101)), try b.constU64(24));
+        try b.ret(res);
+        _ = try m.addFunction(a, try b.finish());
+        var x_code = try x86.compileModule(a, &m, .native);
+        defer x_code.deinit(a);
+        var arm_code = try arm.compileModule(a, &m, .native, .native());
+        defer arm_code.deinit(a);
+    }
+    // 2. Negative control: a live `lsr(p1, 0)` assigned a different home register whose move is dropped must fail.
+    {
+        const DropShift = struct {
+            witness: x_decode.Witness = .{ .see = see },
+            a: Allocator,
+            seen: bool = false,
+
+            fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                self.verify(in, isa) catch |err| debug.panic("checking live zero-shift: {t}", .{err});
+            }
+
+            fn verify(self: *@This(), in: check.Input, isa: x_decode.Decoder) !void {
+                const lsr_id = mem.findScalar(ssa.Op, in.f.insts.items(.op), .lsr).?;
+                // Drop the move emitted for `lsr(p1, 0)` while keeping its distinct home register so the
+                // successor block expects `lsr`'s home to hold `lsr` (and must fail with `WrongAllocation`).
+                var dropped_pos: u32 = 0;
+                var dropped_end: u32 = 0;
+                for (in.marks, 0..) |mk, idx| {
+                    if (mk.inst == lsr_id and idx + 1 < in.marks.len and in.marks[idx + 1].pos > mk.pos) {
+                        dropped_pos = mk.pos;
+                        dropped_end = in.marks[idx + 1].pos;
+                        break;
+                    }
+                }
+                if (dropped_end <= dropped_pos) return;
+                const marks = try self.a.dupe(check.Mark, in.marks);
+                for (marks) |*mk| {
+                    if (mk.inst == lsr_id) mk.pos = dropped_end;
+                }
+                var bad = in;
+                bad.marks = marks;
+                const faulty = Faulty(x_decode.Decoder){ .isa = isa, .dropped = &.{dropped_pos} };
+                var fault: check.Fault = .{};
+                try testing.expectError(
+                    error.WrongAllocation,
+                    check.For(Faulty(x_decode.Decoder)).run(self.a, bad, faulty, &fault),
+                );
+                const add_exit = in.f.blocks.items[1].inst_start + 1;
+                try testing.expectEqual(.wrong_value, fault.kind);
+                try testing.expectEqual(add_exit, fault.inst);
+                self.seen = true;
+            }
+        };
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "live_zero_shift", &.{ .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const sum0 = try b.add(p0, p1);
+        const s = try b.lsr(p1, try b.constU64(0));
+        // Keep `p1` live alongside `s` across the jump so `s` gets its own register and emits a real move.
+        try b.jump(exit);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.add(try b.add(sum0, s), p1));
+        _ = try m.addFunction(a, try b.finish());
+        var probe: DropShift = .{ .a = a };
+        x_decode.witness = &probe.witness;
+        defer x_decode.witness = null;
+        var x_code = try x86.compileModule(a, &m, .native);
+        defer x_code.deinit(a);
+        try testing.expect(probe.seen);
+    }
+}
+
+test "regalloc_check rejects swapped halves, missing narrow mask, missing upper extract, and bogus slot elision in fused pairs" {
+    const x_decode = @import("x86_64/regalloc_decode.zig");
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build a module with a fused pair64 callee and a fused caller using load8(0) + load64(8).
+    var m: ssa.Module = .{};
+    const callee_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "callee_pair", &.{ .u64, .u64 }, .pair64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const lo = try b.add(p0, try b.constU64(1));
+        const hi = try b.sub(p1, try b.constU64(2));
+        const slot = try b.stackAlloc(16, 16);
+        try b.store64(slot, lo, 0);
+        try b.store64(slot, hi, 8);
+        try b.ret(slot);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const caller_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "caller_pair", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const slot = try b.stackAlloc(16, 16);
+        _ = try b.call(callee_id, .pair64, &.{ slot, p0, p1 });
+        const lo8 = try b.load8(slot, 0);
+        const hi = try b.load64(slot, 8);
+        const slot2 = try b.stackAlloc(16, 16);
+        _ = try b.call(callee_id, .pair64, &.{ slot2, hi, lo8 });
+        try b.ret(try b.load64(slot2, 0));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    _ = caller_id;
+
+    const Probe = struct {
+        witness: x_decode.Witness = .{ .see = see },
+        a: Allocator,
+        checked_ret_swap: bool = false,
+        checked_call_swap: bool = false,
+        checked_unmasked: bool = false,
+        checked_win_upper: bool = false,
+        win_mode: bool = false,
+
+        fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            self.verify(in, isa) catch |err| debug.panic("fused pair negative control failed: {t}", .{err});
+        }
+
+        fn verify(self: *@This(), in: check.Input, isa: x_decode.Decoder) !void {
+            const ops = in.f.insts.items(.op);
+            // Callee: swap the two moves writing rax and rdx before `ret` -> must fail with `.wrong_return`.
+            if (in.f.ret_type == .pair64 and !self.win_mode) {
+                var pos: u32 = in.starts[0];
+                var mv_rax: ?u32 = null;
+                var mv_rdx: ?u32 = null;
+                while (pos < in.body_end) {
+                    const s = isa.decode(pos).?;
+                    if (s.kind == .move and s.rd == 0) mv_rax = pos;
+                    if (s.kind == .move and s.rd == 2) mv_rdx = pos;
+                    pos = s.next;
+                }
+                if (mv_rax != null) {
+                    const SwapRet = struct {
+                        isa: x_decode.Decoder,
+                        p0: u32,
+                        p1: ?u32,
+
+                        pub fn decode(s: @This(), p: u32) ?Step {
+                            var step = s.isa.decode(p) orelse return null;
+                            if (s.p1) |p1| {
+                                if (p == s.p0) step.rd = 2 else if (p == p1) step.rd = 0;
+                            } else if (p == s.p0) {
+                                // `hi` was computed directly in `rdx`; feed `rdx` into `rax` too -> `.wrong_return`.
+                                step.a = 2;
+                            }
+                            return step;
+                        }
+                    };
+                    var fault: check.Fault = .{};
+                    try testing.expectError(
+                        error.WrongAllocation,
+                        check.For(SwapRet).run(self.a, in, .{ .isa = isa, .p0 = mv_rax.?, .p1 = mv_rdx }, &fault),
+                    );
+                    try testing.expectEqual(.wrong_return, fault.kind);
+                    self.checked_ret_swap = true;
+                }
+                return;
+            }
+            // Caller: find the call mark and inspect post-call instructions.
+            const call_id = mem.findScalar(ssa.Op, ops, .call) orelse return;
+            var group_start: u32 = 0;
+            var group_end: u32 = in.body_end;
+            for (in.marks, 0..) |mk, idx| {
+                if (mk.inst == call_id) {
+                    group_start = mk.pos;
+                    if (idx + 1 < in.marks.len) group_end = in.marks[idx + 1].pos;
+                    break;
+                }
+            }
+            var call_end: u32 = 0;
+            var mask_pos: ?u32 = null;
+            var upper_pos: ?u32 = null;
+            var move_hi_pos: ?u32 = null;
+            var pos = group_start;
+            while (pos < group_end) {
+                const s = isa.decode(pos).?;
+                if (s.kind == .call) call_end = s.next;
+                if (call_end != 0 and pos >= call_end) {
+                    if (s.kind == .mask and s.keep == 0xff) mask_pos = pos;
+                    if (s.kind == .op and s.upper) upper_pos = pos;
+                    if (!self.win_mode and s.kind == .move and s.a == 2) move_hi_pos = pos;
+                }
+                pos = s.next;
+            }
+            // 1. Turning the `load8` zero-extending mask into an unmasked 64-bit move must fail `.result_not_in_home`.
+            if (mask_pos) |mp| {
+                const Unmask = struct {
+                    isa: x_decode.Decoder,
+                    at: u32,
+
+                    pub fn decode(s: @This(), p: u32) ?Step {
+                        var step = s.isa.decode(p) orelse return null;
+                        if (p == s.at) {
+                            step.kind = .move;
+                            step.width = 8;
+                            step.keep = 0;
+                        }
+                        return step;
+                    }
+                };
+                var fault: check.Fault = .{};
+                try testing.expectError(
+                    error.WrongAllocation,
+                    check.For(Unmask).run(self.a, in, .{ .isa = isa, .at = mp }, &fault),
+                );
+                try testing.expectEqual(.result_not_in_home, fault.kind);
+                self.checked_unmasked = true;
+            }
+            // 2. SysV: feeding `rax` (half 0) into `load64(slot, 8)` instead of `rdx` (half 1) must fail.
+            if (!self.win_mode) {
+                if (move_hi_pos) |hp| {
+                    const WrongHalf = struct {
+                        isa: x_decode.Decoder,
+                        at: u32,
+
+                        pub fn decode(s: @This(), p: u32) ?Step {
+                            var step = s.isa.decode(p) orelse return null;
+                            if (p == s.at) step.a = 0;
+                            return step;
+                        }
+                    };
+                    var fault: check.Fault = .{};
+                    try testing.expectError(
+                        error.WrongAllocation,
+                        check.For(WrongHalf).run(self.a, in, .{ .isa = isa, .at = hp }, &fault),
+                    );
+                    try testing.expectEqual(.result_not_in_home, fault.kind);
+                    self.checked_call_swap = true;
+                }
+            }
+            // 3. Win64: dropping `psrldq xmm0, 8` (`s.upper`) leaves half 0 (`res(8)`) in half 1's home -> must fail.
+            if (self.win_mode) {
+                if (upper_pos) |up| {
+                    const faulty = Faulty(x_decode.Decoder){ .isa = isa, .dropped = &.{up} };
+                    var fault: check.Fault = .{};
+                    try testing.expectError(
+                        error.WrongAllocation,
+                        check.For(Faulty(x_decode.Decoder)).run(self.a, in, faulty, &fault),
+                    );
+                    try testing.expectEqual(.result_not_in_home, fault.kind);
+                    self.checked_win_upper = true;
+                }
+            }
+        }
+    };
+
+    var probe: Probe = .{ .a = a };
+    x_decode.witness = &probe.witness;
+    defer x_decode.witness = null;
+    var sysv_code = try x86.compileModule(a, &m, .native);
+    defer sysv_code.deinit(a);
+    try testing.expect(probe.checked_ret_swap);
+    try testing.expect(probe.checked_call_swap);
+    try testing.expect(probe.checked_unmasked);
+
+    probe.win_mode = true;
+    var win_code = try x86.compileModule(a, &m, .native_windows);
+    defer win_code.deinit(a);
+    try testing.expect(probe.checked_win_upper);
+
+    // 4. Negative control: bogus elision (`loc[slot] = .none`) of a stack_alloc still read by a non-fused load must
+    //    fail.
+    {
+        var bm: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "bogus_elide", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const x = try b.param(0);
+        const slot = try b.stackAlloc(16, 16);
+        try b.store64(slot, x, 0);
+        try b.ret(try b.load64(slot, 0));
+        _ = try bm.addFunction(a, try b.finish());
+
+        const ElideProbe = struct {
+            witness: x_decode.Witness = .{ .see = see },
+            a: Allocator,
+            refused: bool = false,
+
+            fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                const locs = self.a.dupe(@import("common.zig").Loc, in.locs) catch unreachable;
+                for (in.f.insts.items(.op), locs) |op, *loc| {
+                    if (op == .stack_alloc) loc.* = .{};
+                }
+                var bad = in;
+                bad.locs = locs;
+                var fault: check.Fault = .{};
+                if (check.For(x_decode.Decoder).run(self.a, bad, isa, &fault)) |_| {
+                    debug.panic("bogus elision unexpectedly passed", .{});
+                } else |_| if (fault.kind == .frame_overlap) self.refused = true;
+            }
+        };
+        var ep: ElideProbe = .{ .a = a };
+        x_decode.witness = &ep.witness;
+        defer x_decode.witness = null;
+        var bcode = try x86.compileModule(a, &bm, .native);
+        defer bcode.deinit(a);
+        try testing.expect(ep.refused);
+    }
+
+    // 5. Negative controls on non-fused pair `storeHalf`: misaligned store (`base + 4`), partial-width
+    //    store (`width = 4`), altered temporary before store, and non-contiguous elision MUST all fail.
+    {
+        var nm: ssa.Module = .{};
+        const n_callee = blk: {
+            var b = try ssa.SsaBuilder.init(a, "nf_callee", &.{.u64}, .pair64);
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const slot = try b.stackAlloc(16, 16);
+            try b.store64(slot, x, 0);
+            try b.store64(slot, x, 8);
+            try b.ret(slot);
+            break :blk try nm.addFunction(a, try b.finish());
+        };
+        const n_caller = blk: {
+            var b = try ssa.SsaBuilder.init(a, "nf_caller", &.{ .u64, .ptr }, .u64);
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            const x = try b.param(0);
+            const p = try b.param(1);
+            const slot = try b.stackAlloc(16, 16);
+            _ = try b.call(n_callee, .pair64, &.{ slot, x });
+            try b.store64(p, x, 0);
+            try b.ret(try b.add(try b.load64(slot, 0), try b.load64(slot, 8)));
+            break :blk try nm.addFunction(a, try b.finish());
+        };
+        _ = n_caller;
+
+        const StoreHalfProbe = struct {
+            witness: x_decode.Witness = .{ .see = see },
+            a: Allocator,
+            refused_misalign: bool = false,
+            refused_narrow: bool = false,
+            refused_temp: bool = false,
+            refused_non_contig: bool = false,
+
+            fn see(w: *x_decode.Witness, in: check.Input, isa: x_decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                const call_id = mem.findScalar(ssa.Op, in.f.insts.items(.op), .call) orelse return;
+                var first_store: ?u32 = null;
+                var second_store: ?u32 = null;
+                var pos = in.starts[0];
+                var seen_call = false;
+                while (pos < in.body_end) {
+                    const s = isa.decode(pos).?;
+                    if (s.kind == .call) seen_call = true;
+                    if (seen_call and s.kind == .store and s.base == check.SP) {
+                        if (first_store == null) {
+                            first_store = pos;
+                        } else {
+                            second_store = pos;
+                            break;
+                        }
+                    }
+                    pos = s.next;
+                }
+                if (first_store) |sp| {
+                    const MutStore = struct {
+                        isa: x_decode.Decoder,
+                        at: u32,
+                        add_disp: i64 = 0,
+                        new_width: ?u8 = null,
+
+                        pub fn decode(s: @This(), p: u32) ?Step {
+                            var step = s.isa.decode(p) orelse return null;
+                            if (p == s.at) {
+                                step.disp += s.add_disp;
+                                if (s.new_width) |nw| step.width = nw;
+                            }
+                            return step;
+                        }
+                    };
+                    // (a) Misalign the first pair-half store by +4 bytes -> must fail `.wrong_argument`.
+                    var fault: check.Fault = .{};
+                    if (check.For(MutStore).run(self.a, in, .{ .isa = isa, .at = sp, .add_disp = 4 }, &fault)) |_| {
+                        debug.panic("misaligned storeHalf unexpectedly passed", .{});
+                    } else |_| if (fault.kind == .wrong_argument) self.refused_misalign = true;
+                    // (b) Partial 4-byte store into half 0 -> must fail `.wrong_argument`.
+                    var fault_w: check.Fault = .{};
+                    if (check.For(MutStore).run(self.a, in, .{ .isa = isa, .at = sp, .new_width = 4 }, &fault_w)) |_| {
+                        debug.panic("narrow storeHalf unexpectedly passed", .{});
+                    } else |_| if (fault_w.kind == .wrong_argument) self.refused_narrow = true;
+                    // (c) Overwrite `rdx` with a `.temp` op before storing half 1 -> must fail `.wrong_argument`.
+                    if (second_store) |_| {
+                        const AlterRdx = struct {
+                            isa: x_decode.Decoder,
+                            at_first: u32,
+
+                            pub fn decode(s: @This(), p: u32) ?Step {
+                                var step = s.isa.decode(p) orelse return null;
+                                if (p == s.at_first) {
+                                    step = .{ .kind = .op, .rd = 2, .a = 2, .b = 0, .next = step.next };
+                                }
+                                return step;
+                            }
+                        };
+                        var fault_t: check.Fault = .{};
+                        if (check.For(AlterRdx).run(self.a, in, .{ .isa = isa, .at_first = sp }, &fault_t)) |_| {
+                            debug.panic("altered temp storeHalf unexpectedly passed", .{});
+                        } else |_| if (fault_t.kind == .wrong_argument) self.refused_temp = true;
+                    }
+                }
+                // (d) Clearing the non-contiguous pair slot to `.none` must fail in `layout` with `.frame_overlap`.
+                const locs = self.a.dupe(@import("common.zig").Loc, in.locs) catch unreachable;
+                locs[in.f.callArgsOf(call_id)[0]] = .{};
+                var bad = in;
+                bad.locs = locs;
+                var fault2: check.Fault = .{};
+                if (check.For(x_decode.Decoder).run(self.a, bad, isa, &fault2)) |_| {
+                    debug.panic("non-contiguous elided pair slot unexpectedly passed", .{});
+                } else |_| if (fault2.kind == .frame_overlap) self.refused_non_contig = true;
+            }
+        };
+        var shp: StoreHalfProbe = .{ .a = a };
+        x_decode.witness = &shp.witness;
+        defer x_decode.witness = null;
+        var ncode = try x86.compileModule(a, &nm, .native);
+        defer ncode.deinit(a);
+        try testing.expect(shp.refused_misalign);
+        try testing.expect(shp.refused_narrow);
+        try testing.expect(shp.refused_temp);
+        try testing.expect(shp.refused_non_contig);
+    }
 }

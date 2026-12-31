@@ -8,6 +8,8 @@ const ascii = std.ascii;
 const fmt = std.fmt;
 const math = std.math;
 const mem = std.mem;
+const assert = std.debug.assert;
+const heap = std.heap;
 
 const blanks = " \t";
 
@@ -58,6 +60,41 @@ const Label = struct { name: []const u8, at: u32, falls: bool };
 
 pub const Comments = struct { line: []const []const u8, separator: []const u8 = ";" };
 
+/// DWARF Call Frame Instruction opcodes (code alignment factor 1, data alignment factor -8).
+pub const CfaOp = struct {
+    pub const nop: u8 = 0x00;
+    pub const advance_loc1: u8 = 0x02;
+    pub const advance_loc2: u8 = 0x03;
+    pub const advance_loc4: u8 = 0x04;
+    pub const offset_extended: u8 = 0x05;
+    pub const restore_extended: u8 = 0x06;
+    pub const undefined_reg: u8 = 0x07;
+    pub const same_value: u8 = 0x08;
+    pub const register: u8 = 0x09;
+    pub const remember_state: u8 = 0x0a;
+    pub const restore_state: u8 = 0x0b;
+    pub const def_cfa: u8 = 0x0c;
+    pub const def_cfa_register: u8 = 0x0d;
+    pub const def_cfa_offset: u8 = 0x0e;
+    pub const offset_extended_sf: u8 = 0x11;
+    pub const def_cfa_sf: u8 = 0x12;
+    pub const def_cfa_offset_sf: u8 = 0x13;
+    pub const val_offset: u8 = 0x14;
+    pub const val_offset_sf: u8 = 0x15;
+    pub const negate_ra_state: u8 = 0x2d;
+    pub const advance_loc: u8 = 0x40;
+    pub const offset: u8 = 0x80;
+    pub const restore: u8 = 0xc0;
+};
+
+/// One `.cfi_startproc` ... `.cfi_endproc` procedure in `Output.bytes`.
+pub const Cfi = struct {
+    start: u32,
+    end: u32,
+    simple: bool = false,
+    cfa: []const u8,
+};
+
 /// What every encoder writes to.
 pub const Output = struct {
     a: A,
@@ -66,6 +103,8 @@ pub const Output = struct {
     fixes: ArrayList(Fix) = .empty,
     labels: ArrayList(Label) = .empty,
     aligned: ArrayList(Aligned) = .empty,
+    cfi: ArrayList(Cfi) = .empty,
+    cfi_open: ?OpenCfi = null,
     /// How many symbols the caller names by number.
     symbols: u32 = 0,
     /// The names that the text goes to and does not define, as in the source language.
@@ -93,6 +132,17 @@ pub const Output = struct {
     /// What a module's text puts in another section. It defines no name there.
     pub const Data = struct { section: []const u8, bytes: []const u8, alignment: u32, refs: []const Ref };
     const Aligned = struct { at: u32, size: u32 };
+    const OpenCfi = struct {
+        const Saved = struct { cfa_offset: i64, has_cfa: bool };
+        start: u32,
+        loc: u32,
+        simple: bool,
+        has_cfa: bool,
+        cfa_offset: i64,
+        cfa: ArrayList(u8) = .empty,
+        saved: [64]Saved = undefined,
+        saved_len: u8 = 0,
+    };
     /// `section` is null for the section of the code itself.
     const Pushed = struct {
         section: ?[]const u8,
@@ -202,6 +252,15 @@ pub const Output = struct {
             try part.names.append(o.a, (try o.source(l.name)) orelse return error.UnknownLabel);
         }
         for (o.parts.items) |*p| p.alignment = try o.alignment(p.start, p.end);
+        // Each global label starts an independent function; a CFI procedure cannot span across a cut.
+        for (o.cfi.items) |proc| {
+            for (o.parts.items) |p| {
+                if (proc.start < p.start and proc.end > p.start) {
+                    o.fault = p.names.items[0];
+                    return error.FallsIntoLabel;
+                }
+            }
+        }
     }
 
     fn part_(o: *const Output, at: u32) usize {
@@ -234,6 +293,7 @@ pub const Output = struct {
     /// Writes the distance to its label into every field that waits for one, or leaves it to a reference.
     pub fn finish(o: *Output) Error!void {
         if (o.pushed != null) return error.UnknownInstruction;
+        if (o.cfi_open != null) return error.InvalidOperands;
         if (o.global) |names| try o.cut(names.items);
         for (o.fixes.items) |f| {
             o.fault = f.label;
@@ -451,12 +511,13 @@ fn ofCode(section: []const u8) bool {
 }
 
 fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Error!void {
+    if (mem.startsWith(u8, name, ".cfi_")) return cfiDirective(o, name, args, target);
     // They describe the text to a debugger or allow instructions that are always allowed here. `.alt_entry` keeps
     // a linker from parting the text at a label, which nothing here does.
     for ([_][]const u8{
-        ".alt_entry", ".cfi_",           ".arch",                    ".cpu",
-        ".loc",       ".file",           ".type",                    ".size",
-        ".hidden",    ".private_extern", ".subsections_via_symbols",
+        ".alt_entry",      ".arch",                    ".cpu",  ".loc",
+        ".file",           ".type",                    ".size", ".hidden",
+        ".private_extern", ".subsections_via_symbols",
     }) |prefix| {
         if (mem.startsWith(u8, name, prefix)) return;
     }
@@ -556,6 +617,364 @@ fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Er
         return o.aligned.append(o.a, .{ .at = o.here(), .size = size });
     }
     return target.directive(o, name, args);
+}
+
+fn appendUleb(a: A, out: *ArrayList(u8), value: u64) Error!void {
+    var rest = value;
+    while (rest >= 0x80) : (rest >>= 7) try out.append(a, @as(u8, @truncate(rest)) | 0x80);
+    try out.append(a, @intCast(rest));
+}
+
+fn appendSleb(a: A, out: *ArrayList(u8), value: i64) Error!void {
+    var rest = value;
+    // Each step shifts 7 bits toward 0 or -1; terminates in at most 10 iterations for i64.
+    for (0..10) |_| {
+        const byte: u8 = @truncate(@as(u64, @bitCast(rest)) & 0x7f);
+        rest >>= 7;
+        const sign_bit = (byte & 0x40) != 0;
+        if ((rest == 0 and !sign_bit) or (rest == -1 and sign_bit)) {
+            try out.append(a, byte);
+            return;
+        }
+        try out.append(a, byte | 0x80);
+    }
+    unreachable;
+}
+
+fn cfiAdvance(a: A, proc: *Output.OpenCfi, here: u32) Error!void {
+    assert(here >= proc.loc);
+    const delta = here - proc.loc;
+    if (delta == 0) return;
+    proc.loc = here;
+    if (delta < 64) {
+        try proc.cfa.append(a, CfaOp.advance_loc | @as(u8, @intCast(delta)));
+    } else if (delta <= math.maxInt(u8)) {
+        try proc.cfa.appendSlice(a, &.{ CfaOp.advance_loc1, @intCast(delta) });
+    } else if (delta <= math.maxInt(u16)) {
+        var buf: [3]u8 = undefined;
+        buf[0] = CfaOp.advance_loc2;
+        mem.writeInt(u16, buf[1..3], @intCast(delta), .little);
+        try proc.cfa.appendSlice(a, &buf);
+    } else {
+        var buf: [5]u8 = undefined;
+        buf[0] = CfaOp.advance_loc4;
+        mem.writeInt(u32, buf[1..5], delta, .little);
+        try proc.cfa.appendSlice(a, &buf);
+    }
+}
+
+fn cfiRegister(target: anytype, raw: []const u8) Error!u16 {
+    const trimmed = mem.trim(u8, raw, blanks);
+    if (trimmed.len == 0) return error.InvalidOperands;
+    if (ascii.isDigit(trimmed[0])) {
+        return math.cast(u16, try evaluate(trimmed)) orelse error.ImmediateRange;
+    }
+    if (@hasDecl(@TypeOf(target.*), "dwarfRegister")) {
+        var buf: [16]u8 = undefined;
+        if (trimmed.len <= buf.len) {
+            const low = ascii.lowerString(&buf, trimmed);
+            if (@TypeOf(target.*).dwarfRegister(low)) |reg| return reg;
+        }
+    }
+    return error.InvalidOperands;
+}
+
+fn cfiEmitDefCfa(a: A, out: *ArrayList(u8), reg: u16, offset: i64) Error!void {
+    if (offset >= 0) {
+        try out.append(a, CfaOp.def_cfa);
+        try appendUleb(a, out, reg);
+        try appendUleb(a, out, @intCast(offset));
+    } else {
+        assert(@rem(offset, 8) == 0);
+        try out.append(a, CfaOp.def_cfa_sf);
+        try appendUleb(a, out, reg);
+        try appendSleb(a, out, @divExact(offset, -8));
+    }
+}
+
+fn cfiEmitDefCfaOffset(a: A, out: *ArrayList(u8), offset: i64) Error!void {
+    if (offset >= 0) {
+        try out.append(a, CfaOp.def_cfa_offset);
+        try appendUleb(a, out, @intCast(offset));
+    } else {
+        assert(@rem(offset, 8) == 0);
+        try out.append(a, CfaOp.def_cfa_offset_sf);
+        try appendSleb(a, out, @divExact(offset, -8));
+    }
+}
+
+fn cfiEmitOffset(a: A, out: *ArrayList(u8), reg: u16, offset: i64) Error!void {
+    assert(@rem(offset, 8) == 0);
+    // Data alignment factor is -8, so `offset = factored * (-8)`.
+    const factored = @divExact(offset, -8);
+    if (factored >= 0) {
+        if (reg < 64) {
+            try out.append(a, CfaOp.offset | @as(u8, @intCast(reg)));
+        } else {
+            try out.append(a, CfaOp.offset_extended);
+            try appendUleb(a, out, reg);
+        }
+        try appendUleb(a, out, @intCast(factored));
+    } else {
+        try out.append(a, CfaOp.offset_extended_sf);
+        try appendUleb(a, out, reg);
+        try appendSleb(a, out, factored);
+    }
+}
+
+fn cfiEmitValOffset(a: A, out: *ArrayList(u8), reg: u16, offset: i64) Error!void {
+    assert(@rem(offset, 8) == 0);
+    const factored = @divExact(offset, -8);
+    if (factored >= 0) {
+        try out.append(a, CfaOp.val_offset);
+        try appendUleb(a, out, reg);
+        try appendUleb(a, out, @intCast(factored));
+    } else {
+        try out.append(a, CfaOp.val_offset_sf);
+        try appendUleb(a, out, reg);
+        try appendSleb(a, out, factored);
+    }
+}
+
+fn cfiDirective(o: *Output, name: []const u8, args: []const u8, target: anytype) Error!void {
+    if (mem.eql(u8, name, ".cfi_sections")) return;
+    if (o.inData() or o.marked_stack) {
+        if (o.cfi_open != null or mem.eql(u8, name, ".cfi_startproc")) return error.UnknownInstruction;
+        return;
+    }
+    if (mem.eql(u8, name, ".cfi_startproc")) {
+        if (o.cfi_open != null) return error.InvalidOperands;
+        const simple = if (args.len == 0)
+            false
+        else if (ascii.eqlIgnoreCase(args, "simple"))
+            true
+        else
+            return error.InvalidOperands;
+        const has_abi = @hasDecl(@TypeOf(target.*), "cfa_reg") and @hasDecl(@TypeOf(target.*), "cfa_offset");
+        const init_offset: i64 = if (!simple and has_abi) @TypeOf(target.*).cfa_offset else 0;
+        var open: Output.OpenCfi = .{
+            .start = o.here(),
+            .loc = o.here(),
+            .simple = simple,
+            .has_cfa = !simple and has_abi,
+            .cfa_offset = init_offset,
+        };
+        if (!simple and has_abi) try cfiEmitDefCfa(o.a, &open.cfa, @TypeOf(target.*).cfa_reg, init_offset);
+        o.cfi_open = open;
+        return;
+    }
+    if (mem.eql(u8, name, ".cfi_endproc")) {
+        // Ignore a bare `.cfi_endproc` outside an active procedure.
+        const open = o.cfi_open orelse return;
+        if (args.len != 0) return error.InvalidOperands;
+        o.cfi_open = null;
+        const end = o.here();
+        if (end > open.start) {
+            try o.cfi.append(o.a, .{
+                .start = open.start,
+                .end = end,
+                .simple = open.simple,
+                .cfa = open.cfa.items,
+            });
+        }
+        return;
+    }
+    const proc = &(o.cfi_open orelse return);
+    try cfiRule(o, proc, name, args, target);
+}
+
+const CfiKind = enum {
+    def_cfa,
+    def_cfa_register,
+    def_cfa_offset,
+    adjust_cfa_offset,
+    offset,
+    rel_offset,
+    val_offset,
+    restore,
+    same_value,
+    undefined_reg,
+    register,
+    remember_state,
+    restore_state,
+    negate_ra_state,
+    escape,
+};
+
+fn classifyCfi(name: []const u8) ?CfiKind {
+    const known = [_]struct { []const u8, CfiKind }{
+        .{ ".cfi_def_cfa", .def_cfa },
+        .{ ".cfi_def_cfa_register", .def_cfa_register },
+        .{ ".cfi_def_cfa_offset", .def_cfa_offset },
+        .{ ".cfi_adjust_cfa_offset", .adjust_cfa_offset },
+        .{ ".cfi_offset", .offset },
+        .{ ".cfi_rel_offset", .rel_offset },
+        .{ ".cfi_val_offset", .val_offset },
+        .{ ".cfi_restore", .restore },
+        .{ ".cfi_same_value", .same_value },
+        .{ ".cfi_undefined", .undefined_reg },
+        .{ ".cfi_register", .register },
+        .{ ".cfi_remember_state", .remember_state },
+        .{ ".cfi_restore_state", .restore_state },
+        .{ ".cfi_negate_ra_state", .negate_ra_state },
+        .{ ".cfi_escape", .escape },
+    };
+    for (known) |row| if (mem.eql(u8, name, row[0])) return row[1];
+    return null;
+}
+
+fn cfiRule(o: *Output, proc: *Output.OpenCfi, name: []const u8, args: []const u8, target: anytype) Error!void {
+    const kind = classifyCfi(name) orelse return error.UnknownInstruction;
+    var buffer: [64][]const u8 = undefined;
+    const list = try split(args, &buffer);
+    switch (kind) {
+        .def_cfa, .def_cfa_register, .def_cfa_offset, .adjust_cfa_offset => try cfiCfaRule(o, proc, kind, list, target),
+        .offset, .rel_offset, .val_offset => try cfiOffsetRule(o, proc, kind, list, target),
+        .restore, .same_value, .undefined_reg, .register => try cfiRegRule(o, proc, kind, list, target),
+        .remember_state, .restore_state, .negate_ra_state, .escape => try cfiStateRule(o, proc, kind, list, target),
+    }
+}
+
+fn cfiCfaRule(o: *Output, proc: *Output.OpenCfi, kind: CfiKind, list: []const []const u8, target: anytype) Error!void {
+    switch (kind) {
+        .def_cfa => {
+            if (list.len != 2) return error.InvalidOperands;
+            const reg = try cfiRegister(target, list[0]);
+            const offset = math.cast(i64, try evaluate(list[1])) orelse return error.ImmediateRange;
+            if (offset < 0 and @rem(offset, 8) != 0) return error.ImmediateRange;
+            try cfiAdvance(o.a, proc, o.here());
+            try cfiEmitDefCfa(o.a, &proc.cfa, reg, offset);
+            proc.has_cfa = true;
+            proc.cfa_offset = offset;
+        },
+        .def_cfa_register => {
+            if (list.len != 1 or !proc.has_cfa) return error.InvalidOperands;
+            const reg = try cfiRegister(target, list[0]);
+            try cfiAdvance(o.a, proc, o.here());
+            try proc.cfa.append(o.a, CfaOp.def_cfa_register);
+            try appendUleb(o.a, &proc.cfa, reg);
+        },
+        .def_cfa_offset, .adjust_cfa_offset => {
+            if (list.len != 1 or !proc.has_cfa) return error.InvalidOperands;
+            const v = math.cast(i64, try evaluate(list[0])) orelse return error.ImmediateRange;
+            const offset = if (kind == .adjust_cfa_offset)
+                math.add(i64, proc.cfa_offset, v) catch return error.ImmediateRange
+            else
+                v;
+            if (offset < 0 and @rem(offset, 8) != 0) return error.ImmediateRange;
+            try cfiAdvance(o.a, proc, o.here());
+            try cfiEmitDefCfaOffset(o.a, &proc.cfa, offset);
+            proc.cfa_offset = offset;
+        },
+        else => unreachable,
+    }
+}
+
+fn cfiOffsetRule(
+    o: *Output,
+    proc: *Output.OpenCfi,
+    kind: CfiKind,
+    list: []const []const u8,
+    target: anytype,
+) Error!void {
+    if (list.len != 2) return error.InvalidOperands;
+    if (kind == .rel_offset and !proc.has_cfa) return error.InvalidOperands;
+    const reg = try cfiRegister(target, list[0]);
+    const raw = math.cast(i64, try evaluate(list[1])) orelse return error.ImmediateRange;
+    const offset = if (kind == .rel_offset)
+        math.sub(i64, raw, proc.cfa_offset) catch return error.ImmediateRange
+    else
+        raw;
+    if (@rem(offset, 8) != 0) return error.ImmediateRange;
+    try cfiAdvance(o.a, proc, o.here());
+    if (kind == .val_offset) {
+        try cfiEmitValOffset(o.a, &proc.cfa, reg, offset);
+    } else {
+        try cfiEmitOffset(o.a, &proc.cfa, reg, offset);
+    }
+}
+
+fn cfiRegRule(o: *Output, proc: *Output.OpenCfi, kind: CfiKind, list: []const []const u8, target: anytype) Error!void {
+    switch (kind) {
+        .restore => {
+            if (list.len != 1) return error.InvalidOperands;
+            const reg = try cfiRegister(target, list[0]);
+            try cfiAdvance(o.a, proc, o.here());
+            if (reg < 64) {
+                try proc.cfa.append(o.a, CfaOp.restore | @as(u8, @intCast(reg)));
+            } else {
+                try proc.cfa.append(o.a, CfaOp.restore_extended);
+                try appendUleb(o.a, &proc.cfa, reg);
+            }
+        },
+        .same_value, .undefined_reg => {
+            if (list.len != 1) return error.InvalidOperands;
+            const reg = try cfiRegister(target, list[0]);
+            try cfiAdvance(o.a, proc, o.here());
+            try proc.cfa.append(o.a, if (kind == .same_value) CfaOp.same_value else CfaOp.undefined_reg);
+            try appendUleb(o.a, &proc.cfa, reg);
+        },
+        .register => {
+            if (list.len != 2) return error.InvalidOperands;
+            const reg1 = try cfiRegister(target, list[0]);
+            const reg2 = try cfiRegister(target, list[1]);
+            try cfiAdvance(o.a, proc, o.here());
+            try proc.cfa.append(o.a, CfaOp.register);
+            try appendUleb(o.a, &proc.cfa, reg1);
+            try appendUleb(o.a, &proc.cfa, reg2);
+        },
+        else => unreachable,
+    }
+}
+
+fn cfiStateRule(
+    o: *Output,
+    proc: *Output.OpenCfi,
+    kind: CfiKind,
+    list: []const []const u8,
+    target: anytype,
+) Error!void {
+    switch (kind) {
+        .remember_state => {
+            if (list.len != 0) return error.InvalidOperands;
+            if (proc.saved_len >= proc.saved.len) return error.ImmediateRange;
+            try cfiAdvance(o.a, proc, o.here());
+            proc.saved[proc.saved_len] = .{ .cfa_offset = proc.cfa_offset, .has_cfa = proc.has_cfa };
+            proc.saved_len += 1;
+            try proc.cfa.append(o.a, CfaOp.remember_state);
+        },
+        .restore_state => {
+            if (list.len != 0 or proc.saved_len == 0) return error.InvalidOperands;
+            try cfiAdvance(o.a, proc, o.here());
+            proc.saved_len -= 1;
+            proc.cfa_offset = proc.saved[proc.saved_len].cfa_offset;
+            proc.has_cfa = proc.saved[proc.saved_len].has_cfa;
+            try proc.cfa.append(o.a, CfaOp.restore_state);
+        },
+        .negate_ra_state => {
+            if (!@hasDecl(@TypeOf(target.*), "has_negate_ra_state")) return error.UnknownInstruction;
+            if (list.len != 0) return error.InvalidOperands;
+            try cfiAdvance(o.a, proc, o.here());
+            try proc.cfa.append(o.a, CfaOp.negate_ra_state);
+        },
+        .escape => {
+            if (list.len == 0) return error.InvalidOperands;
+            var raw: [64]u8 = undefined;
+            for (list, 0..) |item, i| {
+                raw[i] = math.cast(u8, try evaluate(item)) orelse return error.ImmediateRange;
+            }
+            try cfiAdvance(o.a, proc, o.here());
+            try proc.cfa.appendSlice(o.a, raw[0..list.len]);
+            // An escaped CFA-defining opcode invalidates our tracked scalar offset.
+            switch (raw[0]) {
+                CfaOp.def_cfa, CfaOp.def_cfa_offset, CfaOp.def_cfa_sf, CfaOp.def_cfa_offset_sf, 0x0f => {
+                    proc.has_cfa = false;
+                },
+                else => {},
+            }
+        },
+        else => unreachable,
+    }
 }
 
 /// The value of an expression of numbers, with the operators and precedence that both syntaxes share.
@@ -677,7 +1096,7 @@ const Expression = struct {
 
 /// Compares with a table of lines `<hex> <text>`. Tests of the instruction sets use it.
 pub fn agree(comptime Target: type, comments: Comments, table: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var wrong: u32 = 0;
     var lines = mem.tokenizeScalar(u8, table, '\n');
@@ -716,7 +1135,7 @@ test "codegen.assembler expressions refuse what two assemblers read differently"
 
 test "codegen.assembler statements, labels and data" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const Bytes = struct {
         const word = 4;
@@ -768,6 +1187,285 @@ test "codegen.assembler statements, labels and data" {
                 &bad,
                 try mem.concat(arena.allocator(), u8, &.{ ".section .note.GNU-stack,\"\",@progbits\n", text }),
                 .{ .line = &.{} },
+                &target,
+            ),
+        );
+    }
+}
+
+test "codegen.assembler CFI encodes x86-64 Intel, AT&T and multi-proc directives" {
+    const t = std.testing;
+    const x86 = @import("x86_64/asm.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Standard x86-64 Intel prologue/epilogue with CFA register change, offsets, and restores.
+    {
+        var target: x86.Target = .{};
+        var o: Output = .{ .a = a };
+        try assemble(
+            &o,
+            \\.cfi_startproc
+            \\push rbp
+            \\.cfi_def_cfa_offset 16
+            \\.cfi_offset rbp, -16
+            \\mov rbp, rsp
+            \\.cfi_def_cfa_register rbp
+            \\push r12
+            \\.cfi_offset r12, -24
+            \\pop r12
+            \\.cfi_restore r12
+            \\pop rbp
+            \\.cfi_def_cfa rsp, 8
+            \\.cfi_restore rbp
+            \\ret
+            \\.cfi_endproc
+        ,
+            x86.Target.comments,
+            &target,
+        );
+        try o.finish();
+        try t.expectEqual(1, o.cfi.items.len);
+        const proc = o.cfi.items[0];
+        try t.expectEqual(0, proc.start);
+        try t.expectEqual(o.here(), proc.end);
+        try t.expect(!proc.simple);
+        // push rbp (1), mov rbp, rsp (3), push r12 (2), pop r12 (2), pop rbp (1), ret (1) -> 10 bytes.
+        try t.expectEqual(10, proc.end);
+        try t.expectEqualSlices(u8, &.{
+            CfaOp.def_cfa, 7, 8, // initial rsp + 8
+            CfaOp.advance_loc | 1, // after push rbp
+            CfaOp.def_cfa_offset,
+            16,
+            CfaOp.offset | 6, 2, // rbp at CFA - 16
+            CfaOp.advance_loc | 3, // after mov rbp, rsp
+            CfaOp.def_cfa_register, 6, // rbp
+            CfaOp.advance_loc | 2, // after push r12
+            CfaOp.offset | 12, 3, // r12 at CFA - 24
+            CfaOp.advance_loc | 2, // after pop r12
+            CfaOp.restore | 12,
+            CfaOp.advance_loc | 1, // after pop rbp
+            CfaOp.def_cfa,     7, 8, // rsp + 8
+            CfaOp.restore | 6,
+        }, proc.cfa);
+    }
+
+    // AT&T syntax (`%` prefix), DWARF rdx=1 / rcx=2, adjust_cfa_offset, rel_offset,
+    // remember/restore_state, same_value, undefined, positive factored offset, advance_loc1/2,
+    // simple CIE, numeric registers, escape, and ignored metadata.
+    {
+        var target: x86.Target = .{ .att = true };
+        var o: Output = .{ .a = a };
+        try assemble(
+            &o,
+            \\.cfi_sections .eh_frame
+            \\.cfi_startproc
+            \\subq $8, %rsp
+            \\.cfi_adjust_cfa_offset 8
+            \\.cfi_rel_offset %rdx, 0
+            \\.cfi_offset %rcx, 16
+            \\.cfi_offset %fs, 1024
+            \\.cfi_val_offset %rsi, -16
+            \\.cfi_offset %xmm0, -24
+            \\.cfi_remember_state
+            \\addq $8, %rsp
+            \\.cfi_adjust_cfa_offset -8
+            \\retq
+            \\.cfi_restore_state
+            \\.cfi_adjust_cfa_offset 8
+            \\.cfi_same_value %rbx
+            \\.cfi_undefined %rip
+            \\.cfi_escape 0x00, 0x00
+            \\.space 70, 0x90
+            \\.cfi_restore 17
+            \\.space 300, 0x90
+            \\.cfi_def_cfa_offset -16
+            \\.cfi_def_cfa %rsp, -24
+            \\.space 40000, 0x90
+            \\.space 30000, 0x90
+            \\.cfi_def_cfa_offset 16
+            \\retq
+            \\.cfi_endproc
+            \\.cfi_startproc simple
+            \\.cfi_def_cfa 7, 0
+            \\retq
+            \\.cfi_endproc
+        ,
+            x86.Target.comments,
+            &target,
+        );
+        try o.finish();
+        try t.expectEqual(2, o.cfi.items.len);
+        const first = o.cfi.items[0];
+        try t.expect(!first.simple);
+        try t.expectEqualSlices(u8, &.{
+            CfaOp.def_cfa, 7, 8,
+            CfaOp.advance_loc | 4, // subq $8, %rsp (4 bytes)
+            CfaOp.def_cfa_offset, 16, // 8 + 8
+            CfaOp.offset | 1, 2, // rdx=1 at rel 0 -> CFA - 16
+            CfaOp.offset_extended_sf, 2, 0x7e, // rcx=2 at CFA + 16 -> factored -2 (SLEB 0x7e)
+            CfaOp.offset_extended_sf, 54, 0x80, 0x7f, // fs=54 at CFA + 1024 -> factored -128 (2-byte SLEB)
+            CfaOp.val_offset, 4, 2, // rsi=4 val_offset CFA - 16
+            CfaOp.offset | 17,    3, // xmm0=17 at CFA - 24
+            CfaOp.remember_state,
+            CfaOp.advance_loc | 4, // addq $8, %rsp (4 bytes)
+            CfaOp.def_cfa_offset, 8, // 16 - 8
+            CfaOp.advance_loc | 1, // retq (1 byte)
+            CfaOp.restore_state, // cfa_offset restored to 16
+            CfaOp.def_cfa_offset, 24, // 16 + 8
+            CfaOp.same_value, 3, // rbx=3
+            CfaOp.undefined_reg, 16, // rip=16
+            0x00,               0x00, // .cfi_escape
+            CfaOp.advance_loc1, 70,
+            CfaOp.restore | 17,
+            CfaOp.advance_loc2, 0x2c, 0x01, // 300 LE
+            CfaOp.def_cfa_offset_sf, 2, // -16 / -8 = +2
+            CfaOp.def_cfa_sf, 7, 3, // -24 / -8 = +3
+            CfaOp.advance_loc4,   0x70, 0x11, 0x01, 0x00, // 70000 LE
+            CfaOp.def_cfa_offset, 16,
+        }, first.cfa);
+
+        const second = o.cfi.items[1];
+        try t.expect(second.simple);
+        try t.expectEqual(first.end, second.start);
+        try t.expectEqual(first.end + 1, second.end);
+        try t.expectEqualSlices(u8, &.{ CfaOp.def_cfa, 7, 0 }, second.cfa);
+    }
+
+    // Temporary `.pushsection` data inside an open CFI proc suspends text CFI cleanly; multi-global cuts validate.
+    {
+        var target: x86.Target = .{};
+        var o: Output = .{ .a = a, .global = .empty };
+        try assemble(
+            &o,
+            \\.globl f1, f2
+            \\f1:
+            \\.cfi_startproc
+            \\.pushsection .rodata
+            \\.quad 7
+            \\.popsection
+            \\ret
+            \\.cfi_endproc
+            \\f2:
+            \\.cfi_startproc
+            \\ret
+            \\.cfi_endproc
+        ,
+            x86.Target.comments,
+            &target,
+        );
+        try o.finish();
+        try t.expectEqual(2, o.parts.items.len);
+        try t.expectEqual(2, o.cfi.items.len);
+        try t.expectEqual(1, o.data.items.len);
+        try t.expectEqual(o.parts.items[0].start, o.cfi.items[0].start);
+        try t.expectEqual(o.parts.items[1].start, o.cfi.items[1].start);
+
+        var span: Output = .{ .a = a, .global = .empty };
+        try assemble(
+            &span,
+            ".globl a, b\na:\n.cfi_startproc\nret\nb:\nret\n.cfi_endproc",
+            x86.Target.comments,
+            &target,
+        );
+        try t.expectError(error.FallsIntoLabel, span.finish());
+    }
+
+    // Error cases: nested startproc, simple without CFA, unsupported semantics-altering directive,
+    // unaligned offset, unmatched restore_state, bad reg, CFI in .note.GNU-stack, unclosed startproc.
+    for ([_]struct { []const u8, Error }{
+        .{ ".cfi_startproc\n.cfi_startproc\nret\n.cfi_endproc", error.InvalidOperands },
+        .{ ".cfi_startproc simple\n.cfi_def_cfa_offset 16\nret\n.cfi_endproc", error.InvalidOperands },
+        .{ ".cfi_startproc\n.cfi_signal_frame\nret\n.cfi_endproc", error.UnknownInstruction },
+        .{ ".cfi_startproc\n.cfi_negate_ra_state\nret\n.cfi_endproc", error.UnknownInstruction },
+        .{ ".cfi_startproc\n.cfi_escape 0x0e, 16\n.cfi_adjust_cfa_offset 8\nret\n.cfi_endproc", error.InvalidOperands },
+        .{ ".cfi_startproc\n.cfi_offset rbp, -12\nret\n.cfi_endproc", error.ImmediateRange },
+        .{ ".cfi_startproc\n.cfi_restore_state\nret\n.cfi_endproc", error.InvalidOperands },
+        .{ ".cfi_startproc\n.cfi_offset nope, -8\nret\n.cfi_endproc", error.InvalidOperands },
+        .{ ".cfi_startproc\n.section .note.GNU-stack,\"\",@progbits\n.cfi_endproc", error.UnknownInstruction },
+    }) |bad| {
+        var target: x86.Target = .{};
+        var o: Output = .{ .a = a };
+        try t.expectError(bad[1], assemble(&o, bad[0], x86.Target.comments, &target));
+    }
+    {
+        var target: x86.Target = .{};
+        var o: Output = .{ .a = a };
+        try assemble(&o, ".cfi_startproc\nret", x86.Target.comments, &target);
+        try t.expectError(error.InvalidOperands, o.finish());
+    }
+}
+
+test "codegen.assembler CFI encodes AArch64 directives and extended vector registers" {
+    const t = std.testing;
+    const arm = @import("aarch64/asm.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var target: arm.Target = .{};
+    var o: Output = .{ .a = a };
+    try assemble(
+        &o,
+        \\.cfi_startproc
+        \\stp x29, x30, [sp, #-32]!
+        \\.cfi_def_cfa_offset 32
+        \\.cfi_offset x29, -32
+        \\.cfi_offset x30, -24
+        \\.cfi_negate_ra_state
+        \\str d8, [sp, #16]
+        \\.cfi_offset d8, -16
+        \\mov x29, sp
+        \\.cfi_def_cfa_register x29
+        \\ldr d8, [sp, #16]
+        \\.cfi_restore d8
+        \\ldp x29, x30, [sp], #32
+        \\.cfi_def_cfa sp, 0
+        \\.cfi_restore lr
+        \\.cfi_restore fp
+        \\ret
+        \\.cfi_endproc
+    ,
+        arm.Target.comments,
+        &target,
+    );
+    try o.finish();
+    try t.expectEqual(1, o.cfi.items.len);
+    const proc = o.cfi.items[0];
+    try t.expectEqual(0, proc.start);
+    try t.expectEqual(24, proc.end);
+    try t.expect(!proc.simple);
+    try t.expectEqualSlices(u8, &.{
+        CfaOp.def_cfa, 31, 0, // initial sp + 0
+        CfaOp.advance_loc | 4, // stp
+        CfaOp.def_cfa_offset,
+        32,
+        CfaOp.offset | 29, 4, // x29 at CFA - 32
+        CfaOp.offset | 30,     3, // x30 at CFA - 24
+        CfaOp.negate_ra_state,
+        CfaOp.advance_loc | 4, // str d8
+        CfaOp.offset_extended, 72, 2, // d8 = 64 + 8 = 72 at CFA - 16
+        CfaOp.advance_loc | 4, // mov x29, sp
+        CfaOp.def_cfa_register,
+        29,
+        CfaOp.advance_loc | 4, // ldr d8
+        CfaOp.restore_extended,
+        72,
+        CfaOp.advance_loc | 4, // ldp
+        CfaOp.def_cfa,      31,                 0, // sp + 0
+        CfaOp.restore | 30, CfaOp.restore | 29,
+    }, proc.cfa);
+
+    // xzr and malformed leading-dot names are rejected without panicking.
+    for ([_][]const u8{ "xzr", ".bad" }) |reg| {
+        var bad: Output = .{ .a = a };
+        try t.expectError(
+            error.InvalidOperands,
+            assemble(
+                &bad,
+                try fmt.allocPrint(a, ".cfi_startproc\n.cfi_offset {s}, -8\nret\n.cfi_endproc", .{reg}),
+                arm.Target.comments,
                 &target,
             ),
         );

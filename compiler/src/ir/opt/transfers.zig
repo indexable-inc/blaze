@@ -22,7 +22,7 @@ const Transfer = struct { kind: Kind, dest: Id, second: Id, size: u32 };
 
 fn transferAt(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?Transfer {
     const kind = library(m, f, i) orelse return null;
-    if (f.unwinds(i)) return null;
+    if (kind == .bcmp or kind == .strlen or f.unwinds(i)) return null;
     const args = f.callArgsOf(i);
     const n = f.insts.get(args[2]);
     if (n.op != .const_u64 or n.constVal() > @as(u64, if (kind == .memcmp) most_compared else most)) return null;
@@ -37,8 +37,10 @@ fn transferAt(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?Transfer 
 }
 
 /// Whether nothing depends on a 32-bit result but on whether it is zero.
+/// Scans all instructions because layout passes can place a dominated consumer block before `id`.
 fn onlyZero(f: *const ssa.Function, id: Id, depth: u32) bool {
-    for (id + 1..f.insts.len) |user| {
+    for (0..f.insts.len) |user| {
+        if (user == id) continue;
         var inputs = f.operands(user);
         const reads = while (inputs.next()) |input| {
             if (input.value == id) break true;
@@ -61,39 +63,69 @@ fn onlyZero(f: *const ssa.Function, id: Id, depth: u32) bool {
         if (!fine) return false;
         if (!x.op.isCompare() and (depth == 0 or !onlyZero(f, @intCast(user), depth - 1))) return false;
     }
-    // A phi before it reads what the turn before left.
-    for (0..id) |user| {
-        if (f.insts.items(.op)[user] == .phi) for (f.phiArgsOf(user)) |arg| if (arg.value == id) return false;
-    }
     return true;
+}
+
+pub const ComparisonInfo = struct {
+    chosen_sig: ?u8 = null,
+    helper_id: u32 = ssa.NONE,
+    witnesses: [4]u32 = @splat(ssa.NONE),
+    witness_len: u8 = 0,
+};
+
+pub const comparison_signatures = [_][3]ssa.IrType{
+    .{ .u64, .u64, .u64 },
+    .{ .u64, .ptr, .u64 },
+    .{ .ptr, .u64, .u64 },
+    .{ .ptr, .ptr, .u64 },
+};
+
+/// Returns the comparison signature rank (0..3) if instruction `i` in `f` is an eligible dynamic `memcmp` site.
+pub fn comparisonSiteRank(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?u8 {
+    if (f.insts.items(.op)[i] != .call_indirect or library(m, f, i) != .memcmp or f.unwinds(i)) return null;
+    const args = f.callArgsOf(i);
+    const size = args[2];
+    if (f.insts.items(.op)[size] == .const_u64 and f.constValueAt(size) < group) return null;
+    const types = f.insts.items(.ty);
+    if (types[i] != .u64) return null;
+    const actual = [3]ssa.IrType{ types[args[0]], types[args[1]], types[size] };
+    const rank: u8 = for (comparison_signatures, 0..) |sig, r| {
+        if (mem.eql(ssa.IrType, &actual, &sig)) break @intCast(r);
+    } else return null;
+    if (!onlyZero(f, @intCast(i), 3)) return null;
+    return rank;
+}
+
+/// Rewrites all rank-`sig_rank` dynamic `memcmp` sites in function `caller` to call `helper_id`.
+pub fn rewriteComparisonsInFunc(m: *ssa.Module, caller: usize, sig_rank: u8, helper_id: u32) !bool {
+    const f = &m.functions.items[caller];
+    var changed = false;
+    const before = @import("honest.zig").Before.of(f);
+    for (0..f.insts.len) |i| {
+        if (comparisonSiteRank(m, f, i) == sig_rank) {
+            f.insts.items(.op)[i] = .call;
+            f.insts.items(.aux)[i] = helper_id;
+            changed = true;
+        }
+    }
+    if (changed) try before.check(f, "comparisons", true);
+    return changed;
 }
 
 /// Once all known lengths have had their turn, give the remaining equality tests
 /// one shared loop. Ordering still needs the first byte that differs.
 pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
-    // A load of an address has type u64. A computed address can have type ptr.
-    // Pick one exact signature, preferring loaded words regardless of function order.
-    const signatures = [_][3]ssa.IrType{
-        .{ .u64, .u64, .u64 },
-        .{ .u64, .ptr, .u64 },
-        .{ .ptr, .u64, .u64 },
-        .{ .ptr, .ptr, .u64 },
-    };
-    var chosen: usize = signatures.len;
+    return comparisonsTracked(a, m, changes, null);
+}
+
+pub fn comparisonsTracked(a: Allocator, m: *ssa.Module, changes: []bool, info: ?*ComparisonInfo) !void {
+    var chosen: usize = comparison_signatures.len;
     var sites: std.ArrayList(struct { caller: ssa.FnId, call: Id }) = .empty;
     defer sites.deinit(a);
     for (m.functions.items, 0..) |*f, id| {
-        for (f.insts.items(.op), 0..) |op, i| {
-            if (op != .call_indirect or library(m, f, i) != .memcmp or f.unwinds(i)) continue;
-            const args = f.callArgsOf(i);
-            const size = args[2];
-            if (f.insts.items(.op)[size] == .const_u64 and f.constValueAt(size) < group) continue;
-            const types = f.insts.items(.ty);
-            const actual = [3]ssa.IrType{ types[args[0]], types[args[1]], types[size] };
-            const rank = for (signatures, 0..) |sig, rank| {
-                if (mem.eql(ssa.IrType, &actual, &sig)) break rank;
-            } else continue;
-            if (rank > chosen or types[i] != .u64 or !onlyZero(f, @intCast(i), 3)) continue;
+        for (0..f.insts.len) |i| {
+            const rank = comparisonSiteRank(m, f, i) orelse continue;
+            if (rank > chosen) continue;
             if (rank < chosen) sites.clearRetainingCapacity();
             chosen = rank;
             try sites.append(a, .{ .caller = @intCast(id), .call = @intCast(i) });
@@ -101,12 +133,23 @@ pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
     }
     if (sites.items.len == 0) return;
     try m.functions.ensureUnusedCapacity(a, 1);
-    const helper = try m.addFunction(a, try compare(a, &signatures[chosen]));
+    const helper = try m.addFunction(a, try compare(a, &comparison_signatures[chosen]));
     assert(helper < changes.len);
     changes[helper] = true;
+    if (info) |out| {
+        out.chosen_sig = @intCast(chosen);
+        out.helper_id = helper;
+        out.witness_len = 0;
+    }
     var cursor: usize = 0;
     while (cursor < sites.items.len) {
         const caller = sites.items[cursor].caller;
+        if (info) |out| {
+            if (out.witness_len < out.witnesses.len) {
+                out.witnesses[out.witness_len] = caller;
+                out.witness_len += 1;
+            }
+        }
         const f = &m.functions.items[caller];
         const before = @import("honest.zig").Before.of(f);
         while (cursor < sites.items.len and sites.items[cursor].caller == caller) : (cursor += 1) {
@@ -267,6 +310,7 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
                 .memcpy, .memmove => 2 * n,
                 // Two loads, what differs in them and in all so far. Zero before, and the answer behind.
                 .memcmp => 4 * n + 2,
+                .bcmp, .strlen => unreachable,
             };
         }
         // The copy of `dest` that stands last is what the call gave.
@@ -532,5 +576,85 @@ test "byte equality keeps one exact signature and preserves shifted ordering" {
         const selected: usize = if (reverse) 0 else cases.len - 1;
         for (changed, 0..) |yes, i| try t.expectEqual(i == selected or i == cases.len, yes);
         try t.expectEqualSlices(ssa.IrType, &word, m.functions.items[cases.len].param_types[0..3]);
+    }
+}
+
+test "onlyZero inspects consumers placed before memcmp by block layout" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Build a valid SSA CFG where block 2 (`call_block`, laid out after block 1) dominates block 1
+    // (`use_block`, laid out before block 2): entry(0) -> call_block(2) -> use_block(1) | eq_ret(3).
+    // `call_block` checks `sext(memcmp) == 0`; `use_block` checks `sext(memcmp) < 0` (ordering) or
+    // `sext(memcmp) != 0` (equality-only). Both `run` (fixed 32 B) and `comparisons` (dynamic len)
+    // must keep `memcmp` when `use_block` reads the sign, and still lower equality-only consumers.
+    for ([_]bool{ false, true }) |dynamic| {
+        for ([_]bool{ true, false }) |needs_order| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            const sym = try m.internExternSym(a, "memcmp");
+            var b = try ssa.SsaBuilder.init(a, "reordered_memcmp", &.{ .ptr, .ptr, .u64 }, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const use_blk = try b.createBlock();
+            const call_blk = try b.createBlock();
+            const eq_blk = try b.createBlock();
+
+            b.switchToBlock(entry);
+            const p0 = try b.param(0);
+            const p1 = try b.param(1);
+            const dyn_n = try b.param(2);
+            const zero = try b.constU64(0);
+            const s32 = try b.constU64(32);
+            try b.jump(call_blk);
+
+            b.switchToBlock(call_blk);
+            const len = if (dynamic) dyn_n else s32;
+            const raw = try b.callIndirect(try b.externAddr(sym), .u64, &.{ p0, p1, len });
+            const sext = try b.asr(try b.shl(raw, s32), s32);
+            try b.branch(try b.cmp(.cmp_eq, sext, zero), eq_blk, use_blk);
+
+            // `use_blk` has block id 1 < `call_blk` id 2, so its instructions sit before `raw` in `f.insts`.
+            b.switchToBlock(use_blk);
+            const cond = try b.cmp(if (needs_order) .cmp_lt else .cmp_ne, sext, zero);
+            try b.ret(cond);
+
+            b.switchToBlock(eq_blk);
+            try b.ret(zero);
+
+            for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+            const fn_id = try m.addFunction(a, try b.finish());
+            const f = &m.functions.items[fn_id];
+            try ssa.validateFunc(a, f, null);
+            const call_pos = mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect).?;
+            const use_pos = mem.findScalar(
+                ssa.Op,
+                f.insts.items(.op),
+                if (needs_order) .cmp_lt else .cmp_ne,
+            ).?;
+            try t.expect(use_pos < call_pos);
+
+            if (dynamic) {
+                var changed = [_]bool{ false, false };
+                try comparisons(a, &m, &changed);
+                try ssa.validateModule(a, &m);
+                try t.expectEqual(!needs_order, changed[fn_id]);
+                const still_indirect = mem.findScalar(
+                    ssa.Op,
+                    m.functions.items[fn_id].insts.items(.op),
+                    .call_indirect,
+                );
+                try t.expectEqual(needs_order, still_indirect != null);
+            } else {
+                const lowered = try run(a, &m, fn_id);
+                try ssa.validateFunc(a, &m.functions.items[fn_id], null);
+                try t.expectEqual(@as(u32, if (needs_order) 0 else 1), lowered);
+                const still_indirect = mem.findScalar(
+                    ssa.Op,
+                    m.functions.items[fn_id].insts.items(.op),
+                    .call_indirect,
+                );
+                try t.expectEqual(needs_order, still_indirect != null);
+            }
+        }
     }
 }

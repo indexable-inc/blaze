@@ -65,6 +65,11 @@ pub const Set = struct {
         return self.contains(false, "overflow_checks", null);
     }
 
+    /// Whether runtime checks for undefined behavior are enabled in this crate's code.
+    pub fn ubChecks(self: Set) bool {
+        return self.contains(false, "ub_checks", null);
+    }
+
     fn contains(self: Set, target: bool, key: Str, value: ?Str) bool {
         if (value) |s| {
             if (!target and eq(key, "feature")) {

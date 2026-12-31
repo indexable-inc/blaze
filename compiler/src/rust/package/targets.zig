@@ -46,7 +46,7 @@ pub fn discoverTables(a: A, io: Io, tables: []const Table, p: m.Package) ![]cons
         const candidates = if (auto or infer_bin_paths) try source.binaries() else &.{};
         try source.merge(&out, tables, candidates, auto, .bin);
     }
-    if (out.items.len == first) return error.NoBuildTargets;
+    if (out.items.len == first and !try source.others(pkg, tables)) return error.NoBuildTargets;
     return out.items;
 }
 
@@ -265,6 +265,15 @@ const Source = struct {
         return bins.items;
     }
 
+    fn others(self: Source, pkg: Table, tables: []const Table) !bool {
+        var found: Targets = .empty;
+        inline for (.{ "test", "example", "bench" }, .{ "tests", "examples", "benches" }) |kind, folder| {
+            for (tables) |t| if (t.is(kind)) return true;
+            if (try flag(pkg, "auto" ++ folder, true)) try self.below(&found, folder, .@"test");
+        }
+        return found.items.len != 0;
+    }
+
     /// Each file of `folder`, and each folder in it with a `main` in it.
     fn below(self: Source, out: *Targets, comptime folder: S, kind: @FieldType(m.Target, "kind")) !void {
         const dir = self.dir.openDir(self.io, folder, .{ .iterate = true }) catch |err| switch (err) {
@@ -425,6 +434,12 @@ test "rust.package explicit targets and file discovery by edition" {
     }) |failure| {
         try testing.expectError(failure.err, discover(a, io, failure.src, pkg));
     }
+    const bare = "[package]\nbuild=false\nautobins=false\nautolib=false\n";
+    try testing.expectEqual(0, (try discover(a, io, bare ++ "[[bench]]\nname='b'", pkg)).len);
+    try tmp.dir.createDirPath(io, "examples");
+    try tmp.dir.writeFile(io, .{ .sub_path = "examples/e.rs", .data = "" });
+    try testing.expectEqual(0, (try discover(a, io, bare, pkg)).len);
+    try testing.expectError(error.NoBuildTargets, discover(a, io, bare ++ "autoexamples=false", pkg));
     try tmp.dir.createDirPath(io, "tests/big");
     for ([_]S{ "tests/a.rs", "tests/big/main.rs", "tests/big/part.rs", "tests/data.txt" }) |path| {
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });

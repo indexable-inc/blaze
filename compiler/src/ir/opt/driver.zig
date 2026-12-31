@@ -9,19 +9,25 @@ const cfg = @import("cfg.zig");
 const pipeline = @import("pipeline.zig");
 const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
-const inlineActive = @import("inliner.zig").inlineActive;
+const inlineActive = inliner.inlineActive;
+const inlineActiveTracked = inliner.inlineActiveTracked;
+const cross_round = @import("cross_round.zig");
 const heap = std.heap;
 const mem = std.mem;
 const effects = @import("effects.zig");
+const stack_coloring = @import("stack_coloring.zig");
+const inliner = @import("inliner.zig");
 /// Specialized functions and at most one shared byte comparison.
 pub const max_clones = @import("specialize.zig").max_clones + 1;
 const choices = @import("choices.zig");
 const OptStats = pipeline.OptStats;
+pub const CrossRoundStore = cross_round.Store;
 
 /// Whoever keeps optimized functions from one build to the next. What it gives for a function has to be what the
 /// passes would make of it, so its key has all that they read: the body, the facts on its callees and `layout`.
 pub const Kept = struct {
     pub const Stage = union(enum) { round: usize, final };
+    pub const Hit = enum { miss, unchanged, changed };
 
     context: *anyopaque,
     calls: *const struct {
@@ -36,11 +42,13 @@ pub const Kept = struct {
             settled: ?[]const bool,
             team: ?*ssa.jobs.Team,
         ) anyerror!void,
-        /// From any worker, once for each function. True if `f` now is the result.
-        take: *const fn (*anyopaque, Allocator, Allocator, function: usize, f: *Function) anyerror!bool,
-        /// After the last worker, unless one failed.
-        close: *const fn (*anyopaque, *const Module) anyerror!void,
+        /// From any worker, once for each function. Returns whether a cached result was applied and whether `f`
+        /// changed.
+        take: *const fn (*anyopaque, Allocator, Allocator, function: usize, f: *Function, borrowed: bool) anyerror!Hit,
+        /// After the last worker, unless one failed. `unchanged[i]` marks functions left identical by this round.
+        close: *const fn (*anyopaque, *const Module, unchanged: []const bool) anyerror!void,
     },
+    cross_round: ?CrossRoundStore = null,
 };
 
 pub const OptimizeOptions = struct {
@@ -66,6 +74,7 @@ const Round = struct {
     settled: ?[]const bool = null,
     effects_cache: ?*effects.Cache = null,
     effects_dirty: ?[]bool = null,
+    effects_restrict: ?[]const bool = null,
 };
 
 const Goal = enum { dev, release, compact };
@@ -84,6 +93,18 @@ fn sameBody(x: *const Function, y: *const Function) bool {
     return true;
 }
 
+/// Whether two functions have identical metadata and body columns.
+fn sameFunction(x: *const Function, y: *const Function) bool {
+    return x.param_noalias_mask == y.param_noalias_mask and
+        std.meta.eql(x.attrs, y.attrs) and
+        x.param_count == y.param_count and
+        mem.eql(ssa.IrType, x.param_types[0..x.param_count], y.param_types[0..y.param_count]) and
+        x.ret_type == y.ret_type and
+        x.convention == y.convention and
+        x.system_heap == y.system_heap and
+        sameBody(x, y);
+}
+
 /// One round over the functions that `modified` marks, each by itself.
 fn each(
     comptime goal: Goal,
@@ -100,6 +121,8 @@ fn each(
         output: ssa.jobs.Output,
         work_arenas: []heap.ArenaAllocator,
         stats: []OptStats,
+        body_changed: []bool,
+        unchanged: []bool,
         failed: ssa.jobs.First(anyerror),
         round: Round,
 
@@ -113,9 +136,19 @@ fn each(
             const output = self.output.lane(lane);
             const trace = Trace.at(self.module.traces, i);
             if (self.round.kept) |kept| {
-                if (try kept.calls.take(kept.context, output, scratch.allocator(), i, f)) return;
+                switch (try kept.calls.take(kept.context, output, scratch.allocator(), i, f, self.round.borrowed)) {
+                    .miss => {},
+                    .unchanged => return,
+                    .changed => {
+                        self.body_changed[i] = true;
+                        return;
+                    },
+                }
             }
-            if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
+            if (goal == .compact) {
+                self.body_changed[i] = true;
+                return pipeline.compact(output, f, scratch.allocator(), trace);
+            }
             if (f.insts.len == 0 or f.blocks.items.len == 0) return;
             // Isolate intermediate pass rebuilds in a per-lane arena so only the final function
             // body enters the module arena.
@@ -140,7 +173,13 @@ fn each(
                 },
                 trace,
             ));
-            if (!self.round.borrowed and sameBody(f, &copy)) {
+            if (sameFunction(f, &copy)) {
+                self.unchanged[i] = true;
+                if (self.round.borrowed) {
+                    f.* = try copy.clone(output);
+                }
+            } else if (!self.round.borrowed and sameBody(f, &copy)) {
+                self.body_changed[i] = true;
                 const kept_insts = f.insts;
                 const kept_blocks = f.blocks;
                 const kept_preds = f.block_preds;
@@ -153,6 +192,7 @@ fn each(
                 f.phi_incomings = kept_phis;
                 f.call_args = kept_args;
             } else {
+                self.body_changed[i] = true;
                 const fresh = try copy.clone(output);
                 if (!self.round.borrowed) f.deinit(output);
                 f.* = fresh;
@@ -186,7 +226,7 @@ fn each(
     const callees: ssa.CalleeFacts = if (goal == .compact)
         &.{}
     else if (round.effects_cache) |ec| blk: {
-        const res = try ec.refresh(module, round.effects_dirty, team);
+        const res = try ec.refreshRestricted(module, round.effects_dirty, round.effects_restrict, team);
         if (round.effects_dirty) |ed| @memset(ed[0..@min(ed.len, module.functions.items.len)], false);
         break :blk res;
     } else try effects.infer(arena.allocator(), module);
@@ -214,6 +254,10 @@ fn each(
         round.settled,
         team,
     );
+    const body_changed = try arena.allocator().alloc(bool, module.functions.items.len);
+    @memset(body_changed, false);
+    const unchanged = try arena.allocator().alloc(bool, module.functions.items.len);
+    @memset(unchanged, false);
     var batch: Batch = .{
         .module = module,
         .callees = callees,
@@ -221,6 +265,8 @@ fn each(
         .output = .{ .child = allocator },
         .work_arenas = work_arenas,
         .stats = stats,
+        .body_changed = body_changed,
+        .unchanged = unchanged,
         .failed = try .init(arena.allocator(), workers),
         .round = round,
     };
@@ -228,12 +274,12 @@ fn each(
     try batch.failed.check();
     if (round.effects_dirty) |ed| {
         for (order[0..n]) |i| {
-            if (i < ed.len) {
+            if (body_changed[i] and i < ed.len) {
                 ed[i] = true;
             }
         }
     }
-    if (round.kept) |kept| try kept.calls.close(kept.context, module);
+    if (round.kept) |kept| try kept.calls.close(kept.context, module, unchanged);
     var total: OptStats = .{};
     for (stats) |s| total.merge(s);
     return total;
@@ -249,13 +295,35 @@ pub fn finish(
 ) !void {
     _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, .{ .module = module }, trace);
     scratch.reset();
+    if (runs(.stack_coloring)) {
+        if (try stack_coloring.runFunc(allocator, func, module, &.{}, scratch.allocator())) {
+            if (trace) |t| try t.record(func, "stack_coloring");
+        }
+        scratch.reset();
+    }
 }
 
 /// Small code: one short round. The columns are borrowed.
 pub fn compactModule(allocator: Allocator, module: *Module, kept: ?Kept) !void {
     const lease = try ssa.jobs.lease(module.functions.items.len, 0);
     defer if (lease) |owned| owned.release();
-    _ = try each(.compact, allocator, module, null, if (lease) |owned| owned.pool else null, .{ .kept = kept });
+    const team = if (lease) |owned| owned.pool else null;
+    _ = try each(.compact, allocator, module, null, team, .{ .kept = kept });
+    if (runs(.stack_coloring)) {
+        var any_cand = false;
+        for (module.functions.items) |*f| {
+            if (stack_coloring.hasCandidates(f)) {
+                any_cand = true;
+                break;
+            }
+        }
+        if (any_cand) {
+            var arena = heap.ArenaAllocator.init(heap.smp_allocator);
+            defer arena.deinit();
+            const callees = try effects.infer(arena.allocator(), module);
+            _ = try stack_coloring.runModule(allocator, module, callees, true, team);
+        }
+    }
 }
 
 pub fn optimizeModule(allocator: Allocator, module: *Module) !OptStats {
@@ -277,7 +345,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     const lease = try ssa.jobs.lease(module.functions.items.len, opts.jobs);
     defer if (lease) |owned| owned.release();
     var total: OptStats = .{};
-    const changes = try allocator.alloc(bool, module.functions.items.len + max_clones);
+    const changes = try allocator.alloc(bool, module.functions.items.len + max_clones + 1);
     errdefer if (pending != null) allocator.free(changes);
     defer if (pending == null) allocator.free(changes);
     if (pending) |p| p.* = changes;
@@ -292,117 +360,194 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     defer effects_cache.deinit();
     const effects_dirty = try scratch.alloc(bool, changes.len);
     @memset(effects_dirty, true);
-    var round: usize = 0;
-    while (true) : (round += 1) {
-        const funcs = module.functions.items;
-        const modified = changes[0..funcs.len];
-        if (pending != null) {
-            // Once all calls are gone, the emitter can own the final cleanup.
-            for (funcs) |*f| {
-                const ops = f.insts.items(.op);
-                if (mem.findScalar(ssa.Op, ops, .call) != null or mem.findScalar(ssa.Op, ops, .call_indirect) != null) {
-                    break;
-                }
-            } else break;
+    const xr_store: ?CrossRoundStore = if (pending == null and opts.kept != null) opts.kept.?.cross_round else null;
+    var replay_outcome: cross_round.ReplayOutcome = .fallback;
+    if (xr_store) |store| {
+        replay_outcome = try cross_round.tryReplay(
+            allocator,
+            module,
+            opts,
+            store,
+            team,
+            changes,
+            &effects_cache,
+            effects_dirty,
+            each,
+        );
+        if (replay_outcome == .complete) return total;
+        if (replay_outcome == .fallback) {
+            @memset(changes, true);
+            @memset(effects_dirty, true);
+            effects_cache.initialized = false;
         }
-        total.merge(try each(.release, allocator, module, modified, team, .{
-            .kept = opts.kept,
-            .stage = .{ .round = round },
-            .layout = opts.hot_cold_layout,
-            .borrowed = round == 0 and opts.borrowed,
-            .last = false,
-            .vectors = opts.vectors,
-            .effects_cache = &effects_cache,
-            .effects_dirty = effects_dirty,
-        }));
-        const peval_mod = try scratch.alloc(bool, funcs.len);
-        @memcpy(peval_mod, modified);
-        const peval_hits = if (runs(.evaluation))
-            try @import("peval.zig").runModuleWithTeam(allocator, module, peval_mod, team)
-        else
-            0;
-        if (peval_hits != 0) {
-            for (modified, peval_mod, 0..) |*m, p, i| {
-                m.* = m.* or p;
-                if (p) effects_dirty[i] = true;
-            }
-        }
-        if (work) |*w| {
-            try w.refresh(scratch, funcs, modified, round == 1);
-        } else {
-            work = try Work.init(scratch, changes.len);
-        }
-        const before = funcs.len;
-        const inlined = if (runs(.inlining))
-            try inlineActive(allocator, module, choices.limits.leaf, modified, round == 0, team, &work.?)
-        else
-            0;
-        for (modified, 0..) |m, i| {
-            if (m) {
-                effects_dirty[i] = true;
-            }
-        }
-        if (peval_hits != 0) {
-            for (modified[0..peval_mod.len], peval_mod) |*m, p| m.* = m.* or p;
-        }
-        try Trace.capture(module, "specialize");
-        // Only the first pass can introduce specialized copies. Subsequent
-        // rewrites consume caller fuel, remove pads or resolve indirect edges.
-        if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
-        @memset(changes[before..module.functions.items.len], true);
-        @memset(effects_dirty[before..module.functions.items.len], true);
     }
-    // Inlining leaves most callees unreachable; drop them before post-inlining passes and final cleanup.
-    try @import("reach.zig").run(allocator, module, .functions);
+
+    var recorder_storage: cross_round.Recorder = undefined;
+    var recorder: ?*cross_round.Recorder = null;
+    defer if (recorder) |rec| rec.deinit();
+    const record_xr = xr_store != null and
+        replay_outcome == .fallback and
+        module.entries != null and
+        module.sections.items.len == 0 and
+        module.traces == null and
+        choices.left == null;
+    if (record_xr) {
+        try recorder_storage.initInPlace(module, opts.hot_cold_layout, opts.vectors, team);
+        recorder = &recorder_storage;
+    }
+
+    if (replay_outcome == .fallback) {
+        var round: usize = 0;
+        while (true) : (round += 1) {
+            const funcs = module.functions.items;
+            const modified = changes[0..funcs.len];
+            if (pending != null) {
+                // Once all calls are gone, the emitter can own the final cleanup.
+                for (funcs) |*f| {
+                    const ops = f.insts.items(.op);
+                    if (mem.findScalar(ssa.Op, ops, .call) != null or
+                        mem.findScalar(ssa.Op, ops, .call_indirect) != null)
+                    {
+                        break;
+                    }
+                } else break;
+            }
+            total.merge(try each(.release, allocator, module, modified, team, .{
+                .kept = opts.kept,
+                .stage = .{ .round = round },
+                .layout = opts.hot_cold_layout,
+                .borrowed = round == 0 and opts.borrowed,
+                .last = false,
+                .vectors = opts.vectors,
+                .effects_cache = &effects_cache,
+                .effects_dirty = effects_dirty,
+            }));
+            if (recorder) |rec| try rec.noteRoundEffects(effects_cache.facts.items);
+            const peval_mod = try scratch.alloc(bool, funcs.len);
+            @memcpy(peval_mod, modified);
+            const peval_hook: ?*@import("peval.zig").RodataHook = if (recorder) |rec| blk: {
+                rec.peval_hook.round = @intCast(@min(round, std.math.maxInt(u16)));
+                break :blk &rec.peval_hook;
+            } else null;
+            const peval_hits = if (runs(.evaluation))
+                try @import("peval.zig").runModuleTracked(allocator, module, peval_mod, team, peval_hook)
+            else
+                0;
+            if (peval_hits != 0) {
+                for (modified, peval_mod, 0..) |*m, p, i| {
+                    m.* = m.* or p;
+                    if (p) effects_dirty[i] = true;
+                }
+            }
+            if (work) |*w| {
+                try w.refresh(scratch, funcs, modified);
+            } else {
+                work = try Work.init(scratch, changes.len);
+            }
+            const before = funcs.len;
+            const inline_hook: ?*inliner.InlineHook = if (recorder) |rec| blk: {
+                rec.inline_hook.round = @intCast(@min(round, std.math.maxInt(u16)));
+                break :blk &rec.inline_hook;
+            } else null;
+            const inlined = if (runs(.inlining))
+                try inlineActiveTracked(
+                    allocator,
+                    module,
+                    choices.limits.leaf,
+                    modified,
+                    round == 0,
+                    team,
+                    &work.?,
+                    inline_hook,
+                )
+            else
+                0;
+            for (modified, 0..) |m, i| {
+                if (m) {
+                    effects_dirty[i] = true;
+                }
+            }
+            if (peval_hits != 0) {
+                for (modified[0..peval_mod.len], peval_mod) |*m, p| m.* = m.* or p;
+            }
+            try Trace.capture(module, "specialize");
+            // Only the first pass can introduce specialized copies. Subsequent
+            // rewrites consume caller fuel, remove pads or resolve indirect edges.
+            if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) {
+                if (recorder) |rec| rec.num_rounds = @intCast(@min(round + 1, std.math.maxInt(u16)));
+                break;
+            }
+            @memset(changes[before..module.functions.items.len], true);
+            @memset(effects_dirty[before..module.functions.items.len], true);
+        }
+        // Inlining leaves most callees unreachable; drop them before post-inlining passes and final cleanup.
+        if (opts.borrowed) {
+            try ssa.Devirt.clearTagsCow(allocator, module, null);
+        } else {
+            ssa.Devirt.clearTags(module);
+        }
+        try @import("reach.zig").run(allocator, module, .functions);
+    }
     std.debug.assert(module.functions.items.len <= changes.len);
-    for (module.functions.items, 0..) |*f, i| {
-        if (f.absent()) {
-            changes[i] = false;
-            if (effects_cache.initialized and i < effects_cache.facts.items.len) {
-                const prev = effects_cache.facts.items[i];
-                if (effects_cache.callees.items[i].len != 0 or
-                    prev.pure or prev.readonly or prev.writes_only_arg0 or prev.nounwind or prev.removable or
-                    prev.lent != 0 or prev.unwritten != 0)
-                {
+    if (replay_outcome != .post_abi_only) {
+        for (module.functions.items, 0..) |*f, i| {
+            if (f.absent()) {
+                changes[i] = false;
+                if (effects_cache.initialized and i < effects_cache.facts.items.len) {
+                    const prev = effects_cache.facts.items[i];
+                    if (effects_cache.callees.items[i].len != 0 or
+                        prev.pure or prev.readonly or prev.writes_only_arg0 or prev.nounwind or prev.removable or
+                        prev.lent != 0 or prev.unwritten != 0)
+                    {
+                        effects_dirty[i] = true;
+                    }
+                }
+            }
+        }
+        if (recorder) |rec| {
+            try rec.captureMid(module);
+            const mid_facts = try effects_cache.refresh(module, effects_dirty, team);
+            @memset(effects_dirty[0..@min(effects_dirty.len, module.functions.items.len)], false);
+            try rec.capturePostMidEffects(mid_facts);
+        }
+        if (runs(.tail_cycles)) {
+            try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
+            for (changes[0..module.functions.items.len], 0..) |c, i| {
+                if (c) {
                     effects_dirty[i] = true;
                 }
             }
         }
-    }
-    if (runs(.tail_cycles)) {
-        try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
-        for (changes[0..module.functions.items.len], 0..) |c, i| {
-            if (c) {
-                effects_dirty[i] = true;
+        try Trace.capture(module, "tail-cycle");
+        if (opts.vectors and runs(.transfers)) {
+            const before_cmp = module.functions.items.len;
+            const cmp_info = if (recorder) |rec| &rec.cmp_info else null;
+            try @import("transfers.zig").comparisonsTracked(allocator, module, changes, cmp_info);
+            for (changes[0..module.functions.items.len], 0..) |c, i| {
+                if (c) {
+                    effects_dirty[i] = true;
+                }
+            }
+            if (module.functions.items.len > before_cmp) {
+                @memset(effects_dirty[before_cmp..module.functions.items.len], true);
             }
         }
-    }
-    try Trace.capture(module, "tail-cycle");
-    if (opts.vectors and runs(.transfers)) {
-        const before_cmp = module.functions.items.len;
-        try @import("transfers.zig").comparisons(allocator, module, changes);
-        for (changes[0..module.functions.items.len], 0..) |c, i| {
-            if (c) {
-                effects_dirty[i] = true;
-            }
+        try Trace.capture(module, "comparisons");
+        if (runs(.internal_abi)) {
+            const abi_hook = if (recorder) |rec| &rec.abi_hook else null;
+            _ = try @import("internal_abi.zig").runWithTracked(
+                allocator,
+                scratch,
+                module,
+                changes[0..module.functions.items.len],
+                &effects_cache,
+                effects_dirty,
+                team,
+                abi_hook,
+            );
         }
-        if (module.functions.items.len > before_cmp) {
-            @memset(effects_dirty[before_cmp..module.functions.items.len], true);
-        }
+        try Trace.capture(module, "internal-abi");
     }
-    try Trace.capture(module, "comparisons");
-    if (runs(.internal_abi)) {
-        _ = try @import("internal_abi.zig").runWith(
-            allocator,
-            scratch,
-            module,
-            changes[0..module.functions.items.len],
-            &effects_cache,
-            effects_dirty,
-            team,
-        );
-    }
-    try Trace.capture(module, "internal-abi");
     // Charge stack space to the final caller, after all inlining. Proofs of the front end have said all they can by
     // now. What stands for a division comes last, when no pass wants to read the division any more.
     const n_final = module.functions.items.len;
@@ -456,13 +601,12 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
             ) != null;
             if (forgot or trusted or gathered or divides or pipeline.hasBorrows(f)) self.changes[i] = true;
-            if (self.vectors and
-                !self.changes[i] and
-                !self.short_copy_cand[i] and
+            const has_wide = self.vectors and
                 (@import("loop_lanes.zig").candidate(f) or
                     @import("loop_unroll.zig").candidate(f) or
-                    @import("slp.zig").candidate(f)))
-            {
+                    @import("slp.zig").candidate(f));
+            const has_diamond = runs(.diamonds) and @import("fast_math.zig").hasCheapDiamond(f);
+            if (!self.changes[i] and !self.short_copy_cand[i] and (has_wide or has_diamond)) {
                 self.changes[i] = true;
                 self.settled[i] = true;
             }
@@ -488,8 +632,15 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         var local = heap.ArenaAllocator.init(heap.smp_allocator);
         defer local.deinit();
         const called: Before = .of(f);
+        const had_masks = copies.masks != null;
         const written = try copies.run(allocator, module, i, local.allocator());
         try called.check(f, "short_copies", written);
+        if (!had_masks and copies.masks != null) {
+            if (recorder) |rec| {
+                rec.short_copies_masks_rel_off = copies.masks.? - rec.old_tables_start;
+                rec.short_copies_witness = @intCast(i);
+            }
+        }
         if (written) {
             effects_dirty[i] = true;
             changes[i] = true;
@@ -504,6 +655,11 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             settled[i] = true;
         }
     }
+    if (recorder) |rec| {
+        const pre_facts = try effects_cache.refresh(module, effects_dirty, team);
+        @memset(effects_dirty[0..@min(effects_dirty.len, module.functions.items.len)], false);
+        try rec.capturePreFinalEffects(pre_facts);
+    }
     const again = mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
     if (pending == null and again) {
         total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{
@@ -515,6 +671,17 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             .effects_cache = &effects_cache,
             .effects_dirty = effects_dirty,
         }));
+    }
+    if (pending == null and runs(.stack_coloring)) {
+        const callees = try effects_cache.refresh(module, effects_dirty, team);
+        if (recorder) |rec| try rec.capturePostFinalEffects(callees);
+        _ = try stack_coloring.runModule(allocator, module, callees, opts.borrowed, team);
+    } else if (recorder) |rec| {
+        const callees = try effects_cache.refresh(module, effects_dirty, team);
+        try rec.capturePostFinalEffects(callees);
+    }
+    if (recorder) |rec| {
+        try rec.publish(module, xr_store.?, team);
     }
     return total;
 }

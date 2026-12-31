@@ -37,9 +37,7 @@ pub fn all(q: *Database.Worker, uses: *Uses) !void {
                     const r = c.path(p) orelse continue;
                     if (r.unresolved != 0 or r.res != .def) continue;
                     if (q.kind(r.res.def) != .trait) continue;
-                    const segments = t.list(t.as(.path, p.node).segments);
-                    if (segments.len == 0) continue;
-                    const args = t.as(.segment, segments[segments.len - 1]).args;
+                    const args = t.lastArgs(p.node);
                     if (args == .none or t.tag(args) != .angle_args) continue;
                     const owner = c.owners.get(p) orelse continue;
                     for (t.list(t.as(.angle_args, args).args)) |x| {

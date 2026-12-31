@@ -33,6 +33,8 @@ const Mask = derived.Mask;
 const NONE = ssa.NONE;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const mem = std.mem;
+const enums = std.enums;
+const heap = std.heap;
 
 const Object = struct { at: Id, outlives: bool };
 const Use = struct {
@@ -79,6 +81,7 @@ const Loops = struct {
     /// By instruction: the field that it reads or writes.
     field_of: []u32,
     callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
     /// A call in the loop may leave the function.
     leaves: bool = false,
 
@@ -126,7 +129,7 @@ const Loops = struct {
                 l.leaves = l.leaves or switch (op) {
                     .call => !l.f.unwinds(i) and
                         !(l.f.insts.items(.aux)[i] < l.callees.len and l.callees[l.f.insts.items(.aux)[i]].nounwind),
-                    .call_indirect => !l.f.unwinds(i),
+                    .call_indirect => !l.f.unwinds(i) and derived.library(l.module, l.f, i) == null,
                     else => false,
                 };
                 if (derived.forwards(op) or derived.compares(op)) continue;
@@ -242,9 +245,9 @@ pub fn room(f: *const ssa.Function, v: Id) ?u64 {
 
 test "a loop carries a whole double even when the loads read bits" {
     const Case = enum { whole, mixed, narrow };
-    for (std.enums.values(Case)) |case| {
+    for (enums.values(Case)) |case| {
         const t = std.testing;
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "bits", &.{ .u64, .u64 }, .u64);
@@ -297,9 +300,9 @@ test "a loop carries a whole double even when the loads read bits" {
 
 test "a loop carries a 16-byte vector field in registers and writes it back on exit" {
     const Case = enum { input, overlap };
-    for (std.enums.values(Case)) |case| {
+    for (enums.values(Case)) |case| {
         const t = std.testing;
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "vec_field", &.{ .ptr, .u64 }, .u64);
@@ -414,6 +417,7 @@ pub fn run(
         .members = try scratch.alloc(Block, blocks),
         .field_of = try scratch.alloc(u32, n),
         .callees = callees,
+        .module = module,
     };
     @memset(l.field_of, NONE);
     for (f.blocks.items, 0..) |block, b| @memset(l.home[block.inst_start..block.inst_end], @intCast(b));
@@ -543,7 +547,7 @@ fn rewrite(a: Allocator, l: *Loops) !void {
 
 test "a field that a loop changes is a value there and in its place behind it, if nobody can look in between" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var module: ssa.Module = .{};
@@ -566,7 +570,7 @@ test "a field that a loop changes is a value there and in its place behind it, i
         quiet,
         fresh,
     };
-    for (std.enums.values(Case)) |case| {
+    for (enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         // A hash with a buffer at 0 and its state at 36, which takes in the words of `bytes`.
         var b = try ssa.SsaBuilder.init(a, "update", &.{ .ptr, .ptr, .u64 }, .u64);
@@ -650,5 +654,94 @@ test "a field that a loop changes is a value there and in its place behind it, i
         );
         // The way past the loop has nothing to read or write back, so both edges of the loop get a block.
         try t.expectEqual(@as(usize, if (case == .both_ways) 6 else 4), f.blocks.items.len);
+    }
+}
+
+test "a loop keeps exclusive struct fields promoted across C-library call_indirect to a disjoint buffer" {
+    const t = std.testing;
+    const Case = enum {
+        memcpy_disjoint,
+        memmove_disjoint,
+        memset_disjoint,
+        memcmp_disjoint,
+        memcpy_self,
+        unknown_call,
+    };
+    for (enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var module: ssa.Module = .{};
+        const sym_name: []const u8 = switch (case) {
+            .memcpy_disjoint, .memcpy_self => "memcpy",
+            .memmove_disjoint => "memmove",
+            .memset_disjoint => "memset",
+            .memcmp_disjoint => "memcmp",
+            .unknown_call => "custom_fn",
+        };
+        const sym = try module.internExternSym(a, sym_name);
+
+        // `&mut Vec`-shaped struct: offset 0 = buf ptr, offset 16 = len.
+        var b = try ssa.SsaBuilder.init(a, "vec_copy_loop", &.{ .ptr, .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const vec = try b.param(0);
+        b.insts.items(.rhs)[vec] = @bitCast(ssa.Borrow{
+            .input = 0,
+            .exclusive = true,
+            .alignment = 8,
+            .bytes = 24,
+        });
+        const src = try b.param(1);
+        const count = try b.param(2);
+        const one = try b.constU64(1);
+        const eight = try b.constU64(8);
+        const callee = try b.externAddr(sym);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, count), body, exit);
+
+        b.switchToBlock(body);
+        const buf = try b.load64(vec, 0);
+        const len = try b.load64(vec, 16);
+        const dst = if (case == .memcpy_self) vec else try b.add(buf, len);
+        const arg1 = if (case == .memset_disjoint) try b.constU64(0) else src;
+        _ = try b.callIndirect(callee, .void, &.{ dst, arg1, eight });
+        try b.store64(vec, try b.add(len, eight), 16);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(head);
+
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(vec, 16));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        f.param_noalias_mask = 1;
+
+        const changed = try run(a, &f, &.{}, &module, a);
+        try ssa.validateFunc(a, &f, null);
+        if (case == .memcpy_self) {
+            try t.expect(!changed);
+            continue;
+        }
+        try t.expect(changed);
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const body_ops = f.insts.items(.op)[f.blocks.items[body].inst_start..f.blocks.items[body].inst_end];
+        if (case == .unknown_call) {
+            // Read-only `vec.buf` may still be hoisted, but mutated `vec.len` must stay in memory across unwinding
+            // calls.
+            try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, body_ops, .load64));
+            try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, body_ops, .store64));
+        } else {
+            try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, body_ops, .load64));
+            try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, body_ops, .store64));
+        }
     }
 }

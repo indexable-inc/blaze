@@ -436,6 +436,7 @@ const Shared = struct {
         if (d == Def.none) return;
         const c = s.f.db.crates.unkept[d.crate];
         const own = s.digests[i * parts ..][0..parts];
+        @memset(own, 0);
         if (c.children(d).len != 0) own[@backingInt(Part.children)] = s.f.children(d);
         if (c.traits.get(d)) |list| {
             var out: Sink = .{};
@@ -1073,6 +1074,9 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         \\fn four() { fn five() {} five() }
         \\fn six<X: T>(x: X) -> u8 { 6 }
         \\fn nine() -> u8 { struct N; impl T for N { fn t(&self) -> u8 { fn ten() -> u8 { 10 } ten() } const N: usize = 0; } N.t() }
+        \\fn wide(n: [u8; { fn own() -> usize { 12 } 1 }]) { let c = || 11; }
+        \\fn later(n: [u8; { let g = async || 1; 1 }]) { let c = || 15; }
+        \\fn marked(n: [u8; { let g = #[inline] || 1; 1 }]) { let c = || 18; }
         \\#[cfg(any())] mod off { use super::*; fn seven() { 7 } }
         \\#[cfg(any())] fn eight() { 8 }
     ;
@@ -1115,6 +1119,13 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "{ 6 }", "{ union Own { a: u8 } impl Own { fn own(self) -> u8 { 6 } } Own { a: 1 }.own() }", true },
         .{ "{ 6 }", "{ #[lang = \"own\"] struct Own; 6 }", false },
         .{ "{ 6 }", "{ extern \"C\" { fn own(); } 6 }", false },
+        // The signature has a block with an item, which gets a new module. That item's own body is like any other.
+        .{ "|| 11", "|| 13", false },
+        .{ "{ 12 }", "{ let x = 13; x }", true },
+        // A closure with an attribute there gets a new definition too, as `Splice.next` matches none that has one.
+        .{ "|| 18", "|| 19", false },
+        // The two closures of an async one in the signature share a place.
+        .{ "|| 15", "|| 17", true },
         .{ "{ 7 }", "{ missing } struct Seven; #[cfg(any())] mod inner {}", true },
         .{ "{ 8 }", "{ let x = 9; }", true },
         .{ "{ 10 }", "{ let c = || 11; c() }", true },
