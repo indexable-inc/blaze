@@ -116,8 +116,12 @@ fn letter(w: W, c: u21, quote: u8) Io.Writer.Error!void {
         '\\' => return w.writeAll("\\\\"),
         else => if (c == quote) return w.print("\\{u}", .{c}),
     }
-    if (std.sort.binarySearch([2]u21, &unseen, c, order) != null) return w.print("\\u{{{x}}}", .{c});
+    if (!visible(c)) return w.print("\\u{{{x}}}", .{c});
     try w.print("{u}", .{c});
+}
+
+pub fn visible(c: u21) bool {
+    return c != 0 and std.sort.binarySearch([2]u21, &unseen, c, order) == null;
 }
 
 fn order(c: u21, run: [2]u21) std.math.Order {

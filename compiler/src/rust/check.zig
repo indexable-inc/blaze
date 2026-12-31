@@ -124,6 +124,12 @@ pub const BodyCode = union(std.meta.Tag(Refusal.Code)) {
     typed: typed_tree.Code,
     flow: FlowCode,
 
+    comptime {
+        for (std.meta.fieldNames(BodyCode)) |name| {
+            std.debug.assert(@FieldType(BodyCode, name).stage == @field(std.meta.Tag(BodyCode), name));
+        }
+    }
+
     pub fn cause(x: BodyCode) Cause {
         return switch (x) {
             inline else => |code, step| @unionInit(Cause, @tagName(step), code),
@@ -1534,7 +1540,7 @@ test "rust.check a repeated body fault keeps its code, type and evaluation conte
     }) |case| {
         const code, const ty_text, const context, const calls = case;
         var kept = switch (code) {
-            inline else => |c, step| try Kept.inBody(&q, d, step, c, ty_text),
+            inline else => |c| try Kept.inBody(&q, d, c, ty_text),
         };
         for (calls) |name| kept = try kept.during(&q, a, name);
         try testing.expectEqual(error.Reported, q.repeat(d, kept));

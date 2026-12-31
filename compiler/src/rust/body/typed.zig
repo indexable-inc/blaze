@@ -386,6 +386,8 @@ pub const Code = enum(u16) {
         };
     }
 
+    pub const stage = .typed;
+
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .bad_code, .fallible_static, .counterexample, .newer_method => .wrong,

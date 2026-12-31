@@ -219,7 +219,7 @@ pub const Checked = union(enum) {
 
         /// For who asks for the body and leaves this at its own definition.
         pub fn refusal(f: Fault, q: *Worker) A.Error!diagnostic.Kept {
-            return .inBody(q, f.body, .typed, f.code, f.left);
+            return .inBody(q, f.body, f.code, f.left);
         }
     };
     pub const Refused = struct {
@@ -582,7 +582,7 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
         .errors => |list| list,
         .faults => |fs| {
             const f = fs[0];
-            return q.repeat(d, try .inBody(q, f.body, .typed, f.code, try leftText(q, at.ts, f)));
+            return q.repeat(d, try .inBody(q, f.body, f.code, try leftText(q, at.ts, f)));
         },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))

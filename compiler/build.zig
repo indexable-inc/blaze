@@ -517,14 +517,22 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
         .optimize = .safe,
         .link_libc = true,
     });
-    host.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }),
-    );
-    host.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = b.graph.host }),
-    );
+    const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
+    for ([_]*Build.Module{ host, there }) |dev| {
+        const dest = dev.resolved_target.?;
+        dev.addImport(
+            "rust_lexer",
+            b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = dest }),
+        );
+        dev.addImport(
+            "rust_escape",
+            b.createModule(.{ .root_source_file = b.path("src/rust/types/escape.zig"), .target = dest }),
+        );
+        dev.addImport(
+            "sample_report",
+            b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = dest }),
+        );
+    }
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -548,15 +556,6 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     b.step("dev", "Install the maintainer's tools in compiler/tools/bin").dependOn(&put.step);
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
-    const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
-    there.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }),
-    );
-    there.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = target }),
-    );
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));
