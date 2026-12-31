@@ -876,7 +876,7 @@ test "rust.reuse programs share the bodies of a library, and an edit checks only
     }
 }
 
-test "rust.reuse programs share a body only while the build script of its library prints the same" {
+test "rust.reuse recheck a library when a build script changes the active lint in cfg_attr" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

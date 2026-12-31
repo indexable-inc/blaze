@@ -340,6 +340,8 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
     const far =
         "#[rustc_builtin_macro(line)] macro_rules! row {()=>{}} macro_rules! far { () => {row!()}; ($x:tt $($xs:tt)*) => {far!($($xs)*)} } fn f()->u32 { far!(" ++ steps ++ ") }";
     const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
+    const copy = "#[rustc_diagnostic_item=\"Copy\"] #[lang=\"copy\"] trait Bitwise {} " ++
+        "#[rustc_builtin_macro(Copy)] pub macro Bits($t:item){} #[derive(Bits)] struct S;";
     const many: [520]u8 = @splat(',');
     const items =
         "macro_rules! gone { () => {}; ($x:tt $($xs:tt)*) => {gone!{$($xs)*}} } macro_rules! last {()=>{pub struct Last;}} macro_rules! eat { () => {last!{}}; ($x:tt $($xs:tt)*) => {eat!{$($xs)*}} } mod m { eat!{" ++ many ++ "} } use m::Last;";
@@ -361,6 +363,8 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
             0,
         },
         .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
+        .{ "#![recursion_limit=\"0\"]" ++ copy, 1 },
+        .{ "#![recursion_limit=\"1\"]" ++ copy, 0 },
     }) |case| {
         var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();

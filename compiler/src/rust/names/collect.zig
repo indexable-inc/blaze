@@ -26,6 +26,11 @@ const Context = struct {
     macro_depth: u32 = 0,
     /// Parent node in `Walk.orders` (`0` at the crate root), so deferred expansions keep source order.
     order: u32 = 0,
+
+    fn derived(c: *const Crate, scope: Def, at: Place) Context {
+        const from = written(c, at.buffer);
+        return .{ .parent = scope, .scope = scope, .dir = Dir.root(from.file), .macro_depth = from.depth };
+    }
 };
 const OrderNode = struct { parent: u32, index: u32, depth: u32 };
 
@@ -275,7 +280,7 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
 }
 
 /// The file that a buffer's items are in, which `include!` can have read, and how many calls deep the buffer is.
-fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
+pub fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
     var depth: u32 = 0;
     var source = buf;
     var included: ?[]const u8 = null;
@@ -299,8 +304,6 @@ fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u
 /// this one, up to here: their own sites say nothing of where in them this block is.
 pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import("late.zig").Walk) !Def {
     const buf = at.buffer;
-    // A macro can emit another function containing the same invocation.
-    // The late queue resets its walk depth at each function.
     const from = written(c, buf);
     if (from.depth > recursion.ofCrate(c)) {
         try c.fault(at, .recursion_limit, "block item expansion");
@@ -1012,8 +1015,7 @@ const Walk = struct {
     }
 
     pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
-        const ctx: Context = .{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) };
-        try w.collectOutput(ctx, at, tokens);
+        try w.collectOutput(.derived(w.c, scope, at), at, tokens);
     }
 
     // Reject before queuing or expanding. Procedural macros run user code and builtins can reserve the next buffer.
@@ -1116,14 +1118,7 @@ const Walk = struct {
         site: @import("../syntax/tokens.zig").Tokens.Origin,
     ) !void {
         const c = w.c;
-        const scope = c.scope(d);
-        const from = written(c, at.buffer);
-        const ctx: Context = .{
-            .parent = scope,
-            .scope = scope,
-            .dir = Dir.root(from.file),
-            .macro_depth = from.depth,
-        };
+        const ctx = Context.derived(c, c.scope(d), at);
         if (try w.rejectAtLimit(ctx, at)) return;
         const input = proc.deriveInput(c, d, at) catch |err| {
             if (err == error.OutOfMemory) return err;

@@ -53,7 +53,13 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         .param_impl,
         => return,
     }
-    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place };
+    var w: Walk = .{
+        .a = a,
+        .c = c,
+        .owner = owner,
+        .at = row.place,
+        .macro_depth = collect.written(c, row.place.buffer).depth,
+    };
     defer {
         w.heads.deinit(a);
         w.stack.deinit(a);
@@ -127,7 +133,7 @@ pub const Walk = struct {
     fixed: bool = false,
     depth: u32 = 0,
     recursion: u32 = 0,
-    macro_depth: u32 = 0,
+    macro_depth: u32,
     canonical: ?struct { start: usize, end: usize } = null,
     /// Where the names of the pattern or parameter list being read begin: each is new there. Null: nothing binds.
     pattern: ?usize = null,

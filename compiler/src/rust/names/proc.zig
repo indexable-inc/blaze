@@ -575,6 +575,8 @@ pub const Fake = struct {
 test "rust.names procedural macros run in batches, and see their input after cfg" {
     const t = std.testing;
     const front = @import("crate.zig");
+    const generated_fn = " macro_rules! outer { () => { fn f() { struct Local; m::build!{} } } } outer!();";
+    const generated_expr = " macro_rules! outer { () => { fn f() -> u8 { m::build!(7) } } } outer!();";
     const generated_block =
         " macro_rules! outer { () => {{ struct Local; m::build!{} }} } fn f() { let _ = outer!(); }";
     for ([_]struct { Str, u32, []const Str, []const Str }{
@@ -916,18 +918,12 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 3, &.{ "", "", "" }, &.{"item macro call"} },
-        .{
-            "#![recursion_limit = \"1\"]" ++ generated_block,
-            0,
-            &.{},
-            &.{"macro call"},
-        },
-        .{
-            "#![recursion_limit = \"2\"]" ++ generated_block,
-            1,
-            &.{""},
-            &.{},
-        },
+        .{ "#![recursion_limit = \"1\"]" ++ generated_block, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ generated_block, 1, &.{""}, &.{} },
+        .{ "#![recursion_limit = \"1\"]" ++ generated_fn, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ generated_fn, 1, &.{""}, &.{} },
+        .{ "#![recursion_limit = \"1\"]" ++ generated_expr, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ generated_expr, 1, &.{"7"}, &.{} },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(t.allocator);
