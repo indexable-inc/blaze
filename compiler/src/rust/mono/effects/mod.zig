@@ -875,7 +875,7 @@ pub fn check(queue: anytype) !void {
             if (x >= n and x - n < by_value.pairs.len) try values(queue, &msg, by_value.pairs[x - n]);
         }
         if (!whole and !d.isMade()) try items.describeLimit(queue.q, d, row.bit(effect), &msg, queue.a);
-        queue.out.fault = msg.items;
+        queue.out.said.fault = msg.items;
         return error.EffectViolation;
     }
 }

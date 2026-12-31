@@ -242,7 +242,7 @@ fn native(
         mono.closure_fixture,
         "#[unsafe(no_mangle)]",
     ).?];
-    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    errdefer std.debug.print("fault {?s}\n", .{product.said.fault});
     try @import("../compile.zig").single(
         a,
         prelude ++ "#[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop {}}" ++ source,

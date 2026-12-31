@@ -122,7 +122,7 @@ pub const Cell = struct {
                 if (!std.mem.eql(u8, old.name, name) or !std.mem.eql(u8, old.type_name, text.written()) or
                     slot.size != layout.size or slot.alignment != layout.alignment)
                 {
-                    q.out.fault = try std.fmt.allocPrint(
+                    q.out.said.fault = try std.fmt.allocPrint(
                         a,
                         "This cell changes the type of `{s}` from `{s}` to `{s}`. Give it a type in its original cell.",
                         .{ name, old.type_name, text.written() },
@@ -202,7 +202,7 @@ pub const Cell = struct {
         for (order.blocks) |id| {
             const block = &storage[@backingInt(id)];
             if (!c.fallible and block != last and (block.terminator == .return_ or block.terminator == .tail_call)) {
-                q.out.fault = "A return here would end the session. Leave the result as the last expression.";
+                q.out.said.fault = "A return here would end the session. Leave the result as the last expression.";
                 return error.InvalidBody;
             }
         }

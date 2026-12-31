@@ -352,7 +352,7 @@ test "rust.code inline assembly that cannot be encoded is refused by name" {
             &.{ lang, prelude ++ row[0] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" },
         );
         try testing.expect(std.meta.isError(compile.singleEdition(a, source, null, &product, .rust2024)));
-        try testing.expectEqualStrings(row[1], product.fault.?);
+        try testing.expectEqualStrings(row[1], product.said.fault.?);
     }
 }
 
@@ -373,7 +373,7 @@ test "rust.code an intrinsic with two encodings takes the one of the function ar
             .target = .sysv,
             .cfg = &.{ .{ .key = "target_os", .value = "linux" }, .{ .key = "target_arch", .value = "x86_64" } },
         };
-        errdefer debug.print("{s}: {?s}\n", .{ row[0], product.fault });
+        errdefer debug.print("{s}: {?s}\n", .{ row[0], product.said.fault });
         const source = try mem.concat(
             a,
             u8,
@@ -387,7 +387,7 @@ test "rust.code an intrinsic with two encodings takes the one of the function ar
         const made = compile.single(a, source, null, &product);
         if (row[2].len != 0) {
             try testing.expectError(error.GapVendorIntrinsic, made);
-            try testing.expectEqualStrings(row[2], product.fault.?);
+            try testing.expectEqualStrings(row[2], product.said.fault.?);
             continue;
         }
         try made;
@@ -424,7 +424,7 @@ test "rust.code what a function may use of the processor is what it and its crat
             fma,
         };
         var product: mono.Product = .{ .target = .sysv, .cfg = linux[0..if (row[2]) 3 else 2] };
-        errdefer debug.print("row {d}: {?s}\n", .{ i, product.fault });
+        errdefer debug.print("row {d}: {?s}\n", .{ i, product.said.fault });
         const source = try mem.concat(
             a,
             u8,
@@ -454,7 +454,7 @@ test "rust.code an instruction of the ARM processor stays one operation in the b
         .target = .apple_arm64,
         .cfg = &[_]Value{ .{ .key = "target_os", .value = "macos" }, .{ .key = "target_arch", .value = "aarch64" } },
     };
-    errdefer debug.print("fault {?s}\n", .{product.fault});
+    errdefer debug.print("fault {?s}\n", .{product.said.fault});
     // The round is a function of its own, so its body reaches `g` as a block that then joins the one around it.
     const source = try mem.concat(a, u8, &.{
         mono.fixture[0..mem.find(u8, mono.fixture, "fn leaf").?],
@@ -489,7 +489,7 @@ test "rust.code an instruction of the x86-64 processor stays one operation in th
         .target = .sysv,
         .cfg = &[_]Value{ .{ .key = "target_os", .value = "linux" }, .{ .key = "target_arch", .value = "x86_64" } },
     };
-    errdefer debug.print("fault {?s}\n", .{product.fault});
+    errdefer debug.print("fault {?s}\n", .{product.said.fault});
     const source = try mem.concat(a, u8, &.{
         mono.fixture[0..mem.find(u8, mono.fixture, "fn leaf").?],
         \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[repr(simd)] struct V([i32;4]); impl Duplicable for V{}
@@ -557,7 +557,7 @@ test "rust.code an instruction of the ARM processor on a float keeps its types" 
                 .{ .key = "target_arch", .value = "aarch64" },
             },
         };
-        errdefer debug.print("fault {?s}\n", .{product.fault});
+        errdefer debug.print("fault {?s}\n", .{product.said.fault});
         const source = try mem.concat(a, u8, &.{
             mono.fixture[0..mem.find(u8, mono.fixture, "fn leaf").?],
             "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} unsafe extern \"llvm-intrinsic\"{#[link_name=\"" ++ row[1] ++ "\"] fn guess(_:" ++ row[0] ++ ")->" ++ row[0] ++ ";} " ++

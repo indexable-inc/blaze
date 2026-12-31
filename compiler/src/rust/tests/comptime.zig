@@ -289,12 +289,12 @@ test "rust.ext_comptime finite binders require Blaze and suggest the missing pre
     const src = try source(a, items, "pass::<P>(); 0");
     var out: mono.Product = .{};
     if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| return error.TestUnexpectedResult else |_| {
-        try testing.expect(mem.indexOf(u8, out.fault orelse "", "add `where each T: Weigh`") != null);
+        try testing.expect(mem.indexOf(u8, out.said.fault orelse "", "add `where each T: Weigh`") != null);
     }
     var other: mono.Product = .{};
     const gated = try mem.concat(a, u8, &.{ "#![feature(blaze_comptime)]\n", src });
     if (rust.compile.singleEdition(a, gated, null, &other, .rust2024)) |_| return error.TestUnexpectedResult else |_| {
-        try testing.expectEqualStrings("gap", other.fault orelse "");
+        try testing.expectEqualStrings("gap", other.said.fault orelse "");
     }
 }
 
@@ -384,7 +384,7 @@ test "rust.ext_comptime each field implements Debug" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer debug.print("{s}\n  {?s}\n", .{ case[2], out.fault });
+        errdefer debug.print("{s}\n  {?s}\n", .{ case[2], out.said.fault });
         try rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze);
         var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         defer code.deinit();
@@ -442,10 +442,10 @@ test "rust.ext_comptime field bounds reject the first failing field at the call"
         const got = if (rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze)) |_|
             "accepted"
         else |err|
-            out.fault orelse @errorName(err);
-        errdefer debug.print("{s}\n  {s} {s}\n", .{ case[2], got, out.member });
+            out.said.fault orelse @errorName(err);
+        errdefer debug.print("{s}\n  {s} {s}\n", .{ case[2], got, out.said.member });
         try testing.expectEqualStrings(case[0], got[0 .. mem.indexOfScalar(u8, got, ' ') orelse got.len]);
-        try testing.expectEqualStrings(case[3], out.member);
+        try testing.expectEqualStrings(case[3], out.said.member);
         if (case[3].len != 0) try testing.expect(mem.indexOf(u8, got, "Mute") != null);
     }
 }
@@ -525,11 +525,11 @@ test "rust.ext_comptime a field of a later package without the impl is refused b
     const got = if (rust.compile.onTop(a, &s, caller, null, &out, .blaze, &.{.{ .name = "dep", .crate = dep }})) |_|
         "accepted"
     else |err|
-        out.fault orelse @errorName(err);
-    errdefer debug.print("{s}\n  {s} '{s}'\n", .{ caller, got, out.member });
+        out.said.fault orelse @errorName(err);
+    errdefer debug.print("{s}\n  {s} '{s}'\n", .{ caller, got, out.said.member });
     try testing.expectStringStartsWith(got, "unsatisfied_bound");
     try testing.expect(mem.indexOf(u8, got, "Quiet") != null);
-    try testing.expectEqualStrings("f17", out.member);
+    try testing.expectEqualStrings("f17", out.said.member);
 }
 
 test "rust.ext_comptime two fields emit the same instructions as two calls" {
@@ -547,7 +547,7 @@ test "rust.ext_comptime two fields emit the same instructions as two calls" {
         "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { n |= v.[f].weigh(); } n }",
     }, &words) |items, *result| {
         var out: mono.Product = .{};
-        errdefer debug.print("{s}\n  {?s}\n", .{ items, out.fault });
+        errdefer debug.print("{s}\n  {?s}\n", .{ items, out.said.fault });
         try rust.compile.singleEdition(a, try mem.concat(a, u8, &.{ header, items, main }), null, &out, .blaze);
         const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
         result.* = image.words.items[0..image.code_words];
@@ -565,7 +565,7 @@ test "rust.ext_comptime loops over fields run natively" {
         var out: mono.Product = .{};
         rust.compile.single(a, try source(a, case[1], case[2]), null, &out) catch |err| {
             failed += 1;
-            debug.print("{s}\n  {s} {?s}\n", .{ case[2], @errorName(err), out.fault });
+            debug.print("{s}\n  {s} {?s}\n", .{ case[2], @errorName(err), out.said.fault });
             if (failed == 1) if (@errorReturnTrace()) |t| debug.dumpErrorReturnTrace(t);
             continue;
         };
@@ -588,12 +588,12 @@ test "rust.ext_comptime refuses by name and names the field" {
         const got = if (rust.compile.single(a, try source(a, case[1], case[2]), null, &out)) |_|
             "accepted"
         else |err|
-            out.fault orelse @errorName(err);
+            out.said.fault orelse @errorName(err);
         // A type can follow the code.
         const code = got[0 .. mem.indexOfScalar(u8, got, ' ') orelse got.len];
-        if (mem.eql(u8, code, case[0]) and mem.eql(u8, out.member, case[3])) continue;
+        if (mem.eql(u8, code, case[0]) and mem.eql(u8, out.said.member, case[3])) continue;
         failed += 1;
-        debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.member });
+        debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.said.member });
     }
     try testing.expectEqual(0, failed);
 }
@@ -692,7 +692,7 @@ test "rust.ext_comptime Rust 2024 inline domains need no imports" {
     defer arena.deinit();
     const a = arena.allocator();
     var out: mono.Product = .{};
-    errdefer debug.print("fault {?s}\n", .{out.fault});
+    errdefer debug.print("fault {?s}\n", .{out.said.fault});
     try rust.compile.singleEdition(a, try source(a, items, "count::<Shape, P>()"), null, &out, .rust2024);
 }
 
@@ -723,7 +723,7 @@ test "rust.ext_comptime generic variants expand per enum and return static names
     defer arena.deinit();
     const a = arena.allocator();
     var out: mono.Product = .{};
-    errdefer debug.print("fault {?s}\n", .{out.fault});
+    errdefer debug.print("fault {?s}\n", .{out.said.fault});
     try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
     const code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     try testing.expectEqual(2, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
@@ -763,7 +763,7 @@ test "rust.ext_comptime reflected constructors, tags and generic field layout" {
     defer arena.deinit();
     const a = arena.allocator();
     var out: mono.Product = .{};
-    errdefer debug.print("fault {?s}\n", .{out.fault});
+    errdefer debug.print("fault {?s}\n", .{out.said.fault});
     try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
     const code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     try testing.expectEqual(14, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
@@ -789,7 +789,7 @@ test "rust.ext_comptime reflection refuses wrong domains and hidden members" {
         const got = if (rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze)) |_|
             "accepted"
         else |err|
-            out.fault orelse @errorName(err);
+            out.said.fault orelse @errorName(err);
         try testing.expectEqualStrings(case[0], got[0 .. mem.indexOfScalar(u8, got, ' ') orelse got.len]);
     }
 }
@@ -816,7 +816,7 @@ test "rust.ext_comptime where const selects only true instances" {
             try testing.expectEqual(0, i);
         } else |err| {
             if (i == 0) return err;
-            try testing.expect(mem.startsWith(u8, out.fault orelse @errorName(err), "unsatisfied_bound"));
+            try testing.expect(mem.startsWith(u8, out.said.fault orelse @errorName(err), "unsatisfied_bound"));
         }
     }
 }
@@ -852,7 +852,7 @@ test "rust.contracts disabled checks still type check the conditions in paramete
             }
         } else |err| {
             if (i == 0) return err;
-            try testing.expect(mem.startsWith(u8, out.fault orelse @errorName(err), "mismatched_types"));
+            try testing.expect(mem.startsWith(u8, out.said.fault orelse @errorName(err), "mismatched_types"));
         }
     }
 }

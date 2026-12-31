@@ -54,7 +54,7 @@ test "rust.mono only statics evaluated for each other count against their limit"
             if (i + 1 == case.values) try w.writeAll("7;\n") else try w.print("V{d};\n", .{i + 1});
         }
         var out: Product = .{};
-        errdefer debug.print("{any}: {?s}\n", .{ case, out.fault });
+        errdefer debug.print("{any}: {?s}\n", .{ case, out.said.fault });
         const made = single(arena.allocator(), source.written(), null, &out);
         if (case.wrong) |wrong| try testing.expectError(wrong, made) else try made;
     }
@@ -64,7 +64,7 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var out: Product = .{};
-    errdefer debug.print("fault {?s}\n", .{out.fault});
+    errdefer debug.print("fault {?s}\n", .{out.said.fault});
     try single(arena.allocator(), fixture_source ++ "\nfn dead() -> i32 { false }", null, &out);
     try testing.expectEqual(2, out.module.functions.items.len);
     try testing.expectEqual(2, out.chain);
@@ -179,7 +179,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: Product = .{};
-        errdefer debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        errdefer debug.print("case {s} fault {?s}\n", .{ case[0], out.said.fault });
         try single(a, try mem.concat(a, u8, &.{ prefix, case[0], entry }), lease.pool, &out);
         try t.expectEqual(case[1], out.module.functions.items.len);
     }
@@ -199,7 +199,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
             &out,
         ),
     );
-    try t.expectEqualStrings("thread_local_in_constant", out.fault.?);
+    try t.expectEqualStrings("thread_local_in_constant", out.said.fault.?);
     out = .{};
     try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
 }
@@ -323,7 +323,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         defer arena.deinit();
         const a = arena.allocator();
         var out: Product = .{};
-        errdefer debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        errdefer debug.print("case {s} fault {?s}\n", .{ case[0], out.said.fault });
         try single(a, try mem.concat(a, u8, &.{ head, case[0] }), null, &out);
         var image = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         defer image.deinit();

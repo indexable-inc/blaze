@@ -71,7 +71,7 @@ test "a program for Linux loads ALSA of its machine and hears its errors" {
             .x86_64 => .sysv,
             .aarch64 => .aapcs64,
         } };
-        errdefer debug.print("{?s}\n", .{product.fault});
+        errdefer debug.print("{?s}\n", .{product.said.fault});
         try @import("../compile.zig").single(a, source, null, &product);
         const asked = [_][]const u8{"libasound.so.2"};
         const bytes = switch (machine) {
@@ -148,7 +148,7 @@ test "a program for Linux has its own copy of what only the static part of the C
                 .x86_64 => .sysv,
                 .aarch64 => .aapcs64,
             } };
-            errdefer debug.print("{s} {t} {?s}\n", .{ case[0], machine, product.fault });
+            errdefer debug.print("{s} {t} {?s}\n", .{ case[0], machine, product.said.fault });
             const source = try mem.concat(
                 a,
                 u8,
@@ -405,7 +405,7 @@ test "a program for Linux unwinds exceptions across naked_asm! and multi-proc gl
             },
             .cfg = &.{.{ .key = "panic", .value = "unwind" }},
         };
-        errdefer debug.print("{t} {?s}\n", .{ machine, product.fault });
+        errdefer debug.print("{t} {?s}\n", .{ machine, product.said.fault });
         const source = try mem.concat(a, u8, &.{ common, if (machine == .x86_64) x86_asm else arm_asm });
         try @import("../compile.zig").single(a, source, null, &product);
         const bytes = switch (machine) {
@@ -590,7 +590,7 @@ test "a program for Linux unwinds cleanly through x86-64 non-leaf r15 frames pre
         .target = .sysv,
         .cfg = &.{.{ .key = "panic", .value = "unwind" }},
     };
-    errdefer debug.print("{?s}\n", .{product.fault});
+    errdefer debug.print("{?s}\n", .{product.said.fault});
     try @import("../compile.zig").single(a, source, null, &product);
     _ = try @import("../../ir/opt.zig").optimizeModuleWithOptions(a, &product.module, .{ .level = .release });
     const compiled = try x86.compileModule(a, &product.module, .native);

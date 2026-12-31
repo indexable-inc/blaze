@@ -172,7 +172,7 @@ fn piece(slot: anyerror!maker.Slot) !ssa.Machine.One.Part {
 }
 
 fn refuse(queue: anytype, link: []const u8, why: []const u8) anyerror {
-    queue.out.fault = try std.fmt.allocPrint(queue.a, "GapVendorIntrinsic {s}{s}", .{ link, why });
+    queue.out.said.fault = try std.fmt.allocPrint(queue.a, "GapVendorIntrinsic {s}{s}", .{ link, why });
     return error.GapVendorIntrinsic;
 }
 

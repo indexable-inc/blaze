@@ -172,7 +172,7 @@ test "rust.ext_types scaled literals run natively" {
         const a = arena.allocator();
         const source = try mem.concat(a, u8, &.{ header, case[1], entry, case[2], " }" });
         var out: rust.mono.Product = .{};
-        errdefer debug.print("{s} {s}: {?s}\n", .{ case[1], case[2], out.fault });
+        errdefer debug.print("{s} {s}: {?s}\n", .{ case[1], case[2], out.said.fault });
         try rust.compile.single(a, source, null, &out);
         const code = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);

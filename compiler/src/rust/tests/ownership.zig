@@ -776,7 +776,7 @@ test "rust.ownership a callback row checks the closure even without a row on the
             error.EffectViolation,
             rust.compile.onTop(a, &session, held, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}),
         );
-        try testing.expectEqualStrings("Forbidden effect given in callback to run", product.fault.?);
+        try testing.expectEqualStrings("Forbidden effect given in callback to run", product.said.fault.?);
         const bad = source ++
             "fn spin()->i32 { loop {} } fn f()->i32 { let x = true; run(||if x { spin() } else { 37 }) }" ++
             entry;
@@ -1489,7 +1489,7 @@ test "rust.ownership a wait in a field's End counts against its owner's effect r
             try testing.expectEqual(@import("../effect.zig").bit(.block), out.effects[out.entry]);
         } else {
             try testing.expectError(error.EffectViolation, result);
-            try testing.expect(mem.startsWith(u8, out.fault.?, "Forbidden effect block"));
+            try testing.expect(mem.startsWith(u8, out.said.fault.?, "Forbidden effect block"));
         }
     }
 }

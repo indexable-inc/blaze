@@ -640,7 +640,7 @@ pub const Lane = struct {
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
-        _ = l.out.say(.{});
+        l.out.said = .{};
         queue.outside = false;
         queue.opened = null;
         var made: ?struct { id: u32, function: ssa.Function } = null;
@@ -674,7 +674,7 @@ pub const Lane = struct {
             w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
-                .said = l.out.say(.{}),
+                .said = l.out.said.take(),
                 .fault = q.behind(err),
             } } };
             const done = made.?;
