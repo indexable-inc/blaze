@@ -330,7 +330,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var session = try Session.init(mem, context.libraries);
     session.base = context.base;
     const id = std.math.cast(u32, context.libraries.len) orelse return error.TooManyProbeLibraries;
-    const root = try session.add(.{
+    const root = try session.addProbe(.{
         .symbols = session.symbols,
         .id = @fromBackingInt(id),
         .name = opts.name,

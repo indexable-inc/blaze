@@ -16,15 +16,20 @@ const Symbols = @import("../symbols.zig").Symbols;
 const testing = std.testing;
 const mem = std.mem;
 
-/// What the attributes say of it, each inside of those before it. Null when none names it or its group.
-pub fn said(lint: model.Lint, c: *const Crate, attrs: []const Place) ?Ruling {
-    var out: ?Ruling = null;
+/// Null leaves the decision to the enclosing scope.
+pub const Rulings = std.EnumArray(model.Lint, ?Ruling);
+
+pub fn rulings(c: *const Crate, attrs: []const Place) Rulings {
+    var out: Rulings = .initFill(null);
     for (attrs) |p| {
         const word = @import("attrs.zig").wordAt(c, p) orelse continue;
         const level = std.meta.stringToEnum(model.Level, c.text(word)) orelse continue;
         const args = c.ast(p.buffer).as(.attr, p.node).args;
-        if (@import("shapes.zig").namesLint(c.view(p.buffer), @backingInt(args.start), @backingInt(args.end), lint)) {
-            out = Ruling.within(level.ruling(), out);
+        const view = c.view(p.buffer);
+        for (std.enums.values(model.Lint)) |lint| {
+            if (@import("shapes.zig").namesLint(view, @backingInt(args.start), @backingInt(args.end), lint)) {
+                out.set(lint, Ruling.within(level.ruling(), out.get(lint)));
+            }
         }
     }
     return out;
@@ -32,55 +37,25 @@ pub fn said(lint: model.Lint, c: *const Crate, attrs: []const Place) ?Ruling {
 
 /// What the attributes around a node in a body say of lints.
 pub const Heard = struct {
-    const all = std.enums.values(model.Lint);
-    const Set = std.EnumSet(model.Lint);
-
-    places: [all.len]Place = undefined,
-    effective: [all.len]Set = undefined,
-    count: u8 = 0,
-    forbidden: Set = .empty,
+    items: Rulings = .initFill(null),
     /// Of a number that its type cannot hold, where rustc hears it.
     numbers: ?Ruling = null,
     /// The block of the function or loop around the node, once its attributes are heard.
     body: ?Place = null,
 
-    pub fn items(h: *const Heard) []const Place {
-        return h.places[0..h.count];
-    }
-
     pub fn hear(h: *Heard, c: *const Crate, attrs: []const Place) void {
-        h.hearItems(c, attrs);
-        h.hearNumbers(c, attrs);
+        if (attrs.len == 0) return;
+        const here = rulings(c, attrs);
+        h.hearItems(here);
+        h.hearNumbers(here);
     }
 
-    /// Keep the attributes that still decide at least one lint, in source order.
-    pub fn hearItems(h: *Heard, c: *const Crate, attrs: []const Place) void {
-        for (attrs) |p| {
-            var changed: Set = .empty;
-            for (all) |lint| {
-                if (h.forbidden.contains(lint)) continue;
-                const ruling = said(lint, c, &.{p}) orelse continue;
-                changed.insert(lint);
-                if (ruling == .forbidden) h.forbidden.insert(lint);
-            }
-            if (changed.count() == 0) continue;
-            var kept: u8 = 0;
-            for (h.items(), h.effective[0..h.count]) |place, previous| {
-                const remaining = previous.differenceWith(changed);
-                if (remaining.count() == 0) continue;
-                h.places[kept] = place;
-                h.effective[kept] = remaining;
-                kept += 1;
-            }
-            std.debug.assert(kept < all.len);
-            h.places[kept] = p;
-            h.effective[kept] = changed;
-            h.count = kept + 1;
-        }
+    pub fn hearItems(h: *Heard, here: Rulings) void {
+        for (&h.items.values, here.values) |*outer, inner| outer.* = Ruling.within(inner, outer.*);
     }
 
-    pub fn hearNumbers(h: *Heard, c: *const Crate, attrs: []const Place) void {
-        h.numbers = Ruling.within(said(.overflowing_literals, c, attrs), h.numbers);
+    pub fn hearNumbers(h: *Heard, here: Rulings) void {
+        h.numbers = Ruling.within(here.get(.overflowing_literals), h.numbers);
     }
 };
 
@@ -99,8 +74,7 @@ pub fn hears(lint: model.Lint, kind: @import("defs.zig").Kind) bool {
 }
 
 /// Whether the node at `at` in `owner`, a definition of the crate `c`, may have what the lint names. `inner` is what
-/// the attributes between it and the item around it say. `reader` gives the attributes of a definition: `c`, or a query
-/// that notes who asked.
+/// the attributes between it and the item around it say. Reading through a query records the dependency on each shell.
 pub fn allowed(lint: model.Lint, c: *const Crate, reader: anytype, owner: ids.Def, at: Place, inner: ?Ruling) bool {
     const tokens = c.view(at.buffer).tokens;
     const token = @backingInt(c.ast(at.buffer).token(at.node));
@@ -114,7 +88,7 @@ pub fn allowed(lint: model.Lint, c: *const Crate, reader: anytype, owner: ids.De
     // A definition lies in one with a lower number, up to the root of the crate.
     var d = owner;
     while (d != ids.Def.none) {
-        if (hears(lint, c.column(d, .kind))) ruling = Ruling.within(ruling, said(lint, c, reader.attrs(d)));
+        if (hears(lint, c.column(d, .kind))) ruling = Ruling.within(ruling, reader.lintRulings(d).get(lint));
         const parent = c.column(d, .parent);
         std.debug.assert(parent == ids.Def.none or parent.index < d.index);
         d = parent;
