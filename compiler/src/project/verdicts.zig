@@ -91,6 +91,9 @@ pub const Own = struct {
     past: ?reuse.Past = null,
     /// The program, and all that decides about an answer and is not in its own crates.
     place: ?Place = null,
+    /// Per-leaf-crate identity digest indexed by `crate_id - place.?.shared.?.end`, isolating each leaf target's
+    /// `instances-1` key from unrelated sibling targets when `place.?.shared != null`.
+    shared_targets: []const Key = &.{},
 
     pub const Shared = struct {
         /// Exclusive upper crate index (`below .. end`) of the shared library prefix.
@@ -134,6 +137,7 @@ pub fn judge(
                 const found = try check.editedWith(a, backing, db, roots, team, edit, depth, &past);
                 o.past = past;
                 o.place = bodies.place;
+                o.shared_targets = bodies.shared_targets;
                 return found;
             }
             return check.edited(a, backing, db, roots, team, edit, depth);
@@ -204,6 +208,7 @@ pub fn judge(
     if (own) |o| {
         o.past = bodies.past;
         o.place = bodies.place;
+        o.shared_targets = bodies.shared_targets;
     }
     return found;
 }
@@ -214,9 +219,36 @@ const Bodies = struct {
     path: []const u8 = "",
     shared_path: []const u8 = "",
     place: Own.Place,
+    shared_targets: []const Key = &.{},
     past: ?reuse.Past = null,
 
     const slots = 1 << 10;
+
+    fn leafTargetKeys(
+        a: A,
+        db: *const session.Database,
+        plan: *const session.Plan,
+        asked_keys: []const session.Key,
+        end: usize,
+    ) A.Error![]const Key {
+        const total = db.crates.unkept.len;
+        const targets = try a.alloc(Key, total - end);
+        @memset(targets, @splat(0));
+        for (plan.built, 0..) |built, ui| {
+            const c = built orelse continue;
+            const cid = @backingInt(c.options.id);
+            if (cid < end or cid >= total) continue;
+            if (db.crates.unkept[cid] != c) continue;
+            var th = Blake3.init(.{});
+            th.update("isolated target 1");
+            const root = plan.portableRoot(plan.units[ui]);
+            th.update(mem.asBytes(&@as(u64, root.len)));
+            th.update(root);
+            th.update(&asked_keys[ui]);
+            th.final(&targets[cid - end]);
+        }
+        return targets;
+    }
 
     /// Finds the contiguous workspace library prefix `below .. end` above `db.base` when safe to share across leaf
     /// targets. Returns null if there is no strict prefix or any leaf crate defines global hooks or has name faults.
@@ -325,7 +357,14 @@ const Bodies = struct {
         var key: Key = undefined;
         h.final(&key);
         const shared_place = try sharedPrefix(a, db, plan, asked_keys, all, at);
-        if (!asked) return .{ .place = .{ .name = name, .key = key, .shared = shared_place } };
+        const shared_targets: []const Key = if (shared_place) |sp|
+            try leafTargetKeys(a, db, plan, asked_keys, sp.end)
+        else
+            &.{};
+        if (!asked) return .{
+            .place = .{ .name = name, .key = key, .shared = shared_place },
+            .shared_targets = shared_targets,
+        };
         const path = try fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/{x:0>3}", .{
             at.home,
             mem.readInt(u16, name[0..2], .little) % slots,
@@ -346,6 +385,7 @@ const Bodies = struct {
             .path = path,
             .shared_path = shared_path,
             .place = .{ .name = name, .key = key, .shared = shared_place },
+            .shared_targets = shared_targets,
             .past = .{ .key = key, .bytes = bytes, .shared = seed },
         };
     }
