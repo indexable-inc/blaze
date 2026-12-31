@@ -32,7 +32,8 @@ nor a tool works end one that sleeps for ever, so a loaded machine ends no run f
 run only after `Limits.all_s`.
 
 Before a run starts, its worker waits up to a minute for memory: for the limit of the run, `Limits.awaited_bytes_max`
-or half of the machine, whichever is least, beside the reserve for the person's own programs (`Limits.bounds`).
+or an eighth of the machine, whichever is least. The reserve for the person's own programs, 4 GB or an eighth of the
+machine, has to be ready beside it, so no run waits for more than a quarter of the machine (`Limits.bounds`).
 If that is not ready within the minute, the run is refused with `HostMachineBusy`. While it runs, the worker keeps
 measuring it. Past its limit it ends with `HostMemoryExceeded`. Past what it waited for, it ends with `HostMachineBusy`
 once nothing is ready beside the reserve. Tools that start together do not see what the others will take, so together

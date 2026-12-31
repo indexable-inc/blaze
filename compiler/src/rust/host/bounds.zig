@@ -4,6 +4,7 @@ const fmt = std.fmt;
 const mem = std.mem;
 const assert = std.debug.assert;
 const testing = std.testing;
+const debug = std.debug;
 
 /// How a worker ends. `worker.c` has the same names and numbers.
 pub const Status = enum(u8) {
@@ -48,12 +49,10 @@ pub const Limits = struct {
 
     /// The most that a worker takes as `processes`.
     pub const processes_max: u64 = 1024;
-    /// A run waits until the machine has as much memory ready as its limit, but for no more than this. Most tools
-    /// take far less. The most that was measured, on 8 cores, is 1504 MiB, for the first C++ program that a script
-    /// links, because Zig then compiles its C++ library, in one process for each core. All of SQLite in one file
-    /// takes 859 MiB.
+    /// The largest tool measured on 8 cores took 1504 MiB. On the first C++ link Zig compiles its C++ library
+    /// in one process per core. Compiling SQLite in one file took 859 MiB.
     const awaited_bytes_max: u64 = 2 << 30;
-    /// What the machine keeps for the person's own programs, unless a quarter of it is less.
+    /// What the machine keeps for the person's own programs, unless an eighth of it is less.
     const spare_bytes_max: u64 = 4 << 30;
 
     comptime {
@@ -81,13 +80,13 @@ pub const Limits = struct {
         .processes = 256,
     };
 
-    /// On a machine with this much memory. A run waits for no more than half of it, or a small machine would never have
-    /// that beside the quarter that it keeps.
+    /// Each share fits in an eighth of the machine so even a tool with a large limit waits for at most a quarter.
     pub fn bounds(l: Limits, all_bytes: u64) Bounds {
+        const eighth = all_bytes / 8;
         return .{
             .limits = l,
-            .awaited_bytes = @min(l.memory_bytes, awaited_bytes_max, all_bytes / 2),
-            .spare_bytes = @min(spare_bytes_max, all_bytes / 4),
+            .awaited_bytes = @min(l.memory_bytes, awaited_bytes_max, eighth),
+            .spare_bytes = @min(spare_bytes_max, eighth),
         };
     }
 
@@ -191,19 +190,51 @@ pub const protocol = blk: {
 };
 
 test "rust.host.bounds a machine with little memory keeps less of it for other programs" {
+    const mb = 1 << 20;
     const gb = 1 << 30;
+    // MemTotal on a laptop sold with 8 GB.
+    const laptop = 7_094_124 * 1024;
     for ([_]struct { limits: Limits, all_bytes: u64, awaited_bytes: u64, spare_bytes: u64 }{
-        .{ .limits = .tool, .all_bytes = 16 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 4 * gb },
-        .{ .limits = .tool, .all_bytes = 8 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 2 * gb },
-        .{ .limits = .tool, .all_bytes = 4 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 1 * gb },
-        .{ .limits = .tool, .all_bytes = 2 * gb, .awaited_bytes = 1 * gb, .spare_bytes = gb / 2 },
-        .{ .limits = .program, .all_bytes = 4 * gb, .awaited_bytes = 1 * gb, .spare_bytes = 1 * gb },
+        .{ .limits = .tool, .all_bytes = 64 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 4 * gb },
+        .{ .limits = .tool, .all_bytes = 32 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 4 * gb },
+        .{ .limits = .tool, .all_bytes = 16 * gb, .awaited_bytes = 2 * gb, .spare_bytes = 2 * gb },
+        .{ .limits = .tool, .all_bytes = 8 * gb, .awaited_bytes = 1 * gb, .spare_bytes = 1 * gb },
+        .{ .limits = .tool, .all_bytes = laptop, .awaited_bytes = laptop / 8, .spare_bytes = laptop / 8 },
+        .{ .limits = .tool, .all_bytes = 4 * gb, .awaited_bytes = 512 * mb, .spare_bytes = 512 * mb },
+        .{ .limits = .builder, .all_bytes = 8 * gb, .awaited_bytes = 1 * gb, .spare_bytes = 1 * gb },
+        .{ .limits = .builder, .all_bytes = 4 * gb, .awaited_bytes = 512 * mb, .spare_bytes = 512 * mb },
+        .{ .limits = .macros, .all_bytes = 64 * gb, .awaited_bytes = 512 * mb, .spare_bytes = 4 * gb },
+        .{ .limits = .macros, .all_bytes = 32 * gb, .awaited_bytes = 512 * mb, .spare_bytes = 4 * gb },
+        .{ .limits = .macros, .all_bytes = 16 * gb, .awaited_bytes = 512 * mb, .spare_bytes = 2 * gb },
+        .{ .limits = .macros, .all_bytes = 8 * gb, .awaited_bytes = 512 * mb, .spare_bytes = 1 * gb },
+        .{ .limits = .macros, .all_bytes = laptop, .awaited_bytes = 512 * mb, .spare_bytes = laptop / 8 },
+        .{ .limits = .macros, .all_bytes = 4 * gb, .awaited_bytes = 512 * mb, .spare_bytes = 512 * mb },
+        .{ .limits = .macros, .all_bytes = 2 * gb, .awaited_bytes = 256 * mb, .spare_bytes = 256 * mb },
     }) |case| {
+        errdefer debug.print("{d} of {d}\n", .{ case.limits.memory_bytes, case.all_bytes });
         const bounds = case.limits.bounds(case.all_bytes);
         try testing.expect(bounds.valid());
-        try testing.expect(bounds.awaited_bytes + bounds.spare_bytes < case.all_bytes);
         try testing.expectEqual(case.awaited_bytes, bounds.awaited_bytes);
         try testing.expectEqual(case.spare_bytes, bounds.spare_bytes);
+    }
+}
+
+test "rust.host.bounds no run waits for more than its limit beside the reserve, or a quarter of the machine" {
+    const mb = 1 << 20;
+    const gb = 1 << 30;
+    // Odd steps include sizes that do not divide evenly into eighths.
+    var all_bytes: u64 = 0;
+    while (all_bytes <= 130 * gb) : (all_bytes += 61 * mb + 4099) {
+        const reserve_bytes = @min(4 * gb, all_bytes / 8);
+        var limits: Limits = .tool;
+        limits.memory_bytes = 0;
+        while (limits.memory_bytes <= 9 * gb) : (limits.memory_bytes += 127 * mb + 13) {
+            errdefer debug.print("{d} of {d}\n", .{ limits.memory_bytes, all_bytes });
+            const bounds = limits.bounds(all_bytes);
+            try testing.expect(bounds.valid());
+            const ready_bytes = bounds.awaited_bytes + bounds.spare_bytes;
+            try testing.expect(ready_bytes <= @min(limits.memory_bytes + reserve_bytes, all_bytes / 4));
+        }
     }
 }
 
@@ -238,7 +269,7 @@ test "rust.host.bounds worker.c has the same numbers, and reads the bounds in th
         const name = std.ascii.upperString(&upper, @tagName(status));
         var line: [48]u8 = undefined;
         const says = try fmt.bufPrint(&line, " {s} = {d},", .{ name, @backingInt(status) });
-        errdefer std.debug.print("{s}\n", .{says});
+        errdefer debug.print("{s}\n", .{says});
         try testing.expectEqual(1, mem.count(u8, all, says));
     }
     try testing.expectEqual(1, mem.count(u8, all, fmt.comptimePrint("MAX_PROCESSES = {d} ", .{Limits.processes_max})));
@@ -260,7 +291,7 @@ test "rust.host.bounds the protocol has every option that a worker knows" {
             const known = for (options, &seen) |option, *yes| {
                 if (mem.eql(u8, option[1..], name)) break yes;
             } else {
-                std.debug.print("+{s}\n", .{name});
+                debug.print("+{s}\n", .{name});
                 return error.TestUnexpectedResult;
             };
             known.* = true;
@@ -271,7 +302,7 @@ test "rust.host.bounds the protocol has every option that a worker knows" {
 
 test "rust.host.bounds a run that met one is told which" {
     const tool = Limits.tool.bounds(4 << 30);
-    const script = Limits.builder.bounds(4 << 30);
+    const script = Limits.builder.bounds(8 << 30);
     for ([_]struct { Bounds, Status, ?[]const u8 }{
         .{ tool, .done, null },
         .{ tool, .clock, "the limit of 600 s without work, or 600 s of the clock" },
@@ -279,8 +310,8 @@ test "rust.host.bounds a run that met one is told which" {
         .{
             tool,
             .busy,
-            "this machine had no room for more processes or memory; a run like this starts once 3072 MiB are ready, " ++
-                "1024 of them for other programs, and takes more than 2048 MiB only while more is ready",
+            "this machine had no room for more processes or memory; a run like this starts once 1024 MiB are ready, " ++
+                "512 of them for other programs, and takes more than 512 MiB only while more is ready",
         },
         .{
             script,

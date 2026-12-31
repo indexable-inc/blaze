@@ -1516,6 +1516,7 @@ const Optimization = struct {
     project_samples: bool = false,
     opportunistic: bool = false,
     map: ?*S = null,
+    pack_shelf: ?*native.PackShelf = null,
 
     fn identity(opt: Optimization, a: A, key: S) !S {
         const data = opt.counts orelse return key;
@@ -2933,13 +2934,16 @@ pub fn make(
     var earlier_runs = false;
     var shelf_arena: Arena = .init(scratchBacking());
     defer shelf_arena.deinit();
+    const multi_target = bins.items.len + entries.len > 1;
     var shelf: instances.Shelf = .{
         .a = shelf_arena.allocator(),
         .io = io,
         .home = home,
         .own = loaded_package.judged,
-        .share = bins.items.len + entries.len > 1,
+        .share = multi_target,
     };
+    var pack_shelf: native.PackShelf = .{ .backing = scratchBacking(), .a = shelf_arena.allocator() };
+    defer pack_shelf.deinit();
     // Build started child binaries before test harnesses so footprint reuse sees fresh child executables.
     for (0..bins.items.len) |step| {
         const bin_index = (step + asked) % bins.items.len;
@@ -2985,6 +2989,7 @@ pub fn make(
         };
         var explanation = native.Explanation{ .filter = build_options.explain_only orelse "" };
         var settings = optimization;
+        if (multi_target) settings.pack_shelf = &pack_shelf;
         if (build_options.explain != null) settings.explanation = &explanation;
         const collect = (build_options.tests or build_options.sample_run) and
             target == .aarch64_macos and
@@ -3034,6 +3039,7 @@ pub fn make(
             if (build_options.tests and bin_index < asked and build_options.output == null) &dest else null,
             skip,
             private_crate,
+            if (loaded_package.alone) null else unit.package.dir,
         ) orelse {
             try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
@@ -3117,6 +3123,17 @@ pub fn make(
         const target_a = target_arena.allocator();
         const root = loaded_package.db.crates.unkept[d.crate];
         const name = try fmt.allocPrint(target_a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        var entry_pkg_dir: ?S = if (loaded_package.alone) null else loaded_package.dir;
+        if (!loaded_package.alone) {
+            for (loaded_package.package.plan.units, loaded_package.package.plan.built) |u, built_crate| {
+                if (built_crate) |c| {
+                    if (@backingInt(c.options.id) == d.crate) {
+                        entry_pkg_dir = u.package.dir;
+                        break;
+                    }
+                }
+            }
+        }
         var target_stopped: ArrayList(report.Where) = .empty;
         const checked_program = try checkedProgram(
             target_a,
@@ -3131,11 +3148,16 @@ pub fn make(
             &shelf,
             null,
             false,
-            .{ .goal = build_options.goal, .inventory = build_options.inventory },
+            .{
+                .goal = build_options.goal,
+                .inventory = build_options.inventory,
+                .pack_shelf = if (multi_target) &pack_shelf else null,
+            },
             d,
             null,
             null,
             null,
+            entry_pkg_dir,
         ) orelse {
             try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
@@ -3444,6 +3466,7 @@ pub fn program(
         null,
         null,
         null,
+        null,
     );
 }
 
@@ -3473,6 +3496,7 @@ fn checkedProgram(
     dest: ?*TestOutput,
     skip: ?SkipCheck,
     private_crate: ?u32,
+    package_dir: ?S,
 ) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
@@ -3748,14 +3772,15 @@ fn checkedProgram(
         }
         build_explanation.spans = spans;
     }
-    // Name the pack slot by package, portable root path, and target rather than absolute output path so worktrees share
-    // opt-1 and native-1 without collapsing distinct targets or standalone files into one slot.
+    // Per-target pack names isolate sidecars and standalone files, while package targets share opt-1 and native-1
+    // rows under one portable package slot so sibling bins and tests reuse compiled library functions.
     const pack_name = try packName(
         a,
         root.options.package_name,
         root.options.printed_file,
         if (dest) |d| d.name else root.options.name,
     );
+    const shared_pack_name = try sharedPackName(a, root.options.package_name, package_dir, root.options.printed);
     if (optimization.freeze) |file| {
         try @import("../codegen/frozen.zig").write(
             io,
@@ -3771,6 +3796,12 @@ fn checkedProgram(
             },
         );
     }
+    const pack_options: native.Options = .{
+        .goal = goal,
+        .name = pack_name,
+        .shared_name = shared_pack_name,
+        .shelf = optimization.pack_shelf,
+    };
     var image = if (optimization.explanation) |build_explanation|
         try native.buildExplained(
             a,
@@ -3779,7 +3810,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = pack_name },
+            pack_options,
             build_explanation,
         )
     else
@@ -3790,7 +3821,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = pack_name },
+            pack_options,
             optimization.inventory,
         ) catch |err| {
             if (err != error.UnresolvedWasmExternal) return err;
@@ -7989,6 +8020,18 @@ fn packName(a: A, package_name: S, printed_file: S, target_name: S) !S {
     return fmt.allocPrint(a, "{s}:{s}:{s}", .{ package_name, printed_file, target_name });
 }
 
+/// Portable package-level pack name shared by sibling targets and worktrees of the same package.
+/// Returns null for standalone files or callers without a package directory so each stays isolated.
+fn sharedPackName(a: A, package_name: S, package_dir: ?S, printed: ?names.Printed) !?S {
+    if (package_name.len == 0) return null;
+    const dir = package_dir orelse return null;
+    const rel_dir: S = if (printed) |p| blk: {
+        if (std.mem.eql(u8, dir, p.dir)) break :blk if (p.as.len != 0) p.as else ".";
+        break :blk try p.file(a, dir);
+    } else dir;
+    return try fmt.allocPrint(a, "{s}:{s}", .{ package_name, rel_dir });
+}
+
 test "rust.check packName shares across worktrees and separates standalone files and targets" {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -8002,6 +8045,97 @@ test "rust.check packName shares across worktrees and separates standalone files
     try t.expect(!std.mem.eql(u8, a_test, b_test));
     try t.expect(!std.mem.eql(u8, a_test, a_bin));
     try t.expect(!std.mem.eql(u8, solo_a, solo_b));
+
+    const wt_a: names.Printed = .{ .dir = "/work/wt-a", .as = "" };
+    const wt_b: names.Printed = .{ .dir = "/work/wt-b", .as = "" };
+    const shared_a1 = (try sharedPackName(a, "demo", "/work/wt-a/crates/a", wt_a)).?;
+    const shared_a2 = (try sharedPackName(a, "demo", "/work/wt-b/crates/a", wt_b)).?;
+    const shared_b = (try sharedPackName(a, "demo", "/work/wt-a/crates/b", wt_a)).?;
+    const shared_other = (try sharedPackName(a, "other", "/work/wt-a/crates/a", wt_a)).?;
+    const shared_root = (try sharedPackName(a, "demo", "/work/wt-a", wt_a)).?;
+    try t.expectEqualStrings("demo:crates/a", shared_a1);
+    try t.expectEqualStrings(shared_a1, shared_a2);
+    try t.expect(!std.mem.eql(u8, shared_a1, shared_b));
+    try t.expect(!std.mem.eql(u8, shared_a1, shared_other));
+    try t.expectEqualStrings("demo:.", shared_root);
+    try t.expectEqual(@as(?S, null), try sharedPackName(a, "", "/work/wt-a", wt_a));
+    try t.expectEqual(@as(?S, null), try sharedPackName(a, "demo", null, wt_a));
+}
+
+test "project.commands sibling bins share one package pack while isolating xround sidecars" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+
+    const dir = trial.tmp.dir;
+    for ([_]S{ "store", "pkg/src/bin" }) |sub| try dir.createDirPath(t.io, sub);
+    const store_home = try dir.realPathFileAlloc(t.io, "store", a);
+    const pkg_dir = try dir.realPathFileAlloc(t.io, "pkg", a);
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/Cargo.toml", .data =
+        \\[package]
+        \\name = "shared_bins"
+        \\version = "1.0.0"
+        \\edition = "2024"
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/src/lib.rs", .data =
+        \\#[inline(never)]
+        \\pub fn mix(mut x: u64) -> u64 {
+        \\    let mut i = 0u64;
+        \\    while i < 8 {
+        \\        x = x.wrapping_mul(6364136223846793005).wrapping_add(i + 1);
+        \\        x ^= x >> 17;
+        \\        i += 1;
+        \\    }
+        \\    x
+        \\}
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/src/bin/alpha.rs", .data =
+        \\fn main() {
+        \\    assert_eq!(shared_bins::mix(7), shared_bins::mix(7));
+        \\}
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/src/bin/beta.rs", .data =
+        \\fn main() {
+        \\    assert_ne!(shared_bins::mix(7), shared_bins::mix(9));
+        \\}
+    });
+
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+    const bins = [_]S{ "alpha", "beta" };
+    const opts: BuildOptions = .{ .dir = pkg_dir, .bins = &bins, .goal = .speed, .target = trial.host };
+    const made = try make(a, t.io, store_home, &trial.lib, opts, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    try t.expectEqual(@as(usize, 2), made.programs.len);
+
+    const countMatching = struct {
+        fn run(io: Io, base: S, sub: S, prefix: S, suffix: S) !usize {
+            var d = Io.Dir.openDirAbsolute(io, base, .{}) catch return 0;
+            defer d.close(io);
+            var sub_dir = d.openDir(io, sub, .{ .iterate = true }) catch return 0;
+            defer sub_dir.close(io);
+            var it = sub_dir.iterate();
+            var n: usize = 0;
+            while (try it.next(io)) |entry| {
+                if (entry.kind != .file) continue;
+                if (std.mem.startsWith(u8, entry.name, prefix) and std.mem.endsWith(u8, entry.name, suffix)) n += 1;
+            }
+            return n;
+        }
+    }.run;
+
+    // Both bins route into one shared `pkg-*.speed` base pack for both `native-1` and `opt-1`.
+    try t.expectEqual(@as(usize, 1), try countMatching(t.io, store_home, ".blaze/store/native-1", "pkg-", ".speed"));
+    try t.expectEqual(@as(usize, 1), try countMatching(t.io, store_home, ".blaze/store/opt-1", "pkg-", ".speed"));
+    // Each sibling bin keeps its own isolated `.xround` sidecar (not prefixed with `pkg-`).
+    try t.expectEqual(@as(usize, 2), try countMatching(t.io, store_home, ".blaze/store/opt-1", "", ".speed.xround"));
+    try t.expectEqual(@as(usize, 0), try countMatching(t.io, store_home, ".blaze/store/opt-1", "pkg-", ".xround"));
 }
 
 test "rust.host two worktrees share native pack slots while keeping CARGO_MANIFEST_DIR and diagnostics exact" {

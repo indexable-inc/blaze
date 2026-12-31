@@ -635,15 +635,29 @@ const Run = struct {
         };
     }
 
+    /// Host-level failures affect every call in the batch alike, so bisecting cannot isolate a bad macro.
+    fn isHostFailure(err: anyerror) bool {
+        return switch (err) {
+            error.HostMachineBusy,
+            error.HostConfinementUnavailable,
+            error.HostSupervisorFailed,
+            => true,
+            else => false,
+        };
+    }
+
     fn launch(r: *Run, works: []const Work, together: []const usize, ran: []?Ran, memory: *const Memory) !void {
         var detail: S = "";
         const list = try r.a.alloc(Work, together.len);
         for (list, together) |*w, i| w.* = works[i];
         const done = r.start(list, memory.earlier.items, &detail) catch |err| {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
-            // A crash, a limit or a broken answer says nothing about the other calls.
-            if (list.len == 1) {
-                ran[together[0]] = .{ .after = memory.chain, .said = .{ .failed = .{ .err = err, .detail = detail } } };
+            // Host resource/confinement failures affect the whole batch equally; bisecting only multiplies retries.
+            // A single-call crash, limit, or broken answer says nothing about other calls.
+            if (isHostFailure(err) or list.len == 1) {
+                for (together) |i| {
+                    ran[i] = .{ .after = memory.chain, .said = .{ .failed = .{ .err = err, .detail = detail } } };
+                }
                 return;
             }
             try r.launch(works, together[0 .. list.len / 2], ran, memory);
@@ -1271,4 +1285,15 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct B;", &.{"BShown"}, &.{});
     try Fixture.check(a, &m, dir, "\n\n\n\n m::placed!{ x }", &.{}, &.{"placed: "});
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] struct C;", &.{}, &.{"Show: "});
+}
+
+test "rust.host host-level failures are not bisected" {
+    const t = std.testing;
+    try t.expect(Run.isHostFailure(error.HostMachineBusy));
+    try t.expect(Run.isHostFailure(error.HostConfinementUnavailable));
+    try t.expect(Run.isHostFailure(error.HostSupervisorFailed));
+    try t.expect(!Run.isHostFailure(error.HostGuestFailed));
+    try t.expect(!Run.isHostFailure(error.HostMemoryExceeded));
+    try t.expect(!Run.isHostFailure(error.HostTimeExceeded));
+    try t.expect(!Run.isHostFailure(error.InvalidMacroAnswer));
 }
