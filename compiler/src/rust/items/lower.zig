@@ -562,13 +562,14 @@ fn bits(
     n: Index,
     expected: ty.Ty,
 ) (Refused || error{ Overflow, InvalidCharacter, InvalidLiteral, Untyped, NotScalar })!u128 {
-    const scalar = q.types.tag(expected) == .prim;
+    const kind = q.types.get(expected);
+    const scalar = kind == .prim or kind == .arbitrary_int;
     const src = q.source(d);
     const negative = src.tree.tag(n) == .expr_unary;
     const tok = @backingInt(src.tree.token(if (negative) src.tree.as(.expr_unary, n).value else n));
     const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
-    if (try magnitude(tag, text, q.types.get(expected))) |value| {
+    if (try magnitude(tag, text, kind)) |value| {
         if (!scalar) return error.Untyped;
         const int = numbers.integer(q.types, expected) orelse return error.Mismatch;
         if (negative and !int.signed) return error.NoMinus;
@@ -602,27 +603,16 @@ fn magnitude(
 }
 
 fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter, Mismatch }!u128 {
-    const suffix = mem.findAny(u8, text, "ui") orelse text.len;
-    if (suffix != text.len and (expected != .prim or !mem.eql(u8, text[suffix..], @tagName(expected.prim)))) {
-        return error.Mismatch;
+    const n = @import("../names/defs.zig").number(text, .int_lit);
+    if (n.primitive) |p| {
+        if (expected != .prim or expected.prim != p) return error.Mismatch;
     }
-    const digits = text[0..suffix];
-    const base: u8 = if (digits.len > 1 and digits[0] == '0') switch (digits[1]) {
-        'x' => 16,
-        'b' => 2,
-        'o' => 8,
-        else => 10,
-    } else 10;
-    var seen = false;
-    var value: u128 = 0;
-    for (digits[if (base == 10) @as(usize, 0) else 2..]) |ch| {
-        if (ch == '_') continue;
-        const digit = try std.fmt.charToDigit(ch, base);
-        value = try math.add(u128, try math.mul(u128, value, base), digit);
-        seen = true;
+    if (n.width) |width| {
+        if (expected != .arbitrary_int) return error.Mismatch;
+        const want = expected.arbitrary_int.value;
+        if (width.bits != want.bits or width.signed != want.signed) return error.Mismatch;
     }
-    if (!seen) return error.InvalidCharacter;
-    return value;
+    return n.magnitude(text);
 }
 
 const Captures = struct {

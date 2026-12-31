@@ -688,7 +688,9 @@ test "rust.items const arguments use the declared integer width" {
         .{ "i24", "-8388609", "integer_out_of_range i24" },
         .{ "u7", "127u7", null },
         .{ "u7", "128", "integer_out_of_range u7" },
-        .{ "u7", "1i7", "mismatched_types" },
+        .{ "u7", "1i7", "mismatched_types i7" },
+        .{ "u7", "1u3", "mismatched_types u3" },
+        .{ "u127", "0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_u127", null },
     }) |row| try expectItems(
         .blaze,
         lang ++ "struct K<const N:" ++ row[0] ++ ">; fn f(_:K<" ++ row[1] ++ ">){}",

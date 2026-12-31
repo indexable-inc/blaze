@@ -6,7 +6,7 @@ const general = @import("../../fast/general.zig").general;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const refusals = @import("refusals.zig");
-const Refusal = @import("../state.zig").Refusal;
+const Kept = @import("../state.zig").Kept;
 const ids = @import("../ids.zig");
 const tys = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
@@ -236,8 +236,7 @@ pub const Product = struct {
     pub const Said = struct {
         /// Why, in words, where the error does not say it all.
         fault: ?S = null,
-        /// The definition whose body `fault` refuses, if it is about one.
-        body: Def = Def.none,
+        body: ?Kept = null,
         /// Where in the source the flow of `body` is refused.
         flow_site: ?code.constants.Site = null,
         /// The member of an `inline for` that causes the fault.
@@ -1700,19 +1699,19 @@ pub const Queue = struct {
         return &(try self.graph(try .closed(self, f.def, f.args))).body;
     }
 
-    /// Keeps the `reason` why the body of `d` is refused, and `body`, where the fault stands. A constant that calls `d`
-    /// is not wrong itself, so it names `d`. `refusals.Failure` names the constants.
-    fn inBody(self: *Queue, d: Def, body: Def, reason: []const u8) A.Error!void {
+    fn inBody(self: *Queue, d: Def, fault: Kept) A.Error!void {
         const called = self.nested != 0 and switch (self.q.kind(d)) {
             .fn_, .assoc_fn => true,
             else => false,
         };
-        self.out.said.fault = if (called) try Refusal.during(self.a, reason, self.q.text(self.q.name(d))) else reason;
-        self.out.said.body = body;
+        const kept = if (called) try fault.during(self.q, self.a, self.q.text(self.q.name(d))) else fault;
+        self.out.said.fault = self.q.text(kept.reason);
+        self.out.said.body = kept;
     }
 
     fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {
-        self.inBody(d, d, @tagName(fault.code)) catch |err| return err;
+        const kept = Kept.inBody(self.q, d, .flow, fault.code, "") catch |err| return err;
+        self.inBody(d, kept) catch |err| return err;
         self.out.said.flow_site = .{ .crate = d.crate, .origin = fault.origin };
         return self.refused(.flow, if (fault.code.state() == .gap) error.GapFlow else error.FlowFault);
     }
@@ -1727,7 +1726,7 @@ pub const Queue = struct {
             .body => |*b| return b,
             .faults => |fs| {
                 const f = fs[0];
-                try self.inBody(d, f.body, try f.reason(self.a));
+                try self.inBody(d, try f.refusal(q));
                 if (f.member) self.out.said.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },

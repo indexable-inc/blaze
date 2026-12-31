@@ -11,6 +11,7 @@ const ty = @import("ty.zig");
 const reads = @import("reads.zig");
 const Def = @import("../ids.zig").Def;
 const Symbol = @import("../ids.zig").Symbol;
+const diagnostic = @import("../state.zig");
 const A = std.mem.Allocator;
 const atomic = std.atomic;
 const math = std.math;
@@ -88,8 +89,9 @@ pub const Step = struct { def: Def, topic: Topic };
 /// `node` is where in the source of `def`, if not at its name.
 pub const Fault = struct {
     def: Def,
-    state: @import("../state.zig").State,
+    state: diagnostic.State,
     reason: Symbol,
+    within: ?diagnostic.Refusal = null,
     /// The definition whose fault this one repeats: another, or `def` for a fault in its body.
     from: Def = Def.none,
     path: []const Step = &.{},
@@ -97,10 +99,14 @@ pub const Fault = struct {
     other_impl: Def = Def.none,
 
     /// Two faults with one key say the same.
-    pub const Key = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, from: Def };
+    pub const Key = struct { def: Def, why: diagnostic.Kept };
+
+    pub fn kept(f: Fault) diagnostic.Kept {
+        return .{ .state = f.state, .reason = f.reason, .from = f.from, .within = f.within };
+    }
 
     pub fn key(f: Fault) Key {
-        return .{ .def = f.def, .state = f.state, .reason = f.reason, .from = f.from };
+        return .{ .def = f.def, .why = f.kept() };
     }
 
     pub fn same(x: Fault, y: Fault) bool {

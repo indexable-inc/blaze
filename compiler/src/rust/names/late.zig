@@ -372,11 +372,12 @@ pub const Walk = struct {
             const n = w.ast().list(params)[i];
             const written = w.ast().leveling(n);
             if (written.len == 0) continue;
-            const attrs = try w.enabled(.{ .buffer = w.at.buffer, .node = n }, written) orelse continue;
+            const place: Place = .{ .buffer = w.at.buffer, .node = n };
+            const attrs = try w.enabled(place, written) orelse continue;
             // rustc drops the `...` of a declaration.
             if (w.ast().tag(n) == .param and w.ast().as(.param, n).ty == .none) continue;
             w.levels.shrinkRetainingCapacity(around);
-            try w.heed(attrs);
+            try w.heed(place, attrs);
         }
     }
 
@@ -819,13 +820,14 @@ pub const Walk = struct {
         return null;
     }
 
-    /// Adds those of `attrs` that set the level of a lint to `levels`. The caller takes them off again when it leaves
-    /// the part of the body that has them.
-    fn heed(w: *Walk, attrs: []const Place) !void {
+    fn heed(w: *Walk, place: Place, attrs: []const Place) !void {
+        var level: ?Overflowing = null;
         for (attrs) |at| {
-            const word = attributes.wordOf(w.c, at) orelse continue;
-            if (Overflowing.of(w.c.text(word)) != null) try w.levels.append(w.a, at);
+            const inner = attributes.overflowing(w.c, at) orelse continue;
+            try w.levels.append(w.a, at);
+            level = Overflowing.scoped(level, inner);
         }
+        if (level) |local| try w.c.body_levels.put(w.c.a, place, local);
     }
 
     /// `levels` as the attributes of a new definition in this body. Its own body or items are read without the body
@@ -1075,7 +1077,7 @@ pub const Walk = struct {
             .expr_attrs,
             => |x| part: {
                 const found = try walker.enabled(walker.at, x.attrs) orelse return;
-                if (t.leveling(node_index).len != 0) try walker.heed(found);
+                if (t.leveling(node_index).len != 0) try walker.heed(walker.at, found);
                 break :part found;
             },
             else => &.{},
@@ -1208,7 +1210,7 @@ pub const Walk = struct {
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (walker.pattern != null) {
                     // Its attributes are for its pattern.
-                    try walker.heed(attrs);
+                    try walker.heed(walker.at, attrs);
                     try walker.visit(p.pat);
                 }
             },
