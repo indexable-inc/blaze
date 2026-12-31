@@ -279,7 +279,6 @@ fn outlives(p: *P) E!t.List {
     return p.finish(mark);
 }
 
-/// Whether a bound can begin here. After a `+`, anything else ends the list.
 fn beginsBound(p: *const P) bool {
     return switch (p.tag()) {
         .lt,
@@ -305,7 +304,6 @@ fn beginsBound(p: *const P) bool {
     };
 }
 
-/// A word that Rust reserves and that has no tag of its own.
 fn reserved(word: Symbol) bool {
     return switch (word) {
         known("_"),

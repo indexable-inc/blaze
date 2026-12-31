@@ -273,8 +273,7 @@ const State = struct {
         if (!slot.found_existing) slot.value_ptr.* = variable;
     }
 
-    /// The tokens of a fragment, without a pair of invisible delimiters around all of them.
-    fn inside(s: *const State, f: anytype) struct { u32, u32 } {
+    fn unwrappedRange(s: *const State, f: anytype) struct { u32, u32 } {
         const whole = .{ f.start, f.end };
         if (f.kind == .tt or f.tail != null or f.start >= f.end) return whole;
         if (s.input.tokens.tags[f.start] != .open_none or s.input.mate(f.start) != f.end - 1) return whole;
@@ -289,7 +288,7 @@ const State = struct {
             .expr, .expr_2021, .ty, .pat, .pat_param => .syntax,
             .vis, .stmt, .block, .path, .meta, .literal, .item => .forward,
         };
-        const start, const end = s.inside(f);
+        const start, const end = s.unwrappedRange(f);
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
         // A statement keeps its group: no `;` has to follow it.
@@ -821,7 +820,6 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
         const view = try tt.index(a, symbols, out, @fromBackingInt(1));
         const text = try @import("builtin.zig").stringify(a, view, 0, @intCast(out.tags.len - 1));
         try t.expectEqualStrings(case[2], text);
-        // What a procedural macro reads as the spacing of the `=`.
         if (mem.indexOfScalar(Tag, out.tags, .eq)) |at| {
             const eq = out.origin.at(at);
             try t.expectEqual(mem.endsWith(u8, case[2], "=u8"), eq.joint);

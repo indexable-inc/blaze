@@ -406,11 +406,20 @@ pub const Matcher = struct {
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
-                const got = try take(whole, a, cap.kind, pattern.tokens.editionAt(cap.at), at, rest, parse) orelse
-                    return null;
-                try next.append(a, try record(a, &events, state, at, got.end, got.tail));
-                at = got.next;
-                rest = got.rest;
+                if (rest) |suffix| {
+                    std.debug.assert(at < last);
+                    if (cap.kind != .tt) return error.SplitFragmentStart;
+                    try next.append(a, try record(a, &events, state, at, at, suffix));
+                    at += 1;
+                    rest = null;
+                } else {
+                    const edition = pattern.tokens.editionAt(cap.at);
+                    const bound = try consume(whole, a, cap.kind, edition, at, parse) orelse return null;
+                    const tail = if (bound.split) |split| split.taken else null;
+                    try next.append(a, try record(a, &events, state, at, bound.end, tail));
+                    at = bound.end;
+                    if (bound.split) |split| rest = split.left;
+                }
             } else if (done) |state| {
                 return try self.replay(a, events.items, state.history);
             } else if (at == last) return null else {
@@ -705,29 +714,6 @@ const Projection = struct {
         };
     }
 };
-
-/// A capture takes whole tokens up to `end`. Its `tail` can be the prefix of a split token or, for `tt`, the suffix.
-/// Matching goes on at `next`, with `rest` where that token was split.
-const Taken = struct { end: u32, tail: ?Tag = null, next: u32, rest: ?Tag = null };
-
-fn take(
-    whole: *Input,
-    a: A,
-    kind: Fragment,
-    edition: ids.Edition,
-    at: u32,
-    rest: ?Tag,
-    parse: ?Parser,
-) !?Taken {
-    if (rest) |part| {
-        std.debug.assert(at < whole.last);
-        // What is left of a token that the fragment before it split is a token tree of its own.
-        return if (kind == .tt) .{ .end = at, .tail = part, .next = at + 1 } else error.SplitFragmentStart;
-    }
-    const bound = try consume(whole, a, kind, edition, at, parse) orelse return null;
-    const split = bound.split orelse return .{ .end = bound.end, .next = bound.end };
-    return .{ .end = bound.end, .tail = split.taken, .next = bound.end, .rest = split.left };
-}
 
 const Boundary = struct { end: u32, split: ?entry.Split = null };
 

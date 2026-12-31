@@ -234,7 +234,6 @@ pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error
     return makeRef(q, d, c, named.def, named.segment, subject);
 }
 
-/// The trait that a path names, before its arguments are read.
 fn namedTrait(q: anytype, d: Def, n: Index) Error!struct { def: Def, segment: Index } {
     const segment = lastSegment(q, d, n) orelse return q.fail(d, not_a_trait);
     const r = try resolved(q, d, n, "unresolved trait");
