@@ -21,6 +21,7 @@ pub const Included = struct { file: Str, source: Str };
 const Diagnostic = struct { owner: ids.Crate, name: ids.Symbol };
 pub const State = struct {
     legacy: IdMap(Diagnostic, ids.Def) = .empty,
+    macro_targets: IdMap(ids.Span, ids.Def) = .empty,
     attributes: @import("attributes.zig").State = .{},
     diagnostics: @import("special.zig").Diagnostics = .{},
     offsets: IdMap(Place, Offset) = .empty,
@@ -114,7 +115,8 @@ pub fn lang(c: *const Crate, h: *const Crate, word: Str) ?ids.Def {
     return null;
 }
 
-fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end: u32) !Tokens {
+fn legacyPanic(b: *Builder, h: *const Crate, key: Str, start: u32, end: u32) !void {
+    const c = b.c;
     const name = try c.intern(key);
     const id: Diagnostic = .{ .owner = h.options.id, .name = name };
     const d = c.builtins.legacy.get(id) orelse blk: {
@@ -125,7 +127,15 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end
         }
         return error.MissingEditionPanic;
     };
-    return @import("../collect.zig").declarative(c, d, v, start, end);
+    // The diagnostic item selects the macro. Its invocation is an expression even in statement position.
+    try b.one(.l_paren, .empty, start);
+    try c.builtins.macro_targets.put(c.a, b.mark(), d);
+    try b.one(.ident, c.column(d, .name), start);
+    try b.one(.bang, .empty, start);
+    try b.one(.l_paren, .empty, start);
+    try b.copy(start, end);
+    try b.one(.r_paren, .empty, end);
+    try b.one(.r_paren, .empty, end);
 }
 
 pub fn expand(
@@ -188,7 +198,10 @@ pub fn expand(
                     .unreachable_ => "unreachable_2015_macro",
                     else => null,
                 };
-                if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end);
+                if (diagnostic) |item| {
+                    try legacyPanic(&b, h, item, start, end);
+                    return b.finish(end);
+                }
             }
             var msg = start;
             var predicate_end = start;
@@ -215,11 +228,7 @@ pub fn expand(
                 if (msg != end and (edition == .rust2015 or edition == .rust2018)) {
                     const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
-                    const expanded = try legacyPanic(c, provider, v, item, msg, end);
-                    const len = expanded.tags.len - 1;
-                    try b.tags.appendSlice(c.work, expanded.tags[0..len]);
-                    expanded.text.copy(try b.text.addManyAsSlice(c.work, len), 0);
-                    for (0..len) |i| try b.origins.append(c.work, expanded.origin.at(i));
+                    try legacyPanic(&b, provider, item, msg, end);
                     try b.one(.r_brace, .empty, start);
                     return b.finish(end);
                 }
@@ -707,6 +716,58 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
             }
         }
         try t.expectEqual(2, messages);
+    }
+}
+
+test "rust.builtin legacy panic payloads count the diagnostic macro without charging the predicate" {
+    const front = @import("../crate.zig");
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const macros = try a.create(Crate);
+    macros.* = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "m",
+        .file = proc.Fake.macros,
+        .read = proc.Fake.read,
+        .edition = .rust2018,
+    });
+    try testing.expectEqual(0, macros.faults().len);
+    for ([_]Str{ "2", "3" }, [_]u32{ 1, 3 }) |limit, expected| {
+        var fake: proc.Fake = .{ .a = a };
+        const source = try mem.concat(a, u8, &.{
+            "#![recursion_limit = \"", limit, "\"]\n",
+            \\#[rustc_builtin_macro(std_panic)] pub macro stop($t:tt){}
+            \\#[rustc_builtin_macro(assert)] pub macro check($t:tt){}
+            \\#[rustc_diagnostic_item="std_panic_2015_macro"] pub macro old($x:expr){$x}
+            \\#[rustc_diagnostic_item="core_panic_2015_macro"] pub macro payload($x:expr){{let _=$x;}}
+            \\fn f(){
+            \\    macro_rules! old { ($e:expr) => {0} }
+            \\    macro_rules! payload { ($e:expr) => {0} }
+            \\    stop!(m::build!(7));
+            \\    check!(m::build!(true),m::build!(8));
+            \\}
+        });
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "sample",
+            .file = "lib.rs",
+            .source = source,
+            .read = proc.Fake.read,
+            .edition = .rust2018,
+            .deps = &.{.{ .name = "m", .crate = macros }},
+            .expander = .{ .context = &fake, .run = proc.Fake.run },
+        });
+        errdefer for (c.faults()) |fault| std.debug.print("{t} {s}\n", .{ fault.code, fault.text });
+        try testing.expectEqual(expected, fake.batches);
+        try testing.expectEqual(3 - expected, c.faults().len);
+        for (c.faults()) |fault| try testing.expectEqual(.recursion_limit, fault.code);
+        if (expected == 1) try testing.expectEqualStrings("true", fake.inputs.items[0]);
     }
 }
 

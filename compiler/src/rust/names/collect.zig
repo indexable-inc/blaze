@@ -1232,10 +1232,10 @@ pub fn expandBody(
     var small: [16]Symbol = undefined;
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
     const tokens = c.proc(p) orelse blk: {
-        var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n))
-            local orelse c.textual(owner, seg[0])
-        else
-            null;
+        const name = t.token(t.list(q.segments)[0]);
+        var target = c.builtins.macro_targets.get(.{ .buffer = p.buffer, .token = @backingInt(name) });
+        if (target == null and seg.len == 1 and q.global == .no and !isOpaque(c, p, n))
+            target = local orelse c.textual(owner, seg[0]);
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, c.start(path))) |r| {
                 if (r.unresolved == 0) target = r.res.def;
