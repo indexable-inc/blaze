@@ -688,7 +688,8 @@ pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node
     var lhs = x.lhs;
     // Each is inside of the one before.
     while (true) lhs = switch (b.tree().get(lhs)) {
-        inline .expr_paren, .expr_attrs => |p| p.value,
+        .expr_paren => |p| p.value,
+        .expr_attrs => try b.attributed(lhs),
         else => break,
     };
     switch (b.tree().tag(lhs)) {
@@ -739,7 +740,8 @@ fn assignee(b: anytype, i: I) Error!P {
     const tr = b.tree();
     switch (tr.get(i)) {
         .expr_infer => return b.pushPat(i, .wild),
-        inline .expr_paren, .expr_attrs => |x| return assignee(b, x.value),
+        .expr_paren => |x| return assignee(b, x.value),
+        .expr_attrs => return assignee(b, try b.attributed(i)),
         .expr_path => |x| if (try constructor(b, x.path)) return b.pushPat(i, try b.unit(i, try b.named(x.path))),
         .expr_range => |x| if (x.start == .none and x.end == .none and x.kind != .closed) return b.pushPat(i, .rest),
         .expr_struct => |x| {

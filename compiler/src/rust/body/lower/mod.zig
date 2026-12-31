@@ -26,6 +26,7 @@ pub const Error = A.Error || error{
     BodyTooLarge,
     DuplicateRecordField,
     UnresolvedPath,
+    RemovedExpression,
     /// The names step already refused it.
     RefusedName,
     MissingBinding,
@@ -681,12 +682,19 @@ fn Builder(comptime Names: type) type {
             return defs.active(b.a, b.names, b.buffer, b.tree().list(list));
         }
 
+        pub fn attributed(b: *B, i: I) Error!I {
+            if (comptime @hasDecl(@TypeOf(b.names.*), "active")) {
+                if (!b.names.active(b.placeOf(i))) return error.RemovedExpression;
+            }
+            return b.tree().as(.expr_attrs, i).value;
+        }
+
         const Operand = struct { value: E, mode: t.Mode };
 
         fn operand(b: *B, i: I, implicit: t.Mode) Error!Operand {
             const tr = b.tree();
             var n = i;
-            while (tr.tag(n) == .expr_attrs) n = tr.as(.expr_attrs, n).value;
+            while (tr.tag(n) == .expr_attrs) n = try b.attributed(n);
             if (tr.tag(n) == .expr_mode) {
                 const x = tr.as(.expr_mode, n);
                 return .{ .value = try b.expr(x.value), .mode = x.mode };
@@ -1598,7 +1606,7 @@ fn Builder(comptime Names: type) type {
                     return b.expression(try b.expand(i), condition);
                 },
                 .expr_paren => |x| return b.expression(x.value, condition),
-                .expr_attrs => |x| return b.expression(x.value, condition),
+                .expr_attrs => return b.expression(try b.attributed(i), condition),
                 .expr_path => |x| try b.pathExpr(x.path),
                 .lit => .{ .lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i)) },
                 .expr_binary => |x| .{ .binary = .{

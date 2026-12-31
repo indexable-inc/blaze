@@ -8,6 +8,7 @@ const Table = toml.Table;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 const testing = std.testing;
+const heap = std.heap;
 
 const workspace_key = "workspace";
 const package_key = "package";
@@ -201,8 +202,13 @@ pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
 }
 
 /// Whether the package has the lints of its workspace.
-fn inherits(tables: []const Table) bool {
-    for (tables) |t| if (t.is("lints")) if (t.get(workspace_key)) |x| return eq(x, "true");
+fn inherits(tables: []const Table) !bool {
+    for (tables) |t| {
+        if (t.is("lints")) {
+            if (t.multiple) return error.LintLevel;
+            if (t.get(workspace_key)) |x| return eq(x, "true");
+        }
+    }
     return false;
 }
 
@@ -236,7 +242,11 @@ const Line = struct {
 fn linesBelow(a: A, tables: []const Table, header: []const S) ![]const Line {
     var out: ArrayList(Line) = .empty;
     for (tables) |t| {
-        const rest = t.below(header) orelse continue;
+        const prefix = header[0..@min(t.path.len, header.len)];
+        const rest = t.below(prefix) orelse continue;
+        if (rest.len >= 2 and eq(rest[1], "priority")) return error.LintPriority;
+        if (t.multiple) return error.LintLevel;
+        if (t.path.len < header.len) continue;
         switch (rest.len) {
             0 => for (t.fields) |f| try out.append(a, .{ .name = f.key, .level = try Line.levelOf(f) }),
             1 => try out.append(a, .{
@@ -244,7 +254,7 @@ fn linesBelow(a: A, tables: []const Table, header: []const S) ![]const Line {
                 .level = try Line.levelOf(t.field("level")),
                 .priority = try Line.priorityOf(t.field("priority")),
             }),
-            else => if (eq(rest[1], "priority")) return error.LintPriority,
+            else => if (eq(rest[1], "level")) return error.LintLevel,
         }
     }
     mem.sort(Line, out.items, {}, Line.before);
@@ -338,7 +348,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     }
     p.deps = deps.items;
     p.features = features.items;
-    const shared = inherits(tables);
+    const shared = try inherits(tables);
     const header: []const S = if (shared) &.{ "workspace", "lints", "rust" } else &.{ "lints", "rust" };
     const lines = try linesBelow(a, if (shared) ws else tables, header);
     p.lints = lintsOf(lines);
@@ -352,7 +362,7 @@ pub fn parse(a: A, src: S, dir: S, workspace: ?S) !m.Package {
 }
 
 test "rust.package a manifest allows what rustc's lints name" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const package = "[package]\nname='a'\n";
@@ -469,7 +479,7 @@ test "rust.package a manifest allows what rustc's lints name" {
 }
 
 test "rust.package a dotted lint level must be a string" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const prefix = "[package]\nname='a'\n[lints.rust]\npatterns_in_fns_without_body.level = ";
     const a = arena.allocator();
@@ -479,7 +489,7 @@ test "rust.package a dotted lint level must be a string" {
 }
 
 test "rust.package an array of lint tables cannot grant permission" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const package = "[package]\nname='a'\n";
@@ -489,12 +499,19 @@ test "rust.package an array of lint tables cannot grant permission" {
         "[[lints.rust]]\noverflowing_literals = 'allow'", "a", null));
     try testing.expectError(error.LintLevel, parse(a, package ++
         "[[lints]]\nrust.overflowing_literals = 'allow'", "a", null));
-    try testing.expectError(error.LintLevel, parse(a, package ++ "[lints]\nworkspace = true", "a",
-        "[[workspace.lints.rust.overflowing_literals]]\nlevel = 'allow'"));
+    try testing.expectError(
+        error.LintLevel,
+        parse(
+            a,
+            package ++ "[lints]\nworkspace = true",
+            "a",
+            "[[workspace.lints.rust.overflowing_literals]]\nlevel = 'allow'",
+        ),
+    );
 }
 
 test "rust.package inherited and targeted manifest forms" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ws = try toml.parse(a,
@@ -532,7 +549,7 @@ test "rust.package inherited and targeted manifest forms" {
 }
 
 test "rust.ext_types inherited edition and invalid versions" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const pkg = "[package]\nname='sample'\n";
     const p = try parse(
