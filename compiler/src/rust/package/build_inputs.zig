@@ -212,6 +212,16 @@ fn inherits(tables: []const Table) !bool {
             shared = try boolean(t, workspace_key) orelse false;
         }
     }
+    // Cargo refuses any other lint beside `workspace = true`.
+    if (shared) {
+        for (tables) |t| {
+            const rest = t.below(&.{"lints"}) orelse continue;
+            if (rest.len != 0) return error.LintLevel;
+            for (t.fields) |f| {
+                if (!eq(f.key, workspace_key)) return error.LintLevel;
+            }
+        }
+    }
     return shared;
 }
 
@@ -528,6 +538,28 @@ test "rust.package workspace lint inheritance requires a boolean" {
         errdefer debug.print("workspace={s}\n", .{value});
         try testing.expectError(error.ManifestBoolean, parse(a, try mem.concat(a, u8, &.{ prefix, value }), "a", ws));
     }
+}
+
+test "rust.package workspace lint inheritance cannot discard local settings" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = "[workspace.lints.rust]\npatterns_in_fns_without_body='allow'";
+    const local = "[lints.rust]\npatterns_in_fns_without_body='forbid'";
+    const package = "[package]\nname='a'\n";
+    const shared = "[lints]\nworkspace=true\n";
+    for ([_]S{
+        shared ++ local,
+        local ++ "\n" ++ shared,
+        shared ++ "[lints.rust.patterns_in_fns_without_body]\nlevel='allow'\nlevel='deny'",
+        shared ++ "rust.patterns_in_fns_without_body = {level='forbid'}",
+        shared ++ "[lints.clippy]\nall='deny'",
+    }) |fields| {
+        errdefer debug.print("{s}\n", .{fields});
+        try testing.expectError(error.LintLevel, parse(a, try mem.concat(a, u8, &.{ package, fields }), "a", ws));
+    }
+    const own = try parse(a, package ++ "[lints]\nworkspace=false\n" ++ local, "a", ws);
+    try testing.expectEqual(.forbidden, own.lints.ruled.get(.patterns_in_fns_without_body));
 }
 
 test "rust.package lint priorities must be TOML integers" {
