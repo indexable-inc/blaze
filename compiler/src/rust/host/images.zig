@@ -202,15 +202,15 @@ fn exists(io: Io, path: S) !bool {
     return true;
 }
 
-pub fn executable(io: Io, path: S) !bool {
+pub fn usableFile(io: Io, path: S, mode: enum { read, execute }) !bool {
     const cwd = Dir.cwd();
-    const info = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+    const info = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.PermissionDenied, error.AccessDenied, error.SymLinkLoop => return false,
         else => return err,
     };
     if (info.kind != .file) return false;
     if (@import("builtin").os.tag != .windows) {
-        cwd.access(io, path, .{ .read = true, .execute = true }) catch |err| switch (err) {
+        cwd.access(io, path, .{ .read = true, .execute = mode == .execute }) catch |err| switch (err) {
             error.FileNotFound, error.PermissionDenied, error.AccessDenied, error.SymLinkLoop => return false,
             else => return err,
         };
@@ -313,7 +313,9 @@ pub const Store = struct {
             .library = try join(a, &.{ store.home, library }),
             .worker = try join(a, &.{ store.home, worker }),
         };
-        if (try exists(io, files.library) and try executable(io, files.worker)) store.macro_files = files;
+        if (try usableFile(io, files.library, .read) and try usableFile(io, files.worker, .execute)) {
+            store.macro_files = files;
+        }
         return store;
     }
 
@@ -359,7 +361,6 @@ pub const Store = struct {
             .library = try join(a, &.{ bin, macro_library }),
             .worker = try join(a, &.{ bin, shipped_worker }),
         };
-        if (!try exists(self.io, from.library)) return error.MissingMacroLibrary;
         try self.bring(a, from);
     }
 
@@ -369,7 +370,8 @@ pub const Store = struct {
     }
 
     fn bringWith(self: *Store, a: A, from: MacroFiles, exchange: Exchange) !void {
-        if (!try executable(self.io, from.worker)) return error.MissingMacroWorker;
+        if (!try usableFile(self.io, from.library, .read)) return error.MissingMacroLibrary;
+        if (!try usableFile(self.io, from.worker, .execute)) return error.MissingMacroWorker;
         // One that an earlier build left there could answer with a tag that this compiler does not know, or read
         // something else.
         const files: MacroFiles = .{
@@ -394,7 +396,7 @@ pub const Store = struct {
         crypto.hash.Blake3.hash(bytes, &digest, .{});
         const name = try mem.concat(a, u8, &.{ prefix, (try hex(a, digest))[0..16] });
         const to = try join(a, &.{ self.home, name });
-        _ = try Dir.cwd().updateFile(self.io, file, Dir.cwd(), to, .{});
+        try installFile(self.io, file, to);
         return to;
     }
 
@@ -841,7 +843,8 @@ pub const Parts = struct {
             else => return err,
         };
         if (!mem.eql(u8, zig, other.zig)) return false;
-        if (!try executable(store.io, other.worker) or !try executable(store.io, try store.tool(a, worker_name)))
+        if (!try usableFile(store.io, other.worker, .execute) or
+            !try usableFile(store.io, try store.tool(a, worker_name), .execute))
             return false;
         for ([_][2]S{
             .{ self.worker, other.worker },
@@ -885,7 +888,7 @@ pub const Builder = struct {
         try store.bring(a, .{ .library = library, .worker = worker });
         if (try Store.open(a, io, store.home)) |last| store.earlier = last.native;
         try cwd.createDirPath(io, try store.tool(a, bin_folder));
-        _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, worker_name), .{});
+        try installFile(io, worker, try store.tool(a, worker_name));
         for (host.tool_broker.Tools.names) |name| {
             _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, bin_folder), name }), .{});
         }
@@ -956,6 +959,16 @@ pub const Builder = struct {
         try Dir.cwd().rename(path, Dir.cwd(), to, io);
     }
 };
+
+fn installFile(io: Io, from: S, to: S) !void {
+    const cwd = Dir.cwd();
+    if (try usableFile(io, to, .read)) {
+        _ = try cwd.updateFile(io, from, cwd, to, .{});
+    } else {
+        // updateFile opens the destination to compare metadata, which fails for unreadable copies.
+        try cwd.copyFile(from, cwd, to, io, .{ .replace = true });
+    }
+}
 
 fn replace(io: Io, path: S, text: S) !void {
     var file = try Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
@@ -1325,12 +1338,14 @@ test "rust.host a store that an older blaze filled keeps its outputs and gets a 
     try t.expectEqualStrings(macros_of.worker, usable.worker);
     try t.expect(!try usable.same(a, store));
     if (@import("builtin").os.tag != .windows) {
-        try Dir.cwd().setFilePermissions(t.io, macros_of.worker, .fromMode(0o644), .{});
-        var partial = (try Store.openWith(a, t.io, home, now)).?;
-        try t.expectError(error.MissingMacroFiles, partial.macroFiles());
-        try partial.bringWith(a, from, now);
-        const repaired = (try Store.openWith(a, t.io, home, now)).?;
-        try Dir.cwd().access(t.io, (try repaired.macroFiles()).worker, .{ .execute = true });
+        for ([_]Io.File.Permissions{ .fromMode(0o644), .fromMode(0) }) |mode| {
+            try Dir.cwd().setFilePermissions(t.io, macros_of.worker, mode, .{});
+            var partial = (try Store.openWith(a, t.io, home, now)).?;
+            try t.expectError(error.MissingMacroFiles, partial.macroFiles());
+            try partial.bringWith(a, from, now);
+            const repaired = (try Store.openWith(a, t.io, home, now)).?;
+            try Dir.cwd().access(t.io, (try repaired.macroFiles()).worker, .{ .read = true, .execute = true });
+        }
     }
     for ([_]S{ macros_of.worker, macros_of.library }) |missing| {
         try Dir.cwd().deleteFile(t.io, missing);

@@ -1143,7 +1143,6 @@ pub const Cache = struct {
         return error.MissingSystemLibrary;
     }
 
-    /// `key`, with the grants of `image`.
     /// For replay tests, record the same inputs, output tree and executable grants as a live run.
     pub fn seedTranscript(self: *Cache, a: A, image: Image, stdout: S) !Digest {
         const id = try self.keyOf(a, image, &.{});
@@ -1157,6 +1156,7 @@ pub const Cache = struct {
         return id;
     }
 
+    /// `key`, with the grants of `image`.
     fn keyOf(self: *Cache, a: A, image: Image, without: []const S) !Digest {
         const reads = self.runner.reads;
         const exec_reads = self.runner.exec_reads;

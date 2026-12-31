@@ -60,9 +60,9 @@ fn beside(a: A, io: Io, home: S) !?host.images.Parts {
 
 /// `parts`, or null when one of the files is not there. Zig can be fetched.
 fn whole(io: Io, parts: host.images.Parts) !?host.images.Parts {
-    if (!try host.images.executable(io, parts.worker)) return null;
+    if (!try host.images.usableFile(io, parts.worker, .execute)) return null;
     for ([_]S{ parts.library, parts.shim, parts.parents }) |file| {
-        if (!try files.hasFile(io, file)) return null;
+        if (!try host.images.usableFile(io, file, .read)) return null;
     }
     return parts;
 }
@@ -233,7 +233,7 @@ pub const Command = struct {
     /// Whether a store lacks its toolchain metadata or worker binary, so replay itself cannot succeed.
     fn brokenStore(a: A, store: host.images.Store) !bool {
         if (try host.images.Parts.installed(a, store) == null) return true;
-        return !try host.images.executable(store.io, try store.tool(a, "worker"));
+        return !try host.images.usableFile(store.io, try store.tool(a, "worker"), .read);
     }
 
     /// A platform without a Zig pin can replay outputs but cannot replace the tools. With a pin, only a broken
@@ -365,23 +365,34 @@ pub const Command = struct {
         return self.outputsWith(a, plan, provision);
     }
 
-    fn needsWorkspace(
+    const Workspace = enum { none, answers, tools };
+
+    fn workspace(
         store: host.images.Store,
         base: S,
-        units: []const Unit,
+        plan: *const session.Plan,
         required: []const bool,
         called: []const bool,
-    ) bool {
-        for (units, required, called) |unit, needed, macro| {
+    ) Workspace {
+        var local = false;
+        var macros = false;
+        for (plan.units, plan.needed, required, called) |unit, target, needed, macro| {
+            if (!target and !needed) continue;
+            const here = !isPublished(store, base, unit);
+            local = local or here;
             if (!needed) continue;
-            if ((unit.target.kind == .build or macro) and !isPublished(store, base, unit)) return true;
+            if ((unit.target.kind == .build or macro) and here) return .tools;
+            macros = macros or macro;
             // A script can call a macro that no target names.
             for (unit.dependencies) |dep| {
-                const other = units[dep.unit];
-                if (other.target.kind == .proc_macro and !isPublished(store, base, other)) return true;
+                const other = plan.units[dep.unit];
+                if (other.target.kind != .proc_macro) continue;
+                if (!isPublished(store, base, other)) return .tools;
+                macros = true;
             }
         }
-        return false;
+        // Macro answers contain source from the caller, even across a re-export.
+        return if (local and macros) .answers else .none;
     }
 
     fn outputsWith(self: *Command, a: A, plan: *session.Plan, comptime ensure: anytype) anyerror!void {
@@ -435,10 +446,11 @@ pub const Command = struct {
         const base = try session.pinned(a);
         const called = try calledMacros(a, plan.units, plan.needed);
         const required = try host.Cache.required(a, plan.units, plan.needed);
-        const mine = needsWorkspace(self.published.store, base, plan.units, required, called);
+        const usage = workspace(self.published.store, base, plan, required, called);
+        const mine = usage != .none;
         if (self.own) |*own| {
             own.store.known = known;
-            if (mine and try stale(a, own.store, self.wanted, inputs.zig != null)) {
+            if (usage == .tools and try stale(a, own.store, self.wanted, inputs.zig != null)) {
                 own.close();
                 self.own = null;
             }
@@ -510,6 +522,14 @@ pub const Command = struct {
             }
             why = live.why;
             if (mine) try making.commit(self.own.?.store);
+        } else if (usage == .answers and self.own == null) {
+            // With the program already published, only the caller's records need a home. No Zig or ready file.
+            self.own = try Place.open(making.a, .{
+                .io = making.io,
+                .home = try making.directory(),
+                .tools = self.published.store.tools,
+                .macro_files = try self.published.store.macroFiles(),
+            });
         }
         plan.scripts = found.outputs;
         plan.why = why;
@@ -1093,6 +1113,13 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     try t.expect(!mem.eql(u8, corpus.tools, upgraded.tools));
     const brought = (try host.images.Store.open(a, t.io, home)).?;
     try t.expectEqualStrings(corpus.tools, brought.tools);
+    if (@import("builtin").os.tag != .windows) {
+        var linked = newer;
+        linked.worker = try path.join(a, &.{ base, "linked-worker" });
+        try tmp.dir.symLink(t.io, newer.worker, "linked-worker", .{});
+        try t.expect(try whole(t.io, linked) == null);
+        try t.expect(try usable(a, t.io, base, brought) != null);
+    }
     // What this blaze wants of a store that has another's worker. An ordinary one is installed again with it, once.
     const wanted = (try usable(a, t.io, base, brought)).?;
     try t.expect(!try wanted.same(a, brought));
@@ -1250,6 +1277,11 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     var without_zig = new_parts;
     without_zig.zig = try at(a, base, "no-zig");
     try t.expect(!try Command.stale(a, opened_own, without_zig, true));
+    if (@import("builtin").os.tag != .windows) {
+        try Io.Dir.cwd().setFilePermissions(t.io, try opened_own.tool(a, "worker"), .fromMode(0o644), .{});
+        try t.expect(!try Command.stale(a, opened_own, without_zig, true));
+        try t.expect(try Command.stale(a, opened_own, old_parts, true));
+    }
     try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
     try t.expect(try Command.brokenStore(a, opened_own));
     try t.expect(try Command.stale(a, opened_own, without_zig, true));
@@ -1293,11 +1325,11 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     const called = try calledMacros(a, plan.units, plan.needed);
     const library_root = try session.pinned(a);
     const required = try host.Cache.required(a, plan.units, plan.needed);
-    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &units, required, called));
+    try t.expectEqual(.none, Command.workspace(reopened_ordinary, library_root, &plan, required, called));
     units[1].package.dir = base;
     units[1].build_script = null;
     const plain = try host.Cache.required(a, plan.units, plan.needed);
-    try t.expect(!Command.needsWorkspace(reopened_ordinary, library_root, &units, plain, called));
+    try t.expectEqual(.none, Command.workspace(reopened_ordinary, library_root, &plan, plain, called));
     units[1] = lib_unit;
 
     try tmp.dir.createDirPath(t.io, "local");
@@ -1313,6 +1345,26 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     nested[1].crate_name = "local";
     nested[2].dependencies = &.{.{ .extern_name = "local", .unit = 1 }};
     nested[3].build_script = 2;
+    var consumers = [_]Unit{ lib_unit, nested[1] };
+    consumers[0].target.kind = .proc_macro;
+    consumers[0].build_script = null;
+    consumers[0].host = true;
+    consumers[1].host = false;
+    consumers[1].build_script = null;
+    consumers[1].dependencies = &.{.{ .extern_name = "demo", .unit = 0 }};
+    var local = try session.Plan.init(a, &consumers, &.{1});
+    var cold: Command = .{
+        .published = .{ .store = reopened_ordinary, .cache = try reopened_ordinary.cached(a, true) },
+        .making = &making,
+        .stored_macros = true,
+        .wanted = null,
+    };
+    defer cold.close();
+    try cold.outputs(a, &local);
+    const answers = local.macros.?.own orelse return error.MissingWorkspaceAnswers;
+    try t.expectEqualSlices(bool, &.{ false, true }, answers.units);
+    try t.expectEqualStrings(try making.directory(), answers.macros.home);
+    try t.expect(try host.images.Store.open(a, t.io, answers.macros.home) == null);
     try checkBuildDependency(a, &making, reopened_ordinary, new_parts, &nested);
 
     var planner: host.modules.Planner = .{ .a = a, .io = t.io };
@@ -1332,6 +1384,11 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     const after_move = (try host.images.Store.open(a, t.io, populated.home)).?;
     try t.expectEqualStrings(try populated.readyText(a), try after_move.readyText(a));
     try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts, true));
+    if (@import("builtin").os.tag != .windows) {
+        try Io.Dir.cwd().setFilePermissions(t.io, try after_move.tool(a, "worker"), .fromMode(0o644), .{});
+        try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts, true));
+        try t.expect(!try new_parts.same(a, after_move));
+    }
     var command: Command = .{
         .published = .{ .store = after_move, .cache = try after_move.cached(a, true) },
         .wanted = new_parts,
@@ -1416,9 +1473,9 @@ fn checkBuildDependency(
     var plan = try session.Plan.init(a, units, &.{3});
     const required = try host.Cache.required(a, units, plan.needed);
     const called = try calledMacros(a, units, plan.needed);
-    const mine = Command.needsWorkspace(store, try session.pinned(a), units, required, called);
+    const usage = Command.workspace(store, try session.pinned(a), &plan, required, called);
     try t.expect(!plan.needed[1]);
-    try t.expect(mine);
+    try t.expectEqual(.tools, usage);
     {
         var first: Command = .{
             .published = .{ .store = store, .cache = try store.cached(a, true) },
@@ -1426,7 +1483,7 @@ fn checkBuildDependency(
             .making = making,
         };
         defer first.close();
-        try first.use(parts, mine);
+        try first.use(parts, usage != .none);
         const own = first.own.?.store;
         var planner: host.modules.Planner = .{ .a = a, .io = t.io };
         const local_id = try planner.next(units[0], &.{}, null);
