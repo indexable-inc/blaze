@@ -1177,7 +1177,7 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
 }
 
 const invoke = lexical.invoke;
-pub const declarativeInto = lexical.declarativeInto;
+pub const rules = lexical.rules;
 const lexical = @import("builtin/scope.zig");
 pub const definition = lexical.definition;
 const isOpaque = lexical.isOpaque;

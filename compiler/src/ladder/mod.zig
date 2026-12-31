@@ -124,7 +124,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
         }
         return out;
     }
-    const tokens = try source.lex(a, &lane.symbols, src, input.edition);
+    const tokens = try source.lexInto(a, a, &lane.symbols, src, input.edition, .spelled, input.path);
     const lexed_at = now();
     out.lex_ns = lexed_at - start;
     if (mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, tokens.tags, .invalid)) |invalid| {

@@ -13,12 +13,11 @@ const clientOf = fixture.clientOf;
 const newest = fixture.newest;
 const heap = std.heap;
 
-/// Each token that a macro gave has a place, and is written there unless the macro added it.
-/// Buffer 0 is the caller's file, not a macro answer.
 fn everyMacroTokenHasPlace(c: *const names.Crate) !void {
     try t.expect(c.sources().len > 1);
-    for (c.sources()[1..], 1..) |src, b| {
+    for (c.sources(), 0..) |src, b| {
         for (0..src.tokens.tags.len) |i| {
+            if (src.tokens.tags[i] == .eof) continue;
             const place: Place = .{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = .none };
             const spot = (try c.find(place, @intCast(i))) orelse return error.TokenWithoutPlace;
             if (!spot.expanded) {

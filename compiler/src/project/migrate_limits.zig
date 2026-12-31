@@ -32,17 +32,17 @@ const File = struct {
     defaults: Row,
     closed: bool,
 
-    fn parse(a: A, bytes: S) !File {
+    fn parse(a: A, bytes: S, file: S) !File {
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
         // Migration starts in the source dialect. Older packages can still
         // have reference receivers and unnamed unsafe blocks.
         const parser = @import("../rust/syntax/parse.zig");
-        var view = try tt.lex(a, syms, bytes, .blaze2027);
+        var view = try tt.lexInto(a, a, syms, bytes, .blaze2027, .spelled, file);
         var parsed = try parser.parseFull(a, &view.tokens);
         for ([_]@import("../rust/ids.zig").Edition{ .rust2024, .blaze }) |edition| {
             if (parsed.tree.faults().len == 0 and parsed.tree.tag(.none) == .root) break;
-            view = try tt.lex(a, syms, bytes, edition);
+            view = try tt.lexInto(a, a, syms, bytes, edition, .spelled, file);
             parsed = try parser.parseFull(a, &view.tokens);
         }
         const t = &parsed.tree;
@@ -137,10 +137,10 @@ const File = struct {
 
 // Keep trust reasons, cfg_attr conditions and parameter attributes in place.
 // Use tokens so examples in comments and strings are left alone.
-fn remaining(a: A, bytes: S) !S {
+fn remaining(a: A, bytes: S, file: S) !S {
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
-    const view = try tt.lex(a, syms, bytes, .blaze2027);
+    const view = try tt.lexInto(a, a, syms, bytes, .blaze2027, .spelled, file);
     const tags = view.tokens.tags;
     const starts = view.tokens.starts.?;
     var edits: ArrayList(Edit) = .empty;
@@ -184,8 +184,8 @@ fn change(a: A, edits: *ArrayList(Edit), bytes: S, start: usize, end: usize, tex
     try edits.append(a, .{ .file = "", .original = bytes, .start = start, .end = end, .text = text });
 }
 
-fn migrate(a: A, bytes: S) !S {
-    const f = try File.parse(a, bytes);
+fn migrate(a: A, bytes: S, file: S) !S {
+    const f = try File.parse(a, bytes, file);
     const scope = f.majority();
     const starts = f.view.tokens.starts.?;
     var edits: ArrayList(Edit) = .empty;
@@ -227,12 +227,12 @@ fn migrate(a: A, bytes: S) !S {
             break;
         }
     }
-    const body = try remaining(a, try apply(a, bytes, edits.items));
+    const body = try remaining(a, try apply(a, bytes, edits.items), file);
     const result = if (!prepend)
         body
     else
         try std.fmt.allocPrint(a, "{s}\n{s}", .{ try attribute(a, scope, "#![blaze::limit("), body });
-    try f.verify(try File.parse(a, result));
+    try f.verify(try File.parse(a, result, file));
     return result;
 }
 
@@ -244,7 +244,7 @@ pub fn run(io: std.Io, args: []const S, out: *std.Io.Writer) !u8 {
         defer arena.deinit();
         const scratch = arena.allocator();
         const bytes = try dir.readFileAlloc(io, path, scratch, .limited(64 * 1024 * 1024));
-        const result = migrate(scratch, bytes) catch |err| {
+        const result = migrate(scratch, bytes, path) catch |err| {
             try out.print("{s} {t}\n", .{ path, err });
             failed = true;
             continue;
@@ -266,9 +266,13 @@ test "migration preserves every checked and trusted effect including exceptions"
         \\#[blaze::noalloc(trusted = "foreign contract")]
         \\fn c() {}
     ;
-    const result = try migrate(arena.allocator(), source);
+    const result = try migrate(arena.allocator(), source, "limits.bl");
     try testing.expect(mem.startsWith(u8, result, "#![blaze::limit(alloc)]"));
     try testing.expect(mem.indexOf(u8, result, "#[blaze::may(alloc)]") != null);
-    const method = try migrate(arena.allocator(), "impl T {\n    #[blaze::noalloc]\n    fn get(&self) {}\n}\n");
+    const method = try migrate(
+        arena.allocator(),
+        "impl T {\n    #[blaze::noalloc]\n    fn get(&self) {}\n}\n",
+        "limits.bl",
+    );
     try testing.expectEqualStrings("#![blaze::limit(alloc)]\nimpl T {\n    fn get(&self) {}\n}\n", method);
 }

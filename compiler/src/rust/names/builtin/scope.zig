@@ -216,18 +216,7 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens
         const name = c.text(if (key == .empty) r.name else key);
         return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    return declarativeInto(c, d, c.view(p.buffer), raw_first, raw_last, try c.nextBuffer());
-}
-
-pub fn declarativeInto(
-    c: *Crate,
-    d: Def,
-    source: tt.View,
-    raw_first: u32,
-    raw_last: u32,
-    target: ids.Buffer,
-) !tokens.Tokens {
-    return rules(c, d, source, raw_first, raw_last, null, target);
+    return rules(c, d, c.view(p.buffer), raw_first, raw_last, null, try c.nextBuffer());
 }
 
 fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {

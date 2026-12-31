@@ -134,7 +134,7 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end
         }
         return error.MissingEditionPanic;
     };
-    return @import("../collect.zig").declarativeInto(c, d, v, start, end, target);
+    return @import("../collect.zig").rules(c, d, v, start, end, null, target);
 }
 
 pub fn expand(
@@ -491,7 +491,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("../collect.zig").declarativeInto(c, d, v, begin, stop, v.buffer);
+            try @import("../collect.zig").rules(c, d, v, begin, stop, null, v.buffer);
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));

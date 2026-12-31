@@ -432,10 +432,16 @@ pub const Crate = struct {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
 
-    /// The file that defines `d`, or the crate root when that file is unknown.
     pub fn writerFile(c: *const Crate, d: Def) []const u8 {
-        const defined = c.row(d).place.buffer;
-        return if (c.texts.getPtr(defined)) |written| written.file else c.options.file;
+        var defined = c.row(d).place.buffer;
+        const n = c.sources().len;
+        for (0..n) |_| {
+            if (c.texts.getPtr(defined)) |written| return written.file;
+            const from = c.sources()[@backingInt(defined)].from;
+            if (from != .call) break;
+            defined = from.call.buffer;
+        }
+        return c.options.file;
     }
 
     pub fn count(c: *const Crate) usize {
