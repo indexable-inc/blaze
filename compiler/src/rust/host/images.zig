@@ -293,10 +293,11 @@ pub const Store = struct {
             else => return err,
         };
         const library, const worker = mem.cutScalar(u8, names, '\n') orelse return error.CorruptHostStore;
-        store.macro_files = .{
+        const files: MacroFiles = .{
             .library = try join(a, &.{ store.home, library }),
             .worker = try join(a, &.{ store.home, worker }),
         };
+        if (try exists(io, files.library) and try exists(io, files.worker)) store.macro_files = files;
         return store;
     }
 
@@ -1297,6 +1298,16 @@ test "rust.host a store that an older blaze filled keeps its outputs and gets a 
     const usable = (try Parts.installed(a, store)).?;
     try t.expectEqualStrings(macros_of.worker, usable.worker);
     try t.expect(!try usable.same(a, store));
+    for ([_]S{ macros_of.worker, macros_of.library }) |missing| {
+        try Dir.cwd().deleteFile(t.io, missing);
+        var partial = (try Store.openWith(a, t.io, home, now)).?;
+        try t.expectError(error.MissingMacroFiles, partial.macroFiles());
+        try partial.bringWith(a, from, now);
+        const repaired = (try Store.openWith(a, t.io, home, now)).?;
+        try t.expectEqualDeep(store.macro_files, repaired.macro_files);
+        try t.expectEqualDeep(filled.native, try repaired.compiled(a, id));
+        try t.expectEqualStrings(filled.tools, repaired.tools);
+    }
     // The older blaze still finds its own.
     const older = (try Store.open(a, t.io, home)).?;
     try t.expectEqualDeep(filled.macro_files, older.macro_files);

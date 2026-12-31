@@ -256,9 +256,9 @@ On macOS `macro_parents.c` then answers `realpath` as `parents.c` does for scrip
 The program only opens the library, so a change of how macros run compiles none of them again.
 `bridge-<hash>` in the store names a library and a worker, with which each checkout of that hash runs macros. The hash
 is of the bridge's text and of what a worker reads (`protocol` in `bounds.zig`). The scheme has neither, so a checkout
-that changes one finds all outputs of a populated corpus. If the store has no file of its hash, a reader brings
-`libblaze-macro-host.dylib` and `blaze-host-worker` from its own directory (`zig build host-macros` puts them there;
-`ladder-score` does too).
+that changes one finds all outputs of a populated corpus. If either file is missing, a reader brings
+`blaze-host-worker` and the library from its own directory. The library is `libblaze-macro-host.so` on Linux
+and `libblaze-macro-host.dylib` on macOS. Both `zig build host-macros` and `ladder-score` put them there.
 `MissingMacroLibrary`, `MissingMacroWorker`: that file is not in its directory. `MacroLibraryOfAnotherBridge`,
 `MacroWorkerOfAnotherBlaze`: that file is there, but it is from an older build. A script that runs gets this worker too.
 If the one among the tools is another, the next command installs an ordinary store again, whose scripts then run again

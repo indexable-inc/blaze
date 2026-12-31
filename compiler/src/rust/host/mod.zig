@@ -263,7 +263,10 @@ pub const Runner = struct {
         self.missing = &.{};
         var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
-        const all_bytes = try memory.total(self.io);
+        const all_bytes = memory.total(self.io) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => return error.HostSupervisorFailed,
+        };
         const bounds = limits.bounds(all_bytes);
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
@@ -605,6 +608,18 @@ test "rust.host confined home creates fresh cache directory, clears stale state,
     defer out_dir.close(t.io);
     var it = out_dir.iterate();
     try t.expectEqual(@as(?Io.Dir.Entry, null), try it.next(t.io));
+}
+
+test "rust.host a worker reports its protocol when it cannot read the limits" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker = try tool_broker.builtWorker(a);
+    const ran = try process.run(a, t.io, .{ .argv = &.{ worker, "1,2", "/image", "/source", "/out" } });
+    try t.expectEqual(Status.arguments, Status.of(ran.term));
+    try t.expect(mem.endsWith(u8, ran.stderr, @import("bounds.zig").protocol));
 }
 
 test "rust.host confined script sees writable per-run HOME and XDG_CACHE_HOME without polluting OUT_DIR" {

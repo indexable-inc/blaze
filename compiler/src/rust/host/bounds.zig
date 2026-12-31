@@ -156,18 +156,19 @@ pub const Bounds = struct {
     }
 
     fn busy(b: Bounds, a: mem.Allocator) ![]const u8 {
-        const awaited_mib = b.awaited_bytes >> 20;
-        const spare_mib = b.spare_bytes >> 20;
+        const ready_bytes = @as(u128, b.awaited_bytes) + b.spare_bytes;
+        const ready_mib = std.math.divCeil(u128, ready_bytes, 1 << 20) catch unreachable;
+        const spare_mib = std.math.divCeil(u64, b.spare_bytes, 1 << 20) catch unreachable;
         const start =
             "this machine had no room for more processes or memory; a run like this starts once {d} MiB are " ++
             "ready, {d} of them for other programs";
         if (b.awaited_bytes == b.limits.memory_bytes) {
-            return fmt.allocPrint(a, start, .{ awaited_mib + spare_mib, spare_mib });
+            return fmt.allocPrint(a, start, .{ ready_mib, spare_mib });
         }
         return fmt.allocPrint(a, start ++ ", and takes more than {d} MiB only while more is ready", .{
-            awaited_mib + spare_mib,
+            ready_mib,
             spare_mib,
-            awaited_mib,
+            std.math.divCeil(u64, b.awaited_bytes, 1 << 20) catch unreachable,
         });
     }
 };
@@ -255,46 +256,64 @@ test "rust.host.bounds a worker reads what the driver wrote" {
 }
 
 test "rust.host.bounds worker.c has the same numbers, and reads the bounds in the same order" {
-    const all: []const u8 = @embedFile("worker.c");
-    var rest = all[mem.find(u8, all, "static int bounded(") orelse return error.TestUnexpectedResult ..];
+    const source = @embedFile("worker.c");
+    var code: [source.len]u8 = undefined;
+    var n: usize = 0;
+    for (source) |c| {
+        if (std.ascii.isWhitespace(c)) continue;
+        code[n] = c;
+        n += 1;
+    }
+    const all = code[0..n];
+    _, var rest = mem.cut(u8, all, "staticintbounded(") orelse return error.TestUnexpectedResult;
     inline for (Bounds.names) |name| {
         const reads = "&b->" ++ name ++ ",";
         const at = mem.find(u8, rest, "&b->") orelse return error.TestUnexpectedResult;
         try testing.expect(mem.startsWith(u8, rest[at..], reads));
         rest = rest[at + reads.len ..];
     }
-    try testing.expect(mem.startsWith(u8, rest, fmt.comptimePrint(" &end) == {d} ", .{Bounds.names.len})));
+    try testing.expect(mem.startsWith(u8, rest, fmt.comptimePrint("&end)=={d}&&", .{Bounds.names.len})));
     inline for (comptime std.enums.values(Status)) |status| {
         var upper: [32]u8 = undefined;
         const name = std.ascii.upperString(&upper, @tagName(status));
         var line: [48]u8 = undefined;
-        const says = try fmt.bufPrint(&line, " {s} = {d},", .{ name, @backingInt(status) });
+        const says = try fmt.bufPrint(&line, "{s}={d},", .{ name, @backingInt(status) });
         errdefer debug.print("{s}\n", .{says});
         try testing.expectEqual(1, mem.count(u8, all, says));
     }
-    try testing.expectEqual(1, mem.count(u8, all, fmt.comptimePrint("MAX_PROCESSES = {d} ", .{Limits.processes_max})));
-    const joined = try mem.replaceOwned(u8, testing.allocator, all, "\"\n    \"", "");
-    defer testing.allocator.free(joined);
-    const literal = try fmt.allocPrint(testing.allocator, "\"{f}\"", .{std.zig.fmtString(protocol)});
-    defer testing.allocator.free(literal);
-    try testing.expectEqual(1, mem.count(u8, joined, literal));
+    try testing.expectEqual(1, mem.count(u8, all, fmt.comptimePrint("MAX_PROCESSES={d}}}", .{Limits.processes_max})));
+}
+
+test "rust.host.bounds the macOS worker advertises the driver's protocol" {
+    _, const rest = mem.cut(u8, @embedFile("worker.c"), "protocol[]") orelse return error.TestUnexpectedResult;
+    const declaration, _ = mem.cutScalar(u8, rest, ';') orelse return error.TestUnexpectedResult;
+    var parts = mem.splitScalar(u8, declaration, '"');
+    var marker: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer marker.deinit();
+    while (parts.next() != null) try marker.writer.writeAll(parts.next() orelse break);
+    const text = mem.cutSuffix(u8, marker.written(), "\\n") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol[0 .. protocol.len - 1], text);
 }
 
 test "rust.host.bounds the protocol has every option that a worker knows" {
     for ([_][]const u8{ @embedFile("worker.c"), @embedFile("linux_worker.zig") }) |all| {
         var seen: [options.len]bool = @splat(false);
-        var parts = mem.splitSequence(u8, all, "\"+");
-        _ = parts.first();
-        while (parts.next()) |part| {
-            // A comment names what follows an option too.
-            const name = part[0..mem.findAny(u8, part, "\" ").?];
-            const known = for (options, &seen) |option, *yes| {
-                if (mem.eql(u8, option[1..], name)) break yes;
-            } else {
-                debug.print("+{s}\n", .{name});
-                return error.TestUnexpectedResult;
-            };
-            known.* = true;
+        var lines = mem.splitScalar(u8, all, '\n');
+        while (lines.next()) |line| {
+            if (mem.startsWith(u8, line, "test ")) break;
+            if (mem.startsWith(u8, mem.trimStart(u8, line, &std.ascii.whitespace), "//")) continue;
+            var literals = mem.splitScalar(u8, line, '"');
+            while (literals.next() != null) {
+                const literal = literals.next() orelse break;
+                if (!mem.startsWith(u8, literal, "+")) continue;
+                const known = for (options, &seen) |option, *yes| {
+                    if (mem.eql(u8, option, literal)) break yes;
+                } else {
+                    debug.print("{s}\n", .{literal});
+                    return error.TestUnexpectedResult;
+                };
+                known.* = true;
+            }
         }
         try testing.expectEqual(@as([options.len]bool, @splat(true)), seen);
     }
@@ -304,6 +323,12 @@ test "rust.host.bounds a run that met one is told which" {
     const tool = Limits.tool.bounds(4 << 30);
     const script = Limits.builder.bounds(8 << 30);
     for ([_]struct { Bounds, Status, ?[]const u8 }{
+        .{
+            Limits.tool.bounds(7_094_124 * 1024),
+            .busy,
+            "this machine had no room for more processes or memory; a run like this starts once 1732 MiB are ready, " ++
+                "866 of them for other programs, and takes more than 866 MiB only while more is ready",
+        },
         .{ tool, .done, null },
         .{ tool, .clock, "the limit of 600 s without work, or 600 s of the clock" },
         .{ tool, .memory, "the limit of 4096 MiB of memory" },

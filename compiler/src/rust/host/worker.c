@@ -361,8 +361,9 @@ static uint64_t available(void) {
     int level;
     uint64_t all;
     size_t n = sizeof(level), m = sizeof(all);
-    if (sysctlbyname("kern.memorystatus_level", &level, &n, NULL, 0) || sysctlbyname("hw.memsize", &all, &m, NULL, 0)) return UINT64_MAX;
-    return all / 100 * level;
+    if (sysctlbyname("kern.memorystatus_level", &level, &n, NULL, 0) || level < 0 || level > 100 ||
+        sysctlbyname("hw.memsize", &all, &m, NULL, 0)) return UINT64_MAX;
+    return (uint64_t)((__uint128_t)all * level / 100);
 }
 
 // Beyond what the person's own programs keep. As in linux_worker.zig: every guest counts with what it holds now.

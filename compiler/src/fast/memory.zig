@@ -5,7 +5,7 @@ const os = @import("builtin").os.tag;
 const t = std.testing;
 
 /// Bytes of memory of this machine, or of the container that has a `/proc/meminfo` of its own.
-pub fn total(io: Io) !u64 {
+pub fn total(io: Io) (Io.Cancelable || std.fmt.ParseIntError || std.process.TotalSystemMemoryError)!u64 {
     return try rowOfSystem(io, "MemTotal:") orelse std.process.totalSystemMemory();
 }
 
@@ -13,7 +13,10 @@ pub fn total(io: Io) !u64 {
 fn rowOfSystem(io: Io, name: []const u8) !?u64 {
     if (os != .linux) return null;
     var buffer: [4096]u8 = undefined;
-    const text = Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch return null;
+    const text = Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return null,
+    };
     return rowBytes(text, name);
 }
 
@@ -38,10 +41,20 @@ pub fn available(io: Io) !u64 {
             percent >= 0 and
             percent <= 100)
         {
-            return all / 100 * @as(u64, @intCast(percent));
+            return atPercent(all, @intCast(percent));
         }
     }
     return all / 2;
+}
+
+fn atPercent(all: u64, percent: u8) u64 {
+    return @intCast(@as(u128, all) * percent / 100);
+}
+
+test "fast.memory a quarter of the machine is enough to start a worker" {
+    try t.expectEqual(2 << 30, atPercent(8 << 30, 25));
+    try t.expectEqual(1, atPercent(7, 25));
+    try t.expectEqual(std.math.maxInt(u64), atPercent(std.math.maxInt(u64), 100));
 }
 
 test "fast.memory says the memory of the machine in bytes" {
