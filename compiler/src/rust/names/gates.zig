@@ -536,6 +536,7 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
                 if (tag != .stmt_expr and tag != .expr_attrs) continue;
                 if (!c.active(at) and (tag == .stmt_expr or try free.find(a, c, at) == .element)) {
                     try bury(a, t, at.node, &dead);
+                    if (tag == .expr_attrs) try buryExpanded(a, c, buffer, t, at.node, &dead);
                 }
                 continue;
             }
@@ -544,6 +545,7 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
                 const x = t.as(.expr_attrs, at.node);
                 try bury(a, t, x.value, &dead);
                 for (t.list(x.attrs)) |n| try bury(a, t, n, &dead);
+                try buryExpanded(a, c, buffer, t, at.node, &dead);
             } else try bury(a, t, at.node, &dead);
         }
         var kept = before;
@@ -648,6 +650,31 @@ const Free = struct {
     }
 };
 
+/// `cfg_attr` writes its result after the parsed tree, so burying the written attribute misses it.
+fn buryExpanded(
+    a: Allocator,
+    c: *const Crate,
+    buffer: ids.Buffer,
+    t: *const tree.Tree,
+    node: tree.Index,
+    dead: *std.DynamicBitSetUnmanaged,
+) !void {
+    const x = t.as(.expr_attrs, node);
+    for (t.list(x.attrs)) |n| {
+        if (t.tag(n) != .attr) continue;
+        if (wordAt(c, .{ .buffer = buffer, .node = n }) != known("cfg_attr")) continue;
+        const attr = t.as(.attr, n);
+        const start = @backingInt(attr.args.start);
+        const end = @backingInt(attr.args.end);
+        var i = t.kept.tags.len;
+        while (i < t.len()) : (i += 1) {
+            const grown: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
+            const tok = @backingInt(t.token(grown));
+            if (tok >= start and tok < end) try bury(a, t, grown, dead);
+        }
+    }
+}
+
 fn bury(a: Allocator, t: *const tree.Tree, from: tree.Index, dead: *std.DynamicBitSetUnmanaged) !void {
     var stack: ArrayList(tree.Index) = .empty;
     try stack.append(a, from);
@@ -684,6 +711,8 @@ test "rust.names cfg removes elements and statements, and no other expression" {
         .{ "macro_rules! n { () => { #[cfg(all())] m!(#[cfg(false)] 1) } } let _=[n!()];", 0, 0 },
         .{ "let _=[#[cfg(all())] m!(#[cfg(any())] { Gone::B })];", 0, 0 },
         .{ "let _=[#[coverage(off)] m!(#[cfg(any())] 1),2];", 0, 0 },
+        .{ "let _=[#[cfg_attr(all(), coverage(off))] m!(#[cfg(any())] 1),2];", 0, 0 },
+        .{ "let _=[#[cfg_attr(all(), cfg_attr(all(), coverage(off)))] m!(#[cfg(any())] 1),2];", 0, 0 },
         .{ "let _=#[allow(unused)] m!(#[cfg(false)] 1);", 1, 1 },
         .{ "g2(#[cfg(all())] m!(#[cfg(false)] 1)); let _=(#[cfg(all())] m!(#[cfg(false)] 1),);", 0, 0 },
         .{ "let _=[(#[allow(unused)] m!(#[cfg(false)] 1))];", 1, 1 },
