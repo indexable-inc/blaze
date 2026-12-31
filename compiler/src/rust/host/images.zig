@@ -8,8 +8,9 @@
 //!                                 our compiler, and for how many roots
 //!   HOME/macros-<digest>          a library that runs macros. No script sees it
 //!   HOME/worker-<digest>          a worker that confines macros
-//!   HOME/bridge-<exchange>        which library and which worker a checkout with this `Exchange` uses. Outputs do not
-//!                                 depend on it, so a checkout that changes it has all of them and brings its own two
+//!   HOME/bridge-<exchange>        which library and which worker a checkout with this `Exchange` uses. A checkout that
+//!                                 changes it brings its own two. A populated corpus keeps its outputs then, and an
+//!                                 ordinary store is installed again if the worker is another
 //!   HOME/tools-<tools>/worker     named by the content of all that a script can see
 //!   HOME/tools-<tools>/bin/       what a script can start: `rustc`, `pkg-config`, `cc`, `ar` and their other names,
 //!                                 and the library that each script loads, parents.c

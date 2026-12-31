@@ -76,10 +76,16 @@ fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.image
 /// The tools of `store` with this blaze's worker. The pinned compiler takes the place of one that cannot be reached.
 fn usable(a: A, io: Io, home: S, store: host.images.Store) !?host.images.Parts {
     var parts = try host.images.Parts.installed(a, store) orelse return null;
-    Io.Dir.cwd().access(io, parts.zig, .{}) catch {
-        parts.zig = try host.images.Parts.compiler(a, home);
-    };
+    if (!try reachable(io, parts.zig)) parts.zig = try host.images.Parts.compiler(a, home);
     return whole(io, parts);
+}
+
+fn reachable(io: Io, file: S) !bool {
+    Io.Dir.cwd().access(io, file, .{}) catch |err| return switch (err) {
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied => false,
+        else => err,
+    };
+    return true;
 }
 
 /// The tools beside this program. Null when not all of them are there.
@@ -197,6 +203,9 @@ pub const Command = struct {
     /// Of published packages.
     published: Replay,
     own: ?Place = null,
+    /// What scripts run with: the tools beside this program, or else what is `usable` of the published store. Their Zig
+    /// can still be missing.
+    wanted: ?host.images.Parts,
     making: *Making,
     /// A published macro crate without a stored program is a named fault, and not made. That can take minutes a crate.
     stored_macros: bool = false,
@@ -207,11 +216,17 @@ pub const Command = struct {
         return !try files.hasFile(store.io, try store.tool(a, "worker"));
     }
 
-    /// An ordinary store (`roots == 0`) whose tools differ from the `wanted` ones needs reinstallation; a populated
-    /// corpus (`roots != 0`) keeps its `ready` file intact for readers and upgrades tools on demand in `outputs`.
-    fn staleOrdinary(a: A, store: host.images.Store, wanted: ?host.images.Parts) !bool {
+    /// Whether `store` gives way to one with the `wanted` tools. While their Zig is missing it does not, as what it
+    /// holds can be read without: only a script that has to run fetches Zig.
+    fn stale(a: A, store: host.images.Store, wanted: ?host.images.Parts) !bool {
         const parts = wanted orelse return false;
-        return store.roots == 0 and !try parts.same(a, store);
+        return !try parts.same(a, store) and try reachable(store.io, parts.zig);
+    }
+
+    /// An ordinary store (`roots == 0`) that is `stale` needs reinstallation; a populated corpus (`roots != 0`) keeps
+    /// its `ready` file intact for readers and upgrades tools on demand in `outputs`.
+    fn staleOrdinary(a: A, store: host.images.Store, wanted: ?host.images.Parts) !bool {
+        return store.roots == 0 and try stale(a, store, wanted);
     }
 
     /// Installs `parts` beside an existing populated corpus without touching `ready`, swapping `target` only after the
@@ -229,20 +244,9 @@ pub const Command = struct {
         try swapPublished(making, target, ready);
     }
 
-    /// The tools beside this program, or else what is `usable` of `published`. Their Zig is there when this returns.
-    fn liveParts(
-        making: *const Making,
-        published: host.images.Store,
-        comptime find_beside: anytype,
-        comptime ensure: anytype,
-    ) !?host.images.Parts {
-        const parts = try find_beside(making.a, making.io, making.home) orelse
-            try usable(making.a, making.io, making.home, published) orelse return null;
-        return ensure(making.a, making.io, parts, making.w);
-    }
-
     /// Runs scripts with `parts` from now on. With `mine` the plan needs units of the workspace, so its store gets them
-    /// too. The published store changes only in memory, for `open` upgrades an ordinary one for good.
+    /// too. The published store can still have other tools when it is a populated corpus, or when Zig was missing in
+    /// `open`. Its `ready` stays, so it changes only in memory.
     fn use(self: *Command, parts: host.images.Parts, mine: bool) !void {
         const making = self.making;
         if (!try parts.same(making.a, self.published.store)) try swapPublished(making, &self.published, parts);
@@ -258,19 +262,17 @@ pub const Command = struct {
         const known = try Making.knownOf(a, io, home, "tools");
         const making = try a.create(Making);
         making.* = .{ .a = a, .io = io, .w = w, .workers = workers, .home = home };
-        // Discover local binaries without triggering a Zig download on cached offline replays.
-        const shipped = try beside(a, io, home);
         const dir = try path.join(a, &.{ corpus, "host" });
         var opened = try Replay.open(a, io, corpus, known);
         errdefer if (opened) |*replayed| replayed.close();
-        // What the stores should have. With only the files for macros beside this program, that is what a store has,
-        // with this blaze's worker.
-        const wanted = shipped orelse if (opened) |replayed| try usable(a, io, home, replayed.store) else null;
+        // Fetches no Zig, which a command that only reads outputs does not need.
+        const wanted = try beside(a, io, home) orelse
+            if (opened) |replayed| try usable(a, io, home, replayed.store) else null;
         if (opened) |*replayed| {
             if (try staleOrdinary(a, replayed.store, wanted)) {
                 replayed.close();
                 opened = null;
-            } else if (shipped) |parts| {
+            } else if (wanted) |parts| {
                 if (try brokenStore(a, replayed.store)) try replacePublished(making, replayed, parts);
             }
         }
@@ -297,13 +299,13 @@ pub const Command = struct {
         // Programs of another version of our back end are not used, also when the store was filled with them.
         const native = try host_program.Compiler.digest(a);
         published.store = madeBy(published.store, native);
-        var self: Command = .{ .published = published, .making = making };
+        var self: Command = .{ .published = published, .wanted = wanted, .making = making };
         errdefer if (self.own) |own| own.close();
         if (try host.images.Store.open(a, io, try making.directory())) |found| {
             var store = madeBy(found, native);
             store.known = known;
             if (store.macro_files == null) try store.bring(a, try self.published.store.macroFiles());
-            if (wanted == null or try wanted.?.same(a, store)) self.own = try .open(a, store);
+            if (!try stale(a, store, wanted)) self.own = try .open(a, store);
         }
         try known.keep();
         return self;
@@ -322,16 +324,10 @@ pub const Command = struct {
     /// Gives `plan` its outputs, after making those that no store has.
     /// `anyerror`, as making an output can load the library, which reads outputs itself.
     pub fn outputs(self: *Command, a: A, plan: *session.Plan) anyerror!void {
-        return self.outputsWith(a, plan, beside, provision);
+        return self.outputsWith(a, plan, provision);
     }
 
-    fn outputsWith(
-        self: *Command,
-        a: A,
-        plan: *session.Plan,
-        comptime find_beside: anytype,
-        comptime ensure: anytype,
-    ) anyerror!void {
+    fn outputsWith(self: *Command, a: A, plan: *session.Plan, comptime ensure: anytype) anyerror!void {
         const Supply = struct {
             a: A,
             store: host.images.Store,
@@ -417,7 +413,10 @@ pub const Command = struct {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;
             } else false;
-            if (try liveParts(making, self.published.store, find_beside, ensure)) |parts| try self.use(parts, mine);
+            // A store without all of its tools can have the worker of another blaze, which reads other limits.
+            const wanted = self.wanted orelse return error.MissingScriptTools;
+            const parts = try ensure(making.a, making.io, wanted, making.w) orelse return error.MissingScriptTools;
+            try self.use(parts, mine);
             const probes: Place = try .open(a, self.published.store);
             defer probes.close();
             const live = try making.open(probes, if (mine) self.own else null);
@@ -1013,25 +1012,9 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const older, const newer = try sampleParts(a, tmp.dir);
     var out: Io.Writer.Allocating = .init(a);
-    const making: Making = .{ .a = a, .io = t.io, .w = &out.writer, .workers = undefined, .home = base };
+    var making: Making = .{ .a = a, .io = t.io, .w = &out.writer, .workers = undefined, .home = base };
     try tmp.dir.createDirPath(t.io, "corpus");
     const home = try path.join(a, &.{ base, "corpus" });
-    // Both outcomes on every host, also on one without a pinned Zig.
-    const Fixture = struct {
-        var shipped: ?host.images.Parts = null;
-
-        fn beside(_: A, _: Io, _: S) !?host.images.Parts {
-            return shipped;
-        }
-
-        fn absent(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
-            return null;
-        }
-
-        fn present(_: A, _: Io, parts: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
-            return parts;
-        }
-    };
     var filled = try making.installParts(home, older, null);
     filled.count, filled.roots = .{ 250, 300 };
     try filled.commit(a);
@@ -1051,14 +1034,12 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     ordinary = try making.installParts(home, wanted, null);
     try t.expect(!try Command.staleOrdinary(a, ordinary, try usable(a, t.io, base, ordinary)));
 
-    Fixture.shipped = newer;
-    try t.expectEqual(null, try Command.liveParts(&making, corpus, Fixture.beside, Fixture.absent));
-    for ([_]?host.images.Parts{ newer, null }) |shipped| {
-        Fixture.shipped = shipped;
-        const parts = (try Command.liveParts(&making, brought, Fixture.beside, Fixture.present)).?;
+    // With all tools beside this program, and with only the two files.
+    for ([_]host.images.Parts{ newer, wanted }) |parts| {
         try t.expect(try parts.same(a, upgraded));
         var command: Command = .{
             .published = .{ .store = brought, .cache = try brought.cached(a, true) },
+            .wanted = parts,
             .making = &making,
         };
         defer command.close();
@@ -1071,8 +1052,11 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
         try t.expectEqualStrings(ready, try (try host.images.Store.open(a, t.io, home)).?.readyText(a));
     }
     try tmp.dir.rename("zig", tmp.dir, "away", t.io);
-    const fetched = (try Command.liveParts(&making, brought, Fixture.beside, Fixture.present)).?;
+    const fetched = (try usable(a, t.io, base, brought)).?;
     try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fetched.zig);
+    // Until it is there, the outputs are read as they are.
+    try t.expect(!try fetched.same(a, brought));
+    try t.expect(!try Command.stale(a, brought, fetched));
 }
 
 test "rust.check stale host tools upgrade ordinary stores, preserve populated corpora, and detect broken stores" {
@@ -1134,9 +1118,8 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);
     try making.commit(own_store);
     const opened_own = (try host.images.Store.open(a, t.io, own_store.home)).?;
-    try t.expect(try old_parts.same(a, opened_own));
-    try t.expect(!try new_parts.same(a, opened_own));
-    try t.expect(!try (try usable(a, t.io, base, reopened_ordinary)).?.same(a, opened_own));
+    try t.expect(!try Command.stale(a, opened_own, old_parts));
+    try t.expect(try Command.stale(a, opened_own, new_parts));
 
     // 4. Broken store (missing installed worker binary): detected before replay fails.
     try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
@@ -1242,48 +1225,48 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
     var command: Command = .{
         .published = .{ .store = reopened_ordinary, .cache = try reopened_ordinary.cached(a, true) },
+        .wanted = new_parts,
         .making = &making,
     };
     defer command.close();
 
     const Spy = struct {
-        var parts: host.images.Parts = undefined;
         var ensure_calls: usize = 0;
-
-        fn findBeside(_: A, _: Io, _: S) !?host.images.Parts {
-            return parts;
-        }
 
         fn ensure(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) error{ProvisionTriggered}!?host.images.Parts {
             ensure_calls += 1;
             return error.ProvisionTriggered;
         }
     };
-    Spy.parts = new_parts;
     Spy.ensure_calls = 0;
 
     // Cache hit (`build_script == 0` with valid transcript): `outputs` replays offline with zero provisioning calls.
-    try command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure);
+    try command.outputsWith(a, &plan, Spy.ensure);
     try t.expectEqual(@as(usize, 0), Spy.ensure_calls);
     try t.expectEqualStrings("cargo:rustc-cfg=cached_demo\n", plan.scripts[0].?.stdout);
 
     // A speed build must not reuse the `.build` transcript: distinct run key triggers live execution.
     command.build = .{ .goal = .speed, .profile = .optimized };
     command.published.cache.records.clearRetainingCapacity();
-    try t.expectError(error.ProvisionTriggered, command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure));
+    try t.expectError(error.ProvisionTriggered, command.outputsWith(a, &plan, Spy.ensure));
     try t.expectEqual(@as(usize, 1), Spy.ensure_calls);
 
     // Switching back to `.build` still replays offline from the intact `.build` transcript.
     command.build = .{};
     Spy.ensure_calls = 0;
     command.published.cache.records.clearRetainingCapacity();
-    try command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure);
+    try command.outputsWith(a, &plan, Spy.ensure);
     try t.expectEqual(@as(usize, 0), Spy.ensure_calls);
     try t.expectEqualStrings("cargo:rustc-cfg=cached_demo\n", plan.scripts[0].?.stdout);
 
     // Cache miss (transcript invalidated): `outputs` invokes provisioning before live execution.
     try records_dir.deleteFile(t.io, &fmt.bytesToHex(transcript_key, .lower));
     command.published.cache.records.clearRetainingCapacity();
-    try t.expectError(error.ProvisionTriggered, command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure));
+    try t.expectError(error.ProvisionTriggered, command.outputsWith(a, &plan, Spy.ensure));
     try t.expectEqual(@as(usize, 1), Spy.ensure_calls);
+
+    // Without all tools no script runs, as the worker in the store can be another blaze's.
+    command.wanted = null;
+    command.published.cache.records.clearRetainingCapacity();
+    try t.expectError(error.MissingScriptTools, command.outputsWith(a, &plan, Spy.ensure));
 }
