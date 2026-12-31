@@ -584,7 +584,7 @@ const Free = struct {
     /// `#[cfg]` can remove an element or a statement, but not a receiver.
     const Stands = enum { element, receiver };
 
-    /// Null: an expression has no attributes here.
+    /// Null if the attribute needs `stmt_expr_attributes` at this position.
     fn find(f: *Free, a: Allocator, c: *const Crate, from: defs.Place) !?Stands {
         var at = from;
         while (true) {
