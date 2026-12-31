@@ -1965,6 +1965,321 @@ const MatchState = struct {
     live_count: usize = 0,
 };
 
+fn refsCompatible(
+    s1: *const Snapshot,
+    pre2: *const PreIndex,
+    match_2_to_1: []const u32,
+    match_1_to_2: []const u32,
+    id2: u32,
+    id1: u32,
+) ?u32 {
+    const n1 = s1.n_pre;
+    const n2: u32 = @intCast(pre2.pre_fns.len);
+    const pf2 = pre2.pre_fns[id2];
+    const pf1 = s1.pre_fns[id1];
+    if (pf2.ref_fns_len != pf1.ref_fns_len) return null;
+    const refs2 = pre2.ref_fns[pf2.ref_fns_start..][0..pf2.ref_fns_len];
+    const refs1 = s1.pre_ref_fns[pf1.ref_fns_start..][0..pf1.ref_fns_len];
+    var agreed: u32 = 0;
+    for (refs2, refs1) |v2, v1| {
+        if (v2 >= n2 or v1 >= n1) return null;
+        const abs2 = pre2.pre_fns[v2].absent;
+        const abs1 = s1.pre_fns[v1].absent;
+        if (abs2 != abs1) return null;
+        if (abs2) {
+            agreed += 1;
+            continue;
+        }
+        const m2 = match_2_to_1[v2];
+        const m1 = match_1_to_2[v1];
+        if (m2 != NONE) {
+            if (m2 != v1) return null;
+            agreed += 1;
+        } else if (m1 != NONE) {
+            return null;
+        }
+    }
+    return agreed;
+}
+
+fn absDiffU32(a: u32, b: u32) u32 {
+    return if (a >= b) a - b else b - a;
+}
+
+/// Seeds `match_2_to_1` / `match_1_to_2` using unique `local_hash` anchors and bounded
+/// bottom-up (callee-to-caller) call-graph propagation so duplicate canonical hashes (e.g. thin
+/// wrappers) stay aligned across `FnId` shifts before the exact isomorphism fixed-point verifies them.
+fn seedStructuralMatching(
+    scratch: Allocator,
+    s1: *const Snapshot,
+    pre2: *const PreIndex,
+    forced_1: []const bool,
+    rev_off: []const u32,
+    rev_data: []const u32,
+    match_2_to_1: []u32,
+    match_1_to_2: []u32,
+) !usize {
+    const n1 = s1.n_pre;
+    const n2: u32 = @intCast(pre2.pre_fns.len);
+    const max_upward_deg: usize = 64;
+    const max_upward_refs: usize = 64;
+    const max_upward_checks_per_caller: u8 = 4;
+    const max_bucket_scan: usize = 64;
+
+    const Bucket = struct { head: u32, count: u32 };
+    var s1_buckets: AutoHashMapUnmanaged([32]u8, Bucket) = .empty;
+    try s1_buckets.ensureTotalCapacity(scratch, n1);
+    const next_in_bucket = try scratch.alloc(u32, n1);
+    @memset(next_in_bucket, NONE);
+    // Insert in reverse index order so every bucket list is iterated in strict ascending `id1` order.
+    // Count `forced_1` entries in `bucket.count` (without making them selectable) so a forced duplicate
+    // never turns its unforced twin into an unambiguous Stage 1 unique anchor.
+    var rev_i: usize = n1;
+    while (rev_i > 0) {
+        rev_i -= 1;
+        const pf = s1.pre_fns[rev_i];
+        if (pf.absent) continue;
+        const idx: u32 = @intCast(rev_i);
+        const gop = s1_buckets.getOrPutAssumeCapacity(pf.local_hash);
+        if (forced_1[rev_i]) {
+            if (gop.found_existing) {
+                gop.value_ptr.count += 1;
+            } else {
+                gop.value_ptr.* = .{ .head = NONE, .count = 1 };
+            }
+            continue;
+        }
+        if (gop.found_existing) {
+            next_in_bucket[idx] = gop.value_ptr.head;
+            gop.value_ptr.head = idx;
+            gop.value_ptr.count += 1;
+        } else {
+            gop.value_ptr.* = .{ .head = idx, .count = 1 };
+        }
+    }
+
+    var m2_counts: AutoHashMapUnmanaged([32]u8, u32) = .empty;
+    try m2_counts.ensureTotalCapacity(scratch, n2);
+    var live_count: usize = 0;
+    for (pre2.pre_fns, 0..) |pf2, i| {
+        if (pf2.absent) continue;
+        live_count += 1;
+        if (pre2.uncacheable[i]) continue;
+        const gop = m2_counts.getOrPutAssumeCapacity(pf2.local_hash);
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+        } else {
+            gop.value_ptr.* = 1;
+        }
+    }
+
+    // Build reverse ref_fns CSR over `S1` for bounded bottom-up propagation from matched callees.
+    const s1_rev_counts = try scratch.alloc(u32, n1);
+    @memset(s1_rev_counts, 0);
+    for (s1.pre_fns, 0..) |pf1, i| {
+        if (pf1.absent or forced_1[i]) continue;
+        for (s1.pre_ref_fns[pf1.ref_fns_start..][0..pf1.ref_fns_len]) |v1| {
+            if (v1 < n1) s1_rev_counts[v1] += 1;
+        }
+    }
+    const s1_rev_off = try scratch.alloc(u32, n1 + 1);
+    var total_s1_rev: u32 = 0;
+    for (s1_rev_counts, 0..) |c, i| {
+        s1_rev_off[i] = total_s1_rev;
+        total_s1_rev += c;
+    }
+    s1_rev_off[n1] = total_s1_rev;
+    const s1_rev_data = try scratch.alloc(u32, total_s1_rev);
+    const s1_rev_cur = try scratch.dupe(u32, s1_rev_off[0..n1]);
+    for (s1.pre_fns, 0..) |pf1, i| {
+        if (pf1.absent or forced_1[i]) continue;
+        const id1: u32 = @intCast(i);
+        for (s1.pre_ref_fns[pf1.ref_fns_start..][0..pf1.ref_fns_len]) |v1| {
+            if (v1 < n1) {
+                s1_rev_data[s1_rev_cur[v1]] = id1;
+                s1_rev_cur[v1] += 1;
+            }
+        }
+    }
+
+    var prop_q: ArrayListUnmanaged(u32) = .empty;
+    try prop_q.ensureTotalCapacity(scratch, n2);
+    var prop_head: usize = 0;
+    const upward_checks = try scratch.alloc(u8, n2);
+    @memset(upward_checks, 0);
+
+    // Stage 1: lock in unambiguous 1-to-1 `local_hash` anchors regardless of FnId shifts.
+    for (pre2.pre_fns, 0..) |pf2, i| {
+        if (pf2.absent or pre2.uncacheable[i]) continue;
+        const b = s1_buckets.get(pf2.local_hash) orelse continue;
+        if (b.count != 1 or b.head == NONE or (m2_counts.get(pf2.local_hash) orelse 0) != 1) continue;
+        const id2: u32 = @intCast(i);
+        const id1 = b.head;
+        assert(match_2_to_1[id2] == NONE);
+        assert(match_1_to_2[id1] == NONE);
+        match_2_to_1[id2] = id1;
+        match_1_to_2[id1] = id2;
+        prop_q.appendAssumeCapacity(id2);
+    }
+
+    const Propagate = struct {
+        fn selfForced(snap: *const Snapshot, f1: []const bool, pf2: PreFn, id2: u32) bool {
+            return id2 < snap.n_pre and
+                !snap.pre_fns[id2].absent and
+                f1[id2] and
+                snap.pre_fns[id2].name_hash == pf2.name_hash and
+                mem.eql(u8, &snap.pre_fns[id2].local_hash, &pf2.local_hash);
+        }
+
+        fn drain(
+            q: *ArrayListUnmanaged(u32),
+            head: *usize,
+            snap: *const Snapshot,
+            pre: *const PreIndex,
+            f1: []const bool,
+            r2_off: []const u32,
+            r2_data: []const u32,
+            r1_off: []const u32,
+            r1_data: []const u32,
+            up_checks: []u8,
+            m2to1: []u32,
+            m1to2: []u32,
+        ) void {
+            while (head.* < q.items.len) {
+                const a2 = q.items[head.*];
+                head.* += 1;
+                const a1 = m2to1[a2];
+                if (a1 == NONE) continue;
+
+                // Bottom-up only (callee -> caller): never propagate downward from a caller before
+                // its callees are verified, preventing rotated call lists or mutable-global getters
+                // from being swapped by an edited caller. Per-caller visit cap keeps work O(V + E).
+                const callers2 = r2_data[r2_off[a2]..r2_off[a2 + 1]];
+                const callers1 = r1_data[r1_off[a1]..r1_off[a1 + 1]];
+                if (callers2.len == 0 or callers1.len == 0 or
+                    callers2.len > max_upward_deg or callers1.len > max_upward_deg)
+                {
+                    continue;
+                }
+                for (callers2) |c2| {
+                    if (m2to1[c2] != NONE or pre.pre_fns[c2].absent or pre.uncacheable[c2]) continue;
+                    const cpf2 = pre.pre_fns[c2];
+                    if (selfForced(snap, f1, cpf2, c2)) continue;
+                    if (cpf2.ref_fns_len > max_upward_refs or up_checks[c2] >= max_upward_checks_per_caller) continue;
+                    up_checks[c2] += 1;
+                    var best_c1: u32 = NONE;
+                    var best_agreed: u32 = 0;
+                    var best_same_name = false;
+                    var tied = false;
+                    for (callers1) |c1| {
+                        if (m1to2[c1] != NONE or snap.pre_fns[c1].absent or f1[c1]) continue;
+                        if (!mem.eql(u8, &snap.pre_fns[c1].local_hash, &cpf2.local_hash)) continue;
+                        const agreed = refsCompatible(snap, pre, m2to1, m1to2, c2, c1) orelse continue;
+                        const same_name = snap.pre_fns[c1].name_hash == cpf2.name_hash;
+                        if (best_c1 == NONE or
+                            agreed > best_agreed or
+                            (agreed == best_agreed and same_name and !best_same_name))
+                        {
+                            best_c1 = c1;
+                            best_agreed = agreed;
+                            best_same_name = same_name;
+                            tied = false;
+                        } else if (agreed == best_agreed and same_name == best_same_name and c1 != best_c1) {
+                            tied = true;
+                        }
+                    }
+                    if (best_c1 != NONE and !tied) {
+                        m2to1[c2] = best_c1;
+                        m1to2[best_c1] = c2;
+                        q.appendAssumeCapacity(c2);
+                    }
+                }
+            }
+        }
+    };
+
+    // Stage 2: bottom-up structural propagation from unique anchors.
+    Propagate.drain(
+        &prop_q,
+        &prop_head,
+        s1,
+        pre2,
+        forced_1,
+        rev_off,
+        rev_data,
+        s1_rev_off,
+        s1_rev_data,
+        upward_checks,
+        match_2_to_1,
+        match_1_to_2,
+    );
+
+    // Stage 3: resolve remaining duplicate-hash functions in ascending `id2` order, unlinking
+    // matched bucket entries in O(1) amortized, preserving strict monotone ascending order for
+    // disconnected zero-agreement duplicates, and re-propagating bottom-up after each match.
+    for (pre2.pre_fns, 0..) |pf2, i| {
+        if (pf2.absent or pre2.uncacheable[i]) continue;
+        const id2: u32 = @intCast(i);
+        if (match_2_to_1[id2] != NONE) continue;
+        if (Propagate.selfForced(s1, forced_1, pf2, id2)) continue;
+        const bucket = s1_buckets.getPtr(pf2.local_hash) orelse continue;
+        var best_id1: u32 = NONE;
+        var best_agreed: u32 = 0;
+        var best_same_name = false;
+        var best_dist: u32 = math.maxInt(u32);
+
+        var link: *u32 = &bucket.head;
+        var scanned: usize = 0;
+        while (link.* != NONE and scanned < max_bucket_scan) {
+            const cur = link.*;
+            if (match_1_to_2[cur] != NONE) {
+                link.* = next_in_bucket[cur];
+                continue;
+            }
+            scanned += 1;
+            if (refsCompatible(s1, pre2, match_2_to_1, match_1_to_2, id2, cur)) |agreed| {
+                const same_name = s1.pre_fns[cur].name_hash == pf2.name_hash;
+                const dist = absDiffU32(id2, cur);
+                // When `agreed == 0` (disconnected duplicate), keep the first compatible ascending `cur`
+                // (preferring matching name) so relative `0..n-1` budget order is never reversed.
+                const better = best_id1 == NONE or
+                    agreed > best_agreed or
+                    (agreed == best_agreed and same_name and !best_same_name) or
+                    (agreed == best_agreed and agreed > 0 and same_name == best_same_name and dist < best_dist);
+                if (better) {
+                    best_id1 = cur;
+                    best_agreed = agreed;
+                    best_same_name = same_name;
+                    best_dist = dist;
+                    if (agreed == pf2.ref_fns_len and same_name and (agreed == 0 or dist == 0)) break;
+                }
+            }
+            link = &next_in_bucket[cur];
+        }
+        if (best_id1 != NONE) {
+            match_2_to_1[id2] = best_id1;
+            match_1_to_2[best_id1] = id2;
+            prop_q.appendAssumeCapacity(id2);
+            Propagate.drain(
+                &prop_q,
+                &prop_head,
+                s1,
+                pre2,
+                forced_1,
+                rev_off,
+                rev_data,
+                s1_rev_off,
+                s1_rev_data,
+                upward_checks,
+                match_2_to_1,
+                match_1_to_2,
+            );
+        }
+    }
+
+    return live_count;
+}
+
 fn matchAndClose(
     scratch: Allocator,
     module: *const Module,
@@ -1982,87 +2297,7 @@ fn matchAndClose(
         if (id1 < n1) forced_1[id1] = true;
     }
 
-    // Index `S1.pre_fns` by `local_hash` using linked buckets.
-    var buckets: AutoHashMapUnmanaged([32]u8, u32) = .empty;
-    try buckets.ensureTotalCapacity(scratch, n1);
-    const next_in_bucket = try scratch.alloc(u32, n1);
-    @memset(next_in_bucket, NONE);
-    for (s1.pre_fns, 0..) |pf, i| {
-        if (pf.absent or forced_1[i]) continue;
-        const idx: u32 = @intCast(i);
-        const gop = buckets.getOrPutAssumeCapacity(pf.local_hash);
-        if (gop.found_existing) {
-            next_in_bucket[idx] = gop.value_ptr.*;
-        }
-        gop.value_ptr.* = idx;
-    }
-
-    const match_2_to_1 = try scratch.alloc(u32, n2);
-    @memset(match_2_to_1, NONE);
-    const match_1_to_2 = try scratch.alloc(u32, n1);
-    @memset(match_1_to_2, NONE);
-
-    var live_count: usize = 0;
-    for (pre2.pre_fns, 0..) |pf2, i| {
-        if (pf2.absent) continue;
-        live_count += 1;
-        if (pre2.uncacheable[i]) continue;
-        const id2: u32 = @intCast(i);
-        // Fast path: identical slot index with identical hash and name.
-        if (id2 < n1 and
-            !s1.pre_fns[id2].absent and
-            !forced_1[id2] and
-            match_1_to_2[id2] == NONE and
-            s1.pre_fns[id2].name_hash == pf2.name_hash and
-            mem.eql(u8, &s1.pre_fns[id2].local_hash, &pf2.local_hash))
-        {
-            match_2_to_1[id2] = id2;
-            match_1_to_2[id2] = id2;
-            continue;
-        }
-        const head = buckets.get(pf2.local_hash) orelse continue;
-        var best_same_name: u32 = NONE;
-        var best_any: u32 = NONE;
-        var cur = head;
-        while (cur != NONE) : (cur = next_in_bucket[cur]) {
-            if (match_1_to_2[cur] != NONE) continue;
-            if (s1.pre_fns[cur].name_hash == pf2.name_hash) {
-                best_same_name = cur;
-                break;
-            }
-            if (best_any == NONE) best_any = cur;
-        }
-        const chosen = if (best_same_name != NONE) best_same_name else best_any;
-        if (chosen != NONE) {
-            match_2_to_1[id2] = chosen;
-            match_1_to_2[chosen] = id2;
-        }
-    }
-
-    // Build CSR adjacency of all `(caller -> callee)` edges from `s1.edge_deltas` (covers all
-    // devirt/vtable/fn_ptr-promoted direct calls made by `Clean_inside` functions in Build 1).
-    const b1_edge_counts = try scratch.alloc(u32, n1);
-    @memset(b1_edge_counts, 0);
-    for (s1.edge_deltas) |d| {
-        if (d.new_cnt != 0 and d.caller < n1 and d.callee < n1) b1_edge_counts[d.caller] += 1;
-    }
-    const b1_edge_off = try scratch.alloc(u32, n1 + 1);
-    var total_b1_edges: u32 = 0;
-    for (b1_edge_counts, 0..) |c, i| {
-        b1_edge_off[i] = total_b1_edges;
-        total_b1_edges += c;
-    }
-    b1_edge_off[n1] = total_b1_edges;
-    const b1_edge_data = try scratch.alloc(u32, total_b1_edges);
-    const b1_edge_cur = try scratch.dupe(u32, b1_edge_off[0..n1]);
-    for (s1.edge_deltas) |d| {
-        if (d.new_cnt != 0 and d.caller < n1 and d.callee < n1) {
-            b1_edge_data[b1_edge_cur[d.caller]] = d.callee;
-            b1_edge_cur[d.caller] += 1;
-        }
-    }
-
-    // Build reverse ref_fns graph over `M2` for upward dirty propagation.
+    // Build reverse ref_fns graph over `M2` for both structural matching and upward dirty propagation.
     const rev_counts = try scratch.alloc(u32, n2);
     @memset(rev_counts, 0);
     for (pre2.pre_fns) |pf2| {
@@ -2088,6 +2323,45 @@ fn matchAndClose(
                 rev_data[rev_cur[v2]] = id2;
                 rev_cur[v2] += 1;
             }
+        }
+    }
+
+    const match_2_to_1 = try scratch.alloc(u32, n2);
+    @memset(match_2_to_1, NONE);
+    const match_1_to_2 = try scratch.alloc(u32, n1);
+    @memset(match_1_to_2, NONE);
+
+    const live_count = try seedStructuralMatching(
+        scratch,
+        s1,
+        pre2,
+        forced_1,
+        rev_off,
+        rev_data,
+        match_2_to_1,
+        match_1_to_2,
+    );
+
+    // Build CSR adjacency of all `(caller -> callee)` edges from `s1.edge_deltas` (covers all
+    // devirt/vtable/fn_ptr-promoted direct calls made by `Clean_inside` functions in Build 1).
+    const b1_edge_counts = try scratch.alloc(u32, n1);
+    @memset(b1_edge_counts, 0);
+    for (s1.edge_deltas) |d| {
+        if (d.new_cnt != 0 and d.caller < n1 and d.callee < n1) b1_edge_counts[d.caller] += 1;
+    }
+    const b1_edge_off = try scratch.alloc(u32, n1 + 1);
+    var total_b1_edges: u32 = 0;
+    for (b1_edge_counts, 0..) |c, i| {
+        b1_edge_off[i] = total_b1_edges;
+        total_b1_edges += c;
+    }
+    b1_edge_off[n1] = total_b1_edges;
+    const b1_edge_data = try scratch.alloc(u32, total_b1_edges);
+    const b1_edge_cur = try scratch.dupe(u32, b1_edge_off[0..n1]);
+    for (s1.edge_deltas) |d| {
+        if (d.new_cnt != 0 and d.caller < n1 and d.callee < n1) {
+            b1_edge_data[b1_edge_cur[d.caller]] = d.callee;
+            b1_edge_cur[d.caller] += 1;
         }
     }
 
@@ -2133,7 +2407,7 @@ fn matchAndClose(
                 {
                     ok = false;
                 }
-                if ((pf2.order_scc_entry == NONE) != (pf1.order_scc_entry == NONE)) ok = false;
+                if (ok and (pf2.order_scc_entry == NONE) != (pf1.order_scc_entry == NONE)) ok = false;
                 if (ok and pf2.order_scc_entry != NONE and match_2_to_1[pf2.order_scc_entry] != pf1.order_scc_entry) {
                     ok = false;
                 }
@@ -2539,6 +2813,8 @@ fn buildRebindMaps(
         const old_mask_off = math.add(u32, s1.old_tables_start, s1.short_copies_masks_rel_off) catch return null;
         try rodata_map.put(scratch, old_mask_off, new_masks_off);
     }
+    var seen_globals: AutoHashMapUnmanaged(u32, u32) = .empty;
+    var seen_threads: AutoHashMapUnmanaged(u32, u32) = .empty;
     for (s1.rodata_witnesses) |ow| {
         if (resolveWitness(ow, match_1_to_2, pre2.fn_rodata_refs)) |new_off| {
             try rodata_map.put(scratch, ow.old_off, new_off);
@@ -2546,11 +2822,18 @@ fn buildRebindMaps(
     }
     for (s1.global_witnesses) |ow| {
         if (resolveWitness(ow, match_1_to_2, pre2.fn_global_refs)) |new_off| {
+            // Two distinct old globals mapping to the same new offset signals an ambiguous swap.
+            const rev = try seen_globals.getOrPut(scratch, new_off);
+            if (rev.found_existing and rev.value_ptr.* != ow.old_off) return null;
+            rev.value_ptr.* = ow.old_off;
             try global_map.put(scratch, ow.old_off, new_off);
         }
     }
     for (s1.thread_witnesses) |ow| {
         if (resolveWitness(ow, match_1_to_2, pre2.fn_thread_refs)) |new_off| {
+            const rev = try seen_threads.getOrPut(scratch, new_off);
+            if (rev.found_existing and rev.value_ptr.* != ow.old_off) return null;
+            rev.value_ptr.* = ow.old_off;
             try thread_map.put(scratch, ow.old_off, new_off);
         }
     }
@@ -2576,13 +2859,21 @@ fn buildRebindMaps(
 }
 
 fn resolveWitness(ow: OffsetWitness, match_1_to_2: []const u32, refs: []const []const u32) ?u32 {
+    var resolved: ?u32 = null;
     for (ow.fns, ow.idxs) |fn_id, idx| {
         if (fn_id < match_1_to_2.len) {
             const id2 = match_1_to_2[fn_id];
-            if (id2 != NONE and idx < refs[id2].len) return math.add(u32, refs[id2][idx], ow.delta) catch null;
+            if (id2 != NONE and idx < refs[id2].len) {
+                const candidate = math.add(u32, refs[id2][idx], ow.delta) catch return null;
+                if (resolved) |prev| {
+                    if (prev != candidate) return null;
+                } else {
+                    resolved = candidate;
+                }
+            }
         }
     }
-    return null;
+    return resolved;
 }
 
 const platform = @import("../../accel/platform.zig");
@@ -4935,4 +5226,210 @@ test "cross_round decodeSnapshot rejects structurally malformed snapshot ranges"
         .fns = .{ 0, NONE, NONE, NONE },
         .idxs = .{ 0, 0, 0, 0 },
     }, &map_1_to_2, &refs_arr));
+}
+
+test "cross_round matchAndClose preserves wrapper isomorphism across FnId shifts" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build a module with 80 distinct leaves (> max_bucket_scan=64) and 80 thin unnamed wrappers
+    // that all share the exact same canonical `local_hash` (`fn(x) { call local_0(x) }`). Inserting
+    // one new function before the wrappers shifts every wrapper and leaf FnId by +1; structural
+    // matching must keep all 160 unchanged functions clean instead of scrambling duplicate buckets.
+    const count: u32 = 80;
+    const makeModule = struct {
+        fn build(al: Allocator, insert_extra: bool) !Module {
+            var m: Module = .{};
+            const wrapper_base: u32 = if (insert_extra) 2 else 1;
+            const leaf_base: u32 = wrapper_base + count;
+            {
+                var b = try ssa.SsaBuilder.init(al, "entry", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                var acc = try b.param(0);
+                for (0..count) |k| {
+                    const r = try b.call(wrapper_base + @as(u32, @intCast(k)), .u64, &.{acc});
+                    acc = try b.add(acc, r);
+                }
+                if (insert_extra) {
+                    const extra = try b.call(1, .u64, &.{acc});
+                    acc = try b.add(acc, extra);
+                }
+                try b.ret(acc);
+                _ = try m.addFunction(al, try b.finish());
+            }
+            if (insert_extra) {
+                var b = try ssa.SsaBuilder.init(al, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                try b.ret(try b.sub(p, try b.constU64(0x1337)));
+                _ = try m.addFunction(al, try b.finish());
+            }
+            for (0..count) |k| {
+                var b = try ssa.SsaBuilder.init(al, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                try b.ret(try b.call(leaf_base + @as(u32, @intCast(k)), .u64, &.{p}));
+                _ = try m.addFunction(al, try b.finish());
+            }
+            for (0..count) |k| {
+                var b = try ssa.SsaBuilder.init(al, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                try b.ret(try b.add(p, try b.constU64(100 + k * 7)));
+                _ = try m.addFunction(al, try b.finish());
+            }
+            m.entries = try al.dupe(ssa.FnId, &.{0});
+            return m;
+        }
+    }.build;
+
+    const m1 = try makeModule(a, false);
+    const m2 = try makeModule(a, true);
+    const pre1 = try buildPreIndex(a, &m1, null);
+    const pre2 = try buildPreIndex(a, &m2, null);
+
+    // Confirm all 80 wrappers truly share one identical `local_hash` and `name_hash`.
+    for (2..1 + count) |w| {
+        try t.expectEqualSlices(u8, &pre1.pre_fns[1].local_hash, &pre1.pre_fns[w].local_hash);
+        try t.expectEqual(pre1.pre_fns[1].name_hash, pre1.pre_fns[w].name_hash);
+    }
+
+    const snap: Snapshot = .{
+        .n_pre = @intCast(m1.functions.items.len),
+        .n_post = @intCast(m1.functions.items.len),
+        .pre_fns = pre1.pre_fns,
+        .pre_ref_fns = pre1.ref_fns,
+    };
+    const matched = try matchAndClose(a, &m2, &snap, &pre2, &.{}, &.{}) orelse
+        return error.TestUnexpectedResult;
+    // Only `entry` (0) and the inserted function (1) are dirty; all 80 wrappers + 80 leaves stay clean!
+    try t.expectEqual(@as(usize, 2), matched.dirty_count);
+    for (0..count) |k| {
+        const w2: u32 = @intCast(2 + k);
+        const w1: u32 = @intCast(1 + k);
+        const l2: u32 = @intCast(2 + count + k);
+        const l1: u32 = @intCast(1 + count + k);
+        try t.expectEqual(w1, matched.match_2_to_1[w2]);
+        try t.expectEqual(l1, matched.match_2_to_1[l2]);
+    }
+}
+
+test "cross_round matchAndClose respects forced_1 duplicates, self-loops, and monotone disconnected leaves" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 20 functions:
+    // - 0..2: three identical disconnected leaves (0 will be forced dirty; 1 and 2 must keep their own slots).
+    // - 3: self-recursive function.
+    // - 4: absent slot.
+    // - 5..19: 15 distinct leaves so dirty ratio (1/19 < 25%) stays below `max_dirty_percent`.
+    var m: Module = .{};
+    for (0..3) |_| {
+        var b = try ssa.SsaBuilder.init(a, "", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.constU64(7)));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    {
+        var b = try ssa.SsaBuilder.init(a, "rec", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const r = try b.call(3, .u64, &.{p});
+        try b.ret(r);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    _ = try m.addFunction(a, .{ .name = "" }); // 4: absent
+    for (0..15) |k| {
+        var b = try ssa.SsaBuilder.init(a, "", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.constU64(100 + k)));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    m.entries = try a.dupe(ssa.FnId, &.{ 0, 1, 2, 3, 5 });
+
+    const pre = try buildPreIndex(a, &m, null);
+    const snap: Snapshot = .{
+        .n_pre = @intCast(m.functions.items.len),
+        .n_post = @intCast(m.functions.items.len),
+        .pre_fns = pre.pre_fns,
+        .pre_ref_fns = pre.ref_fns,
+    };
+
+    // Forcing duplicate 0 dirty must NOT steal twin 1 or 2; 0 stays dirty while 1->1, 2->2, and self-loop 3->3.
+    const matched = try matchAndClose(a, &m, &snap, &pre, &.{0}, &.{}) orelse
+        return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 1), matched.dirty_count);
+    try t.expectEqual(NONE, matched.match_2_to_1[0]);
+    try t.expectEqual(@as(u32, 1), matched.match_2_to_1[1]);
+    try t.expectEqual(@as(u32, 2), matched.match_2_to_1[2]);
+    try t.expectEqual(@as(u32, 3), matched.match_2_to_1[3]);
+    try t.expect(matched.is_dirty[0]);
+    try t.expect(!matched.is_dirty[1]);
+    try t.expect(!matched.is_dirty[2]);
+    try t.expect(!matched.is_dirty[3]);
+
+    // Conflicting witnesses on the same OffsetWitness must be rejected (`null`) rather than taking the first.
+    const ref_a = [_]u32{16};
+    const ref_b = [_]u32{32};
+    const conflict_refs = [_][]const u32{ &ref_a, &ref_b };
+    const conflict_map = [_]u32{ 0, 1 };
+    try t.expectEqual(@as(?u32, null), resolveWitness(.{
+        .old_off = 16,
+        .delta = 0,
+        .fns = .{ 0, 1, NONE, NONE },
+        .idxs = .{ 0, 0, 0, 0 },
+    }, &conflict_map, &conflict_refs));
+
+    // Shifting disconnected identical leaves `[0, 1]` -> `[1, 2]` preserves strict monotone order `1->0, 2->1`.
+    var m_shift: Module = .{};
+    {
+        var b = try ssa.SsaBuilder.init(a, "extra", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.constU64(999)));
+        _ = try m_shift.addFunction(a, try b.finish());
+    }
+    for (0..3) |_| {
+        var b = try ssa.SsaBuilder.init(a, "", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.constU64(7)));
+        _ = try m_shift.addFunction(a, try b.finish());
+    }
+    {
+        var b = try ssa.SsaBuilder.init(a, "rec", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        try b.ret(try b.call(4, .u64, &.{p}));
+        _ = try m_shift.addFunction(a, try b.finish());
+    }
+    _ = try m_shift.addFunction(a, .{ .name = "" });
+    for (0..15) |k| {
+        var b = try ssa.SsaBuilder.init(a, "", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.constU64(100 + k)));
+        _ = try m_shift.addFunction(a, try b.finish());
+    }
+    m_shift.entries = try a.dupe(ssa.FnId, &.{ 0, 1, 2, 3, 4, 6 });
+    const pre_shift = try buildPreIndex(a, &m_shift, null);
+    const matched_shift = try matchAndClose(a, &m_shift, &snap, &pre_shift, &.{}, &.{}) orelse
+        return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 1), matched_shift.dirty_count);
+    try t.expectEqual(@as(u32, 0), matched_shift.match_2_to_1[1]);
+    try t.expectEqual(@as(u32, 1), matched_shift.match_2_to_1[2]);
+    try t.expectEqual(@as(u32, 2), matched_shift.match_2_to_1[3]);
+    try t.expectEqual(@as(u32, 3), matched_shift.match_2_to_1[4]);
 }
