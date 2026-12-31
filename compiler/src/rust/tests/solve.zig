@@ -2393,6 +2393,50 @@ test "rust.body an object is called through a supertrait whose arguments bind a 
     try t.end();
 }
 
+test "rust.body a type capture starts with an unreserved name or a lifetime" {
+    var t: Table = .{ .before =
+        \\#[lang="sized"] trait Sized {}
+        \\macro_rules! choose {
+        \\    ($t:ty = $e:expr) => { 1 };
+        \\    ($($x:tt)*) => { 2 };
+        \\}
+        \\macro_rules! forward {
+        \\    (meta $x:meta) => { choose!($x += 1) };
+        \\    (expr $x:expr) => { choose!($x = 1) };
+        \\    (pat $x:pat) => { choose!($x = 1) };
+        \\    (ty $x:ty) => { choose!($x += 1) };
+        \\    (path $x:path) => { choose!($x += 1) };
+        \\    (whole $x:ty) => { choose!($x = 1) };
+        \\    (ident $x:ident) => { choose!($x += 1) };
+        \\    (lifetime $x:lifetime) => { choose!($x + Send += 1) };
+        \\}
+    };
+    t.row("const CHECK: [(); 2] = [(); choose!(yield += 1)];", null);
+    t.row("const CHECK: [(); 2] = [(); choose!(try += 1)];", null);
+    t.row("const CHECK: [(); 2] = [(); choose!(gen += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(r#yield += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(r#try += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Send + r#yield += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!('static += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!('static + Send += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Send + 'static += 1)];", null);
+    t.row("const CHECK: [(); 2] = [(); choose!('static = 1)];", error.NameFault);
+    t.row("const CHECK: [(); 2] = [(); forward!(meta x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(expr x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(pat x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(ty x)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(path x)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(whole x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(ident yield)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(ident r#yield)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(lifetime 'a)];", null);
+    t.in.edition = .rust2021;
+    t.row("const CHECK: [(); 1] = [(); choose!(gen += 1)];", null);
+    t.in.edition = .rust2015;
+    t.row("const CHECK: [(); 1] = [(); choose!(try += 1)];", null);
+    try t.end();
+}
+
 test "rust.body a forwarded statement cannot start a type capture" {
     var t: Table = .{ .before =
         \\#[lang="sized"] trait Sized {}

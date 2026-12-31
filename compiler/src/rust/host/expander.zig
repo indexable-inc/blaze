@@ -1057,36 +1057,50 @@ test "rust.host split captures send a source span for each punctuation character
 }
 
 test "rust.host reassembled punctuation spans the missing middle character" {
+    try checkReassembled(">>=", .gt_eq, 0);
+    try checkReassembled(">> =", .gt_eq, 0);
+    try checkReassembled(">> /* a longer gap */ =", .gt_eq, 0);
+}
+
+test "rust.host reassembled punctuation spans two source tokens without whitespace" {
+    try checkReassembled("+==", .plus_eq, 0);
+    try checkReassembled("++=", .plus_eq, 0);
+    try checkReassembled("+==", .eq_eq, 1);
+}
+
+fn checkReassembled(comptime original: S, expected: TokenTag, keep: u1) !void {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = "macro_rules! sink { ($x:tt) => {} } sink!(>>=);";
+    const src = "macro_rules! sink { ($($x:tt)*) => {} } sink!(" ++ original ++ ");";
     const c = try Fixture.example(a, src);
     defer c.symbols.deinit();
     const file = c.view(@fromBackingInt(0));
-    const at: u32 = @intCast(mem.findScalar(TokenTag, file.tokens.tags, .shr_eq).?);
+    const open: u32 = @intCast(mem.findLast(TokenTag, file.tokens.tags, &.{.l_paren}).?);
     var first: Spans = .{ .a = a };
-    const frame = try first.encode(.{ .view = file, .first = at, .last = at + 1 });
+    const frame = try first.encode(.{ .view = file, .first = open + 1, .last = file.mate(open) });
     _ = try first.finish(&.empty);
     var storage: [3]b.Tree = undefined;
     const trees = try b.decode(frame, &storage);
     try t.expectEqual(3, trees.len);
     var bytes: [128]u8 = undefined;
-    const answer = try b.encode(&bytes, &.{ trees[0], trees[2] });
-    const out = try expansion.tokens(a, c.symbols, answer, first.origins.items, file.origin(at));
-    try t.expectEqual(.gt_eq, out.tags[0]);
+    const answer = try b.encode(&bytes, &.{ trees[keep], trees[2] });
+    const out = try expansion.tokens(a, c.symbols, answer, first.origins.items, file.origin(open));
+    try t.expectEqual(expected, out.tags[0]);
     const view = try tt.index(a, c.symbols, out, @fromBackingInt(1));
     var second: Spans = .{ .a = a };
     const next = try second.encode(.{ .view = view, .first = 0, .last = 1 });
     _ = try second.finish(&.empty);
     const puncts = try b.decode(next, &storage);
     try t.expectEqual(2, puncts.len);
-    for (puncts, ">=") |tree, ch| {
+    for (puncts, tt.spelling(expected), 0..) |tree, ch, i| {
         try t.expectEqual(ch, tree.punct.ch);
         const origin = second.origins.items[@backingInt(tree.punct.span) - 1];
         const spot = try c.findSpan(origin.span) orelse return error.MissingLocation;
-        try t.expectEqualStrings(">>=", src[spot.offset..][0..spot.len]);
+        const want = if (keep == 0) original else original[1 + i ..][0..1];
+        try t.expectEqualStrings(want, src[spot.offset..][0..spot.len]);
+        try t.expectEqual(mem.findLast(u8, src, original).? + (if (keep == 0) 0 else 1 + i), spot.offset);
     }
 }
 
