@@ -27,13 +27,13 @@ Memory,
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
-no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
-nor a tool works end one that sleeps for ever, so a loaded machine ends no run for being idle. The clock alone ends a
-run only after `Limits.all_s`.
+no key holds one. A run that reaches a limit reports its name and size and is never stored. The worker adds up idle
+time, including intervals when a busy machine gives the program little processor time. It ends the run when idle
+time reaches `Limits.wall_s` or total elapsed time reaches `Limits.all_s`.
 
-Before a run starts, its worker waits up to a minute for memory: for the limit of the run, `Limits.awaited_bytes_max`
-or an eighth of the machine, whichever is least. The reserve for the person's own programs, 4 GB or an eighth of the
-machine, has to be ready beside it, so no run waits for more than a quarter of the machine (`Limits.bounds`).
+Before a run starts, its worker waits up to a minute for the smallest of the run's memory limit,
+`Limits.awaited_bytes_max` and an eighth of the machine. Other programs get a reserve of up to 4 GiB, also capped
+at an eighth of the machine. Together the two shares take at most a quarter of the machine (`Limits.bounds`).
 If that is not ready within the minute, the run is refused with `HostMachineBusy`. While it runs, the worker keeps
 measuring it. Past its limit it ends with `HostMemoryExceeded`. Past what it waited for, it ends with `HostMachineBusy`
 once nothing is ready beside the reserve. Tools that start together do not see what the others will take, so together

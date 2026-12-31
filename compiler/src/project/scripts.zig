@@ -231,8 +231,7 @@ pub const Command = struct {
         return store.roots == 0 and try stale(a, store, wanted);
     }
 
-    /// Installs `parts` beside the tools of `target` without touching `ready`, swapping `target` only after the
-    /// replacement opens.
+    /// Keep the `ready` file intact for readers. Swap the in-memory store only after its replacement opens.
     fn swapPublished(making: *const Making, target: *Replay, ready: host.images.Parts) !void {
         var store = try making.installParts(target.store.home, ready, target.store.known);
         store.roots = target.store.roots;

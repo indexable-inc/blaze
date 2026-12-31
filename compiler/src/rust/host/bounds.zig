@@ -38,9 +38,9 @@ pub const Limits = struct {
     cpu_s: u64,
     /// Of one written file.
     file_bytes: u64 = 64 << 20,
-    /// Time in which neither the program nor a tool worked, and all time of the clock. They only end a run that waits
-    /// for ever: on a loaded Mac, a build with 30 s of work took more than 180.
+    /// Accumulated idle time. A loaded machine can leave a run idle even when it has work to do.
     wall_s: u64,
+    /// Elapsed time, including time spent working.
     all_s: u64,
     /// Resident. A run that holds less, but more than it waited for, is ended too once the machine has no more ready.
     memory_bytes: u64 = 1 << 30,

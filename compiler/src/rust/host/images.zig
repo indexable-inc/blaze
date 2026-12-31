@@ -801,8 +801,8 @@ pub const Parts = struct {
         return join(a, &.{ home, ".blaze", "zig", @import("../../store/pins.zig").zig_version });
     }
 
-    /// Those of `store`, with the worker that this checkout can start: the one among the tools can be older. Null for
-    /// tools that were installed before scripts had a C compiler.
+    /// Use this checkout's worker because the stored one can be older. Null if the store lacks the toolchain or
+    /// the macro files for this checkout.
     pub fn installed(a: A, store: Store) !?Parts {
         const chain = try store.toolchain(a) orelse return null;
         const files = store.macro_files orelse return null;
