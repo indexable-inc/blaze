@@ -81,12 +81,9 @@ pub const Constants = struct {
 
     /// Null when the value depends on a parameter.
     pub fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
-        const item: @FieldType(typed.Resolution, "item") = switch (b.exprs[@backingInt(e)]) {
-            .const_block => |d| .{ .def = d, .args = t.args },
-            else => switch (t.resolution[@backingInt(e)]) {
-                .item => |r| r,
-                else => return null,
-            },
+        const item = switch (t.resolution[@backingInt(e)]) {
+            .item => |r| r,
+            else => return null,
         };
         // No value depends on a lifetime.
         const constant = try fold.erase(
@@ -137,14 +134,9 @@ pub const Constants = struct {
     }
 };
 
-/// The constant that a pattern compares with. Null for a literal.
+/// The constant that a pattern names. Null for any other pattern.
 pub fn compared(b: *const hir.Body, t: *const typed.Typed, i: usize) ?hir.Expr {
-    const e = switch (b.pats[i]) {
-        .path => |x| if (t.pat_resolution[i] == .variant) return null else x.value.unwrap() orelse return null,
-        .value => |x| x,
-        else => return null,
-    };
-    return if (b.exprs[@backingInt(e)] == .path or b.exprs[@backingInt(e)] == .const_block) e else null;
+    return if (b.pats[i] == .path and t.pat_resolution[i] != .variant) b.pats[i].path.value.unwrap() else null;
 }
 
 pub fn textual(ts: ty.Types, t: ty.Ty) bool {
@@ -188,10 +180,8 @@ fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
 /// Where a number stands in the span of its type.
 pub fn position(ts: ty.Types, v: ty.Term) i130 {
     const n = ts.get(v).ct_int;
-    const raw = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
-    const k = ts.get(n.ty);
-    if (k == .prim and k.prim == .char) return scalar(@intCast(raw));
-    return (integer(ts, n.ty) orelse return raw).wrapped(raw, false);
+    const number = numbers.value(ts, n);
+    return if (n.ty == ty.Ty.prim(.char)) scalar(@intCast(number)) else number;
 }
 
 fn scalar(x: u21) i130 {
@@ -493,7 +483,6 @@ pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span 
 pub fn parts(m: *const Matrix, p: hir.Pat) ?ty.Term {
     const e = switch (m.b.pats[@backingInt(p)]) {
         .path => |x| x.value.unwrap() orelse return null,
-        .value => |x| x,
         else => return null,
     };
     const v = m.constants.values.get(e) orelse return null;

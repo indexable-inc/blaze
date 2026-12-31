@@ -54,7 +54,7 @@ const Uses = struct {
     inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
         const d_blk = try self.definition(val);
         if (self.func.insts.items(.ty)[val].isVector()) switch (self.ops[use_idx]) {
-            .v128, .encoded, .store128, .phi, .copy => {},
+            .v128, .vfma, .encoded, .store128, .phi, .copy => {},
             else => return error.TypeMismatch,
         };
         if (d_blk == NONE) return error.OperandOutOfBounds;
@@ -477,6 +477,13 @@ pub fn validateFuncWithScratch(
                         (ops[rhss[i]] != .const_u64 or !vector.validConstArg(func.constValueAt(rhss[i]))))
                     {
                         return error.TypeMismatch;
+                    }
+                },
+                .vfma => {
+                    if (ty != .f32x4 and ty != .f64x2) return error.TypeMismatch;
+                    try uses.operands(i, b_idx);
+                    for ([3]ValueId{ lhss[i], rhss[i], auxs[i] }) |v| {
+                        if (!isPacket(tys[v])) return error.TypeMismatch;
                     }
                 },
                 .encoded => {

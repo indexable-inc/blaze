@@ -320,6 +320,8 @@ pub const Code = enum(u16) {
     naked_body = 787,
     naked_attribute = 736,
     invalid_place = 70,
+    /// `&raw const` or `&raw mut` of a value that has no address once the expression ends.
+    invalid_raw_place = 745,
     /// The left side of `+=` is no place.
     invalid_changed_place = 67,
     /// What a place is reached through, a type such as `Rc` or a closure that is `Fn`, gives it only to read.
@@ -366,6 +368,7 @@ pub const Code = enum(u16) {
             .wrong_generic_count,
             .write_the_type,
             .invalid_place,
+            .invalid_raw_place,
             .invalid_changed_place,
             .return_outside_function,
             .tail_call_operand,
@@ -450,6 +453,7 @@ pub const Code = enum(u16) {
             .naked_body,
             .naked_attribute,
             .invalid_place,
+            .invalid_raw_place,
             .invalid_changed_place,
             .fixed_borrow,
             .fixed_assignment,

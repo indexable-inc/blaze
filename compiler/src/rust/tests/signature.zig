@@ -145,6 +145,9 @@ test "rust.signature a range is a condition on a parameter or an answer" {
         .{ "fn small(x: u8 is 1..=9) -> u8 { x } fn f() -> u8 { small(9) }", null },
         .{ "fn f(x: i32 is ..=9) -> i32 { x } fn g() -> i32 { f(-100) }", null },
         .{ "const MOST: u8 = 9; fn f(x: u8 is 1..=MOST) -> u8 { x }", null },
+        .{ "const MOST: u8 = 9; fn f(x: u8 is const { MOST - 8 }..=const { MOST + 5 }) -> u8 { x }", null },
+        .{ "fn f<const N: usize>(x: 0..const { N * 2 }) -> usize { x } fn g() -> usize { f::<4>(7) }", null },
+        .{ "fn f(x: 0..const { true }) -> usize { x }", "" },
         .{
             "fn f(x: usize) -> 0..9 ! Zero { if x > 8 { fail Zero() } x } fn g() -> Outcome<usize, Zero> { f(1) }",
             null,

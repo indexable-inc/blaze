@@ -10,6 +10,7 @@ const Function = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const mem = std.mem;
+const heap = std.heap;
 
 const Field = struct { slot: Id, offset: u32 };
 const Fields = std.array_hash_map.Auto(Field, bool);
@@ -214,7 +215,7 @@ pub fn join(a: Allocator, f: *Function, scratch: Allocator) !bool {
                 while (fuel != 0 and j > block.inst_start + 1) : (fuel -= 1) {
                     j -= 1;
                     if (ops[j] == .store64) break;
-                    if (!quiet(ops[j .. j + 1]) or ops[j].accessWidth() != 0) {
+                    if (!quiet(ops[j .. j + 1]) or ops[j].readsMemory() or ops[j].accessWidth() != 0) {
                         fuel = 0;
                         break;
                     }
@@ -327,7 +328,7 @@ test "two words from memory are one vector load, except across a store" {
         try b.ret(NONE);
         var f = try b.finish();
         defer f.deinit(a);
-        var arena: std.heap.ArenaAllocator = .init(a);
+        var arena: heap.ArenaAllocator = .init(a);
         defer arena.deinit();
         try t.expect(try join(a, &f, arena.allocator()));
         try ssa.validateFunc(a, &f, null);
@@ -341,7 +342,7 @@ test "two words from memory are one vector load, except across a store" {
 
 test "add the two double lanes in their original order" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]bool{ false, true }) |reverse| {
@@ -377,11 +378,60 @@ test "words that are copied go as the vector that is read from the same place" {
             try b.ret(try b.v128(.sum, v, NONE));
             var f = try b.finish();
             defer f.deinit(a);
-            var arena: std.heap.ArenaAllocator = .init(a);
+            var arena: heap.ArenaAllocator = .init(a);
             defer arena.deinit();
             try t.expectEqual(read and !between, try join(a, &f, arena.allocator()));
             try ssa.validateFunc(a, &f, null);
             try t.expectEqual(@intFromBool(read and !between), mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
         }
     }
+}
+
+test "wide pipeline joins vwords of adjacent 64-bit loads into load128 after sroa and scalar" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "loadu_256", &.{ .ptr, .ptr }, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const tmp = try b.stackAlloc(32, 32);
+    for ([_]u32{ 0, 8, 16, 24 }) |off| {
+        try b.store64(tmp, try b.load64(src, off), off);
+    }
+    const lo = try b.load128(.f32x4, tmp, 0);
+    const hi = try b.load128(.f32x4, tmp, 16);
+    try b.store128(dst, try b.v128(.vadd_f32x4, lo, lo), 0);
+    try b.store128(dst, try b.v128(.vadd_f32x4, hi, hi), 16);
+    try b.ret(NONE);
+
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("../opt.zig").optimizeFunc(a, &f);
+    const ops = f.insts.items(.op);
+    try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, ops, .stack_alloc));
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, ops, .load128));
+}
+
+test "halves.join does not sink store64 across memchr" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "store_memchr", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const needle = try b.param(2);
+    const v = try b.load128(.u8x16, src, 0);
+    try b.store64(dst, try b.v128(.vword0, v, NONE), 0);
+    const found = try b.memchr(dst, needle, try b.constU64(8));
+    try b.store64(dst, try b.v128(.vword1, v, NONE), 8);
+    try b.ret(found);
+    var f = try b.finish();
+    defer f.deinit(a);
+    var arena: heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    try t.expect(!try join(a, &f, arena.allocator()));
+    try ssa.validateFunc(a, &f, null);
+    try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
 }

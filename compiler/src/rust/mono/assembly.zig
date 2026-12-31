@@ -75,8 +75,57 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .refs = refs,
         .frame = made.frame,
         .text = made.text,
+        .touches = if (x.declaredPure()) .declared_pure else .unknown,
     };
     try invoke(queue, r, block, machine, inputs, in, out, depth);
+}
+
+/// What the text of a block alone says: its code, and whether that names a function or a static.
+pub const Text = struct { code: []const u8, names: bool };
+
+/// The text of a block in a definition, where nobody knows how large the operands are. Null where it needs a value or
+/// a target that nobody knows here.
+pub fn open(a: Allocator, q: anytype, ts: ty.Types, target: ssa.convention.Target, x: *const g.Asm) !?Text {
+    const operands = try a.alloc(maker.Operand, x.operands.len);
+    for (x.operands, operands, 0..) |op, *to, i| to.* = switch (op) {
+        .reg => |v| .{ .reg = .{
+            .name = q.text(v.reg.name),
+            .explicit = v.reg.explicit,
+            .written = v.written,
+            .late = v.late,
+        } },
+        .const_ => |k| .{ .text = try number(a, q, ts, k) orelse return null },
+        .sym => .{ .symbol = @intCast(i) },
+        .label => |n| .{ .label = n },
+    };
+    var o: asmr.Output = .{ .a = a, .underscore = underscored(target), .symbols = @intCast(operands.len) };
+    const made = maker.make(&o, target, .{
+        .template = try template(a, q, x),
+        .operands = operands,
+        .noreturn_ = x.options.noreturn,
+        .att = x.options.att_syntax,
+        .exit = if (for (x.operands) |op| (if (op == .label) break true) else false) 0 else null,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return .{ .code = o.bytes.items[made.text[0]..made.text[1]], .names = o.refs.items.len != 0 };
+}
+
+/// The digits of a `const` operand that names no parameter. Null for any other, which only an instance knows.
+fn number(a: Allocator, q: anytype, ts: ty.Types, k: @FieldType(g.Asm.Operand, "const_")) !?[]const u8 {
+    if (k == .term) return null;
+    const answer = @import("../types/solve/constant.zig").written(q, k.item.def) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    if (answer != .value or ts.tag(answer.value) != .ct_int) return null;
+    const value: g.Constant = .{ .ty = ts.get(answer.value).ct_int.ty, .value = .{ .term = answer.value } };
+    return try digits(a, ts, value.ty, try code.constants.bits(ts, null, value));
+}
+
+fn template(a: Allocator, q: anytype, x: *const g.Asm) ![]maker.Piece {
+    const pieces = try a.alloc(maker.Piece, x.template.len);
+    for (x.template, pieces) |part, *to| to.* = switch (part) {
+        .text => |s| .{ .text = q.text(s) },
+        .operand => |o| .{ .operand = .{ .index = o.index, .modifier = o.modifier } },
+    };
+    return pieces;
 }
 
 /// The type of the inputs that a function made here reads, or null if there are none.
@@ -178,11 +227,7 @@ pub const Block = struct {
             .label => |n| .{ .label = n },
         };
         b.o.symbols = @intCast(b.symbols.items.len);
-        b.template = try b.a.alloc(maker.Piece, x.template.len);
-        for (x.template, b.template) |part, *to| to.* = switch (part) {
-            .text => |s| .{ .text = queue.q.text(s) },
-            .operand => |o| .{ .operand = .{ .index = o.index, .modifier = o.modifier } },
-        };
+        b.template = try template(b.a, queue.q, &x);
     }
 
     fn refs(b: *Block, queue: anytype, list: []const asmr.Ref, depth: u32) ![]ssa.Machine.Ref {
@@ -482,6 +527,25 @@ fn operation(a: Allocator, x: ssa.Machine.One) !ssa.Function {
     b.switchToBlock(try b.createBlock());
     const from = try b.param(0);
     const to = try b.param(1);
+    if (x.out.size == 32 and x.count == 2 and x.in[0].size == 32 and x.in[1].size == 32) {
+        var args256: [4]ssa.ValueId = undefined;
+        for (x.in[0..2], 0..) |part, j| {
+            args256[2 * j] = try b.load128(.u8x16, from, part.offset);
+            args256[2 * j + 1] = try b.load128(.u8x16, from, part.offset + 16);
+        }
+        var lo_code = x.code;
+        lo_code.onto = false;
+        var hi_code = x.code;
+        hi_code.onto = true;
+        const v_lo = try b.encoded(lo_code, .u8x16, &args256);
+        const v_hi = try b.encoded(hi_code, .u8x16, &args256);
+        try b.store128(to, v_lo, x.out.offset);
+        try b.store128(to, v_hi, x.out.offset + 16);
+        try b.ret(null);
+        var f = try b.finish();
+        f.attrs.inlining = .always;
+        return f;
+    }
     var all: [ssa.Encoded.most]ssa.ValueId = undefined;
     for (x.in[0..x.count], all[0..x.count]) |part, *v| {
         const home: Home = .{ .base = from, .offset = part.offset, .size = part.size };

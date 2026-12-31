@@ -100,7 +100,7 @@ pub fn native(queue: anytype, op: Op, key: T, caller: ?ids.Def) !?Native {
             } },
             .fused => |f| if (f == .exact) exact: {
                 if (caller) |d| if (!fuses(queue, d)) return null;
-                if (kind != .float or s.width != 8) return null;
+                if (kind != .float or (s.width != 4 and s.width != 8)) return null;
                 break :exact .fused;
             } else .{ .recipe = .{ .op = op, .from = s.elem, .to = s.elem } },
             .binary, .compare, .bits, .neg, .abs, .round, .number, .funnel, .cast, .select => wider: {

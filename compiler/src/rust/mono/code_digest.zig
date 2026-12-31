@@ -788,6 +788,7 @@ const Walk = struct {
                 w.int(frame.states);
                 w.int(frame.fields.len);
                 for (frame.fields) |field| try w.term(field);
+                w.text(frame.conflicts);
             },
             else => unreachable,
         }

@@ -1,12 +1,18 @@
-//! Unrolls small counted scalar loops 4x in exact sequential program order, leaving the original loop as the 0..3
-//! remainder and exit handler. Runs after `loop_lanes.zig` so vectorized loops and their remainder tails stay intact.
+//! Unrolls small counted scalar and vector loops (2x/4x) in exact sequential program order, splitting exact
+//! associative integer/bitwise reductions into independent accumulators with a balanced epilogue tree reduction and
+//! leaving the original loop as the remainder and exit handler. Runs after `loop_lanes.zig` so auto-vectorized loops
+//! and their short tail loops stay intact.
 //!
 //! Why every program observes the same result:
 //! - `loop_lanes.Draft.limit` proves a conservative lower bound `turns` on iterations whose count-only exits all stay
-//!   in the loop without overflow or underflow, so every turn in `aligned = turns & ~3` is guaranteed to execute.
-//! - Each group executes four consecutive turns strictly in original order (all loads, stores, integer ops, and
+//!   in the loop without overflow or underflow, so every turn in `aligned = turns & ~(uf - 1)` is guaranteed to
+//!   execute.
+//! - Each group executes `uf` consecutive turns strictly in original order (all loads, stores, integer ops, and
 //!   IEEE-754 floating-point roundings happen in the exact same sequence), then enters the original loop for the
 //!   remaining turns and final exit.
+//! - Multi-accumulator splitting applies strictly to exact associative+commutative integer wrapping addition and
+//!   bitwise `xor`/`or`/`and` reductions whose phi and update op have no other in-loop uses; IEEE-754 floating-point
+//!   and saturating ops are never reassociated.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cost = @import("cost.zig");
@@ -34,15 +40,22 @@ const max_blocks: u32 = 6;
 const max_body_insts: u32 = 24;
 const max_total_insts: u32 = 48;
 const max_phis: u32 = 8;
+const max_unrolled_phis: u32 = 12;
+const max_vec_regs_128: u32 = 12;
+const max_vec_insts_4x: u32 = 10;
+const max_vec_insts_2x: u32 = 16;
+const max_vec_body_4x: u32 = 18;
+const max_vec_stream_ops: u32 = 3;
+const max_split_scalar_phis: u32 = 6;
 const max_loops_per_func: u32 = 8;
 const max_growth_insts: u32 = 256;
-const min_const_turns: u64 = 2 * factor;
 
 comptime {
     assert(math.isPowerOfTwo(factor));
     assert(factor >= 2);
-    assert(min_const_turns >= factor);
     assert(max_total_insts >= max_body_insts);
+    assert(max_unrolled_phis >= max_phis);
+    assert(max_vec_insts_2x >= max_vec_insts_4x);
 }
 
 /// Cheap pre-filter: requires non-cold, bounded size, phi edges, and at least one backedge in block order so
@@ -93,7 +106,8 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
 }
 
 /// Fast structural filter before computing full range facts: single entry, single latch, innermost, linear chain of
-/// up to `max_blocks` blocks, pure scalar arithmetic/memory ops only, small body, and bounded header phis.
+/// up to `max_blocks` blocks, pure scalar or 128-bit SSA vector arithmetic/memory ops only, small body, and bounded
+/// header phis.
 fn eligibleShape(r: *const Reader, head: Block) bool {
     const f = r.f;
     const preds = f.predsOf(head);
@@ -106,9 +120,10 @@ fn eligibleShape(r: *const Reader, head: Block) bool {
     if (r.tree.rpo_num[entry] == NONE) return false;
     const entry_end = f.terminator(entry);
     if (entry_end.op == .branch and entry_end.rhs == entry_end.aux) return false;
-    // Skip constant-trip remainder loops fed directly (or via a rotated entry guard) from an unrolled 4x self-loop.
+    // Skip remainder loops fed directly, via a reduction epilogue / rotated guard, or via a `loop_lanes` merge block.
     if (isUnrollPair(r, entry, head)) return false;
     if (f.predsOf(entry).len == 1 and isUnrollPair(r, f.predsOf(entry)[0], entry)) return false;
+    if (isVectorTailOfSelfLoop(r, entry, head)) return false;
 
     var block_count: u32 = 0;
     var body_insts: u32 = 0;
@@ -127,7 +142,7 @@ fn eligibleShape(r: *const Reader, head: Block) bool {
 
         for (info.inst_start + 1..info.inst_end - 1) |i| {
             const x = f.insts.get(i);
-            if (x.ty.isVector()) return false;
+            if (x.ty.isVector() and x.ty.byteWidth() != 16) return false;
             if (x.op == .phi) {
                 if (b == head) {
                     phi_count += 1;
@@ -150,8 +165,131 @@ fn eligibleShape(r: *const Reader, head: Block) bool {
     return phi_count >= 1 and body_insts >= 1;
 }
 
-/// True when `main_head` is a single-block self-loop whose only exit reaches loop header `rem_head` (either directly
-/// or through a single rotated loop-entry guard block) and `main_head` has matching carried phis.
+/// True when any block in the natural loop headed at `head` contains vector instructions or vector-typed values.
+fn loopHasVectorOps(r: *const Reader, head: Block) bool {
+    const f = r.f;
+    var b = head;
+    while (b != NONE) : (b = if (b == head) r.nodes[head].first else r.nodes[b].next) {
+        const info = f.blocks.items[b];
+        for (info.inst_start + 1..info.inst_end - 1) |i| {
+            const x = f.insts.get(i);
+            if (x.ty.isVector()) return true;
+            switch (x.op) {
+                .load128, .store128, .v128, .vfma, .encoded, .peek128, .vector => return true,
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+
+/// True when `head` is a short vector tail loop entered from a 2-predecessor merge block (`entry`) whose phi carries
+/// an induction value forward from a preceding vector self-loop (as emitted by `loop_lanes.zig`).
+fn isVectorTailOfSelfLoop(r: *const Reader, entry: Block, head: Block) bool {
+    const f = r.f;
+    const entry_preds = f.predsOf(entry);
+    if (entry_preds.len != 2) return false;
+    const entry_term = f.terminator(entry);
+    if (entry_term.op != .branch or (entry_term.rhs != head and entry_term.aux != head)) return false;
+    if (!loopHasVectorOps(r, head)) return false;
+
+    const entry_info = f.blocks.items[entry];
+    const head_info = f.blocks.items[head];
+    for (entry_preds) |p| {
+        if (!r.nodes[p].header or r.nodes[p].first != NONE) continue;
+        const p_term = f.terminator(p);
+        if (p_term.op != .branch or p_term.rhs == p_term.aux) continue;
+        const loops_self = p_term.rhs == p or p_term.aux == p;
+        const exits_to_entry = p_term.rhs == entry or p_term.aux == entry;
+        if (!loops_self or !exits_to_entry or !loopHasVectorOps(r, p)) continue;
+        const p_info = f.blocks.items[p];
+
+        var hp = head_info.inst_start + 1;
+        while (hp < head_info.inst_end and f.insts.items(.op)[hp] == .phi) : (hp += 1) {
+            const from_entry = for (f.phiArgsOf(hp)) |arg| {
+                if (arg.block == entry) break arg.value;
+            } else continue;
+            if (from_entry <= entry_info.inst_start or from_entry >= entry_info.inst_end) continue;
+            if (f.insts.items(.op)[from_entry] != .phi) continue;
+            for (f.phiArgsOf(from_entry)) |earg| {
+                if (earg.block == p and earg.value > p_info.inst_start and earg.value < p_info.inst_end) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// True when `head` is a single-block vector self-loop generated by `loop_lanes.zig` (`large` exiting to `after` ->
+/// `small`, or single-tier `top` exiting to `back` -> `orig_head` alongside `enter -> orig_head`).
+fn isLanedVectorLoop(r: *const Reader, head: Block, target: Block) bool {
+    const f = r.f;
+    if (head == NONE or target == NONE or head == target) return false;
+    if (!r.nodes[head].header or r.nodes[head].first != NONE) return false;
+    if (r.nodes[target].header) return false;
+    const head_term = f.terminator(head);
+    if (head_term.op != .branch or head_term.rhs == head_term.aux) return false;
+    if (head_term.rhs != head and head_term.aux != head) return false;
+    if (head_term.rhs != target and head_term.aux != target) return false;
+    if (f.predsOf(target).len < 2) return false;
+
+    const target_term = f.terminator(target);
+    // Two-tier `loop_lanes`: `large` exits to merge block `after`, which branches to vector tail `small`.
+    if (target_term.op == .branch and target_term.rhs != target_term.aux) {
+        const target_info = f.blocks.items[target];
+        const head_info = f.blocks.items[head];
+        for ([2]Block{ target_term.rhs, target_term.aux }) |succ| {
+            if (succ == NONE or succ == head or !r.nodes[succ].header or !loopHasVectorOps(r, succ)) continue;
+            const succ_info = f.blocks.items[succ];
+            var sp = succ_info.inst_start + 1;
+            while (sp < succ_info.inst_end and f.insts.items(.op)[sp] == .phi) : (sp += 1) {
+                const from_target = for (f.phiArgsOf(sp)) |arg| {
+                    if (arg.block == target) break arg.value;
+                } else continue;
+                if (from_target <= target_info.inst_start or from_target >= target_info.inst_end) continue;
+                if (f.insts.items(.op)[from_target] != .phi) continue;
+                for (f.phiArgsOf(from_target)) |targ| {
+                    if (targ.block == head and targ.value > head_info.inst_start and targ.value < head_info.inst_end) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Single-tier `loop_lanes`: `top` exits to merge block `back`, which jumps to `orig_head` while an outer bypass
+    // block dominating `head` also enters `orig_head` directly (`turns < lanes`).
+    if (target_term.op == .jump and target_term.aux != NONE and target_term.aux != head and
+        r.nodes[target_term.aux].header)
+    {
+        const orig_head = target_term.aux;
+        for (f.predsOf(orig_head)) |p| {
+            if (p == target or r.tree.dominates(orig_head, p)) continue;
+            if (r.tree.dominates(p, head)) return true;
+        }
+    }
+    return false;
+}
+
+/// True when `v` is an associative tree-reduction instruction in `mid_info` whose leaves come from `main_info`.
+fn isSplitEpilogueValue(
+    f: *const F,
+    main_info: ssa.BlockInfo,
+    mid_info: ssa.BlockInfo,
+    v: Id,
+    depth: u8,
+) bool {
+    if (depth == 0 or v <= mid_info.inst_start or v >= mid_info.inst_end) return false;
+    const x = f.insts.get(v);
+    if (AssocOp.fromInst(x) == null) return false;
+    for ([2]Id{ x.lhs, x.rhs }) |side| {
+        const in_main = side > main_info.inst_start and side < main_info.inst_end;
+        if (!in_main and !isSplitEpilogueValue(f, main_info, mid_info, side, depth - 1)) return false;
+    }
+    return true;
+}
+
+/// True when `main_head` is a single-block self-loop whose only exit reaches loop header `rem_head` (directly, via a
+/// single-predecessor reduction epilogue jump block, or via a single rotated entry-guard branch block) with matching
+/// vector-ness and carried phis.
 fn isUnrollPair(r: *const Reader, main_head: Block, target: Block) bool {
     const f = r.f;
     if (main_head == NONE or target == NONE or main_head == target) return false;
@@ -162,46 +300,62 @@ fn isUnrollPair(r: *const Reader, main_head: Block, target: Block) bool {
     const exits_to_target = term.rhs == target or term.aux == target;
     if (!loops_self or !exits_to_target) return false;
 
-    const rem_head: Block, const rem_pred: Block = if (r.nodes[target].header)
-        .{ target, main_head }
-    else blk: {
-        // After loop rotation, `target` is the entry guard block branching into the rotated remainder header.
-        if (f.predsOf(target).len != 1 or f.predsOf(target)[0] != main_head) return false;
-        const guard_term = f.terminator(target);
-        if (guard_term.op != .branch or guard_term.rhs == guard_term.aux) return false;
-        if (r.nodes[guard_term.rhs].header) break :blk .{ guard_term.rhs, target };
-        if (r.nodes[guard_term.aux].header) break :blk .{ guard_term.aux, target };
-        return false;
-    };
+    const rem_head: Block, const rem_pred: Block, const has_mid: bool, const mid_is_jump: bool =
+        if (r.nodes[target].header)
+            .{ target, main_head, false, false }
+        else blk: {
+            if (f.predsOf(target).len != 1 or f.predsOf(target)[0] != main_head) return false;
+            const mid_term = f.terminator(target);
+            if (mid_term.op == .jump and r.nodes[mid_term.aux].header) {
+                break :blk .{ mid_term.aux, target, true, true };
+            }
+            // After loop rotation, `target` is the entry guard (possibly merged with a reduction epilogue) branching
+            // into the rotated remainder header.
+            if (mid_term.op != .branch or mid_term.rhs == mid_term.aux) return false;
+            if (r.nodes[mid_term.rhs].header) break :blk .{ mid_term.rhs, target, true, false };
+            if (r.nodes[mid_term.aux].header) break :blk .{ mid_term.aux, target, true, false };
+            return false;
+        };
     if (rem_head == main_head) return false;
+    if (loopHasVectorOps(r, main_head) != loopHasVectorOps(r, rem_head)) return false;
 
     const main_info = f.blocks.items[main_head];
     const rem_info = f.blocks.items[rem_head];
+    const mid_info = f.blocks.items[rem_pred];
+    if (has_mid) {
+        // Epilogue/guard blocks never touch memory or call functions.
+        for (mid_info.inst_start + 1..mid_info.inst_end - 1) |mi| {
+            const mx = f.insts.get(mi);
+            if (mx.op.isSideEffecting() or mx.op.readsMemory()) return false;
+        }
+    }
+
     var main_phis: u32 = 0;
     var p = main_info.inst_start + 1;
     while (p < main_info.inst_end and f.insts.items(.op)[p] == .phi) : (p += 1) main_phis += 1;
     var rem_phis: u32 = 0;
     var from_main_defs: u32 = 0;
+    var from_mid_splits: u32 = 0;
     p = rem_info.inst_start + 1;
     while (p < rem_info.inst_end and f.insts.items(.op)[p] == .phi) : (p += 1) {
         var from_pred = for (f.phiArgsOf(p)) |arg| {
             if (arg.block == rem_pred) break arg.value;
         } else return false;
-        // Through a rotated entry guard block, unwrap a single-predecessor phi or copy back to `main_head`.
-        if (rem_pred != main_head) {
-            const guard_info = f.blocks.items[rem_pred];
-            if (from_pred > guard_info.inst_start and from_pred < guard_info.inst_end) {
-                const gx = f.insts.get(from_pred);
-                if (gx.op == .phi and gx.rhs == 1) {
-                    from_pred = f.phiArgsOf(from_pred)[0].value;
-                } else if (gx.op == .copy) {
-                    from_pred = gx.lhs;
-                }
+        // Through an intermediate epilogue/guard block, unwrap a single-predecessor phi or copy back to `main_head`.
+        if (has_mid and from_pred > mid_info.inst_start and from_pred < mid_info.inst_end) {
+            const gx = f.insts.get(from_pred);
+            if (gx.op == .phi and gx.rhs == 1) {
+                from_pred = f.phiArgsOf(from_pred)[0].value;
+            } else if (gx.op == .copy) {
+                from_pred = gx.lhs;
             }
         }
         const in_main = from_pred > main_info.inst_start and from_pred < main_info.inst_end;
+        const in_mid_split = has_mid and isSplitEpilogueValue(f, main_info, mid_info, from_pred, 4);
         if (in_main) {
             from_main_defs += 1;
+        } else if (in_mid_split) {
+            from_mid_splits += 1;
         } else {
             // A carried value defined outside the loop (e.g. a forwarded parameter) still matches a backedge of
             // `main_head` or a trivial invariant backedge of `rem_head`.
@@ -224,8 +378,10 @@ fn isUnrollPair(r: *const Reader, main_head: Block, target: Block) bool {
         }
         rem_phis += 1;
     }
-    // `main_head` has at most `rem_phis + 1` phis (optional `turn_phi`), and passes at least one counter defined in it.
-    return rem_phis >= 1 and from_main_defs >= 1 and main_phis <= rem_phis + 1;
+    if (mid_is_jump and from_mid_splits == 0) return false;
+    const min_main_phis = rem_phis + from_mid_splits;
+    const max_main_phis = rem_phis + from_mid_splits * (factor - 1) + 1;
+    return rem_phis >= 1 and from_main_defs >= 1 and main_phis >= min_main_phis and main_phis <= max_main_phis;
 }
 
 fn allowedBodyOp(x: ssa.Inst) bool {
@@ -280,11 +436,20 @@ fn allowedBodyOp(x: ssa.Inst) bool {
         .load16,
         .load32,
         .load64,
+        .load128,
         .store8,
         .store16,
         .store32,
         .store64,
+        .store128,
         => true,
+        .v128 => blk: {
+            if (ssa.VectorOp.isWideAny(x.aux)) break :blk false;
+            const vop = ssa.VectorOp.decode(x.aux) orelse break :blk false;
+            break :blk vop.valued();
+        },
+        .vfma => x.ty == .f32x4 or x.ty == .f64x2,
+        .encoded => (x.ty.isVector() and x.ty.byteWidth() == 16) or x.ty.isInt(),
         .copy => ssa.Borrow.decode(x) == null,
         else => false,
     };
@@ -419,21 +584,188 @@ fn chooseControlCounter(form: *const Form, d: *const Draft, single_exit_stride: 
     return fallback;
 }
 
+/// Exact associative and commutative binary operations eligible for multi-accumulator reduction splitting.
+/// IEEE-754 floating-point ops and saturating ops are strictly excluded to preserve bit-exact semantics.
+const AssocOp = union(enum) {
+    scalar: ssa.Op,
+    vec: ssa.VectorOp,
+
+    fn fromInst(x: ssa.Inst) ?AssocOp {
+        if (x.ty == .u64) {
+            return switch (x.op) {
+                .add, .bit_xor, .bit_or, .bit_and => .{ .scalar = x.op },
+                else => null,
+            };
+        }
+        if (x.op == .v128 and x.ty.isVector() and x.ty.byteWidth() == 16 and !ssa.VectorOp.isWideAny(x.aux)) {
+            const vop = ssa.VectorOp.decode(x.aux) orelse return null;
+            return switch (vop) {
+                .vadd_u8x16,
+                .vadd_u16x8,
+                .vadd_u32x4,
+                .vadd_u64x2,
+                .vxor128,
+                .vor128,
+                .vand128,
+                => .{ .vec = vop },
+                else => null,
+            };
+        }
+        return null;
+    }
+
+    fn identityWord(self: AssocOp) u64 {
+        return switch (self) {
+            .scalar => |op| if (op == .bit_and) math.maxInt(u64) else 0,
+            .vec => |vop| if (vop == .vand128) math.maxInt(u64) else 0,
+        };
+    }
+
+    fn emitCombine(self: AssocOp, d: *Draft, lhs: Id, rhs: Id) !Id {
+        return switch (self) {
+            .scalar => |op| try d.binary(op, lhs, rhs),
+            .vec => |vop| try d.v128(vop, lhs, rhs),
+        };
+    }
+};
+
 const Plan = struct {
     latch: Block,
     exit_only: Bitset,
     single_exit_stride: ?u64,
+    uf: u32,
+    splits: []?AssocOp,
+    has_splits: bool,
 };
 
-/// Verifies loop-form semantics and profitability before allocating draft instructions.
+const VecMetrics = struct {
+    vec_insts: u32 = 0,
+    vec_phis: u32 = 0,
+    vec_invariants: u32 = 0,
+    max_stream_ops: u32 = 0,
+};
+
+fn measureVectorLoop(s: A, r: *const Reader, form: *const Form) !VecMetrics {
+    const f = r.f;
+    var m: VecMetrics = .{};
+    var seen_inv: AutoHashMapUnmanaged(Id, void) = .empty;
+    for (form.blocks) |b| {
+        const info = f.blocks.items[b];
+        for (info.inst_start + 1..info.inst_end - 1) |i| {
+            const x = f.insts.get(i);
+            if (x.op == .phi) {
+                if (b == form.head and x.ty.isVector()) m.vec_phis += 1;
+                continue;
+            }
+            const is_vec_op = x.ty.isVector() or switch (x.op) {
+                .load128, .store128, .v128, .vfma, .encoded => true,
+                else => false,
+            };
+            if (is_vec_op) m.vec_insts += 1;
+            var inputs = f.operands(i);
+            while (inputs.next()) |in| {
+                const v = in.value;
+                if (v < f.insts.len and f.insts.items(.ty)[v].isVector() and !form.has(r.store.home[v])) {
+                    try seen_inv.put(s, v, {});
+                }
+            }
+        }
+    }
+    m.vec_invariants = @intCast(seen_inv.count());
+
+    // Count how many 128-bit loads or stores already share the same stepping base stream (guards against re-unrolling
+    // `loop_lanes` 4x vectorized loops while permitting 1x 128-bit and 1x 256-bit user vector loops).
+    for (form.accesses, 0..) |a, idx| {
+        if (a.width != 16 or a.how != .steps) continue;
+        var same_stream: u32 = 1;
+        for (form.accesses[idx + 1 ..]) |o| {
+            if (o.width == 16 and o.write == a.write and o.how == .steps and
+                o.place.turn.eql(a.place.turn) and a.place.less(o.place) != null)
+            {
+                same_stream += 1;
+            }
+        }
+        m.max_stream_ops = @max(m.max_stream_ops, same_stream);
+    }
+    return m;
+}
+
+/// Identifies header phis updated solely by an exact associative+commutative reduction op with no other in-loop uses.
+fn detectSplits(s: A, r: *const Reader, form: *const Form, latch: Block) ![]?AssocOp {
+    const f = r.f;
+    const head_info = f.blocks.items[form.head];
+    var head_phis: ArrayList(Id) = .empty;
+    var p = head_info.inst_start + 1;
+    while (p < head_info.inst_end and f.insts.items(.op)[p] == .phi) : (p += 1) {
+        try head_phis.append(s, p);
+    }
+    const splits = try s.alloc(?AssocOp, head_phis.items.len);
+    @memset(splits, null);
+
+    var in_loop_uses: AutoHashMapUnmanaged(Id, u32) = .empty;
+    var latch_phi_uses: AutoHashMapUnmanaged(Id, u32) = .empty;
+    for (form.blocks) |b| {
+        const info = f.blocks.items[b];
+        for (info.inst_start + 1..info.inst_end) |i| {
+            const x = f.insts.get(i);
+            if (b == form.head and x.op == .phi) {
+                for (f.phiArgsOf(i)) |arg| {
+                    if (arg.block == latch) {
+                        const gop = try latch_phi_uses.getOrPutValue(s, arg.value, 0);
+                        gop.value_ptr.* += 1;
+                    }
+                }
+                continue;
+            }
+            var inputs = f.operands(i);
+            while (inputs.next()) |in| {
+                if (in.value < f.insts.len) {
+                    const gop = try in_loop_uses.getOrPutValue(s, in.value, 0);
+                    gop.value_ptr.* += 1;
+                }
+            }
+        }
+    }
+
+    for (head_phis.items, 0..) |phi, idx| {
+        const is_counter = for (form.counters) |c| {
+            if (c.phi == phi) break true;
+        } else false;
+        if (is_counter) continue;
+        const bv = for (f.phiArgsOf(phi)) |arg| {
+            if (arg.block == latch) break arg.value;
+        } else continue;
+        if (bv == phi or bv >= f.insts.len or !form.has(r.store.home[bv])) continue;
+        const x = f.insts.get(bv);
+        const assoc = AssocOp.fromInst(x) orelse continue;
+        const phi_ty = f.insts.items(.ty)[phi];
+        const ty_ok = switch (assoc) {
+            .scalar => phi_ty == .u64,
+            .vec => phi_ty.isVector() and phi_ty.byteWidth() == 16,
+        };
+        if (!ty_ok) continue;
+        if ((x.lhs == phi) == (x.rhs == phi)) continue;
+        if ((in_loop_uses.get(phi) orelse 0) != 1) continue;
+        if ((latch_phi_uses.get(phi) orelse 0) != 0) continue;
+        if ((in_loop_uses.get(bv) orelse 0) != 0) continue;
+        if ((latch_phi_uses.get(bv) orelse 0) != 1) continue;
+        splits[idx] = assoc;
+    }
+    return splits;
+}
+
+/// Verifies loop-form semantics, register pressure, and profitability before allocating draft instructions.
 fn analyzeLoop(s: A, r: *const Reader, form: *const Form) !?Plan {
     const f = r.f;
-    if (form.refused != null or form.vectors or form.forks != 0 or form.steady != 0) return null;
+    if (form.refused != null or form.forks != 0 or form.steady != 0) return null;
     if (form.blocks.len == 0 or form.blocks.len > max_blocks or form.exits.len == 0) return null;
     // Empty counter-only loops (`while i < n { i += 1; }`) have no work to unroll.
     if (form.accesses.len == 0 and form.carried.len == 0) return null;
-    // Already-unrolled main loop: single-block self-loop exiting directly to its remainder header.
-    if (form.blocks.len == 1 and form.exits.len == 1 and isUnrollPair(r, form.head, form.exits[0].to)) return null;
+    // Already-unrolled main loop or `loop_lanes`-emitted vector loop.
+    if (form.blocks.len == 1 and form.exits.len == 1) {
+        if (isUnrollPair(r, form.head, form.exits[0].to)) return null;
+        if (form.vectors and isLanedVectorLoop(r, form.head, form.exits[0].to)) return null;
+    }
 
     var has_moving_exit = false;
     var single_exit_stride: ?u64 = null;
@@ -455,10 +787,83 @@ fn analyzeLoop(s: A, r: *const Reader, form: *const Form) !?Plan {
     const exit_only = try markExitOnly(s, r, form);
     const body_insts = countBodyInsts(f, form, exit_only);
     if (body_insts == 0 or body_insts > max_body_insts) return null;
-    return .{ .latch = latch, .exit_only = exit_only, .single_exit_stride = single_exit_stride };
+
+    const splits = try detectSplits(s, r, form, latch);
+    const n_phis: u32 = @intCast(splits.len);
+    var split_vec: u32 = 0;
+    var split_scalar: u32 = 0;
+    for (splits) |sp| {
+        if (sp) |op| switch (op) {
+            .vec => split_vec += 1,
+            .scalar => split_scalar += 1,
+        };
+    }
+
+    var uf: u32 = factor;
+    var keep_vec_splits = false;
+    var keep_scalar_splits = false;
+
+    if (!form.vectors) {
+        assert(split_vec == 0);
+        keep_scalar_splits = split_scalar > 0 and n_phis + split_scalar * (uf - 1) <= max_split_scalar_phis;
+    } else {
+        const vm = try measureVectorLoop(s, r, form);
+        if (vm.vec_insts == 0 or vm.vec_insts > max_vec_insts_2x) return null;
+        if (vm.max_stream_ops > max_vec_stream_ops) return null;
+        // Reserve 2 temporary 128-bit vector registers so unrolling never causes spills on 12-register banks.
+        if (vm.vec_phis + vm.vec_invariants + 2 > max_vec_regs_128) return null;
+
+        const can_4x_size = vm.vec_insts <= max_vec_insts_4x and body_insts <= max_vec_body_4x;
+        const can_4x_split = split_vec > 0 and
+            (vm.vec_phis - split_vec) + split_vec * 4 + vm.vec_invariants + 2 <= max_vec_regs_128 and
+            n_phis + split_vec * 3 <= max_unrolled_phis;
+        const can_2x_split = split_vec > 0 and
+            (vm.vec_phis - split_vec) + split_vec * 2 + vm.vec_invariants + 2 <= max_vec_regs_128 and
+            n_phis + split_vec <= max_unrolled_phis;
+
+        if (split_vec > 0) {
+            if (can_4x_size and can_4x_split) {
+                uf = 4;
+                keep_vec_splits = true;
+            } else if (can_2x_split) {
+                uf = 2;
+                keep_vec_splits = true;
+            } else {
+                uf = if (can_4x_size) 4 else 2;
+            }
+        } else {
+            uf = if (can_4x_size) 4 else 2;
+        }
+        const phis_so_far = n_phis + if (keep_vec_splits) split_vec * (uf - 1) else 0;
+        const scalar_phis = n_phis - vm.vec_phis;
+        keep_scalar_splits = split_scalar > 0 and
+            scalar_phis + split_scalar * (uf - 1) <= max_split_scalar_phis and
+            phis_so_far + split_scalar * (uf - 1) <= max_unrolled_phis;
+    }
+
+    var has_splits = false;
+    for (splits) |*sp| {
+        if (sp.*) |op| {
+            const keep = switch (op) {
+                .vec => keep_vec_splits,
+                .scalar => keep_scalar_splits,
+            };
+            if (keep) has_splits = true else sp.* = null;
+        }
+    }
+    assert(math.isPowerOfTwo(uf) and uf >= 2 and uf <= factor);
+    return .{
+        .latch = latch,
+        .exit_only = exit_only,
+        .single_exit_stride = single_exit_stride,
+        .uf = uf,
+        .splits = splits,
+        .has_splits = has_splits,
+    };
 }
 
 const EntrySetup = struct {
+    enter_idx: u32,
     enter_block: Block,
     unroll_head: u32,
     ctrl: ?ControlCounter,
@@ -466,8 +871,9 @@ const EntrySetup = struct {
     zero_u64: Id,
 };
 
-/// Emits the pre-loop guard computing `turns` and `aligned = turns & ~3`, branching around the 4x loop when zero.
-fn emitEntry(d: *Draft, form: *const Form, single_exit_stride: ?u64) !?EntrySetup {
+/// Emits the pre-loop guard computing `turns` and `aligned = turns & ~(uf - 1)`, branching around the unrolled loop
+/// when zero.
+fn emitEntry(d: *Draft, form: *const Form, plan: Plan) !?EntrySetup {
     const enter = d.block();
     d.now = enter;
     d.begin() catch |err| switch (err) {
@@ -475,16 +881,17 @@ fn emitEntry(d: *Draft, form: *const Form, single_exit_stride: ?u64) !?EntrySetu
         error.OutOfMemory => return error.OutOfMemory,
     };
     if (d.starts.items.len == 0 or d.starts.items.len > max_phis) return null;
+    assert(d.starts.items.len == plan.splits.len);
 
     const turns = d.limit() catch |err| switch (err) {
         error.No => return null,
         error.OutOfMemory => return error.OutOfMemory,
     };
     const known_turns = d.constant(turns);
-    if (known_turns) |n| if (n < min_const_turns) return null;
+    if (known_turns) |n| if (n < 2 * @as(u64, plan.uf)) return null;
 
-    const aligned = try d.binary(.bit_and, turns, try d.word(~@as(u64, factor - 1)));
-    const ctrl = chooseControlCounter(form, d, single_exit_stride);
+    const aligned = try d.binary(.bit_and, turns, try d.word(~@as(u64, plan.uf - 1)));
+    const ctrl = chooseControlCounter(form, d, plan.single_exit_stride);
     if (ctrl) |c| assert(c.phi_idx < d.starts.items.len);
     const end_val = if (ctrl) |c| blk: {
         const delta = try d.binary(.mul, aligned, try d.word(c.step));
@@ -502,6 +909,7 @@ fn emitEntry(d: *Draft, form: *const Form, single_exit_stride: ?u64) !?EntrySetu
         try d.enters(enter, try d.before());
     }
     return .{
+        .enter_idx = enter,
         .enter_block = d.number(enter),
         .unroll_head = unroll_head,
         .ctrl = ctrl,
@@ -516,27 +924,77 @@ fn buildDraft(s: A, r: *Reader, form: *const Form) !?*Draft {
     d.least = 64;
     assert(d.latch() == plan.latch);
 
-    const setup = try emitEntry(d, form, plan.single_exit_stride) orelse return null;
+    const setup = try emitEntry(d, form, plan) orelse return null;
     try emitUnrollLoop(s, r, form, d, plan, setup);
     return d;
 }
 
-/// Emits the 4x-unrolled scalar loop block: header phis first, four sequential body copies, and latch branch.
+/// Emits shared identity constants in `enter_idx` (placed before `enter`'s terminator by `Draft.commit`) for all split
+/// associative reduction phis.
+fn emitSplitIdentities(s: A, d: *Draft, enter_idx: u32, splits: []const ?AssocOp) ![]Id {
+    const ids = try s.alloc(Id, splits.len);
+    @memset(ids, NONE);
+    const saved = d.now;
+    defer d.now = saved;
+    d.now = enter_idx;
+
+    var scalar_zero: Id = NONE;
+    var scalar_ones: Id = NONE;
+    var vec_zero: Id = NONE;
+    var vec_ones: Id = NONE;
+    for (splits, 0..) |sp, idx| {
+        const op = sp orelse continue;
+        const ones = op.identityWord() != 0;
+        ids[idx] = switch (op) {
+            .scalar => if (ones) blk: {
+                if (scalar_ones == NONE) scalar_ones = try d.word(math.maxInt(u64));
+                break :blk scalar_ones;
+            } else blk: {
+                if (scalar_zero == NONE) scalar_zero = try d.word(0);
+                break :blk scalar_zero;
+            },
+            .vec => if (ones) blk: {
+                if (vec_ones == NONE) {
+                    const w = try d.word(math.maxInt(u64));
+                    vec_ones = try d.v128(.vsplat64, w, w);
+                }
+                break :blk vec_ones;
+            } else blk: {
+                if (vec_zero == NONE) {
+                    const w = try d.word(0);
+                    vec_zero = try d.v128(.vsplat64, w, w);
+                }
+                break :blk vec_zero;
+            },
+        };
+    }
+    return ids;
+}
+
+/// Emits the `uf`-unrolled loop block: header phis first (keeping split `(lo, hi)` vector phi pairs adjacent per
+/// turn for downstream 256-bit pairing), `uf` sequential body copies, latch branch, and optional balanced epilogue
+/// reduction tree.
 fn emitUnrollLoop(s: A, r: *const Reader, form: *const Form, d: *Draft, plan: Plan, setup: EntrySetup) !void {
     const f = r.f;
+    const uf = plan.uf;
     const unroll_block = d.number(setup.unroll_head);
+    const split_ids = if (plan.has_splits) try emitSplitIdentities(s, d, setup.enter_idx, plan.splits) else &.{};
     d.now = setup.unroll_head;
 
     const n_phis = d.starts.items.len;
     assert(n_phis >= 1);
     assert(n_phis <= max_phis);
-    const unroll_phis = try s.alloc(Id, n_phis);
+    var phi_grid: [factor][]Id = undefined;
+    for (0..uf) |t| {
+        phi_grid[t] = try s.alloc(Id, n_phis);
+        @memset(phi_grid[t], NONE);
+    }
     const back_vals = try s.alloc(Id, n_phis);
     const counter_steps = try s.alloc(?u64, n_phis);
     for (d.starts.items, 0..) |st, idx| {
         const p = try d.phi(f.insts.items(.ty)[st.phi]);
         try d.give(p, setup.enter_block, st.value);
-        unroll_phis[idx] = p;
+        phi_grid[0][idx] = p;
         back_vals[idx] = for (f.phiArgsOf(st.phi)) |arg| {
             if (arg.block == plan.latch) break arg.value;
         } else unreachable;
@@ -544,30 +1002,46 @@ fn emitUnrollLoop(s: A, r: *const Reader, form: *const Form, d: *Draft, plan: Pl
             if (c.phi == st.phi and c.step.by == null) break c.step.at;
         } else null;
     }
+    if (plan.has_splits) {
+        for (1..uf) |t| {
+            for (d.starts.items, 0..) |st, idx| {
+                if (plan.splits[idx] == null) continue;
+                const p = try d.phi(f.insts.items(.ty)[st.phi]);
+                try d.give(p, setup.enter_block, split_ids[idx]);
+                phi_grid[t][idx] = p;
+            }
+        }
+    }
     const turn_phi = if (setup.ctrl == null) blk: {
         const p = try d.phi(.u64);
         try d.give(p, setup.enter_block, setup.zero_u64);
         break :blk p;
     } else NONE;
 
-    const cur = try s.dupe(Id, unroll_phis);
+    const cur = try s.dupe(Id, phi_grid[0]);
     const next_cur = try s.alloc(Id, n_phis);
+    var split_cur: [factor][]Id = undefined;
+    for (0..uf) |t| split_cur[t] = try s.dupe(Id, phi_grid[t]);
     var turn0: AutoHashMapUnmanaged(Id, Id) = .empty;
     var map: AutoHashMapUnmanaged(Id, Id) = .empty;
 
-    for (0..factor) |turn| {
+    for (0..uf) |turn| {
         map.clearRetainingCapacity();
-        for (d.starts.items, cur) |st, val| {
+        for (d.starts.items, 0..) |st, idx| {
+            const val = if (plan.splits[idx] != null) split_cur[turn][idx] else cur[idx];
             try map.put(s, st.phi, val);
             if (turn == 0) try turn0.put(s, st.phi, val);
         }
-        try emitTurn(s, r, form, d, plan.exit_only, turn, &turn0, &map);
+        try emitTurn(s, r, form, d, plan.exit_only, turn, uf, &turn0, &map);
 
         // Advance all loop-carried values simultaneously so swaps/cycles stay exact.
         const step_mul: u64 = turn + 1;
         for (d.starts.items, 0..) |st, idx| {
-            if (counter_steps[idx]) |step| {
-                next_cur[idx] = try stepCounter(d, unroll_phis[idx], f.insts.items(.ty)[st.phi], step, step_mul);
+            if (plan.splits[idx] != null) {
+                split_cur[turn][idx] = map.get(back_vals[idx]).?;
+                next_cur[idx] = cur[idx];
+            } else if (counter_steps[idx]) |step| {
+                next_cur[idx] = try stepCounter(d, phi_grid[0][idx], f.insts.items(.ty)[st.phi], step, step_mul, uf);
             } else {
                 const bv = back_vals[idx];
                 next_cur[idx] = map.get(bv) orelse bv;
@@ -576,23 +1050,78 @@ fn emitUnrollLoop(s: A, r: *const Reader, form: *const Form, d: *Draft, plan: Pl
         @memcpy(cur, next_cur);
     }
 
-    for (unroll_phis, cur) |p, val| try d.give(p, unroll_block, val);
+    for (0..n_phis) |idx| {
+        if (plan.splits[idx] != null) {
+            for (0..uf) |t| try d.give(phi_grid[t][idx], unroll_block, split_cur[t][idx]);
+        } else {
+            try d.give(phi_grid[0][idx], unroll_block, cur[idx]);
+        }
+    }
     const more = if (setup.ctrl) |c|
         try d.binary(.cmp_ne, cur[c.phi_idx], setup.end_val)
     else blk: {
-        const turn_next = try d.binary(.add, turn_phi, try d.word(factor));
+        const turn_next = try d.binary(.add, turn_phi, try d.word(uf));
         try d.give(turn_phi, unroll_block, turn_next);
         break :blk try d.binary(.cmp_ne, turn_next, setup.end_val);
     };
-    try d.branch(more, unroll_block, form.head);
-    try d.enters(setup.unroll_head, cur);
+    if (!plan.has_splits) {
+        try d.branch(more, unroll_block, form.head);
+        try d.enters(setup.unroll_head, cur);
+        return;
+    }
+
+    const epilogue = d.block();
+    try d.branch(more, unroll_block, d.number(epilogue));
+    try emitEpilogue(s, form, d, plan, epilogue, cur, split_cur[0..uf]);
+}
+
+/// Combines split accumulators in a balanced binary tree emitted level-by-level across all split phis so paired
+/// 128-bit lanes stay adjacent for 256-bit backend pairing.
+fn emitEpilogue(
+    s: A,
+    form: *const Form,
+    d: *Draft,
+    plan: Plan,
+    epilogue: u32,
+    cur: []const Id,
+    split_cur: []const []Id,
+) !void {
+    d.now = epilogue;
+    const n_phis = cur.len;
+    const uf = plan.uf;
+    assert(uf == 2 or uf == 4);
+
+    const exit_vals = try s.dupe(Id, cur);
+    if (uf == 2) {
+        for (plan.splits, 0..) |sp, idx| {
+            const op = sp orelse continue;
+            exit_vals[idx] = try op.emitCombine(d, split_cur[0][idx], split_cur[1][idx]);
+        }
+    } else {
+        const s01 = try s.alloc(Id, n_phis);
+        const s23 = try s.alloc(Id, n_phis);
+        for (plan.splits, 0..) |sp, idx| {
+            const op = sp orelse continue;
+            s01[idx] = try op.emitCombine(d, split_cur[0][idx], split_cur[1][idx]);
+        }
+        for (plan.splits, 0..) |sp, idx| {
+            const op = sp orelse continue;
+            s23[idx] = try op.emitCombine(d, split_cur[2][idx], split_cur[3][idx]);
+        }
+        for (plan.splits, 0..) |sp, idx| {
+            const op = sp orelse continue;
+            exit_vals[idx] = try op.emitCombine(d, s01[idx], s23[idx]);
+        }
+    }
+    try d.jump(form.head);
+    try d.enters(epilogue, exit_vals);
 }
 
 /// Computes `base +% step *% mult` in `ty`, preferring `gep` for small positive pointer strides so scalar address
 /// folding absorbs offsets directly into load/store displacements.
-fn stepCounter(d: *Draft, base: Id, ty: ssa.IrType, step: u64, mult: u64) !Id {
+fn stepCounter(d: *Draft, base: Id, ty: ssa.IrType, step: u64, mult: u64, uf: u32) !Id {
     if (step == 0) return base;
-    if (ty == .ptr and step <= math.maxInt(u32) / factor) {
+    if (ty == .ptr and step <= math.maxInt(u32) / uf) {
         return d.put(.{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = try d.word(mult), .aux = @intCast(step) });
     }
     return d.binary(.add, base, try d.word(step *% mult));
@@ -605,6 +1134,7 @@ fn emitTurn(
     d: *Draft,
     exit_only: Bitset,
     turn: usize,
+    uf: u32,
     turn0: *AutoHashMapUnmanaged(Id, Id),
     map: *AutoHashMapUnmanaged(Id, Id),
 ) !void {
@@ -626,7 +1156,7 @@ fn emitTurn(
             if (x.op == .nop) continue;
 
             if (turn > 0) {
-                if (try reuseOrStep(r, form, d, id, x, turn, turn0)) |reused| {
+                if (try reuseOrStep(r, form, d, id, x, turn, uf, turn0)) |reused| {
                     try map.put(s, id, reused);
                     continue;
                 }
@@ -637,18 +1167,25 @@ fn emitTurn(
                 cloned.rhs = NONE;
                 cloned.aux = NONE;
             }
-            var inputs = cloned.directOperands();
-            while (inputs.next()) |input| {
-                if (map.get(input.value)) |mapped| input.setDirect(&cloned, mapped);
-            }
-            const new_id = try d.put(cloned);
+            const new_id = if (cloned.op.operands() == .arguments) blk: {
+                const src_args = f.callArgsOf(id);
+                const mapped = try s.alloc(Id, src_args.len);
+                for (src_args, mapped) |av, *out| out.* = map.get(av) orelse av;
+                break :blk try d.putArgs(cloned, mapped);
+            } else blk: {
+                var inputs = cloned.directOperands();
+                while (inputs.next()) |input| {
+                    if (map.get(input.value)) |mapped| input.setDirect(&cloned, mapped);
+                }
+                break :blk try d.put(cloned);
+            };
             try map.put(s, id, new_id);
             if (turn == 0) try turn0.put(s, id, new_id);
         }
     }
 }
 
-/// On turns 1..3, reuses loop-invariant constants/sums and strength-reduces affine pointer/index steps off turn 0
+/// On turns 1..uf-1, reuses loop-invariant constants/sums and strength-reduces affine pointer/index steps off turn 0
 /// (`gep(v0, turn, step)` / `add(v0, turn * step)`), enabling downstream displacement folding into `[base + disp]`.
 fn reuseOrStep(
     r: *const Reader,
@@ -657,6 +1194,7 @@ fn reuseOrStep(
     id: Id,
     x: ssa.Inst,
     turn: usize,
+    uf: u32,
     turn0: *const AutoHashMapUnmanaged(Id, Id),
 ) !?Id {
     const v0 = turn0.get(id) orelse return null;
@@ -669,10 +1207,10 @@ fn reuseOrStep(
     if (!form.regular(r, sum) or sum.turn.by != null) return null;
     const step = sum.turn.at;
     if (step == 0) return v0;
-    if (x.ty == .ptr and step <= math.maxInt(u32) / factor) {
+    if (x.ty == .ptr and step <= math.maxInt(u32) / uf) {
         return try d.put(.{ .op = .gep, .ty = .ptr, .lhs = v0, .rhs = try d.word(turn), .aux = @intCast(step) });
     }
-    if (x.ty == .u64 and step <= math.maxInt(u32) / factor) {
+    if (x.ty == .u64 and step <= math.maxInt(u32) / uf) {
         return try d.binary(.add, v0, try d.word(step *% turn));
     }
     return null;
@@ -1138,9 +1676,9 @@ test "loop unroll skips unsafe shapes, unsupported exit ops, growth cap overflow
         try testing.expect(!try run(a, &f, a));
     }
 
-    // 5. Already-vectorized loop must not unroll.
+    // 5. High vector register pressure (> 10 live invariant/phi vectors) and already-4x vector streams must not unroll.
     {
-        var b = try ssa.SsaBuilder.init(a, "vec_loop", &.{ .ptr, .u64 }, .u64);
+        var b = try ssa.SsaBuilder.init(a, "vec_high_pressure", &.{ .ptr, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
         const head = try b.createBlock();
@@ -1149,24 +1687,59 @@ test "loop unroll skips unsafe shapes, unsupported exit ops, growth cap overflow
         b.switchToBlock(entry);
         const p = try b.param(0);
         const n = try b.param(1);
-        const z = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        var invs: [10]Id = undefined;
+        for (0..10) |k| invs[k] = try b.load128(.u64x2, p, @intCast(k * 16));
         try b.declareVar(0, .u64);
         try b.declareVar(1, .u64x2);
         try b.writeVar(0, entry, try b.constU64(0));
-        try b.writeVar(1, entry, z);
+        try b.writeVar(1, entry, invs[0]);
         try b.jump(head);
         b.switchToBlock(head);
         const i = try b.readVar(0, head);
-        const acc = try b.readVar(1, head);
+        var acc = try b.readVar(1, head);
         try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
         b.switchToBlock(body);
-        const v = try b.load128(.u64x2, try b.gep(p, i, 16), 0);
-        try b.writeVar(1, body, try b.v128(.vadd_u64x2, acc, v));
+        for (invs) |iv| acc = try b.v128(.vxor128, acc, iv);
+        try b.writeVar(1, body, acc);
         try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
         try b.jump(head);
         try b.sealBlock(head);
         b.switchToBlock(exit);
-        try b.ret(try b.v128(.vsum_u64x2, acc, NONE));
+        try b.ret(try b.v128(.vword0, acc, NONE));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expect(!try run(a, &f, a));
+    }
+    {
+        var b = try ssa.SsaBuilder.init(a, "vec_already_4x", &.{ .ptr, .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const n = try b.param(2);
+        const c = try b.v128(.vsplat64, try b.constU64(7), NONE);
+        try b.declareVar(0, .u64);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const sp = try b.gep(src, i, 64);
+        const dp = try b.gep(dst, i, 64);
+        for (0..4) |k| {
+            const off: u32 = @intCast(k * 16);
+            try b.store128(dp, try b.v128(.vadd_u32x4, try b.load128(.u32x4, sp, off), c), off);
+        }
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(NONE);
         var f = try b.finish();
         defer f.deinit(a);
         try testing.expect(!try run(a, &f, a));
@@ -1688,5 +2261,681 @@ test "loop unroll is idempotent on constant-bound loops, honors growth budget, a
         defer f.deinit(a);
         try testing.expect(try run(a, &f, a));
         try ssa.validateFunc(a, &f, null);
+    }
+}
+
+fn maxVecPhisInAnyBlock(f: *const F) u32 {
+    var best: u32 = 0;
+    for (f.blocks.items) |blk| {
+        var count: u32 = 0;
+        var p = blk.inst_start + 1;
+        while (p < blk.inst_end and f.insts.items(.op)[p] == .phi) : (p += 1) {
+            if (f.insts.items(.ty)[p].isVector()) count += 1;
+        }
+        best = @max(best, count);
+    }
+    return best;
+}
+
+test "loop unroll unrolls vector maps and splits associative vector and scalar reductions with exact remainders" {
+    const a = testing.allocator;
+
+    // 1. 256-bit vector map (`vadd_f32x4` pair + `store128`) unrolls 4x and matches across trip counts 0..17.
+    {
+        var b = try ssa.SsaBuilder.init(a, "vadd_map_256", &.{ .ptr, .ptr, .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const pc = try b.param(2);
+        const n = try b.param(3);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const ap = try b.gep(pa, i, 32);
+        const bp = try b.gep(pb, i, 32);
+        const cp = try b.gep(pc, i, 32);
+        const a0 = try b.load128(.f32x4, ap, 0);
+        const a1 = try b.load128(.f32x4, ap, 16);
+        const b0 = try b.load128(.f32x4, bp, 0);
+        const b1 = try b.load128(.f32x4, bp, 16);
+        try b.store128(cp, try b.v128(.vadd_f32x4, a0, b0), 0);
+        try b.store128(cp, try b.v128(.vadd_f32x4, a1, b1), 16);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(NONE);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        // 4x unrolled (8 stores) + 1x remainder (2 stores) = 10 stores, idempotent.
+        try testing.expectEqual(@as(usize, 10), mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
+        try testing.expect(!try run(a, &f, a));
+
+        var wa: [18 * 4]u64 = undefined;
+        var wb: [18 * 4]u64 = undefined;
+        const wc: [18 * 4]u64 = @splat(0);
+        const fa = mem.bytesAsSlice(f32, mem.sliceAsBytes(&wa));
+        const fb = mem.bytesAsSlice(f32, mem.sliceAsBytes(&wb));
+        for (0..fa.len) |k| {
+            fa[k] = @as(f32, @floatFromInt(k)) * 0.25 - 5.0;
+            fb[k] = @as(f32, @floatFromInt(k % 13)) * -0.5 + 1.125;
+        }
+        const m: ssa.Module = .{};
+        for (0..18) |n_val| {
+            var i_orig = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            var i_opt = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            const sa1 = try storeWords(&i_orig, &wa);
+            const sb1 = try storeWords(&i_orig, &wb);
+            const sc1 = try storeWords(&i_orig, &wc);
+            const sa2 = try storeWords(&i_opt, &wa);
+            const sb2 = try storeWords(&i_opt, &wb);
+            const sc2 = try storeWords(&i_opt, &wc);
+            _ = try i_orig.run(&orig, &.{ .{ .slot = sa1 }, .{ .slot = sb1 }, .{ .slot = sc1 }, .{ .word = n_val } });
+            _ = try i_opt.run(&f, &.{ .{ .slot = sa2 }, .{ .slot = sb2 }, .{ .slot = sc2 }, .{ .word = n_val } });
+            try testing.expectEqualSlices(
+                u8,
+                i_orig.mem[sc1.base..][0 .. 18 * 32],
+                i_opt.mem[sc2.base..][0 .. 18 * 32],
+            );
+        }
+    }
+
+    // 2. 256-bit `.encoded` (`vpshufb`) byte transform loop unrolls 4x and remaps `call_args` cleanly.
+    {
+        const vpshufb_lo = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = false }).encode();
+        const vpshufb_hi = (ssa.Encoded.X86{ .kind = .vex256_66_0f38, .opcode = 0x00, .onto = true }).encode();
+        var b = try ssa.SsaBuilder.init(a, "pshufb_map_256", &.{ .ptr, .ptr, .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const lut = try b.param(2);
+        const n = try b.param(3);
+        const t0 = try b.load128(.u8x16, lut, 0);
+        const t1 = try b.load128(.u8x16, lut, 16);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const sp = try b.gep(src, i, 32);
+        const dp = try b.gep(dst, i, 32);
+        const x0 = try b.load128(.u8x16, sp, 0);
+        const x1 = try b.load128(.u8x16, sp, 16);
+        const y0 = try b.encoded(vpshufb_lo, .u8x16, &.{ t0, t1, x0, x1 });
+        const y1 = try b.encoded(vpshufb_hi, .u8x16, &.{ t0, t1, x0, x1 });
+        try b.store128(dp, y0, 0);
+        try b.store128(dp, y1, 16);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(NONE);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        try testing.expectEqual(@as(usize, 10), mem.countScalar(ssa.Op, f.insts.items(.op), .encoded));
+        try testing.expect(!try run(a, &f, a));
+    }
+
+    // 3. Associative vector reductions (256-bit `vadd_u32x4`, 128-bit `vxor128`/`vand128`/`vor128`) split 4x with
+    //    non-zero initial accumulators, exact epilogue reduction, and idempotency before & after rotation.
+    for ([_]struct { op: ssa.VectorOp, ty: ssa.IrType, wide: bool, init_w: u64 }{
+        .{ .op = .vadd_u32x4, .ty = .u32x4, .wide = true, .init_w = 0x1234_5678_9abc_def0 },
+        .{ .op = .vxor128, .ty = .u64x2, .wide = false, .init_w = 0xfeed_face_cafe_babe },
+        .{ .op = .vand128, .ty = .u64x2, .wide = false, .init_w = 0xf0f0_ffff_0ff0_ff0f },
+        .{ .op = .vor128, .ty = .u64x2, .wide = false, .init_w = 0x0010_0200_3000_0004 },
+    }) |cfg| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(cfg.op), &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const init0 = try b.v128(.vsplat64, try b.constU64(cfg.init_w), NONE);
+        const init1 = try b.v128(.vsplat64, try b.constU64(cfg.init_w ^ 0x55aa_1133_7799_ccdd), NONE);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, cfg.ty);
+        if (cfg.wide) try b.declareVar(2, cfg.ty);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, init0);
+        if (cfg.wide) try b.writeVar(2, entry, init1);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const a0 = try b.readVar(1, head);
+        const a1 = if (cfg.wide) try b.readVar(2, head) else NONE;
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const base = try b.gep(p, i, if (cfg.wide) 32 else 16);
+        try b.writeVar(1, body, try b.v128(cfg.op, a0, try b.load128(cfg.ty, base, 0)));
+        if (cfg.wide) try b.writeVar(2, body, try b.v128(cfg.op, a1, try b.load128(cfg.ty, base, 16)));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        const merged = if (cfg.wide) try b.v128(cfg.op, a0, a1) else a0;
+        const w0 = try b.v128(.vword0, merged, NONE);
+        const w1 = try b.v128(.vword1, merged, NONE);
+        try b.ret(try b.bitXor(w0, try b.mul(w1, try b.constU64(31))));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        // 4 independent accumulators per lane: 8 vector phis for 256-bit, 4 for 128-bit.
+        try testing.expectEqual(@as(u32, if (cfg.wide) 8 else 4), maxVecPhisInAnyBlock(&f));
+        try testing.expect(!try run(a, &f, a));
+
+        var words: [18 * 4]u64 = undefined;
+        for (0..words.len) |k| {
+            words[k] = @as(u64, k + 1) *% 0x9e37_79b9_7f4a_7c15 ^ (@as(u64, k) << 3);
+        }
+        const m: ssa.Module = .{};
+        for (0..18) |n_val| {
+            var i_orig = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            var i_opt = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            const s1 = try storeWords(&i_orig, &words);
+            const s2 = try storeWords(&i_opt, &words);
+            try testing.expectEqual(
+                try (try i_orig.run(&orig, &.{ .{ .slot = s1 }, .{ .word = n_val } })).bits(),
+                try (try i_opt.run(&f, &.{ .{ .slot = s2 }, .{ .word = n_val } })).bits(),
+            );
+        }
+    }
+
+    // 4. Constant-bound split reduction stays idempotent after scalar cleanup and loop rotation.
+    {
+        var b = try ssa.SsaBuilder.init(a, "const_split_vec", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64x2);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.v128(.vsplat64, try b.constU64(0), NONE));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, try b.constU64(11)), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(1, body, try b.v128(.vadd_u64x2, acc, try b.load128(.u64x2, try b.gep(p, i, 16), 0)));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.v128(.vsum_u64x2, acc, NONE));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+        var scratch_arena = std.heap.ArenaAllocator.init(a);
+        defer scratch_arena.deinit();
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        try testing.expect(!try run(a, &f, a));
+        _ = try @import("pass.zig").optimizePass(.release, a, &f, scratch_arena.allocator(), &.{}, false, null);
+        try testing.expect(!try run(a, &f, a));
+        _ = try @import("rotate.zig").run(a, &f, a);
+        try ssa.validateFunc(a, &f, null);
+        try testing.expect(!try run(a, &f, a));
+
+        var words: [22]u64 = undefined;
+        for (0..22) |k| words[k] = @as(u64, k + 3) *% 1000003;
+        const m: ssa.Module = .{};
+        var i_orig = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+        var i_opt = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+        const s1 = try storeWords(&i_orig, &words);
+        const s2 = try storeWords(&i_opt, &words);
+        try testing.expectEqual(
+            try (try i_orig.run(&orig, &.{.{ .slot = s1 }})).bits(),
+            try (try i_opt.run(&f, &.{.{ .slot = s2 }})).bits(),
+        );
+    }
+
+    // 5. Dual 256-bit reduction (4 vector phis) selects 2x unroll (8 vector phis) instead of spilling at 4x (16 phis).
+    {
+        var b = try ssa.SsaBuilder.init(a, "dual_sum_256", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const n = try b.param(2);
+        const z = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        for (1..5) |v| try b.declareVar(@intCast(v), .u32x4);
+        try b.writeVar(0, entry, try b.constU64(0));
+        for (1..5) |v| try b.writeVar(@intCast(v), entry, z);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const s0 = try b.readVar(1, head);
+        const s1 = try b.readVar(2, head);
+        const s2 = try b.readVar(3, head);
+        const s3 = try b.readVar(4, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const ap = try b.gep(pa, i, 32);
+        const bp = try b.gep(pb, i, 32);
+        try b.writeVar(1, body, try b.v128(.vadd_u32x4, s0, try b.load128(.u32x4, ap, 0)));
+        try b.writeVar(2, body, try b.v128(.vadd_u32x4, s1, try b.load128(.u32x4, ap, 16)));
+        try b.writeVar(3, body, try b.v128(.vadd_u32x4, s2, try b.load128(.u32x4, bp, 0)));
+        try b.writeVar(4, body, try b.v128(.vadd_u32x4, s3, try b.load128(.u32x4, bp, 16)));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        const m0 = try b.v128(.vadd_u32x4, s0, s1);
+        const m1 = try b.v128(.vadd_u32x4, s2, s3);
+        try b.ret(try b.v128(.vsum_u32x4, try b.v128(.vadd_u32x4, m0, m1), NONE));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        try testing.expectEqual(@as(u32, 8), maxVecPhisInAnyBlock(&f));
+        try testing.expect(!try run(a, &f, a));
+    }
+}
+
+test "loop unroll never reassociates float/saturating/running reductions and preserves aliasing vector stores" {
+    const a = testing.allocator;
+
+    // 1. Float 256-bit `vfma` and `vadd_f32x4` reductions must NOT split accumulators and stay bit-exact on edge
+    //    floats.
+    for ([_]bool{ false, true }) |use_fma| {
+        var b = try ssa.SsaBuilder.init(
+            a,
+            if (use_fma) "dot_vfma_256" else "dot_f32_256",
+            &.{ .ptr, .ptr, .u64 },
+            .u64,
+        );
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const n = try b.param(2);
+        const z = try b.v128(.vsplat64, try b.constU64(0), NONE);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .f32x4);
+        try b.declareVar(2, .f32x4);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, z);
+        try b.writeVar(2, entry, z);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const a0 = try b.readVar(1, head);
+        const a1 = try b.readVar(2, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const ap = try b.gep(pa, i, 32);
+        const bp = try b.gep(pb, i, 32);
+        const x0 = try b.load128(.f32x4, ap, 0);
+        const x1 = try b.load128(.f32x4, ap, 16);
+        const y0 = try b.load128(.f32x4, bp, 0);
+        const y1 = try b.load128(.f32x4, bp, 16);
+        if (use_fma) {
+            try b.writeVar(1, body, try b.vfma(.f32x4, x0, y0, a0));
+            try b.writeVar(2, body, try b.vfma(.f32x4, x1, y1, a1));
+        } else {
+            try b.writeVar(1, body, try b.v128(.vadd_f32x4, a0, try b.v128(.vmul_f32x4, x0, y0)));
+            try b.writeVar(2, body, try b.v128(.vadd_f32x4, a1, try b.v128(.vmul_f32x4, x1, y1)));
+        }
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        const w0 = try b.v128(.vword0, a0, NONE);
+        const w1 = try b.v128(.vword1, a0, NONE);
+        const w2 = try b.v128(.vword0, a1, NONE);
+        const w3 = try b.v128(.vword1, a1, NONE);
+        try b.ret(try b.bitXor(try b.bitXor(w0, w1), try b.bitXor(w2, w3)));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        // Must stay at 2 vector phis (strict sequential left-to-right IEEE-754 order, NOT split to 8!).
+        try testing.expectEqual(@as(u32, 2), maxVecPhisInAnyBlock(&f));
+        try testing.expect(!try run(a, &f, a));
+
+        var wa: [18 * 4]u64 = undefined;
+        var wb: [18 * 4]u64 = undefined;
+        const fa = mem.bytesAsSlice(f32, mem.sliceAsBytes(&wa));
+        const fb = mem.bytesAsSlice(f32, mem.sliceAsBytes(&wb));
+        for (0..fa.len) |k| {
+            fa[k] = switch (k % 8) {
+                0 => 1e7,
+                1 => -1e7,
+                2 => 1.0,
+                3 => @bitCast(@as(u32, 0x8000_0000)), // -0.0
+                4 => @bitCast(@as(u32, 1)), // subnormal
+                5 => 0.33333334,
+                6 => if (k > 100) math.inf(f32) else -0.125,
+                else => @as(f32, @floatFromInt(k + 1)) * 0.0625,
+            };
+            fb[k] = if (k % 3 == 0) 1.0 else -0.5 + @as(f32, @floatFromInt(k % 7)) * 0.25;
+        }
+        const m: ssa.Module = .{};
+        for (0..18) |n_val| {
+            var i_orig = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            var i_opt = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            const sa1 = try storeWords(&i_orig, &wa);
+            const sb1 = try storeWords(&i_orig, &wb);
+            const sa2 = try storeWords(&i_opt, &wa);
+            const sb2 = try storeWords(&i_opt, &wb);
+            try testing.expectEqual(
+                try (try i_orig.run(&orig, &.{ .{ .slot = sa1 }, .{ .slot = sb1 }, .{ .word = n_val } })).bits(),
+                try (try i_opt.run(&f, &.{ .{ .slot = sa2 }, .{ .slot = sb2 }, .{ .word = n_val } })).bits(),
+            );
+        }
+    }
+
+    // 2. Saturating vector op (`vqadd_u8x16`) and running prefix reduction (`out[i] = acc`) must NOT split.
+    for ([_]bool{ false, true }) |running_prefix| {
+        var b = try ssa.SsaBuilder.init(
+            a,
+            if (running_prefix) "running_vec" else "sat_vec",
+            &.{ .ptr, .ptr, .u64 },
+            .u64,
+        );
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const n = try b.param(2);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u8x16);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.v128(.vsplat64, try b.constU64(0x0102_0304_0506_0708), NONE));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        if (running_prefix) try b.store128(try b.gep(dst, i, 16), acc, 0);
+        const v = try b.load128(.u8x16, try b.gep(src, i, 16), 0);
+        const next_acc = try b.v128(if (running_prefix) .vadd_u8x16 else .vqadd_u8x16, acc, v);
+        try b.writeVar(1, body, next_acc);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.v128(.vword0, acc, NONE));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        // Must stay at 1 vector phi (not split into 4).
+        try testing.expectEqual(@as(u32, 1), maxVecPhisInAnyBlock(&f));
+    }
+
+    // 3. Aliasing vector load/store (`a[i + 1] = a[i] + c`) preserves strict sequential memory order across 0..17.
+    {
+        var b = try ssa.SsaBuilder.init(a, "alias_vec_store", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        const delta = try b.v128(.vsplat64, try b.constU64(0x0000_0003_0000_0005), NONE);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const cur_p = try b.gep(p, i, 16);
+        const v = try b.load128(.u32x4, cur_p, 0);
+        try b.store128(cur_p, try b.v128(.vadd_u32x4, v, delta), 16);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(NONE);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+
+        const m: ssa.Module = .{};
+        for (0..18) |n_val| {
+            var init_mem: [19 * 2]u64 = @splat(0);
+            init_mem[0] = 0x1122_3344_5566_7788;
+            init_mem[1] = 0x99aa_bbcc_ddee_ff00;
+            var i_orig = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            var i_opt = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            const s1 = try storeWords(&i_orig, &init_mem);
+            const s2 = try storeWords(&i_opt, &init_mem);
+            _ = try i_orig.run(&orig, &.{ .{ .slot = s1 }, .{ .word = n_val } });
+            _ = try i_opt.run(&f, &.{ .{ .slot = s2 }, .{ .word = n_val } });
+            try testing.expectEqualSlices(u8, i_orig.mem[s1.base..][0 .. 19 * 16], i_opt.mem[s2.base..][0 .. 19 * 16]);
+        }
+    }
+}
+
+fn maxScalarPhisInAnyBlock(f: *const F) u32 {
+    var best: u32 = 0;
+    for (f.blocks.items) |blk| {
+        var count: u32 = 0;
+        var p = blk.inst_start + 1;
+        while (p < blk.inst_end and f.insts.items(.op)[p] == .phi) : (p += 1) {
+            if (!f.insts.items(.ty)[p].isVector()) count += 1;
+        }
+        best = @max(best, count);
+    }
+    return best;
+}
+
+test "loop unroll splits scalar associative reductions, skips loop_lanes loops, and unrolls sequential loop chains" {
+    const a = testing.allocator;
+
+    // 1. Scalar associative reductions (`add`, `bit_xor`, `bit_or`, `bit_and`) with non-zero initializers split 4x.
+    for ([_]struct { op: ssa.Op, init_w: u64 }{
+        .{ .op = .add, .init_w = 0xffff_ffff_ffff_fff0 },
+        .{ .op = .bit_xor, .init_w = 0xdead_beef_cafe_babe },
+        .{ .op = .bit_or, .init_w = 0x0001_0020_0300_4000 },
+        .{ .op = .bit_and, .init_w = 0xf0f0_ffff_0ff0_ff0f },
+    }) |cfg| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(cfg.op), &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(cfg.init_w));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const v = try b.load64(try b.gep(p, i, 8), 0);
+        const next_acc = switch (cfg.op) {
+            .add => try b.add(acc, v),
+            .bit_xor => try b.bitXor(acc, v),
+            .bit_or => try b.bitOr(acc, v),
+            .bit_and => try b.bitAnd(acc, v),
+            else => unreachable,
+        };
+        try b.writeVar(1, body, next_acc);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        // 1 counter + 4 split accumulators = 5 scalar phis, idempotent.
+        try testing.expectEqual(@as(u32, 5), maxScalarPhisInAnyBlock(&f));
+        try testing.expect(!try run(a, &f, a));
+
+        var words: [18]u64 = undefined;
+        for (0..words.len) |k| words[k] = @as(u64, k + 1) *% 0x9e37_79b9_7f4a_7c15 ^ 0x5555_aaaa_3333_cccc;
+        const m: ssa.Module = .{};
+        for (0..18) |n_val| {
+            var i_orig = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            var i_opt = ssa.Interp.init(a, &m, .{ .fuel = 1 << 18 });
+            const s1 = try storeWords(&i_orig, &words);
+            const s2 = try storeWords(&i_opt, &words);
+            try testing.expectEqual(
+                try (try i_orig.run(&orig, &.{ .{ .slot = s1 }, .{ .word = n_val } })).bits(),
+                try (try i_opt.run(&f, &.{ .{ .slot = s2 }, .{ .word = n_val } })).bits(),
+            );
+        }
+    }
+
+    // 2. Loops already vectorized by `loop_lanes` (single-tier, 2x widen, and 4x copy) must NOT be re-unrolled.
+    for ([_]u8{ 1, 2, 4 }) |widen_mode| {
+        var b = try ssa.SsaBuilder.init(a, "after_lanes", &.{ .ptr, .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const n = try b.param(2);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        switch (widen_mode) {
+            1 => try b.store32(try b.gep(dst, i, 4), try b.load8(try b.gep(src, i, 1), 0), 0),
+            2 => try b.store64(try b.gep(dst, i, 8), try b.load32(try b.gep(src, i, 4), 0), 0),
+            else => try b.store64(try b.gep(dst, i, 8), try b.load64(try b.gep(src, i, 8), 0), 0),
+        }
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(NONE);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expect(try loop_lanes.run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        // Neither `large`, `small`, nor single-tier `loop_lanes` loops should be re-unrolled.
+        try testing.expect(!try run(a, &f, a));
+    }
+
+    // 3. A normal sequential loop chain (`A self-loop -> P jump -> B loop`) is NOT mistaken for an epilogue pair.
+    {
+        var b = try ssa.SsaBuilder.init(a, "seq_chain", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop_a = try b.createBlock();
+        const mid = try b.createBlock();
+        const loop_b = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const m_lim = try b.param(0);
+        const n_lim = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(1));
+        try b.branch(try b.cmp(.cmp_ult, try b.constU64(0), m_lim), loop_a, loop_b);
+        b.switchToBlock(loop_a);
+        const ia = try b.readVar(0, loop_a);
+        const acc_a = try b.readVar(1, loop_a);
+        const next_acc_a = try b.bitXor(try b.mul(acc_a, try b.constU64(131)), ia);
+        const next_ia = try b.add(ia, try b.constU64(1));
+        try b.writeVar(0, loop_a, next_ia);
+        try b.writeVar(1, loop_a, next_acc_a);
+        try b.branch(try b.cmp(.cmp_ult, next_ia, m_lim), loop_a, mid);
+        b.switchToBlock(mid);
+        try b.jump(loop_b);
+        b.switchToBlock(loop_b);
+        const ib = try b.readVar(0, loop_b);
+        const acc_b = try b.readVar(1, loop_b);
+        const next_acc_b = try b.add(try b.mul(acc_b, try b.constU64(17)), ib);
+        const next_ib = try b.add(ib, try b.constU64(1));
+        try b.writeVar(0, loop_b, next_ib);
+        try b.writeVar(1, loop_b, next_acc_b);
+        try b.branch(try b.cmp(.cmp_ult, next_ib, n_lim), loop_b, exit);
+        try b.sealBlock(loop_a);
+        try b.sealBlock(mid);
+        try b.sealBlock(loop_b);
+        try b.sealBlock(exit);
+        b.switchToBlock(exit);
+        try b.ret(next_acc_b);
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+        // `loop_a` must unroll (1 -> 5 muls of `* 131`) while 3-pred `loop_b` stays 1 mul -> 6 muls total.
+        try testing.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        try testing.expectEqual(@as(usize, 6), mem.countScalar(ssa.Op, f.insts.items(.op), .mul));
+        const m: ssa.Module = .{};
+        for ([_][2]u64{ .{ 0, 10 }, .{ 5, 12 }, .{ 9, 20 } }) |pair| {
+            try expectSameRun(a, &m, &orig, &f, &.{ .{ .word = pair[0] }, .{ .word = pair[1] } });
+        }
     }
 }

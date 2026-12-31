@@ -38,6 +38,7 @@ const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const assert = std.debug.assert;
 const math = std.math;
 const testing = std.testing;
+const mem = std.mem;
 const full = math.maxInt(u64);
 const sign = @as(u64, 1) << 63;
 
@@ -109,22 +110,26 @@ pub fn candidate(f: *const F) bool {
 
 /// The code is for a CPU with vector registers.
 pub fn run(a: A, f: *F, scratch: A) !bool {
+    return runWithFacts(a, f, &.{}, scratch);
+}
+
+pub fn runWithFacts(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A) !bool {
     if (!candidate(f)) return false;
-    const result = try arrange(a, f, scratch, runs(.temporary));
+    const result = try arrange(a, f, callees, scratch, runs(.temporary));
     // A stack address may have changed. Read the remaining loops afresh
     // before relying on any previously distinct addresses being apart.
-    if (result == .moved) _ = try arrange(a, f, scratch, false);
+    if (result == .moved) _ = try arrange(a, f, callees, scratch, false);
     return result != .same;
 }
 
 const Result = enum { same, moved, grouped };
 
-fn arrange(a: A, f: *F, scratch: A, move: bool) !Result {
+fn arrange(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A, move: bool) !Result {
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const s = arena.allocator();
     // What the values are is asked last, as it costs the most.
-    const r = try Reader.look(s, f, &.{}) orelse return .same;
+    const r = try Reader.look(s, f, callees) orelse return .same;
     const heads = try r.heads();
     var learned = false;
     var drafts: ArrayList(*Draft) = .empty;
@@ -407,6 +412,7 @@ pub const Draft = struct {
     /// The number of the first new block.
     start_block: Block,
     insts: ArrayList(struct { block: u32, x: ssa.Inst }) = .empty,
+    call_args: ArrayList(Id) = .empty,
     blocks: u32 = 0,
     /// The block that instructions go to.
     now: u32 = 0,
@@ -801,6 +807,15 @@ pub const Draft = struct {
         return d.base + @as(Id, @intCast(d.insts.items.len - 1));
     }
 
+    pub fn putArgs(d: *Draft, x: ssa.Inst, args: []const Id) Error!Id {
+        assert(x.op.operands() == .arguments);
+        var copy = x;
+        copy.lhs = @intCast(d.call_args.items.len);
+        copy.rhs = @intCast(args.len);
+        try d.call_args.appendSlice(d.a, args);
+        return d.put(copy);
+    }
+
     pub fn inst(d: *const Draft, v: Id) ssa.Inst {
         return if (v >= d.base) d.insts.items[v - d.base].x else d.f.insts.get(v);
     }
@@ -1022,7 +1037,7 @@ pub const Draft = struct {
             .cmp_eq => if (!e.stays) return try d.differs(l, r) else return keep(.exit),
             else => unreachable,
         };
-        if (!e.stays) std.mem.swap(Sum, &l, &r);
+        if (!e.stays) mem.swap(Sum, &l, &r);
         if (x.op == .cmp_lt or x.op == .cmp_le) {
             l.at +%= sign;
             r.at +%= sign;
@@ -1113,7 +1128,7 @@ pub const Draft = struct {
         if (d.down) {
             a = try d.immediate(.add, a, w.width);
             b = try d.immediate(.add, b, o.width);
-            std.mem.swap(Id, &a, &b);
+            mem.swap(Id, &a, &b);
         }
         const room_w = try d.divided(try d.binary(.sub, b, a), w.width);
         const room_o = try d.divided(try d.binary(.sub, a, b), o.width);
@@ -1181,6 +1196,32 @@ pub const Draft = struct {
             const last = level == @intFromBool(two);
             const end = if (last) small else large;
             const n = if (last) d.lanes() else d.most;
+            // When this level runs a compile-time constant 0 or 1 group (with no overflow checks),
+            // emit straight-line code so `turn` stays constant and exposes fixed-offset vector accesses.
+            if (!checks) {
+                if (d.constant(state.turn)) |start_c| {
+                    if (d.constant(end)) |end_c| {
+                        if (end_c == start_c) {
+                            if (last) {
+                                d.now = from;
+                                try ends.append(d.a, .{ .from = d.number(from), .state = state });
+                                try d.jump(NONE);
+                            }
+                            continue;
+                        }
+                        if (end_c > start_c and end_c - start_c == n) {
+                            d.now = from;
+                            state = try d.group(n, state);
+                            from = d.now;
+                            if (last) {
+                                try ends.append(d.a, .{ .from = d.number(from), .state = state });
+                                try d.jump(NONE);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             const top = d.block();
             const work = if (checks) d.block() else top;
             const after = if (last) NONE else d.block();
@@ -1237,6 +1278,8 @@ pub const Draft = struct {
             if (i.x.op == .branch) {
                 if (i.x.rhs == NONE) i.x.rhs = d.number(back);
                 if (i.x.aux == NONE) i.x.aux = d.number(back);
+            } else if (i.x.op == .jump and i.x.aux == NONE) {
+                i.x.aux = d.number(back);
             }
         }
         d.now = back;
@@ -1550,8 +1593,17 @@ pub const Draft = struct {
         }.of;
         for (d.insts.items, ids) |i, id| {
             var x = i.x;
-            var inputs = i.x.directOperands();
-            while (inputs.next()) |input| input.setDirect(&x, there(d, ids, input.value));
+            if (x.op.operands() == .arguments) {
+                const arg_start: u32 = @intCast(f.call_args.items.len);
+                for (d.call_args.items[x.lhs..][0..x.rhs]) |arg| {
+                    try f.call_args.append(a, there(d, ids, arg));
+                }
+                x.lhs = arg_start;
+            } else {
+                assert(x.op.operands() != .indirect);
+                var inputs = i.x.directOperands();
+                while (inputs.next()) |input| input.setDirect(&x, there(d, ids, input.value));
+            }
             for (x.targets()) |to| {
                 if (to) |t| {
                     if (t.* >= d.start_block) {
@@ -1758,6 +1810,16 @@ const Group = struct {
                 try g.low(x.lhs, width),
                 try g.all(width, try d.every(if (is_f32) 0x8000_0000 else sign, width)),
             ),
+            .float_resize => blk: {
+                if (is_f32 or d.f.insts.items(.ty)[x.lhs] != .f32) return keep(.operation);
+                const src = try g.low(x.lhs, 32);
+                const regs = try d.a.alloc(Id, src.len * 2);
+                for (src, 0..) |r, i| {
+                    regs[2 * i] = try d.v128(.vf32_to_f64_lo, r, r);
+                    regs[2 * i + 1] = try d.v128(.vf32_to_f64_hi, r, r);
+                }
+                break :blk regs;
+            },
             .select => blk: {
                 const m = try g.mask(x.lhs, width);
                 const yes = try g.low(x.rhs, width);
@@ -2118,3 +2180,87 @@ const Group = struct {
         return g.pairwise(.vand128, regs, try g.all(width, try d.every(0x7f, width)));
     }
 };
+
+test "loop_lanes vectorizes counted byte loop after diamond if-conversion and select folding" {
+    const t = testing;
+    const a = t.allocator;
+    const Mode = enum { mask_fold, general_select };
+    for (std.enums.values(Mode)) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "diamond_vec_loop", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const join = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        const zero = try b.constU64(0);
+        try b.writeVar(0, entry, zero);
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const idx = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, idx, len), body, exit);
+        b.switchToBlock(body);
+        const byte = try b.load8(try b.gep(ptr, idx, 1), 0);
+        try b.branch(try b.cmp(.cmp_ult, byte, try b.constU64(128)), left, right);
+        b.switchToBlock(left);
+        try b.writeVar(2, left, try b.add(acc, byte));
+        try b.jump(join);
+        b.switchToBlock(right);
+        const alt = switch (mode) {
+            .mask_fold => try b.bitAnd(byte, try b.constU64(0x7f)),
+            .general_select => try b.bitXor(byte, try b.constU64(0x55)),
+        };
+        try b.writeVar(2, right, try b.add(acc, alt));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.writeVar(0, join, try b.add(idx, try b.constU64(1)));
+        try b.writeVar(1, join, try b.readVar(2, join));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        // Also verify full module optimization (settled post-inlining path) flattens and vectorizes the loop.
+        var mod_opt: ssa.Module = .{};
+        defer mod_opt.deinit(a);
+        const mod_fn_id = try mod_opt.addFunction(a, try m.functions.items[orig_id].clone(a));
+        _ = try @import("driver.zig").optimizeModule(a, &mod_opt);
+        const mod_f = &mod_opt.functions.items[mod_fn_id];
+        try ssa.validateFunc(a, mod_f, null);
+        for ([_]*const F{ f, mod_f }) |opt_f| {
+            const ops = opt_f.insts.items(.op);
+            try t.expect(mem.findScalar(ssa.Op, ops, .load128) != null);
+            try t.expect(mem.findScalar(ssa.Op, ops, .v128) != null);
+            if (mode == .mask_fold) {
+                try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, ops, .select));
+            }
+        }
+        var data: [100]u8 = undefined;
+        for (&data, 0..) |*slot, k| slot.* = @truncate(k * 37 + 13);
+        for ([_]usize{ 0, 1, 15, 16, 33, 64, 100 }) |n| {
+            var vm = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+            const ptr_val: ssa.Interp.Value = .{ .slot = try vm.allocate(@intCast(@max(n, 1)), 16) };
+            for (data[0..n], 0..) |bv, k| try vm.store(ptr_val, @intCast(k), 1, .{ .word = bv });
+            const args = [_]ssa.Interp.Value{ ptr_val, .{ .word = n } };
+            const want = try (try vm.call(orig_id, &args)).bits();
+            try t.expectEqual(want, try (try vm.call(opt_id, &args)).bits());
+            var vm_mod = ssa.Interp.init(a, &mod_opt, .{ .fuel = 100_000 });
+            const mod_ptr: ssa.Interp.Value = .{ .slot = try vm_mod.allocate(@intCast(@max(n, 1)), 16) };
+            for (data[0..n], 0..) |bv, k| try vm_mod.store(mod_ptr, @intCast(k), 1, .{ .word = bv });
+            try t.expectEqual(want, try (try vm_mod.call(mod_fn_id, &.{ mod_ptr, .{ .word = n } })).bits());
+        }
+    }
+}

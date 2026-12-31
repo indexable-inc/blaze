@@ -649,9 +649,21 @@ const Builder = struct {
         try s.end(survivors, o);
     }
 
+    /// Those for captures are made once, where the body first looks at them.
+    pub fn passStands(s: *Builder) void {
+        const env = s.env orelse return;
+        const r = if (s.again) |*r| r else return;
+        while (r.at < r.end) : (r.at += 1) {
+            for (env.stand.values()) |own| {
+                if (own == @as(g.Local, @fromBackingInt(r.at))) break;
+            } else return;
+        }
+    }
+
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
         if (s.again) |*r| {
+            s.passStands();
             const had = if (r.at < r.end) s.locals.items[r.at] else return error.LoweringDiffers;
             if (had.ty != t or had.mutable != mut or had.name != name) return error.LoweringDiffers;
             defer r.at += 1;
@@ -1512,10 +1524,7 @@ const Builder = struct {
                 expr_origin,
             ),
             .borrow => |b| {
-                if (adjust.shared(builder, b.value)) |def| {
-                    if (b.mutability == .mut and builder.facts.statics.get(def).?.mutability != .mut) {
-                        return error.GapImmutableStaticBorrow;
-                    }
+                if (adjust.shared(builder, b)) |def| {
                     return builder.assign(
                         destination,
                         .{ .use = .{ .constant = .{ .ty = expr_type, .value = .{ .static = def } } } },

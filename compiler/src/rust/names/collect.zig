@@ -317,6 +317,9 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const outside = c.reader;
     defer c.reader = outside;
     c.reader = .{ .block = .{ .boundary = d, .around = around } };
+    for (around.stack.items) |e| {
+        if (e.key.space == .macro and e.key.context == .root) try c.mark(d, e.key.name, e.res.def);
+    }
     try w.statements(ctx, buf, list);
     try settle(&w);
     return d;
@@ -763,8 +766,15 @@ const Walk = struct {
                     }
                 }
             },
-            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait)
-                try walk.define(scope, if (kind == .assoc_type) .types else .values, bound, item_def, vis, item_place),
+            .assoc_type, .assoc_fn, .assoc_const => {
+                if (kind == .assoc_const and name == c.table.underscore) {
+                    try c.fault(item_place, .syntax, "a constant in a trait or an impl needs a name");
+                }
+                if (parent.kind == .trait) {
+                    const space: defs.Namespace = if (kind == .assoc_type) .types else .values;
+                    try walk.define(scope, space, bound, item_def, vis, item_place);
+                }
+            },
             .param_lifetime, .param_const, .param_type => {
                 if (kind == .param_lifetime and reserved(c.text(name))) {
                     try c.fault(item_place, .lifetime_name, c.text(name));

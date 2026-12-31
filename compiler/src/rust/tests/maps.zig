@@ -43,7 +43,7 @@ test "rust.mono adjacent byte maps keep their order in vectors" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var product: mono.Product = .{};
+    var product: mono.Product = .{ .cfg_flags = &.{"overflow_checks"} };
     try compile.single(a, source, null, &product);
     const view = try native.prepare(a, a, &product.module);
     var maps = false;

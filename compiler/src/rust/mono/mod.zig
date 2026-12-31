@@ -23,6 +23,7 @@ const glue = @import("glue.zig");
 const ends = @import("../code/dispatch.zig");
 const layouts = @import("../layout/mod.zig");
 const bodies = @import("../body/stored.zig");
+const written = @import("../body/written.zig");
 pub const Forms = @import("forms.zig").Forms;
 const names = @import("../names/crate.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -193,6 +194,8 @@ pub const Product = struct {
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     cfg_flags: []const S = &.{},
+    /// The limit of its package, for a file compiled on its own.
+    limit: @import("../effect.zig").PackageLimit = .{},
     /// What build scripts made for the program to link.
     archives: []const Archive = &.{},
     /// Dynamic libraries resolved by the linker step for this build.
@@ -469,11 +472,11 @@ pub const Queue = struct {
         },
         // `known` decodes what is in `called`.
         .nothing = &.{
-            "a",                    "ahead",         "arena",     "asks",    "bounds",     "c",     "called_upcasts",
-            "compare",              "const_upcasts", "digests",   "edges",   "evaluating", "forms", "known",
-            "native_loader_import", "nested",        "open",      "opened",  "origins",    "out",   "outside",
-            "pages",                "panic",         "preparing", "program", "q",          "root",  "scratch",
-            "shared",               "ts",            "tupled",    "works",
+            "a",                    "ahead",         "arena",   "asks",      "bounds",     "c",     "called_upcasts",
+            "compare",              "const_upcasts", "digests", "edges",     "evaluating", "forms", "known",
+            "native_loader_import", "nested",        "open",    "opened",    "origins",    "out",   "outside",
+            "overflow",             "pages",         "panic",   "preparing", "program",    "q",     "root",
+            "scratch",              "shared",        "ts",      "tupled",    "ub_checks",  "works",
         },
     };
     comptime {
@@ -531,6 +534,10 @@ pub const Queue = struct {
     validity: code.validity.Known = .{},
 
     panic: @import("../package/cfg.zig").Panic = .abort,
+    /// Whether the program enables inherited overflow checks (`#[rustc_inherit_overflow_checks]`).
+    overflow: bool = false,
+    /// Whether the program enables preserved UB checks (`#![rustc_preserve_ub_checks]`).
+    ub_checks: bool = false,
     /// What becomes of the unwind edges of the body being prepared. `end`: no panic may leave it, and
     /// its cleanups do not run then, as in rustc.
     edges: enum { none, kept, end } = .none,
@@ -1739,6 +1746,30 @@ pub const Queue = struct {
         }
     }
 
+    /// Whether arithmetic in `d` is checked in this queue: always in constant evaluation, or when `d` inherits
+    /// overflow checks and the program enables them.
+    fn checkedGraph(self: *const Queue, d: Def) bool {
+        return self.program != null or (self.overflow and written.inherits(self.q, d));
+    }
+
+    /// Answer for `core::intrinsics::{overflow_checks,ub_checks}` inside `owner`. Constants always enable checks so
+    /// every crate sees one compile-time value; runtime honors crate options and inherited/preserved attributes.
+    pub fn runtimeCheck(self: *const Queue, owner: Def, kind: @FieldType(cfg.Rvalue, "runtime_check")) bool {
+        if (self.program != null) return true;
+        return switch (kind) {
+            .overflow => if (owner.isMade())
+                self.overflow
+            else
+                written.overflows(self.q, owner) or (self.overflow and written.inherits(self.q, owner)),
+            .ub => if (owner.isMade())
+                self.ub_checks
+            else
+                self.q.db.crates.inReuseKey()[owner.crate].options.ub_checks or
+                    (self.ub_checks and written.preservesUb(self.q, owner)),
+            .contracts => false,
+        };
+    }
+
     /// The graph that runs for `key`, and those of the closures in it. One graph serves all arguments,
     /// and `instance.zig` answers what it asks about them. Two things need the arguments earlier: the
     /// members that an `inline for` visits, and whether a type owes something that only the body can pay.
@@ -1751,10 +1782,10 @@ pub const Queue = struct {
         defer q.current = prev;
         q.current = d.owner();
         const checked = try self.checkedBody(d);
-        const in_const = self.program != null;
+        const checked_graph = self.checkedGraph(d);
         const whole: ?*const Family = if (checked.unrolled != 0) null else whole: {
             const prior = q.faults.items.len;
-            const found = graphs.graph(q, d, in_const) catch |err|
+            const found = graphs.graph(q, d, checked_graph) catch |err|
                 return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
             break :whole switch (found.*) {
                 .family => |*f| f,
@@ -1766,7 +1797,7 @@ pub const Queue = struct {
             };
         };
         if (whole) |f| if (!q.db.obligations or !try self.varies(d, checked)) return f;
-        const slot: Narrow = .{ .key = key, .in_const = in_const };
+        const slot: Narrow = .{ .key = key, .in_const = checked_graph };
         const r = q.reads;
         if (self.narrow.get(slot)) |known| {
             self.origins.narrow.met(r, slot);
@@ -1807,7 +1838,7 @@ pub const Queue = struct {
                 }
             }
         }
-        const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
+        const checks = self.checkedGraph(d) or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const output = try self.normalized(try graphs.declared(self.ts, q, d), key.args);
         var children: ArrayList(Body) = .empty;
         const result = flows.family(
@@ -2485,20 +2516,30 @@ pub const Queue = struct {
     const Batch = struct {
         queue: *Queue,
         arenas: []heap.ArenaAllocator,
+        out: A = undefined,
         ids: []const usize = &.{},
         /// Instructions of each of `ids` so far.
         prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
-            // A stored body only needs its operands patched in the final copy.
-            if (p.queue.workOf(i).linked != null) return;
-            p.queue.out.module.functions.items[i] = p.queue.lower(
-                i,
-                p.arenas[worker.worker_id].allocator(),
-            ) catch |err| {
+            if (p.queue.workOf(i).linked) |l| {
+                p.queue.out.module.functions.items[i] = record.link(p.out, l.code.?, l.sites) catch |err| {
+                    p.queue.workOf(i).failure = err;
+                    return;
+                };
+                return;
+            }
+            const arena = &p.arenas[worker.worker_id];
+            defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            var f = p.queue.lower(i, arena.allocator()) catch |err| {
                 p.queue.workOf(i).failure = err;
                 return;
             };
+            retain(p.out, &f) catch |err| {
+                p.queue.workOf(i).failure = err;
+                return;
+            };
+            p.queue.out.module.functions.items[i] = f;
         }
 
         fn lowerOne(self: *const Batch, n: usize, worker: *work.WorkerCtx) void {
@@ -2725,17 +2766,16 @@ pub const Queue = struct {
             dest.* = values;
         }
         if (workers != null and n >= 2) {
-            const arenas = try self.a.alloc(heap.ArenaAllocator, workers.?.threadCount());
+            const thread_count = workers.?.threadCount();
+            const arenas = try self.a.alloc(heap.ArenaAllocator, thread_count);
             for (arenas) |*arena| arena.* = .init(general);
             defer for (arenas) |*arena| arena.deinit();
-            const batch: Batch = .{ .queue = self, .arenas = arenas };
+            var locked: @import("../../fast/sync.zig").LockedAllocator = .{ .child = self.a };
+            const batch: Batch = .{ .queue = self, .arenas = arenas, .out = locked.allocator() };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
-            for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
+            for (self.jobs.items, self.works.list.items) |job, mine| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (mine.failure) |err| return err;
-                if (mine.linked) |l| {
-                    func.* = try record.link(self.a, l.code.?, l.sites);
-                } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
@@ -2943,6 +2983,8 @@ pub fn fromDatabase(
         .ts = .{ .global = db.types.global, .local = local },
         .pool = .{ .allocator = a, .module = &out.module },
         .panic = try root.options.panics(),
+        .overflow = root.options.edition.isBlaze() or root.options.overflow,
+        .ub_checks = root.options.ub_checks,
         .root = root,
     };
     out.module.word = queue.ts.word();
@@ -2961,6 +3003,8 @@ pub fn fromDatabase(
             .target = out.target,
             .code = measurement == null or out.compare,
             .obligations = db.obligations,
+            .overflow = queue.overflow,
+            .ub_checks = queue.ub_checks,
         },
         db.types.global.own > 1 and try queue.type_names.clash(a, a, db.crates.inReuseKey()),
     );

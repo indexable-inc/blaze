@@ -174,6 +174,10 @@ pub const Options = struct {
     code: bool,
     /// `DB.obligations` of the layer. The library's own bodies never have them.
     obligations: bool = false,
+    /// Whether the program enables inherited overflow checks (`#[rustc_inherit_overflow_checks]`).
+    overflow: bool = false,
+    /// Whether the program enables preserved UB checks (`#![rustc_preserve_ub_checks]`).
+    ub_checks: bool = false,
 };
 
 /// The layer below programs of one process, each with a database of its own. The crates in it keep their numbers as
@@ -279,8 +283,13 @@ pub const Source = struct {
     }
 };
 
-/// Where an instance of a program's own crates comes from: a lane of this build, or a place among those of the last.
-pub const From = union(enum) { made: struct { lane: usize, ref: @import("../types/reads.zig").Ref }, held: u32 };
+/// Where an instance of a program's own crates comes from: a lane of this build, a place among those of the last,
+/// or a validated donor graph borrowed from an earlier target on the same shelf.
+pub const From = union(enum) {
+    made: struct { lane: usize, ref: @import("../types/reads.zig").Ref },
+    held: u32,
+    donor: struct { id: u32, unit: u32 },
+};
 
 /// Who keeps the instances of a program's own crates from one build to the next: `rust/kept.zig`.
 pub const Keeper = struct {
@@ -346,6 +355,8 @@ pub const Ahead = struct {
                     .target = queue.out.target,
                     .code = true,
                     .obligations = db.obligations,
+                    .overflow = queue.overflow,
+                    .ub_checks = queue.ub_checks,
                 },
             },
         };
@@ -360,8 +371,12 @@ pub const Ahead = struct {
         const queue = h.queue;
         const own = queue.ts.global.own;
         for (h.threads, 0..) |*all, i| {
-            if (all[own] == null) {
-                all[own] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
+            // Any lower layer whose shared store is disabled (e.g., due to lang items or crate identity clashes)
+            // falls back to this program's own variant and `Kept` cache instead of serializing on the main thread.
+            for (0..own + 1) |layer| {
+                if (all[layer] == null) {
+                    all[layer] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
+                }
             }
         }
         var keys: ArrayList(T) = .empty;
@@ -390,7 +405,7 @@ pub const Ahead = struct {
             const key = w.keys[i];
             const source = &w.ahead.threads[worker.worker_id][ty.layerOf(key)].?;
             const queue = w.ahead.queue;
-            const kept = if (ty.layerOf(key) == queue.ts.global.own) queue.out.kept else null;
+            const kept = if (source.variant == &w.ahead.own) queue.out.kept else null;
             // The program meets the same reason when it makes this one.
             if (kept) |k| {
                 if (k.take(k.of, worker.worker_id, key) catch return) |x| {
@@ -596,6 +611,8 @@ pub const Lane = struct {
             .ts = .{ .global = l.worker.types.global, .local = &l.local },
             .pool = .{ .allocator = a, .module = &l.out.module, .traced = true },
             .panic = v.options.panic,
+            .overflow = v.options.overflow,
+            .ub_checks = v.options.ub_checks,
         };
         if (l.worker.reads != null) {
             for ([_]*Cache{ &l.queue.solve_cache, &l.queue.proof_cache }) |c| {

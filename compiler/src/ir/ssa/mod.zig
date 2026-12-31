@@ -22,6 +22,7 @@ pub const DomInfo = dom.DomInfo;
 pub const computeDominators = dom.computeDominators;
 pub const computeRpo = dom.computeRpo;
 pub const loopDepths = dom.loopDepths;
+pub const loopForest = dom.loopForest;
 
 const validate = @import("validate.zig");
 pub const ValidateError = validate.ValidateError;
@@ -382,7 +383,8 @@ pub const Machine = struct {
     /// The compiler chose the instruction, for a vendor intrinsic.
     vendor: bool = false,
     /// What the instruction can touch beyond its arguments. Unclassified instructions can even do IO.
-    touches: enum(u8) { unknown, registers, state, storage } = .unknown,
+    /// `declared_pure`: its author says that it touches nothing else. Whoever asks looks at the code first.
+    touches: enum(u8) { unknown, registers, state, storage, declared_pure } = .unknown,
     /// The same as one operation, where there is one: then nobody needs the code. See `encoded`.
     one: ?One = null,
 
@@ -401,6 +403,8 @@ pub const Machine = struct {
         code: Encoded,
         /// The operands are integers in general registers, not vectors.
         words: bool,
+        /// Two-input VEX instruction whose operand order (`vvvv`, `rm`) is reversed from `in[0]`, `in[1]`.
+        swapped: bool = false,
         in: [Encoded.most]Part,
         count: u8,
         out: Part,

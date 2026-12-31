@@ -12,6 +12,7 @@ const optimizePassWithProfile = @import("pass.zig").optimizePassWithProfile;
 const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
 const Bitset = @import("../../fast/bitset.zig").Bitset;
+const fast_math = @import("fast_math.zig");
 
 pub const OptLevel = enum { dev, release };
 
@@ -99,6 +100,7 @@ pub fn optimize(
         func,
         scratch.allocator(),
         callees,
+        to.module,
         to.callee_counts,
         to.layout,
         trace,
@@ -120,10 +122,11 @@ pub fn optimize(
         _ = try passes.short();
         try passes.narrow(6);
         if (try passes.short()) try passes.narrow(5);
-        if (try passes.select()) try passes.narrow(5);
+        if (try passes.select(.idle_only)) try passes.narrow(5);
     }
     // All is as the earlier round left it, but for the loops.
     if (to.settled) {
+        if (to.last and try passes.select(.cheap_alu)) try passes.narrow(2);
         try passes.wide();
         return passes.stats;
     }
@@ -137,7 +140,8 @@ pub fn optimize(
         _ = try passes.divisions();
     }
     passes.begin();
-    const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
+    const moved = runs(.hoisting) and
+        try licm.runLicmWithModule(allocator, func, scratch.allocator(), callees, to.module);
     try passes.done("licm", moved);
     passes.begin();
     const told = to.last and forget(func, .everything);
@@ -152,6 +156,8 @@ pub fn optimize(
     if (to.last and try passes.unswitch()) try passes.narrow(2);
     // Late short-loop unrolling catches loops whose trip bound or body size settled after `narrow` / `unswitch`.
     if (to.last and try passes.short()) try passes.narrow(2);
+    // Flatten pure ALU diamonds after borrow removal, jump threading, and unswitching, before IVSR and vectorization.
+    if (to.last and try passes.select(.cheap_alu)) try passes.narrow(2);
     // Strength-reduce counted-loop `mul(iv, stride)` into additive PHIs before vectorization / 4x unrolling.
     if (to.last and try passes.ivsr()) try passes.narrow(2);
     // Only now do the call and all reads name the same pointer without borrow copies.
@@ -255,6 +261,7 @@ const Passes = struct {
             p.func,
             p.scratch.allocator(),
             p.callees,
+            p.module,
             p.callee_counts,
             p.layout,
             p.trace,
@@ -313,7 +320,7 @@ const Passes = struct {
             p.scratch.reset();
         }
         try p.scalar();
-        _ = try p.diamonds();
+        _ = try p.diamonds(.idle_only);
         const joined = try p.blocks();
         // Seven shift/OR pairs plus a block and terminator need at least
         // 16 ops. Smaller bodies can only benefit from stack forwarding.
@@ -427,15 +434,15 @@ const Passes = struct {
         return known or lanes;
     }
 
-    fn diamonds(p: *Passes) !bool {
+    fn diamonds(p: *Passes, mode: fast_math.DiamondMode) !bool {
         p.begin();
-        const found = runs(.diamonds) and try @import("fast_math.zig").selectDiamonds(p.allocator, p.func);
+        const found = runs(.diamonds) and try fast_math.selectDiamondsWith(p.allocator, p.func, mode);
         try p.done("fast_math", found);
         return found;
     }
 
-    fn select(p: *Passes) !bool {
-        if (!try p.diamonds()) return false;
+    fn select(p: *Passes, mode: fast_math.DiamondMode) !bool {
+        if (!try p.diamonds(mode)) return false;
         _ = try p.blocks();
         try p.scalar();
         return true;
@@ -446,7 +453,11 @@ const Passes = struct {
     fn wide(p: *Passes) !void {
         if (!p.vectors) return;
         p.begin();
-        const laned = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        const pre_joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
+        try p.done("halves", pre_joined);
+        if (pre_joined) try p.scalar();
+        p.begin();
+        const laned = try @import("loop_lanes.zig").runWithFacts(p.allocator, p.func, p.callees, p.scratch.allocator());
         try p.done("loop_lanes", laned);
         // Native targets (`p.vectors`) unroll small remaining scalar loops 4x after vectorization.
         p.begin();
@@ -458,7 +469,7 @@ const Passes = struct {
             try @import("slp.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("slp", slped);
         if (!laned and !unrolled and !slped) return;
-        if (laned) {
+        if (laned or slped) {
             // A pair made inside the loop can feed a scalar sum on the way out.
             p.begin();
             const joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
@@ -467,9 +478,19 @@ const Passes = struct {
         // The new blocks have their constants inside.
         p.begin();
         const moved = runs(.hoisting) and
-            try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
+            try licm.runLicmWithModule(p.allocator, p.func, p.scratch.allocator(), p.callees, p.module);
         try p.done("licm", moved);
         try p.scalar();
+        // Constant-trip vectorized inner loops collapse to straight-line fixed-offset vector accesses;
+        // simplify dead tails via `narrow` and promote newly-exposed local vector slots into enclosing loop phis.
+        if (laned) {
+            if (try p.blocks()) try p.scalar();
+            try p.narrow(2);
+            if (p.hasSlots() and try p.slots()) {
+                try p.scalar();
+                if (try p.blocks()) try p.scalar();
+            }
+        }
         // Unrolling exposes same-base disjoint offsets across iterations; forward redundant loads once.
         if (unrolled and try p.loads()) try p.scalar();
     }
@@ -480,7 +501,7 @@ const Passes = struct {
         const smaller = runs(.facts) and try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), true);
         try p.done("flow", smaller);
         p.begin();
-        const reduced = try @import("fast_math.zig").run(p.allocator, p.func, p.scratch.allocator());
+        const reduced = try fast_math.run(p.allocator, p.func, p.scratch.allocator());
         try p.done("fast_math", reduced != 0);
         p.stats.strength_reduced += reduced;
         return smaller or reduced != 0;
