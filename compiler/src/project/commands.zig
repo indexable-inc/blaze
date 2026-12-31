@@ -233,7 +233,8 @@ const How = struct {
     depth: checker.Depth,
     goal: @FieldType(project.Options, "goal") = .targets,
     member: ?S = null,
-    bin: ?S = null,
+    bins: []const S = &.{},
+    missing_bin: ?*?S = null,
     single_package: bool = false,
     tests: bool = false,
     stored_macros: bool = false,
@@ -247,8 +248,10 @@ const How = struct {
     rust_version: ?[3]u16 = null,
 };
 
-fn matchesTarget(bin: ?S, name: S) bool {
-    return std.mem.eql(u8, bin orelse return true, name);
+fn matchesTarget(bins: []const S, name: S) bool {
+    if (bins.len == 0) return true;
+    for (bins) |bin| if (std.mem.eql(u8, bin, name)) return true;
+    return false;
 }
 
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
@@ -263,10 +266,11 @@ const Records = struct {
     fn choose(x: *Records, a: A, p: *const project.Package, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
         var chosen: ArrayList(usize) = .empty;
+        const selected: []const S = if (x.o.bin) |*bin| bin[0..1] else &.{};
         if (x.o.tests) {
-            for (units, 0..) |u, i| if (u.harness and matchesTarget(x.o.bin, u.target.name)) try chosen.append(a, i);
+            for (units, 0..) |u, i| if (u.harness and matchesTarget(selected, u.target.name)) try chosen.append(a, i);
         } else {
-            for (p.roots) |i| if (matchesTarget(x.o.bin, units[i].target.name)) try chosen.append(a, i);
+            for (p.roots) |i| if (matchesTarget(selected, units[i].target.name)) try chosen.append(a, i);
         }
         if (chosen.items.len == 0) {
             try w.print("this package has no {s} {s}\n", .{
@@ -570,7 +574,8 @@ fn openQueries(
         .file = file,
         .goal = how.goal,
         .member = how.member,
-        .bin = how.bin,
+        .bins = how.bins,
+        .missing_bin = how.missing_bin,
         .graph = options,
         .pool = workers,
         .rust_version = how.rust_version,
@@ -1139,6 +1144,26 @@ fn featureKey(a: A, features: []const S, all_features: bool, default_features: b
     return out.written();
 }
 
+fn binKey(a: A, bins: []const S) !S {
+    if (bins.len == 0) return "";
+    const sorted = try a.dupe(S, bins);
+    std.mem.sort(S, sorted, {}, struct {
+        fn less(_: void, lhs: S, rhs: S) bool {
+            return std.mem.order(u8, lhs, rhs) == .lt;
+        }
+    }.less);
+    var out: Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    try w.writeAll("bins ");
+    var prev: ?S = null;
+    for (sorted) |name| {
+        if (prev) |p| if (std.mem.eql(u8, p, name)) continue;
+        prev = name;
+        try w.print("{d}:{s} ", .{ name.len, name });
+    }
+    return out.written();
+}
+
 fn checkIdentity(a: A, features: []const S, all_features: bool, default_features: bool) !S {
     const key = try featureKey(a, features, all_features, default_features);
     return if (key.len == 0) "" else fmt.allocPrint(a, "check {s}", .{key});
@@ -1261,7 +1286,11 @@ pub const WorldOptions = struct {
                 .@"--reached" => o.reached = true,
                 .@"--tests" => o.tests = true,
                 .@"--both" => o.both = true,
-                .@"--bin" => o.bin = if (o.bin == null) words.nonempty() orelse return null else return null,
+                .@"--bin" => {
+                    const word = words.nonempty() orelse return null;
+                    if (o.bin != null or word[0] == '-') return null;
+                    o.bin = word;
+                },
             }
         }
         if (o.facts != null and (o.graphs or o.duplicates)) return null;
@@ -1296,7 +1325,7 @@ test "project.commands what blaze world is asked" {
         &.{ "x", "--tests", "--both" },        &.{ "x", "--both", "--graphs" },
         &.{ "x", "y" },                        &.{ "x", "--features" },
         &.{ "x", "--other" },                  &.{"--graphs"},
-        &.{ "x", "--bin", "a", "--bin", "b" },
+        &.{ "x", "--bin", "a", "--bin", "b" }, &.{ "x", "--bin", "--graphs" },
     }) |args| {
         try t.expectEqual(null, try WorldOptions.parse(a, args));
     }
@@ -1470,6 +1499,7 @@ const Optimization = struct {
     project_samples: bool = false,
     opportunistic: bool = false,
     map: ?*S = null,
+    pack_shelf: ?*native.PackShelf = null,
 
     fn identity(opt: Optimization, a: A, key: S) !S {
         const data = opt.counts orelse return key;
@@ -1485,7 +1515,9 @@ const Optimization = struct {
 fn expectsValue(args: []const S, i: usize) bool {
     if (i == 0) return false;
     const prev = args[i - 1];
-    return std.mem.eql(u8, prev, "--opt") or std.mem.eql(u8, prev, "--features");
+    return std.mem.eql(u8, prev, "--opt") or
+        std.mem.eql(u8, prev, "--features") or
+        std.mem.eql(u8, prev, "--bin");
 }
 
 pub const CheckOptions = struct {
@@ -1570,7 +1602,7 @@ pub const BuildOptions = struct {
     stays: bool = false,
     single_package: bool = false,
     dir: S = ".",
-    bin: ?S = null,
+    bins: []const S = &.{},
     /// Only the code of this `#[blaze::module]` function, for a running program.
     module: ?S = null,
     output: ?S = null,
@@ -1595,12 +1627,13 @@ pub const BuildOptions = struct {
 
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?BuildOptions {
-        return parseArgs(a, args, true);
+        return parseArgs(a, args, true, true);
     }
 
-    fn parseArgs(a: A, args: []const S, allow_dir: bool) !?BuildOptions {
+    fn parseArgs(a: A, args: []const S, allow_dir: bool, allow_multi_bin: bool) !?BuildOptions {
         var o: BuildOptions = .{};
         var feature_args: FeatureArgs = .{};
+        var bin_args: ArrayList(S) = .empty;
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
@@ -1654,17 +1687,28 @@ pub const BuildOptions = struct {
                     if (o.without.count() != 0) return null;
                     o.without = passes.parse(word) orelse return null;
                 },
-                .@"--bin" => o.bin = if (o.bin == null) word else return null,
+                .@"--bin" => {
+                    if (word.len == 0 or word[0] == '-' or (!allow_multi_bin and bin_args.items.len != 0)) return null;
+                    var seen = false;
+                    for (bin_args.items) |old| {
+                        if (std.mem.eql(u8, old, word)) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) try bin_args.append(a, word);
+                },
                 .@"--module" => o.module = if (o.module == null) word else return null,
                 .@"-o" => o.output = if (o.output == null) word else return null,
             }
         }
         feature_args.apply(&o);
+        o.bins = bin_args.items;
         if (o.explain_only != null and o.explain == null) return null;
         if (o.explain != null and o.module != null) return null;
         if (o.freeze != null and (o.goal != .speed or o.module != null)) return null;
         if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
-        return if (o.bin != null and o.module != null) null else o;
+        return if (o.bins.len != 0 and o.module != null) null else o;
     }
 
     fn withoutKey(o: BuildOptions, a: A) !S {
@@ -1688,7 +1732,7 @@ pub const BuildOptions = struct {
             o.stored_macros,
             o.each,
             o.until orelse "",
-            o.bin orelse "",
+            try binKey(a, o.bins),
             if (o.module == null) "" else " module ",
             o.module orelse "",
         });
@@ -1802,7 +1846,7 @@ pub const RunOptions = struct {
         {
             return null;
         }
-        o.build = try BuildOptions.parseArgs(a, rest.items, o.member == null) orelse return null;
+        o.build = try BuildOptions.parseArgs(a, rest.items, o.member == null, false) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         o.build.limits = limits.items;
         o.build.caps_default = caps_default;
@@ -1814,12 +1858,13 @@ pub const RunOptions = struct {
         if (!fs.path.isAbsolute(home)) return error.ExpectedAbsoluteHome;
         const file_name = try fs.path.join(a, &.{ home, home_folder, "grants.bl" });
         const bytes = try Io.Dir.cwd().readFileAlloc(io, file_name, a, .limited(64 * 1024));
+        if (o.build.bins.len != 1) return error.MissingPinnedBinary;
         const selected = try grants.select(
             a,
             bytes,
             name,
             o.build.dir,
-            o.build.bin orelse return error.MissingPinnedBinary,
+            o.build.bins[0],
         );
         var permissions: Permissions = .{};
         for (selected) |grant| try permissions.add(a, grant);
@@ -2154,7 +2199,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
     var status: u8 = 0;
     if (made.plan) |plan| {
         for (try ownHarnesses(a, plan.units, asked.build.dir)) |name| {
-            if (!matchesTarget(asked.build.bin, name)) continue;
+            if (!matchesTarget(asked.build.bins, name)) continue;
             if (asked.build.rows) |result| {
                 try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
             }
@@ -2466,7 +2511,7 @@ pub const TestOptions = struct {
         o.build = try BuildOptions.parse(a, rest.items) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         if (!o.weak and o.limit != null) return null;
-        if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null)) {
+        if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bins.len != 0)) {
             return null;
         }
         return o;
@@ -2618,17 +2663,21 @@ pub fn make(
         optimization.inventory == null and
         build_options.explain == null and
         !audit_caps) .{ .built = &built } else .verdicts;
-    const target_bin = if (target.programs() and build_options.result == null and build_options.module == null)
-        build_options.bin
+    const target_bins: []const S = if (target.programs() and
+        build_options.result == null and
+        build_options.module == null)
+        build_options.bins
     else
-        null;
+        &.{};
+    var missing_bin: ?S = null;
     const loaded_package = load(a, io, lib, build_options.dir, target, workers, messages, .{
         .select = build_options.select,
         .script_inputs = build_options.script_inputs,
         .rows = build_options.rows,
         .from = from,
         .depth = .graph,
-        .bin = target_bin,
+        .bins = target_bins,
+        .missing_bin = &missing_bin,
         .single_package = build_options.single_package,
         .tests = build_options.tests,
         .stored_macros = build_options.stored_macros,
@@ -2651,8 +2700,9 @@ pub fn make(
             };
         }
         if (err == error.MissingTarget) {
+            assert(missing_bin != null);
             const loc = try sourceLocation(a, io, build_options.dir);
-            try reportMissingProgram(messages, build_options.rows, target_bin.?, loc.dir);
+            try reportMissingProgram(messages, build_options.rows, missing_bin.?, loc.dir);
             return .{ .status = 1 };
         }
         return .{ .status = try loadFailure(a, messages, build_options.rows, "built", build_options.dir, err) };
@@ -2741,7 +2791,7 @@ pub fn make(
             continue;
         }
         if (!target.programs()) {
-            if (build_options.bin == null and
+            if (build_options.bins.len == 0 and
                 ownLibrary(&unit, loaded_package.dir) and
                 std.mem.eql(u8, unit.package.dir, loaded_package.dir))
             {
@@ -2755,13 +2805,21 @@ pub fn make(
         {
             continue;
         }
-        if (!matchesTarget(build_options.bin, unit.target.name)) continue;
+        if (!matchesTarget(build_options.bins, unit.target.name)) continue;
         starts = starts or unit.target.kind == .@"test";
         try bins.append(a, unit_index);
     }
+    if (target_bins.len != 0) {
+        for (target_bins) |wanted| {
+            const found = for (bins.items) |unit_index| {
+                if (std.mem.eql(u8, loaded_package.package.plan.units[unit_index].target.name, wanted)) break true;
+            } else false;
+            assert(found);
+        }
+    }
     var entries: []const Def = if (build_options.result != null or
         build_options.tests or
-        build_options.bin != null or
+        build_options.bins.len != 0 or
         !target.programs())
         &.{}
     else
@@ -2769,8 +2827,8 @@ pub fn make(
     if (bins.items.len == 0 and entries.len == 0) {
         if (build_options.module) |name| {
             try messages.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, loaded_package.dir });
-        } else if (build_options.bin) |name| {
-            try reportMissingProgram(messages, build_options.rows, name, loaded_package.dir);
+        } else if (build_options.bins.len != 0) {
+            try reportMissingProgram(messages, build_options.rows, build_options.bins[0], loaded_package.dir);
             return .{
                 .status = 1,
                 .plan = loaded_package.package.plan,
@@ -2826,6 +2884,7 @@ pub fn make(
     if (build_options.result != null and
         (asked != 1 or
             entries.len != 0 or
+            build_options.bins.len != 0 or
             build_options.tests or
             build_options.goal == .size or
             build_options.profile != null or
@@ -2858,13 +2917,16 @@ pub fn make(
     var earlier_runs = false;
     var shelf_arena: Arena = .init(scratchBacking());
     defer shelf_arena.deinit();
+    const multi_target = bins.items.len + entries.len > 1;
     var shelf: instances.Shelf = .{
         .a = shelf_arena.allocator(),
         .io = io,
         .home = home,
         .own = loaded_package.judged,
-        .share = bins.items.len + entries.len > 1,
+        .share = multi_target,
     };
+    var pack_shelf: native.PackShelf = .{ .backing = scratchBacking(), .a = shelf_arena.allocator() };
+    defer pack_shelf.deinit();
     // Build started child binaries before test harnesses so footprint reuse sees fresh child executables.
     for (0..bins.items.len) |step| {
         const bin_index = (step + asked) % bins.items.len;
@@ -2910,6 +2972,7 @@ pub fn make(
         };
         var explanation = native.Explanation{ .filter = build_options.explain_only orelse "" };
         var settings = optimization;
+        if (multi_target) settings.pack_shelf = &pack_shelf;
         if (build_options.explain != null) settings.explanation = &explanation;
         const collect = (build_options.tests or build_options.sample_run) and
             target == .aarch64_macos and
@@ -2959,6 +3022,7 @@ pub fn make(
             if (build_options.tests and bin_index < asked and build_options.output == null) &dest else null,
             skip,
             private_crate,
+            if (loaded_package.alone) null else unit.package.dir,
         ) orelse {
             try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
@@ -3042,6 +3106,17 @@ pub fn make(
         const target_a = target_arena.allocator();
         const root = loaded_package.db.crates.unkept[d.crate];
         const name = try fmt.allocPrint(target_a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        var entry_pkg_dir: ?S = if (loaded_package.alone) null else loaded_package.dir;
+        if (!loaded_package.alone) {
+            for (loaded_package.package.plan.units, loaded_package.package.plan.built) |u, built_crate| {
+                if (built_crate) |c| {
+                    if (@backingInt(c.options.id) == d.crate) {
+                        entry_pkg_dir = u.package.dir;
+                        break;
+                    }
+                }
+            }
+        }
         var target_stopped: ArrayList(report.Where) = .empty;
         const checked_program = try checkedProgram(
             target_a,
@@ -3056,11 +3131,16 @@ pub fn make(
             &shelf,
             null,
             false,
-            .{ .goal = build_options.goal, .inventory = build_options.inventory },
+            .{
+                .goal = build_options.goal,
+                .inventory = build_options.inventory,
+                .pack_shelf = if (multi_target) &pack_shelf else null,
+            },
             d,
             null,
             null,
             null,
+            entry_pkg_dir,
         ) orelse {
             try appendStopped(a, &stopped, target_stopped.items);
             status = 2;
@@ -3369,6 +3449,7 @@ pub fn program(
         null,
         null,
         null,
+        null,
     );
 }
 
@@ -3398,6 +3479,7 @@ fn checkedProgram(
     dest: ?*TestOutput,
     skip: ?SkipCheck,
     private_crate: ?u32,
+    package_dir: ?S,
 ) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
@@ -3673,14 +3755,15 @@ fn checkedProgram(
         }
         build_explanation.spans = spans;
     }
-    // Name the pack slot by package, portable root path, and target rather than absolute output path so worktrees share
-    // opt-1 and native-1 without collapsing distinct targets or standalone files into one slot.
+    // Per-target pack names isolate sidecars and standalone files, while package targets share opt-1 and native-1
+    // rows under one portable package slot so sibling bins and tests reuse compiled library functions.
     const pack_name = try packName(
         a,
         root.options.package_name,
         root.options.printed_file,
         if (dest) |d| d.name else root.options.name,
     );
+    const shared_pack_name = try sharedPackName(a, root.options.package_name, package_dir, root.options.printed);
     if (optimization.freeze) |file| {
         try @import("../codegen/frozen.zig").write(
             io,
@@ -3696,6 +3779,12 @@ fn checkedProgram(
             },
         );
     }
+    const pack_options: native.Options = .{
+        .goal = goal,
+        .name = pack_name,
+        .shared_name = shared_pack_name,
+        .shelf = optimization.pack_shelf,
+    };
     var image = if (optimization.explanation) |build_explanation|
         try native.buildExplained(
             a,
@@ -3704,7 +3793,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = pack_name },
+            pack_options,
             build_explanation,
         )
     else
@@ -3715,7 +3804,7 @@ fn checkedProgram(
             target,
             &input,
             &hits,
-            .{ .goal = goal, .name = pack_name },
+            pack_options,
             optimization.inventory,
         ) catch |err| {
             if (err != error.UnresolvedWasmExternal) return err;
@@ -3881,15 +3970,19 @@ fn path(w: *Io.Writer, q: *session.Database.Worker, d: ids.Def) !void {
     try w.print("::{s}", .{home.text(row.name)});
 }
 
-test "rust.check build options name one directory, one program and one output" {
+test "rust.check build options name one directory, one or more programs and one output" {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const o = (try BuildOptions.parse(a, &.{ "app", "--bin", "x", "-o", "y" })).?;
     try t.expectEqualStrings("app", o.dir);
-    try t.expectEqualStrings("x", o.bin.?);
+    try t.expectEqualSlices(S, &.{"x"}, o.bins);
     try t.expectEqualStrings("y", o.output.?);
+    const multi = (try BuildOptions.parse(a, &.{ "app", "--bin", "a", "--bin", "b", "--bin", "a" })).?;
+    try t.expectEqualSlices(S, &.{ "a", "b" }, multi.bins);
+    const test_multi = (try TestOptions.parse(a, &.{ "app", "--bin", "t1", "--bin", "t2" })).?;
+    try t.expectEqualSlices(S, &.{ "t1", "t2" }, test_multi.build.bins);
     try t.expectEqual(
         .aarch64_linux,
         (try BuildOptions.parse(a, &.{ "--target", "aarch64-unknown-linux-gnu" })).?.target.?,
@@ -3897,9 +3990,17 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqualStrings("step", (try BuildOptions.parse(a, &.{ "app", "--module", "step" })).?.module.?);
     for ([_][]const S{
         &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" },                    &.{"--bin"},
+        &.{ "--bin", "" },                   &.{ "--bin", "--opt", "speed" },   &.{ "--bin", "a", "--bin" },
         &.{"--release"},                     &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" },
     }) |bad| {
         try t.expect(try BuildOptions.parse(a, bad) == null);
+    }
+    for ([_][]const S{
+        &.{"--bin"},
+        &.{ "--bin", "a", "--bin" },
+        &.{ "--bin", "--rerun", "--bin", "a" },
+    }) |bad| {
+        try t.expect(try TestOptions.parse(a, bad) == null);
     }
 }
 
@@ -4498,7 +4599,7 @@ test "rust.check run selects one workspace member, with grants and an optional b
     for ([_]S{ "-p", "--package" }) |flag| {
         const o = (try RunOptions.parse(a, &.{ "--bin", "example", flag, "app-one", "--grant", "net" })).?;
         try t.expectEqualStrings("app-one", o.member.?);
-        try t.expectEqualStrings("example", o.build.bin.?);
+        try t.expectEqualSlices(S, &.{"example"}, o.build.bins);
         try t.expectEqualStrings(".", o.build.dir);
         try t.expect(o.net);
     }
@@ -4508,7 +4609,8 @@ test "rust.check run selects one workspace member, with grants and an optional b
         &.{ "-p", "app", "--package", "other" }, &.{ "-p", "app", "." },
         &.{ "dir", "-p", "app" },                &.{ "-p", "app@1" },
         &.{ "-p", "app*" },                      &.{ "-p", "../app" },
-        &.{ "-p", "app", "--quiet" },
+        &.{ "-p", "app", "--quiet" },            &.{ "app", "--bin", "a", "--bin", "b" },
+        &.{ "app", "--bin", "a", "--bin", "a" }, &.{ "--bin", "-p", "app" },
     }) |bad| try t.expectEqual(null, try RunOptions.parse(a, bad));
 }
 
@@ -7205,6 +7307,10 @@ test "rust.check build --bin skips broken sibling binaries and reports missing t
         .sub_path = "app/src/bin/good.rs",
         .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { app::CODE }",
     });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/good2.rs",
+        .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { app::CODE }",
+    });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
 
     // Unfiltered build checks all targets and fails on `broken.rs`.
@@ -7218,54 +7324,123 @@ test "rust.check build --bin skips broken sibling binaries and reports missing t
     {
         var out: Io.Writer.Allocating = .init(a);
         errdefer debug.print("{s}", .{out.written()});
-        try t.expectEqual(0, try build(t.io, .{ .dir = root, .bin = "good" }, &out.writer));
+        try t.expectEqual(0, try build(t.io, .{ .dir = root, .bins = &.{"good"} }, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "built ") != null);
         try t.expect(std.mem.indexOf(u8, out.written(), "good") != null);
         try t.expect(std.mem.indexOf(u8, out.written(), "broken") == null);
     }
 
-    // Missing `--bin` reports status 1, the expected diagnostic, and a `missing_target` row.
+    // Multi-bin `--bin good --bin good2` builds both cleanly without checking `broken.rs`.
     {
         var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        try t.expectEqual(0, try build(t.io, .{ .dir = root, .bins = &.{ "good", "good2" } }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), "good") != null);
+        try t.expect(std.mem.indexOf(u8, out.written(), "good2") != null);
+        try t.expect(std.mem.indexOf(u8, out.written(), "broken") == null);
+    }
+
+    // Single-target output flags refuse multi-bin selections.
+    {
+        const out_path = try fs.path.join(a, &.{ root, "single_out" });
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectEqual(
+            1,
+            try build(t.io, .{ .dir = root, .bins = &.{ "good", "good2" }, .output = out_path }, &out.writer),
+        );
+        try t.expect(std.mem.indexOf(u8, out.written(), "-o names one file") != null);
+    }
+    {
+        const explain_path = try fs.path.join(a, &.{ root, "multi_explain.txt" });
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectEqual(
+            1,
+            try build(t.io, .{ .dir = root, .bins = &.{ "good", "good2" }, .explain = explain_path }, &out.writer),
+        );
+        try t.expect(std.mem.indexOf(u8, out.written(), "An explanation describes one program.") != null);
+    }
+    {
+        const map_path = try fs.path.join(a, &.{ root, "multi_map.txt" });
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectEqual(
+            1,
+            try build(
+                t.io,
+                .{ .dir = root, .bins = &.{ "good", "good2" }, .goal = .speed, .profile = .{ .map = map_path } },
+                &out.writer,
+            ),
+        );
+        try t.expect(std.mem.indexOf(u8, out.written(), "A profile describes one program.") != null);
+    }
+
+    // Missing `--bin` reports status 1, the expected diagnostic, and a `missing_target` row,
+    // including when combined with an existing `--bin`.
+    for ([_][]const S{ &.{"missing"}, &.{ "good", "missing" } }) |selected| {
+        var out: Io.Writer.Allocating = .init(a);
         var rows: Rows = .{ .a = a };
-        try t.expectEqual(1, try buildRows(t.io, .{ .dir = root, .bin = "missing" }, &out.writer, &rows));
+        try t.expectEqual(1, try buildRows(t.io, .{ .dir = root, .bins = selected }, &out.writer, &rows));
         try t.expect(std.mem.indexOf(u8, out.written(), "there is no program `missing` in ") != null);
         try t.expectEqual(1, rows.items.items.len);
         try t.expectEqualStrings("missing_target", rows.items.items[0].code);
         try t.expectEqualStrings("missing", rows.items.items[0].crate);
     }
 
-    // Settled records and cache identities separate unfiltered and per-binary builds.
+    // Settled records and cache identities separate unfiltered, single-binary, and multi-binary builds,
+    // and canonicalize repeated/reordered `--bin` lists.
     const host = Target.host.?;
     const all_id = try (BuildOptions{ .dir = root }).identity(a, host);
-    const good_id = try (BuildOptions{ .dir = root, .bin = "good" }).identity(a, host);
-    const other_id = try (BuildOptions{ .dir = root, .bin = "broken" }).identity(a, host);
+    const good_id = try (BuildOptions{ .dir = root, .bins = &.{"good"} }).identity(a, host);
+    const other_id = try (BuildOptions{ .dir = root, .bins = &.{"broken"} }).identity(a, host);
+    const pair_id = try (BuildOptions{ .dir = root, .bins = &.{ "good", "good2" } }).identity(a, host);
+    const pair_rev_id = try (BuildOptions{ .dir = root, .bins = &.{ "good2", "good", "good2" } }).identity(a, host);
     try t.expect(!std.mem.eql(u8, all_id, good_id));
     try t.expect(!std.mem.eql(u8, good_id, other_id));
+    try t.expect(!std.mem.eql(u8, good_id, pair_id));
+    try t.expect(!std.mem.eql(u8, all_id, pair_id));
+    try t.expectEqualStrings(pair_id, pair_rev_id);
     var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
     const ready_all = try project.Ready.of(a, &cache, null, .{ .dir = root, .backing = t.allocator, .goal = .targets });
     const ready_good = try project.Ready.of(
         a,
         &cache,
         null,
-        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bin = "good" },
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bins = &.{"good"} },
     );
     const ready_broken = try project.Ready.of(
         a,
         &cache,
         null,
-        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bin = "broken" },
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bins = &.{"broken"} },
+    );
+    const ready_pair = try project.Ready.of(
+        a,
+        &cache,
+        null,
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bins = &.{ "good", "good2" } },
+    );
+    const ready_pair_rev = try project.Ready.of(
+        a,
+        &cache,
+        null,
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bins = &.{ "good2", "good", "good2" } },
     );
     const settled_all = Settled.of(t.io, root, @splat(1), @splat(2), &ready_all, root, null, all_id);
     const settled_good = Settled.of(t.io, root, @splat(1), @splat(2), &ready_good, root, null, good_id);
     const settled_broken = Settled.of(t.io, root, @splat(1), @splat(2), &ready_broken, root, null, other_id);
+    const settled_pair = Settled.of(t.io, root, @splat(1), @splat(2), &ready_pair, root, null, pair_id);
+    const settled_pair_rev = Settled.of(t.io, root, @splat(1), @splat(2), &ready_pair_rev, root, null, pair_rev_id);
     try t.expect(!std.mem.eql(u8, &settled_all.key, &settled_good.key));
     try t.expect(!std.mem.eql(u8, &settled_good.key, &settled_broken.key));
+    try t.expect(!std.mem.eql(u8, &settled_good.key, &settled_pair.key));
+    try t.expect(!std.mem.eql(u8, &settled_all.key, &settled_pair.key));
+    try t.expectEqualSlices(u8, &settled_pair.key, &settled_pair_rev.key);
     try t.expect(ready_all.inputs != ready_good.inputs);
     try t.expect(ready_good.inputs != ready_broken.inputs);
+    try t.expect(ready_good.inputs != ready_pair.inputs);
+    try t.expectEqual(ready_pair.inputs, ready_pair_rev.inputs);
 }
 
-test "rust.check test --bin runs one binary test harness without checking broken siblings" {
+test "rust.check test --bin runs selected binary test harnesses without checking broken siblings" {
     if (comptime Target.host == null) return error.SkipZigTest;
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -7274,6 +7449,7 @@ test "rust.check test --bin runs one binary test harness without checking broken
     var trial: Trial = undefined;
     try trial.open(a);
     defer trial.close();
+    trial.lib.place = .{ .io = t.io, .home = trial.dir, .key = @splat(1), .owner = 1 };
     try trial.tmp.dir.createDirPath(t.io, "app/src/bin");
     try trial.tmp.dir.createDirPath(t.io, "app/tests");
     try trial.tmp.dir.writeFile(t.io, .{
@@ -7282,7 +7458,7 @@ test "rust.check test --bin runs one binary test harness without checking broken
     });
     try trial.tmp.dir.writeFile(t.io, .{
         .sub_path = "app/src/lib.rs",
-        .data = "pub fn answer() -> i32 { 42 }",
+        .data = "pub fn answer() -> i32 { 42 }\npub fn doubled(x: i32) -> i32 { x * 2 }\n",
     });
     try trial.tmp.dir.writeFile(t.io, .{
         .sub_path = "app/src/bin/broken.rs",
@@ -7290,54 +7466,102 @@ test "rust.check test --bin runs one binary test harness without checking broken
     });
     try trial.tmp.dir.writeFile(t.io, .{
         .sub_path = "app/src/bin/good.rs",
-        .data = "fn main() {}\n#[test] fn ok() { assert_eq!(app::answer(), 42); }\n",
+        .data = "fn main() {}\n#[test] fn ok() { assert_eq!(app::doubled(app::answer()), 84); }\n",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/good2.rs",
+        .data = "fn main() {}\n#[test] fn ok2() { assert_eq!(app::doubled(21), app::answer()); }\n",
     });
     try trial.tmp.dir.writeFile(t.io, .{
         .sub_path = "app/tests/custom.rs",
         .data = "fn main() {}",
     });
 
-    var out: Io.Writer.Allocating = .init(a);
-    errdefer debug.print("{s}", .{out.written()});
-    const made = try make(
-        a,
-        t.io,
-        trial.dir,
-        &trial.lib,
-        .{ .dir = trial.dir, .tests = true, .bin = "good", .target = trial.host },
-        trial.lease.pool,
-        &out.writer,
-    );
-    try t.expectEqual(0, made.status);
-    try t.expectEqual(1, made.programs.len);
-    // An unrelated custom-harness test target must not make `--bin good` return status 2.
-    try t.expectEqual(
-        0,
-        try runMade(
+    // Single `--bin good`.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        const made = try make(
             a,
             t.io,
-            made,
-            .{ .build = .{ .dir = trial.dir, .bin = "good" }, .quiet = true },
-            &.{},
+            trial.dir,
+            &trial.lib,
+            .{ .dir = trial.dir, .tests = true, .bins = &.{"good"}, .target = trial.host },
+            trial.lease.pool,
             &out.writer,
-        ),
-    );
+        );
+        try t.expectEqual(0, made.status);
+        try t.expectEqual(1, made.programs.len);
+        // An unrelated custom-harness test target must not make `--bin good` return status 2.
+        try t.expectEqual(
+            0,
+            try runMade(
+                a,
+                t.io,
+                made,
+                .{ .build = .{ .dir = trial.dir, .bins = &.{"good"} }, .quiet = true },
+                &.{},
+                &out.writer,
+            ),
+        );
+    }
 
-    var missing_out: Io.Writer.Allocating = .init(a);
-    var rows: Rows = .{ .a = a };
-    const absent = try make(
-        a,
-        t.io,
-        trial.dir,
-        &trial.lib,
-        .{ .dir = trial.dir, .tests = true, .bin = "missing", .target = trial.host, .rows = &rows },
-        trial.lease.pool,
-        &missing_out.writer,
-    );
-    try t.expectEqual(1, absent.status);
-    try t.expect(std.mem.indexOf(u8, missing_out.written(), "there is no program `missing` in ") != null);
-    try t.expectEqual(1, rows.items.items.len);
-    try t.expectEqualStrings("missing_target", rows.items.items[0].code);
+    // Multi-bin `--bin good --bin good2` checks shared library once, builds both harnesses with shared shelf,
+    // skips `broken.rs`, and runs both test harnesses cleanly.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        const made = try make(
+            a,
+            t.io,
+            trial.dir,
+            &trial.lib,
+            .{ .dir = trial.dir, .tests = true, .bins = &.{ "good", "good2" }, .target = trial.host },
+            trial.lease.pool,
+            &out.writer,
+        );
+        try t.expectEqual(0, made.status);
+        try t.expectEqual(2, made.programs.len);
+        try t.expectEqual(
+            0,
+            try runMade(
+                a,
+                t.io,
+                made,
+                .{ .build = .{ .dir = trial.dir, .bins = &.{ "good", "good2" } }, .quiet = true },
+                &.{},
+                &out.writer,
+            ),
+        );
+        // Verify the shared instances shelf was active during the multi-bin build.
+        const store_dir = try fs.path.join(a, &.{ trial.dir, ".blaze/store/instances-1" });
+        var dir = try Io.Dir.cwd().openDir(t.io, store_dir, .{ .iterate = true });
+        defer dir.close(t.io);
+        var entries_count: usize = 0;
+        var it = dir.iterate();
+        while (try it.next(t.io)) |_| entries_count += 1;
+        try t.expect(entries_count >= 1);
+    }
+
+    // Missing `--bin` fails cleanly, including when paired with an existing `--bin`.
+    for ([_][]const S{ &.{"missing"}, &.{ "good", "missing" } }) |selected| {
+        var missing_out: Io.Writer.Allocating = .init(a);
+        var rows: Rows = .{ .a = a };
+        const absent = try make(
+            a,
+            t.io,
+            trial.dir,
+            &trial.lib,
+            .{ .dir = trial.dir, .tests = true, .bins = selected, .target = trial.host, .rows = &rows },
+            trial.lease.pool,
+            &missing_out.writer,
+        );
+        try t.expectEqual(1, absent.status);
+        try t.expect(std.mem.indexOf(u8, missing_out.written(), "there is no program `missing` in ") != null);
+        try t.expectEqual(1, rows.items.items.len);
+        try t.expectEqualStrings("missing_target", rows.items.items[0].code);
+        try t.expectEqualStrings("missing", rows.items.items[0].crate);
+    }
 }
 
 test "rust.world typed facts one forty-line function and a package cold and warm" {
@@ -7779,6 +8003,18 @@ fn packName(a: A, package_name: S, printed_file: S, target_name: S) !S {
     return fmt.allocPrint(a, "{s}:{s}:{s}", .{ package_name, printed_file, target_name });
 }
 
+/// Portable package-level pack name shared by sibling targets and worktrees of the same package.
+/// Returns null for standalone files or callers without a package directory so each stays isolated.
+fn sharedPackName(a: A, package_name: S, package_dir: ?S, printed: ?names.Printed) !?S {
+    if (package_name.len == 0) return null;
+    const dir = package_dir orelse return null;
+    const rel_dir: S = if (printed) |p| blk: {
+        if (std.mem.eql(u8, dir, p.dir)) break :blk if (p.as.len != 0) p.as else ".";
+        break :blk try p.file(a, dir);
+    } else dir;
+    return try fmt.allocPrint(a, "{s}:{s}", .{ package_name, rel_dir });
+}
+
 test "rust.check packName shares across worktrees and separates standalone files and targets" {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -7792,6 +8028,97 @@ test "rust.check packName shares across worktrees and separates standalone files
     try t.expect(!std.mem.eql(u8, a_test, b_test));
     try t.expect(!std.mem.eql(u8, a_test, a_bin));
     try t.expect(!std.mem.eql(u8, solo_a, solo_b));
+
+    const wt_a: names.Printed = .{ .dir = "/work/wt-a", .as = "" };
+    const wt_b: names.Printed = .{ .dir = "/work/wt-b", .as = "" };
+    const shared_a1 = (try sharedPackName(a, "demo", "/work/wt-a/crates/a", wt_a)).?;
+    const shared_a2 = (try sharedPackName(a, "demo", "/work/wt-b/crates/a", wt_b)).?;
+    const shared_b = (try sharedPackName(a, "demo", "/work/wt-a/crates/b", wt_a)).?;
+    const shared_other = (try sharedPackName(a, "other", "/work/wt-a/crates/a", wt_a)).?;
+    const shared_root = (try sharedPackName(a, "demo", "/work/wt-a", wt_a)).?;
+    try t.expectEqualStrings("demo:crates/a", shared_a1);
+    try t.expectEqualStrings(shared_a1, shared_a2);
+    try t.expect(!std.mem.eql(u8, shared_a1, shared_b));
+    try t.expect(!std.mem.eql(u8, shared_a1, shared_other));
+    try t.expectEqualStrings("demo:.", shared_root);
+    try t.expectEqual(@as(?S, null), try sharedPackName(a, "", "/work/wt-a", wt_a));
+    try t.expectEqual(@as(?S, null), try sharedPackName(a, "demo", null, wt_a));
+}
+
+test "project.commands sibling bins share one package pack while isolating xround sidecars" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+
+    const dir = trial.tmp.dir;
+    for ([_]S{ "store", "pkg/src/bin" }) |sub| try dir.createDirPath(t.io, sub);
+    const store_home = try dir.realPathFileAlloc(t.io, "store", a);
+    const pkg_dir = try dir.realPathFileAlloc(t.io, "pkg", a);
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/Cargo.toml", .data =
+        \\[package]
+        \\name = "shared_bins"
+        \\version = "1.0.0"
+        \\edition = "2024"
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/src/lib.rs", .data =
+        \\#[inline(never)]
+        \\pub fn mix(mut x: u64) -> u64 {
+        \\    let mut i = 0u64;
+        \\    while i < 8 {
+        \\        x = x.wrapping_mul(6364136223846793005).wrapping_add(i + 1);
+        \\        x ^= x >> 17;
+        \\        i += 1;
+        \\    }
+        \\    x
+        \\}
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/src/bin/alpha.rs", .data =
+        \\fn main() {
+        \\    assert_eq!(shared_bins::mix(7), shared_bins::mix(7));
+        \\}
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "pkg/src/bin/beta.rs", .data =
+        \\fn main() {
+        \\    assert_ne!(shared_bins::mix(7), shared_bins::mix(9));
+        \\}
+    });
+
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+    const bins = [_]S{ "alpha", "beta" };
+    const opts: BuildOptions = .{ .dir = pkg_dir, .bins = &bins, .goal = .speed, .target = trial.host };
+    const made = try make(a, t.io, store_home, &trial.lib, opts, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    try t.expectEqual(@as(usize, 2), made.programs.len);
+
+    const countMatching = struct {
+        fn run(io: Io, base: S, sub: S, prefix: S, suffix: S) !usize {
+            var d = Io.Dir.openDirAbsolute(io, base, .{}) catch return 0;
+            defer d.close(io);
+            var sub_dir = d.openDir(io, sub, .{ .iterate = true }) catch return 0;
+            defer sub_dir.close(io);
+            var it = sub_dir.iterate();
+            var n: usize = 0;
+            while (try it.next(io)) |entry| {
+                if (entry.kind != .file) continue;
+                if (std.mem.startsWith(u8, entry.name, prefix) and std.mem.endsWith(u8, entry.name, suffix)) n += 1;
+            }
+            return n;
+        }
+    }.run;
+
+    // Both bins route into one shared `pkg-*.speed` base pack for both `native-1` and `opt-1`.
+    try t.expectEqual(@as(usize, 1), try countMatching(t.io, store_home, ".blaze/store/native-1", "pkg-", ".speed"));
+    try t.expectEqual(@as(usize, 1), try countMatching(t.io, store_home, ".blaze/store/opt-1", "pkg-", ".speed"));
+    // Each sibling bin keeps its own isolated `.xround` sidecar (not prefixed with `pkg-`).
+    try t.expectEqual(@as(usize, 2), try countMatching(t.io, store_home, ".blaze/store/opt-1", "", ".speed.xround"));
+    try t.expectEqual(@as(usize, 0), try countMatching(t.io, store_home, ".blaze/store/opt-1", "pkg-", ".xround"));
 }
 
 test "rust.host two worktrees share native pack slots while keeping CARGO_MANIFEST_DIR and diagnostics exact" {
@@ -8010,7 +8337,7 @@ test "project.commands multi-target test and build release target arenas and pre
         0,
         try build(
             t.io,
-            .{ .dir = dir, .bin = "helper", .explain = explain_path, .explain_only = "main", .stays = true },
+            .{ .dir = dir, .bins = &.{"helper"}, .explain = explain_path, .explain_only = "main", .stays = true },
             &explain_out.writer,
         ),
     );
@@ -8028,7 +8355,7 @@ test "project.commands multi-target test and build release target arenas and pre
         t.io,
         dir,
         testLibrary(),
-        .{ .dir = dir, .tests = true, .bin = "t1", .target = Target.host.? },
+        .{ .dir = dir, .tests = true, .bins = &.{"t1"}, .target = Target.host.? },
         driver.lease.pool,
         &m1_out.writer,
     );

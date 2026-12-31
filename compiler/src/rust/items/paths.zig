@@ -441,8 +441,7 @@ pub const Search = struct {
         // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a
         // cycle.
         const tr = &q.source(d).tree;
-        const segments = tr.list(tr.as(.path, n).segments);
-        const given = tr.as(.segment, segments[segments.len - 1]).args;
+        const given = tr.lastArgs(n);
         if (given != .none and tr.tag(given) == .angle_args) {
             for (tr.list(tr.as(.angle_args, given).args)) |child| {
                 if (tr.tag(child) != .assoc_eq) continue;
@@ -459,22 +458,16 @@ pub const Search = struct {
     /// `binder`: of the `where` clause around the bounds.
     fn bounds(s: *Search, q: anytype, d: Def, binder: tree.List, list: tree.List, subject: ty.Ty) Error!void {
         const tr = &q.source(d).tree;
+        const around = try Context.clause(q, d, binder, list);
         for (tr.list(list)) |node| {
             if (tr.tag(node) != .bound_trait) continue;
             const b = tr.as(.bound_trait, node);
             if (b.flags.maybe or b.flags.negative) continue;
-            if (b.binder.len != 0 and binder.len != 0) return q.fail(d, "E0316");
-            const names = if (b.binder.len != 0) b.binder else binder;
-            const segments = tr.list(tr.as(.path, b.path).segments);
-            const a = if (segments.len == 0) .none else tr.as(.segment, segments[segments.len - 1]).args;
+            const a = tr.lastArgs(b.path);
             const input = a != .none and tr.tag(a) == .paren_args;
-            var ctx: Context = .{
-                .binder = .of(q, d, names),
-                .regions = names.len,
-                .input = input,
-                .shut = input,
-                .named = true,
-            };
+            var ctx = try around.under(q, d, b.binder);
+            ctx.input = input;
+            ctx.shut = input;
             try s.bound(q, d, &ctx, b.path, subject);
         }
     }

@@ -4,6 +4,8 @@ const Edition = @import("../../ids.zig").Edition;
 const Code = @import("../../body/typed.zig").Code;
 const source = @import("../solve.zig");
 const debug = std.debug;
+// Fst<T, X> is T, so a receiver can name any X without changing its type.
+const first_type = "trait First{type T;} impl<T,X> First for (T,X){type T=T;} type Fst<T,X>=<(T,X) as First>::T; ";
 pub const receivers =
     "#[lang=\"legacy_receiver\"] trait Lr{} impl<T:?Sized> Lr for &T{} impl<T:?Sized> Lr for &mut T{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Sized;} impl<T:?Sized> De for &T{type Target=T;} impl<T:?Sized> De for &mut T{type Target=T;} ";
 const lang = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} ";
@@ -353,6 +355,59 @@ test "rust.items an associated type through a higher-ranked bound" {
     );
 }
 
+// Every row was run through the pinned rustc.
+test "rust.items a binder in a bound on an associated type joins the one around it" {
+    const pre = lang ++
+        "trait A<'a>{type X;} trait B<'a,'b>{type Y;} trait C<'a,'b,'c>{} trait D<T>{} trait I{type X;} trait H:for<'h> A<'h>{} trait P<'p>{} trait Q<'q>:for<'r> P<'r>{} struct S; impl<'a> A<'a> for S{type X=S;} fn f<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b>>{} fn p<T:for<'x> P<'x>>(){} fn main(){} ";
+    inline for (.{
+        .{ "fn g<T:for<'a> A<'a,X:for<'b> B<'a,'b>>>(){}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b,Y:for<'c> C<'a,'b,'c>>>{}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b>+for<'c> B<'c,'a>+'a>{}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b,Y=&'b &'a u8>>{}", null },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> D<fn(&'b u8)->&'a u8>>{}", null },
+        .{ "fn g<T:H<X:for<'b> B<'b,'b>>>(){}", null },
+        .{ "trait T:for<'a> A<'a,X:for<'b> B<'a,'b>>{type Z:for<'a> A<'a,X:for<'b> B<'a,'b>>;}", null },
+        .{ "fn g(x:impl for<'a> A<'a,X:for<'b> B<'a,'b>>){}", null },
+        .{ "fn g<T>() where for<'a> T:for<'b> B<'a,'b>{}", "E0316" },
+        .{ "fn g<T>() where for<'a> T:I<X:'a>+for<'b> P<'b>{}", "E0316" },
+    }) |row| try expectItems(.rust2021, pre ++ row[0], row[1]);
+    inline for (.{ "for<'a> A<'a,X:for<'b> B<'a,'b>>", "I<X:'static>", "I<X:?Sized>", "I<X:>" }) |object| {
+        try expectItems(
+            .rust2021,
+            pre ++ "fn g(x:&dyn " ++ object ++ "){}",
+            "E0191 a trait object gives an associated type a value: `X = T`, not a bound",
+        );
+    }
+    inline for (.{
+        .{ "fn g(){f::<S>()} impl<'a,'b> B<'a,'b> for S{type Y=u8;}", null },
+        .{ "fn g(){f::<S>()} impl<'a> B<'a,'static> for S{type Y=u8;}", .unsatisfied_bound },
+        .{ "fn g(){f::<S>()} impl<'a> B<'a,'a> for S{type Y=u8;}", .unsatisfied_bound },
+        .{
+            "fn g(){k::<K>()} struct K; impl<'a> A<'a> for K{type X=&'a u8;} impl H for K{} fn k<T:H<X:for<'b> P<'b>>>(){} impl<'a,'b> P<'b> for &'a u8{}",
+            null,
+        },
+        .{
+            "fn g(){k::<K>()} struct K; impl<'a> A<'a> for K{type X=&'a u8;} impl H for K{} fn k<T:H<X:for<'b> P<'b>>>(){} impl<'a> P<'a> for &'a u8{}",
+            .unsatisfied_bound,
+        },
+        .{ "fn g<T>() where for<'a> T:A<'a,X:for<'b> Q<'b>>{p::<<T as A<'static>>::X>()}", null },
+        .{
+            "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b,Y:for<'c> P<'c>>>{p::<<<T as A<'static>>::X as B<'static,'static>>::Y>()}",
+            null,
+        },
+        .{
+            "fn g<T>() where for<'a> T:A<'a,X:for<'b> B<'a,'b>>{p::<<<T as A<'static>>::X as B<'static,'static>>::Y>()}",
+            .unsatisfied_bound,
+        },
+    }) |row| {
+        errdefer debug.print("{s}\n", .{row[0]});
+        try t.expectEqual(
+            @as(?Code, row[1]),
+            try source.checkIn(.rust2021, row[0] ++ pre),
+        );
+    }
+}
+
 test "rust.items an output elides a lifetime that the inputs write, not one that their types hide" {
     const defs = lang ++
         "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<X>{#[lang=\"fn_once_output\"] type R;} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type O;} trait Tr<'a>{type E;fn g(x:&Self::E)->&u8;} struct W<'a>(&'a u8); trait O<'a>{} type A=&'static u8; type G<'a>=fn(&'a u8); trait M<X>{} struct Bx<T>(T); struct P<'a,T>(&'a T); trait It{type Item;} impl<T> Lr for Bx<T>{} impl<T> De for Bx<T>{type Target=T;} impl<T> Lr for P<'_,T>{} impl<T> De for P<'_,T>{type Target=T;} " ++
@@ -460,19 +515,18 @@ test "rust.items a receiver lends its lifetime where its type is written as `Sel
         "impl V<dyn for<'x> Tr<&'x V<u8>>>{fn f(self:&V<dyn for<'x> Tr<&'x V<u8>>>,x:&u8)->&u8{x}}",
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
     // A trait inside of a method reads the header of the impl around it. One inside of the header does not.
-    const first =
-        "trait First{type T;} impl<T,X> First for (T,X){type T=T;} type Fst<T,X>=<(T,X) as First>::T; struct K<const N:usize>; ";
+    const first = first_type ++ "struct K<const N:usize>; ";
     inline for (.{
         .{ "impl S{fn g(){trait T:Sized{fn f<'a>(self:Fst<Self,&'a S>,x:&u8,y:&u8)->&u8;}}}", null },
         .{ "impl K<{trait T:Sized{fn f<'a>(self:Fst<Self,&'a K<1>>,x:&u8,y:&u8)->&u8;} 1}>{}", "E0106" },
     }) |row| try expectItems(.rust2021, defs ++ first ++ row[0], row[1]);
 }
 
-test "rust.items the `impl Trait` in a receiver lend the references to `Self` that their bounds write" {
+test "rust.items an `impl Trait` in a receiver lends the references to `Self` in its bounds" {
     const defs = lang ++
         receivers ++
         "struct S; type A=S; struct R<'a>(&'a u8); struct V<X:?Sized>(*const X); trait Tr<X:?Sized>{} trait It{type Item;} " ++
-        "trait First{type T;} impl<T,X> First for (T,X){type T=T;} type Fst<T,X>=<(T,X) as First>::T; " ++
+        first_type ++
         "struct W<T,X>(T,X); impl<T,X> Lr for W<T,X>{} impl<T,X> De for W<T,X>{type Target=T;} " ++
         "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} " ++
         "#[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} ";

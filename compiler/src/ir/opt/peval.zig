@@ -271,7 +271,76 @@ fn evalArgExpr(env: *const EntryEnv, f: *const Function, id: ValueId, dom: *Doma
     }
 }
 
-fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: ValueId, vals: []const u64) !ValueId {
+pub const RodataHook = struct {
+    pub const Table = struct {
+        round: u16,
+        fn_id: u32,
+        offset: u32,
+        bytes: []const u8,
+    };
+
+    pub const Expected = struct {
+        round: u16,
+        fn_id: u32,
+        offset: u32,
+        bytes: []const u8,
+    };
+
+    mode: enum { record, replay },
+    round: u16 = 0,
+    a: Allocator,
+    recorded: std.ArrayListUnmanaged(Table) = .empty,
+    expected: []const Expected = &.{},
+    expected_pos: usize = 0,
+    is_dirty: []const bool = &.{},
+    aborted: bool = false,
+
+    fn place(self: *RodataHook, a: Allocator, module: *Module, fn_idx: usize, bytes: []const u8) !u32 {
+        switch (self.mode) {
+            .record => {
+                const off = try module.addAlignedRodata(a, bytes, 8);
+                try self.recorded.append(self.a, .{
+                    .round = self.round,
+                    .fn_id = @intCast(fn_idx),
+                    .offset = off,
+                    .bytes = try self.a.dupe(u8, bytes),
+                });
+                return off;
+            },
+            .replay => {
+                if (fn_idx < self.is_dirty.len and self.is_dirty[fn_idx]) {
+                    self.aborted = true;
+                    return error.CrossRoundAborted;
+                }
+                while (self.expected_pos < self.expected.len) {
+                    const exp = self.expected[self.expected_pos];
+                    if (exp.round < self.round or (exp.round == self.round and exp.fn_id < fn_idx)) {
+                        self.expected_pos += 1;
+                        continue;
+                    }
+                    if (exp.round == self.round and exp.fn_id == fn_idx and mem.eql(u8, exp.bytes, bytes)) {
+                        self.expected_pos += 1;
+                        return exp.offset;
+                    }
+                    break;
+                }
+                self.aborted = true;
+                return error.CrossRoundAborted;
+            },
+        }
+    }
+};
+
+fn emitTableValue(
+    a: Allocator,
+    module: *Module,
+    plan: *Plan,
+    ty: IrType,
+    k_id: ValueId,
+    vals: []const u64,
+    fn_idx: usize,
+    rodata_hook: ?*RodataHook,
+) !ValueId {
     var all_same = true;
     var all_bool = true;
     for (vals) |v| {
@@ -321,7 +390,10 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
         mem.writeInt(u64, bytes[idx * 8 ..][0..8], v, .little);
     }
     const len = vals.len * 8;
-    const off = try module.addAlignedRodata(a, bytes[0..len], 8);
+    const off = if (rodata_hook) |hook|
+        try hook.place(a, module, fn_idx, bytes[0..len])
+    else
+        try module.addAlignedRodata(a, bytes[0..len], 8);
     const base = try plan.emit(.{ .op = .str_ptr, .ty = .ptr, .lhs = off, .rhs = @intCast(len) });
     const addr = try plan.emit(.{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = k_id, .aux = 8 });
     const load_op: Op = switch (ty) {
@@ -448,7 +520,7 @@ fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize) !bool {
     return false;
 }
 
-fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: usize) !bool {
+fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: usize, rodata_hook: ?*RodataHook) !bool {
     const f = &module.functions.items[fn_idx];
     if (f.machine != null or
         f.attrs.cold or
@@ -546,13 +618,40 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
         if (!all_ok) continue;
 
         if (is_pair) {
-            const w0_id = try emitTableValue(a, module, &plan, .u64, dom.var_id, res0[0..dom.count]);
-            const w1_id = try emitTableValue(a, module, &plan, .u64, dom.var_id, res1[0..dom.count]);
+            const w0_id = try emitTableValue(
+                a,
+                module,
+                &plan,
+                .u64,
+                dom.var_id,
+                res0[0..dom.count],
+                fn_idx,
+                rodata_hook,
+            );
+            const w1_id = try emitTableValue(
+                a,
+                module,
+                &plan,
+                .u64,
+                dom.var_id,
+                res1[0..dom.count],
+                fn_idx,
+                rodata_hook,
+            );
             _ = try plan.emit(.{ .op = .store64, .ty = .void, .lhs = cargs[0], .rhs = w0_id, .aux = 0 });
             _ = try plan.emit(.{ .op = .store64, .ty = .void, .lhs = cargs[0], .rhs = w1_id, .aux = 8 });
             try plan.replace(@intCast(i), cargs[0]);
         } else {
-            const out_id = try emitTableValue(a, module, &plan, ty, dom.var_id, res0[0..dom.count]);
+            const out_id = try emitTableValue(
+                a,
+                module,
+                &plan,
+                ty,
+                dom.var_id,
+                res0[0..dom.count],
+                fn_idx,
+                rodata_hook,
+            );
             try plan.replace(@intCast(i), out_id);
         }
     }
@@ -564,7 +663,7 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
 
 /// Run bounded partial evaluation and finite-domain table synthesis over all active functions.
 pub fn runModule(a: Allocator, module: *Module, modified: ?[]bool) !u32 {
-    return runModuleWithTeam(a, module, modified, null);
+    return runModuleTracked(a, module, modified, null, null);
 }
 
 /// Parallelized module-level partial evaluation. Probes read-only across `team`, then commits
@@ -574,6 +673,16 @@ pub fn runModuleWithTeam(
     module: *Module,
     modified: ?[]bool,
     team: ?*work_pool.WorkPool,
+) !u32 {
+    return runModuleTracked(a, module, modified, team, null);
+}
+
+pub fn runModuleTracked(
+    a: Allocator,
+    module: *Module,
+    modified: ?[]bool,
+    team: ?*work_pool.WorkPool,
+    rodata_hook: ?*RodataHook,
 ) !u32 {
     const n = module.functions.items.len;
     if (n == 0) return 0;
@@ -599,7 +708,11 @@ pub fn runModuleWithTeam(
         var count: u32 = 0;
         for (active[0..active_n]) |i| {
             _ = local.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-            if (try partialEvalFunc(a, local.allocator(), module, i)) {
+            const ok = partialEvalFunc(a, local.allocator(), module, i, rodata_hook) catch |err| switch (err) {
+                error.CrossRoundAborted => return 0,
+                else => return err,
+            };
+            if (ok) {
                 if (modified) |mask| mask[i] = true;
                 count += 1;
             }
@@ -642,7 +755,11 @@ pub fn runModuleWithTeam(
     var count: u32 = 0;
     for (active[first_pos..active_n]) |i| {
         _ = local.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        if (try partialEvalFunc(a, local.allocator(), module, i)) {
+        const ok = partialEvalFunc(a, local.allocator(), module, i, rodata_hook) catch |err| switch (err) {
+            error.CrossRoundAborted => return 0,
+            else => return err,
+        };
+        if (ok) {
             if (modified) |mask| mask[i] = true;
             count += 1;
         }

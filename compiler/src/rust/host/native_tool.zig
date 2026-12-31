@@ -103,7 +103,8 @@ pub const Refused = error{
 };
 
 const unknown_clang_options = &[_]S{
-    "-V", "-version", "-qversion", "-herror_on_warning", "-print-multi-os-directory", "-print-sysroot",
+    "-V",               "-version", "-qversion", "-herror_on_warning", "-print-multi-os-directory", "-print-sysroot",
+    "-dumpfullversion",
 };
 
 fn isToldFlag(arg: S) bool {
@@ -786,6 +787,8 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         .{ mac, &.{ "-z", "relro", "a.c" }, "ld: unknown options" },
         .{ mac, &.{ "a.c", "-Wl,--as-needed" }, "ld: unknown options" },
         .{ mac, &.{ "-V", "a.c" }, "error: unknown clang option" },
+        .{ linux, &.{"-dumpfullversion"}, "error: unknown clang option" },
+        .{ linux, &.{"-dumpversion"}, null },
         .{ mac, &.{ "-I", "-V", "-E", "-" }, null },
         .{ mac, &.{ "--include", "-V", "-E", "-" }, null },
         .{ mac, &.{ "-I", "-Wl,-z,relro", "-c", "a.c" }, null },
