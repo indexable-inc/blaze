@@ -320,6 +320,8 @@ test "rust.host.bounds a run that met one is told which" {
             "this machine had no room for more processes or memory; a run like this starts once 2048 MiB are ready, " ++
                 "1024 of them for other programs",
         },
+        .{ Limits.program.alone(), .processes, "the limit of 16 processes" },
+        .{ script, .processes, "the limit of 64 processes" },
         .{ tool, .processes, "the limit of 256 processes" },
         .{ tool, .processor, "the limit of 600 s of the processor" },
         .{ tool, .file_size, "the limit of 1024 MiB for one file" },

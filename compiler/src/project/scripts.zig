@@ -217,9 +217,10 @@ pub const Command = struct {
         return !try files.hasFile(store.io, try store.tool(a, "worker"));
     }
 
-    /// Whether `store` gives way to one with the `wanted` tools. While their Zig is missing it does not, unless it is
-    /// broken: what a whole one holds can be read without, so only a script that has to run fetches Zig.
-    fn stale(a: A, store: host.images.Store, wanted: ?host.images.Parts) !bool {
+    /// A platform without a Zig pin can replay outputs but cannot replace the tools. With a pin, only a broken
+    /// store or a script that must run needs to fetch Zig.
+    fn stale(a: A, store: host.images.Store, wanted: ?host.images.Parts, has_pin: bool) !bool {
+        if (!has_pin) return false;
         const parts = wanted orelse return false;
         if (try brokenStore(a, store)) return true;
         return try reachable(store.io, parts.zig) and !try parts.same(a, store);
@@ -227,8 +228,8 @@ pub const Command = struct {
 
     /// An ordinary store (`roots == 0`) that is `stale` needs reinstallation; a populated corpus (`roots != 0`) keeps
     /// its `ready` file intact for readers and upgrades tools on demand in `outputs`.
-    fn staleOrdinary(a: A, store: host.images.Store, wanted: ?host.images.Parts) !bool {
-        return store.roots == 0 and try stale(a, store, wanted);
+    fn staleOrdinary(a: A, store: host.images.Store, wanted: ?host.images.Parts, has_pin: bool) !bool {
+        return store.roots == 0 and try stale(a, store, wanted, has_pin);
     }
 
     /// Keep the `ready` file intact for readers. Swap the in-memory store only after its replacement opens.
@@ -270,7 +271,7 @@ pub const Command = struct {
         const wanted = try beside(a, io, home) orelse
             if (opened) |replayed| try usable(a, io, home, replayed.store) else null;
         if (opened) |*replayed| {
-            if (try staleOrdinary(a, replayed.store, wanted)) {
+            if (try staleOrdinary(a, replayed.store, wanted, inputs.zig != null)) {
                 replayed.close();
                 opened = null;
             } else if (wanted) |parts| {
@@ -306,7 +307,7 @@ pub const Command = struct {
             var store = madeBy(found, native);
             store.known = known;
             if (store.macro_files == null) try store.bring(a, try self.published.store.macroFiles());
-            if (!try stale(a, store, wanted)) self.own = try .open(a, store);
+            if (!try stale(a, store, wanted, inputs.zig != null)) self.own = try .open(a, store);
         }
         try known.keep();
         return self;
@@ -1031,9 +1032,9 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     try t.expect(!try wanted.same(a, brought));
     var ordinary = brought;
     ordinary.roots = 0;
-    try t.expect(try Command.staleOrdinary(a, ordinary, wanted));
+    try t.expect(try Command.staleOrdinary(a, ordinary, wanted, true));
     ordinary = try making.installParts(home, wanted, null);
-    try t.expect(!try Command.staleOrdinary(a, ordinary, try usable(a, t.io, base, ordinary)));
+    try t.expect(!try Command.staleOrdinary(a, ordinary, try usable(a, t.io, base, ordinary), true));
 
     // With all tools beside this program, and with only the two files.
     for ([_]host.images.Parts{ newer, wanted }) |parts| {
@@ -1057,7 +1058,7 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fetched.zig);
     // Until it is there, the outputs are read as they are.
     try t.expect(!try fetched.same(a, brought));
-    try t.expect(!try Command.stale(a, brought, fetched));
+    try t.expect(!try Command.stale(a, brought, fetched, true));
 }
 
 test "rust.check stale host tools upgrade ordinary stores, preserve populated corpora, and detect broken stores" {
@@ -1085,15 +1086,16 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try making.commit(ordinary);
     const opened_ordinary = (try host.images.Store.open(a, t.io, ordinary.home)).?;
     try t.expect(!try Command.brokenStore(a, opened_ordinary));
-    try t.expect(!try Command.staleOrdinary(a, opened_ordinary, old_parts));
-    try t.expect(!try Command.staleOrdinary(a, opened_ordinary, null));
-    try t.expect(try Command.staleOrdinary(a, opened_ordinary, new_parts));
+    try t.expect(!try Command.staleOrdinary(a, opened_ordinary, old_parts, true));
+    try t.expect(!try Command.staleOrdinary(a, opened_ordinary, null, true));
+    try t.expect(!try Command.staleOrdinary(a, opened_ordinary, new_parts, false));
+    try t.expect(try Command.staleOrdinary(a, opened_ordinary, new_parts, true));
     var upgraded_ordinary = try making.installParts(ordinary.home, new_parts, null);
     upgraded_ordinary.count = 4;
     try making.commit(upgraded_ordinary);
     const reopened_ordinary = (try host.images.Store.open(a, t.io, ordinary.home)).?;
     try t.expectEqualStrings(upgraded_ordinary.tools, reopened_ordinary.tools);
-    try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
+    try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts, true));
 
     // 2. Committed populated corpus (`roots == 300`): stays intact under `staleOrdinary` and concurrent `commit`.
     var corpus = try making.installParts(try at(a, base, "corpus"), old_parts, null);
@@ -1101,7 +1103,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     corpus.roots = 300;
     try corpus.commit(a);
     const opened_corpus = (try host.images.Store.open(a, t.io, corpus.home)).?;
-    try t.expect(!try Command.staleOrdinary(a, opened_corpus, new_parts));
+    try t.expect(!try Command.staleOrdinary(a, opened_corpus, new_parts, true));
     const ready_before = try opened_corpus.readyText(a);
     // Installing upgraded tools puts them beside the old ones, and `Making.commit` refuses to overwrite `roots != 0`
     // whether the incoming store carries `roots == 0` or a racing populated handle with a smaller `count`.
@@ -1119,17 +1121,18 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);
     try making.commit(own_store);
     const opened_own = (try host.images.Store.open(a, t.io, own_store.home)).?;
-    try t.expect(!try Command.stale(a, opened_own, old_parts));
-    try t.expect(try Command.stale(a, opened_own, new_parts));
+    try t.expect(!try Command.stale(a, opened_own, old_parts, true));
+    try t.expect(!try Command.stale(a, opened_own, new_parts, false));
+    try t.expect(try Command.stale(a, opened_own, new_parts, true));
 
     // 4. Broken store (missing installed worker binary): detected before replay fails.
     // It gives way also while Zig is missing, unlike a whole one.
     var without_zig = new_parts;
     without_zig.zig = try at(a, base, "no-zig");
-    try t.expect(!try Command.stale(a, opened_own, without_zig));
+    try t.expect(!try Command.stale(a, opened_own, without_zig, true));
     try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
     try t.expect(try Command.brokenStore(a, opened_own));
-    try t.expect(try Command.stale(a, opened_own, without_zig));
+    try t.expect(try Command.stale(a, opened_own, without_zig, true));
     try t.expect(!try Command.brokenStore(a, try making.installParts(own_store.home, old_parts, null)));
 
     // 5. Offline replay vs live execution through `Command.outputs` when the local Zig directory is absent:
@@ -1238,7 +1241,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try making.commit(live);
     const after_move = (try host.images.Store.open(a, t.io, populated.home)).?;
     try t.expectEqualStrings(try populated.readyText(a), try after_move.readyText(a));
-    try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
+    try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts, true));
     var command: Command = .{
         .published = .{ .store = after_move, .cache = try after_move.cached(a, true) },
         .wanted = new_parts,

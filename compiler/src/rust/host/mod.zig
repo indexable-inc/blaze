@@ -642,11 +642,8 @@ test "rust.host a worker accepts every advertised option before trying to start 
     const wire = @import("bounds.zig");
     const bounds: wire.Bounds = .{ .limits = .tool, .awaited_bytes = 0, .spare_bytes = 0 };
     const src = try fs.path.join(a, &.{ root, "src" });
-    const prefix = [_]S{
-        worker,                                   try bounds.text(a),
-        try fs.path.join(a, &.{ root, "image" }), src,
-        try fs.path.join(a, &.{ root, "out" }),
-    };
+    const image_path = try fs.path.join(a, &.{ root, "image" });
+    const prefix = [_]S{ worker, try bounds.text(a), image_path, src, try fs.path.join(a, &.{ root, "out" }) };
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for ([_][]const S{
         &.{ "+exec", "+library", try fs.path.join(a, &.{ root, "library" }) },
@@ -671,7 +668,12 @@ test "rust.host a worker accepts every advertised option before trying to start 
     }) |profile| {
         const args = try mem.concat(a, S, &.{ &prefix, profile });
         const ran = try process.run(a, t.io, .{ .argv = args });
-        try t.expectEqual(Status.image, Status.of(ran.term));
+        if (builtin.os.tag == .macos) {
+            try t.expectEqual(Status.failed, Status.of(ran.term));
+            try t.expect(mem.startsWith(u8, ran.stderr, image_path));
+        } else {
+            try t.expectEqual(Status.image, Status.of(ran.term));
+        }
         for (profile) |word| {
             if (word[0] == '+') {
                 try seen.put(a, word, {});
