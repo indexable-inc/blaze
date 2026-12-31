@@ -483,6 +483,9 @@ pub const Reuse = struct {
 
     fn hashCrate(h: *std.crypto.hash.Blake3, facts: *const Facts, c: *const @import("names/crate.zig").Crate) void {
         c.options.hash(h);
+        // `TypeId` crate digests hash each dependency's crate identity.
+        h.update(mem.asBytes(&c.options.deps.len));
+        for (c.options.deps) |dep| h.update(mem.asBytes(&@as(u32, @backingInt(dep.crate.options.id))));
         h.update(&.{@intFromBool(c.quotes)});
         // Knowing a dependency does not load its impls. A path can load it without changing any impl.
         h.update(mem.asBytes(&c.loaded.items.len));
@@ -1847,6 +1850,7 @@ const Keep = struct {
                     }
                 }
             }
+            try r.facts.addForbiddenProviderBuckets(a, sc, &k.forbidden_buckets);
         }
         // Most edits leave a graph of about the old or donor size.
         try k.names.ensureTotalCapacity(a, cap_names + cap_names / 8);
@@ -2065,14 +2069,17 @@ const Keep = struct {
             .fact => k.fact((ref.index - 1) / facts_mod.parts, (ref.index - 1) % facts_mod.parts),
             .bucket => blk: {
                 const key = k.lanes[lane].buckets.keys()[ref.index];
+                const called = k.r.facts.bucketName(key);
                 if (k.scope != null) {
                     if (!k.inScope(.fromRaw(key[0]))) break :blk k.markFaulty();
                     const Tag = meta.Tag(query.SelfKey);
                     if (key[1] == @backingInt(Tag.def) or key[1] == @backingInt(Tag.dynamic)) {
                         if (!k.inScope(.fromRaw(key[2]))) break :blk k.markFaulty();
+                    } else if (key[1] == @import("items/index.zig").Key.provider_tag) {
+                        if (k.forbidden_buckets.contains(called)) break :blk k.markFaulty();
                     }
                 }
-                break :blk k.bucket(&k.lane_bucket[lane][ref.index], k.r.facts.bucketName(key));
+                break :blk k.bucket(&k.lane_bucket[lane][ref.index], called);
             },
         };
     }
