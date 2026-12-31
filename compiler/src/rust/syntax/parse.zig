@@ -82,12 +82,11 @@ fn run(
             break :blk t.Index.none;
         },
     };
-    const split = node != .none and p.pos < tokens.tags.len and p.current != p.classify(p.pos);
     return .{
         .tree = p.tree,
         .node = node,
         .end = p.pos,
-        .split = if (split) .{ .taken = Parser.taken(tokens.tags[p.pos], p.current), .left = p.current } else null,
+        .split = if (node != .none) p.split() else null,
     };
 }
 
@@ -256,51 +255,35 @@ pub const Parser = struct {
         return true;
     }
 
+    const Parts = struct { first: Tag, rest: Tag, first_two: ?Tag = null };
+
+    const parts = std.enums.directEnumArrayDefault(Tag, ?Parts, @as(?Parts, null), 0, .{
+        .shl = .{ .first = .lt, .rest = .lt },
+        .lt_eq = .{ .first = .lt, .rest = .eq },
+        .l_arrow = .{ .first = .lt, .rest = .minus },
+        .shl_eq = .{ .first = .lt, .rest = .lt_eq, .first_two = .shl },
+        .shr = .{ .first = .gt, .rest = .gt },
+        .gt_eq = .{ .first = .gt, .rest = .eq },
+        .shr_eq = .{ .first = .gt, .rest = .gt_eq, .first_two = .shr },
+        .amp_amp = .{ .first = .amp, .rest = .amp },
+        .amp_eq = .{ .first = .amp, .rest = .eq },
+        .pipe_pipe = .{ .first = .pipe, .rest = .pipe },
+        .pipe_eq = .{ .first = .pipe, .rest = .eq },
+        .eq_eq = .{ .first = .eq, .rest = .eq },
+        .fat_arrow = .{ .first = .eq, .rest = .gt },
+        .plus_eq = .{ .first = .plus, .rest = .eq },
+    });
+
     inline fn remainderAfterSplit(got: Tag, k: Tag) ?Tag {
-        return switch (k) {
-            .lt => switch (got) {
-                .shl => .lt,
-                .lt_eq => .eq,
-                .l_arrow => .minus,
-                .shl_eq => .lt_eq,
-                else => null,
-            },
-            .gt => switch (got) {
-                .shr => .gt,
-                .gt_eq => .eq,
-                .shr_eq => .gt_eq,
-                else => null,
-            },
-            .amp => switch (got) {
-                .amp_amp => .amp,
-                .amp_eq => .eq,
-                else => null,
-            },
-            .pipe => switch (got) {
-                .pipe_pipe => .pipe,
-                .pipe_eq => .eq,
-                else => null,
-            },
-            .eq => switch (got) {
-                .eq_eq => .eq,
-                .fat_arrow => .gt,
-                else => null,
-            },
-            .plus => if (got == .plus_eq) .eq else null,
-            else => null,
-        };
+        const cut = parts[@backingInt(got)] orelse return null;
+        return if (cut.first == k) cut.rest else null;
     }
 
-    /// What was eaten of `got` where `left` remains of it.
-    fn taken(got: Tag, left: Tag) Tag {
-        for ([_]Tag{ .lt, .gt, .amp, .pipe, .eq, .plus }) |k| if (remainderAfterSplit(got, k) == left) return k;
-        // Eaten in two steps.
-        std.debug.assert(left == .eq);
-        return switch (got) {
-            .shl_eq => .shl,
-            .shr_eq => .shr,
-            else => unreachable,
-        };
+    fn split(p: *const Parser) ?en.Split {
+        if (p.pos >= p.tokens.tags.len or p.current == p.classify(p.pos)) return null;
+        const cut = parts[@backingInt(p.tokens.tags[p.pos])].?;
+        const taken = if (p.current == cut.rest) cut.first else cut.first_two.?;
+        return .{ .taken = taken, .left = p.current };
     }
 
     /// Whether `eat` takes `k` here.

@@ -607,8 +607,6 @@ pub const Input = struct {
     first: u32,
     last: u32,
     caller: ?*const @import("crate.zig").Crate = null,
-    /// Where the last fragment ended inside of a token. Only `take` reads it.
-    split: ?entry.Split = null,
     projection: ?Projection = null,
 
     fn projected(self: *Input, a: A) !*Projection {
@@ -726,14 +724,14 @@ fn take(
         // What is left of a token that the fragment before it split is a token tree of its own.
         return if (kind == .tt) .{ .end = at, .tail = part, .next = at + 1 } else error.SplitFragmentStart;
     }
-    whole.split = null;
-    const end = try consume(whole, a, kind, edition, at, parse) orelse return null;
-    const split = whole.split orelse return .{ .end = end, .next = end };
-    if (end >= whole.last) return error.InvalidFragment;
-    return .{ .end = end, .tail = split.taken, .next = end, .rest = split.left };
+    const bound = try consume(whole, a, kind, edition, at, parse) orelse return null;
+    const split = bound.split orelse return .{ .end = bound.end, .next = bound.end };
+    return .{ .end = bound.end, .tail = split.taken, .next = bound.end, .rest = split.left };
 }
 
-fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, parse: ?Parser) !?u32 {
+const Boundary = struct { end: u32, split: ?entry.Split = null };
+
+fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, parse: ?Parser) !?Boundary {
     const input = whole.view;
     const last = whole.last;
     if ((kind == .item or kind == .stmt) and Projection.wrapper(input, at))
@@ -742,31 +740,39 @@ fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, p
         .literal, .vis, .path, .meta, .block, .item, .stmt => {
             const close = input.mate(at);
             if (close >= last) return null;
-            if (at + 1 == close) return if (kind == .vis) close + 1 else null;
+            if (at + 1 == close) return if (kind == .vis) .{ .end = close + 1 } else null;
             if (!canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition)) return null;
-            const end = try consumePlain(whole, a, kind, edition, at + 1, close, parse) orelse return null;
-            return if (end == close) close + 1 else null;
+            const inner = try consumePlain(whole, a, kind, edition, at + 1, close, parse) orelse return null;
+            return if (inner.end == close) .{ .end = close + 1 } else null;
         },
         else => {},
     };
     return consumePlain(whole, a, kind, edition, at, last, parse);
 }
 
-fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consumePlain(
+    whole: *Input,
+    a: A,
+    kind: Fragment,
+    edition: ids.Edition,
+    at: u32,
+    last: u32,
+    parse: ?Parser,
+) !?Boundary {
     const input = whole.view;
     const mode: entry.Entry = switch (kind) {
-        .ident, .lifetime => return at + 1,
+        .ident, .lifetime => return .{ .end = at + 1 },
         .tt => switch (input.tokens.tags[at]) {
             .l_paren, .l_brace, .l_bracket, .open_none => {
                 const close = input.mate(at);
-                return if (close > at and close < last) close + 1 else null;
+                return if (close > at and close < last) .{ .end = close + 1 } else null;
             },
-            else => return at + 1,
+            else => return .{ .end = at + 1 },
         },
-        .vis => if (at == last or input.tokens.tags[at] != .kw_pub) return at else .vis,
+        .vis => if (at == last or input.tokens.tags[at] != .kw_pub) return .{ .end = at } else .vis,
         .literal => {
             const pos = at + @as(u32, @intFromBool(input.tokens.tags[at] == .minus));
-            return if (pos < last and isLiteral(input.tokens.tags[pos])) pos + 1 else null;
+            return if (pos < last and isLiteral(input.tokens.tags[pos])) .{ .end = pos + 1 } else null;
         },
         .expr => if (@backingInt(edition) < @backingInt(ids.Edition.rust2024)) .expr_2021 else .expr,
         .pat => if (@backingInt(edition) < @backingInt(ids.Edition.rust2021)) .pat_no_top_alt else .pat,
@@ -783,7 +789,6 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     };
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
-    whole.split = parsed.split;
     if (parsed.tree.faults().len != 0 or parsed.end <= start) return error.InvalidFragment;
     const end = if (projection.back.len == 0)
         parsed.end
@@ -791,11 +796,14 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
         projection.back[parsed.end]
     else
         return error.InvalidFragment;
+    if (parsed.split != null and end >= last) return error.InvalidFragment;
     if (end > last) {
-        if (projection.forward.len != 0 and projection.forward[last - projection.first] == parsed.end) return last;
+        if (projection.forward.len != 0 and projection.forward[last - projection.first] == parsed.end) {
+            return .{ .end = last };
+        }
         return error.InvalidFragment;
     }
-    return end;
+    return .{ .end = end, .split = parsed.split };
 }
 
 test "rust.names a matcher holds crate and the arrow <- as tokens" {
@@ -955,7 +963,8 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
             @intCast(input.tokens.tags.len - 1),
             parse,
         );
-        const got = if (caps) |found| found != null else |e| e;
-        try t.expectEqual(@as(anyerror!bool, case[2]), got);
+        if (case[2]) |expected| {
+            try t.expectEqual(expected, (try caps) != null);
+        } else |err| try t.expectError(err, caps);
     }
 }

@@ -193,6 +193,7 @@ pub const Tokens = struct {
                             .context = x.context,
                             .buffer = x.span.buffer,
                             .first = x.span.token -| (1 << 12),
+                            .part = x.span.part,
                             .edition = x.edition,
                         });
                     }
@@ -216,12 +217,17 @@ pub const Tokens = struct {
         context: ids.Context,
         buffer: ids.Buffer,
         first: u32,
+        part: ids.Span.Part,
         edition: ids.Edition,
-        zero: [3]u8 = @splat(0),
+        zero: u8 = 0,
 
         fn holds(r: Run, x: Origin) bool {
-            return r.context == x.context and r.buffer == x.span.buffer and r.edition == x.edition and
-                x.span.token >= r.first and x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
+            return r.context == x.context and
+                r.buffer == x.span.buffer and
+                r.edition == x.edition and
+                r.part == x.span.part and
+                x.span.token >= r.first and
+                x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
         }
     };
     const Word = packed struct(u32) {
@@ -243,7 +249,7 @@ pub const Tokens = struct {
             const run = k.runs[w.run];
             return .{
                 .context = run.context,
-                .span = .{ .buffer = run.buffer, .token = run.first + w.past },
+                .span = .{ .buffer = run.buffer, .token = run.first + w.past, .part = run.part },
                 .edition = run.edition,
                 .joint = w.joint,
                 .spacing = w.spacing,

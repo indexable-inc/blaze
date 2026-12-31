@@ -844,14 +844,14 @@ const Run = struct {
         const number = r.numbered(at);
         for (list, parts, w.origins, w.until, 1..) |*loc, *part, o, until, own| {
             const spot = (if (own > 3 and o.context == .root)
-                try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token)
+                try r.c.findSpan(o.span)
             else
                 null) orelse call;
             var end = spot.offset + spot.len;
             if (until != own) {
                 const last = w.origins[until - 1];
                 if (last.context == .root) {
-                    if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
+                    if (try r.c.findSpan(last.span)) |close| {
                         if (close.text == spot.text and close.offset >= spot.offset) {
                             end = close.offset + @max(1, close.len);
                         }

@@ -341,8 +341,12 @@ const State = struct {
         }
         if (f.tail) |part| {
             var origin = s.input.origin(end);
-            // A type ends before the rest of the token. A `tt` is that rest and is spaced as the token was.
-            origin.joint = origin.joint and f.kind == .tt;
+            const len = tt.spelling(part).len;
+            const offset = if (f.kind == .tt) s.input.word(end).len - len else 0;
+            origin.span = origin.span.within(.{ .offset = @intCast(offset), .len = @intCast(len) });
+            if (f.kind == .tt) {
+                if (!s.bare) try s.note(origin, marker);
+            } else origin.joint = false;
             try s.append(part, .empty, origin);
         }
         if (f.kind != .tt and s.rows.len != first) {
@@ -446,8 +450,13 @@ const State = struct {
                 if (i == end) return error.InvalidConcat;
                 const value = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse
                     return error.UnknownMetavariable;
-                if (value != .fragment or value.fragment.end - value.fragment.start != 1) return error.InvalidConcat;
-                at = value.fragment.start;
+                if (value != .fragment) return error.InvalidConcat;
+                const f = value.fragment;
+                if (f.tail != null or f.end - f.start != 1) return error.InvalidConcat;
+                switch (f.kind) {
+                    .ident, .literal, .tt => at = f.start,
+                    else => return error.InvalidConcat,
+                }
                 view = s.input;
             }
             const tag = view.tokens.tags[at];
@@ -755,7 +764,11 @@ test "rust.names split captures point at the source of each part" {
             const spot = try c.find(.{ .buffer = id, .node = .none }, @intCast(at)) orelse return error.MissingLocation;
             try t.expect(seen < offsets.len);
             try t.expectEqual(offsets[seen], spot.offset);
-            try t.expectEqualStrings(c.view(id).word(@intCast(at)), src[spot.offset..][0..spot.len]);
+            const view = c.view(id);
+            try t.expectEqualStrings(view.word(@intCast(at)), src[spot.offset..][0..spot.len]);
+            const sent = try c.findSpan(view.origin(@intCast(at)).span) orelse return error.MissingLocation;
+            try t.expectEqual(spot.offset, sent.offset);
+            try t.expectEqual(spot.len, sent.len);
             seen += 1;
         }
     }
@@ -772,7 +785,6 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
     defer symbols.deinit();
     const one = .{ "$t:ty = $e:expr", "$t" };
     const many = .{ "$($n:tt : $t:ty)*", "$($n$t)*" };
-    // Every text is rustc's.
     inline for (.{
         .{ one, "dyn Send+=1", "dyn Send+" },
         .{ one, "dyn Send + = 1", "dyn Send +" },

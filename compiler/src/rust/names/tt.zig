@@ -248,7 +248,7 @@ pub fn punctuation(tag: Tag) bool {
     return @backingInt(tag) >= @backingInt(Tag.comma) and @backingInt(tag) <= @backingInt(Tag.caret_eq);
 }
 
-fn spelling(tag: Tag) []const u8 {
+pub fn spelling(tag: Tag) []const u8 {
     if (ident(tag) and tag != .ident and tag != .raw_ident) return @tagName(tag)[3..];
     return switch (tag) {
         .l_paren => "(",

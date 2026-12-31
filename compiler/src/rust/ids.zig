@@ -63,7 +63,31 @@ pub const Mark = struct { macro: Def, written: Context = .root };
 
 /// Where a token came from. Expanded tokens keep the span they had in the
 /// macro definition or the call.
-pub const Span = struct { buffer: Buffer, token: u32 };
+pub const Span = struct {
+    buffer: Buffer,
+    token: u32,
+    part: Part = .{},
+
+    /// Bytes within split punctuation. A zero length denotes the entire token.
+    pub const Part = packed struct(u16) {
+        offset: u8 = 0,
+        len: u8 = 0,
+
+        pub fn fits(p: Part, size: usize) bool {
+            return @as(usize, p.offset) + p.len <= size;
+        }
+    };
+
+    pub fn within(s: Span, part: Part) Span {
+        if (part.len == 0) return s;
+        if (s.part.len != 0 and !part.fits(s.part.len)) return s;
+        return .{
+            .buffer = s.buffer,
+            .token = s.token,
+            .part = .{ .offset = s.part.offset + part.offset, .len = part.len },
+        };
+    }
+};
 
 pub const Edition = @import("edition.zig").Edition;
 
