@@ -321,6 +321,7 @@ const Graph = struct {
             .syscall,
             .vector,
             .v128,
+            .vfma,
             .encoded,
             .load128,
             .store128,

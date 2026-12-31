@@ -209,6 +209,26 @@ fn read(a: Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !vo
     }
 }
 
+/// Whether `name` (raw link name, SONAME, macOS dylib path, or Windows DLL name) is a known platform
+/// system library rather than a user-built dynamic library.
+pub fn isSystem(name: S) bool {
+    if (own.has(name) or apple.has(name) or static_c.has(name) or win32.has(name)) return true;
+    if (mem.eql(u8, name, "gcc_s") or mem.eql(u8, name, "unwind") or mem.eql(u8, name, "synchronization")) return true;
+    if (mem.startsWith(u8, name, "/usr/lib/") or mem.startsWith(u8, name, "/System/Library/")) return true;
+    if (system.ofFile(name) != null or system.linked(name) != null) return true;
+    if (name.len > 4 and std.ascii.endsWithIgnoreCase(name, ".dll")) {
+        var lower: [64]u8 = undefined;
+        const stem = name[0 .. name.len - 4];
+        if (stem.len <= lower.len) {
+            const s = std.ascii.lowerString(&lower, stem);
+            if (win32.has(s) or static_c.has(s) or mem.eql(u8, s, "ucrtbase") or mem.startsWith(u8, s, "api-ms-win-")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Where the library is on the system that runs the program. Null: it is the platform's own.
 pub fn installed(a: Allocator, name: S, framework: bool, target: Target) !?S {
     switch (target) {

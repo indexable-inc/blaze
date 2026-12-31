@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const atomic = std.atomic;
 const testing = std.testing;
+const mem = std.mem;
 const parking = Io.Threaded.global_single_threaded.io();
 const spins = 400;
 
@@ -28,6 +29,44 @@ pub const Lock = struct {
 
     pub fn unlock(self: *Lock) void {
         self.mutex.unlock(parking);
+    }
+};
+
+/// Serializes slab refills into a shared parent allocator so worker-local arenas have zero contention on hot paths.
+pub const LockedAllocator = struct {
+    lock: Lock = .{},
+    child: mem.Allocator,
+
+    pub fn allocator(self: *LockedAllocator) mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(p: *anyopaque, n: usize, alignment: mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(p));
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.child.rawAlloc(n, alignment, ra);
+    }
+
+    fn resize(p: *anyopaque, old: []u8, alignment: mem.Alignment, n: usize, ra: usize) bool {
+        const self: *LockedAllocator = @ptrCast(@alignCast(p));
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.child.rawResize(old, alignment, n, ra);
+    }
+
+    fn remap(p: *anyopaque, old: []u8, alignment: mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(p));
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.child.rawRemap(old, alignment, n, ra);
+    }
+
+    fn free(p: *anyopaque, old: []u8, alignment: mem.Alignment, ra: usize) void {
+        const self: *LockedAllocator = @ptrCast(@alignCast(p));
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.child.rawFree(old, alignment, ra);
     }
 };
 

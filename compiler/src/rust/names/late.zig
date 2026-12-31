@@ -1647,6 +1647,9 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "enum E { pub V }", .needless_visibility },
         .{ "enum E { V { pub a: u8 } }", .needless_visibility },
         .{ "macro_rules! m { ($v:vis) => { enum E { $v V } } } m!(pub);", .needless_visibility },
+        .{ "struct S; impl S { const _: u8 = 1; }", .syntax },
+        .{ "trait T { const _: u8; }", .syntax },
+        .{ "macro_rules! m { ($i:item) => { $i } } struct S; m!(impl S { const _: u8 = 1; });", .syntax },
         .{ "extern \"C\" { fn f((a, b): (u8, u8)); }", .parameter_pattern },
         .{ "trait T { fn f((a, b): (u8, u8)); }", .parameter_pattern },
         .{ "type F = fn(&a: &u8);", .parameter_pattern },
@@ -1721,6 +1724,8 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "mod a { pub fn f() {} pub mod f {} } use a::f; use a::f as g; use a::*;", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
+        .{ "fn f() { macro_rules! t { () => { u8 } } { type T = t!(); { struct S(t!()); } } }", 0 },
+        .{ "fn f() { { type T = t!(); } macro_rules! t { () => { u8 } } }", 1 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
         // `macro_rules!` keeps labels apart, and not lifetimes: rustc accepts this.
         .{
@@ -1844,6 +1849,8 @@ test "rust.names macros written in a loop use its label, given blocks end statem
             "macro_rules! step { ($e:expr, $n:ident) => { $e $n += 1; } } fn f() { let mut n = 0; step!({ n = 2; }, n); step!(if true {}, n); step!(match n { _ => {} }, n); }",
             0,
         },
+        .{ "struct S; impl S { #[cfg(any())] const _: u8 = 1; } const _: u8 = 1; fn f() { const _: u8 = 1; }", 0 },
+        .{ "macro_rules! m { ($i:item) => {} } struct S; m!(impl S { const _: u8 = 1; });", 0 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

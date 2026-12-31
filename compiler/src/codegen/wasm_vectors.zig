@@ -314,6 +314,16 @@ fn operation(b: *Body, o: Op, aux: u32, in: Inputs) !void {
             try in.vector(b, 0);
             try simd(b, op.count8);
         },
+        .vf32_to_f64_lo => {
+            try in.vector(b, 0);
+            try simd(b, 94); // f64x2.promote_low_f32x4
+        },
+        .vf32_to_f64_hi => {
+            try in.vector(b, 0);
+            try in.vector(b, 0);
+            try shuffle(b, .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+            try simd(b, 94); // f64x2.promote_low_f32x4
+        },
         .vpaddl_u8x16 => {
             try in.vector(b, 0);
             try simd(b, op.pairs8);

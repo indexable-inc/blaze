@@ -553,6 +553,10 @@ test "rust.flow a guard runs for each alternative, and a parameter takes any pat
             220803,
         },
         .{
+            "fn g(x:(i32,i32),k:&i32,l:i32)->i32{let c=||match x{(a,_)|(_,a) if {let _=l; a==*k}=>a,_=>7}; c()} fn f()->i32{g((1,2),&2,3)*10+g((1,1),&2,3)}",
+            27,
+        },
+        .{
             "fn p(ref mut x:i32,y@(a,_):(i32,i32),ref z:i32)->i32{*x=*x+1; *x*1000+y.1*100+a*10+*z} fn f()->i32{p(1,(3,4),5)}",
             2435,
         },
@@ -2029,6 +2033,18 @@ test "rust.flow a wrapper that coerces as its reference does shortens the object
     });
 }
 
+// Every row was run through rustc.
+test "rust.flow a reborrow shortens the bound of an object as a move does" {
+    const n = " trait Tr{} struct H<T:?S>(*mut T); fn go(x:&mut dyn Tr){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(a:&mut dyn Tr,b:&mut dyn Tr,c:bool) {go(if c{b}else{a}); go(a)}" ++ n, 0 },
+        .{ "fn f(a:&mut dyn Tr,b:&mut dyn Tr,c:bool) {let r:&mut dyn Tr=if c{b}else{a}; go(a); go(r)}" ++ n, 499 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut (dyn Tr+'s))->&'s mut (dyn Tr+'a) {&mut *x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut &'s mut (dyn Tr+'a))->&'s mut &'s mut (dyn Tr+'s) {&mut *x}" ++ n, 1 },
+        .{ "fn f<'s,'a:'s>(x:&'s mut H<dyn Tr+'a>)->&'s mut H<dyn Tr+'s> {&mut *x}" ++ n, 1 },
+    });
+}
+
 // Every row was run through rustc. A refused one is a lifetime error there too, but the last two, which are gaps.
 test "rust.flow the value of a const block has the lifetimes that its use needs" {
     const n =
@@ -2054,6 +2070,24 @@ test "rust.flow the value of a const block has the lifetimes that its use needs"
         .{ .refused, "fn f<'a,'b>(x:&'a u8,y:&'b u8)->(O<I<'a>>,O<I<'b>>) {const{two()}}" ++ n, 1 },
         .{ .refused, "fn f<'a>(x:&'a u8)->O<I<'a>> {const{O::<I<'a>>::N}}" ++ n, 0 },
         .{ .refused, "fn f<'a>(x:&'a u8)->(O<I<'a>>,O<I<'a>>) {const{two()}}" ++ n, 0 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow a const block infers elided lifetimes in call type arguments" {
+    const n = " const fn identity<T>(x:T)->T{x}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){const{identity::<&str>(\"x\")};}" ++ n, 0 },
+        .{ "fn f(){let _: &'static str=const{identity::<&'_ str>(\"x\")};}" ++ n, 0 },
+        .{ "fn f(){const{identity::<&'static str>(\"x\")};}" ++ n, 0 },
+        .{
+            "fn f(){let _:(&'static str,&'static str)=const{identity::<(&str,&str)>((\"x\",\"y\"))};}" ++ n,
+            0,
+        },
+        .{
+            "fn f<'a>(x:&'a u8)->&'static u8 {or(const{identity::<O<&u8>>(O::N)},x)} enum O<T>{N,V(T)} fn or<T>(o:O<T>,x:T)->T{x}" ++ n,
+            1,
+        },
     });
 }
 
@@ -3622,6 +3656,18 @@ test "rust.flow an object lives as long as its traits ask" {
         .{ "fn f<'b,'x>(a:&'b mut (dyn G+'x))->&'b mut (dyn G+'static){a} trait P:'static{} trait G:P{}", 0 },
         .{ "fn f<'c,'x,'b>(a:&'c mut (dyn P<'b>+'x))->&'c mut (dyn P<'b>+'b){a} trait P<'b>:'b{}", 0 },
         .{ "fn f<'b,'x>(a:&'b mut (dyn P+'x))->&'b mut (dyn P+'static){a} trait P{}", 1 },
+    });
+}
+
+test "rust.flow a static that cannot change is not borrowed to change it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let _=&mut A;}static A:u8=0;", 596 },
+        .{ "fn f(){let _=&raw mut A;}static A:u8=0;", 596 },
+        .{ "fn f(){let _=&raw mut A as *const u8;}static A:u8=0;", 596 },
+        .{ "fn f(){let _=&mut A.0;}static A:(u8,)=(0,);", 596 },
+        .{ "fn f(){let r=&raw mut A;}static mut A:u8=0;", 0 },
+        .{ "fn f(){let _=&raw const A as *const u8;}static A:u8=0;", 0 },
+        .{ "fn f()->&'static u8{&A}static A:u8=0;", 0 },
     });
 }
 

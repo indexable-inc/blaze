@@ -37,6 +37,10 @@ pub const Pass = enum {
     wanted_bits,
     /// A loop of a few turns, whose number is known, is written out.
     short_loops,
+    /// Compact loops with a loop-invariant branch are cloned into specialized arms.
+    loop_unswitch,
+    /// Counted-loop `mul(iv, stride)` expressions become additive loop-carried induction PHIs.
+    ivsr,
     /// The turns of a loop that do not touch each other are done several at once.
     loop_lanes,
     /// Straight-line adjacent scalar stores and their expression trees are combined into vector operations.
@@ -53,6 +57,7 @@ pub const Pass = enum {
     reach,
     settled,
     evaluation,
+    devirt,
     inlining,
     internal_abi,
     transfers,
@@ -64,6 +69,8 @@ pub const Pass = enum {
     short_copies,
     /// Takes out the branches that only say what the front end proved. Without it they stay as checks.
     proofs,
+    /// Coalesces stack_alloc slots with provably disjoint lifetimes after alias-based IR passes finish.
+    stack_coloring,
     // A function that is about to be emitted.
     rotations,
     /// A mask as part of the operation that makes the word.

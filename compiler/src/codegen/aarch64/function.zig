@@ -29,6 +29,7 @@ const mir = @import("../mfunc.zig");
 const selection = @import("selection.zig");
 const arithmetic = @import("arithmetic.zig");
 const emit = @import("emit.zig");
+const peephole = @import("peephole.zig");
 const dstRegOr = emit.dstRegOr;
 const emitFuelCheck = emit.emitFuelCheck;
 const emitImm64 = emit.emitImm64;
@@ -46,7 +47,6 @@ const DomInfo = ssa.DomInfo;
 const opt = @import("../../ir/opt.zig");
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const assert = std.debug.assert;
-const math = std.math;
 
 fn emitPrecompiled(
     allocator: Allocator,
@@ -170,7 +170,20 @@ const Emitter = struct {
             if (e.scalars.len != 0) switch (e.scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .clz, .cnt32, .ctz32, .clz32, .rbit, .rbit32, .rev, .rev32, .abs => {
+                .cnt,
+                .ctz,
+                .clz,
+                .cnt32,
+                .ctz32,
+                .clz32,
+                .rbit,
+                .rbit32,
+                .rev,
+                .rev32,
+                .rev16,
+                .rev16_mask,
+                .abs,
+                => {
                     try emit.emitScalar(
                         e.allocator,
                         e.code,
@@ -305,7 +318,7 @@ const Emitter = struct {
                 const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
                 const lo = dstRegOr(dst, SCR0);
                 const b = locs[rhss[i]];
-                const small: ?u12 = if (b.tag == .remat) math.cast(u12, e.func.constValueAt(b.val)) else null;
+                const small: ?u12 = if (b.tag == .remat) std.math.cast(u12, e.func.constValueAt(b.val)) else null;
                 if (small) |c| {
                     try e.code.append(e.allocator, if (sub) enc.subsImm(lo, a, c) else enc.addsImm(lo, a, c, false));
                 } else {
@@ -505,7 +518,7 @@ const Emitter = struct {
                 e.call_patches,
             ),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
-            .v128, .load128, .peek128, .store128 => return error.UnsupportedOp,
+            .v128, .vfma, .load128, .peek128, .store128 => return error.UnsupportedOp,
             .encoded => try e.calls.encoded(i),
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i),
@@ -957,7 +970,7 @@ const Emitter = struct {
         const placed = if (trace) |t| t.loops != null else false;
         const cuts: []u32 = if (check.on or placed) try e.scratch.alloc(u32, e.code.items.len) else &.{};
         if (e.cold.len != 0) @import("branch.zig").hintCold(e.cold, e.code.items, e.branch_patches.items);
-        const relocations: @import("peephole.zig").Patches = .{
+        const relocations: peephole.Patches = .{
             .last_use = e.last_use.items,
             .calls = e.call_patches.items,
             .functions = e.fn_addr_patches.items,
@@ -968,7 +981,7 @@ const Emitter = struct {
             .cuts = cuts,
             .literals = &e.literals,
         };
-        e.code.items.len = try @import("peephole.zig").optimize(e.scratch, e.code.items, .strict, relocations);
+        e.code.items.len = try peephole.optimize(e.scratch, e.code.items, .strict, relocations);
         const patches = if (check.on) try check.relocations(e.scratch, relocations) else {};
         if (check.on) try check.peephole_check.prove(e.scratch, .{
             .old = .{ .words = old, .patches = proved.patches, .landings = old_landings },
@@ -992,9 +1005,9 @@ const Emitter = struct {
         var k = before.len;
         while (k != 0) {
             k -= 1;
-            // A word that the peephole took out or drew into another one has no place. The next one that is left has.
+            // A word that a rewrite moved or took along has no place. The next one that has one stands for it.
             var at = before[k];
-            while (at < cuts.len and cuts[at] == math.maxInt(u32)) at += 1;
+            while (at < cuts.len and cuts[at] == NONE) at += 1;
             starts[k] = if (at < cuts.len) @min(cuts[at], starts[k + 1]) else starts[k + 1];
         }
         var out: std.Io.Writer.Allocating = .init(t.arena.allocator());
@@ -1014,6 +1027,11 @@ fn decidesBranch(f: *const Function, a: regalloc.Allocation, v: u32) bool {
     return v + 2 < f.insts.len and a.use_count[v + 1] == 1 and ops[v + 2] == .branch and lhs[v + 2] == v + 1;
 }
 
+pub const BuildOpts = struct {
+    build_local_opt: bool = false,
+    module: ?*const ssa.Module = null,
+};
+
 pub fn compileFunction(
     allocator: Allocator,
     scratch: Allocator,
@@ -1022,6 +1040,44 @@ pub fn compileFunction(
     syscall_target: CodegenMode,
     cpu: types.CpuFeatures,
     callee_clobbers: ?[]const u32,
+    code: *ArrayListUnmanaged(u32),
+    call_patches: *ArrayListUnmanaged(CallPatch),
+    fn_addr_patches: *ArrayListUnmanaged(FnAddrPatch),
+    rodata_patches: *ArrayListUnmanaged(RodataPatch),
+    global_patches: *ArrayListUnmanaged(GlobalPatch),
+    extern_patches: *ArrayListUnmanaged(ExternPatch),
+    unwind: *types.Unwind,
+    trace: ?*Trace,
+) CodegenError!u32 {
+    return compileFunctionWithOpts(
+        allocator,
+        scratch,
+        patch_allocator,
+        source,
+        syscall_target,
+        cpu,
+        callee_clobbers,
+        .{},
+        code,
+        call_patches,
+        fn_addr_patches,
+        rodata_patches,
+        global_patches,
+        extern_patches,
+        unwind,
+        trace,
+    );
+}
+
+pub fn compileFunctionWithOpts(
+    allocator: Allocator,
+    scratch: Allocator,
+    patch_allocator: Allocator,
+    source: *const Function,
+    syscall_target: CodegenMode,
+    cpu: types.CpuFeatures,
+    callee_clobbers: ?[]const u32,
+    build_opts: BuildOpts,
     code: *ArrayListUnmanaged(u32),
     call_patches: *ArrayListUnmanaged(CallPatch),
     fn_addr_patches: *ArrayListUnmanaged(FnAddrPatch),
@@ -1050,10 +1106,57 @@ pub fn compileFunction(
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
     var ref_sites = common.RefSites.init(source);
-    var loops = if (mode == .native) try opt.lowerLoops(scratch, source) else null;
+    var mapped: ?Function = null;
+    defer if (mapped) |*m_fn| m_fn.deinit(scratch);
+    if (mode == .native and build_opts.build_local_opt and opt.mayMap(source) and opt.canDeferMap(source)) {
+        if (ref_sites.has_refs) {
+            var tagged = try ref_sites.tag(scratch, source);
+            defer tagged.deinit(scratch);
+            mapped = opt.mapFunc(scratch, scratch, &tagged) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SilentChange,
+                error.BrokenFunction,
+                error.No,
+                error.InvalidRewrite,
+                => return error.WrongAllocation,
+            };
+            if (mapped != null) try ref_sites.extract(scratch, &mapped.?);
+        } else {
+            mapped = opt.mapFunc(scratch, scratch, source) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.SilentChange,
+                error.BrokenFunction,
+                error.No,
+                error.InvalidRewrite,
+                => return error.WrongAllocation,
+            };
+        }
+        if (mapped) |*m_fn| if (trace) |t| try t.record(m_fn, "vector");
+    }
+    const f_mapped = if (mapped) |*m_fn| m_fn else source;
+    var colored: ?Function = null;
+    defer if (colored) |*c_fn| c_fn.deinit(scratch);
+    if (mode == .native and
+        build_opts.build_local_opt and
+        opt.passes.runs(.stack_coloring) and
+        opt.stackColoringHasCandidates(f_mapped))
+    {
+        const seq = try ref_sites.snapshot(scratch, f_mapped);
+        var copy = try f_mapped.clone(scratch);
+        errdefer copy.deinit(scratch);
+        if (try opt.stackColoringFunc(scratch, &copy, build_opts.module, &.{}, scratch)) {
+            try ref_sites.restoreOrder(scratch, seq, &copy);
+            if (trace) |t| try t.record(&copy, "stack_coloring");
+            colored = copy;
+        } else {
+            copy.deinit(scratch);
+        }
+    }
+    const f_ready = if (colored) |*c_fn| c_fn else f_mapped;
+    var loops = if (mode == .native) try opt.lowerLoops(scratch, f_ready) else null;
     defer if (loops) |*f| f.deinit(scratch);
     if (loops != null and ref_sites.has_refs) {
-        var tagged = try ref_sites.tag(scratch, source);
+        var tagged = try ref_sites.tag(scratch, f_ready);
         defer tagged.deinit(scratch);
         loops.?.deinit(scratch);
         loops = null;
@@ -1061,13 +1164,13 @@ pub fn compileFunction(
         try ref_sites.extract(scratch, &loops.?);
     }
     if (mode == .native) {
-        const pre_sel = if (loops) |*f| f else source;
+        const pre_sel = if (loops) |*f| f else f_ready;
         const pre_sel_seq = try ref_sites.snapshot(scratch, pre_sel);
-        try selection.testBits(scratch, source, &loops);
-        if (cpu.sha3) try selection.maskedXor(scratch, source, &loops);
+        try selection.testBits(scratch, f_ready, &loops);
+        if (cpu.sha3) try selection.maskedXor(scratch, f_ready, &loops);
         if (loops) |*l| try ref_sites.restoreOrder(scratch, pre_sel_seq, l);
     }
-    const looped = if (loops) |*f| f else source;
+    const looped = if (loops) |*f| f else f_ready;
     var homes = try vector_homes.lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
     if (homes) |*h| {
@@ -1104,14 +1207,14 @@ pub fn compileFunction(
     if (mode == .native) {
         const pre_join = if (lowered) |*f| f else original;
         var joined: ?Function = null;
-        try opt.joined_branches.lower(scratch, pre_join, &joined);
+        try opt.joined_branches.lower(scratch, pre_join, &joined, .conditional_compare);
         if (joined != null) {
             if (ref_sites.has_refs) {
                 var tagged = try ref_sites.tag(scratch, pre_join);
                 defer tagged.deinit(scratch);
                 joined.?.deinit(scratch);
                 joined = null;
-                try opt.joined_branches.lower(scratch, &tagged, &joined);
+                try opt.joined_branches.lower(scratch, &tagged, &joined, .conditional_compare);
                 try ref_sites.extract(scratch, &joined.?);
             }
             if (lowered) |*old| old.deinit(scratch);
@@ -1150,8 +1253,8 @@ pub fn compileFunction(
     // Leave room for all four pairs, including the signed offset of the last store.
     const saved_bytes = 8 * @sizeOf(f64);
     const last_pair = allocation.outgoing_bytes + allocation.vectorsAt() + saved_bytes - 2 * @sizeOf(f64);
-    const extra = if (mode == .native and last_pair <= @sizeOf(f64) * @as(u32, math.maxInt(i7)) and
-        allocation.frame_size <= math.maxInt(u24) - saved_bytes)
+    const extra = if (mode == .native and last_pair <= @sizeOf(f64) * @as(u32, std.math.maxInt(i7)) and
+        allocation.frame_size <= std.math.maxInt(u24) - saved_bytes)
         @import("../regalloc.zig").savedInputs(&machine, func, allocation.use_count, split.plan.depth, &vectors)
     else
         0;

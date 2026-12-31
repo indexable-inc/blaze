@@ -138,6 +138,9 @@ fn parse(p: *P, plus: bool) E!t.Index {
     }
     if (p.tokens.extensions and p.word("via")) return p.fail("use a wrapper type instead of `via`");
     if (plus and p.word("is")) {
+        // Rust has no const block at the end of `pattern_type!(u32 is 0..=9)`. A macro can get the pattern from another
+        // edition, so the keyword decides.
+        const reader: patterns.Reader = if (p.tokens.editionAt(p.pos).isBlaze()) .type else .any;
         _ = p.bump();
         if (p.tag() == .bang and p.wordAt(1, "null")) {
             _ = p.bump();
@@ -147,7 +150,7 @@ fn parse(p: *P, plus: bool) E!t.Index {
                 .non_null = @fromBackingInt(@backingInt(p.bump())),
             } });
         }
-        const pat = try patterns.single(p);
+        const pat = try patterns.singleFor(p, reader);
         return p.add(at, .{ .ty_pattern = .{
             .ty = base,
             .pat = pat,
@@ -191,7 +194,7 @@ pub fn bindingType(p: *P) E!t.Index {
 fn primary(p: *P, plus: bool) E!t.Index {
     const at = p.at();
     if (countRange(p, 0)) {
-        const pat = try patterns.single(p);
+        const pat = try patterns.singleFor(p, .type);
         return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });
     }
     switch (p.tag()) {

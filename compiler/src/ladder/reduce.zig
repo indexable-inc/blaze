@@ -582,9 +582,7 @@ const State = struct {
             .ty_array => |x| x.elem,
             .ty_paren => |x| x.ty,
             .ty_path => |x| blk: {
-                const segs = s.tree.list(s.tree.as(.path, x.path).segments);
-                if (segs.len == 0) break :blk null;
-                const args = s.tree.as(.segment, segs[segs.len - 1]).args;
+                const args = s.tree.lastArgs(x.path);
                 if (args == .none or s.tree.tag(args) != .angle_args) break :blk null;
                 for (s.tree.list(s.tree.as(.angle_args, args).args)) |g| {
                     if (class(s.tree.tag(g)) == .type_) break :blk g;
