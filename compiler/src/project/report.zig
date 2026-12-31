@@ -605,7 +605,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 fn complete(code: check.BodyCode) bool {
     return switch (code) {
         .typed => |t| switch (t) {
-            .unproved, .counterexample, .literal_panic, .bad_code, .gap => false,
+            .unproved, .counterexample, .bad_code, .gap => false,
             else => true,
         },
         .flow => |f| switch (f) {
@@ -857,7 +857,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     "an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others",
                 ),
                 .unproved, .counterexample => return w.writeAll(fault.reason),
-                .literal_panic => return w.print("the literal constructor panicked with {s}", .{fault.reason}),
+                .literal_panic => return if (one)
+                    w.print("the literal constructor panicked with {s}", .{l})
+                else
+                    w.writeAll("the literal constructor panicked"),
                 .bad_code => return w.print("cannot run this quoted code ({s})", .{fault.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
                 .added_auto_trait => return w.writeAll("a pointer cast cannot add an auto trait to a trait object"),
@@ -1098,8 +1101,9 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     "a method compiled per callback cannot be called through `dyn`. Use a concrete receiver",
                 );
             }
-            if (code == 80 and fault.reason.len > "E0080 ".len) {
-                return w.print("this cannot be evaluated: {s}", .{fault.reason["E0080 ".len..]});
+            if (code == 80) {
+                const why = mem.cutPrefix(u8, fault.reason, "E0080 ") orelse "";
+                if (why.len != 0) return w.print("this cannot be evaluated: {s}", .{why});
             }
             if (code == 282) {
                 return w.writeAll(

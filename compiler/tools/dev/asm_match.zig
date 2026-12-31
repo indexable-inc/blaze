@@ -879,8 +879,10 @@ fn spelled(gpa: Allocator, word: S, out: *ArrayList(u8)) !void {
 /// The character that `text` starts with, where its number stands for it: `$u2d$` is `-`.
 fn numbered(text: S) ?struct { char: u21, len: usize } {
     if (!mem.startsWith(u8, text, "$u")) return null;
-    const end = mem.findScalarPos(u8, text, 2, '$') orelse return null;
-    const char = std.fmt.parseInt(u21, text[2..end], 16) catch return null;
+    var end: usize = 2;
+    while (end < text.len and std.ascii.isHex(text[end])) end += 1;
+    if (end == 2 or end == text.len or text[end] != '$') return null;
+    const char = std.fmt.parseUnsigned(u21, text[2..end], 16) catch return null;
     return if (std.unicode.utf8ValidCodepoint(char)) .{ .char = char, .len = end + 1 } else null;
 }
 

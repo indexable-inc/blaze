@@ -531,7 +531,10 @@ test "record field errors list omissions and suggest a transposition" {
 }
 
 fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
-    if (f.code == .sealed_field or f.code == .private_type or f.code == .newer_method) return q.text(f.name);
+    switch (f.code) {
+        .sealed_field, .private_type, .newer_method, .literal_panic => return q.text(f.name),
+        else => {},
+    }
     const shown = try text(q, ts, f.a);
     if (f.code == .unsatisfied_bound and ts.tag(f.a) == .each_field) {
         const base = ts.items(ts.get(f.a).each_field.args)[0].term();
