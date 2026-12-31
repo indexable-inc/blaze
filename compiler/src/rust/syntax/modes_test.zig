@@ -84,6 +84,23 @@ const Sample = struct {
     }
 };
 
+test "rust.syntax split captures preserve a parenthesized trait's binder and modifiers" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_]struct { []const u8, u32, bool }{
+        .{ "(for<'a> Fn(&'a u8)) + Send +=0", 1, false },
+        .{ "(?Sized) + Send +=0", 0, true },
+    }) |case| {
+        const s = try fixture.read(.rust2021, .ty, case[0], null);
+        const bounds = s.tree.list(s.tree.as(.ty_dyn, s.node).bounds);
+        try equal(2, bounds.len);
+        const first = s.tree.as(.bound_trait, bounds[0]);
+        try equal(case[1], first.binder.len);
+        try equal(case[2], first.flags.maybe);
+    }
+}
+
 test "rust.syntax count ranges use the existing pattern type only in 2027" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

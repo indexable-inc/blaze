@@ -13,6 +13,7 @@ const Symbol = ids.Symbol;
 const View = tt.View;
 const heap = std.heap;
 const mem = std.mem;
+const parse = @import("../syntax/parse.zig").parse;
 const Row = struct { tag: Tag, text: Symbol, origin: Tokens.Origin };
 const Error = A.Error || error{
     InvalidTemplate,
@@ -545,7 +546,6 @@ test "rust.names a captured path or name keeps that a macro from before 2021 put
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const parse = @import("../syntax/parse.zig").parse;
     const input = try tt.lex(a, symbols, "a::B", .rust2021);
     const name = try tt.lex(a, symbols, "B", .rust2021);
     // What rustc 1.101 takes for `&$x` of each kind, where the macro's crate is of the edition and `B` is a trait.
@@ -595,7 +595,6 @@ test "rust.names forward nonterminals and desugar documentation before matching"
     try symbols.init(a);
     defer symbols.deinit();
 
-    const parse = @import("../syntax/parse.zig").parse;
     const pattern = try tt.lex(a, symbols, "$( #[$m:meta] )* $v:vis fn $n:ident() $b:block $( $t:ty )*", .rust2021);
     const matcher = try matching.compile(a, a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
     const forward = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b $($t)* }", .rust2021);
@@ -702,6 +701,67 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
     }
 }
 
+test "rust.names concat refuses a type even when it ends inside a token" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const pattern = try tt.lex(a, symbols, "$t:ty = $e:expr", .rust2021);
+    const matcher = try matching.compile(a, a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
+    const template = try tt.lex(a, symbols, "${concat(A,$t)}", .rust2021);
+    const end: u32 = @intCast(template.tokens.tags.len - 1);
+    for ([_][]const u8{ "u8+=0", "u8+ =0", "u8=0" }) |src| {
+        const input = try tt.lex(a, symbols, src, .rust2021);
+        const last: u32 = @intCast(input.tokens.tags.len - 1);
+        const captures = (try matcher.match(a, input, 0, last, parse)).?;
+        try t.expectError(error.InvalidConcat, run(a, a, template, 0, end, input, captures, @fromBackingInt(1)));
+    }
+}
+
+test "rust.names split captures point at the source of each part" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const src =
+        \\macro_rules! sink { ($($x:tt)*) => {} }
+        \\macro_rules! rest { ($($n:tt : $t:ty)*) => { sink!{$($n $t)*} } }
+        \\rest!(x: u8+=:Vec<Vec<u8>>=:u8);
+    ;
+    const c = try @import("crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "example",
+        .file = src,
+        .read = @import("proc.zig").Fake.read,
+        .edition = .rust2021,
+    });
+    try t.expectEqual(0, c.faults().len);
+    const plus = mem.find(u8, src, "+=").?;
+    const angles = mem.find(u8, src, ">>=").?;
+    const offsets = [_]usize{ plus, plus + 1, angles, angles + 2 };
+    var seen: usize = 0;
+    for (c.sources(), 0..) |source, buffer| {
+        if (source.from != .call) continue;
+        const id: ids.Buffer = @fromBackingInt(@as(u32, @intCast(buffer)));
+        for (source.tokens.tags, 0..) |tag, at| {
+            if (tag != .plus and tag != .eq and tag != .shr) continue;
+            const spot = try c.find(.{ .buffer = id, .node = .none }, @intCast(at)) orelse return error.MissingLocation;
+            try t.expect(seen < offsets.len);
+            try t.expectEqual(offsets[seen], spot.offset);
+            try t.expectEqualStrings(c.view(id).word(@intCast(at)), src[spot.offset..][0..spot.len]);
+            seen += 1;
+        }
+    }
+    try t.expectEqual(offsets.len, seen);
+}
+
 test "rust.names a capture that ends inside of a token prints as rustc prints it" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -710,7 +770,6 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const parse = @import("../syntax/parse.zig").parse;
     const one = .{ "$t:ty = $e:expr", "$t" };
     const many = .{ "$($n:tt : $t:ty)*", "$($n$t)*" };
     // Every text is rustc's.
@@ -738,12 +797,23 @@ test "rust.names a capture that ends inside of a token prints as rustc prints it
         )).?;
         const template = try tt.lex(a, symbols, case[0][1], .rust2021);
         const end: u32 = @intCast(template.tokens.tags.len - 1);
-        const out = try run(a, a, template, 0, end, input, captures, @fromBackingInt(1));
+        var variables: Variables = .empty;
+        var marks: std.ArrayList(ids.Mark) = .empty;
+        const context: ids.Context = @fromBackingInt(1);
+        const out = try marked(a, a, a, template, 0, end, input, captures, .{
+            .context = context,
+            .crate_keyword = context,
+            .dollar_crate = context,
+            .layers = .{ .macro = .none, .to = &marks, .transparent = false, .variables = &variables, .foreign = null },
+        });
         const view = try tt.index(a, symbols, out, @fromBackingInt(1));
         const text = try @import("builtin.zig").stringify(a, view, 0, @intCast(out.tags.len - 1));
         try t.expectEqualStrings(case[2], text);
         // What a procedural macro reads as the spacing of the `=`.
-        if (mem.indexOfScalar(Tag, out.tags, .eq)) |at|
-            try t.expectEqual(mem.endsWith(u8, case[2], "=u8"), out.origin.at(at).joint);
+        if (mem.indexOfScalar(Tag, out.tags, .eq)) |at| {
+            const eq = out.origin.at(at);
+            try t.expectEqual(mem.endsWith(u8, case[2], "=u8"), eq.joint);
+            try t.expect(variables.contains(.{ .span = eq.span, .context = eq.context }));
+        }
     }
 }
