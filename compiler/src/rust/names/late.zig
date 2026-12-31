@@ -122,7 +122,7 @@ pub const Walk = struct {
     stack: ArrayList(Entry) = .empty,
     regions: ArrayList(Region) = .empty,
     pending: ArrayList(Pending) = .empty,
-    /// The generic parameters named so far in the constants that `const_generics.zig` judges, which it takes out again.
+    /// The generic parameters named so far in the constant that `const_generics.zig` judges. Empty outside of one.
     parameter_uses: ArrayList(d.Origin) = .empty,
     constant_scope: const_generics.Scope = .unchecked,
     phase: enum { bounds, input, projection, output, body } = .body,

@@ -26,8 +26,11 @@ const testing = std.testing;
 pub const Scope = enum {
     /// No constant that is judged here, so nobody asks for the uses of parameters.
     unchecked,
+    /// Part of a type, under any rule but `Rule.standalone`.
     ordinary,
+    /// Part of a type, under `Rule.standalone`.
     standalone,
+    /// The value of a variant, which names no parameter at all.
     discriminant,
 
     /// Whether a bare name in a pattern can mean a const parameter. Elsewhere it binds a new local.
@@ -49,10 +52,9 @@ const Rule = enum {
     /// `generic_const_exprs`, and our own editions.
     unrestricted,
 
-    fn forType(c: *const Crate, at: Place) Rule {
-        const token = c.ast(at.buffer).token(at.node);
-        if (c.view(at.buffer).tokens.editionAt(@backingInt(token)).isBlaze() or
-            c.enables(known("generic_const_exprs"))) return .unrestricted;
+    /// The crate that is checked decides, not the one that a macro in the constant comes from.
+    fn forType(c: *const Crate) Rule {
+        if (c.options.edition.isBlaze() or c.enables(known("generic_const_exprs"))) return .unrestricted;
         if (!c.enables(known("gca_min_const_items"))) return .standalone;
         return if (c.enables(known("gca_macroless_args"))) .direct else .min_const_items;
     }
@@ -66,10 +68,11 @@ const Rule = enum {
 /// `items/lower.zig`.
 pub fn inType(w: *Walk, n: tree.Index, context: defs.ConstContext) anyerror!void {
     if (n == .none) return;
+    defer if (w.constant_scope == .unchecked) w.parameter_uses.clearRetainingCapacity();
     // A discriminant forbids every reference, even in a type or repeat count inside it.
     if (w.constant_scope == .discriminant) return w.constant(n, context);
     const at: Place = .{ .buffer = w.at.buffer, .node = n };
-    const rule = Rule.forType(w.c, at);
+    const rule = Rule.forType(w.c);
     var first = w.parameter_uses.items.len;
     try walk(w, n, context, if (rule == .standalone) .standalone else .ordinary);
     if (w.parameter_uses.items.len == first) return;
@@ -93,6 +96,7 @@ pub fn discriminant(w: *Walk, n: tree.Index) anyerror!void {
 fn walk(w: *Walk, n: tree.Index, context: defs.ConstContext, scope: Scope) anyerror!void {
     const outer = w.constant_scope;
     defer w.constant_scope = outer;
+    // A constant inside a stricter one stays as strict.
     if (scope != .ordinary or outer == .unchecked) w.constant_scope = scope;
     try w.constant(n, context);
 }
@@ -412,6 +416,27 @@ test "rust.names our own editions have the rule for the value of a variant only"
         .{ "enum E<const N: isize> { A = N }", .generic_discriminant },
     }) |case| {
         try expectCodes(case[0], .blaze, if (case[1]) |*code| code[0..1] else &.{});
+    }
+}
+
+test "rust.names the crate that is checked decides what a constant can name, not the crate of a macro" {
+    const macros =
+        "#[macro_export] macro_rules! ty { ($n:expr) => { [u8; $n] } } " ++
+        "#[macro_export] macro_rules! add { ($a:expr, $b:expr) => { [u8; $a + $b] } }";
+    const uses = "type A<const N: usize> = sample::ty!(N + 1); type B<const N: usize> = sample::add!(N, 1);";
+    for ([_]struct { ids.Edition, ids.Edition, []const defs.Code }{
+        .{ .rust2021, .blaze, &.{} },
+        .{ .blaze, .rust2021, &.{ .generic_operation, .generic_operation } },
+    }) |case| {
+        var sample: Sample = undefined;
+        try sample.init(macros, case[0]);
+        defer sample.deinit();
+        errdefer sample.print();
+        try testing.expectEqual(0, sample.crate.faults().len);
+        const user = try sample.user(uses, case[1]);
+        const faults = user.faults();
+        try testing.expectEqual(case[2].len, faults.len);
+        for (case[2], faults) |code, fault| try testing.expectEqual(code, fault.code);
     }
 }
 

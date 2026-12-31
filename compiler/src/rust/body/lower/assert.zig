@@ -73,7 +73,7 @@ fn clause(b: anytype, arg: I, failed: ids.Def) Error!h.Expr {
     const pattern = try b.pushPat(arg, .{ .tuple = .{ .start = bindings, .len = 2 } });
     const cond = try b.push(i, .{ .binary = .{ .op = x.op, .lhs = values[0], .rhs = values[1] } });
     const yes = try b.push(i, .{ .lit = .{ .bool = true } });
-    const path = try b.pathStore(.{ .base = .{ .res = .{ .def = failed } }, .args = &.{}, .rest = &.{} });
+    const path = try b.resolvedPath(.{ .def = failed });
     const callee = try b.push(i, .{ .path = path });
     const no = try b.push(i, .{ .call = .{ .callee = callee, .args = .{ .start = args, .len = 3 } } });
     const result = try b.push(i, .{ .if_ = .{ .cond = cond, .then = yes, .else_ = .of(no) } });

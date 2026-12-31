@@ -108,7 +108,7 @@ test "rust.items a direct constant keeps the identity of its parameter" {
     try t.expectError(error.Reported, source.check(direct ++ "fn f(x:[u8;gca!(3)+1]){}" ++ lang));
 }
 
-test "rust.items a constant that is a const parameter can share a name with a local in an array length" {
+test "rust.items a local in a constant can have the name of a const parameter" {
     const length = "fn f<const N:usize>(x:[u8;{let N=1;N}])";
     try t.expectEqual(null, try source.check(length ++ "->[u8;1]{x}" ++ lang));
     try t.expectEqual(.open_constant, try source.check(length ++ "{let N=1;}" ++ lang));

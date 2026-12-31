@@ -218,7 +218,7 @@ fn traced(b: anytype, i: I, value: E) Error!E {
     }
     const hook = b.trace_residual.?;
     if (hook == ids.Def.none) return value;
-    const path = try b.pathStore(.{ .base = .{ .res = .{ .def = hook } }, .args = &.{}, .rest = &.{} });
+    const path = try b.resolvedPath(.{ .def = hook });
     const callee = try b.push(i, .{ .path = path });
     const name = try b.push(i, .{ .lit = .{ .str = b.function_name } });
     const start = try reserve(u32, b.a, &b.words, 2);

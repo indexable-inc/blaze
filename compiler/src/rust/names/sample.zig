@@ -17,16 +17,33 @@ pub const Sample = struct {
     pub fn init(s: *Sample, source: Str, edition: ids.Edition) !void {
         s.arena = .init(testing.allocator);
         errdefer s.arena.deinit();
-        const a = s.arena.allocator();
-        try s.symbols.init(a);
+        try s.symbols.init(s.arena.allocator());
         errdefer s.symbols.deinit();
-        s.crate = try front.build(a, .{
+        s.crate = try s.build(0, "sample", source, edition, &.{});
+    }
+
+    /// Another crate, which depends on `crate`. It lives as long as the sample.
+    pub fn user(s: *Sample, source: Str, edition: ids.Edition) !front.Crate {
+        return s.build(1, "user", source, edition, &.{.{ .name = "sample", .crate = &s.crate }});
+    }
+
+    fn build(
+        s: *Sample,
+        id: u32,
+        name: Str,
+        source: Str,
+        edition: ids.Edition,
+        deps: []const front.Dependency,
+    ) !front.Crate {
+        const a = s.arena.allocator();
+        return front.build(a, .{
             .symbols = &s.symbols,
-            .id = @fromBackingInt(0),
-            .name = "sample",
+            .id = @fromBackingInt(id),
+            .name = name,
             .file = source,
             .read = read,
             .edition = edition,
+            .deps = try a.dupe(front.Dependency, deps),
         });
     }
 
