@@ -76,15 +76,25 @@ fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.image
 /// The tools of `store` with this blaze's worker. The pinned compiler takes the place of one that cannot be reached.
 fn usable(a: A, io: Io, home: S, store: host.images.Store) !?host.images.Parts {
     var parts = try host.images.Parts.installed(a, store) orelse return null;
-    if (!try reachable(io, parts.zig)) parts.zig = try host.images.Parts.compiler(a, home);
+    if (!try zigPresent(a, io, parts.zig)) parts.zig = try host.images.Parts.compiler(a, home);
     return whole(io, parts);
 }
 
-fn reachable(io: Io, file: S) !bool {
-    Io.Dir.cwd().access(io, file, .{}) catch |err| return switch (err) {
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied => false,
-        else => err,
-    };
+fn zigPresent(a: A, io: Io, root: S) !bool {
+    for ([_]struct { S, Io.File.Kind }{ .{ "zig", .file }, .{ "lib", .directory } }) |part| {
+        const name, const kind = part;
+        const stat = Io.Dir.cwd().statFile(io, try path.join(a, &.{ root, name }), .{}) catch |err|
+            return switch (err) {
+                error.FileNotFound,
+                error.NotDir,
+                error.AccessDenied,
+                error.PermissionDenied,
+                error.SymLinkLoop,
+                => false,
+                else => err,
+            };
+        if (stat.kind != kind) return false;
+    }
     return true;
 }
 
@@ -223,7 +233,7 @@ pub const Command = struct {
         if (!has_pin) return false;
         const parts = wanted orelse return false;
         if (try brokenStore(a, store)) return true;
-        return try reachable(store.io, parts.zig) and !try parts.same(a, store);
+        return try zigPresent(a, store.io, parts.zig) and !try parts.same(a, store);
     }
 
     /// An ordinary store (`roots == 0`) that is `stale` needs reinstallation; a populated corpus (`roots != 0`) keeps
@@ -275,7 +285,9 @@ pub const Command = struct {
                 replayed.close();
                 opened = null;
             } else if (wanted) |parts| {
-                if (try brokenStore(a, replayed.store)) try replacePublished(making, replayed, parts);
+                if (replayed.store.roots != 0 and try brokenStore(a, replayed.store)) {
+                    try replacePublished(making, replayed, parts);
+                }
             }
         }
         var published = opened orelse first: {
@@ -1032,6 +1044,13 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     try t.expect(!try wanted.same(a, brought));
     var ordinary = brought;
     ordinary.roots = 0;
+    for ([_]S{ "zig/zig", "zig/lib" }) |component| {
+        try tmp.dir.rename(component, tmp.dir, "away", t.io);
+        const fallback = (try usable(a, t.io, base, ordinary)).?;
+        try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fallback.zig);
+        try t.expect(!try Command.staleOrdinary(a, ordinary, wanted, true));
+        try tmp.dir.rename("away", tmp.dir, component, t.io);
+    }
     try t.expect(try Command.staleOrdinary(a, ordinary, wanted, true));
     ordinary = try making.installParts(home, wanted, null);
     try t.expect(!try Command.staleOrdinary(a, ordinary, try usable(a, t.io, base, ordinary), true));
