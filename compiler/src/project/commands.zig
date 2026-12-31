@@ -898,9 +898,12 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
                 "`zig build host-macros` in compiler/ puts them there\n",
             .{err},
         ),
+        error.NoPinnedZig => try w.writeAll(
+            "NoPinnedZig: a build script or a macro crate has to be made, and blaze has no Zig for this platform\n",
+        ),
         error.MissingScriptTools => try w.writeAll(
-            "MissingScriptTools: a build script has to run, but not all of its tools are in the store or beside " ++
-                "blaze. `zig build user` in compiler/ puts them beside it\n",
+            "MissingScriptTools: a build script or a macro crate has to be made, but not all tools for it are in " ++
+                "the store or beside blaze. `zig build user` in compiler/ puts them beside it\n",
         ),
         else => try w.print("{t}\n", .{err}),
     }

@@ -216,11 +216,12 @@ pub const Command = struct {
         return !try files.hasFile(store.io, try store.tool(a, "worker"));
     }
 
-    /// Whether `store` gives way to one with the `wanted` tools. While their Zig is missing it does not, as what it
-    /// holds can be read without: only a script that has to run fetches Zig.
+    /// Whether `store` gives way to one with the `wanted` tools. While their Zig is missing it does not, unless it is
+    /// broken: what a whole one holds can be read without, so only a script that has to run fetches Zig.
     fn stale(a: A, store: host.images.Store, wanted: ?host.images.Parts) !bool {
         const parts = wanted orelse return false;
-        return !try parts.same(a, store) and try reachable(store.io, parts.zig);
+        if (try brokenStore(a, store)) return true;
+        return try reachable(store.io, parts.zig) and !try parts.same(a, store);
     }
 
     /// An ordinary store (`roots == 0`) that is `stale` needs reinstallation; a populated corpus (`roots != 0`) keeps
@@ -229,7 +230,7 @@ pub const Command = struct {
         return store.roots == 0 and try stale(a, store, wanted);
     }
 
-    /// Installs `parts` beside an existing populated corpus without touching `ready`, swapping `target` only after the
+    /// Installs `parts` beside the tools of `target` without touching `ready`, swapping `target` only after the
     /// replacement opens.
     fn swapPublished(making: *const Making, target: *Replay, ready: host.images.Parts) !void {
         var store = try making.installParts(target.store.home, ready, target.store.known);
@@ -415,7 +416,7 @@ pub const Command = struct {
             } else false;
             // A store without all of its tools can have the worker of another blaze, which reads other limits.
             const wanted = self.wanted orelse return error.MissingScriptTools;
-            const parts = try ensure(making.a, making.io, wanted, making.w) orelse return error.MissingScriptTools;
+            const parts = try ensure(making.a, making.io, wanted, making.w) orelse return error.NoPinnedZig;
             try self.use(parts, mine);
             const probes: Place = try .open(a, self.published.store);
             defer probes.close();
@@ -1122,8 +1123,13 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try t.expect(try Command.stale(a, opened_own, new_parts));
 
     // 4. Broken store (missing installed worker binary): detected before replay fails.
+    // It gives way also while Zig is missing, unlike a whole one.
+    var without_zig = new_parts;
+    without_zig.zig = try at(a, base, "no-zig");
+    try t.expect(!try Command.stale(a, opened_own, without_zig));
     try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
     try t.expect(try Command.brokenStore(a, opened_own));
+    try t.expect(try Command.stale(a, opened_own, without_zig));
 
     // 5. Offline replay vs live execution through `Command.outputs` when the local Zig directory is absent:
     // a real cached build script replays with zero provisioning calls, while a cache miss triggers provisioning before
