@@ -71,6 +71,26 @@ pub const Seed = struct {
     limit: usize,
 };
 
+/// Validated graph and its definition place map borrowed from an earlier target on the same shelf.
+pub const Donor = struct {
+    graph: Graph,
+    places: []const u32,
+
+    pub fn unitName(d: *const Donor, unit: u32) u128 {
+        assert(unit < d.graph.units.len);
+        return d.graph.names[d.graph.units[unit].what / 4];
+    }
+};
+
+/// Pre-validated shared library-prefix reuse graph kept across targets on one shelf.
+pub const LoadedSeed = struct {
+    read_key: Key,
+    old: Graph,
+    places: []const u32,
+    red: DynamicBitSetUnmanaged,
+    buckets: IdMap(u128, u128),
+};
+
 /// The columns of a file, in its order: larger alignments first.
 const Graph = struct {
     names: []const u128 = &.{},
@@ -84,6 +104,15 @@ const Graph = struct {
     text: []const u8 = &.{},
 
     const columns = meta.fieldNames(Graph);
+
+    fn cloneDonorGraph(g: *const Graph, a: A) A.Error!Graph {
+        var out: Graph = .{};
+        inline for (.{ "names", "facts", "buckets", "steps", "units", "nodes", "edges" }) |name| {
+            const col = @field(g, name);
+            if (col.len != 0) @field(out, name) = try a.dupe(meta.Elem(@FieldType(Graph, name)), col);
+        }
+        return out;
+    }
 
     fn bytes(g: *const Graph, a: A, key: Key) A.Error![]align(16) u8 {
         var head: Head = .{ .key = key, .counts = undefined };
@@ -545,6 +574,77 @@ pub const Reuse = struct {
         return r;
     }
 
+    /// Parses and validates a shared library-prefix graph once so later targets on the same shelf skip re-validation.
+    pub fn loadSeed(
+        a: A,
+        backing: A,
+        db: *Database,
+        known: Facts,
+        seed: Seed,
+        workers: []const *Database.Worker,
+        team: Team,
+    ) !?LoadedSeed {
+        const seed_key = worldKey(db, &known, seed.key, seed.limit);
+        const g = Graph.read(seed.bytes, seed_key) orelse return null;
+        var r: Reuse = .{
+            .a = a,
+            .backing = backing,
+            .db = db,
+            .facts = known,
+            .buckets = try known.buckets(a),
+            .key = seed_key,
+            .read_key = seed_key,
+            .from_seed = true,
+            .seed_units = g.units.len,
+            .old = g,
+            .holds = .{},
+        };
+        try r.redden(workers, team);
+        return .{
+            .read_key = seed_key,
+            .old = r.old,
+            .places = r.places,
+            .red = r.red,
+            .buckets = r.buckets,
+        };
+    }
+
+    /// Opens a `beside` reuse view backed by a pre-validated `LoadedSeed` without re-reading or re-running `redden`.
+    pub fn besideFromSeed(
+        a: A,
+        backing: A,
+        db: *Database,
+        known: Facts,
+        key: Key,
+        loaded: *const LoadedSeed,
+    ) Reuse {
+        return .{
+            .a = a,
+            .backing = backing,
+            .db = db,
+            .facts = known,
+            .buckets = loaded.buckets,
+            .key = worldKey(db, &known, key, db.crates.unkept.len),
+            .read_key = loaded.read_key,
+            .from_seed = true,
+            .seed_units = loaded.old.units.len,
+            .old = loaded.old,
+            .places = loaded.places,
+            .red = loaded.red,
+            .holds = .{},
+        };
+    }
+
+    /// Clones only this target's validated graph columns and place map into `a` for later targets to borrow.
+    pub fn cloneDonor(r: *const Reuse, a: A) A.Error!Donor {
+        assert(r.old.units.len != 0);
+        assert(r.places.len == r.old.names.len);
+        return .{
+            .graph = try r.old.cloneDonorGraph(a),
+            .places = try a.dupe(u32, r.places),
+        };
+    }
+
     /// The name of old answer `i`, or null where it does not hold.
     pub fn heldBeside(r: *const Reuse, i: usize) ?u128 {
         return if (r.red.isSet(flat(&r.old, .{ .kind = .unit, .index = @intCast(i) })))
@@ -844,7 +944,7 @@ pub const Reuse = struct {
         if (r.unchanged(lanes)) return null;
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes);
+        var k: Keep = try .init(arena.allocator(), r, lanes, &.{}, null);
         for (lanes, 0..) |l, lane| {
             for (l.units.items) |u| {
                 const at = u.position * 4 + @backingInt(u.ask);
@@ -857,7 +957,9 @@ pub const Reuse = struct {
         for (g.units, 0..) |u, i| {
             if (r.places.len != 0 and !r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
                 const at = r.places[u.what / 4];
-                if (at != gone) try k.unit(at, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(u.from));
+                if (at != gone) {
+                    try k.unit(at, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(0, u.from));
+                }
             }
         }
         for (r.made.items) |p| try k.piece(p.name, try k.now(0, p.from), p.text);
@@ -865,7 +967,7 @@ pub const Reuse = struct {
             if (if (r.taken) |*t| !t.isSet(i) else r.red.isSet(flat(g, .{ .kind = .piece, .index = @intCast(i) }))) {
                 continue;
             }
-            try k.piece(p.name, try k.before(p.from), g.text[p.start..][0..p.len]);
+            try k.piece(p.name, try k.before(0, p.from), g.text[p.start..][0..p.len]);
         }
         try k.drain();
         const out = try r.writtenWithKey(a, &k, workers, team, r.key);
@@ -905,8 +1007,7 @@ pub const Reuse = struct {
         }
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes);
-        k.crate_limit = limit;
+        var k: Keep = try .init(arena.allocator(), r, lanes, &.{}, limit);
         var seen: DynamicBitSetUnmanaged = try .initEmpty(k.a, r.facts.names.len * 4);
         for (lanes, 0..) |l, lane| {
             for (l.units.items) |u| {
@@ -928,7 +1029,7 @@ pub const Reuse = struct {
                 const at = pos * 4 + u.what % 4;
                 if (seen.isSet(at)) continue;
                 seen.set(at);
-                try k.unit(pos, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(u.from));
+                try k.unit(pos, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(0, u.from));
             }
         }
         if (k.units.items.len == 0) return null;
@@ -983,10 +1084,14 @@ pub const Reuse = struct {
         return count;
     }
 
-    /// An answer of `beside`: one that a lane made, or an old one by its number.
+    /// An answer of `beside`: one that a lane made, an old one by its number, or one from a borrowed donor graph.
     pub const Beside = struct {
         name: u128,
-        from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: u32 },
+        from: union(enum) {
+            made: struct { lane: usize, ref: reads.Ref },
+            held: u32,
+            donor: struct { id: u32, unit: u32 },
+        },
     };
 
     /// A graph of `list`. Clears those of `keep` that read something which went wrong or that nobody recorded: they
@@ -997,10 +1102,11 @@ pub const Reuse = struct {
         list: []const Beside,
         keep: []bool,
         lanes: []const *const Reads,
+        donors: []const Donor,
         workers: []const *Database.Worker,
         team: Team,
     ) !?[]align(16) const u8 {
-        const out = try r.saveBesideWith(a, list, keep, lanes, workers, team, r.key, null) orelse return null;
+        const out = try r.saveBesideWith(a, list, keep, lanes, donors, workers, team, r.key, null) orelse return null;
         r.old = .{};
         return out;
     }
@@ -1013,6 +1119,7 @@ pub const Reuse = struct {
         list: []const Beside,
         keep: []bool,
         lanes: []const *const Reads,
+        donors: []const Donor,
         workers: []const *Database.Worker,
         team: Team,
         shared_key: Key,
@@ -1020,7 +1127,7 @@ pub const Reuse = struct {
     ) !?[]align(16) const u8 {
         assert(limit > r.facts.crates);
         assert(limit < r.db.crates.unkept.len);
-        return r.saveBesideWith(a, list, keep, lanes, workers, team, r.worldUpTo(shared_key, limit), limit);
+        return r.saveBesideWith(a, list, keep, lanes, donors, workers, team, r.worldUpTo(shared_key, limit), limit);
     }
 
     fn saveBesideWith(
@@ -1029,6 +1136,7 @@ pub const Reuse = struct {
         list: []const Beside,
         keep: []bool,
         lanes: []const *const Reads,
+        donors: []const Donor,
         workers: []const *Database.Worker,
         team: Team,
         out_key: Key,
@@ -1037,13 +1145,17 @@ pub const Reuse = struct {
         for (lanes) |l| if (l.broken) return null;
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes);
-        k.crate_limit = crate_limit;
+        var k: Keep = try .init(arena.allocator(), r, lanes, donors, crate_limit);
         for (list, keep) |x, yes| {
             if (yes) {
                 const from = switch (x.from) {
                     .made => |m| try k.now(m.lane, m.ref),
-                    .held => |i| try k.before(r.old.units[i].from),
+                    .held => |i| try k.before(0, r.old.units[i].from),
+                    .donor => |d| blk: {
+                        assert(d.id < donors.len);
+                        assert(d.unit < donors[d.id].graph.units.len);
+                        break :blk try k.before(1 + d.id, donors[d.id].graph.units[d.unit].from);
+                    },
                 };
                 try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
                 try k.names.append(k.a, x.name);
@@ -1201,13 +1313,17 @@ const Keep = struct {
     step_at: []u32,
     lane_node: [][]u32,
     lane_bucket: [][]u32,
-    old_node: []u32,
-    old_bucket: []u32,
+    /// Source 0 is `r.old`; sources `1..` are borrowed `Donor` graphs from earlier targets on the same shelf.
+    sources: []const Donor,
+    source_node: [][]u32,
+    source_bucket: [][]u32,
     bucket_at: IdMap(u128, u32) = .empty,
     /// By slot: the lane that made the answer, and the place in its `steps`.
     made: []Made,
     /// Optional exclusive crate upper bound for shared library-prefix graphs.
     crate_limit: ?usize = null,
+    /// Indexed bucket names whose owner or self-key definition lies at or above `crate_limit`.
+    forbidden_buckets: IdMap(u128, void) = .empty,
     saw_faulty: bool = false,
 
     fn markFaulty(k: *Keep) Vertex {
@@ -1215,9 +1331,13 @@ const Keep = struct {
         return .faulty;
     }
 
+    fn defInLimit(limit: usize, d: Def) bool {
+        return d == Def.none or (!d.isMade() and d.crate < limit);
+    }
+
     fn inLimit(k: *const Keep, d: Def) bool {
         const limit = k.crate_limit orelse return true;
-        return d == Def.none or (!d.isMade() and d.crate < limit);
+        return defInLimit(limit, d);
     }
 
     fn posInLimit(k: *const Keep, position: usize) bool {
@@ -1228,12 +1348,13 @@ const Keep = struct {
 
     const none = math.maxInt(u32);
     const Made = struct { lane: u32 = none, at: u32 = 0 };
+    const SourceRef = struct { source: u32, index: u32 };
     /// A node to fill, or a step to give its `from`.
     const Work = union(enum) {
         node: struct { lane: u32, from: u32, to: u32 },
-        old_node: struct { from: u32, to: u32 },
+        old_node: struct { source: u32, from: u32, to: u32 },
         step: struct { slot: u32, to: u32 },
-        old_step: struct { from: u32, to: u32 },
+        old_step: struct { source: u32, from: u32, to: u32 },
     };
 
     fn blank(a: A, n: usize) A.Error![]u32 {
@@ -1242,7 +1363,13 @@ const Keep = struct {
         return out;
     }
 
-    fn init(a: A, r: *const Reuse, lanes: []const *const Reads) A.Error!Keep {
+    fn init(
+        a: A,
+        r: *const Reuse,
+        lanes: []const *const Reads,
+        donors: []const Donor,
+        crate_limit: ?usize,
+    ) A.Error!Keep {
         const count = r.facts.names.len;
         const made = try a.alloc(Made, count * width);
         @memset(made, .{});
@@ -1254,6 +1381,30 @@ const Keep = struct {
             // One that is given twice says the same twice.
             for (l.steps.items, 0..) |s, i| made[s.slot] = .{ .lane = @intCast(lane), .at = @intCast(i) };
         }
+        const sources = try a.alloc(Donor, 1 + donors.len);
+        sources[0] = .{ .graph = r.old, .places = r.places };
+        @memcpy(sources[1..], donors);
+        const source_node = try a.alloc([]u32, sources.len);
+        const source_bucket = try a.alloc([]u32, sources.len);
+        var cap_names: usize = 0;
+        var cap_facts: usize = 0;
+        var cap_buckets: usize = 0;
+        var cap_steps: usize = 0;
+        var cap_units: usize = 0;
+        var cap_nodes: usize = 0;
+        var cap_edges: usize = 0;
+        for (sources, source_node, source_bucket) |src, *sn, *sb| {
+            assert(src.graph.units.len == 0 or src.places.len == src.graph.names.len);
+            sn.* = try blank(a, src.graph.nodes.len);
+            sb.* = try blank(a, src.graph.buckets.len);
+            cap_names = @max(cap_names, src.graph.names.len);
+            cap_facts = @max(cap_facts, src.graph.facts.len);
+            cap_buckets = @max(cap_buckets, src.graph.buckets.len);
+            cap_steps = @max(cap_steps, src.graph.steps.len);
+            cap_units = @max(cap_units, src.graph.units.len);
+            cap_nodes = @max(cap_nodes, src.graph.nodes.len);
+            cap_edges = @max(cap_edges, src.graph.edges.len);
+        }
         var k: Keep = .{
             .a = a,
             .r = r,
@@ -1263,20 +1414,42 @@ const Keep = struct {
             .step_at = try blank(a, count * width),
             .lane_node = nodes,
             .lane_bucket = buckets,
-            .old_node = try blank(a, r.old.nodes.len),
-            .old_bucket = try blank(a, r.old.buckets.len),
+            .sources = sources,
+            .source_node = source_node,
+            .source_bucket = source_bucket,
             .made = made,
+            .crate_limit = crate_limit,
         };
-        // Most edits leave a graph of about the old size.
-        const old = &r.old;
-        try k.names.ensureTotalCapacity(a, old.names.len + old.names.len / 8);
-        try k.facts.ensureTotalCapacity(a, old.facts.len + old.facts.len / 8);
-        try k.buckets.ensureTotalCapacity(a, old.buckets.len + old.buckets.len / 8);
-        try k.steps.ensureTotalCapacity(a, old.steps.len + old.steps.len / 8);
-        try k.units.ensureTotalCapacity(a, old.units.len + old.units.len / 8);
-        try k.nodes.ensureTotalCapacity(a, old.nodes.len + old.nodes.len / 8);
-        try k.edges.ensureTotalCapacity(a, old.edges.len + old.edges.len / 8);
-        try k.work.ensureTotalCapacity(a, old.nodes.len + old.steps.len);
+        if (crate_limit) |limit| {
+            if (cap_buckets != 0) {
+                const Tag = meta.Tag(query.SelfKey);
+                var it = r.db.index.ranges.iterator();
+                while (it.next()) |e| {
+                    const owner = Def.fromRaw(e.key_ptr.owner);
+                    const payload_bad = (e.key_ptr.tag == @backingInt(Tag.def) or
+                        e.key_ptr.tag == @backingInt(Tag.dynamic)) and
+                        !defInLimit(limit, Def.fromRaw(e.key_ptr.payload));
+                    if (!defInLimit(limit, owner) or payload_bad) {
+                        const key: reads.Bucket = .{
+                            e.key_ptr.owner,
+                            e.key_ptr.tag,
+                            e.key_ptr.payload,
+                            @backingInt(e.key_ptr.name),
+                        };
+                        try k.forbidden_buckets.put(a, r.facts.bucketName(key), {});
+                    }
+                }
+            }
+        }
+        // Most edits leave a graph of about the old or donor size.
+        try k.names.ensureTotalCapacity(a, cap_names + cap_names / 8);
+        try k.facts.ensureTotalCapacity(a, cap_facts + cap_facts / 8);
+        try k.buckets.ensureTotalCapacity(a, cap_buckets + cap_buckets / 8);
+        try k.steps.ensureTotalCapacity(a, cap_steps + cap_steps / 8);
+        try k.units.ensureTotalCapacity(a, cap_units + cap_units / 8);
+        try k.nodes.ensureTotalCapacity(a, cap_nodes + cap_nodes / 8);
+        try k.edges.ensureTotalCapacity(a, cap_edges + cap_edges / 8);
+        try k.work.ensureTotalCapacity(a, cap_nodes + cap_steps);
         try k.facts.append(a, .{ .digest = 0, .what = none });
         return k;
     }
@@ -1343,7 +1516,7 @@ const Keep = struct {
     }
 
     /// An answer that this run made is taken before an old one, which can hold and still have read other things.
-    fn step(k: *Keep, slot: u32, old: ?u32) A.Error!Vertex {
+    fn step(k: *Keep, slot: u32, old: ?SourceRef) A.Error!Vertex {
         if (!k.posInLimit(slot / width)) return k.markFaulty();
         const at = &k.step_at[slot];
         if (at.* == none) {
@@ -1352,7 +1525,7 @@ const Keep = struct {
             if (!fresh and old == null) return k.markFaulty();
             at.* = @intCast(k.steps.items.len);
             try k.steps.append(k.a, .{
-                .digest = if (fresh) 0 else k.r.old.steps[old.?].digest,
+                .digest = if (fresh) 0 else k.sources[old.?.source].graph.steps[old.?.index].digest,
                 .what = @intCast(try k.name(slot / width) * width + slot % width),
                 .from = .nothing,
             });
@@ -1362,7 +1535,7 @@ const Keep = struct {
                 if (fresh)
                     .{ .step = .{ .slot = slot, .to = at.* } }
                 else
-                    .{ .old_step = .{ .from = old.?, .to = at.* } },
+                    .{ .old_step = .{ .source = old.?.source, .from = old.?.index, .to = at.* } },
             );
         }
         return .{ .kind = .step, .index = @intCast(at.*) };
@@ -1394,26 +1567,35 @@ const Keep = struct {
         };
     }
 
-    /// Something of the old graph that holds, so that all it read is still there.
-    fn before(k: *Keep, v: Vertex) (A.Error || error{StaleRead})!Vertex {
+    /// Something of an old or donor graph that holds, so that all it read is still there.
+    fn before(k: *Keep, source: u32, v: Vertex) (A.Error || error{StaleRead})!Vertex {
         if (v == Vertex.nothing) return v;
-        const g = &k.r.old;
+        assert(source < k.sources.len);
+        const src = &k.sources[source];
+        const g = &src.graph;
         switch (v.kind) {
             .fact => {
                 const what = g.facts[v.index].what;
-                if (v.index == 0 or k.r.places[what / 4] == Reuse.gone) return error.StaleRead;
-                return k.fact(k.r.places[what / 4], what % 4);
+                if (v.index == 0 or src.places[what / 4] == Reuse.gone) return error.StaleRead;
+                return k.fact(src.places[what / 4], what % 4);
             },
-            .bucket => return k.bucket(&k.old_bucket[v.index], g.buckets[v.index].name),
+            .bucket => {
+                const called = g.buckets[v.index].name;
+                if (k.forbidden_buckets.contains(called)) return k.markFaulty();
+                return k.bucket(&k.source_bucket[source][v.index], called);
+            },
             .node => return k.node(
-                &k.old_node[v.index],
-                @as(@FieldType(Work, "old_node"), .{ .from = v.index, .to = 0 }),
+                &k.source_node[source][v.index],
+                @as(@FieldType(Work, "old_node"), .{ .source = source, .from = v.index, .to = 0 }),
                 .old_node,
             ),
             .step => {
                 const what = g.steps[v.index].what;
-                if (k.r.places[what / width] == Reuse.gone) return error.StaleRead;
-                return k.step(@intCast(k.r.places[what / width] * width + what % width), v.index);
+                if (src.places[what / width] == Reuse.gone) return error.StaleRead;
+                return k.step(
+                    @intCast(src.places[what / width] * width + what % width),
+                    .{ .source = source, .index = v.index },
+                );
             },
             .unit, .piece => return error.StaleRead,
         }
@@ -1431,9 +1613,10 @@ const Keep = struct {
                 k.nodes.items[x.to] = .{ .start = @intCast(first), .len = @intCast(k.edges.items.len - first) };
             },
             .old_node => |x| {
-                const n = k.r.old.nodes[x.from];
+                const g = &k.sources[x.source].graph;
+                const n = g.nodes[x.from];
                 const first = k.edges.items.len;
-                for (k.r.old.edges[n.start..][0..n.len]) |v| try k.edges.append(k.a, try k.before(v));
+                for (g.edges[n.start..][0..n.len]) |v| try k.edges.append(k.a, try k.before(x.source, v));
                 k.nodes.items[x.to] = .{ .start = @intCast(first), .len = n.len };
             },
             .step => |x| {
@@ -1442,7 +1625,7 @@ const Keep = struct {
                 k.steps.items[x.to].from = from;
             },
             .old_step => |x| {
-                const from = try k.before(k.r.old.steps[x.from].from);
+                const from = try k.before(x.source, k.sources[x.source].graph.steps[x.from].from);
                 k.steps.items[x.to].from = from;
             },
         };
