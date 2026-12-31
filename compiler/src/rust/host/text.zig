@@ -10,7 +10,7 @@ const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
 const S = []const u8;
 const Literal = @FieldType(b.Tree, "literal");
-const max_depth = 256;
+const max_depth = @import("../nesting.zig").limit;
 
 pub fn literal(src: S, span: b.Span) !Literal {
     if (src.len == 0) return error.InvalidMacroText;
