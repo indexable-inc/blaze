@@ -1,6 +1,8 @@
 //! `if a < b && c < d` is two blocks, of which the second asks the second question. If asking it costs no more than the
-//! branch before it, one block asks both, and one branch reads the answer. This is for a target that compares under a
-//! condition, so that both questions are one sequence without a truth value in a register (`Sequence`).
+//! branch before it, one block asks both, and one branch reads the answer. Under `.conditional_compare`, this targets
+//! an ISA that compares under a condition so both questions become one sequence without a truth value in a register
+//! (`Sequence`). Under `.collapsed_only`, it joins only pairs that an algebraic rule collapses into a single
+//! comparison, leaving unrelated short-circuiting branches intact.
 //!
 //! It runs on a function that is about to be emitted. Everything before it learns from the branches as they were
 //! written.
@@ -75,21 +77,28 @@ fn describeTo(f: *const F, v: Id, inside: anytype, depth: u8) ?Sequence {
     return Sequence.both(l, r, op);
 }
 
+pub const Mode = enum {
+    /// Join sequences of comparisons within budget for targets with conditional compares.
+    conditional_compare,
+    /// Join only pairs that algebraically collapse into a single comparison.
+    collapsed_only,
+};
+
 /// `lowered` is a copy of `original` that may change. It is made here when there was none.
-pub fn lower(scratch: A, original: *const F, lowered: *?F) !void {
+pub fn lower(scratch: A, original: *const F, lowered: *?F, mode: Mode) !void {
     if (!@import("../passes.zig").runs(.joined_branches)) return;
     const seen: *const F = if (lowered.*) |*f| f else original;
     var arena = heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
-    var work = try Work.init(arena.allocator(), seen);
+    var work = try Work.init(arena.allocator(), seen, mode);
     if (!try work.join()) return;
     if (lowered.* == null) lowered.* = try original.clone(scratch);
     try work.write(scratch, &lowered.*.?);
 }
 
 /// For a function that is its own copy. False: it stays as it is.
-pub fn run(a: A, f: *F, scratch: A) !bool {
-    var work = try Work.init(scratch, f);
+pub fn run(a: A, f: *F, scratch: A, mode: Mode) !bool {
+    var work = try Work.init(scratch, f, mode);
     if (!try work.join()) return false;
     try work.write(a, f);
     return true;
@@ -113,6 +122,7 @@ const Join = struct { op: ssa.Op, l: Id, r: Id };
 const Work = struct {
     a: A,
     f: *const F,
+    mode: Mode,
     chains: []?Chain,
     /// The block that runs after this one, whatever its branch said.
     next: []Block,
@@ -148,7 +158,7 @@ const Work = struct {
         }
     };
 
-    fn init(a: A, f: *const F) !Work {
+    fn init(a: A, f: *const F, mode: Mode) !Work {
         const uses = try a.alloc(u32, f.insts.len);
         @memset(uses, 0);
         for (0..uses.len) |i| {
@@ -159,6 +169,7 @@ const Work = struct {
         const w: Work = .{
             .a = a,
             .f = f,
+            .mode = mode,
             .uses = uses,
             .chains = try a.alloc(?Chain, n),
             .next = try a.alloc(Block, n),
@@ -187,6 +198,7 @@ const Work = struct {
     /// Lets `b` take over one of the two blocks after it.
     fn step(w: *Work, b: Block) !bool {
         const c = w.chains[b] orelse return false;
+        if (w.mode == .collapsed_only and c.asks >= w.f.insts.len) return false;
         for ([_]Block{ c.yes, c.no }, [_]Block{ c.no, c.yes }) |second, other| {
             if (second == b or second == 0 or w.f.predsOf(second).len != 1) continue;
             const s = w.chains[second] orelse continue;
@@ -201,6 +213,7 @@ const Work = struct {
             const mate = w.partner(c.asks, op);
             var extra = s.extra orelse continue;
             const free = try w.saved(op, mate, s.asks, turn, w.f.blocks.items[second].inst_start);
+            if (w.mode == .collapsed_only and free == null) continue;
             if (free) |constants| extra -= constants;
             if (extra > @import("choices.zig").limits.joined) continue;
             if (turn) try w.opposite(s.asks);
@@ -251,7 +264,10 @@ const Work = struct {
         defer if (turn) w.known.?.flip(r);
         const found = rules.apply(known, op, l, r) orelse return null;
         if (found != .op or found.op.third != null) return null;
-        for ([_]rules.Replacement.Operand{ found.op.l, found.op.r }) |side| if (!short(known, side)) return null;
+        if (w.mode == .collapsed_only and !found.op.op.isCompare()) return null;
+        for ([_]rules.Replacement.Operand{ found.op.l, found.op.r }) |side| {
+            if (!short(known, side) or mentions(side, l) or mentions(side, r)) return null;
+        }
         var constants: u32 = 0;
         for ([_]Id{ known.lhs[r], known.rhs[r] }) |v| {
             if (known.is_const.get(v) and known.values[v] > 31 and w.uses[v] == 1 and v > from and v < r) {
@@ -314,12 +330,14 @@ const Work = struct {
         const r = try w.emit(p, f, j.r);
         if (try w.saved(j.op, l, r, false, NONE) != null) {
             const to = rules.apply(&w.known.?.facts, j.op, l, r).?.op;
+            if (w.mode == .collapsed_only) std.debug.assert(to.op.isCompare());
             const left = try word(p, to.l);
             const right = try word(p, to.r);
             // Nobody else reads them.
             for ([_]Id{ l, r }) |old| f.insts.set(old, .{ .op = .nop, .ty = .void });
             return p.emit(.{ .op = to.op, .ty = .i1, .lhs = left, .rhs = right });
         }
+        std.debug.assert(w.mode != .collapsed_only);
         return p.emit(.{ .op = j.op, .ty = .i1, .lhs = l, .rhs = r });
     }
 };
@@ -349,6 +367,14 @@ fn short(known: *const rules.Facts, operand: rules.Replacement.Operand) bool {
         .value => |id| !known.is_const.get(id) or known.values[id] < 4096,
         .constant => |c| c < 4096,
         .inner => |to| short(known, .of(to.l)) and short(known, .of(to.r)),
+    };
+}
+
+fn mentions(operand: rules.Replacement.Operand, id: Id) bool {
+    return switch (operand) {
+        .value => |v| v == id,
+        .constant => false,
+        .inner => |to| mentions(.of(to.l), id) or mentions(.of(to.r), id),
     };
 }
 
@@ -499,7 +525,7 @@ test "two questions with one way out are one branch, whichever answers lead ther
                 const a = arena.allocator();
                 const before = try example(a, .{ one, two }, way & 1 != 0, way & 2 != 0, .comparison);
                 var after = try before.clone(a);
-                try t.expect(try run(a, &after, a));
+                try t.expect(try run(a, &after, a, .conditional_compare));
                 try ssa.validateFunc(a, &after, null);
                 try t.expectEqual(1, branches(&after));
                 const m: ssa.Module = .{};
@@ -530,7 +556,7 @@ test "the second question stays behind its branch if it does more than compare" 
             defer arena.deinit();
             const a = arena.allocator();
             var f = try example(a, .{ .cmp_ult, .cmp_lt }, way & 1 != 0, way & 2 != 0, second);
-            try t.expectEqual(second == .comparison, try run(a, &f, a));
+            try t.expectEqual(second == .comparison, try run(a, &f, a, .conditional_compare));
             try t.expectEqual(if (second == .comparison) @as(usize, 1) else 2, branches(&f));
         }
     }
@@ -576,19 +602,182 @@ test "two questions about one word are one about its distance from the first end
         b.switchToBlock(outside);
         try b.ret(try b.constU64(0));
         const before = try b.finish();
-        var after = try before.clone(a);
-        try t.expect(try run(a, &after, a));
-        try ssa.validateFunc(a, &after, null);
-        var compares: usize = 0;
-        for (after.insts.items(.op)) |op| compares += @intFromBool(isComparison(op));
-        try t.expectEqual([2]usize{ 1, 1 }, .{ compares, branches(&after) });
+        for ([_]Mode{ .conditional_compare, .collapsed_only }) |mode| {
+            var after = try before.clone(a);
+            try t.expect(try run(a, &after, a, mode));
+            try ssa.validateFunc(a, &after, null);
+            var compares: usize = 0;
+            var joins: usize = 0;
+            for (after.insts.items(.op)) |op| {
+                compares += @intFromBool(isComparison(op));
+                joins += @intFromBool(isJoin(op));
+            }
+            try t.expectEqual([3]usize{ 1, 0, 1 }, .{ compares, joins, branches(&after) });
+            const m: ssa.Module = .{};
+            for ([_]u64{ 0, 39, 40, 41, 89, 90, 91, 130, 1 << 63, std.math.maxInt(u64) }) |word_| {
+                var i = ssa.Interp.init(a, &m, .{});
+                try t.expectEqual(
+                    @intFromBool(word_ >= 40 and word_ <= 90),
+                    try (try i.run(&after, &.{.{ .word = word_ }})).bits(),
+                );
+            }
+        }
+    }
+}
+
+test "collapsed_only keeps unrelated branches short-circuiting and collapses adjacent range checks" {
+    const t = std.testing;
+    // Unrelated comparisons must stay two short-circuiting branches with no bit_and/bit_or join.
+    for (0..4) |way| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var f = try example(a, .{ .cmp_eq, .cmp_ult }, way & 1 != 0, way & 2 != 0, .comparison);
+        try t.expect(!try run(a, &f, a, .collapsed_only));
+        try t.expectEqual(@as(usize, 2), branches(&f));
+        for (f.insts.items(.op)) |op| try t.expect(!isJoin(op));
+    }
+
+    // Leading unrelated check + trailing range check: first stays a branch, trailing pair collapses.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "guard_then_range", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const tag = try b.param(0);
+        const x = try b.param(1);
+        const check_lo = try b.createBlock();
+        const check_hi = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(92)), check_lo, no);
+        b.switchToBlock(check_lo);
+        try b.branch(try b.cmp(.cmp_ule, try b.constU64(40), x), check_hi, no);
+        b.switchToBlock(check_hi);
+        try b.branch(try b.cmp(.cmp_ule, x, try b.constU64(90)), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(no);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        try t.expect(try run(a, &f, a, .collapsed_only));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, 2), branches(&f));
+        for (f.insts.items(.op)) |op| try t.expect(!isJoin(op));
         const m: ssa.Module = .{};
-        for ([_]u64{ 0, 39, 40, 41, 89, 90, 91, 130, 1 << 63, std.math.maxInt(u64) }) |word_| {
+        for ([_]u64{ 0, 92 }) |tag_v| {
+            for ([_]u64{ 0, 39, 40, 90, 91 }) |x_v| {
+                var i = ssa.Interp.init(a, &m, .{});
+                try t.expectEqual(
+                    @intFromBool(tag_v == 92 and x_v >= 40 and x_v <= 90),
+                    try (try i.run(&f, &.{ .{ .word = tag_v }, .{ .word = x_v } })).bits(),
+                );
+            }
+        }
+    }
+
+    // Three overlapping range bounds: first pair collapses, third stays its own branch with no join op.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "triple_range", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const c2 = try b.createBlock();
+        const c3 = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ule, try b.constU64(10), x), c2, no);
+        b.switchToBlock(c2);
+        try b.branch(try b.cmp(.cmp_ule, x, try b.constU64(50)), c3, no);
+        b.switchToBlock(c3);
+        try b.branch(try b.cmp(.cmp_ule, try b.constU64(20), x), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(no);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        try t.expect(try run(a, &f, a, .collapsed_only));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, 2), branches(&f));
+        for (f.insts.items(.op)) |op| try t.expect(!isJoin(op));
+        const m: ssa.Module = .{};
+        for ([_]u64{ 0, 9, 10, 19, 20, 50, 51 }) |x_v| {
             var i = ssa.Interp.init(a, &m, .{});
             try t.expectEqual(
-                @intFromBool(word_ >= 40 and word_ <= 90),
-                try (try i.run(&after, &.{.{ .word = word_ }})).bits(),
+                @intFromBool(x_v >= 20 and x_v <= 50),
+                try (try i.run(&f, &.{.{ .word = x_v }})).bits(),
             );
         }
+    }
+
+    // Reverse-numbered blocks where the successor range collapses first (blocks 1+2 before block 3):
+    // block 3 (`x <= 80`) would pair with block 1 (`40 <= x`), but must not merge after block 1 already collapsed.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "reverse_order_range", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const check_lo = try b.createBlock();
+        const check_hi = try b.createBlock();
+        const guard = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.jump(guard);
+        b.switchToBlock(guard);
+        try b.branch(try b.cmp(.cmp_ule, x, try b.constU64(80)), check_lo, no);
+        b.switchToBlock(check_lo);
+        try b.branch(try b.cmp(.cmp_ule, try b.constU64(40), x), check_hi, no);
+        b.switchToBlock(check_hi);
+        try b.branch(try b.cmp(.cmp_ule, x, try b.constU64(90)), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(no);
+        try b.ret(try b.constU64(0));
+        var f = try b.finish();
+        try t.expect(try run(a, &f, a, .collapsed_only));
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(@as(usize, 2), branches(&f));
+        for (f.insts.items(.op)) |op| try t.expect(!isJoin(op));
+        const m: ssa.Module = .{};
+        for ([_]u64{ 0, 39, 40, 80, 81, 90, 91 }) |x_v| {
+            var i = ssa.Interp.init(a, &m, .{});
+            try t.expectEqual(
+                @intFromBool(x_v >= 40 and x_v <= 80),
+                try (try i.run(&f, &.{.{ .word = x_v }})).bits(),
+            );
+        }
+    }
+
+    // Eligible range pair whose common exit has differing phi inputs must not collapse.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "phi_diff_range", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const check_hi = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        try b.declareVar(0, .u64);
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(10));
+        try b.branch(try b.cmp(.cmp_ule, try b.constU64(40), x), check_hi, no);
+        b.switchToBlock(check_hi);
+        try b.writeVar(0, check_hi, try b.constU64(20));
+        try b.branch(try b.cmp(.cmp_ule, x, try b.constU64(90)), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(no);
+        try b.ret(try b.readVar(0, no));
+        var f = try b.finish();
+        try t.expect(!try run(a, &f, a, .collapsed_only));
+        try t.expectEqual(@as(usize, 2), branches(&f));
     }
 }

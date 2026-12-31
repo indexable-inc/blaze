@@ -75,6 +75,11 @@ pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
 
 pub const Dispatch = struct {
     vtables: virtual.Registry = .{},
+    /// Upcasts `from` (dyn Sub) -> `to` (dyn Super) observed in any reached body or static.
+    upcasts: std.AutoArrayHashMapUnmanaged(virtual.Key, void) = .empty,
+    /// Active constant/promoted evaluations record upcasts here so cached records replay them.
+    const_upcast_depth: u32 = 0,
+    const_upcast_log: std.ArrayList(virtual.Key) = .empty,
     resolved: IdMap(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
@@ -485,6 +490,10 @@ pub const Dispatch = struct {
     /// A pointer to one object becomes a pointer to another, so what both tables look like must be known.
     pub fn recast(self: *Dispatch, queue: anytype, from: T, to: T) !void {
         if (from == to) return;
+        const edge: virtual.Key = .{ .source = from, .interface = to };
+        if (queue.asks) |asks| try asks.add(.{ .recast = .{ .source = from, .interface = to } });
+        if (self.const_upcast_depth != 0) try self.const_upcast_log.append(queue.a, edge);
+        try self.upcasts.put(queue.a, edge, {});
         for ([_]T{ from, to }) |object| _ = try self.interface(queue, object);
     }
 

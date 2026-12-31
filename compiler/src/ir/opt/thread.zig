@@ -2,6 +2,7 @@
 //! goes straight on.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const cfg = @import("cfg.zig");
 const cost = @import("cost.zig");
 const repair = @import("repair.zig");
 const A = std.mem.Allocator;
@@ -175,7 +176,7 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *ArrayList(repair.Copy)) !
     const preds: u32 = @intCast(f.block_preds.items.len);
     for (ways) |way| {
         try f.block_preds.append(a, way.from);
-        retarget(f, way.from, over, new);
+        cfg.retarget(f, way.from, over, new);
         leave(f, over, way.from);
     }
     try f.blocks.append(a, .{
@@ -191,19 +192,6 @@ fn copy(a: A, f: *F, s: A, ways: []const Way, copies: *ArrayList(repair.Copy)) !
 pub fn incoming(f: *const F, phi: ssa.Inst, from: Block) Id {
     for (f.phi_incomings.items[phi.lhs..][0..phi.rhs]) |inc| if (inc.block == from) return inc.value;
     unreachable;
-}
-
-pub fn retarget(f: *F, from: Block, old: Block, new: Block) void {
-    const id = f.blocks.items[from].inst_end - 1;
-    var x = f.insts.get(id);
-    if (x.op == .jump) {
-        std.debug.assert(x.aux == old);
-        x.aux = new;
-    } else {
-        std.debug.assert(x.op == .branch and (x.rhs == old) != (x.aux == old));
-        if (x.rhs == old) x.rhs = new else x.aux = new;
-    }
-    f.insts.set(id, x);
 }
 
 /// `b` has no edge from `from` any more.
@@ -410,7 +398,7 @@ test "a search that says found or not to the block behind it asks once a turn" {
     for (0..4) |_| {
         _ = try @import("flow.zig").run(a, &f, a, false);
         try ssa.validateFunc(a, &f, null);
-        _ = try @import("cfg.zig").simplify(a, &f, a, null);
+        _ = try cfg.simplify(a, &f, a, null);
     }
     try t.expectEqual(2, mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
 }

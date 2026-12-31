@@ -852,6 +852,20 @@ pub fn edited(
     return either(a, backing, db, roots, team, null, edit, depth, null);
 }
 
+/// Like `edited`, also recording the updated facts and read lanes of re-checked answers in `past` for downstream reuse.
+pub fn editedWith(
+    a: A,
+    backing: A,
+    db: *Database,
+    roots: []const Root,
+    team: Team,
+    edit: reuse.Edit,
+    depth: Depth,
+    past: *reuse.Past,
+) !Report {
+    return either(a, backing, db, roots, team, past, edit, depth, null);
+}
+
 /// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not
 /// compare or keep anything.
 pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, report: *const Report) !?reuse.Base {
@@ -1108,15 +1122,26 @@ fn either(
     const indexed = db.indexed and lanes[0].q.faults.items.len == 0;
     const workers = try a.alloc(*Database.Worker, lanes.len);
     for (workers, lanes) |*w, *lane| w.* = &lane.q;
-    var kept: ?reuse.Reuse = if (keeping and indexed and all_open) try .start(a, backing, db, past.?, team) else null;
+    var kept: ?reuse.Reuse = if (keeping and indexed and all_open and edit == null)
+        try .start(a, backing, db, past.?, team)
+    else
+        null;
     if (kept) |*past_answers| {
         try past_answers.verify(workers, team);
         past.?.facts = past_answers.facts;
         past.?.world = past_answers.key;
     }
+    var edited_reuse: ?reuse.Reuse = null;
     const left: ?[3][]const Def = if (edit) |change| blk: {
         var past_answers: reuse.Reuse = try .after(a, backing, db, change);
         var asked = try past_answers.left(change, workers, team);
+        const fact_parts = @import("facts.zig").parts;
+        for (change.gone) |definition| {
+            const pos = past_answers.facts.position(definition).?;
+            change.base.names[pos] = 0;
+            @memset(change.base.digests[pos * fact_parts ..][0..fact_parts], 0);
+        }
+        edited_reuse = past_answers;
         for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
             var some: ArrayList(Def) = .empty;
             for (list.*) |definition| if (states[definition.crate].open) try some.append(a, definition);
@@ -1203,10 +1228,26 @@ fn either(
             lane.q.reads = null;
             to.* = &lane.reads;
         }
+        if (all_open and indexed) {
+            if (past.?.shared) |seed| {
+                past.?.shared_left = try past_answers.saveShared(a, all_reads, workers, team, seed);
+            }
+        }
         past.?.left = try past_answers.save(a, all_reads, workers, team);
         past.?.bodies = shared.defs;
         past.?.lanes = all_reads;
         past.?.counts.compared = past_answers.compared;
+    } else if (edited_reuse) |*past_answers| {
+        if (keeping and indexed and all_open) {
+            const all_reads = try a.alloc(*const reads.Reads, lanes.len);
+            for (all_reads, lanes) |*to, *lane| {
+                lane.reads.finish();
+                lane.q.reads = null;
+                to.* = &lane.reads;
+            }
+            past.?.facts = past_answers.facts;
+            past.?.lanes = all_reads;
+        }
     }
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;

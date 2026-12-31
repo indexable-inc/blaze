@@ -18,6 +18,7 @@ const T = ty.Ty;
 const fmt = std.fmt;
 const math = std.math;
 const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 
 /// The blocks without symbols, by their code and signature.
@@ -74,8 +75,57 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .refs = refs,
         .frame = made.frame,
         .text = made.text,
+        .touches = if (x.declaredPure()) .declared_pure else .unknown,
     };
     try invoke(queue, r, block, machine, inputs, in, out, depth);
+}
+
+/// What the text of a block alone says: its code, and whether that names a function or a static.
+pub const Text = struct { code: []const u8, names: bool };
+
+/// The text of a block in a definition, where nobody knows how large the operands are. Null where it needs a value or
+/// a target that nobody knows here.
+pub fn open(a: Allocator, q: anytype, ts: ty.Types, target: ssa.convention.Target, x: *const g.Asm) !?Text {
+    const operands = try a.alloc(maker.Operand, x.operands.len);
+    for (x.operands, operands, 0..) |op, *to, i| to.* = switch (op) {
+        .reg => |v| .{ .reg = .{
+            .name = q.text(v.reg.name),
+            .explicit = v.reg.explicit,
+            .written = v.written,
+            .late = v.late,
+        } },
+        .const_ => |k| .{ .text = try number(a, q, ts, k) orelse return null },
+        .sym => .{ .symbol = @intCast(i) },
+        .label => |n| .{ .label = n },
+    };
+    var o: asmr.Output = .{ .a = a, .underscore = underscored(target), .symbols = @intCast(operands.len) };
+    const made = maker.make(&o, target, .{
+        .template = try template(a, q, x),
+        .operands = operands,
+        .noreturn_ = x.options.noreturn,
+        .att = x.options.att_syntax,
+        .exit = if (for (x.operands) |op| (if (op == .label) break true) else false) 0 else null,
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    return .{ .code = o.bytes.items[made.text[0]..made.text[1]], .names = o.refs.items.len != 0 };
+}
+
+/// The digits of a `const` operand that names no parameter. Null for any other, which only an instance knows.
+fn number(a: Allocator, q: anytype, ts: ty.Types, k: @FieldType(g.Asm.Operand, "const_")) !?[]const u8 {
+    if (k == .term) return null;
+    const answer = @import("../types/solve/constant.zig").written(q, k.item.def) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    if (answer != .value or ts.tag(answer.value) != .ct_int) return null;
+    const value: g.Constant = .{ .ty = ts.get(answer.value).ct_int.ty, .value = .{ .term = answer.value } };
+    return try digits(a, ts, value.ty, try code.constants.bits(ts, null, value));
+}
+
+fn template(a: Allocator, q: anytype, x: *const g.Asm) ![]maker.Piece {
+    const pieces = try a.alloc(maker.Piece, x.template.len);
+    for (x.template, pieces) |part, *to| to.* = switch (part) {
+        .text => |s| .{ .text = q.text(s) },
+        .operand => |o| .{ .operand = .{ .index = o.index, .modifier = o.modifier } },
+    };
+    return pieces;
 }
 
 /// The type of the inputs that a function made here reads, or null if there are none.
@@ -136,7 +186,7 @@ pub fn underscored(target: ssa.convention.Target) bool {
 pub const Block = struct {
     a: Allocator,
     o: asmr.Output,
-    symbols: std.ArrayList(Symbol) = .empty,
+    symbols: ArrayList(Symbol) = .empty,
     template: []maker.Piece,
     operands: []maker.Operand,
 
@@ -177,11 +227,7 @@ pub const Block = struct {
             .label => |n| .{ .label = n },
         };
         b.o.symbols = @intCast(b.symbols.items.len);
-        b.template = try b.a.alloc(maker.Piece, x.template.len);
-        for (x.template, b.template) |part, *to| to.* = switch (part) {
-            .text => |s| .{ .text = queue.q.text(s) },
-            .operand => |o| .{ .operand = .{ .index = o.index, .modifier = o.modifier } },
-        };
+        b.template = try template(b.a, queue.q, &x);
     }
 
     fn refs(b: *Block, queue: anytype, list: []const asmr.Ref, depth: u32) ![]ssa.Machine.Ref {
@@ -242,9 +288,25 @@ pub fn naked(queue: anytype, body: *const g.Head, args: ty.List, depth: u32) !*s
         .code = b.o.bytes.items,
         .alignment = b.o.alignment(0, b.o.here()) catch |err| return refuse(queue, &b.o, err),
         .refs = try b.refs(queue, b.o.refs.items, depth),
+        .cfi = try sliceCfi(queue.a, b.o.cfi.items, 0, b.o.here()),
         .frame = 0,
     };
     return m;
+}
+
+fn sliceCfi(a: Allocator, list: []const asmr.Cfi, start: u32, end: u32) ![]const ssa.Machine.Cfi {
+    var out: ArrayList(ssa.Machine.Cfi) = .empty;
+    for (list) |proc| {
+        if (proc.start >= start and proc.end <= end and proc.end > proc.start) {
+            try out.append(a, .{
+                .start = proc.start - start,
+                .end = proc.end - start,
+                .simple = proc.simple,
+                .cfa = proc.cfa,
+            });
+        }
+    }
+    return out.items;
 }
 
 fn plain(queue: anytype, a: Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
@@ -282,7 +344,7 @@ pub fn piece(queue: anytype, b: *const Block, x: *const asmr.Output.Data, depth:
 /// The functions that `global_asm!` defines in every crate of the program. One that nothing names is left out.
 pub const Globals = struct {
     const Home = struct { block: u32, part: u32 };
-    blocks: std.ArrayList(struct { def: ids.Def, block: Block }) = .empty,
+    blocks: ArrayList(struct { def: ids.Def, block: Block }) = .empty,
     names: std.StringHashMapUnmanaged(Home) = .empty,
     made: std.AutoHashMapUnmanaged(Home, ssa.FnId) = .empty,
 
@@ -323,12 +385,18 @@ pub const Globals = struct {
         const part = b.o.parts.items[home.part];
         const sig: ty.FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
         const m = try queue.a.create(ssa.Machine);
-        m.* = .{ .code = b.o.bytes.items[part.start..part.end], .alignment = part.alignment, .refs = &.{}, .frame = 0 };
+        m.* = .{
+            .code = b.o.bytes.items[part.start..part.end],
+            .alignment = part.alignment,
+            .refs = &.{},
+            .cfi = try sliceCfi(queue.a, b.o.cfi.items, part.start, part.end),
+            .frame = 0,
+        };
         const key = try register(queue, m, sig, depth);
         const id = queue.ids.get(key).?.id;
         // Its functions can name each other.
         try self.made.put(queue.a, home, id);
-        var list: std.ArrayList(asmr.Ref) = .empty;
+        var list: ArrayList(asmr.Ref) = .empty;
         for (b.o.refs.items) |ref| {
             if (ref.at >= part.start and ref.at < part.end) {
                 try list.append(queue.a, .{ .at = ref.at - part.start, .symbol = ref.symbol, .kind = ref.kind });
@@ -399,7 +467,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 /// The item that names the function with this code.
 pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
-    if (machine.refs.len == 0) {
+    if (machine.refs.len == 0 and machine.cfi.len == 0) {
         name = try std.mem.concat(
             queue.a,
             u8,
@@ -418,6 +486,18 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u3
     const m = try queue.a.create(ssa.Machine);
     m.* = machine;
     m.code = try queue.a.dupe(u8, machine.code);
+    if (machine.cfi.len != 0) {
+        const cfi = try queue.a.alloc(ssa.Machine.Cfi, machine.cfi.len);
+        for (machine.cfi, cfi) |proc, *to| {
+            to.* = .{
+                .start = proc.start,
+                .end = proc.end,
+                .simple = proc.simple,
+                .cfa = try queue.a.dupe(u8, proc.cfa),
+            };
+        }
+        m.cfi = cfi;
+    }
     const key = try register(queue, m, sig, depth);
     if (name) |s| try queue.assembled.put(queue.a, s, key);
     if (queue.asks) |asks| try asks.add(.{ .machine = key });
@@ -447,6 +527,25 @@ fn operation(a: Allocator, x: ssa.Machine.One) !ssa.Function {
     b.switchToBlock(try b.createBlock());
     const from = try b.param(0);
     const to = try b.param(1);
+    if (x.out.size == 32 and x.count == 2 and x.in[0].size == 32 and x.in[1].size == 32) {
+        var args256: [4]ssa.ValueId = undefined;
+        for (x.in[0..2], 0..) |part, j| {
+            args256[2 * j] = try b.load128(.u8x16, from, part.offset);
+            args256[2 * j + 1] = try b.load128(.u8x16, from, part.offset + 16);
+        }
+        var lo_code = x.code;
+        lo_code.onto = false;
+        var hi_code = x.code;
+        hi_code.onto = true;
+        const v_lo = try b.encoded(lo_code, .u8x16, &args256);
+        const v_hi = try b.encoded(hi_code, .u8x16, &args256);
+        try b.store128(to, v_lo, x.out.offset);
+        try b.store128(to, v_hi, x.out.offset + 16);
+        try b.ret(null);
+        var f = try b.finish();
+        f.attrs.inlining = .always;
+        return f;
+    }
     var all: [ssa.Encoded.most]ssa.ValueId = undefined;
     for (x.in[0..x.count], all[0..x.count]) |part, *v| {
         const home: Home = .{ .base = from, .offset = part.offset, .size = part.size };

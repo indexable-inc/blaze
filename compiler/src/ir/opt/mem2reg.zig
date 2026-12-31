@@ -7,6 +7,8 @@ const remap = ssa.remap;
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
 const mem = std.mem;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const assert = std.debug.assert;
 
 const Field = struct { addr: u32, offset: u32 };
 const Slot = struct {
@@ -15,7 +17,25 @@ const Slot = struct {
     ty: ssa.IrType,
     width: u8,
     stores: bool = false,
+    mixed: bool = false,
+    no_float_mix: bool = false,
 };
+
+/// Whether a `u64` SSA value is guaranteed to carry plain bits (never pointer provenance).
+fn isPureBitsU64(ops: []const ssa.Op, tys: []const ssa.IrType, lhs: []const u32, id: u32) bool {
+    var cur = id;
+    for (0..8) |_| {
+        if (cur >= ops.len or tys[cur] != .u64) return false;
+        switch (ops[cur]) {
+            .copy => cur = lhs[cur],
+            .const_u64, .f64_to_u64, .f64_to_i64 => return true,
+            .reinterpret => return lhs[cur] < ops.len and tys[lhs[cur]].isFloat(),
+            else => return false,
+        }
+    }
+    return false;
+}
+
 const Access = struct { block: u32, next: u32 };
 
 /// Vectors of 16 bytes are one type here, and a comparison fills a word.
@@ -31,6 +51,7 @@ const State = struct {
     live: bool = false,
 };
 const Header = struct { inst: ssa.Inst, next: u32 };
+const Cast = struct { before: u32, idx: u32 };
 const Escape = @import("terminal_slot.zig");
 const Write = struct { before: u32, addr: u32, value: u32, width: u8 };
 
@@ -62,11 +83,12 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
     for (ops, 0..) |op, i| {
         const width = op.accessWidth();
         if (width == 0 or op.isStore() or !tracked.get(lhs[i])) continue;
-        if (width < 8 and tys[i] != .u64) continue;
         widths |= width;
         tiled = tiled and width <= 8 and rhs[i] & (width - 1) == 0;
         const entry = try slots.getOrPut(scratch, .{ .addr = lhs[i], .offset = rhs[i] });
         if (!entry.found_existing) entry.value_ptr.* = .{ .ty = kind(tys[i]), .width = width };
+        if (width < 8 and tys[i] != .u64) entry.value_ptr.valid = false;
+        if (tys[i] == .ptr or tys[i] == .i1) entry.value_ptr.no_float_mix = true;
         if (entry.value_ptr.width != width) entry.value_ptr.valid = false;
     }
     if (slots.count() == 0) return false;
@@ -108,11 +130,36 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
             const slot = slots.getPtr(.{ .addr = addr, .offset = off }) orelse continue;
             if (!slot.valid or slot.width != width) continue;
             if (store) {
-                // The field has the type that its writes agree on. A read converts.
-                const ty = kind(tys[rhs[i]]);
-                if (!slot.stores) slot.ty = ty;
-                if (!slot.ty.sameRegister(ty) or (ty.isInt() and ty.byteWidth() != 8)) slot.valid = false;
-                if (slot.ty != ty) slot.ty = .u64;
+                // The field has the type that its writes agree on; a read converts.
+                // Also allow mixing exact-width float (`f64`/`f32`) with provenance-free `u64` stores
+                // (e.g., constant or float-bit array initialization followed by float updates),
+                // promoting the field in the float register file and reinterpreting `u64` stores.
+                const raw_ty = tys[rhs[i]];
+                const ty = kind(raw_ty);
+                if (raw_ty == .ptr or raw_ty == .i1 or (raw_ty == .u64 and !isPureBitsU64(ops, tys, lhs, rhs[i]))) {
+                    slot.no_float_mix = true;
+                }
+                if (!slot.stores) {
+                    if (ty.isInt() and ty.byteWidth() != 8) slot.valid = false;
+                    slot.ty = ty;
+                } else if (!slot.ty.sameRegister(ty)) {
+                    const mix_f64 = slot.width == 8 and !slot.no_float_mix and
+                        ((slot.ty == .f64 and raw_ty == .u64) or (slot.ty == .u64 and raw_ty == .f64));
+                    const mix_f32 = slot.width == 4 and !slot.no_float_mix and
+                        ((slot.ty == .f32 and raw_ty == .u64) or (slot.ty == .u64 and raw_ty == .f32));
+                    if (mix_f64) {
+                        slot.ty = .f64;
+                        slot.mixed = true;
+                    } else if (mix_f32) {
+                        slot.ty = .f32;
+                        slot.mixed = true;
+                    } else {
+                        slot.valid = false;
+                    }
+                } else {
+                    if (ty.isInt() and ty.byteWidth() != 8) slot.valid = false;
+                    if (slot.ty != ty) slot.ty = .u64;
+                }
                 slot.stores = true;
             }
             accesses[i] = .{ .block = @intCast(b), .next = slot.first };
@@ -134,8 +181,12 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
     const heads = try scratch.alloc(u32, blocks.len);
     defer scratch.free(heads);
     @memset(heads, NONE);
-    var headers: std.ArrayListUnmanaged(Header) = .empty;
+    var headers: ArrayListUnmanaged(Header) = .empty;
     defer headers.deinit(scratch);
+    var casts: ArrayListUnmanaged(Cast) = .empty;
+    defer casts.deinit(scratch);
+    var cast_for_store: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer cast_for_store.deinit(scratch);
     const old_count = func.phi_incomings.items.len;
     errdefer func.phi_incomings.shrinkRetainingCapacity(old_count);
     const replacement = try scratch.alloc(u32, n);
@@ -201,12 +252,44 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
             }
         }
 
+        // Materialize store-site `reinterpret` casts for mixed `u64` + float slots before frontier
+        // construction so distinct blocks' casts have distinct SSA IDs for dominance checks.
+        const headers_mark = headers.items.len;
+        const casts_mark = casts.items.len;
+        cast_for_store.clearRetainingCapacity();
+        if (slot.mixed) {
+            assert(slot.ty == .f64 or slot.ty == .f32);
+            id = slot.first;
+            while (id != NONE) : (id = accesses[id].next) {
+                if (!ops[id].isStore()) continue;
+                const raw = rhs[id];
+                if (tys[raw] == slot.ty) {
+                    state[accesses[id].block].last = raw;
+                    continue;
+                }
+                assert(tys[raw] == .u64);
+                const idx: u32 = @intCast(headers.items.len);
+                try headers.append(scratch, .{
+                    .inst = .{ .op = .reinterpret, .ty = slot.ty, .lhs = raw },
+                    .next = NONE,
+                });
+                try casts.append(scratch, .{ .before = id, .idx = idx });
+                const cast_id: u32 = @intCast(n + idx);
+                try cast_for_store.put(scratch, id, cast_id);
+                state[accesses[id].block].last = cast_id;
+            }
+        }
+
         // Compute the iterated live dominance frontier without materializing
         // frontier sets. A join needs a phi if an edge carries a definition
         // different from that inherited along the immediate dominator tree.
         var added: u32 = 0;
         while (true) {
-            if (fuel < cost) break :candidates;
+            if (fuel < cost) {
+                headers.shrinkRetainingCapacity(headers_mark);
+                casts.shrinkRetainingCapacity(casts_mark);
+                break :candidates;
+            }
             fuel -= cost;
             for (tree.rpo_order) |block| {
                 const s = &state[block];
@@ -236,7 +319,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
         }
         if (late_escape) |e| {
             const val = if (state[e.block].last != NONE) state[e.block].last else state[e.block].incoming;
-            std.debug.assert(val != NONE);
+            assert(val != NONE);
             writes_buf[write_count] = .{ .before = e.before, .addr = addr, .value = val, .width = e.width };
             write_count += 1;
         }
@@ -276,10 +359,11 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
         while (id != NONE) : (id = accesses[id].next) {
             const s = &state[accesses[id].block];
             if (ops[id].isStore()) {
-                s.incoming = rhs[id];
-                if (late) replacement[id] = rhs[id];
+                const stored = if (slot.mixed) cast_for_store.get(id) orelse rhs[id] else rhs[id];
+                s.incoming = stored;
+                if (late) replacement[id] = stored;
             } else {
-                std.debug.assert(s.incoming != NONE);
+                assert(s.incoming != NONE);
                 replacement[id] = s.incoming;
                 changed = true;
             }
@@ -287,7 +371,17 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
     }
     if (!changed) return false;
 
-    try commit(allocator, scratch, func, heads, headers.items, replacement, masks, writes_buf[0..write_count]);
+    try commit(
+        allocator,
+        scratch,
+        func,
+        heads,
+        headers.items,
+        casts.items,
+        replacement,
+        masks,
+        writes_buf[0..write_count],
+    );
     return true;
 }
 
@@ -309,7 +403,7 @@ const Nothing = struct {
         x: *Nothing,
         ty: ssa.IrType,
         scratch: Allocator,
-        headers: *std.ArrayListUnmanaged(Header),
+        headers: *ArrayListUnmanaged(Header),
         heads: []u32,
         n: u32,
     ) !u32 {
@@ -343,7 +437,7 @@ const Nothing = struct {
         at: usize,
         inst: ssa.Inst,
         scratch: Allocator,
-        headers: *std.ArrayListUnmanaged(Header),
+        headers: *ArrayListUnmanaged(Header),
         heads: []u32,
         n: u32,
     ) !u32 {
@@ -382,6 +476,7 @@ fn commit(
     func: *ssa.Function,
     heads: []const u32,
     headers: []const Header,
+    casts: []const Cast,
     replacement: []const u32,
     masks: [3]u32,
     writes: []const Write,
@@ -392,6 +487,21 @@ fn commit(
     const map = try scratch.alloc(u32, if (extra == 0) 0 else n + extra);
     defer scratch.free(map);
     if (extra != 0) try func.insts.ensureTotalCapacity(allocator, map.len);
+    // Index store-site casts by target instruction in O(n + casts.len) with no block-order assumption.
+    const cast_head: []u32 = if (casts.len != 0) try scratch.alloc(u32, n) else &.{};
+    defer if (casts.len != 0) scratch.free(cast_head);
+    const cast_next: []u32 = if (casts.len != 0) try scratch.alloc(u32, casts.len) else &.{};
+    defer if (casts.len != 0) scratch.free(cast_next);
+    if (casts.len != 0) {
+        @memset(cast_head, NONE);
+        var ci = casts.len;
+        while (ci != 0) {
+            ci -= 1;
+            const target = casts[ci].before;
+            cast_next[ci] = cast_head[target];
+            cast_head[target] = @intCast(ci);
+        }
+    }
     // Preserve load IDs for cyclic loop phis and cross-field dependencies.
     const tys = func.insts.items(.ty);
     for (replacement, 0..) |value, i| {
@@ -426,6 +536,13 @@ fn commit(
             cursor += 1;
         }
         for (map[blk.inst_start + 1 .. blk.inst_end], blk.inst_start + 1..) |*dst, at| {
+            if (casts.len != 0) {
+                var ci = cast_head[at];
+                while (ci != NONE) : (ci = cast_next[ci]) {
+                    map[n + casts[ci].idx] = cursor;
+                    cursor += 1;
+                }
+            }
             for (writes) |w| {
                 if (w.before == at) {
                     cursor += 1;
@@ -435,6 +552,7 @@ fn commit(
             cursor += 1;
         }
     }
+    assert(cursor == n + extra);
     func.insts.len = cursor;
     // Expanding backwards preserves every unread instruction.
     var i = n;
@@ -531,11 +649,14 @@ test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
     }
 }
 
-test "mem2reg preserves f32 payload bits and rejects mixed store types" {
+test "mem2reg promotes mixed float and u64 stores bit-exactly and rejects invalid mixes" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]bool{ false, true }) |mixed| {
-        var b = try ssa.SsaBuilder.init(a, "single", &.{ .u64, .f32, .f32 }, .u64);
+    // 1. Mixed f32 + pure-bits u64 store promotes to an f32 phi and preserves exact payload bits (NaN & 32-bit mask).
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "mix_f32_u64", &.{ .u64, .f32 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
         const change = try b.createBlock();
@@ -543,26 +664,153 @@ test "mem2reg preserves f32 payload bits and rejects mixed store types" {
         b.switchToBlock(entry);
         const cond = try b.param(0);
         const x = try b.param(1);
-        const y = try b.param(2);
         const p = try b.stackAlloc(4, 4);
         try b.store32(p, x, 0);
         try b.branch(cond, change, join);
         b.switchToBlock(change);
-        try b.store32(p, if (mixed) cond else y, 0);
+        try b.store32(p, try b.constU64(0xdead_beef_3f80_0000), 0);
         try b.jump(join);
         b.switchToBlock(join);
         try b.ret(try b.load32(p, 0));
+        const before = try m.addFunction(a, try b.finish());
+        var cloned = try m.functions.items[before].clone(a);
+        try t.expect(try @import("sroa.zig").runSroa(a, &cloned));
+        try ssa.validateFunc(a, &cloned, null);
+        const read = cloned.insts.get(cloned.insts.items(.lhs)[cloned.insts.len - 1]);
+        try t.expectEqual(ssa.Op.reinterpret, read.op);
+        const phi = cloned.insts.get(read.lhs);
+        try t.expectEqual(ssa.Op.phi, phi.op);
+        try t.expectEqual(ssa.IrType.f32, phi.ty);
+        const after = try m.addFunction(a, cloned);
+        var interp: ssa.Interp = .init(a, &m, .{});
+        const nan_f32: u64 = 0x7fc1_2345;
+        for ([_]u64{ 0, 1 }) |c| {
+            const args = [_]ssa.Interp.Value{ .{ .word = c }, .{ .word = nan_f32 } };
+            const want = (try interp.call(before, &args)).word;
+            const got = (try interp.call(after, &args)).word;
+            try t.expectEqual(want, got);
+        }
+    }
+
+    // 2. Mixed u64 zero-init + f64 loop updates promotes to an f64 phi with zero stack loads in the loop.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "mix_f64_u64", &.{ .u64, .f64 }, .f64);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const step = try b.param(1);
+        const p = try b.stackAlloc(8, 8);
+        try b.store64(p, try b.constU64(0), 0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const cur = try b.reinterpret(try b.load64(p, 0), .f64);
+        try b.store64(p, try b.fadd(cur, step), 0);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.reinterpret(try b.load64(p, 0), .f64));
+        const before = try m.addFunction(a, try b.finish());
+        var cloned = try m.functions.items[before].clone(a);
+        try t.expect(try @import("sroa.zig").runSroa(a, &cloned));
+        try ssa.validateFunc(a, &cloned, null);
+        const ops = cloned.insts.items(.op);
+        try t.expect(mem.findScalar(ssa.Op, ops, .load64) == null);
+        var has_f64_phi = false;
+        for (ops, cloned.insts.items(.ty)) |op, ty| {
+            if (op == .phi and ty == .f64) has_f64_phi = true;
+        }
+        try t.expect(has_f64_phi);
+        const after = try m.addFunction(a, cloned);
+        var interp: ssa.Interp = .init(a, &m, .{});
+        const step_bits: u64 = @bitCast(@as(f64, 1.25));
+        for ([_]u64{ 0, 1, 5 }) |cnt| {
+            const args = [_]ssa.Interp.Value{ .{ .word = cnt }, .{ .word = step_bits } };
+            try t.expectEqual((try interp.call(before, &args)).word, (try interp.call(after, &args)).word);
+        }
+    }
+
+    // 3. Negative controls: ptr/i1/provenance-carrying u64 stores, ptr loads, and typed narrow loads stay unpromoted.
+    const RejectCase = enum { ptr_store, ptr_u64_store, param_u64_store, i1_store, ptr_load };
+    for (std.enums.values(RejectCase)) |case| {
+        var b = try ssa.SsaBuilder.init(a, "reject_mix", &.{ .u64, .f64, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const change = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const cond = try b.param(0);
+        const x = try b.param(1);
+        const ptr_v = try b.param(2);
+        const p = try b.stackAlloc(8, 8);
+        try b.store64(p, x, 0);
+        try b.branch(cond, change, join);
+        b.switchToBlock(change);
+        const v2 = switch (case) {
+            .ptr_store => ptr_v,
+            .ptr_u64_store => try b.reinterpret(ptr_v, .u64),
+            .param_u64_store => cond,
+            .i1_store => try b.cmp(.cmp_ne, cond, try b.constU64(0)),
+            .ptr_load => try b.constU64(0),
+        };
+        try b.store64(p, v2, 0);
+        try b.jump(join);
+        b.switchToBlock(join);
+        if (case == .ptr_load) {
+            const loaded = try b.load64(p, 0);
+            try b.ret(try b.reinterpret(loaded, .u64));
+        } else {
+            try b.ret(try b.load64(p, 0));
+        }
         var f = try b.finish();
         defer f.deinit(a);
+        if (case == .ptr_load) {
+            const load_idx = mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
+            f.insts.items(.ty)[load_idx] = .ptr;
+        }
         _ = try @import("sroa.zig").runSroa(a, &f);
         try ssa.validateFunc(a, &f, null);
-        const read = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
-        try t.expectEqual(if (mixed) ssa.Op.load32 else ssa.Op.reinterpret, read.op);
-        if (!mixed) {
-            const phi = f.insts.get(read.lhs);
-            try t.expectEqual(ssa.Op.phi, phi.op);
-            try t.expectEqual(ssa.IrType.f32, phi.ty);
-        }
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .load64) != null);
+    }
+
+    // 4. Narrow load typed as non-u64 (.i1) alongside a u64 load32 on the same offset must disqualify the field.
+    {
+        var b = try ssa.SsaBuilder.init(a, "reject_narrow_i1", &.{ .u64, .f32 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const change = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const cond = try b.param(0);
+        const x = try b.param(1);
+        const p = try b.stackAlloc(4, 4);
+        try b.store32(p, x, 0);
+        try b.branch(cond, change, join);
+        b.switchToBlock(change);
+        try b.store32(p, try b.constU64(0), 0);
+        try b.jump(join);
+        b.switchToBlock(join);
+        const l1 = try b.load32(p, 0);
+        const l2 = try b.load32(p, 0);
+        try b.ret(try b.add(l1, try b.reinterpret(l2, .u64)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        const first_load = mem.findScalar(ssa.Op, f.insts.items(.op), .load32).?;
+        f.insts.items(.ty)[first_load] = .i1;
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .load32) != null);
     }
 }
 

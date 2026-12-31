@@ -3159,7 +3159,12 @@ pub fn Constraints(comptime Q: type) type {
             types[0] = s.locals[@backingInt(p.local)];
             var variant: u32 = 0;
             for (steps, 0..) |x, i| types[i + 1] = try s.step(types[i], x, &variant);
-            try s.relate(types[steps.len], dest.ref.ty, if (dest.ref.mutability == .mut) .exact else .co, 0);
+            const lent = try s.ts.make(.{ .ref = .{
+                .ty = types[steps.len],
+                .region = dest.ref.region,
+                .mutability = dest.ref.mutability,
+            } });
+            try s.sub(lent, into);
             // Below a shared reference nothing changes, so only its own region
             // bounds the new one. A raw pointer has none.
             var i = steps.len;

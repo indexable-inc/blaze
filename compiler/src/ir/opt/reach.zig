@@ -410,6 +410,7 @@ const Reach = struct {
         }
         // Only the optimizer asks what is fixed, and it is done.
         m.fixed = .empty;
+        m.devirt = .{};
         m.data_pointers = .empty;
         for (old.data_pointers.items) |p| {
             if (r.pointerStays(old.threads, p)) {

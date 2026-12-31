@@ -24,6 +24,7 @@ const json = std.json;
 const mem = std.mem;
 const meta = std.meta;
 const process = std.process;
+const crate = @import("../rust/names/crate.zig");
 const Pass = struct { key: [32]u8, inputs: []const answers.Question };
 
 const Record = struct {
@@ -93,15 +94,12 @@ pub fn explainProgram(a: A, io: Io, program: S, w: *Io.Writer) !void {
         try w.print("tests that start {s} run every time because {s}\n", .{ fs.path.basename(program), why });
 }
 
-/// After a build wrote `program`.
-pub fn note(
+fn rowsOf(
     a: A,
-    io: Io,
-    program: S,
+    old: Record,
     tests: []const footprint.Test,
-    cases: ?[]const @import("../rust/names/crate.zig").Case,
-) !void {
-    const old = try read(a, io, program);
+    cases: ?[]const crate.Case,
+) ![]Record.Row {
     var stalled: AutoHashMapUnmanaged([32]u8, void) = .empty;
     for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
     var before: StringHashMapUnmanaged(Record.Row) = .empty;
@@ -131,6 +129,19 @@ pub fn note(
         }
         if (t.fixed and stalled.contains(to.key)) to.stalled();
     }
+    return rows;
+}
+
+/// After a build wrote `program`.
+pub fn note(
+    a: A,
+    io: Io,
+    program: S,
+    tests: []const footprint.Test,
+    cases: ?[]const crate.Case,
+) !void {
+    const old = try read(a, io, program);
+    const rows = try rowsOf(a, old, tests, cases);
     try write(a, io, program, .{ .program = try stamp(io, program), .tests = rows, .passed = old.passed });
 }
 
@@ -201,26 +212,37 @@ pub fn ready(a: A, io: Io, programs: []const S, select: ?Filter) !bool {
     return true;
 }
 
-/// Null where every test runs and nobody keeps what passed.
-pub fn plan(
+fn reusableEnv(env: *const process.Environ.Map) bool {
+    // One thread for all tests has one copy of each thread-local for all of them.
+    // With a backtrace the text of an error has the names and places of functions.
+    if (env.get("RUST_BACKTRACE") != null or env.get("RUST_LIB_BACKTRACE") != null) return false;
+    if (env.get("RUST_TEST_THREADS") != null or (std.Thread.getCpuCount() catch 1) == 1) return false;
+    return true;
+}
+
+fn touchesPath(candidate: S, target: S, is_dir: bool) bool {
+    if (!mem.startsWith(u8, candidate, target)) return false;
+    if (candidate.len == target.len) return true;
+    return if (is_dir)
+        candidate[target.len] == '/' or candidate[target.len] == '\\'
+    else
+        candidate[target.len] == '.';
+}
+
+fn planRecord(
     a: A,
     io: Io,
     program: S,
-    args: []const S,
+    r: Record,
+    filter: Filter,
     env: *const process.Environ.Map,
     rerun: bool,
     package: S,
     goal: Goal,
-) !?Plan {
-    // `outside` cannot name that system's version, and no footprint was tried against its functions: every test runs.
-    if (builtin.os.tag == .windows) return null;
-    const filter = try Filter.of(a, args) orelse return null;
-    // One thread for all tests has one copy of each thread-local for all of them.
-    // With a backtrace the text of an error has the names and places of functions.
-    if (env.get("RUST_BACKTRACE") != null or env.get("RUST_LIB_BACKTRACE") != null) return null;
-    if (env.get("RUST_TEST_THREADS") != null or (std.Thread.getCpuCount() catch 1) == 1) return null;
-    const r = try read(a, io, program);
-    if (!meta.eql(r.program, try stamp(io, program))) return null;
+    allow_inputs: bool,
+    exclude_program: ?S,
+    exclude_dir: ?S,
+) !Plan {
     var p: Plan = .{ .record = r, .salt = try outside(a, io, env, program, goal), .leave = &.{}, .takes = &.{} };
     var had: AutoHashMapUnmanaged([32]u8, void) = .empty;
     var replay: answers.Replay = .{ .a = a, .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, package, a) };
@@ -240,7 +262,10 @@ pub fn plan(
     }
     p.programs = replay.programs;
     for (r.passed) |pass| {
+        if (!allow_inputs and pass.inputs.len != 0) continue;
         for (pass.inputs) |q| {
+            if (exclude_program) |skip_path| if (touchesPath(q.absolute, skip_path, false)) break;
+            if (exclude_dir) |skip_dir| if (touchesPath(q.absolute, skip_dir, true)) break;
             if (!replay.matches(q)) break;
         } else try had.put(a, pass.key, {});
     }
@@ -258,6 +283,76 @@ pub fn plan(
     p.leave = leave;
     p.takes = all;
     return p;
+}
+
+/// Before native codegen and linking: the count of matched tests when at least one matches and every matched test has
+/// a valid cached pass for its fresh footprint, or null when the harness must be built and run. Does not mutate disk.
+/// When `allow_inputs` is false (an earlier suite will run and may mutate files), only pure passes with no recorded
+/// inputs are accepted. Passes whose recorded inputs touch `program` or `exclude_dir` (e.g. sibling harnesses in
+/// `target/blaze/.../deps`) are never short-circuited.
+pub fn unchanged(
+    a: A,
+    io: Io,
+    program: S,
+    tests: []const footprint.Test,
+    cases: []const crate.Case,
+    filter: Filter,
+    env: *const process.Environ.Map,
+    package: S,
+    goal: Goal,
+    allow_inputs: bool,
+    exclude_dir: ?S,
+) !?usize {
+    // `outside` cannot name that system's version, and no footprint was tried against its functions: every test runs.
+    if (comptime builtin.os.tag == .windows) return null;
+    if (!reusableEnv(env)) return null;
+    const guard = try lock(a, io, program);
+    defer guard.close(io);
+    const old = try read(a, io, program);
+    if (old.passed.len == 0) return null;
+    const real_program = Io.Dir.cwd().realPathFileAlloc(io, program, a) catch |err|
+        return if (err == error.FileNotFound) null else err;
+    const real_exclude_dir: ?S = if (exclude_dir) |dir|
+        Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |err|
+            if (err == error.FileNotFound) null else return err
+    else
+        null;
+    const rows = try rowsOf(a, old, tests, cases);
+    const p = try planRecord(
+        a,
+        io,
+        program,
+        .{ .tests = rows, .passed = old.passed },
+        filter,
+        env,
+        false,
+        package,
+        goal,
+        allow_inputs,
+        real_program,
+        real_exclude_dir,
+    );
+    return if (p.left != 0 and p.rest == 0) p.left else null;
+}
+
+/// Null where every test runs and nobody keeps what passed.
+pub fn plan(
+    a: A,
+    io: Io,
+    program: S,
+    args: []const S,
+    env: *const process.Environ.Map,
+    rerun: bool,
+    package: S,
+    goal: Goal,
+) !?Plan {
+    // `outside` cannot name that system's version, and no footprint was tried against its functions: every test runs.
+    if (comptime builtin.os.tag == .windows) return null;
+    if (!reusableEnv(env)) return null;
+    const filter = try Filter.of(a, args) orelse return null;
+    const r = try read(a, io, program);
+    if (!meta.eql(r.program, try stamp(io, program))) return null;
+    return try planRecord(a, io, program, r, filter, env, rerun, package, goal, true, null, null);
 }
 
 // Use the same four-byte buffer and failure result as Darwin's std_detect.
@@ -690,6 +785,107 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
         const next = (try plan(a, t.io, file, &.{}, &env, false, ".", goal)).?;
         try t.expectEqual(@intFromBool(goal == .build), next.left);
     }
+    // `unchanged` proves reuse directly from fresh footprints without mutating disk.
+    const two_tests = &[_]footprint.Test{
+        .{ .path = "one", .key = @splat(1), .outside = null, .fixed = true },
+        .{ .path = "two", .key = @splat(2), .outside = null, .fixed = true },
+    };
+    const two_cases = &[_]crate.Case{
+        .{ .path = "one", .how = "", .ignored = false },
+        .{ .path = "two", .how = "", .ignored = false },
+    };
+    try note(a, t.io, file, two_tests, two_cases);
+    const before_stamp = try stamp(t.io, file);
+    const before_passed = try Io.Dir.cwd().readFileAlloc(t.io, try path(a, file), a, .limited(1 << 20));
+    // `two` changed footprint, `one` did not.
+    const edited = &[_]footprint.Test{
+        .{ .path = "one", .key = @splat(1), .outside = null, .fixed = true },
+        .{ .path = "two", .key = @splat(9), .outside = null, .fixed = true },
+    };
+    const only_one: Filter = .{ .words = &.{"one"}, .exact = true };
+    const only_two: Filter = .{ .words = &.{"two"}, .exact = true };
+    const none: Filter = .{ .words = &.{"missing"}, .exact = true };
+    try t.expectEqual(
+        @as(?usize, 1),
+        try unchanged(a, t.io, file, edited, two_cases, only_one, &env, ".", .build, true, null),
+    );
+    try t.expectEqual(
+        @as(?usize, 1),
+        try unchanged(a, t.io, file, edited, two_cases, only_one, &env, ".", .build, false, null),
+    );
+    try t.expectEqual(
+        @as(?usize, null),
+        try unchanged(a, t.io, file, edited, two_cases, only_two, &env, ".", .build, true, null),
+    );
+    try t.expectEqual(
+        @as(?usize, null),
+        try unchanged(a, t.io, file, edited, two_cases, none, &env, ".", .build, true, null),
+    );
+    try t.expectEqual(
+        @as(?usize, null),
+        try unchanged(a, t.io, file, edited, two_cases, only_one, &env, ".", .speed, true, null),
+    );
+    // Outside effect prevents short-circuiting.
+    const impure = &[_]footprint.Test{
+        .{ .path = "one", .key = @splat(1), .outside = "it reads the clock", .fixed = false },
+        .{ .path = "two", .key = @splat(9), .outside = null, .fixed = true },
+    };
+    try t.expectEqual(
+        @as(?usize, null),
+        try unchanged(a, t.io, file, impure, two_cases, only_one, &env, ".", .build, true, null),
+    );
+    try t.expectEqualDeep(before_stamp, try stamp(t.io, file));
+    try t.expectEqualStrings(
+        before_passed,
+        try Io.Dir.cwd().readFileAlloc(t.io, try path(a, file), a, .limited(1 << 20)),
+    );
+    // Passes with recorded file inputs cannot short-circuit when an earlier suite runs or when they observe any
+    // harness in `exclude_dir` (or `program` itself).
+    try tmp.dir.createDirPath(t.io, "deps");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "deps/other", .data = "bin" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "fixture", .data = "ok" });
+    const deps_dir = try tmp.dir.realPathFileAlloc(t.io, "deps", a);
+    const other_bin = try tmp.dir.realPathFileAlloc(t.io, "deps/other", a);
+    const fixture = try tmp.dir.realPathFileAlloc(t.io, "fixture", a);
+    const dir_path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var with_fixture = try read(a, t.io, file);
+    with_fixture.passed = &.{.{
+        .key = initial.salted(with_fixture.tests[0].key),
+        .inputs = &.{.{ .kind = 'f', .given = "fixture", .absolute = fixture, .missing = false, .digest = hash("ok") }},
+    }};
+    try write(a, t.io, file, with_fixture);
+    try t.expectEqual(
+        @as(?usize, 1),
+        try unchanged(a, t.io, file, edited, two_cases, only_one, &env, dir_path, .build, true, deps_dir),
+    );
+    try t.expectEqual(
+        @as(?usize, null),
+        try unchanged(a, t.io, file, edited, two_cases, only_one, &env, dir_path, .build, false, deps_dir),
+    );
+    with_fixture.passed = &.{.{
+        .key = initial.salted(with_fixture.tests[0].key),
+        .inputs = &.{.{
+            .kind = 'f',
+            .given = "deps/other",
+            .absolute = other_bin,
+            .missing = false,
+            .digest = hash("bin"),
+        }},
+    }};
+    try write(a, t.io, file, with_fixture);
+    try t.expectEqual(
+        @as(?usize, null),
+        try unchanged(a, t.io, file, edited, two_cases, only_one, &env, dir_path, .build, true, deps_dir),
+    );
+    with_fixture.passed = &.{.{
+        .key = initial.salted(with_fixture.tests[0].key),
+        .inputs = &.{.{ .kind = 'f', .given = "program", .absolute = file, .missing = false, .digest = hash("x") }},
+    }};
+    try write(a, t.io, file, with_fixture);
+    try t.expectEqual(
+        @as(?usize, null),
+        try unchanged(a, t.io, file, edited, two_cases, only_one, &env, dir_path, .build, true, deps_dir),
+    );
 }
 
 // Serialize identical harnesses. A fresh directory beside the executable keeps

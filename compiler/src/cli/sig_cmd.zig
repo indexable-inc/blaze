@@ -461,6 +461,76 @@ test "rust.sig names anonymous type and const arguments and identifies the decla
         try t.expect(mem.find(u8, out.written(), part) != null);
 }
 
+test "rust.sig leaves out implicit size bounds on traits and aliases" {
+    try packageGoldens("blaze-2027",
+        \\#[lang="pointee_sized"] trait PointeeSized {}
+        \\#[lang="meta_sized"] trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] trait Sized: MetaSized {}
+        \\trait Plain { type Item; }
+        \\trait Above: Plain {}
+        \\fn each<I: Plain>(x: &I::Item) {}
+        \\fn wide<I: Plain + ?Sized>(x: &I::Item) {}
+        \\trait Empty = ;
+        \\trait Bare: Empty {}
+        \\auto trait Au {}
+        \\trait Al = Au;
+        \\trait Via: Al { fn read(self); }
+        \\trait Named = MetaSized;
+        \\trait Explicit: Named {}
+        \\trait Bound = where Self: MetaSized;
+        \\trait ViaWhere: Bound {}
+    , "", &.{
+        .{ .path = "Plain", .expected =
+        \\src/lib.rs:4
+        \\rust   pub trait Plain
+        \\
+        },
+        .{ .path = "Above", .expected =
+        \\src/lib.rs:5
+        \\rust   pub trait Above where Self: Plain
+        \\
+        },
+        .{ .path = "each", .expected =
+        \\src/lib.rs:6
+        \\blaze  fn each<I: Plain>(x: &I::Item) / {}
+        \\rust   pub fn each<'a, I>(x: &'a <I as Plain>::Item) where I: Plain, I: Sized
+        \\
+        },
+        .{ .path = "wide", .expected =
+        \\src/lib.rs:7
+        \\blaze  fn wide<I: Plain + ?Sized>(x: &I::Item) / {}
+        \\rust   pub fn wide<'a, I>(x: &'a <I as Plain>::Item) where I: Plain, I: MetaSized
+        \\
+        },
+        .{ .path = "Bare", .expected =
+        \\src/lib.rs:9
+        \\rust   pub trait Bare where Self: Empty
+        \\
+        },
+        .{ .path = "Via", .expected =
+        \\src/lib.rs:12
+        \\rust   pub trait Via where Self: Al, Self: Au /* implied by demo::Al */
+        \\
+        },
+        .{ .path = "Via::read", .expected =
+        \\src/lib.rs:12
+        \\blaze  fn read(self) / {?}
+        \\rust   fn read<'a>(self: &'a Self) where Self: Al, Self: Au /* implied by demo::Al */
+        \\
+        },
+        .{ .path = "Explicit", .expected =
+        \\src/lib.rs:14
+        \\rust   pub trait Explicit where Self: Named, Self: MetaSized /* implied by demo::Named */
+        \\
+        },
+        .{ .path = "ViaWhere", .expected =
+        \\src/lib.rs:16
+        \\rust   pub trait ViaWhere where Self: Bound, Self: MetaSized /* implied by demo::Bound */
+        \\
+        },
+    });
+}
+
 test "rust.sig marks specialization on the written callback but leaves pointers alone" {
     try packageGoldens("blaze-2027",
         \\#[lang="sized"] trait Sized {}

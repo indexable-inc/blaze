@@ -933,7 +933,7 @@ pub fn destructure(s: anytype, p: hir.Pat, v: ?g.Operand, _: hir.Origin) anyerro
 }
 
 fn constant(s: anytype, p: hir.Pat) ?hir.Expr {
-    return if (s.h.pats[@backingInt(p)] == .path) patterns.compared(s.h, s.t, @backingInt(p)) else null;
+    return patterns.compared(s.h, s.t, @backingInt(p));
 }
 
 fn binds(s: anytype, p: hir.Pat) bool {
@@ -1174,7 +1174,7 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
         if (v != .lit or v.lit != .int) return error.GapPatternExpression;
         return try lowBits(s.ts, t, v.lit.int.value, true);
     }
-    if (node == .path or node == .const_block) return null;
+    if (node == .path) return null;
     if (node != .lit) return error.GapPatternExpression;
     return switch (node.lit) {
         .int => |v| try lowBits(s.ts, t, v.value, false),
@@ -1240,6 +1240,7 @@ fn guarded(
         if (held) |h| s.again = .{ .at = h.from, .end = h.to };
         const from: u32 = if (s.again) |r| r.at else @intCast(s.locals.items.len);
         try condition(s, guard, success, failure, null, 0);
+        s.passStands();
         const to: u32 = if (s.again) |r| r.at else @intCast(s.locals.items.len);
         if (held) |h| {
             if (to != h.to) return error.LoweringDiffers;
