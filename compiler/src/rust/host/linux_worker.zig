@@ -109,8 +109,8 @@ const host_machine: u16 = switch (builtin.cpu.arch) {
 
 pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
-    if (!rules.supported()) return error.GapLandlock;
     const bounds = Bounds.parse(args[1]) orelse return error.HostArguments;
+    if (!rules.supported()) return error.GapLandlock;
     const image, const source, const out = args[2..5].*;
     var grants: ArrayList(rules.Grant) = .empty;
     var env: ArrayList(?[*:0]const u8) = .empty;

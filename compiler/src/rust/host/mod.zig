@@ -622,6 +622,66 @@ test "rust.host a worker reports its protocol when it cannot read the limits" {
     try t.expect(mem.endsWith(u8, ran.stderr, @import("bounds.zig").protocol));
 }
 
+test "rust.host a worker accepts every advertised option before trying to start an empty image" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    if (builtin.os.tag == .linux and !@import("linux_rules.zig").supported()) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker = try tool_broker.builtWorker(a);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "src", "out", "home", "shims", "private/ask", "dep", "cache" }) |dir| {
+        try tmp.dir.createDirPath(t.io, dir);
+    }
+    for ([_]S{ "image", "library", "cache/in" }) |file| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+    }
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const wire = @import("bounds.zig");
+    const bounds: wire.Bounds = .{ .limits = .tool, .awaited_bytes = 0, .spare_bytes = 0 };
+    const src = try fs.path.join(a, &.{ root, "src" });
+    const prefix = [_]S{
+        worker,                                   try bounds.text(a),
+        try fs.path.join(a, &.{ root, "image" }), src,
+        try fs.path.join(a, &.{ root, "out" }),
+    };
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for ([_][]const S{
+        &.{ "+exec", "+library", try fs.path.join(a, &.{ root, "library" }) },
+        &.{
+            "+exec",
+            "+tools",
+            try fs.path.join(a, &.{ root, "shims" }),
+            try fs.path.join(a, &.{ root, "private" }),
+            "+exec-read",
+            try fs.path.join(a, &.{ root, "dep" }),
+            "+home",
+            try fs.path.join(a, &.{ root, "home" }),
+        },
+        &.{
+            "+tool",
+            try fs.path.join(a, &.{ root, "cache" }),
+            src,
+            "+stdin",
+            try fs.path.join(a, &.{ root, "cache/in" }),
+            "--",
+        },
+    }) |profile| {
+        const args = try mem.concat(a, S, &.{ &prefix, profile });
+        const ran = try process.run(a, t.io, .{ .argv = args });
+        try t.expectEqual(Status.image, Status.of(ran.term));
+        for (profile) |word| {
+            if (word[0] == '+') {
+                try seen.put(a, word, {});
+            }
+        }
+    }
+    try t.expectEqual(wire.options.len, seen.count());
+    for (wire.options) |option| try t.expect(seen.contains(option));
+}
+
 test "rust.host confined script sees writable per-run HOME and XDG_CACHE_HOME without polluting OUT_DIR" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const t = std.testing;

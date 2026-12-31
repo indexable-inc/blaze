@@ -258,7 +258,9 @@ The program only opens the library, so a change of how macros run compiles none 
 is of the bridge's text and of what a worker reads (`protocol` in `bounds.zig`). The scheme has neither, so a checkout
 that changes one finds all outputs of a populated corpus. If either file is missing, a reader brings
 `blaze-host-worker` and the library from its own directory. The library is `libblaze-macro-host.so` on Linux
-and `libblaze-macro-host.dylib` on macOS. Both `zig build host-macros` and `ladder-score` put them there.
+and `libblaze-macro-host.dylib` on macOS. Both `zig build host-macros` and `ladder-score` put them in `zig-out/bin`.
+For `dev fast blaze`, run `zig build host-macros --prefix-exe-dir "$PWD/.zig-cache/fast"` in `compiler/`.
+For a custom output, use the absolute path of its directory. Use the `host-scripts` step for the complete tool set.
 `MissingMacroLibrary`, `MissingMacroWorker`: that file is not in its directory. `MacroLibraryOfAnotherBridge`,
 `MacroWorkerOfAnotherBlaze`: that file is there, but it is from an older build. A script that runs gets this worker too.
 If the one among the tools is another, the next command installs an ordinary store again, whose scripts then run again

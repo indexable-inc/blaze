@@ -893,17 +893,18 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
         error.MissingMacroWorker,
         error.MacroLibraryOfAnotherBridge,
         error.MacroWorkerOfAnotherBlaze,
+        error.MissingScriptTools,
         => try w.print(
-            "{t}: the two files that run macros have to be beside blaze and from the same build. " ++
-                "`zig build host-macros` in compiler/ puts them there\n",
-            .{err},
+            "{t}: install the matching {s} beside blaze. In compiler/ run `zig build {s}`. " ++
+                "For `dev fast blaze`, add `--prefix-exe-dir \"$PWD/.zig-cache/fast\"`\n",
+            .{
+                err,
+                if (err == error.MissingScriptTools) "build script tools" else "macro library and worker",
+                if (err == error.MissingScriptTools) "host-scripts" else "host-macros",
+            },
         ),
         error.NoPinnedZig => try w.writeAll(
             "NoPinnedZig: a build script or a macro crate has to be made, and blaze has no Zig for this platform\n",
-        ),
-        error.MissingScriptTools => try w.writeAll(
-            "MissingScriptTools: a build script or a macro crate has to be made, but not all tools for it are in " ++
-                "the store or beside blaze. `zig build user` in compiler/ puts them beside it\n",
         ),
         else => try w.print("{t}\n", .{err}),
     }

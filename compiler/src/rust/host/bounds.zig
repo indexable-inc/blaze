@@ -174,7 +174,7 @@ pub const Bounds = struct {
 };
 
 /// The options that a worker knows, in front of the roots.
-const options = [_][]const u8{ "+exec", "+exec-read", "+home", "+library", "+stdin", "+tool", "+tools" };
+pub const options = [_][]const u8{ "+exec", "+exec-read", "+home", "+library", "+stdin", "+tool", "+tools" };
 
 /// What a worker reads, and how it ends. Each worker holds this text, and says it when it cannot read its limits.
 /// A store keeps workers by it, so a driver never starts one that reads something else. The text does not say in which
@@ -293,30 +293,6 @@ test "rust.host.bounds the macOS worker advertises the driver's protocol" {
     while (parts.next() != null) try marker.writer.writeAll(parts.next() orelse break);
     const text = mem.cutSuffix(u8, marker.written(), "\\n") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(protocol[0 .. protocol.len - 1], text);
-}
-
-test "rust.host.bounds the protocol has every option that a worker knows" {
-    for ([_][]const u8{ @embedFile("worker.c"), @embedFile("linux_worker.zig") }) |all| {
-        var seen: [options.len]bool = @splat(false);
-        var lines = mem.splitScalar(u8, all, '\n');
-        while (lines.next()) |line| {
-            if (mem.startsWith(u8, line, "test ")) break;
-            if (mem.startsWith(u8, mem.trimStart(u8, line, &std.ascii.whitespace), "//")) continue;
-            var literals = mem.splitScalar(u8, line, '"');
-            while (literals.next() != null) {
-                const literal = literals.next() orelse break;
-                if (!mem.startsWith(u8, literal, "+")) continue;
-                const known = for (options, &seen) |option, *yes| {
-                    if (mem.eql(u8, option, literal)) break yes;
-                } else {
-                    debug.print("{s}\n", .{literal});
-                    return error.TestUnexpectedResult;
-                };
-                known.* = true;
-            }
-        }
-        try testing.expectEqual(@as([options.len]bool, @splat(true)), seen);
-    }
 }
 
 test "rust.host.bounds a run that met one is told which" {
