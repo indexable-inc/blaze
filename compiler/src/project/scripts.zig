@@ -1228,10 +1228,19 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
         transcript_key,
     );
 
-    try tmp.dir.deleteTree(t.io, "zig");
+    var populated = reopened_ordinary;
+    populated.roots = 300;
+    try populated.commit(a);
+    try tmp.dir.rename("zig", tmp.dir, "moved", t.io);
+    var moved = new_parts;
+    moved.zig = try at(a, base, "moved");
+    const live = try making.installParts(populated.home, moved, null);
+    try making.commit(live);
+    const after_move = (try host.images.Store.open(a, t.io, populated.home)).?;
+    try t.expectEqualStrings(try populated.readyText(a), try after_move.readyText(a));
     try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
     var command: Command = .{
-        .published = .{ .store = reopened_ordinary, .cache = try reopened_ordinary.cached(a, true) },
+        .published = .{ .store = after_move, .cache = try after_move.cached(a, true) },
         .wanted = new_parts,
         .making = &making,
     };

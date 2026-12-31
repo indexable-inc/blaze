@@ -861,7 +861,7 @@ pub const Builder = struct {
         var store = Store{
             .io = io,
             .home = try cwd.realPathFileAlloc(io, home, a),
-            .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned),
+            .tools = try sees(a, io, &.{ worker, shim, from.parents }, toolchain, pinned),
         };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         try store.bring(a, .{ .library = library, .worker = worker });
@@ -886,10 +886,11 @@ pub const Builder = struct {
         return .{ .store = store };
     }
 
-    /// All of the tools that a script can see: no path of this Mac, and not the library that runs macros.
-    fn sees(a: A, io: Io, programs: []const S, pinned: Digest) !S {
+    /// The toolchain path belongs to the transcript key. A relocated Zig must leave the published path intact.
+    fn sees(a: A, io: Io, programs: []const S, toolchain: S, pinned: Digest) !S {
         var h = crypto.hash.Blake3.init(.{});
         for (programs) |path| cache.add(&h, &try cache.fileHash(io, Dir.cwd(), path));
+        cache.add(&h, toolchain);
         cache.add(&h, &pinned);
         for (host.tool_broker.Tools.names) |name| cache.add(&h, name);
         return hex(a, cache.finish(&h));
@@ -1207,8 +1208,11 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try t.expectError(error.MissingScriptCompiler, Made.with(a, base, "one", "shim", "absent"));
     const one = try Made.with(a, base, "one", "shim", "zig");
     const shimmed = try Made.with(a, base, "one", "shim2", "zig");
-    const two = try Made.with(a, base, "two", "shim", "moved");
+    const two = try Made.with(a, base, "two", "shim", "zig");
+    const moved = try Made.with(a, base, "two", "shim", "moved");
     try t.expectEqualStrings(one.tools, two.tools);
+    try t.expectEqualStrings(try join(a, &.{ base, "zig" }), (try two.toolchain(a)).?.zig);
+    try t.expectEqualStrings(try join(a, &.{ base, "moved" }), (try moved.toolchain(a)).?.zig);
     try t.expect(!mem.eql(u8, try one.expanding(a), try two.expanding(a)));
     try t.expect(!mem.eql(u8, one.tools, shimmed.tools));
     try two.commit(a);
