@@ -53,7 +53,6 @@ pub fn associated(c: *const Crate, item: Def, at: defs.Place) ?Newer {
     return newer(c, item, at, associatedToken(c.ast(at.buffer), at.node) orelse return null);
 }
 
-/// The name of the method or associated item that an expression uses.
 fn associatedToken(t: *const tree.Tree, node: tree.Index) ?tree.Token {
     return switch (t.get(node)) {
         .expr_method => |method| method.name,
@@ -65,21 +64,24 @@ fn associatedToken(t: *const tree.Tree, node: tree.Index) ?tree.Token {
     };
 }
 
-/// Whether an expression uses a method or associated item that the crate itself does not name, so that none is too new
-/// for its `rust_version`. No matter without one.
+/// Whether the origin of a method or associated name exempts it from the caller's `rust_version` check.
 pub fn supplied(c: *const Crate, at: defs.Place, arguments: *Arguments) !bool {
     if (c.options.rust_version == null) return false;
     const token = associatedToken(c.ast(at.buffer), at.node) orelse return false;
-    return !(marked(c, at.buffer, token) orelse try arguments.hold(c, at.buffer, token));
+    return switch (marked(c, at.buffer, token)) {
+        .caller => false,
+        .macro => true,
+        .unresolved => !try arguments.hold(c, at.buffer, token),
+    };
 }
 
-/// Whether the crate itself wrote a token, as far as its marks say. In `foreign!(x.m())` the method belongs to the
-/// caller, in `foreign!(x)` the macro can supply its own. Null where only the arguments of the call tell the two apart.
-fn marked(c: *const Crate, buffer: ids.Buffer, token: tree.Token) ?bool {
+const Origin = enum { caller, macro, unresolved };
+
+fn marked(c: *const Crate, buffer: ids.Buffer, token: tree.Token) Origin {
     const source = &c.sources()[@backingInt(buffer)];
-    if (source.from == .file) return true;
-    if (c.fromOutside(buffer, @backingInt(token))) return false;
-    return if (source.tokens.context(@backingInt(token)) != .root) true else null;
+    if (source.from == .file) return .caller;
+    if (c.fromOutside(buffer, @backingInt(token))) return .macro;
+    return if (source.tokens.context(@backingInt(token)) != .root) .caller else .unresolved;
 }
 
 fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
@@ -90,7 +92,11 @@ fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
         else => return null,
     };
     if (std.mem.order(u16, &since, &requested) != .gt) return null;
-    if (!(marked(c, at.buffer, token) orelse passed(c, at.buffer, token))) return null;
+    switch (marked(c, at.buffer, token)) {
+        .caller => {},
+        .macro => return null,
+        .unresolved => if (!passed(c, at.buffer, token)) return null,
+    }
     return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
 }
 
@@ -241,7 +247,7 @@ fn argumentsOf(c: *const Crate, call: defs.Place) ?tree.Range {
     };
 }
 
-/// Answers as `passed` for many tokens: it reads the arguments of a call once, and not for each token.
+/// Caches the first spelling at each argument span, matching the search order in `passed`.
 pub const Arguments = struct {
     arena: std.heap.ArenaAllocator,
     calls: IdMap(Call, IdMap(ids.Span, ids.Symbol)) = .empty,

@@ -23,14 +23,13 @@ flag would have to be repeated by everybody who builds, and would be forgotten.
 
 ## Answers of build scripts
 
-A script's output reaches the code only through expansion: a `cfg` that keeps an item, the text of `env!`, an included file.
-After it, the text of each function says all that a check of that function needs. So a kept answer about one body depends on
-the expanded function and not on what the script printed. A script that prints another hash at each edit then costs the
-function that reads the hash, not the crate.
+A build script can select an item with `cfg`, set the value of `env!` or write an included file. If a script prints a
+different hash after every edit, only bodies that depend on that hash need another check.
 
 The keys, by what they find:
 
-- A crate that is read from an image needs equal *input*. `Plan.keys` has all of it, what the script printed too.
+- `Plan.keys` identifies the build plan for each unit, including paths and script output. Reusing an image also
+  requires checking the source files. Editing a file in place can leave the plan key unchanged.
 - The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked` and the crate after its macros. The key
   also names what is stored about the bodies of a crate below the program. It has what decides about the crate and is
   no text of a token:
@@ -50,11 +49,10 @@ The keys, by what they find:
   printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
   read is equal.
 
-The last is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the later
-stages may read, each value of it in `Reuse.world`, and `expansion_only`, with the rest. `ExpansionOnly.hash` puts the
-configuration in the key of a verdict. A test names the few files that may read `expansion_only`: they expand, link, show
-the configuration to a person, or put it in the key of a verdict. A stage that needs one more value gets it in
-`Settings`, and then the key has it by itself.
+Body checks read settings from `options`. To make another setting available to them, add it to `Settings` so that
+`Reuse.world` accounts for it. The remaining inputs live in `outside_body_key`. Expansion and linking can read them,
+and `OutsideBodyKey.hash` adds the configuration to the whole-crate verdict. A test limits which files can read
+these inputs directly.
 
 What a macro decided and no token of the item says is in the facts as well: a symbol from `#[export_name = env!(..)]`,
 the text of `global_asm!`, and the attribute that a `cfg_attr` gave. Of each token it is whether a macro of another crate

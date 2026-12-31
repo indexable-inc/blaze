@@ -556,7 +556,7 @@ const Walk = struct {
                         .order = derive_order,
                     });
                 }
-                if (try walk.tooDeep(ctx, x.call.at)) return;
+                if (try walk.rejectAtLimit(ctx, x.call.at)) return;
                 if (x.call.args == null) {
                     const input = x.call.input;
                     const tokens = lexical.rules(
@@ -583,7 +583,7 @@ const Walk = struct {
         };
         for (item_attrs.places) |at| {
             if (c.proc(at)) |tokens| {
-                if (!try walk.tooDeep(ctx, at)) try walk.output(ctx, at, tokens);
+                if (!try walk.rejectAtLimit(ctx, at)) try walk.output(ctx, at, tokens);
                 if (c.provided.get(at).?.derive_helpers != null) continue;
                 const tr = c.ast(at.buffer);
                 if (tr.tag(at.node) == .attr) {
@@ -634,7 +634,7 @@ const Walk = struct {
             .param_const => .param_const,
             .param_type => .param_type,
             inline .item_macro_call, .stmt_macro => |x| {
-                if (try walk.tooDeep(ctx, item_place)) return;
+                if (try walk.rejectAtLimit(ctx, item_place)) return;
                 if (c.output(item_place)) |out| if (walk.statement(ctx)) return walk.expanded(ctx, out);
                 if (c.proc(item_place)) |tokens| return walk.output(ctx, item_place, tokens);
                 // It failed before this walk, and that is reported.
@@ -1007,16 +1007,15 @@ const Walk = struct {
     }
 
     pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
-        try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
+        const ctx: Context = .{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) };
+        try w.collectOutput(ctx, at, tokens);
     }
 
-    /// Whether the call at `p` is beyond the recursion limit, which is reported. To ask before the call is queued or
-    /// expanded: a procedural macro runs code of the user, and a builtin one keeps what it knows under the number of
-    /// the buffer that its tokens will make.
-    fn tooDeep(w: *Walk, ctx: Context, p: Place) !bool {
+    // Reject before queuing or expanding. Procedural macros run user code and builtins can reserve the next buffer.
+    fn rejectAtLimit(w: *Walk, ctx: Context, p: Place) !bool {
         if (ctx.macro_depth < recursion.ofCrate(w.c)) return false;
-        // The body walk counts the same calls and reports the limit.
-        if (!w.statementCall(ctx, p)) try w.c.fault(p, .recursion_limit, "item macro call");
+        const reported_by_body = w.statementCall(ctx, p);
+        if (!reported_by_body) try w.c.fault(p, .recursion_limit, "item macro call");
         return true;
     }
 
@@ -1026,9 +1025,12 @@ const Walk = struct {
     }
 
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
+        assert(ctx.macro_depth < recursion.ofCrate(w.c));
+        try w.collectOutput(ctx, p, tokens);
+    }
+
+    fn collectOutput(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
-        // `derived` starts at depth 0 and does not ask `tooDeep`: what the compiler derives is no call of the user.
-        assert(ctx.macro_depth == 0 or ctx.macro_depth < recursion.ofCrate(c));
         const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
             return c.fault(p, .syntax, @errorName(err));
         if (w.statementCall(ctx, p))
@@ -1067,7 +1069,7 @@ const Walk = struct {
         const x = bang(c, p);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
         if (try c.macroPathRefused(p, x.path, d, false)) return true;
-        if (c.expansion_only.expander != null and proc.of(c, d, .function)) {
+        if (c.outside_body_key.expander != null and proc.of(c, d, .function)) {
             try w.calls.append(c.work, .{
                 .snapshot = call.snapshot,
                 .ctx = call.ctx,
@@ -1117,7 +1119,7 @@ const Walk = struct {
             .dir = Dir.root(from.file),
             .macro_depth = from.depth,
         };
-        if (try w.tooDeep(ctx, at)) return;
+        if (try w.rejectAtLimit(ctx, at)) return;
         const input = proc.deriveInput(c, d, at) catch |err| {
             if (err == error.OutOfMemory) return err;
             return c.fault(
@@ -1144,7 +1146,7 @@ const Walk = struct {
 
     fn batch(w: *Walk) anyerror!void {
         const c = w.c;
-        const x = c.expansion_only.expander.?;
+        const x = c.outside_body_key.expander.?;
         const queued = w.calls.items;
         assert(queued.len != 0);
         w.calls = .empty;
@@ -1174,7 +1176,7 @@ const Walk = struct {
 };
 
 fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
-    if (c.expansion_only.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
+    if (c.outside_body_key.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
     return invoke(c, d, p, args, scope) catch |err| {
         try rejected(c, d, p, err);
         return null;

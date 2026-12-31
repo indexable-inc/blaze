@@ -394,7 +394,7 @@ pub fn into(
         .texts = .{ .kept = c.a },
         .symbols = c.symbols,
         .edition = c.options.edition,
-        .cfg = c.expansion_only.cfg,
+        .cfg = c.outside_body_key.cfg,
         .read = unread,
     };
     c.files = &files;
@@ -402,11 +402,11 @@ pub fn into(
     c.raw = .empty;
     c.reader = .items;
     c.options.read = unread;
-    c.expansion_only.queue = null;
-    c.expansion_only.expander = macros;
-    c.expansion_only.lane = null;
+    c.outside_body_key.queue = null;
+    c.outside_body_key.expander = macros;
+    c.outside_body_key.lane = null;
     defer {
-        c.expansion_only.expander = null;
+        c.outside_body_key.expander = null;
         c.work = undefined;
         c.table.a = undefined;
         c.table.noting = false;
@@ -704,7 +704,6 @@ fn alike(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     return true;
 }
 
-/// And whether the room before what follows says the same.
 fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     if (!try alike(old, new, src, i, j)) return false;
     const tag = old.tokens.tags[i];

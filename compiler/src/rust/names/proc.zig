@@ -96,7 +96,7 @@ pub fn give(c: *Crate, by: Place, names: []const Symbol) !void {
 
 /// The helper attributes of `macro`. Null if it is no derive that this build can run.
 pub fn helpersOf(c: *const Crate, macro: Def) ?[]const Symbol {
-    if (c.expansion_only.expander == null or !of(c, macro, .derive)) return null;
+    if (c.outside_body_key.expander == null or !of(c, macro, .derive)) return null;
     return c.home(macro).metadata.items[macro.index].procedural.?.derive.helpers;
 }
 

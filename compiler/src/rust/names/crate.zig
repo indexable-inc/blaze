@@ -109,7 +109,7 @@ pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
         fn visit(w: *@This(), c: *const Crate) !void {
             if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
             for (c.options.deps) |dep| try w.visit(dep.crate);
-            for (c.expansion_only.without) |library| {
+            for (c.outside_body_key.without) |library| {
                 const slot = try w.found.getOrPut(w.a, library);
                 if (!slot.found_existing) slot.value_ptr.* = c.options.name;
             }
@@ -159,8 +159,7 @@ pub const Crate = struct {
     work: A,
     files: *files_mod.Files,
     options: @import("settings.zig").Settings,
-    /// Only for the stage that expands. `settings.zig` says which keys lack it and who else may read it.
-    expansion_only: @import("settings.zig").ExpansionOnly,
+    outside_body_key: @import("settings.zig").OutsideBodyKey,
     symbols: *Symbols,
     table: imports.Table,
     discovery: ?*discovery_mod.Cache = null,
@@ -181,8 +180,7 @@ pub const Crate = struct {
     buffers: List(defs.Source) = .empty,
     /// Of each buffer: where the other end of each delimiter is.
     mates: List(@FieldType(tt.View, "mates")) = .empty,
-    /// Of the buffers that were read from a file, by the crate or by `include!`, and of each `f"…"`, which has a copy
-    /// of its file's.
+    /// Files read directly or through `include!`. Each `f"…"` buffer shares its source file's line data.
     texts: Map(ids.Buffer, Text) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Without `places` once the crate is built: those are in `written`. Most definitions share one.
@@ -275,7 +273,7 @@ pub const Crate = struct {
             .work = a,
             .files = undefined,
             .options = try .of(a, o),
-            .expansion_only = .of(o),
+            .outside_body_key = .of(o),
             .symbols = symbols,
             .table = undefined,
         };
@@ -296,8 +294,7 @@ pub const Crate = struct {
         return c.lines.contains(file) or c.texts.getPtr(file).?.placed.?.load(.monotonic);
     }
 
-    /// Notes that an answer can follow from where the tokens of `buffer` stand, or from the spaces between them. What a
-    /// macro gave has no file, and its spaces are in the key of the crate: see `Origins` in `syntax/tokens.zig`.
+    /// Records a dependency on source locations or spacing. Macro output already carries spacing in its origins.
     pub fn notePlaces(c: *const Crate, buffer: ids.Buffer) void {
         if (c.texts.getPtr(buffer)) |text_| text_.notePlaces();
     }
@@ -510,16 +507,15 @@ pub const Crate = struct {
             file_hash.number(h, i);
             Printed.hash(c.options.printed, file.file, h);
             if (what == .names) continue;
-            // An `f"…"` has the text of the file that it stands in, and that file has the lines already.
+            // The source file already accounts for the line data of its `f"…"` buffers.
             if (s.tokens.origin == .file) file.hashLines(h);
-            // Each buffer in `texts` has the offsets of its tokens: a call that is refused leaves none.
+            // Rejected calls must leave no entry in `texts` without token offsets.
             const starts = s.tokens.starts.?;
             file_hash.number(h, starts.len());
             for (0..starts.len()) |t| h.update(dense.one(&starts.at(t)));
         }
     }
 
-    /// Hashes the errors of its expansion.
     pub fn hashFaults(c: *const Crate, h: anytype) void {
         file_hash.number(h, c.faults().len);
         for (c.faults()) |f| {
@@ -1566,7 +1562,7 @@ pub fn build(a: A, o: Options) !Crate {
         .work = work,
         .files = files,
         .options = try .of(a, o),
-        .expansion_only = .of(o),
+        .outside_body_key = .of(o),
         .symbols = o.symbols,
         .table = try .init(work, o.symbols, root),
     };

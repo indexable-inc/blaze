@@ -1,4 +1,4 @@
-//! What a stored verdict depends on: whole crates, checked after a script, a macro or an edit gave them something else.
+//! Whole-crate verdicts and body reuse after changes to source files, build scripts and macro output.
 const std = @import("std");
 const session = @import("../rust/session.zig");
 const check = @import("../rust/check.zig");
@@ -23,7 +23,6 @@ const heap = std.heap;
 const mem = std.mem;
 const meta = std.meta;
 
-/// A library without a build script.
 const library: Unit = .{
     .package = .{ .dir = "dep", .name = "dep", .version = "1.0.0" },
     .target = .{ .kind = .lib, .name = "dep", .path = "lib.rs" },
@@ -39,7 +38,6 @@ const library: Unit = .{
     .host = false,
     .harness = false,
 };
-/// The script of `built_by_script`.
 const script_unit: Unit = unit: {
     var unit = library;
     unit.target = .{ .kind = .build, .name = "build", .path = "build.rs" };
@@ -48,19 +46,16 @@ const script_unit: Unit = unit: {
     unit.host = true;
     break :unit unit;
 };
-/// Only for a plan whose unit 0 is `script_unit`.
 const built_by_script: Unit = unit: {
     var unit = library;
     unit.build_script = 0;
     break :unit unit;
 };
 
-/// What a script leaves that printed these.
 fn scriptOutput(ordered: []const Directive) Output {
     return .{ .digest = @splat(0), .out_dir = "/out", .ordered = ordered, .stdout = "", .stderr = "" };
 }
 
-/// A crate that uses the library in unit 1.
 const app_unit: Unit = unit: {
     var unit = library;
     unit.crate_name = "app";
@@ -69,26 +64,23 @@ const app_unit: Unit = unit: {
     break :unit unit;
 };
 
-/// An error of the expansion is in the key as it is, so it would hide what a test is about.
+/// An expansion error changes the verdict key and can mask a missing input.
 fn sound(c: *const names.Crate) !void {
     for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
     try std.testing.expectEqual(0, c.faults().len);
 }
 
-/// What `judge` says of the crates that `plan` was made for.
 const Judged = struct {
     keys: []const Key,
     status: u8,
     own: Own,
     crates: []const *const names.Crate,
-    /// Bodies that no stored answer was found for.
     checked: usize = 0,
 
     fn of(a: A, at: At, plan: *session.Plan, read: anytype) !Judged {
         return above(a, null, at, plan, read, .flow);
     }
 
-    /// The same for crates that use those of `base`, checked to this depth.
     fn above(
         a: A,
         base: ?*session.Database,
@@ -158,7 +150,6 @@ test "rust.reuse a script that prints something else still finds what the last c
     const units = [_]Unit{ script_unit, built_by_script, app_unit };
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
     var last: ?struct { keys: []const session.Key, place: Own.Place } = null;
-    // How many bodies are checked after the script printed this. None the second time: each crate has its verdict.
     for ([_]struct { []const u8, usize }{
         .{ "one", 4 },
         .{ "one", 0 },
@@ -194,7 +185,6 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             return if (mem.endsWith(u8, file, "made.rs")) made else source;
         }
 
-        /// Checks the crate of `worktree` after its script gave it this.
         fn run(a: A, at: At, worktree: []const u8, given: Given) !Judged {
             made = given.made;
             var units = [_]Unit{ script_unit, built_by_script };
@@ -206,7 +196,6 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
             var plan = try session.Plan.init(a, &units, &.{1});
             plan.printed = .{ .dir = worktree, .as = "" };
             var output = scriptOutput(given.printed);
-            // The store has another one for each worktree.
             output.out_dir = try mem.concat(a, u8, &.{ "/store", worktree, "/out" });
             plan.scripts = &.{output};
             return .of(a, at, &plan, read);
@@ -269,7 +258,7 @@ test "rust.reuse a verdict counts only while the build script gives the crate th
         const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
         Fixture.source = try mem.concat(a, u8, &.{ head, case.source });
         var first: ?Key = null;
-        // Another worktree and an unchanged script find the verdict. The other output is judged each time it comes.
+        // Only successful verdicts can be reused across worktrees.
         for ([_]struct { []const u8, Given, u8, bool }{
             .{ "/tmp/wt-a", case.right, 0, false },
             .{ "/tmp/wt-a", case.right, 0, true },
@@ -302,26 +291,25 @@ test "rust.reuse a body is checked again when the same text comes from another c
         }
     };
     for ([_]struct { above: []const u8, right: []const u8, wrong: []const u8, edition: ids.Edition = .rust2021 }{
-        // A number that is too large wraps where it is the macro's own.
+        // An overflowing literal wraps when a dependency's macro writes it.
         .{
             .above = "pub fn f() -> u8 { dep::m!(256) }",
             .right = "($x:tt) => { 256 }",
             .wrong = "($x:tt) => { $x }",
         },
-        // The same through a macro of `app`.
         .{
             .above = "macro_rules! own { ($x:tt) => { dep::m!($x) } } pub fn f() -> u8 { own!(256) }",
             .right = "($x:tt) => { 256 }",
             .wrong = "($x:tt) => { $x }",
         },
-        // An object without `dyn` is right where a macro of 2018 took it for a name.
+        // A Rust 2018 macro can capture a bare trait as an identifier.
         .{
             .above = "pub trait Tr {} dep::m!(Tr);",
             .right = "($x:ident) => { pub fn g(_: &$x) {} }",
             .wrong = "($x:tt) => { pub fn g(_: &$x) {} }",
             .edition = .rust2018,
         },
-        // A method that is too new for the `rust_version` of `app` is right where `app` did not write its name.
+        // Only a name supplied by the caller is subject to its Rust version limit.
         .{
             .above = "#[rustc_builtin_macro] macro_rules! include { () => {} } " ++
                 "dep::m!(pub fn f(s: &dep::Shelf) { s.recent() });",
@@ -421,7 +409,6 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
         }
     };
 
-    // Identical crate across two worktrees: WT-A checks 3 bodies, WT-B hits checked-crates-1 (0 bodies).
     const wt_a = try Run.go(a, at, "/tmp/wt-a", common);
     const wt_b = try Run.go(a, at, "/tmp/wt-b", common);
     try t.expectEqual(3, wt_a.checked);
@@ -429,13 +416,11 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     try t.expectEqual(wt_a.own.place.?, wt_b.own.place.?);
     try t.expectEqual(wt_a.keys[0], wt_b.keys[0]);
 
-    // A 1-line edit in WT-B misses checked-crates-1 and reuses untouched bodies via WT-A's checked-bodies-1.
     const wt_b_edit = try Run.go(a, at, "/tmp/wt-b", edited);
     try t.expectEqual(1, wt_b_edit.checked);
     try t.expectEqual(wt_a.own.place.?, wt_b_edit.own.place.?);
     try t.expect(!mem.eql(u8, &wt_a.keys[0], &wt_b_edit.keys[0]));
 
-    // Expanding env!("CARGO_MANIFEST_DIR") produces distinct keys across worktrees and re-checks only that body.
     const dir_a = try Run.go(a, at, "/tmp/wt-a", with_dir);
     const dir_b = try Run.go(a, at, "/tmp/wt-b", with_dir);
     try t.expectEqual(wt_a.own.place.?, dir_a.own.place.?);
@@ -444,7 +429,6 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     try t.expectEqual(1, dir_b.checked);
 }
 
-/// A library whose `line` is the line of its caller.
 const with_line = "#![no_core] " ++ prelude ++
     \\#[lang="copy"] pub trait Copy {} impl Copy for u32 {} impl Copy for &'static Location<'static> {}
     \\#[lang="panic_location"] pub struct Location<'a> { filename: &'a str, line: u32, col: u32 }
@@ -469,13 +453,11 @@ test "rust.reuse a crate whose text has holes is judged again when a constant th
             return if (mem.eql(u8, file, "app")) source else with_line;
         }
     };
-    // Right only on line 1.
     const own = "pub const LINE: u32 = dep::line(); pub fn here() -> [u8; LINE as usize] { [0; 1] } " ++
         "pub fn holes(n: u8) -> i32 { f\"a {n}\" }";
     var app = app_unit;
     app.edition = .blaze2027;
     app.dependencies = &.{.{ .unit = 0, .extern_name = "dep" }};
-    // As a crate of the program, and as a published one, whose script can write other lines.
     for ([_]bool{ false, true }, 1..) |published, base| {
         for ([_]struct { []const u8, u8, bool }{
             .{ own, 0, false },
@@ -524,13 +506,11 @@ test "rust.reuse a crate that reads no line is found again when one beside it wa
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
     const stored = try verdicts.Verdicts.open(t.io, at.home);
     defer stored.close();
-    // `beside` has another text each time, so it is checked, and `app` only the first time.
     for ([_][]const u8{ "pub fn f() -> i32 { 1 }", "pub fn f() -> i32 { 2 }" }) |text| {
         State.beside = text;
         var plan = try session.Plan.init(a, &.{ library, app, beside }, &.{ 1, 2 });
         const judged: Judged = try .of(a, at, &plan, State.read);
         try t.expectEqual(0, judged.status);
-        // The key without the lines.
         try t.expect(!try stored.has(verdicts.checkedKey(judged.keys[1])));
         try t.expect(try stored.has(verdicts.checkedKey(judged.keys[2])));
     }
@@ -585,11 +565,9 @@ test "rust.reuse a crate is judged again when only the spaces that a constant qu
     }
 }
 
-/// The crate of `worktree` after its macros.
 fn expanded(a: A, given: struct {
     read: @FieldType(names.Options, "read"),
     worktree: []const u8 = "/tmp/wt-a",
-    /// `env!("MADE")`.
     made: []const u8 = "",
     edition: ids.Edition = .rust2024,
 }) !names.Crate {
@@ -649,7 +627,6 @@ test "rust.reuse verdict content has a blank only where the parser decides by it
         }
     };
     var first: ?Key = null;
-    // A field, and a variant that the function fails with.
     for ([_]struct { []const u8, bool }{
         .{ "fail.a", true },
         .{ "fail. a", true },
@@ -708,7 +685,7 @@ test "rust.reuse the verdict of a published crate has the names and lines of the
     defer arena.deinit();
     const a = arena.allocator();
     const item = "pub fn f() {}";
-    // All texts have as many bytes, lines and characters.
+    // Keep byte, line and character counts fixed so only the offsets distinguish these files.
     const Files = struct { made: []const u8 = "/*é*/\n mod below; /*ab*/", below: []const u8 = "/*é */\n " ++ item };
     const State = struct {
         threadlocal var files: Files = .{};
@@ -733,10 +710,9 @@ test "rust.reuse the verdict of a published crate has the names and lines of the
     }{
         .{ .same = true },
         .{ .worktree = "/tmp/wt-b", .same = true },
-        // The script picks another file, one of its own or one of the crate.
         .{ .made = "/out/other.rs", .same = false },
         .{ .made = "/tmp/wt-a/src/other.rs", .same = false },
-        // The line, the character of two bytes, or the first token starts at another byte.
+        // Move a line start, a multibyte character or a token without changing the tokens.
         .{ .files = .{ .made = "/*é*/ \nmod below; /*ab*/" }, .same = false },
         .{ .files = .{ .made = "/*ab*/\n mod below; /*é*/" }, .same = false },
         .{ .files = .{ .made = "/*é*/\nmod below;  /*ab*/" }, .same = false },
@@ -767,8 +743,6 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
         }
     };
     const c = try expanded(a, .{ .read = State.read });
-    // As a procedural macro gives the same text, but as a name of its caller, at another place, of an older edition or
-    // with other spaces.
     var changed: usize = 0;
     for (c.buffers.items) |*source| {
         if (source.tokens.origin == .file) continue;
@@ -777,7 +751,6 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
         const kept = source.tokens.origin;
         defer source.tokens.origin = kept;
         const loose: Tokens.Origins = .{ .loose = origins };
-        // As a buffer keeps them, and as it does where they do not fit.
         for ([_]bool{ true, false }) |small| {
             source.tokens.origin = if (small) try loose.keep(a) else loose;
             const before = content(&c);
@@ -805,16 +778,13 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
     try t.expect(changed != 0);
 }
 
-/// Programs that use one library, which a build script gives its `cfg`s, above a base that is built before.
 const Programs = struct {
     threadlocal var given: Given = undefined;
 
     const Given = struct {
-        /// Of the program.
         name: []const u8,
         bin: []const u8,
         lib: []const u8 = plain,
-        /// What the build script of the library says.
         printed: []const Directive = &.{},
         depth: check.Depth = .flow,
     };
@@ -847,7 +817,6 @@ const Programs = struct {
         ;
     }
 
-    /// Checks the library, which is crate 1, and the program that uses it.
     fn run(a: A, at: At, what: Given) !Judged {
         given = what;
         var below = try session.Session.init(a, &.{});
@@ -882,8 +851,7 @@ test "rust.reuse programs share the bodies of a library, and an edit checks only
     const a = arena.allocator();
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(5) };
     const edited = try mem.replaceOwned(u8, a, Programs.plain, "x + 2", "x + 20");
-    // How many bodies of the library are checked. A check of the types alone keeps less than the shared file has, and
-    // must not write over it.
+    // A types-only check must leave the shared flow results intact.
     var shared: ?Own.Shared = null;
     for ([_]struct { []const u8, []const u8, check.Depth, ?usize }{
         .{ "one", Programs.plain, .flow, 3 },
@@ -966,7 +934,7 @@ test "rust.reuse a program that defines something for all crates shares no bodie
             .name = try std.fmt.allocPrint(a, "hook{d}", .{n}),
             .bin = try mem.concat(a, u8, &.{ case.hook, " pub fn main() {}" }),
         });
-        // `S` is no allocator, which only a check of the types says.
+        // The allocator attribute disables sharing before type checking rejects `S`.
         if (!case.allocator) try t.expectEqual(0, judged.status);
         try t.expectEqual(case.allocator, judged.crates[2].builtins.attributes.allocator != null);
         try t.expectEqual(null, judged.own.place.?.shared);

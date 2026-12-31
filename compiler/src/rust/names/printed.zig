@@ -35,7 +35,7 @@ pub const Printed = struct {
         return mem.concat(a, u8, &.{ x.as, "/", rest });
     }
 
-    /// Hashes what `file` gives.
+    /// Hashes the prefix and path separately, applying the same separator rules as `file` without allocating.
     pub fn hash(printed: ?Printed, path: Str, h: anytype) void {
         const x = parts(printed, path);
         add(h, x.as);

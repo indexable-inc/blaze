@@ -576,7 +576,6 @@ pub const Tree = struct {
         return self.kept.tags.len + if (self.grown) |g| g.rows.len else 0;
     }
 
-    /// Hashes the kind of each node.
     pub fn hashTags(self: *const Tree, h: anytype) void {
         number(h, self.len());
         h.update(dense.bytes(self.kept.tags));

@@ -197,10 +197,9 @@ pub fn judge(
         }
     }
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
-    // What was checked after all has asked for its places again.
+    // A rechecked crate records its own location reads.
     for (units, asked) |i, root| found_by_place[i] = found_by_place[i] and root.known;
-    const by_place = try placed(a, plan, place, found_by_place);
-    notePlaces(plan, found_by_place);
+    const by_place = try recordPlaces(a, plan, place, found_by_place);
     for (units, asked, found.clean) |i, root, clean| {
         if (clean and !root.known) {
             if (by_place[i]) try stored.put(placedKey(all[i]));
@@ -401,14 +400,13 @@ const Bodies = struct {
     }
 };
 
-/// By unit, whether an answer about it can follow from where a token stands, which `keys` do not say: somebody asked
-/// for a line or for the spaces of its text, or of the text of a crate below it. `keys` has the lines of a published
-/// package. The places of `found` count too, for a verdict was found by them.
-fn placed(a: A, plan: *const session.Plan, at: At, found: []const bool) ![]const bool {
-    const out = try a.alloc(bool, plan.units.len);
-    for (plan.units, plan.built, out, 0..) |unit, built, *yes, i| {
-        yes.* = found[i] or for (unit.dependencies) |dep| {
-            if (out[dep.unit]) break true;
+/// A verdict needs an exact key if this unit or a dependency read a location or quoted source text.
+/// Published crates already include locations in their ordinary keys.
+fn recordPlaces(a: A, plan: *const session.Plan, at: At, exact_hits: []bool) ![]const bool {
+    const needs_exact = try a.alloc(bool, plan.units.len);
+    for (plan.units, plan.built, needs_exact, 0..) |unit, built, *yes, i| {
+        yes.* = exact_hits[i] or for (unit.dependencies) |dep| {
+            if (needs_exact[dep.unit]) break true;
         } else false;
         if (at.published(i)) continue;
         const crate = built orelse continue;
@@ -419,31 +417,27 @@ fn placed(a: A, plan: *const session.Plan, at: At, found: []const bool) ![]const
             }
         }
     }
-    return out;
-}
 
-/// Says of the crates of `found`, and of those below them, that an answer follows from where their tokens stand. Nobody
-/// asks for a line where a verdict was found, and `settled.zig` and `splice.zig` have to know. `found` has those below
-/// as well then, so `placed` comes before.
-fn notePlaces(plan: *const session.Plan, found: []bool) void {
-    var i = found.len;
+    // A cache hit skips the reads that settled and splice rely on. Restore them down the dependency graph only
+    // after choosing keys, or a shared dependency would also force unrelated siblings to use exact keys.
+    var i = exact_hits.len;
     while (i != 0) {
         i -= 1;
-        if (!found[i]) continue;
-        for (plan.units[i].dependencies) |dep| found[dep.unit] = true;
+        if (!exact_hits[i]) continue;
+        for (plan.units[i].dependencies) |dep| exact_hits[dep.unit] = true;
         const crate = plan.built[i] orelse continue;
         var texts = crate.texts.valueIterator();
         while (texts.next()) |text| text.notePlaces();
     }
+    return needs_exact;
 }
 
-/// `all`, and for what is not published the names and lines of its files, so every line and column.
+/// Adds file names and token locations where the ordinary key omits them.
 const Exact = struct {
     a: A,
     plan: *const session.Plan,
     all: []const Key,
     at: At,
-    /// Made when it is first needed.
     made: ?[]const Key = null,
 
     fn keys(e: *Exact) ![]const Key {
@@ -463,7 +457,7 @@ const Exact = struct {
     }
 };
 
-/// Says that the verdict on this crate is under a key of `Exact`.
+/// A hit tells the reader to compute the exact key.
 fn placedKey(key: Key) Key {
     return verdictKey("checked by place 1", key);
 }
@@ -541,12 +535,12 @@ fn keysBelow(
     return out;
 }
 
-/// The crate after all macros, and what decided about it and stands in no token. Comments do not count, nor spaces but
-/// those in the arguments of a macro and those that the parser decides by. `Plan.asked` leaves all this out, for the
-/// bodies that do not read it.
+/// Hashes the expanded crate, including documentation tokens, macro origins, syntax node kinds, configuration,
+/// evaluated attribute names and builtin inputs. Ordinary comments and whitespace count only through their effects
+/// on these inputs.
 pub fn content(c: *const Crate) Key {
     var h: Gathered = .{};
-    c.expansion_only.hash(&h);
+    c.outside_body_key.hash(&h);
     for (c.metadata.items, 0..) |m, d| {
         for (m.names(), 0..) |name, i| {
             const symbol = name orelse continue;
@@ -561,9 +555,8 @@ pub fn content(c: *const Crate) Key {
     for (c.sources(), 0..) |source, buf_idx| {
         const t = source.tokens;
         add(&h, t.tags);
-        // What a macro gave can have the same text and another meaning.
         t.origin.hash(&h);
-        // So can the tokens of a file: `fail.a` is a field, and `fail .a` fails with a variant.
+        // `fail.a` and `fail .a` have identical tokens but different syntax trees.
         source.tree.hashTags(&h);
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
@@ -582,8 +575,8 @@ pub fn content(c: *const Crate) Key {
     return h.end();
 }
 
-/// `content`, and the name and the lines of each file. A published crate has these in its key, for `Exact` leaves it
-/// out. Its own files never change, but its build script picks which ones it reads, and can write some.
+/// A published crate's build script can generate or select different files. Include their names and locations
+/// here so `Exact` can skip the crate.
 pub fn publishedContent(c: *const Crate) Key {
     var h: Gathered = .{};
     h.update(&content(c));

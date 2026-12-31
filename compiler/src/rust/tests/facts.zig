@@ -1,4 +1,4 @@
-//! `rust/facts.zig`: which parts of a program's facts an edit, an environment or a configuration changes.
+//! Which definition digests change after an edit or a change in build script output.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const Database = @import("../session.zig").Database;
@@ -18,7 +18,6 @@ const Small = struct {
     threadlocal var edition: ids.Edition = .rust2021;
     threadlocal var functions: []const Def = &.{};
     threadlocal var gone: []const Def = &.{};
-    /// What the build script printed.
     threadlocal var script: struct {
         env: []const @import("../names/builtin.zig").Env = &.{},
         cfg: @import("../names/cfg.zig").Set = .{},
@@ -28,12 +27,10 @@ const Small = struct {
         return text;
     }
 
-    /// `a` keeps all of it.
     fn facts(a: A, source: []const u8, edited: ?[]const u8) !Facts {
         return with(a, source, edited, false);
     }
 
-    /// `macros`: it uses a crate `m` with those of `Fake`.
     fn with(a: A, source: []const u8, edited: ?[]const u8, macros: bool) !Facts {
         const Session = @import("../session.zig").Session;
         text = source;
@@ -98,7 +95,7 @@ const Small = struct {
         return .read(a, std.testing.allocator, db, .{ .pool = null });
     }
 
-    /// Of the items: s shell, b body, c children, + new, - gone.
+    /// The test cases use `s` for shell, `b` for body, `c` for children, `+` for additions and `-` for removals.
     fn changes(a: A, old: Facts, new: Facts) ![]const u8 {
         var out: ArrayList(u8) = .empty;
         var at: IdMap(u128, usize) = .empty;
@@ -149,7 +146,6 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         \\fn one(a: u8, b: u8) -> (u8, u8) { let c = a; twice!(c) }
         \\fn two<L>(x: L) -> L { let f = |y: L| y; f(x) }
     ;
-    // What is replaced, by what, and what changes.
     for ([_][3][]const u8{
         .{ "let c = a", "/* said */ let  c = a", "" },
         .{ "enum E", "\n\n/// Said.\nenum E", "" },
@@ -177,8 +173,6 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
     }
 }
 
-// The text is the same here, and only what a build script printed is not. All that an answer can read of that is in
-// these digests, because no key of a body of the program's own crates has it.
 test "rust.facts another environment or configuration changes the parts that it made and nothing else" {
     const t = std.testing;
     const macros =
@@ -204,7 +198,7 @@ test "rust.facts another environment or configuration changes the parts that it 
         .{ .source = "const ONE: &str = env!(\"X\"); fn two() -> &'static str { ONE }", .changes = "b.ONE" },
         .{ .source = "fn one(#[cfg(on)] x: u8) {}", .changes = "s.one" },
         .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One c.One" },
-        // What these decide is in no token of the item.
+        // These attributes can change their values without changing their tokens.
         .{ .source = "#[export_name = env!(\"X\")] fn one() {}", .changes = "s.one" },
         .{ .source = "#[link_section = env!(\"X\")] static ONE: u8 = 1;", .changes = "s.ONE" },
         .{ .source = "struct One { #[cfg_attr(on, allow(dead_code))] a: u8 }", .changes = "s.One" },
@@ -249,7 +243,6 @@ test "rust.facts an edited body with calls of procedural macros says the same as
         \\fn three() -> u8 { 3 }
     ;
     for ([_]struct { []const u8, []const u8, bool }{
-        // The same input, and another.
         .{ "m::build!(7)", "let x = 1; m::build!(7)", true },
         .{ "m::build!(7)", "m::build!(8)", true },
         .{ "let b = a; made!", "let b = 1; let c = b; made!", true },
@@ -261,11 +254,9 @@ test "rust.facts an edited body with calls of procedural macros says the same as
             true,
         },
         .{ "{ 3 }", "{ made!(X); let m::build!(y) = 3; let z: m::build!(u8) = y; z }", true },
-        // It says no.
         .{ "{ 3 }", "{ m::broken!{} }", true },
-        // An item that a macro replaces.
         .{ "{ 3 }", "{ #[m::wrap] struct A; 3 }", true },
-        // A derive, also in front of the macro that replaces the item: the crate has lists of these.
+        // Splicing cannot update the crate-wide lists of derives.
         .{ "{ 3 }", "{ #[derive(m::Show)] #[m::wrap] struct A; 3 }", false },
         .{ "{ 3 }", "{ #[derive(m::Show)] struct A; 3 }", false },
         .{ "{ 3 }", "{ m::build!{ #[derive(m::Show)] struct A; } 3 }", false },
@@ -311,7 +302,6 @@ test "rust.facts an edit of the room before a `.` counts where it decides what `
     Small.edition = .blaze2027;
     defer Small.edition = .rust2021;
     const before = "#![no_core] type E { a } fn f() -> u8 ! E { fail .a }";
-    // One blank makes it a variant that `f` fails with. Else it is a field of `fail`, which does not exist.
     for ([_][]const u8{ "fail  .a", "fail\n    .a", "fail/* */.a", "fail.a" }) |body| {
         errdefer debug.print("{s}\n", .{body});
         var arena: heap.ArenaAllocator = .init(t.allocator);
@@ -343,7 +333,7 @@ test "rust.facts spaces count where a message quotes them" {
             .rust2021,
             .{ "fn all(code x: bool) {} fn f(x: u8) { all(x>0 && (x<9 && x!=5)) }", "x!=5", "x != 5", "b.f" },
         },
-        // The words of a comment are not known here, and must not hide the comparison beside it.
+        // A missing comment spelling on one side of `&&` must not hide the comparison on the other.
         .{
             .rust2021,
             .{
@@ -392,7 +382,6 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         \\#[cfg(any())] mod off { use super::*; fn seven() { 7 } }
         \\#[cfg(any())] fn eight() { 8 }
     ;
-    // The third says whether the edit can be put in.
     for ([_]struct { []const u8, []const u8, bool }{
         .{ "let c = a", "\n// said\nlet  c = a", true },
         .{ "let c = a", "let c = b", true },
@@ -431,12 +420,12 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "{ 6 }", "{ union Own { a: u8 } impl Own { fn own(self) -> u8 { 6 } } Own { a: 1 }.own() }", true },
         .{ "{ 6 }", "{ #[lang = \"own\"] struct Own; 6 }", false },
         .{ "{ 6 }", "{ extern \"C\" { fn own(); } 6 }", false },
-        // The signature has a block with an item, which gets a new module. That item's own body is like any other.
+        // The item in the signature introduces a module. Only its own body can be spliced.
         .{ "|| 11", "|| 13", false },
         .{ "{ 12 }", "{ let x = 13; x }", true },
-        // A closure with an attribute there gets a new definition too, as `Splice.next` matches none that has one.
+        // Splice cannot match a closure with attributes in a signature.
         .{ "|| 18", "|| 19", false },
-        // The two closures of an async one in the signature share a place.
+        // Both definitions of an async closure share a source location.
         .{ "|| 15", "|| 17", true },
         .{ "{ 7 }", "{ missing } struct Seven; #[cfg(any())] mod inner {}", true },
         .{ "{ 8 }", "{ let x = 9; }", true },
@@ -481,17 +470,15 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         try t.expectEqual(0, at.count());
         const c = .{ new.db.crates.unkept[0], put.db.crates.unkept[0] };
         try t.expectEqual(c[0].faults().len, c[1].faults().len);
-        // Where definitions came or went, the places differ: `project/program_image.zig` tests how they are filled.
+        // Adding or removing definitions can change their positions. `program_image.zig` covers that case.
         if (new.names.len != old.names.len or
             mem.indexOfScalar(Def, put.db.definitions[0..old.names.len], .none) != null)
         {
             continue;
         }
-        // Behind them is only room for more.
         put.names = put.names[0..new.names.len];
         put.digests = put.digests[0..new.digests.len];
         try t.expectEqualSlices(u128, new.names, put.names);
-        // The same from those of before.
         const again: Facts = .{
             .db = put.db,
             .crates = 0,

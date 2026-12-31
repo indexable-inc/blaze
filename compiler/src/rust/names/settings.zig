@@ -1,8 +1,5 @@
-//! What a crate is given beside its text, in two parts. `Settings` is what the stages after its expansion read, and
-//! `reuse.zig` has all of it in the key of what it keeps. `ExpansionOnly` is what only the expansion reads, such as
-//! what a build script printed. All that it decided about one body stands in the expanded definitions, which are
-//! compared one by one: a script that prints another value changes what is made from that value, and nothing else. Not
-//! all of it is in a token, so the key of a verdict on a whole crate has `ExpansionOnly.hash` too.
+//! Body reuse and whole-crate verdicts both use `Settings.hash`. Whole-crate keys also use `OutsideBodyKey.hash`.
+//! A build script can change the crate's configuration while leaving most bodies reusable.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
@@ -111,20 +108,16 @@ pub const Settings = struct {
     }
 };
 
-/// What only the expansion reads. The keys of the stored bodies and instances of the program's own crates lack it, so
-/// none of those may follow from it. `verdicts.keys` has `cfg`, and so has all that is named by it: the verdict on a
-/// whole crate, and what is stored for the crates below the program. The test below names who may read it.
-pub const ExpansionOnly = struct {
+/// The program's own bodies and instances depend on these inputs only through the expanded definitions they read.
+/// Crates below the program use the whole-crate key, which includes `cfg`.
+pub const OutsideBodyKey = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
-    /// Not in the key of a verdict either. A new field is in it until it has a reason to be here.
+    /// New fields count toward the verdict unless listed here or in `unsaved`.
     pub const elsewhere = .{
-        // What the expansion took from these is in its tokens, the inputs of its builtins, its faults, the names in
-        // `Attrs` or the names and lines of its files.
+        // The expanded crate and its files capture the effects of these inputs.
         "source", "env",       "outputs", "without",
-        // Only linking reads these, and no verdict is about that.
-        "links",  "link_dirs",
-        // It belongs to this run.
-        "unit",
+        // Linker inputs and the unit's position in this plan do not affect the verdict.
+        "links",  "link_dirs", "unit",
     };
 
     source: Given("source"),
@@ -140,26 +133,24 @@ pub const ExpansionOnly = struct {
     expander: Given("expander") = null,
     lane: Given("lane") = null,
 
-    pub fn of(o: Options) ExpansionOnly {
-        var u: ExpansionOnly = undefined;
-        inline for (comptime meta.fieldNames(ExpansionOnly)) |name| @field(u, name) = @field(o, name);
+    pub fn of(o: Options) OutsideBodyKey {
+        var u: OutsideBodyKey = undefined;
+        inline for (comptime meta.fieldNames(OutsideBodyKey)) |name| @field(u, name) = @field(o, name);
         return u;
     }
 
-    /// What decided about the expanded crate and stands in none of its tokens: `cfg` and `cfg_attr` leave the same ones
-    /// whatever they decide.
-    pub fn hash(u: *const ExpansionOnly, h: anytype) void {
+    /// `cfg` and `cfg_attr` can change which code or attributes apply without changing the tokens.
+    pub fn hash(u: *const OutsideBodyKey, h: anytype) void {
         hashed(u, h);
     }
 };
 
-/// All of it but what is `elsewhere` or `unsaved`, by content.
 fn hashed(s: anytype, h: anytype) void {
     const T = @TypeOf(s.*);
     inline for (comptime meta.fieldNames(T)) |name| {
         if (comptime !apart(T, name)) {
             const x = @field(s, name);
-            // Where a limit is written only a report says.
+            // Only diagnostics use the location of a limit.
             std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
         }
     }
@@ -167,15 +158,15 @@ fn hashed(s: anytype, h: anytype) void {
 
 fn apart(comptime T: type, comptime name: Str) bool {
     @setEvalBranchQuota(10_000);
-    // An image of a crate does not have what is `unsaved`, and has the same key.
+    // Restoring an image drops unsaved fields and must preserve the key.
     for (T.elsewhere ++ T.unsaved) |x| if (mem.eql(u8, x, name)) return true;
     return false;
 }
 
 comptime {
-    for (.{ Settings, ExpansionOnly }) |T| for (T.elsewhere ++ T.unsaved) |name| if (!@hasField(T, name))
+    for (.{ Settings, OutsideBodyKey }) |T| for (T.elsewhere ++ T.unsaved) |name| if (!@hasField(T, name))
         @compileError("no such option: " ++ name);
-    for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(ExpansionOnly, name))
+    for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(OutsideBodyKey, name))
         @compileError("an option is in the key of a body or it is not: " ++ name);
 }
 
@@ -183,7 +174,7 @@ comptime {
 pub fn options(c: *const crate.Crate) Options {
     var o: Options = undefined;
     inline for (comptime meta.fieldNames(Options)) |name| {
-        @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.expansion_only, name);
+        @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.outside_body_key, name);
     }
     return o;
 }
@@ -281,7 +272,7 @@ test "rust.names only these files read what the key of a body lacks" {
         const path = try @import("../paths.zig").slashed(arena.allocator(), entry.path);
         if (mem.startsWith(u8, path, "rust/names/")) continue;
         const text = try dir.readFileAlloc(t.io, entry.path, arena.allocator(), .limited(4 << 20));
-        if (mem.find(u8, text, "expansion_only") == null and mem.find(u8, text, "settings.zig") == null) continue;
+        if (mem.find(u8, text, "outside_body_key") == null and mem.find(u8, text, "settings.zig") == null) continue;
         errdefer std.debug.print(
             "{s} reads what a build script printed, and the key of a body does not say so\n",
             .{path},

@@ -429,9 +429,8 @@ const Naming = struct {
 };
 
 const Lane = struct {
-    /// For one item.
     item: heap.ArenaAllocator,
-    /// Many items can stand in one macro call.
+    /// A single macro call can supply tokens to several items.
     arguments: stability.Arguments,
 
     fn init(backing: A) Lane {
@@ -579,11 +578,13 @@ fn Walk(comptime To: type) type {
                 w.out.word(marks.edition);
                 w.out.word(@backingInt(edition));
             }
-            // The number of the macro that wrote it moves with every call before it, so only what a check asks is here:
-            // `overflowing.zig` whether another crate's macro wrote it, `paths.zig` whether an old macro took it for a
-            // path. `node` marks what `stability.zig` asks, and `quoted` hashes the spaces that a message shows.
-            if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
-            if (tokens.bareAt(t)) w.out.word(marks.bare);
+            w.stableMacroFacts(p.buffer, t);
+        }
+
+        // Inserting an earlier call can renumber the macro contexts without changing either fact.
+        fn stableMacroFacts(w: *Self, buffer: ids.Buffer, token_index: u32) void {
+            if (w.c.fromOutside(buffer, token_index)) w.out.word(marks.outside);
+            if (w.c.sources()[@backingInt(buffer)].tokens.bareAt(token_index)) w.out.word(marks.bare);
         }
 
         fn place(w: *Self, p: Place) A.Error!void {
@@ -628,15 +629,13 @@ fn Walk(comptime To: type) type {
             }
         }
 
-        /// Adds the definition that stands at `p`. False if it has digests of its own, so that no more of it belongs
-        /// here.
+        /// Stop at items with their own digests. The enclosing item still depends on its methods' flags.
         fn enter(w: *Self, p: Place, d: Def) A.Error!bool {
             const c = w.c;
             const t = c.ast(p.buffer);
             w.out.word(marks.definition);
             try w.to.definition(&w.out, w.d, d);
             if (item(c, d)) {
-                // What is around it reads the flags of its methods.
                 w.out.word(marks.nested);
                 switch (t.get(p.node)) {
                     inline else => |x| w.flags(x),
@@ -644,15 +643,14 @@ fn Walk(comptime To: type) type {
                 return false;
             }
             try w.f.scalars(&w.out, w.to, w.d, d);
-            // The node of a variant with a constructor is the constructor's, and the attributes are the variant's.
-            const named = if (c.row(d).kind == .constructor) c.row(d).parent else d;
-            if (named != d) try w.f.scalars(&w.out, w.to, w.d, named);
-            // The node has each `cfg_attr` as it is written, and this what it gave.
-            for (c.attrs(named)) |x| try w.node(x);
+            const row = c.row(d);
+            const attribute_owner = if (row.kind == .constructor) row.parent else d;
+            if (attribute_owner != d) try w.f.scalars(&w.out, w.to, w.d, attribute_owner);
+            // The syntax tree retains the original `cfg_attr`. Its expansion can change independently.
+            for (c.attrs(attribute_owner)) |attr| try w.node(attr);
             w.to.stands(d, w.d, w.part);
-            // The argument of a `code` parameter is a closure whose node is the argument itself. A written closure has
-            // a node of its own, which is no comparison.
-            if (c.row(d).kind == .closure) try w.compared(p.buffer, p.node);
+            const implicit_closure = row.kind == .closure and t.tag(p.node) != .expr_closure;
+            if (implicit_closure) try w.quotedComparisons(p.buffer, p.node);
             return true;
         }
 
@@ -690,7 +688,6 @@ fn Walk(comptime To: type) type {
                         inline for (comptime meta.fieldNames(@TypeOf(k))) |name| {
                             w.out.word(@intFromBool(@field(k, name)));
                         }
-                        // A law has no text.
                         if (!k.law) try w.quoted(extent.conditionWords(w.a, t, c.view(p.buffer), p.node));
                     }
                     try w.payload(p, x, .none);
@@ -709,10 +706,9 @@ fn Walk(comptime To: type) type {
             }
         }
 
-        /// The argument of a `code` parameter if it is a comparison, or each side of an `&&` there that is one. An
-        /// `assert` quotes these while a body is lowered. Any other text is quoted while instances are made, and
-        /// `mono/quote.zig` lets no such instance be kept.
-        fn compared(w: *Self, buffer: ids.Buffer, arg: tree.Index) A.Error!void {
+        /// Lowering `assert` quotes comparisons in a `code` argument. Other quotes happen during instantiation,
+        /// where `mono/quote.zig` prevents reuse.
+        fn quotedComparisons(w: *Self, buffer: ids.Buffer, arg: tree.Index) A.Error!void {
             const t = w.c.ast(buffer);
             var sides: ArrayList(tree.Index) = .empty;
             try sides.append(w.a, arg);
@@ -725,7 +721,7 @@ fn Walk(comptime To: type) type {
             }
         }
 
-        /// Text of the source that a message shows, with its spaces. Text that has none is refused where it is shown.
+        /// The diagnostic reports missing token spellings when it needs the text.
         fn quoted(w: *Self, text: (A.Error || error{MissingTokenSpelling})![]const u8) A.Error!void {
             w.out.word(marks.quoted);
             w.out.bytes(text catch |err| return switch (err) {

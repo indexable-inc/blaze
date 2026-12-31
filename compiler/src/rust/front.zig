@@ -485,8 +485,8 @@ pub const Plan = struct {
         return c;
     }
 
-    /// By unit: its sources by their path, its configuration, what its script printed and the same of all that it
-    /// depends on. Equal keys build equal crates, so who keeps an expanded crate needs these.
+    /// Each unit's plan key includes its paths, configuration, environment, script output and dependency keys.
+    /// Callers that reuse an expanded crate must also check the source contents.
     pub fn keys(p: *const Plan, a: A) ![]const Key {
         return p.digests(a, .exact);
     }
@@ -615,8 +615,8 @@ pub const Plan = struct {
         const c = try a.create(Crate);
         c.* = try checked(a, o, p.units[index].triple);
         // It is the plan's.
-        c.expansion_only.expander = null;
-        c.expansion_only.lane = null;
+        c.outside_body_key.expander = null;
+        c.outside_body_key.lane = null;
         return c;
     }
 

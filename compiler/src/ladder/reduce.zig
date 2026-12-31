@@ -1013,8 +1013,8 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
         const whole = try a.create(Whole);
         try whole.load(a, io, lib, try Io.Dir.cwd().realPathFileAlloc(io, root, a));
         o.edition = whole.root.options.edition;
-        o.cfg = whole.root.expansion_only.cfg;
-        o.env = whole.root.expansion_only.env;
+        o.cfg = whole.root.outside_body_key.cfg;
+        o.env = whole.root.outside_body_key.env;
         var b: Bodies = undefined;
         try b.init(a, whole.db, o.flow);
         const d = try find(a, whole.root, &b, item, w);

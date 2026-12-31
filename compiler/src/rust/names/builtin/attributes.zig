@@ -74,7 +74,7 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub fn testing(c: *const Crate) bool {
-    for (c.expansion_only.cfg.flags) |flag| if (eq(flag, "test")) return true;
+    for (c.outside_body_key.cfg.flags) |flag| if (eq(flag, "test")) return true;
     return false;
 }
 
@@ -203,7 +203,7 @@ pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
     }
     const t = c.ast(at.buffer);
     const q = t.as(.path, t.as(.attr, at.node).path);
-    if (c.expansion_only.expander != null and q.segments.len == 1 and q.global == .no) {
+    if (c.outside_body_key.expander != null and q.segments.len == 1 and q.global == .no) {
         try proc.candidate(c, item, at, entry.value);
     } else try c.fault(at, .gap, entry.value);
     return null;
@@ -275,7 +275,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
                 try c.fault(at, .invalid_attribute, name);
                 return .keep;
             }
-            for (c.expansion_only.cfg.flags) |flag| {
+            for (c.outside_body_key.cfg.flags) |flag| {
                 if (eq(flag, "contract_checks")) {
                     try c.fault(at, .gap, "runtime contract checks");
                     return .keep;
@@ -479,7 +479,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
         // Even without a proc-macro host, wait for imports to identify a refused call.
-        const resolve_macros = c.expansion_only.expander != null or
+        const resolve_macros = c.outside_body_key.expander != null or
             @import("../../edition.zig").enabled(
                 .no_user_macros,
                 c.view(at.buffer).tokens.editionAt(@backingInt(t.token(at.node))),
@@ -499,7 +499,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             }
             const r = found orelse blk: {
                 if (!last) {
-                    if (c.expansion_only.expander == null and c.options.edition != .blaze2027) continue;
+                    if (c.outside_body_key.expander == null and c.options.edition != .blaze2027) continue;
                     return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
                 }
                 if (c.options.edition != .blaze2027) continue;
@@ -525,7 +525,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
                 try c.macros.refused_attrs.put(c.work, at, {});
                 continue;
             }
-            if (!declarative and c.expansion_only.expander == null) continue;
+            if (!declarative and c.outside_body_key.expander == null) continue;
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
             if (d.owner() != c.options.id and c.home(d).table.sorts.get(d) == .both) {
                 try @import("scope.zig").requireAttribute(c, at);

@@ -314,7 +314,7 @@ pub const Tokens = struct {
         return offsets.at(pos + 1) -% offsets.at(pos) == 1;
     }
 
-    /// Whether `fail` at `pos` stands before the `.` of a variant. A macro's output keeps no spacing.
+    /// Only file tokens can form `fail .Variant`. Macro spacing does not establish the required one-byte gap.
     pub fn failDot(self: *const Tokens, pos: u32) bool {
         const word = "fail";
         std.debug.assert(self.tags[pos] != .raw_ident);

@@ -561,7 +561,6 @@ test "rust.mono an image of the dependencies answers as they do" {
             var p = try project.Package.open(mem, &l, &cache, null, options);
             defer p.release();
             var db = try p.front.queries(2);
-            // The image has what the crates give now.
             if (l.dependencies) |d| {
                 var published: usize = 0;
                 for (d.contents, p.plan.built) |kept, built| {

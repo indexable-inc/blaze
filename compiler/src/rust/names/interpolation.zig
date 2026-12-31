@@ -236,7 +236,6 @@ const fixture = struct {
         return file;
     }
 
-    /// Hands out the prelude, and the macro that a text with holes calls.
     fn library(a: A) !Crate {
         const symbols = try a.create(tt.Symbols);
         try symbols.init(a);
