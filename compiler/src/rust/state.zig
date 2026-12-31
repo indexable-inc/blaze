@@ -534,6 +534,7 @@ test "rust.check the reason that a body was refused for is read back" {
         .{ "mismatched_types", "", "", &.{} },
         .{ "integer_out_of_range", "u8", "", &.{} },
         .{ "mismatched_types", "&mut i64", "`X`", &.{"X"} },
+        .{ "mismatched_types", "K<\"a while evaluating b\">", "`X`", &.{"X"} },
         .{ "no_method", "&str", "`f` while evaluating `X`", &.{ "f", "X" } },
         .{ "no_method", "", "`f`", &.{"f"} },
     }) |case| {

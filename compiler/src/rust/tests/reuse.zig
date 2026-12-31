@@ -682,6 +682,7 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         \\static X: Link = Link { to: &Y, n: more(4) };
         \\static Y: Link = Link { to: &X, n: less(4) };
         \\fn wide() { #[allow(overflowing_literals)] let _x: [u8; 0x1_0000_0000_0000_0005]; }
+        \\fn small() { #[cfg_attr(all(), allow(overflowing_literals))] let _: u8 = 256; }
         \\
     ;
     var arena: heap.ArenaAllocator = .init(t.allocator);
@@ -704,6 +705,7 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         // Both name the same type, by different terms, so the second takes the form that the first made.
         .{ "type Of = u8", "type Of = u16", "O P" },
         .{ "#[allow", "#[deny", "wide" },
+        .{ "cfg_attr(all()", "cfg_attr(any()", "small" },
     }) |case| {
         errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, constants, case[0]));

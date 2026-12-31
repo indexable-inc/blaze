@@ -674,6 +674,32 @@ test "rust.items a constant parameter has a type that values of it can be compar
     }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
 }
 
+test "rust.items a byte const argument must fit before it becomes a number" {
+    const prefix = lang ++ "struct K<const N:u8>; fn f(_:K<";
+    try expectItems(.rust2024, prefix ++ "b'\\xff'>){}", null);
+    try expectItems(.rust2024, prefix ++ "b'\\u{100}'>){}", "invalid character literal");
+    try expectItems(.rust2024, prefix ++ "{b'\\u{100}'}>){}", "InvalidLiteral");
+}
+
+test "rust.items const arguments use the declared integer width" {
+    inline for (.{
+        .{ "i24", "-1", null },
+        .{ "i24", "-8388608i24", null },
+        .{ "i24", "-8388609", "integer_out_of_range i24" },
+        .{ "u7", "127u7", null },
+        .{ "u7", "128", "integer_out_of_range u7" },
+        .{ "u7", "1i7", "mismatched_types" },
+    }) |row| try expectItems(
+        .blaze,
+        lang ++ "struct K<const N:" ++ row[0] ++ ">; fn f(_:K<" ++ row[1] ++ ">){}",
+        row[2],
+    );
+    try t.expectEqual(null, try source.checkIn(
+        .blaze,
+        "fn f(x: K<-1>) -> K<{-1i24}> { x } struct K<const N: i24>;" ++ lang,
+    ));
+}
+
 // rustc refuses the same ones by the lint `overflowing_literals`, and so does the evaluation of the argument. The
 // number of the last row is too large for every type: rustc refuses it whatever the lint says, and here it is "not
 // checked".

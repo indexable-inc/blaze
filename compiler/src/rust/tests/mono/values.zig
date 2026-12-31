@@ -241,6 +241,7 @@ test "rust.mono the lint for a number in a type is heard as rustc hears it" {
         "fn f() { #[allow(overflowing_literals)] let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
         "fn f() { #[allow(overflowing_literals)] <K<256>>::same(); }",
         "fn f() { #[allow(overflowing_literals)] <K<{ 256 }>>::same(); }",
+        "fn f() { #[cfg_attr(all(), allow(overflowing_literals))] let _: (K<256>, u8) = (K, 256); }",
         "fn f() { match 1u8 { #[allow(overflowing_literals)] 1 => <K<256>>::same(), _ => () } }",
         // A literal in such a field hears nothing: `tests/body/integers.zig`.
         "struct S { x: K<0>, y: u8 } fn f(s: S) { match s { S { #[allow(overflowing_literals)] x: K::<256> {}, y: _ } => {} } }",
@@ -260,6 +261,7 @@ test "rust.mono the lint for a number in a type is heard as rustc hears it" {
         "#[repr(u8)] enum E { A = 0x105 }",
         "struct P<const N: u8 = 256>;",
         "type A = K<256>;",
+        "fn f() { #[cfg_attr(any(), allow(overflowing_literals))] <K<256>>::same(); }",
         "fn f() { let _: [u8; 0x1_0000_0000_0000_0005] = [0; 5]; }",
         "fn f() { let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
         "fn f() { #[allow(overflowing_literals)] let _y = 1; <K<256>>::same(); }",
