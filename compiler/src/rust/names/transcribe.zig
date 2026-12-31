@@ -338,13 +338,12 @@ const State = struct {
             };
             try s.append(s.input.tokens.tags[k], s.input.tokens.text.at(k), origin);
         }
-        if (f.tail) |prefix| {
+        if (f.tail) |part| {
             var origin = s.input.origin(end);
             // A type ends before the rest of the token. A `tt` is that rest and is spaced as the token was.
             origin.joint = origin.joint and f.kind == .tt;
-            try s.append(prefix, .empty, origin);
+            try s.append(part, .empty, origin);
         }
-        // The last token of a capture stands alone.
         if (f.kind != .tt and s.rows.len != first) {
             s.rows.items(.origin)[s.rows.len - 1].spacing = if (f.kind == .ident) .captured else .alone;
         }

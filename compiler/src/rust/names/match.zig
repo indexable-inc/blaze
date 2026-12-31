@@ -708,7 +708,7 @@ const Projection = struct {
     }
 };
 
-/// What one capture takes: whole tokens up to `end`, then the first part `tail` of a split one.
+/// A capture takes whole tokens up to `end`. Its `tail` can be the prefix of a split token or, for `tt`, the suffix.
 /// Matching goes on at `next`, with `rest` where that token was split.
 const Taken = struct { end: u32, tail: ?Tag = null, next: u32, rest: ?Tag = null };
 

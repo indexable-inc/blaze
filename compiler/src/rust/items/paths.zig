@@ -208,7 +208,6 @@ fn argumentsFor(
     return q.types.list(all);
 }
 
-/// The name that says what a path is.
 fn lastSegment(q: anytype, d: Def, n: Index) ?Index {
     const tr = &q.source(d).tree;
     const segments = tr.list(tr.as(.path, n).segments);
