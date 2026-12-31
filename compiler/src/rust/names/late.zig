@@ -58,7 +58,6 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         .c = c,
         .owner = owner,
         .at = row.place,
-        .macro_depth = collect.written(c, row.place.buffer).depth,
     };
     defer {
         w.heads.deinit(a);
@@ -133,7 +132,6 @@ pub const Walk = struct {
     fixed: bool = false,
     depth: u32 = 0,
     recursion: u32 = 0,
-    macro_depth: u32,
     canonical: ?struct { start: usize, end: usize } = null,
     /// Where the names of the pattern or parameter list being read begin: each is new there. Null: nothing binds.
     pattern: ?usize = null,
@@ -418,7 +416,7 @@ pub const Walk = struct {
                 const view = try @import("tt.zig").index(w.c.work, w.c.symbols, tokens, at.buffer);
                 const saved = w.at;
                 defer w.at = saved;
-                w.at = try w.c.parse(view, "", .{ .call = at }, .whole_expr);
+                w.at = try w.c.parse(view, at, .fragment, .whole_expr);
                 try w.visit(w.at.node);
             }
         }
@@ -716,11 +714,9 @@ pub const Walk = struct {
         in_condition: bool,
         kind: @import("../syntax/entry.zig").Entry,
     ) anyerror!void {
-        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) {
+        if (w.c.atMacroLimit(w.at.buffer)) {
             return w.c.fault(w.at, .recursion_limit, "macro call");
         }
-        w.macro_depth += 1;
-        defer w.macro_depth -= 1;
         const walked = w.c.output(w.at) != null;
         try w.expand(n, args, kind);
         const stmt = kind == .stmts;
@@ -766,9 +762,7 @@ pub const Walk = struct {
     fn declares(w: *Walk, list: tree.List) anyerror!bool {
         for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
         // `expansion` reports the limit.
-        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return false;
-        w.macro_depth += 1;
-        defer w.macro_depth -= 1;
+        if (w.c.atMacroLimit(w.at.buffer)) return false;
         const prev = w.at;
         defer w.at = prev;
         for (0..list.len) |i| {

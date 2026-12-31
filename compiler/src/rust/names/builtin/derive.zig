@@ -229,8 +229,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         try found.append(c.work, .{ .tok = tok, .home = h, .name = name });
     }
     if (found.items.len == 0) return;
-    const from = @import("../collect.zig").written(c, at.buffer);
-    if (from.depth >= @import("../../recursion.zig").ofCrate(c))
+    if (c.atMacroLimit(at.buffer))
         return c.fault(at, .recursion_limit, "item macro call");
     for (found.items) |x| {
         const tok = x.tok;

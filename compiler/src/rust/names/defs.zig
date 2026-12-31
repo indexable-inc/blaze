@@ -13,11 +13,13 @@ const math = std.math;
 const Allocator = std.mem.Allocator;
 const meta = std.meta;
 
-/// One parsed buffer: a file, or the output of one macro call.
+/// One parsed buffer, from a file, macro expansion or reparsed fragment.
 pub const Source = struct {
     tokens: tokens.Tokens,
     tree: tree.Tree,
-    /// For a file its path; for an expansion the call it replaces.
+    /// Enclosing expansions. Loading a module or parsing operands preserves this count.
+    macro_depth: u32 = 0,
+    /// A file path or the place whose tokens this buffer replaces.
     from: union(enum) { file: []const u8, call: Place },
 };
 

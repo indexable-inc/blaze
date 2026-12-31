@@ -1286,7 +1286,15 @@ pub const Crate = struct {
         return d;
     }
 
-    pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
+    pub fn macroDepth(c: *const Crate, b: ids.Buffer) u32 {
+        return c.sources()[@backingInt(b)].macro_depth;
+    }
+
+    pub fn atMacroLimit(c: *const Crate, b: ids.Buffer) bool {
+        return c.macroDepth(b) >= @import("../recursion.zig").ofCrate(c);
+    }
+
+    pub fn parse(c: *Crate, v: tt.View, at: Place, origin: enum { expansion, fragment }, kind: entry.Entry) !Place {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const top = c.scratch.mark();
@@ -1338,23 +1346,34 @@ pub const Crate = struct {
         return c.source(
             .{
                 .view = tokens,
-                .src = src,
+                .src = "",
                 .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)),
                 .node = parsed.node,
             },
-            from,
+            .{ .call = at },
+            c.macroDepth(at.buffer) + @as(u32, @intFromBool(origin == .expansion)),
         );
     }
 
     /// The next buffer of this crate.
-    pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
+    pub fn source(
+        c: *Crate,
+        parsed: files_mod.Parsed,
+        from: @FieldType(defs.Source, "from"),
+        macro_depth: u32,
+    ) !Place {
         var tokens = parsed.view;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
-        try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
+        try c.buffers.append(c.work, .{
+            .tokens = tokens.tokens,
+            .tree = kept,
+            .from = from,
+            .macro_depth = macro_depth,
+        });
         try c.mates.append(c.work, tokens.mates);
         if (from == .file) try c.texts.put(c.a, tokens.buffer, try .of(c.a, from.file, src));
         try c.owners.addBuffer(c.work, kept.capacity());
@@ -1588,7 +1607,7 @@ pub fn build(a: A, o: Options) !Crate {
         o.edition,
     );
     try files.ask(c.scratch, &first, .root(o.file));
-    const p = try c.source(first, .{ .file = o.file });
+    const p = try c.source(first, .{ .file = o.file }, 0);
     const node = c.ast(p.buffer).as(.root, p.node);
     // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
     const on = try attrs_mod.read(&c, p, node.attrs);

@@ -201,7 +201,7 @@ fn parseCall(c: *Crate, p: Place, token: u32, call: Call) !?Place {
     near.* = try .of(c.a, starts);
     out.tokens.starts = near;
     out.tokens.origin = .{ .loose = origins };
-    const invocation = try c.parse(out, "", .{ .call = p }, .whole_expr);
+    const invocation = try c.parse(out, p, .fragment, .whole_expr);
     // Macro arguments retain these spans through both format! and format_args!.
     if (spot) |s| {
         var text = s.text.*;

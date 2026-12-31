@@ -154,7 +154,7 @@ pub fn expand(
             if (key == .global_asm) {
                 if (c.ast(p.buffer).tag(p.node) != .item_macro_call) return error.ExpectedGlobalAssemblyItem;
                 const tokens_out = try tt.index(c.work, c.symbols, try b.finish(end), target);
-                const out = try c.parse(tokens_out, "", .{ .call = p }, .whole_expr);
+                const out = try c.parse(tokens_out, p, .expansion, .whole_expr);
                 _ = try c.add(
                     .{
                         .kind = .global_asm,
@@ -557,7 +557,7 @@ pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin"))
         c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) }))
     {
         const operands = try slice(c.work, v, @backingInt(x.args.start), @backingInt(x.args.end));
-        return try c.parse(try tt.index(c.work, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
+        return try c.parse(try tt.index(c.work, c.symbols, operands, p.buffer), p, .fragment, .whole_expr);
     }
     const name = v.word(@backingInt(x.name));
     if (!mem.eql(u8, name, "offset_of")) {
@@ -608,7 +608,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
     }
     if (need) return error.MissingOffsetField;
     const ty = try tt.index(c.work, c.symbols, try slice(c.work, v, start, comma), p.buffer);
-    return .{ .ty = try c.parse(ty, "", .{ .call = p }, .whole_ty), .fields = fields.items };
+    return .{ .ty = try c.parse(ty, p, .fragment, .whole_ty), .fields = fields.items };
 }
 
 test "rust.builtin nested offset fields and pattern types" {

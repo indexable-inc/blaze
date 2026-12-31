@@ -23,13 +23,11 @@ const Context = struct {
     scope: Def,
     dir: Dir,
     depth: u32 = 0,
-    macro_depth: u32 = 0,
     /// Parent node in `Walk.orders` (`0` at the crate root), so deferred expansions keep source order.
     order: u32 = 0,
 
     fn derived(c: *const Crate, scope: Def, at: Place) Context {
-        const from = written(c, at.buffer);
-        return .{ .parent = scope, .scope = scope, .dir = Dir.root(from.file), .macro_depth = from.depth };
+        return .{ .parent = scope, .scope = scope, .dir = Dir.root(writtenFile(c, at.buffer)) };
     }
 };
 const OrderNode = struct { parent: u32, index: u32, depth: u32 };
@@ -279,20 +277,13 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
     };
 }
 
-/// The file that a buffer's items are in, which `include!` can have read, and how many calls deep the buffer is.
-pub fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
-    var depth: u32 = 0;
+fn writtenFile(c: *const Crate, buf: ids.Buffer) []const u8 {
     var source = buf;
-    var included: ?[]const u8 = null;
     while (true) switch (c.sources()[@backingInt(source)].from) {
-        .file => |file| return .{ .file = included orelse file, .depth = depth },
+        .file => |file| return file,
         .call => |call| {
-            depth += 1;
-            if (included == null) {
-                if (c.texts.get(source)) |x| {
-                    included = x.file;
-                }
-            }
+            if (c.texts.get(source)) |included| return included.file;
+            assert(@backingInt(call.buffer) < @backingInt(source));
             source = call.buffer;
         },
     };
@@ -304,8 +295,7 @@ pub fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, dept
 /// this one, up to here: their own sites say nothing of where in them this block is.
 pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import("late.zig").Walk) !Def {
     const buf = at.buffer;
-    const from = written(c, buf);
-    if (from.depth > recursion.ofCrate(c)) {
+    if (c.macroDepth(buf) > recursion.ofCrate(c)) {
         try c.fault(at, .recursion_limit, "block item expansion");
         return owner;
     }
@@ -318,8 +308,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const ctx: Context = .{
         .parent = d,
         .scope = d,
-        .dir = Dir.root(from.file),
-        .macro_depth = around.macro_depth,
+        .dir = Dir.root(writtenFile(c, buf)),
     };
     var w: Walk = .{ .c = c, .boundary = d, .around = around };
     const outside = c.reader;
@@ -704,8 +693,8 @@ const Walk = struct {
                             @errorName(err),
                         );
                 sub.dir = loaded.child.dir;
-                const file = try c.source(loaded.parsed catch |err|
-                    return c.fault(item_place, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
+                const parsed = loaded.parsed catch |err| return c.fault(item_place, .syntax, @errorName(err));
+                const file = try c.source(parsed, .{ .file = loaded.child.file.? }, c.macroDepth(item_place.buffer));
                 const root = c.ast(file.buffer).as(.root, file.node);
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.work, item_place, {});
                 item_attrs.macro_use = item_attrs.macro_use or inner.macro_use;
@@ -1020,7 +1009,7 @@ const Walk = struct {
 
     // Reject before queuing or expanding. Procedural macros run user code and builtins can reserve the next buffer.
     fn rejectAtLimit(w: *Walk, ctx: Context, p: Place) !bool {
-        if (ctx.macro_depth < recursion.ofCrate(w.c)) return false;
+        if (!w.c.atMacroLimit(p.buffer)) return false;
         const reported_by_body = w.statementCall(ctx, p);
         if (!reported_by_body) try w.c.fault(p, .recursion_limit, "item macro call");
         return true;
@@ -1032,7 +1021,7 @@ const Walk = struct {
     }
 
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
-        assert(ctx.macro_depth < recursion.ofCrate(w.c));
+        assert(!w.c.atMacroLimit(p.buffer));
         try w.collectOutput(ctx, p, tokens);
     }
 
@@ -1041,9 +1030,9 @@ const Walk = struct {
         const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
             return c.fault(p, .syntax, @errorName(err));
         if (w.statementCall(ctx, p))
-            return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
+            return w.expanded(ctx, try c.parse(v, p, .expansion, .stmts));
         const kind = c.column(ctx.parent, .kind);
-        const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
+        const out = try c.parse(v, p, .expansion, switch (kind) {
             .trait => .trait_items,
             .impl => .impl_items,
             .foreign_mod => .foreign_items,
@@ -1058,7 +1047,6 @@ const Walk = struct {
     fn made(c: *const Crate, ctx: Context, buffer: ids.Buffer) Context {
         var sub = ctx;
         sub.depth += 1;
-        sub.macro_depth += 1;
         if (c.texts.get(buffer)) |file| sub.dir = Dir.root(file.file);
         return sub;
     }
@@ -1268,5 +1256,5 @@ pub fn expandBody(
     };
     const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
         return c.fault(p, .syntax, @errorName(err));
-    _ = try c.parse(v, "", .{ .call = p }, kind);
+    _ = try c.parse(v, p, .expansion, kind);
 }
