@@ -18,10 +18,11 @@ pub fn read(a: A, path: S, text: S) !?Piece {
         .blaze2027
     else
         .rust2024;
-    const tokens = @import("../rust/syntax/source.zig").lex(a, symbols, text, edition) catch |err| switch (err) {
+    var tokens = @import("../rust/syntax/source.zig").lex(a, symbols, text, edition) catch |err| switch (err) {
         error.SourceTooLarge => return null,
         error.OutOfMemory => return err,
     };
+    tokens.blaze_file = paths.isBlazeFile(path);
     // The two sides and their base can be from before and after `type` took the place of `struct` and `enum`.
     const parsed = try @import("../rust/syntax/parse.zig").parseOlder(a, &tokens);
     const tree = &parsed.tree;

@@ -99,7 +99,7 @@ fn locateBelow(a: A, c: *graph.Cache, dir: S, limit: ?S) !?Location {
 
 /// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
 fn editionOf(older: ?m.Edition, source: S) m.Edition {
-    return older orelse if (mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
+    return older orelse if (@import("../paths.zig").isBlazeFile(source)) .blaze2027 else .rust2024;
 }
 
 pub const Written = struct {

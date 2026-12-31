@@ -488,7 +488,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("../collect.zig").declarative(c, d, v, begin, stop, try c.nextBuffer());
+            try @import("../collect.zig").declarative(c, d, v, begin, stop, v.buffer);
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));

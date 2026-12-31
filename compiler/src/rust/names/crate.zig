@@ -1332,7 +1332,15 @@ pub const Crate = struct {
     /// The next buffer of this crate.
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
-        tokens.buffer = try c.nextBuffer();
+        const id = try c.nextBuffer();
+        // A call already wrote spans against the id `parse` peeked. A file was indexed as buffer 0.
+        if (from == .call) debug.assert(parsed.view.buffer == id);
+        tokens.buffer = id;
+        // A file owns its language. An `include!` is a call whose text is already in `texts`.
+        if (from == .file)
+            tokens.tokens.blaze_file = paths.isBlazeFile(from.file)
+        else if (c.texts.getPtr(id)) |written|
+            tokens.tokens.blaze_file = paths.isBlazeFile(written.file);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
@@ -1569,7 +1577,6 @@ pub fn build(a: A, o: Options) !Crate {
         o.symbols,
         o.source orelse try o.read(files.texts.allocator(), o.file),
         o.edition,
-        o.file,
     );
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });

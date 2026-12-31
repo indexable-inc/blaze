@@ -6,8 +6,19 @@ const tt = @import("../names/tt.zig");
 const names = @import("../names/crate.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const ids = @import("../ids.zig");
+const paths = @import("../paths.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+
+/// `site`, of a call, for what a macro of the crate `maker` makes there. The maker decides the edition.
+/// A procedural macro has no per-token file, so the maker crate's root file is the writer.
+pub fn siteOf(maker: *const names.Crate, site: Tokens.Origin) Tokens.Origin {
+    var out = site;
+    out.joint = false;
+    out.edition = maker.options.edition;
+    out.blaze_file = paths.isBlazeFile(maker.options.file);
+    return out;
+}
 
 const TokenTag = @import("../syntax/tokens.zig").Tag;
 const scan = @import("../syntax/lex_scan.zig");
@@ -408,6 +419,48 @@ test "rust.host a parser sees through the groups that a program made or handed b
             root,
         );
         try t.expectEqualSlices(TokenTag, want, out.tags[0 .. out.tags.len - 1]);
+    }
+}
+
+test "rust.host a macro crate is the writer of what its macros make" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = struct {
+        fn read(_: A, _: S) anyerror!S {
+            return error.FileNotFound;
+        }
+    };
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    var crates: [2]names.Crate = undefined;
+    for (&crates, [_]S{ "lib.rs", "lib.bl" }, [_]ids.Edition{ .rust2018, .rust2021 }, 0..) |*c, file, edition, i| {
+        c.* = try names.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(@as(u32, @intCast(i))),
+            .name = "sample",
+            .file = file,
+            .source = "",
+            .read = files.read,
+            .edition = edition,
+        });
+        try t.expectEqual(0, c.faults().len);
+    }
+    for (&crates, [_]bool{ false, true }) |*maker, blaze| {
+        for ([_]bool{ false, true }) |caller| {
+            const got = siteOf(maker, .{
+                .context = .root,
+                .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
+                .edition = .rust2024,
+                .joint = true,
+                .blaze_file = caller,
+            });
+            try t.expectEqual(blaze, got.blaze_file);
+            try t.expectEqual(maker.options.edition, got.edition);
+            try t.expectEqual(4, got.span.token);
+            try t.expect(!got.joint);
+        }
     }
 }
 
