@@ -283,8 +283,13 @@ pub const Source = struct {
     }
 };
 
-/// Where an instance of a program's own crates comes from: a lane of this build, or a place among those of the last.
-pub const From = union(enum) { made: struct { lane: usize, ref: @import("../types/reads.zig").Ref }, held: u32 };
+/// Where an instance of a program's own crates comes from: a lane of this build, a place among those of the last,
+/// or a validated donor graph borrowed from an earlier target on the same shelf.
+pub const From = union(enum) {
+    made: struct { lane: usize, ref: @import("../types/reads.zig").Ref },
+    held: u32,
+    donor: struct { id: u32, unit: u32 },
+};
 
 /// Who keeps the instances of a program's own crates from one build to the next: `rust/kept.zig`.
 pub const Keeper = struct {

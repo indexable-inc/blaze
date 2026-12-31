@@ -32,7 +32,7 @@ masks: ?u32 = null,
 const wide = 32;
 
 /// 32 bytes from `wide - n` on are n times 0xff and then zeros.
-const ones_and_zeros: [2 * wide]u8 = @as([wide]u8, @splat(0xff)) ++ @as([wide]u8, @splat(0));
+pub const ones_and_zeros: [2 * wide]u8 = @as([wide]u8, @splat(0xff)) ++ @as([wide]u8, @splat(0));
 
 /// Only an uninterrupted initialization of this very local. No call, escape or other path can change its bytes.
 fn zeroPrefix(f: *const F, dest: ssa.ValueId, i: usize) bool {

@@ -317,6 +317,9 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const outside = c.reader;
     defer c.reader = outside;
     c.reader = .{ .block = .{ .boundary = d, .around = around } };
+    for (around.stack.items) |e| {
+        if (e.key.space == .macro and e.key.context == .root) try c.mark(d, e.key.name, e.res.def);
+    }
     try w.statements(ctx, buf, list);
     try settle(&w);
     return d;

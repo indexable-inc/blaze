@@ -116,8 +116,11 @@ fn resultType(q: anytype, d: Def, call: @FieldType(tree.Node, "expr_call"), allo
     const nodes = tr.list(tr.as(.angle_args, args).args);
     if (nodes.len != (try q.generics(def)).count()) return null;
     for (nodes) |n| if (tr.tag(n) == .ty_infer) return null;
-    var ctx: Context = .{};
+    // In a const block an elided argument lifetime is inferred by its enclosing body.
+    var elided = false;
+    var ctx: Context = .{ .unsaid = if (q.kind(d) == .anon_const) &elided else null };
     const actual = try paths.args(q, d, &ctx, def, args, .no_args);
+    if (elided) return null;
     return fold.subst(q.types, result, actual) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => q.gap(d, "inline constant return type substitution"),

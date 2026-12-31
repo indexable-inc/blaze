@@ -174,14 +174,45 @@ fn constantPlace(f: *const ssa.Function, address: Id) ?u64 {
     return if (x.op == .str_ptr and place.at <= x.rhs) x.lhs + place.at else null;
 }
 
-fn signatureMatches(f: *const ssa.Function, call_idx: usize, callee: *const ssa.Function) bool {
-    if (callee.convention != .system or callee.blocks.items.len == 0) return false;
+/// Immutable value-only function metadata snapshot carrying zero slice pointers
+/// so parallel pre-pass workers never alias or race with concurrent body rewrites.
+pub const FnMeta = struct {
+    convention: ssa.convention.Choice,
+    param_count: u8,
+    ret_type: ssa.IrType,
+    param_types: [ssa.MAX_PARAMS]ssa.IrType,
+    inst_len: usize,
+    has_blocks: bool,
+    profile_count: u64,
+    noreturn_: bool,
+
+    pub fn of(f: *const ssa.Function) FnMeta {
+        return .{
+            .convention = f.convention,
+            .param_count = f.param_count,
+            .ret_type = f.ret_type,
+            .param_types = f.param_types,
+            .inst_len = f.insts.len,
+            .has_blocks = f.blocks.items.len != 0,
+            .profile_count = f.profile_count,
+            .noreturn_ = f.attrs.noreturn_,
+        };
+    }
+};
+
+fn signatureMatchesMeta(f: *const ssa.Function, call_idx: usize, callee: *const FnMeta) bool {
+    if (callee.convention != .system or !callee.has_blocks) return false;
     const args = f.physicalArgs(call_idx);
     if (callee.param_count != args.len or callee.ret_type != f.insts.items(.ty)[call_idx]) return false;
     for (args, 0..) |arg, j| {
         if (arg >= f.insts.len or !f.insts.items(.ty)[arg].sameRegister(callee.param_types[j])) return false;
     }
     return true;
+}
+
+fn signatureMatches(f: *const ssa.Function, call_idx: usize, callee: *const ssa.Function) bool {
+    const meta = FnMeta.of(callee);
+    return signatureMatchesMeta(f, call_idx, &meta);
 }
 
 pub const Arm = struct {
@@ -209,6 +240,26 @@ pub fn decide(
     call_idx: usize,
     site_id: u32,
 ) Decision {
+    return decideAny(m, funcs, caller_id, call_idx, site_id);
+}
+
+fn decideMeta(
+    m: *const ssa.Module,
+    metas: []const FnMeta,
+    caller_id: usize,
+    call_idx: usize,
+    site_id: u32,
+) Decision {
+    return decideAny(m, metas, caller_id, call_idx, site_id);
+}
+
+fn decideAny(
+    m: *const ssa.Module,
+    callees: anytype,
+    caller_id: usize,
+    call_idx: usize,
+    site_id: u32,
+) Decision {
     assert(site_id < m.devirt.sites.len);
     const vis = m.devirt.visibility;
     const has_vis = vis.fn_takes_world.len != 0;
@@ -228,7 +279,7 @@ pub fn decide(
     // Open world or > 4 targets: compare hottest profiled target if available, else keep virtual with reason.
     if (!site.closed or site.open != .none) {
         if (!f.unwinds(call_idx) and !f.tailCall(call_idx)) {
-            if (hottestTarget(m, funcs, caller_id, call_idx, caller_crate, has_vis, site_targets)) |hot| {
+            if (hottestTarget(m, callees, caller_id, call_idx, caller_crate, has_vis, site_targets)) |hot| {
                 var arms: [max_chain_arms]Arm = undefined;
                 arms[0] = hot;
                 return .{ .guarded = .{ .arms = arms, .len = 1 } };
@@ -243,7 +294,7 @@ pub fn decide(
 
     if (site.concrete_count > max_chain_arms) {
         if (!f.unwinds(call_idx) and !f.tailCall(call_idx)) {
-            if (hottestTarget(m, funcs, caller_id, call_idx, caller_crate, has_vis, site_targets)) |hot| {
+            if (hottestTarget(m, callees, caller_id, call_idx, caller_crate, has_vis, site_targets)) |hot| {
                 var arms: [max_chain_arms]Arm = undefined;
                 arms[0] = hot;
                 return .{ .guarded = .{ .arms = arms, .len = 1 } };
@@ -270,7 +321,11 @@ pub fn decide(
             if (first_refusal == .none) first_refusal = .unseen_target;
             continue;
         }
-        if (t.callee >= funcs.len or !signatureMatches(f, call_idx, &funcs[t.callee])) {
+        const sig_ok = t.callee < callees.len and if (@TypeOf(callees) == []const FnMeta)
+            signatureMatchesMeta(f, call_idx, &callees[t.callee])
+        else
+            signatureMatches(f, call_idx, &callees[t.callee]);
+        if (!sig_ok) {
             any_excluded = true;
             if (first_refusal == .none) first_refusal = .signature_mismatch;
             continue;
@@ -317,7 +372,7 @@ fn targetVisible(m: *const ssa.Module, caller_crate: u32, t: ssa.Devirt.Target) 
 
 fn hottestTarget(
     m: *const ssa.Module,
-    funcs: []const ssa.Function,
+    callees: anytype,
     caller_id: usize,
     call_idx: usize,
     caller_crate: u32,
@@ -330,8 +385,12 @@ fn hottestTarget(
     for (targets) |t| {
         if (t.refused != .none) continue;
         if (has_vis and !targetVisible(m, caller_crate, t)) continue;
-        if (t.callee >= funcs.len or !signatureMatches(f, call_idx, &funcs[t.callee])) continue;
-        const count = funcs[t.callee].profile_count;
+        const sig_ok = t.callee < callees.len and if (@TypeOf(callees) == []const FnMeta)
+            signatureMatchesMeta(f, call_idx, &callees[t.callee])
+        else
+            signatureMatches(f, call_idx, &callees[t.callee]);
+        if (!sig_ok) continue;
+        const count = callees[t.callee].profile_count;
         if (count > best_count) {
             best_count = count;
             best = .{
@@ -350,18 +409,29 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
 }
 
 pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
-    return promoteWith(a, m, id, m.functions.items, speculate);
+    return promoteAny(a, m, id, m.functions.items, speculate);
 }
 
-/// Like `promote`, but reads callee signatures from the immutable `funcs` snapshot so callers
-/// can run concurrently without racing against in-place updates to other functions.
-pub fn promoteWith(
+/// Like `promote`, but reads callee metadata from the pointer-free `metas` snapshot so callers
+/// run concurrently and deterministically without aliasing or racing against concurrent body rewrites.
+pub fn promoteWithMeta(
     a: Allocator,
     m: *ssa.Module,
     id: usize,
-    funcs: []const ssa.Function,
+    metas: []const FnMeta,
     speculate: bool,
 ) !u32 {
+    return promoteAny(a, m, id, metas, speculate);
+}
+
+fn promoteAny(
+    a: Allocator,
+    m: *ssa.Module,
+    id: usize,
+    callees: anytype,
+    speculate: bool,
+) !u32 {
+    const is_meta = @TypeOf(callees) == []const FnMeta;
     const f = &m.functions.items[id];
     if (mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect) == null) return 0;
     const trace = Trace.get(m, id);
@@ -375,7 +445,16 @@ pub fn promoteWith(
         var domain: Domain = .{ .module = m };
         domain.visit(f, f.insts.items(.aux)[i]);
         if (domain.target) |target| {
-            if (target < funcs.len and signatureMatches(f, i, &funcs[target])) {
+            const sig_ok = target < callees.len and if (is_meta)
+                signatureMatchesMeta(f, i, &callees[target])
+            else
+                signatureMatches(f, i, &callees[target]);
+            if (sig_ok) {
+                const target_insts = if (is_meta) callees[target].inst_len else callees[target].insts.len;
+                const target_has_blocks = if (is_meta)
+                    callees[target].has_blocks
+                else
+                    callees[target].blocks.items.len != 0;
                 if (domain.exact) {
                     op.* = .call;
                     f.insts.items(.aux)[i] = target;
@@ -387,8 +466,8 @@ pub fn promoteWith(
                     !f.unwinds(i) and
                     id != target and
                     f.insts.len <= 4096 and
-                    funcs[target].insts.len <= 155 and
-                    funcs[target].blocks.items.len != 0)
+                    target_insts <= 155 and
+                    target_has_blocks)
                 {
                     candidate = .{ .site = i, .target = target };
                     continue;
@@ -397,7 +476,8 @@ pub fn promoteWith(
         }
         if (!whole) continue;
         const vc = extractVirtualCall(m, f, f.insts.items(.aux)[i]) orelse continue;
-        switch (decide(m, funcs, id, i, vc.site_id)) {
+        const dec = if (is_meta) decideMeta(m, callees, id, i, vc.site_id) else decide(m, callees, id, i, vc.site_id);
+        switch (dec) {
             .direct => |target| {
                 const dead_chain = deadLoadChain(f, vc.load, i);
                 op.* = .call;
@@ -430,7 +510,7 @@ pub fn promoteWith(
     if (whole) {
         var guards_emitted: usize = 0;
         while (guards_emitted < max_guards_per_fn) : (guards_emitted += 1) {
-            const found = findGuardedSite(m, funcs, id) orelse break;
+            const found = findGuardedSite(m, callees, id) orelse break;
             const dead_chain = deadLoadChain(f, found.vc.load, found.call_idx);
             try guardChain(
                 a,
@@ -471,7 +551,7 @@ const FoundGuard = struct {
     len: u8,
 };
 
-fn findGuardedSite(m: *const ssa.Module, funcs: []const ssa.Function, id: usize) ?FoundGuard {
+fn findGuardedSite(m: *const ssa.Module, callees: anytype, id: usize) ?FoundGuard {
     const f = &m.functions.items[id];
     if (f.attrs.cold or f.insts.len > max_guard_caller_insts or f.blocks.items.len > max_guard_caller_blocks) {
         return null;
@@ -481,7 +561,7 @@ fn findGuardedSite(m: *const ssa.Module, funcs: []const ssa.Function, id: usize)
         for (blk.inst_start..blk.inst_end) |i| {
             if (f.insts.items(.op)[i] != .call_indirect) continue;
             const vc = extractVirtualCall(m, f, f.insts.items(.aux)[i]) orelse continue;
-            switch (decide(m, funcs, id, i, vc.site_id)) {
+            switch (decideAny(m, callees, id, i, vc.site_id)) {
                 .guarded => |g| {
                     var self_call = false;
                     for (g.arms[0..g.len]) |arm| {
