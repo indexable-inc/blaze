@@ -571,6 +571,8 @@ test "rust.items an `impl Trait` in a receiver lends the references to `Self` in
         .{ "async fn f(self:Fst<Self,(impl Tr<&u8>,impl Tr<&Self>)>)->&u8{loop{}}", null },
         .{ "async fn f(self:Fst<Self,(impl Tr<&Self>,impl Tr<&Self>)>)->&u8{loop{}}", "E0106" },
         .{ "async fn f(self:Fst<Self,impl It<Item=(impl Tr<&Self>,&Self)>>)->&u8{loop{}}", "E0106" },
+        .{ "async fn f(self:Fst<Self,impl It<Item=(m!(impl Copy),&Self)>>)->&u8{loop{}}", null },
+        .{ "async fn f(self:Fst<Self,impl It<Item=(m!(impl Tr<&Self>),&Self)>>)->&u8{loop{}}", "E0106" },
         // rustc says E0658: only an `async fn` may leave a lifetime out there.
         .{ "fn f(self:Fst<Self,impl Tr<&Self>>,x:&u8)->&u8{x}", "E0106" },
         // rustc crashes.
@@ -579,7 +581,7 @@ test "rust.items an `impl Trait` in a receiver lends the references to `Self` in
         // rustc says E0562: it does not allow `impl Trait` in a function pointer.
         .{ "fn f(self:V<fn(impl Tr<u8>)>){}", "E0307" },
         .{ "fn f(self:fn(impl Copy)){}", "E0307" },
-    }) |row| try expectItems(.rust2021, defs ++ "impl S{" ++ row[0] ++ "}", row[1]);
+    }) |row| try expectItems(.rust2021, macros ++ defs ++ "impl S{" ++ row[0] ++ "}", row[1]);
     // A signature is made before what it implies is known.
     const bounded =
         "trait Q{} struct B<T:Q,X>(T,X); impl<T:Q,X> Lr for B<T,X>{} impl<T:Q,X> De for B<T,X>{type Target=T;} ";
