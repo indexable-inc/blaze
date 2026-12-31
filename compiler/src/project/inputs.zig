@@ -26,7 +26,7 @@ pub fn need(a: A, io: Io, comptime input: pins.Input, to: S, w: *Io.Writer) !voi
     try once(a, io, input, pins.origin ++ comptime input.file(), to, w, &client);
 }
 
-pub fn there(io: Io, to: S) !bool {
+fn there(io: Io, to: S) !bool {
     Io.Dir.cwd().access(io, to, .{}) catch |err| return if (err == error.FileNotFound) false else err;
     return true;
 }

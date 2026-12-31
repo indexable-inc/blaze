@@ -55,7 +55,11 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
 
 /// The tools installed beside this program, without fetching the pinned Zig toolchain yet.
 fn beside(a: A, io: Io, home: S) !?host.images.Parts {
-    const parts = try host.images.Parts.beside(a, io, home);
+    return whole(io, try host.images.Parts.beside(a, io, home));
+}
+
+/// `parts`, or null when one of the files is not there. Zig can be fetched.
+fn whole(io: Io, parts: host.images.Parts) !?host.images.Parts {
     for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
         if (!try files.hasFile(io, file)) return null;
     }
@@ -67,6 +71,15 @@ fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.image
     const zig = inputs.zig orelse return null;
     try inputs.need(a, io, zig, parts.zig, w);
     return parts;
+}
+
+/// The tools of `store` with this blaze's worker. The pinned compiler takes the place of one that cannot be reached.
+fn usable(a: A, io: Io, home: S, store: host.images.Store) !?host.images.Parts {
+    var parts = try host.images.Parts.installed(a, store) orelse return null;
+    Io.Dir.cwd().access(io, parts.zig, .{}) catch {
+        parts.zig = try host.images.Parts.compiler(a, home);
+    };
+    return whole(io, parts);
 }
 
 /// The tools beside this program. Null when not all of them are there.
@@ -194,17 +207,11 @@ pub const Command = struct {
         return !try files.hasFile(store.io, try store.tool(a, "worker"));
     }
 
-    /// An ordinary store (`roots == 0`) whose tools differ from those shipped beside this program needs reinstallation;
-    /// a populated corpus (`roots != 0`) keeps its `ready` file intact for readers and upgrades tools on demand in `outputs`.
-    fn staleOrdinary(a: A, store: host.images.Store, shipped: ?host.images.Parts) !bool {
-        const parts = shipped orelse return false;
+    /// An ordinary store (`roots == 0`) whose tools differ from the `wanted` ones needs reinstallation; a populated
+    /// corpus (`roots != 0`) keeps its `ready` file intact for readers and upgrades tools on demand in `outputs`.
+    fn staleOrdinary(a: A, store: host.images.Store, wanted: ?host.images.Parts) !bool {
+        const parts = wanted orelse return false;
         return store.roots == 0 and !try parts.same(a, store);
-    }
-
-    /// Whether an existing workspace store still matches the active tools.
-    fn ownMatches(a: A, store: host.images.Store, published: host.images.Store, shipped: ?host.images.Parts) !bool {
-        const parts = shipped orelse try host.images.Parts.installed(a, published) orelse return true;
-        return try parts.same(a, store);
     }
 
     /// Installs `parts` beside an existing populated corpus without touching `ready`, swapping `target` only after the
@@ -222,25 +229,20 @@ pub const Command = struct {
         try swapPublished(making, target, ready);
     }
 
-    /// The tools beside this program, or else those of `published` with this blaze's worker. Their Zig is there when
-    /// this returns: the pinned one, if theirs is gone.
+    /// The tools beside this program, or else what is `usable` of `published`. Their Zig is there when this returns.
     fn liveParts(
         making: *const Making,
         published: host.images.Store,
         comptime find_beside: anytype,
         comptime ensure: anytype,
     ) !?host.images.Parts {
-        var parts = try find_beside(making.a, making.io, making.home) orelse
-            try host.images.Parts.installed(making.a, published) orelse return null;
-        if (!try inputs.there(making.io, parts.zig)) {
-            parts.zig = try host.images.Parts.compiler(making.a, making.home);
-        }
+        const parts = try find_beside(making.a, making.io, making.home) orelse
+            try usable(making.a, making.io, making.home, published) orelse return null;
         return ensure(making.a, making.io, parts, making.w);
     }
 
     /// Runs scripts with `parts` from now on. With `mine` the plan needs units of the workspace, so its store gets them
-    /// too. The published store changes only in memory. `open` upgrades an ordinary one for good, but only with all
-    /// tools beside this program. Without them each command that misses an output does this again.
+    /// too. The published store changes only in memory, for `open` upgrades an ordinary one for good.
     fn use(self: *Command, parts: host.images.Parts, mine: bool) !void {
         const making = self.making;
         if (!try parts.same(making.a, self.published.store)) try swapPublished(making, &self.published, parts);
@@ -261,10 +263,15 @@ pub const Command = struct {
         const dir = try path.join(a, &.{ corpus, "host" });
         var opened = try Replay.open(a, io, corpus, known);
         errdefer if (opened) |*replayed| replayed.close();
+        // What the stores should have. With only the files for macros beside this program, that is what a store has,
+        // with this blaze's worker.
+        const wanted = shipped orelse if (opened) |replayed| try usable(a, io, home, replayed.store) else null;
         if (opened) |*replayed| {
-            if (shipped) |parts| {
-                const broken = try brokenStore(a, replayed.store);
-                if (broken or try staleOrdinary(a, replayed.store, parts)) {
+            if (try staleOrdinary(a, replayed.store, wanted)) {
+                replayed.close();
+                opened = null;
+            } else if (shipped) |parts| {
+                if (try brokenStore(a, replayed.store)) {
                     if (replayed.store.roots == 0) {
                         replayed.close();
                         opened = null;
@@ -276,7 +283,7 @@ pub const Command = struct {
         }
         var published = opened orelse first: {
             // The library's own scripts run before anything is built on it.
-            const ready = try provision(a, io, shipped orelse return null, w) orelse return null;
+            const ready = try provision(a, io, wanted orelse return null, w) orelse return null;
             try Io.Dir.cwd().createDirPath(io, dir);
             var store = try making.installParts(dir, ready, known);
             if (store.roots != 0) break :first Replay{ .store = store, .cache = try store.cached(a, true) };
@@ -303,7 +310,7 @@ pub const Command = struct {
             var store = madeBy(found, native);
             store.known = known;
             if (store.macro_files == null) try store.bring(a, try self.published.store.macroFiles());
-            if (try ownMatches(a, store, self.published.store, shipped)) self.own = try .open(a, store);
+            if (wanted == null or try wanted.?.same(a, store)) self.own = try .open(a, store);
         }
         try known.keep();
         return self;
@@ -1042,7 +1049,14 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     try t.expect(!mem.eql(u8, corpus.tools, upgraded.tools));
     const brought = (try host.images.Store.open(a, t.io, home)).?;
     try t.expectEqualStrings(corpus.tools, brought.tools);
-    try t.expect(!try Command.ownMatches(a, brought, brought, null));
+    // What this blaze wants of a store that has another's worker. An ordinary one is installed again with it, once.
+    const wanted = (try usable(a, t.io, base, brought)).?;
+    try t.expect(!try wanted.same(a, brought));
+    var ordinary = brought;
+    ordinary.roots = 0;
+    try t.expect(try Command.staleOrdinary(a, ordinary, wanted));
+    ordinary = try making.installParts(home, wanted, null);
+    try t.expect(!try Command.staleOrdinary(a, ordinary, try usable(a, t.io, base, ordinary)));
 
     Fixture.shipped = newer;
     try t.expectEqual(null, try Command.liveParts(&making, corpus, Fixture.beside, Fixture.absent));
@@ -1127,10 +1141,9 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);
     try making.commit(own_store);
     const opened_own = (try host.images.Store.open(a, t.io, own_store.home)).?;
-    try t.expect(try Command.ownMatches(a, opened_own, opened_corpus, old_parts));
-    try t.expect(try Command.ownMatches(a, opened_own, opened_corpus, null));
-    try t.expect(!try Command.ownMatches(a, opened_own, opened_corpus, new_parts));
-    try t.expect(!try Command.ownMatches(a, opened_own, reopened_ordinary, null));
+    try t.expect(try old_parts.same(a, opened_own));
+    try t.expect(!try new_parts.same(a, opened_own));
+    try t.expect(!try (try usable(a, t.io, base, reopened_ordinary)).?.same(a, opened_own));
 
     // 4. Broken store (missing installed worker binary): detected before replay fails.
     try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
