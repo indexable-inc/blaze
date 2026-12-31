@@ -883,12 +883,14 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
                 try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()),
             },
         ),
+        error.MissingMacroFiles,
         error.MissingMacroLibrary,
         error.MissingMacroWorker,
         error.MacroLibraryOfAnotherBridge,
         error.MacroWorkerOfAnotherBlaze,
         => try w.print(
-            "{t}: the two files that run macros have to be beside blaze and from the same build. `zig build host-macros` in compiler/ puts them there\n",
+            "{t}: the two files that run macros have to be beside blaze and from the same build. " ++
+                "`zig build host-macros` in compiler/ puts them there\n",
             .{err},
         ),
         else => try w.print("{t}\n", .{err}),

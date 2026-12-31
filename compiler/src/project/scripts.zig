@@ -69,10 +69,9 @@ fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.image
     return parts;
 }
 
-/// The tools beside this program, or those that `published` uses. Null when neither has them.
-pub fn tools(a: A, io: Io, home: S, published: ?host.images.Store, w: *Io.Writer) !?host.images.Parts {
-    if (try beside(a, io, home)) |parts| return try provision(a, io, parts, w);
-    return .installed(a, published orelse return null);
+/// The tools beside this program. Null when not all of them are there.
+pub fn tools(a: A, io: Io, home: S, w: *Io.Writer) !?host.images.Parts {
+    return provision(a, io, try beside(a, io, home) orelse return null, w);
 }
 
 /// What a command makes missing outputs with.
@@ -113,17 +112,7 @@ const Making = struct {
         return known;
     }
 
-    /// The store in `dir`, whose tools are those that this program came with. Null when it came with none.
-    fn install(
-        m: *const Making,
-        dir: S,
-        published: ?host.images.Store,
-        known: ?*host.known.Known,
-    ) !?host.images.Store {
-        const parts = try tools(m.a, m.io, m.home, published, m.w) orelse return null;
-        return try m.installParts(dir, parts, known);
-    }
-
+    /// The store in `dir` with `parts` as its tools.
     fn installParts(
         m: *const Making,
         dir: S,
@@ -243,21 +232,32 @@ pub const Command = struct {
         try swapPublished(making, target, ready, known);
     }
 
-    /// Before a script runs: ensures Zig is provisioned for `shipped`, and swaps `target` to these in memory when its
-    /// tools differ. Without `shipped` it keeps its own tools, except a worker that another blaze brought.
-    fn prepareLive(
+    /// What to run scripts with: the tools beside this program, once Zig is provisioned for them, also when `published`
+    /// has the same. Without them those of `published`, except a worker that another blaze brought.
+    fn liveParts(
         making: *const Making,
-        target: *Replay,
-        shipped: ?host.images.Parts,
-        known: ?*host.known.Known,
+        published: host.images.Store,
+        comptime find_beside: anytype,
         comptime ensure: anytype,
-    ) !void {
-        const found = if (shipped) |parts|
-            try ensure(making.a, making.io, parts, making.w)
-        else
-            try host.images.Parts.installed(making.a, target.store);
-        const ready = found orelse return;
-        if (!try ready.same(making.a, target.store)) try swapPublished(making, target, ready, known);
+    ) !?host.images.Parts {
+        const shipped = try find_beside(making.a, making.io, making.home) orelse
+            return host.images.Parts.installed(making.a, published);
+        return ensure(making.a, making.io, shipped, making.w);
+    }
+
+    /// Runs scripts with `parts` from now on, and those of the workspace too if it has some. The published store
+    /// changes only in memory. So an ordinary one that is upgraded here, and not by `open`, because not all of the
+    /// tools are beside this program, is upgraded again by the next command that misses an output.
+    fn use(self: *Command, parts: host.images.Parts, mine: bool) !void {
+        const making = self.making;
+        const known = self.published.store.known;
+        if (!try parts.same(making.a, self.published.store)) {
+            try swapPublished(making, &self.published, parts, known);
+        }
+        if (!mine) return;
+        const next = try Place.open(making.a, try making.installParts(try making.directory(), parts, known));
+        if (self.own) |old| old.close();
+        self.own = next;
     }
 
     /// Null when nothing here can confine a script.
@@ -426,21 +426,7 @@ pub const Command = struct {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;
             } else false;
-            // Provision Zig before any live execution (even when tool identity matched offline replay),
-            // and upgrade a populated corpus in memory when its tools differ without touching `ready`.
-            const parts = try find_beside(a, making.io, making.home);
-            try prepareLive(making, &self.published, parts, self.published.store.known, ensure);
-            if (mine) {
-                if (try making.install(
-                    try making.directory(),
-                    self.published.store,
-                    self.published.store.known,
-                )) |made| {
-                    const next = try Place.open(making.a, made);
-                    if (self.own) |old| old.close();
-                    self.own = next;
-                }
-            }
+            if (try liveParts(making, self.published.store, find_beside, ensure)) |parts| try self.use(parts, mine);
             const probes: Place = try .open(a, self.published.store);
             defer probes.close();
             const live = try making.open(probes, if (mine) self.own else null);
@@ -1076,6 +1062,12 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try t.expectEqualStrings(ready_before, try after_corpus.readyText(a));
     // Exercise both provisioning outcomes on every host, including those without a pinned Zig.
     const Fixture = struct {
+        var shipped: ?host.images.Parts = null;
+
+        fn findBeside(_: A, _: Io, _: S) !?host.images.Parts {
+            return shipped;
+        }
+
         fn absent(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
             return null;
         }
@@ -1084,21 +1076,30 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
             return parts;
         }
     };
-    var replayed_corpus: Replay = .{ .store = opened_corpus, .cache = try opened_corpus.cached(a, true) };
-    defer replayed_corpus.close();
-    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.absent);
-    try t.expectEqualStrings(opened_corpus.tools, replayed_corpus.store.tools);
-    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.present);
-    try t.expectEqualStrings(upgraded_corpus.tools, replayed_corpus.store.tools);
-    try t.expectEqual(@as(usize, 300), replayed_corpus.store.roots);
+    Fixture.shipped = new_parts;
+    try t.expectEqual(null, try Command.liveParts(&making, opened_corpus, Fixture.findBeside, Fixture.absent));
+    const live_parts = try Command.liveParts(&making, opened_corpus, Fixture.findBeside, Fixture.present);
+    try t.expectEqualDeep(new_parts, live_parts.?);
+    var replayed: Command = .{
+        .published = .{ .store = opened_corpus, .cache = try opened_corpus.cached(a, true) },
+        .making = &making,
+    };
+    defer replayed.close();
+    try replayed.use(new_parts, false);
+    try t.expectEqualStrings(upgraded_corpus.tools, replayed.published.store.tools);
+    try t.expectEqual(@as(usize, 300), replayed.published.store.roots);
     try t.expectEqualStrings(ready_before, try (try host.images.Store.open(a, t.io, corpus.home)).?.readyText(a));
     // The same where only the worker and the library for macros came with this program.
     try t.expectEqualStrings(opened_corpus.tools, after_corpus.tools);
     try t.expect(!try Command.ownMatches(a, after_corpus, after_corpus, null));
-    var partly: Replay = .{ .store = after_corpus, .cache = try after_corpus.cached(a, true) };
+    var partly: Command = .{
+        .published = .{ .store = after_corpus, .cache = try after_corpus.cached(a, true) },
+        .making = &making,
+    };
     defer partly.close();
-    try Command.prepareLive(&making, &partly, null, null, Fixture.absent);
-    try t.expectEqualStrings(upgraded_corpus.tools, partly.store.tools);
+    Fixture.shipped = null;
+    try partly.use((try Command.liveParts(&making, after_corpus, Fixture.findBeside, Fixture.absent)).?, false);
+    try t.expectEqualStrings(upgraded_corpus.tools, partly.published.store.tools);
 
     // 3. Committed workspace store (`own`): rejects stale tools and accepts matching tools.
     const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);

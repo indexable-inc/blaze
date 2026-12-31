@@ -176,9 +176,10 @@ pub const Bounds = struct {
 /// The options that a worker knows, in front of the roots.
 const options = [_][]const u8{ "+exec", "+exec-read", "+home", "+library", "+stdin", "+tool", "+tools" };
 
-/// What a worker reads, and how it ends. Each worker holds this text, and says it when it cannot read its arguments.
-/// `images.zig` keeps workers by it, so a driver never starts one that reads something else. The text does not say in
-/// which unit a number is, nor what follows an option: a change of those has to change the number in front.
+/// What a worker reads, and how it ends. Each worker holds this text, and says it when it cannot read its limits.
+/// A store keeps workers by it, so a driver never starts one that reads something else. The text does not say in which
+/// unit a number is, nor what follows an option: a change of those has to change the number in front. The new line ends
+/// it, so that no text begins with another one.
 pub const protocol = blk: {
     var all: []const u8 = "blaze-host-worker 1 reads";
     for (Bounds.names ++ options) |name| all = all ++ " " ++ name;
@@ -186,7 +187,7 @@ pub const protocol = blk: {
     for (std.enums.values(Status)) |status| {
         all = all ++ fmt.comptimePrint(" {t}={d}", .{ status, @backingInt(status) });
     }
-    break :blk all;
+    break :blk all ++ "\n";
 };
 
 test "rust.host.bounds a machine with little memory keeps less of it for other programs" {
@@ -243,7 +244,7 @@ test "rust.host.bounds worker.c has the same numbers, and reads the bounds in th
     try testing.expectEqual(1, mem.count(u8, all, fmt.comptimePrint("MAX_PROCESSES = {d} ", .{Limits.processes_max})));
     const joined = try mem.replaceOwned(u8, testing.allocator, all, "\"\n    \"", "");
     defer testing.allocator.free(joined);
-    try testing.expectEqual(1, mem.count(u8, joined, "\"" ++ protocol ++ "\\n\""));
+    try testing.expectEqual(1, mem.count(u8, joined, fmt.comptimePrint("\"{f}\"", .{std.zig.fmtString(protocol)})));
 }
 
 test "rust.host.bounds the protocol has every option that a worker knows" {

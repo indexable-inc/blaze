@@ -1223,14 +1223,11 @@ test "rust.host a new macro library keeps the tools and the output directories o
     const bridged: Exchange = .{ .library = "another bridge" };
     var other = (try Store.openWith(a, t.io, home, bridged)).?;
     try t.expectError(error.MissingMacroFiles, other.macroFiles(a));
-    var from: Store.MacroFiles = .{
-        .library = try join(a, &.{ base, "two" }),
-        .worker = try join(a, &.{ base, "worker" }),
-    };
-    try t.expectError(error.MacroLibraryOfAnotherBridge, other.bringWith(a, from, bridged));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "three", .data = "3 another bridge" });
-    from.library = try join(a, &.{ base, "three" });
-    try other.bringWith(a, from, bridged);
+    const files = try two.macroFiles(a);
+    try t.expectError(error.MacroLibraryOfAnotherBridge, other.bringWith(a, files, bridged));
+    const three = try join(a, &.{ base, "three" });
+    try other.bringWith(a, .{ .library = three, .worker = files.worker }, bridged);
     const mine = (try Store.open(a, t.io, home)).?;
     const theirs = (try Store.openWith(a, t.io, home, bridged)).?;
     try t.expectEqualDeep(filled.native, try mine.compiled(a, id));

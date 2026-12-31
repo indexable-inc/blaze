@@ -365,7 +365,7 @@ pub fn run(
         keep,
         io,
         store_dir,
-        try scripts.tools(keep, io, user, null, w) orelse return error.MissingScriptTools,
+        try scripts.tools(keep, io, user, w) orelse return error.MissingScriptTools,
     );
     builder.store.native = try host_program.Compiler.digest(keep);
     // What this very program cannot compile over its library stays refused.

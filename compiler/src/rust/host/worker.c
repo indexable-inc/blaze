@@ -139,7 +139,8 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     const char *none = argv[1];
     enum { FIXED = 18 };
     char ask[4096], run[RUN_NAME];
-    if (!getenv("RUN") || snprintf(run, sizeof(run), "%s", getenv("RUN")) >= (int)sizeof(run) || unsetenv("RUN")) return PREPARATION;
+    if (!getenv("RUN") || snprintf(run, sizeof(run), "%s", getenv("RUN")) >= (int)sizeof(run) ||
+        unsetenv("RUN")) return PREPARATION;
     if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return ARGUMENTS;
     // Every root is an argument, so no fixed number bounds them. The guest is replaced before it could free this.
     enum { ROOT = 256, RULES = 4096 };

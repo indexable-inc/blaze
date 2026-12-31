@@ -253,10 +253,10 @@ runs confined and opens one library, our bridge server (`src/macro_host_main.zig
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
 On macOS `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 The program only opens the library, so a change of how macros run compiles none of them again.
-`bridge-<hash>` in the store names a library and a worker, with which each checkout of that hash runs macros. The hash is
-of the bridge's text and of what a worker reads (`protocol` in `bounds.zig`). The scheme has neither, so a checkout that
-changes one finds all outputs. If the store has no file of its hash, a reader brings `libblaze-macro-host.dylib` and
-`blaze-host-worker` from its own directory (`zig build host-macros` puts them there; `ladder-score` does too).
+`bridge-<hash>` in the store names a library and a worker, with which each checkout of that hash runs macros. The hash
+is of the bridge's text and of what a worker reads (`protocol` in `bounds.zig`). The scheme has neither, so a checkout
+that changes one finds all outputs. If the store has no file of its hash, a reader brings `libblaze-macro-host.dylib`
+and `blaze-host-worker` from its own directory (`zig build host-macros` puts them there; `ladder-score` does too).
 `MissingMacroLibrary`, `MissingMacroWorker`: that file is not in its directory. `MacroLibraryOfAnotherBridge`,
 `MacroWorkerOfAnotherBlaze`: that file is there, but it is from an older build. A script that runs gets this worker too:
 if the one among the tools is another, the tools are installed again beside them, and the scripts of the plan run again.

@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const args = init.args.toSlice(a) catch return @backingInt(Status.preparation);
     const job = parse(a, args) catch |err| {
         debug.print("{t}\n", .{err});
-        if (err == error.HostArguments) debug.print("{s}\n", .{protocol});
+        if (err == error.HostArguments) debug.print("{s}", .{protocol});
         return @backingInt(switch (err) {
             error.HostArguments => Status.arguments,
             error.HostVariable => .variable,
