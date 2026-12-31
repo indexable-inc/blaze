@@ -192,25 +192,18 @@ pub const Facts = struct {
     /// Every node that the digests of the declaration and the body of an item are made from, in their order. As long as
     /// both are the same, a node of one run stands where that of another does.
     pub fn nodes(f: *const Facts, a: A, scratch: A, d: Def) A.Error![]const Place {
-        const Quiet = struct {
-            fn definition(_: @This(), _: *Sink, _: Def, _: Def) A.Error!void {}
-            fn stands(_: @This(), _: Def, _: Def, _: Part) void {}
-        };
-        var out: ArrayList(Place) = .empty;
-        var arguments: stability.Arguments = .init(scratch);
-        var walk: Walk(Quiet) = .{
+        var walk: Walk(Locations) = .{
             .a = scratch,
             .f = f,
             .c = f.db.crates.unkept[d.crate],
             .d = d,
             .part = .shell,
-            .to = .{},
-            .arguments = &arguments,
-            .met = .{ .a = a, .list = &out },
+            .to = .{ .a = a },
+            .arguments = {},
         };
         try walk.shell();
         _ = try walk.body();
-        return out.items;
+        return walk.to.list.items;
     }
 
     pub fn position(f: *const Facts, d: Def) ?usize {
@@ -493,7 +486,13 @@ const Shared = struct {
     }
 };
 
+const Locations = struct {
+    a: A,
+    list: ArrayList(Place) = .empty,
+};
+
 fn Walk(comptime To: type) type {
+    const hashing = To != Locations;
     return struct {
         const Self = @This();
         a: A,
@@ -504,19 +503,20 @@ fn Walk(comptime To: type) type {
         /// Says what a definition is called, and hears which ones stand here.
         to: To,
         out: Sink = .{},
-        arguments: *stability.Arguments,
+        arguments: if (hashing) *stability.Arguments else void,
         stack: ArrayList(Place) = .empty,
         /// Bindings and labels, by their first mention.
         places: IdMap(Place, u32) = .empty,
-        met: ?struct { a: A, list: *ArrayList(Place) } = null,
 
         /// The attributes and the declaration, without the items in it.
         fn shell(w: *Self) A.Error!void {
             const c = w.c;
             const row = c.row(w.d);
-            try w.f.scalars(&w.out, w.to, w.d, w.d);
-            for (c.definesOpaque(row.place)) |x| try w.to.definition(&w.out, w.d, x);
-            for (c.opaqueOwners(w.d)) |x| try w.to.definition(&w.out, w.d, x);
+            if (hashing) {
+                try w.f.scalars(&w.out, w.to, w.d, w.d);
+                for (c.definesOpaque(row.place)) |x| try w.to.definition(&w.out, w.d, x);
+                for (c.opaqueOwners(w.d)) |x| try w.to.definition(&w.out, w.d, x);
+            }
             switch (row.kind) {
                 // Names and macros are done with these.
                 .use, .extern_crate, .macro => return,
@@ -524,7 +524,7 @@ fn Walk(comptime To: type) type {
             }
             for (c.attrs(w.d)) |p| try w.node(p);
             try w.drain();
-            w.out.word(marks.declaration);
+            w.mark(marks.declaration);
             const p = row.place;
             if (p.node == .none and row.kind == .module) return;
             try w.itself(p);
@@ -563,6 +563,10 @@ fn Walk(comptime To: type) type {
             const supplied = 13;
             const quoted = 14;
         };
+
+        fn mark(w: *Self, value: u64) void {
+            if (hashing) w.out.word(value);
+        }
 
         fn drain(w: *Self) A.Error!void {
             while (w.stack.pop()) |p| try w.node(p);
@@ -608,15 +612,15 @@ fn Walk(comptime To: type) type {
 
         /// The item of this walk.
         fn itself(w: *Self, p: Place) A.Error!void {
-            if (w.met) |m| try m.list.append(m.a, p);
+            if (!hashing) try w.to.list.append(w.to.a, p);
             const t = w.c.ast(p.buffer);
             if (w.c.output(p)) |o| {
-                w.out.word(marks.output);
+                w.mark(marks.output);
                 try w.stack.append(w.a, o);
             }
             switch (t.get(p.node)) {
                 inline else => |x, tag| {
-                    w.out.word(@backingInt(tag));
+                    w.mark(@backingInt(tag));
                     // All of `global_asm!` is one, and its text can come from a file or a variable.
                     if (tag == .expr_builtin) try w.builtin(p, x.name);
                     try w.payload(p, x, switch (tag) {
@@ -633,67 +637,81 @@ fn Walk(comptime To: type) type {
         fn enter(w: *Self, p: Place, d: Def) A.Error!bool {
             const c = w.c;
             const t = c.ast(p.buffer);
-            w.out.word(marks.definition);
-            try w.to.definition(&w.out, w.d, d);
+            if (hashing) {
+                w.out.word(marks.definition);
+                try w.to.definition(&w.out, w.d, d);
+            }
             if (item(c, d)) {
+                if (!hashing) return false;
                 w.out.word(marks.nested);
                 switch (t.get(p.node)) {
                     inline else => |x| w.flags(x),
                 }
                 return false;
             }
-            try w.f.scalars(&w.out, w.to, w.d, d);
             const row = c.row(d);
             const attribute_owner = if (row.kind == .constructor) row.parent else d;
-            if (attribute_owner != d) try w.f.scalars(&w.out, w.to, w.d, attribute_owner);
+            if (hashing) {
+                try w.f.scalars(&w.out, w.to, w.d, d);
+                if (attribute_owner != d) try w.f.scalars(&w.out, w.to, w.d, attribute_owner);
+            }
             // The syntax tree retains the original `cfg_attr`. Its expansion can change independently.
             for (c.attrs(attribute_owner)) |attr| try w.node(attr);
-            w.to.stands(d, w.d, w.part);
-            const implicit_closure = row.kind == .closure and t.tag(p.node) != .expr_closure;
-            if (implicit_closure) try w.quotedComparisons(p.buffer, p.node);
+            if (hashing) {
+                w.to.stands(d, w.d, w.part);
+                const implicit_closure = row.kind == .closure and t.tag(p.node) != .expr_closure;
+                if (implicit_closure) try w.quotedComparisons(p.buffer, p.node);
+            }
             return true;
         }
 
         fn node(w: *Self, p: Place) A.Error!void {
             const c = w.c;
             // `Crate.active` looks through what is around an element; each of those comes here itself.
-            if (c.inactive.contains(p)) return w.out.word(marks.inactive);
+            if (c.inactive.contains(p)) {
+                w.mark(marks.inactive);
+                return;
+            }
             const t = c.ast(p.buffer);
             const kind = t.tag(p.node);
             if (kind == .doc) return;
-            if (w.met) |m| try m.list.append(m.a, p);
+            if (!hashing) try w.to.list.append(w.to.a, p);
             if (c.owners.get(p)) |d| {
                 if (d != w.d and d.owner() == c.options.id) {
                     if (!try w.enter(p, d)) return;
                 }
             }
-            w.out.word(@backingInt(kind));
-            w.token(p, @backingInt(t.token(p.node)));
-            if (try stability.supplied(c, p, w.arguments)) w.out.word(marks.supplied);
-            if (c.owners.path(p)) |x| try w.partial(x);
-            if (c.found_paths.count() != 0) {
-                if (c.found_paths.get(p)) |paths| {
-                    w.out.word(marks.found);
-                    w.out.bytes(paths);
+            if (hashing) {
+                w.out.word(@backingInt(kind));
+                w.token(p, @backingInt(t.token(p.node)));
+                if (try stability.supplied(c, p, w.arguments)) w.out.word(marks.supplied);
+                if (c.owners.path(p)) |x| try w.partial(x);
+                if (c.found_paths.count() != 0) {
+                    if (c.found_paths.get(p)) |paths| {
+                        w.out.word(marks.found);
+                        w.out.bytes(paths);
+                    }
                 }
             }
             if (c.output(p)) |o| {
-                w.out.word(marks.output);
+                w.mark(marks.output);
                 try w.stack.append(w.a, o);
             }
             switch (t.get(p.node)) {
                 .attr => |x| {
                     // Which macro its name means is not in the name.
-                    if (c.builtins.attributes.contracts.get(p)) |k| {
-                        inline for (comptime meta.fieldNames(@TypeOf(k))) |name| {
-                            w.out.word(@intFromBool(@field(k, name)));
+                    if (hashing) {
+                        if (c.builtins.attributes.contracts.get(p)) |k| {
+                            inline for (comptime meta.fieldNames(@TypeOf(k))) |name| {
+                                w.out.word(@intFromBool(@field(k, name)));
+                            }
+                            if (!k.law) try w.quoted(extent.conditionWords(w.a, t, c.view(p.buffer), p.node));
                         }
-                        if (!k.law) try w.quoted(extent.conditionWords(w.a, t, c.view(p.buffer), p.node));
                     }
                     try w.payload(p, x, .none);
                 },
                 .condition => |x| {
-                    try w.quoted(extent.conditionWords(w.a, t, c.view(p.buffer), p.node));
+                    if (hashing) try w.quoted(extent.conditionWords(w.a, t, c.view(p.buffer), p.node));
                     try w.payload(p, x, .none);
                 },
                 // What they bind is in the paths that use it.
@@ -734,10 +752,13 @@ fn Walk(comptime To: type) type {
         fn builtin(w: *Self, p: Place, name: tree.Token) A.Error!void {
             const state = &w.c.builtins;
             if (state.offsets.get(p)) |x| {
-                w.out.word(marks.input);
-                for (x.fields) |field| w.out.bytes(w.c.symbols.get(field));
+                if (hashing) {
+                    w.out.word(marks.input);
+                    for (x.fields) |field| w.out.bytes(w.c.symbols.get(field));
+                }
                 try w.stack.append(w.a, x.ty);
             }
+            if (!hashing) return;
             if (state.inputs.get(.{ .buffer = p.buffer, .token = @backingInt(name) })) |x| {
                 w.out.word(marks.input);
                 var first: ?u32 = null;
@@ -820,12 +841,14 @@ fn Walk(comptime To: type) type {
                 const skip = comptime mem.eql(u8, name, @tagName(skipped));
                 switch (@TypeOf(v)) {
                     tree.Index => {
-                        w.out.word(@intFromBool(v != .none));
+                        w.mark(@intFromBool(v != .none));
                         if (!skip and v != .none) try w.stack.append(w.a, .{ .buffer = p.buffer, .node = v });
                     },
-                    tree.Token => w.token(p, @backingInt(v)),
-                    tree.OptToken => if (v.unwrap()) |at| w.token(p, @backingInt(at)) else w.out.word(marks.absent),
-                    tree.Range => {
+                    tree.Token => if (hashing) w.token(p, @backingInt(v)),
+                    tree.OptToken => if (hashing) {
+                        if (v.unwrap()) |at| w.token(p, @backingInt(at)) else w.out.word(marks.absent);
+                    },
+                    tree.Range => if (hashing) {
                         w.out.word(@backingInt(v.end) - @backingInt(v.start));
                         for (@backingInt(v.start)..@backingInt(v.end)) |at| w.token(p, @intCast(at));
                     },
@@ -837,9 +860,9 @@ fn Walk(comptime To: type) type {
                             try w.stack.append(w.a, .{ .buffer = p.buffer, .node = child });
                             n += 1;
                         }
-                        w.out.word(n);
+                        w.mark(n);
                     },
-                    else => w.scalar(v),
+                    else => if (hashing) w.scalar(v),
                 }
             }
             // The last one that is put there is read first.
