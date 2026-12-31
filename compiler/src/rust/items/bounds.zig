@@ -8,6 +8,8 @@ const query = @import("../types/query.zig");
 const paths = @import("paths.zig");
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
+const generics = @import("generics.zig");
+const SelfBorrow = @import("elision.zig").SelfBorrow;
 const Context = @import("context.zig").Context;
 const Def = ids.Def;
 const Error = query.Error;
@@ -59,6 +61,21 @@ const Set = struct {
 
     fn bounds(s: *Set, q: anytype, d: Def, base: Context, subject: Term, list: tree.List) Error!void {
         for (q.source(d).tree.list(list)) |n| try s.bound(q, d, base, subject, n);
+    }
+
+    /// The bounds of `d`, an `impl Trait` argument of a function.
+    fn argument(s: *Set, q: anytype, d: Def, receiver: ?*SelfBorrow) Error!void {
+        const owner = q.parent(d) orelse return q.fail(d, "argument owner");
+        const own = (try q.generics(owner)).own;
+        const elides = own[0].sort == .region and own[0].synthetic;
+        var next = if (elides) try generics.argumentRegions(q, owner, d) else 0;
+        try s.bounds(q, d, .{
+            .impl_region = if (elides) &next else null,
+            .shown = lower.shows(q, owner),
+            .receiver = receiver,
+            // Each lifetime of a binder in here is bound inside of the signature.
+            .depth = @intFromBool(receiver != null),
+        }, try q.param(d), q.node(d).ty_impl.bounds);
     }
 
     fn bound(s: *Set, q: anytype, d: Def, base: Context, subject: Term, n: tree.Index) Error!void {
@@ -373,6 +390,12 @@ pub fn declared(q: anytype, d: Def) Error![]const ty.Pred {
     return collect(q, d, .header);
 }
 
+/// Notes in `receiver` the references to `Self` in the bounds of `d`, an `impl Trait` in the type of that receiver.
+pub fn argumentLends(q: anytype, d: Def, receiver: *SelfBorrow) Error!void {
+    var s: Set = .{};
+    try s.argument(q, d, receiver);
+}
+
 fn collect(q: anytype, d: Def, which: Set.SelfBounds) Error![]const ty.Pred {
     switch (q.kind(d)) {
         .trait,
@@ -392,7 +415,6 @@ fn collect(q: anytype, d: Def, which: Set.SelfBounds) Error![]const ty.Pred {
     }
     var s: Set = .{};
     const g = try q.generics(d);
-    var next: u32 = 0;
     for (g.own, g.start..) |p, i| {
         if (p.hole != null) {
             const value = try p.term(q.types, @intCast(i));
@@ -406,16 +428,7 @@ fn collect(q: anytype, d: Def, which: Set.SelfBounds) Error![]const ty.Pred {
         if (p.def == d) continue;
         switch (q.node(p.def)) {
             .param_type => |x| try s.bounds(q, p.def, .{ .named = true }, try q.param(p.def), x.bounds),
-            .ty_impl => |x| {
-                const elides = g.own[0].sort == .region and g.own[0].synthetic;
-                try s.bounds(
-                    q,
-                    p.def,
-                    .{ .impl_region = if (elides) &next else null, .shown = lower.shows(q, d) },
-                    try q.param(p.def),
-                    x.bounds,
-                );
-            },
+            .ty_impl => try s.argument(q, p.def, null),
             .param_const => |x| {
                 var c: Context = .{ .named = true };
                 try s.add(q, .{ .const_has_type = .{

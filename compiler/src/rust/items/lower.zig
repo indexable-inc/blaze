@@ -335,7 +335,10 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "E0562");
             return switch (q.kind(target)) {
-                .param_impl => q.param(target),
+                .param_impl => blk: {
+                    if (c.receiver) |r| try @import("bounds.zig").argumentLends(q, target, r);
+                    break :blk q.param(target);
+                },
                 .opaque_type => blk: {
                     if (q.kind(d) != .opaque_type) break :blk opaqueType(q, d, c, target);
                     // One in a bound of another captures from the signature that has both, not from the binder of the

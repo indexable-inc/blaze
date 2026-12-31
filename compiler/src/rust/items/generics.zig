@@ -107,7 +107,7 @@ pub fn generics(q: anytype, d: Def) E!G {
     const elided: u32 = if (q.kind(d) == .impl)
         try implRegions(q, d)
     else if (fun and q.node(d).item_fn.flags.suspends())
-        try argumentRegions(q, d)
+        try argumentRegions(q, d, .none)
     else
         @intFromBool(lifetimes == 0 and fieldElision(q, d));
     count += elided;
@@ -278,10 +278,11 @@ pub fn implSelfRegions(q: anytype, d: Def) u32 {
     return uses.elided;
 }
 
-/// How many lifetimes the bounds of the `impl Trait` arguments leave out.
-fn argumentRegions(q: anytype, d: Def) E!u32 {
+/// How many lifetimes the bounds of the `impl Trait` arguments leave out, of those before `end` if there is one.
+pub fn argumentRegions(q: anytype, d: Def, end: Def) E!u32 {
     var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
     for (q.children(d)) |child| {
+        if (child == end) break;
         if (q.kind(child) == .param_impl) {
             uses.owner = child;
             uses.text = q.source(child).tokens.text;

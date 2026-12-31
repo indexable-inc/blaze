@@ -468,47 +468,77 @@ test "rust.items a receiver lends its lifetime where its type is written as `Sel
     }) |row| try expectItems(.rust2021, defs ++ first ++ row[0], row[1]);
 }
 
-test "rust.items `impl Trait` in a receiver matters only to a result that leaves its lifetime out" {
+test "rust.items the `impl Trait` in a receiver lend the references to `Self` that their bounds write" {
     const defs = lang ++
         receivers ++
-        "struct S; struct R<'a>(&'a u8); struct V<X:?Sized>(*const X); trait Tr<X:?Sized>{} trait First{type T;} " ++
-        "impl<T,X> First for (T,X){type T=T;} type Fst<T,X>=<(T,X) as First>::T; ";
-    // What rustc says of each.
+        "struct S; type A=S; struct R<'a>(&'a u8); struct V<X:?Sized>(*const X); trait Tr<X:?Sized>{} trait It{type Item;} " ++
+        "trait First{type T;} impl<T,X> First for (T,X){type T=T;} type Fst<T,X>=<(T,X) as First>::T; " ++
+        "struct W<T,X>(T,X); impl<T,X> Lr for W<T,X>{} impl<T,X> De for W<T,X>{type Target=T;} " ++
+        "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} " ++
+        "#[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} ";
+    const macros = "macro_rules! m{($t:ty)=>{$t}} ";
+    // Every row was run through the pinned rustc. The body fits a result that has the lifetime of `x`.
     inline for (.{
-        "impl S{fn f(self:Fst<Self,impl Tr<u8>>){}}",
-        "impl S{fn f(self:Fst<Self,impl Copy>)->u8{0}}",
-        "impl S{fn f(self:Fst<Self,&'static impl Copy>,x:&u8)->u8{0}}",
-        "impl S{fn f<'a>(self:Fst<Self,impl Copy>,x:&'a u8)->&'a u8{x}}",
-        "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->fn(&u8)->&u8{loop{}}}",
-        // A bound without arguments holds no reference to `Self`.
-        "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->&u8{x}}",
-        "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->R<'_>{R(x)}}",
-        "impl S{fn f(self:Fst<Self,impl Copy>,x:&u8)->R{R(x)}}",
-    }) |case| try expectItems(.rust2021, defs ++ case, null);
-    // rustc has both codes for each: one is of the receiver, the other of the lifetime that the result leaves out.
-    try expectItems(.rust2021, defs ++ "impl S{fn f(self:&impl Copy)->&u8{loop{}}}", "E0106");
-    try expectItems(.rust2021, defs ++ "impl S{fn f(self:&impl Tr<u8>)->&u8{loop{}}}", "E0801");
-    // rustc says E0562: it does not allow `impl Trait` in a function pointer.
-    inline for (.{ "V<fn(impl Tr<u8>)>", "fn(impl Copy)" }) |receiver|
-        try expectItems(.rust2021, defs ++ "impl S{fn f(self:" ++ receiver ++ "){}}", "E0307");
-    const unread = "a result that leaves its lifetime out, with `impl Trait<..>` in the type of the receiver";
-    // rustc says E0621 for the first and accepts the second. Blaze does not read the arguments here, so it cannot tell.
+        .{ "f(self:Fst<Self,impl Copy>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl Tr<u8>>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl O()>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl O(u32)->u32>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl It<Item=u8>>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl Copy+for<'x> Tr<&'x u8>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a u8>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a A>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,&'a impl Tr<u8>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a Self>>,x:&'a u8)", true },
+        .{ "f<'a>(self:Fst<Self,(impl Tr<&'a Self>,impl It<Item=&'a S>)>,x:&'a u8,y:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a Self>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a S>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,&'a impl Tr<Self>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl It<Item=&'a Self>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl It<Item=impl Tr<&'a Self>>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,&'a impl It<Item=impl Tr<Self>>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,(impl Tr<u8>,impl Tr<&'a Self>)>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,m!(impl Tr<&'a Self>)>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl Tr<m!(&'a Self)>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl Tr<V<dyn Tr<&'a Self>>>>,x:&u8)", false },
+    }) |row| {
+        errdefer debug.print("{s}\n", .{row[0]});
+        try t.expectEqual(
+            row[1],
+            try source.acceptsIn(.rust2021, macros ++ "impl S{fn " ++ row[0] ++ "->&u8{x}}" ++ defs),
+        );
+    }
     inline for (.{
-        "impl S{fn f<'a>(self:Fst<Self,&'a impl Tr<Self>>,x:&u8)->&u8{x}}",
-        "impl S{fn f(self:Fst<Self,impl Tr<u8>>,x:&u8)->&u8{x}}",
-    }) |case| try expectItems(.rust2021, defs ++ case, unread);
-    // What a signature implies cannot be asked for while it is made. It could allow a receiver that nothing else does.
-    const implied = "#![feature(blaze_implied_bounds)] " ++ defs ++
-        "struct W<T,X>(T,*const X); impl<T,X> Lr for W<T,X>{} impl<T,X> De for W<T,X>{type Target=T;} trait Q{} " ++
-        "struct B<T:Q,X>(T,*const X); impl<T:Q,X> Lr for B<T,X>{} impl<T:Q,X> De for B<T,X>{type Target=T;} ";
-    inline for (.{
-        .{ "impl S{fn f(self:&impl Copy,x:&u8)->&u8{x}}", "E0801" },
-        .{ "impl S{fn f(self:&impl Tr<u8>,x:&u8)->&u8{x}}", "E0801" },
-        .{ "trait T:Sized{fn f(self:B<Self,impl Copy>,x:&u8)->&u8;}", null },
-        .{ "trait T:Sized{fn f(self:B<Self,impl Tr<u8>>,x:&u8)->&u8;}", unread },
-        .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Copy>,x:&u8)->&u8{x}}", "E0308" },
-        .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Tr<u8>>,x:&u8)->&u8{x}}", unread },
-    }) |row| try expectItems(.rust2021, implied ++ row[0], row[1]);
+        .{ "fn f<'a>(self:Fst<Self,impl Tr<&'a Self>>)->&u8{loop{}}", null },
+        .{ "fn f<'a,'b>(self:Fst<Self,(impl Tr<&'a Self>,impl Tr<&'b Self>)>,x:&u8)->&u8{x}", "E0106" },
+        .{ "fn f<'a,'b>(self:Fst<Self,impl It<Item=(&'a Self,&'b Self)>>,x:&u8)->&u8{x}", "E0106" },
+        // rustc also says E0801 for each of these.
+        .{ "fn f(self:&impl Copy)->&u8{loop{}}", "E0106" },
+        .{ "fn f(self:&impl Tr<u8>)->&u8{loop{}}", "E0106" },
+        // Each lifetime that the bounds of an `async fn` leave out is another one.
+        .{ "async fn f(self:Fst<Self,(impl Tr<&u8>,impl Tr<&Self>)>)->&u8{loop{}}", null },
+        .{ "async fn f(self:Fst<Self,(impl Tr<&Self>,impl Tr<&Self>)>)->&u8{loop{}}", "E0106" },
+        .{ "async fn f(self:Fst<Self,impl It<Item=(impl Tr<&Self>,&Self)>>)->&u8{loop{}}", "E0106" },
+        // rustc says E0658: only an `async fn` may leave a lifetime out there.
+        .{ "fn f(self:Fst<Self,impl Tr<&Self>>,x:&u8)->&u8{x}", "E0106" },
+        // rustc crashes.
+        .{ "fn f(self:Fst<Self,impl for<'x> Tr<&'x Self>>,x:&u8)->&u8{x}", "E0106" },
+        .{ "fn f(self:Fst<Self,impl O(&Self)>,x:&u8)->&u8{x}", "E0106" },
+        // rustc says E0562: it does not allow `impl Trait` in a function pointer.
+        .{ "fn f(self:V<fn(impl Tr<u8>)>){}", "E0307" },
+        .{ "fn f(self:fn(impl Copy)){}", "E0307" },
+    }) |row| try expectItems(.rust2021, defs ++ "impl S{" ++ row[0] ++ "}", row[1]);
+    // A signature is made before what it implies is known.
+    const bounded =
+        "trait Q{} struct B<T:Q,X>(T,X); impl<T:Q,X> Lr for B<T,X>{} impl<T:Q,X> De for B<T,X>{type Target=T;} ";
+    inline for (.{ "", "#![feature(blaze_implied_bounds)] ", "#![feature(blaze_anon_params)] " }, 0..) |feature, i| {
+        inline for (.{
+            .{ "impl S{fn f(self:&impl Tr<u8>,x:&u8)->&u8{x}}", "E0801" },
+            .{ "impl S{fn f<'a>(self:W<Self,impl Tr<&'a Self>>,x:&u8)->&u8{loop{}}}", null },
+            .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Copy>,x:&u8)->&u8{x}}", "E0308" },
+            .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Tr<u8>>,x:&u8)->&u8{x}}", "E0308" },
+            .{ "trait T:Sized{fn f(self:B<Self,impl Tr<u8>>,x:&u8)->&u8;}", if (i == 0) "E0307" else null },
+        }) |row| try expectItems(.rust2021, feature ++ defs ++ bounded ++ row[0], row[1]);
+    }
 }
 
 test "rust.items an async function and an impl may leave a lifetime out of a path in places" {

@@ -165,25 +165,6 @@ pub fn standsFor(q: anytype, a: std.mem.Allocator, ts: ty.Types, d: Def, t: Term
     return out;
 }
 
-/// The code of the rule that a receiver of the type `from` breaks in the method `d`, whose signature is being made.
-pub fn receiver(q: anytype, d: Def, from: Term) anyerror!?[]const u8 {
-    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
-    defer arena.deinit();
-    var c: Checker(@TypeOf(q), void) = .{
-        .q = q,
-        .a = arena.allocator(),
-        .owner = d,
-        .at = d,
-        .body = {},
-        .signature_pending = true,
-    };
-    var local: ty.Types.Local = undefined;
-    try local.init(c.a);
-    c.ts = .{ .global = q.types.global, .local = &local };
-    try c.enter(d);
-    return @import("receiver.zig").refused(q, c.a, c.ts, c.env, try c.clauses(d), d, from);
-}
-
 /// `Body` is void for an item, or the check of a body, whose table knows its closures.
 fn Checker(comptime Q: type, comptime Body: type) type {
     return struct {
@@ -208,8 +189,6 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         within: Def = .none,
         /// Whether the clauses of an impl are read, which decide whether it gives its items at all.
         giving: bool = false,
-        /// Whether the signature of the owner is still being made: what it implies cannot be read yet.
-        signature_pending: bool = false,
         /// Whether a proof holds only for some lifetimes.
         owes: bool = false,
         /// Whether a `[const]` bound asks for a const impl: only a const impl owes those.
@@ -316,17 +295,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (err != error.Reported) return err;
         }
 
-        fn clauses(c: *Self, d: Def) ![]const ty.Pred {
-            if (c.signature_pending and d == c.owner) return @import("bounds.zig").declared(c.q, d);
-            return c.q.predicates(d);
-        }
-
         /// What `d` may assume: its clauses, its parents' and, in a trait, `Self: Trait`.
         fn enter(c: *Self, d: Def) !void {
             var list: std.ArrayList(ty.Arg) = .empty;
             var from = d;
             for (0..64) |_| {
-                for (try c.clauses(from)) |p| {
+                for (try c.q.predicates(from)) |p| {
                     if (!outlives.is(c.ts, p)) try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, p)));
                 }
                 if (c.q.kind(from) == .trait) try list.append(c.a, .of(.ty, try c.ts.make(.{ .is_trait = .{
@@ -392,17 +366,10 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const tys = c.ts.items(sig.tys);
             for (tys) |t| try c.type_(t.term());
             if (s.has_self) {
-                const from = c.q.types.items(c.q.types.field(s.sig, .sig, .tys))[0].term();
-                const own_clauses = try c.clauses(c.owner);
-                if (try @import("receiver.zig").refused(
-                    c.q,
-                    c.a,
-                    c.ts,
-                    c.env,
-                    own_clauses,
-                    c.owner,
-                    from,
-                )) |code| {
+                if (try @import("receiver.zig").refused(c.q, c.a, c.ts, c.env, c.owner, .{
+                    .crate = c.owner.crate,
+                    .index = 0,
+                })) |code| {
                     c.refused = true;
                     const err = c.q.report(c.at, .wrong, code);
                     if (err != error.Reported) return err;

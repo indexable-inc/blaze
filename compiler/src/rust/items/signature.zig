@@ -12,7 +12,6 @@ const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
 const error_set = @import("error_set.zig");
 const generics = @import("generics.zig");
-const propagate = @import("coherence.zig").propagate;
 const Def = ids.Def;
 const Error = query.Error;
 const mem = std.mem;
@@ -246,18 +245,7 @@ fn inputs(
         else
             written.lent,
         .others = said,
-        .unread = written.unread,
     };
-}
-
-/// Why a method has no signature if its result leaves a lifetime out and the type of its receiver has an `impl Trait`
-/// with arguments, which are not read here. Most such receivers are refused whatever these say.
-fn unread(q: anytype, d: Def, receiver: ty.Ty) Error {
-    if (!q.db.indexed) return q.gap(d, "a receiver with `impl Trait` in its type requires the impl index");
-    const broken = @import("wf.zig").receiver(q, d, receiver) catch |err| return propagate(q, d, err);
-    // What the signature implies is not known yet and could allow any receiver but a parameter.
-    if (broken) |code| if (mem.eql(u8, code, "E0801") or !try q.impliedBounds(d)) return q.fail(d, code);
-    return q.gap(d, "a result that leaves its lifetime out, with `impl Trait<..>` in the type of the receiver");
 }
 
 fn function(
@@ -281,7 +269,6 @@ fn function(
     const carried = if (from != null and from.?.len != 0) try q.a.alloc(?ty.Region, count) else null;
     defer if (carried) |slots| q.a.free(slots);
     const offered = try inputs(q, d, c, params[0..count], args[0..count], has_self, abi == .empty, carried);
-    if (offered.unread and generics.leavesOut(q, d, ret)) return unread(q, d, args[0].term());
     const named_view = if (q.source(d).tree.lengthPath(ret)) |path|
         if (q.path(d, path)) |r| r.res == .local else false
     else

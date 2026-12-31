@@ -13,22 +13,15 @@ const bad_receiver = "E0307";
 /// Which types a program can step through, by the features of its crate.
 const Steps = enum { listed, any, raw };
 
-/// The code of the rule that the receiver of `d` breaks, whose type is `from`, under the clauses `env`. `own_clauses`
-/// are those of `d` itself. Does not ask for the signature of `d`, which can ask for this.
-pub fn refused(
-    q: anytype,
-    a: std.mem.Allocator,
-    ts: ty.Types,
-    env: Term,
-    own_clauses: []const ty.Pred,
-    d: Def,
-    from: Term,
-) anyerror!?[]const u8 {
+/// The code of the rule that the receiver of `d` breaks, under the clauses `env`. `root` is the root of its crate.
+pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, d: Def, root: Def) anyerror!?[]const u8 {
+    const s = try q.signature(d);
     const owner = q.parent(d).?;
     const own = if (q.kind(owner) == .impl)
         (try q.impl(owner)).self
     else
         q.types.items(try q.identity(owner))[0].term();
+    const from = q.types.items(q.types.field(s.sig, .sig, .tys))[0].term();
     if (from == own or q.types.tag(from) == .ref and q.types.field(from, .ref, .ty) == own) return null;
     var w: Walk(@TypeOf(q)) = .{
         .q = q,
@@ -40,17 +33,17 @@ pub fn refused(
     };
     const to = try w.bare(own);
     const start = try w.bare(from);
-    const steps: Steps = if (try q.enables(d, "arbitrary_self_types_pointers"))
+    const steps: Steps = if (try q.enables(root, "arbitrary_self_types_pointers"))
         .raw
-    else if (try q.enables(d, "arbitrary_self_types"))
+    else if (try q.enables(root, "arbitrary_self_types"))
         .any
     else
         .listed;
     const code = try w.reaches(start, to, steps) orelse {
         if (!try w.differs(from, own, to)) return null;
         // Two lifetimes that outlive each other are one.
-        for ([_][]const ty.Pred{ try q.predicates(owner), own_clauses }) |clauses| {
-            for (clauses) |p| if (ts.tag(p) == .outlives_region) return error.GapReceiverLifetimes;
+        for ([_]Def{ owner, d }) |x| {
+            for (try q.predicates(x)) |p| if (ts.tag(p) == .outlives_region) return error.GapReceiverLifetimes;
         }
         return "E0308";
     };
