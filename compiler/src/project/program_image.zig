@@ -1221,6 +1221,7 @@ test "rust.reuse a number that its type cannot hold hears the attributes that ar
         .{ "pub struct S<const N:u8>; ", "pub type T=S<256>;" },
         .{ "pub struct S<const N:u8>; ", "pub fn f(_:S<256>) {}" },
         .{ "pub struct S<const N:u8>; pub fn f() {", "let _x=S::<256>;}" },
+        .{ "pub fn f() {", "{ fn inner() -> u8 { 256 } inner(); } }" },
         .{ "", "pub struct S<const N:u8=256>;" },
     }) |x| {
         errdefer debug.print("{s}{s}\n", .{ x[0], x[1] });

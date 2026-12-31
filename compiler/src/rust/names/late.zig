@@ -826,14 +826,14 @@ pub const Walk = struct {
     /// Hears what the attributes of the present node say of lints. False if they leave it out.
     fn listen(w: *Walk, node: tree.Node) !bool {
         switch (node) {
-            inline .param_self, .pat_field => |x| w.heard.hearItems(
+            inline .param_self, .pat_field => |x| w.heard.hearItems(lints.rulings(
                 w.c,
                 try w.attributesOf(x.attrs) orelse return false,
-            ),
+            )),
             .param_type, .param_const => if (w.c.owners.get(w.at)) |parameter| {
-                const attrs = w.c.attrs(parameter);
-                w.heard.hearItems(w.c, attrs);
-                if (lints.hears(.overflowing_literals, w.c.column(parameter, .kind))) w.heard.hearNumbers(w.c, attrs);
+                const here = w.c.lintRulings(parameter);
+                w.heard.hearItems(here);
+                if (lints.hears(.overflowing_literals, w.c.column(parameter, .kind))) w.heard.hearNumbers(here);
             },
             .block => |x| {
                 // The function or loop around it has heard this one.
@@ -1205,13 +1205,13 @@ pub const Walk = struct {
             .bound_outlives => |p| try walker.lifetime(p.lifetime),
             .lifetime => try walker.lifetime(t.token(node_index)),
             .param => |p| {
-                const attrs = try walker.attributesOf(p.attrs) orelse return;
-                walker.heard.hearItems(walker.c, attrs);
+                const here = lints.rulings(walker.c, try walker.attributesOf(p.attrs) orelse return);
+                walker.heard.hearItems(here);
                 try walker.visit(p.ty);
                 try walker.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (walker.pattern == null) return;
-                walker.heard.hearNumbers(walker.c, attrs);
+                walker.heard.hearNumbers(here);
                 try walker.visit(p.pat);
             },
             .param_self => |p| {

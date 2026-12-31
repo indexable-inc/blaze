@@ -117,6 +117,7 @@ pub const Attrs = struct {
     no_given: []const ids.Symbol = &.{},
     transparency: ?Transparency = null,
     places: []const Place = &.{},
+    lints: @import("lints.zig").Rulings = .initFill(null),
     /// Empty until the crate is complete.
     asked: AskedSet = .empty,
     path: ?Str = null,

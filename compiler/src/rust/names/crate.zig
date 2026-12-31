@@ -472,6 +472,12 @@ pub const Crate = struct {
         return c.home(d).metadata.items[d.index].asked;
     }
 
+    pub const LintRulings = @import("lints.zig").Rulings;
+
+    pub fn lintRulings(c: *const Crate, d: Def) LintRulings {
+        return c.home(d).metadata.items[d.index].lints;
+    }
+
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
@@ -1254,6 +1260,7 @@ pub const Crate = struct {
         try c.metadata.append(c.work, if (std.meta.eql(m, plain)) @constCast(&plain) else own: {
             const own = try c.work.create(attrs_mod.Attrs);
             own.* = m;
+            if (m.places.len != 0) own.lints = @import("lints.zig").rulings(c, m.places);
             // The crate is complete already.
             if (c.splice != null) own.asked = attrs_mod.asked(c.buffers.items, m.places);
             break :own own;
