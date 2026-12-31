@@ -150,6 +150,30 @@ pub const Shelf = struct {
         return .{ .path = shared_path, .key = shared_key, .limit = sp.end };
     }
 
+    /// Returns this target's portable leaf identity key when `root` depends only on the shared library prefix
+    /// `0 .. sp.end` and itself, so its `instances-1` slot stays stable when unrelated sibling targets change.
+    fn isolatedTarget(s: *const Shelf, root: *const names.Crate, sp: verdicts.Own.Shared) ?verdicts.Key {
+        const cid = @backingInt(root.options.id);
+        if (cid < sp.end or cid - sp.end >= s.own.shared_targets.len) return null;
+        const target_key = s.own.shared_targets[cid - sp.end];
+        if (mem.allEqual(u8, &target_key, 0)) return null;
+        for (root.options.deps) |dep| {
+            const dep_id = @backingInt(dep.crate.options.id);
+            if (dep_id >= sp.end and dep_id != cid) return null;
+        }
+        for (root.options.libraries) |lib| {
+            const lib_id = @backingInt(lib.options.id);
+            if (lib_id >= sp.end and lib_id != cid) return null;
+        }
+        for (root.foreign.items) |other| {
+            if (other) |x| {
+                const other_id = @backingInt(x.options.id);
+                if (other_id >= sp.end and other_id != cid) return null;
+            }
+        }
+        return target_key;
+    }
+
     /// Null where nobody says what the package is made from.
     /// `scratch` is the per-program arena; anything that survives `close` lives in `s.a`.
     pub fn open(
@@ -165,11 +189,23 @@ pub const Shelf = struct {
         const from = s.own.place orelse return null;
         // Who is the last reader of a body frees it, so its instances are made one by one.
         if (db.passing) |p| if (p.until == .readers) return null;
+        const isolated: ?struct { sp: verdicts.Own.Shared, target: verdicts.Key } = if (from.shared) |sp|
+            if (s.isolatedTarget(root, sp)) |target_key| .{ .sp = sp, .target = target_key } else null
+        else
+            null;
         var h = Blake3.init(.{});
-        h.update("instances 1");
-        h.update(&from.name);
+        if (isolated) |iso| {
+            h.update("isolated instances 1");
+            h.update(&iso.sp.name);
+            h.update(&iso.target);
+        } else {
+            h.update("instances 1");
+            h.update(&from.name);
+        }
         h.update(mem.asBytes(&@as(u64, root.options.name.len)));
         h.update(root.options.name);
+        // `facts.zig` hashes `d.crate - f.crates` into root definition names, so per-target files stay valid whenever
+        // this target keeps its crate ID (e.g. adding/removing later siblings) and fall back to `lib-*` if shifted.
         h.update(mem.asBytes(&@as(u32, @backingInt(root.options.id))));
         h.update(if (product.target) |t| @tagName(t) else "");
         const root_overflow = root.options.edition.isBlaze() or root.options.overflow;
@@ -185,9 +221,13 @@ pub const Shelf = struct {
         h = .init(.{});
         h.update(&name);
         h.update(&sources.instances);
-        h.update(&from.key);
+        h.update(if (isolated) |iso| &iso.sp.key else &from.key);
         var key: verdicts.Key = undefined;
         h.final(&key);
+        const scope: reuse.Scope = if (isolated) |iso|
+            .{ .limit = iso.sp.end, .extra = @backingInt(root.options.id) }
+        else
+            .{ .limit = db.crates.unkept.len };
         const path = try fmt.allocPrint(scratch, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, name[0] });
         comptime std.debug.assert(slots == 1 << 8);
         if (s.past == null) {
@@ -220,15 +260,23 @@ pub const Shelf = struct {
             try s.sharedTarget(scratch, db, root, product, sp, panic_mode, root_overflow)
         else
             null;
-        const kept = try s.openKept(scratch, backing, db, key, path, shared_info, team);
-        if (s.share) s.shared.join(kept, .{
+        const share_options: @import("../rust/mono/record.zig").Options = .{
             .target = product.target,
             .panic = panic_mode,
             .code = true,
             .obligations = db.obligations,
             .overflow = root_overflow,
             .ub_checks = root.options.ub_checks,
-        });
+        };
+        // Only decode LoadedSeed rows directly into `s.a` when `s.shared` will retain them (matching options), so
+        // alternating options on one shelf never accumulate duplicate decoded copies in `s.a`.
+        const shelf_decode: ?A = if (s.share and
+            (s.shared.options == null or std.meta.eql(s.shared.options.?, share_options)))
+            s.a
+        else
+            null;
+        const kept = try s.openKept(scratch, backing, db, key, scope, path, shared_info, shelf_decode, team);
+        if (s.share) s.shared.join(kept, share_options);
         return .{ .shelf = s, .path = path, .shared = shared_info, .kept = kept, .private_crate = private_crate };
     }
 
@@ -251,8 +299,10 @@ pub const Shelf = struct {
         backing: A,
         db: *session.Database,
         key: verdicts.Key,
+        scope: reuse.Scope,
         path: []const u8,
         shared_info: ?Shared,
+        shelf_decode: ?A,
         team: Team,
     ) !*Kept {
         const facts = s.past.?.facts.?;
@@ -260,7 +310,7 @@ pub const Shelf = struct {
         var own_mapping = try mapFile(s.io, path);
         errdefer if (own_mapping) |m| os_fast.releaseMapping(m);
         if (own_mapping) |m| {
-            if (try Kept.tryOpen(scratch, backing, db, &s.past.?, facts, lookup, key, m, team)) |kept| {
+            if (try Kept.tryOpen(scratch, backing, db, &s.past.?, facts, lookup, key, scope, m, team)) |kept| {
                 kept.mapped = m;
                 own_mapping = null;
                 return kept;
@@ -269,13 +319,24 @@ pub const Shelf = struct {
             own_mapping = null;
         }
         const sh = shared_info orelse
-            return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, team);
+            return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, scope, team);
         if (!s.share) {
             var seed_mapping = try mapFile(s.io, sh.path);
             errdefer if (seed_mapping) |m| os_fast.releaseMapping(m);
             if (seed_mapping) |m| {
                 const seed: Kept.Seed = .{ .key = sh.key, .bytes = m, .limit = sh.limit };
-                if (try Kept.tryOpenSeed(scratch, backing, db, &s.past.?, facts, lookup, key, seed, team)) |kept| {
+                if (try Kept.tryOpenSeed(
+                    scratch,
+                    backing,
+                    db,
+                    &s.past.?,
+                    facts,
+                    lookup,
+                    key,
+                    scope,
+                    seed,
+                    team,
+                )) |kept| {
                     kept.mapped = m;
                     seed_mapping = null;
                     return kept;
@@ -283,7 +344,7 @@ pub const Shelf = struct {
                 os_fast.releaseMapping(m);
                 seed_mapping = null;
             }
-            return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, team);
+            return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, scope, team);
         }
         const state = try s.seedState(sh);
         if (!state.read_disk) {
@@ -311,9 +372,9 @@ pub const Shelf = struct {
             }
         }
         if (state.loaded) |*loaded| {
-            return Kept.openWithLoadedSeed(scratch, backing, db, &s.past.?, key, loaded, team);
+            return Kept.openWithLoadedSeed(scratch, backing, db, &s.past.?, key, scope, loaded, shelf_decode, team);
         }
-        return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, team);
+        return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, scope, team);
     }
 
     fn saveSharedCache(s: *Shelf, p: Place, scratch: A, sh: Shared) !bool {
@@ -933,4 +994,278 @@ test "project.instances multi-bin shelf shares donor graphs across targets and u
     const fresh_b = try Multi.run(a, t.io, lease.pool, fresh_home, &.{"bin_b"}, false);
     try t.expectEqualSlices(u8, fresh_a[0].code, multi[0].code);
     try t.expectEqualSlices(u8, fresh_b[0].code, multi[1].code);
+}
+
+test "project.instances isolated targets hit own instances-1 across --bin list changes with sound invalidation" {
+    const t = std.testing;
+    const check = @import("../rust/check.zig");
+    const work = @import("../fast/work_pool.zig");
+    const Unit = @import("../rust/package/mod.zig").Unit;
+
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fresh_tmp = t.tmpDir(.{});
+    defer fresh_tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const base_src = @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
+    ;
+    const lib_src =
+        \\pub trait Score { fn score(&self) -> i32; }
+        \\pub struct Boxed { pub v: i32 }
+        \\impl Score for Boxed { fn score(&self) -> i32 { self.v + 5 } }
+        \\pub fn lib_add(x: i32) -> i32 { x + 1 }
+        \\pub fn lib_score<T: Score>(v: T) -> i32 { v.score() }
+    ;
+    const bin_a_v1 =
+        \\#![no_main]
+        \\fn own_a(x: i32) -> i32 { x + 10 }
+        \\pub fn start(x: i32) -> i32 { demo::lib_add(x) + own_a(x) }
+    ;
+    const bin_a_with_impl =
+        \\#![no_main]
+        \\struct LocalA(i32);
+        \\impl demo::Score for LocalA { fn score(&self) -> i32 { self.0 + 77 } }
+        \\fn own_a(x: i32) -> i32 { demo::lib_score(LocalA(x)) }
+        \\pub fn start(x: i32) -> i32 { demo::lib_add(x) + own_a(x) }
+    ;
+    const bin_b_v1 =
+        \\#![no_main]
+        \\fn own_b1(x: i32) -> i32 { x + 20 }
+        \\fn own_b2(x: i32) -> i32 { x + 30 }
+        \\pub fn start(x: i32) -> i32 { demo::lib_add(x) + demo::lib_score(demo::Boxed { v: x }) + own_b1(x) + own_b2(x) }
+    ;
+    const bin_b_v2 =
+        \\#![no_main]
+        \\fn own_b1(x: i32) -> i32 { x + 200 }
+        \\fn own_b2(x: i32) -> i32 { x + 30 }
+        \\pub fn start(x: i32) -> i32 { demo::lib_add(x) + demo::lib_score(demo::Boxed { v: x }) + own_b1(x) + own_b2(x) }
+    ;
+    const bin_c_v1 =
+        \\#![no_main]
+        \\fn own_c(x: i32) -> i32 { x + 40 }
+        \\pub fn start(x: i32) -> i32 { demo::lib_add(x) + own_c(x) }
+    ;
+    const bin_c_v2 =
+        \\#![no_main]
+        \\fn own_c(x: i32) -> i32 { x + 400 }
+        \\pub fn start(x: i32) -> i32 { demo::lib_add(x) + own_c(x) }
+    ;
+
+    const State = struct {
+        threadlocal var a_src: []const u8 = "";
+        threadlocal var b_src: []const u8 = "";
+        threadlocal var c_src: []const u8 = "";
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "base")) return base_src;
+            if (mem.endsWith(u8, file, "src/lib.rs")) return lib_src;
+            if (mem.endsWith(u8, file, "src/bin/bin_a.rs")) return a_src;
+            if (mem.endsWith(u8, file, "src/bin/bin_b.rs")) return b_src;
+            return c_src;
+        }
+    };
+
+    const TargetOut = struct {
+        code: []const u8,
+        from_seed: bool,
+        made_own: usize,
+        made_lib: usize,
+        held_own: usize,
+    };
+
+    const Runner = struct {
+        fn run(
+            out_a: A,
+            io: Io,
+            pool: *work.WorkPool,
+            home: []const u8,
+            bins: []const []const u8,
+        ) ![]TargetOut {
+            var m_arena = heap.ArenaAllocator.init(t.allocator);
+            defer m_arena.deinit();
+            const m = m_arena.allocator();
+
+            var base_s = try session.Session.init(m, &.{});
+            const base_c = try base_s.add(.{
+                .symbols = base_s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "base",
+                .file = "base",
+                .read = State.read,
+                .edition = .rust2024,
+            });
+            var base_db = try base_s.queries(@intCast(pool.threadCount()));
+            var base_q = base_db.worker(m, 0);
+            try base_q.buildIndex();
+
+            const lib_unit: Unit = .{
+                .package = .{ .dir = "/ws", .workspace = "/ws", .name = "demo", .version = "1.0.0" },
+                .primary = true,
+                .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
+                .crate_name = "demo",
+                .root = "/ws/src/lib.rs",
+                .edition = .rust2024,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = false,
+                .harness = false,
+            };
+            const units = try m.alloc(Unit, 1 + bins.len);
+            units[0] = lib_unit;
+            const entry_ids = try m.alloc(usize, bins.len);
+            for (bins, 0..) |bin_name, idx| {
+                const bin_path = try fmt.allocPrint(m, "src/bin/{s}.rs", .{bin_name});
+                var u = lib_unit;
+                u.target = .{ .kind = .bin, .name = bin_name, .path = bin_path };
+                u.crate_name = bin_name;
+                u.root = try fmt.allocPrint(m, "/ws/{s}", .{bin_path});
+                u.dependencies = &.{.{ .unit = 0, .extern_name = "demo" }};
+                units[1 + idx] = u;
+                entry_ids[idx] = 1 + idx;
+            }
+            var plan = try session.Plan.init(m, units, entry_ids);
+            plan.printed = .{ .dir = "/ws", .as = "" };
+            var front = try session.Session.init(m, &.{base_c});
+            front.base = &base_db;
+            var roots: ArrayList(check.Root) = .empty;
+            while (try plan.next(&front, State.read)) |c| try roots.append(m, .{ .crate = c });
+            var db = try front.queries(@intCast(pool.threadCount()));
+            const at: verdicts.At = .{ .home = home, .base = @splat(19) };
+            var own: verdicts.Own = .{};
+            const report = try verdicts.judge(
+                m,
+                t.allocator,
+                io,
+                &db,
+                roots.items,
+                &plan,
+                at,
+                &own,
+                .{ .pool = pool },
+                .graph,
+                null,
+                null,
+            );
+            try t.expectEqual(0, report.status());
+
+            var shelf_arena = heap.ArenaAllocator.init(t.allocator);
+            defer shelf_arena.deinit();
+            var shelf: Shelf = .{
+                .a = shelf_arena.allocator(),
+                .io = io,
+                .home = home,
+                .own = &own,
+                .share = bins.len > 1,
+            };
+            const out = try out_a.alloc(TargetOut, bins.len);
+            for (bins, 0..) |_, idx| {
+                var target_arena = heap.ArenaAllocator.init(t.allocator);
+                defer target_arena.deinit();
+                const target_a = target_arena.allocator();
+                const root = plan.built[1 + idx].?;
+                const root_cid = @backingInt(root.options.id);
+                var product: mono.Product = .{
+                    .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                };
+                const place = (try shelf.open(
+                    target_a,
+                    t.allocator,
+                    &db,
+                    root,
+                    &product,
+                    .{ .pool = pool },
+                    root_cid,
+                )).?;
+                product.kept = try place.kept.keeper();
+                try mono.fromDatabase(target_a, &db, root, pool, &product, null);
+                const from_seed = place.kept.reuse.from_seed;
+                var made_own: usize = 0;
+                var made_lib: usize = 0;
+                var held_own: usize = 0;
+                for (place.kept.used.items) |x| {
+                    const cid = db.types.get(x.key).fn_def.def.crate;
+                    if (cid == root_cid) {
+                        if (x.from == .held) held_own += 1 else made_own += 1;
+                    } else if (cid == 1 and x.from == .made) {
+                        made_lib += 1;
+                    }
+                }
+                try Shelf.close(place, target_a, true);
+                const code = (try @import("../codegen/x86_64.zig").compileModule(
+                    target_a,
+                    &product.module,
+                    .native,
+                )).bytes.items;
+                out[idx] = .{
+                    .code = try out_a.dupe(u8, code),
+                    .from_seed = from_seed,
+                    .made_own = made_own,
+                    .made_lib = made_lib,
+                    .held_own = held_own,
+                };
+            }
+            return out;
+        }
+    };
+
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const fresh_home = try fresh_tmp.dir.realPathFileAlloc(t.io, ".", a);
+    State.a_src = bin_a_v1;
+    State.b_src = bin_b_v1;
+    State.c_src = bin_c_v1;
+
+    // 1. Cold build of `--bin bin_a --bin bin_b` populates each target's isolated instances-1 and lib-*.
+    const run1 = try Runner.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b" });
+    try t.expect(run1[0].made_own >= 2);
+    try t.expect(run1[1].made_own >= 3);
+
+    // 2. Adding `--bin bin_c` must HIT bin_a and bin_b's own instances-1 files (0 bin-specific re-mono!).
+    const run2 = try Runner.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b", "bin_c" });
+    try t.expect(!run2[0].from_seed);
+    try t.expectEqual(@as(usize, 0), run2[0].made_own);
+    try t.expectEqual(@as(usize, 0), run2[0].made_lib);
+    try t.expect(!run2[1].from_seed);
+    try t.expectEqual(@as(usize, 0), run2[1].made_own);
+    try t.expectEqual(@as(usize, 0), run2[1].made_lib);
+    try t.expect(run2[1].held_own >= 3);
+    try t.expect(run2[2].from_seed);
+    try t.expectEqual(@as(usize, 0), run2[2].made_lib);
+
+    // 3. Editing ONLY bin_c keeps bin_a and bin_b at 0 re-made instances.
+    State.c_src = bin_c_v2;
+    const run3 = try Runner.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b", "bin_c" });
+    try t.expect(!run3[0].from_seed and run3[0].made_own == 0);
+    try t.expect(!run3[1].from_seed and run3[1].made_own == 0);
+    try t.expect(!run3[2].from_seed and run3[2].made_own == 1);
+
+    // 4. Soundness: editing a sibling crate (adding a trait impl in bin_a) + editing one function in bin_b
+    //    matches a fresh build bit-for-bit while reusing bin_b's untouched functions.
+    State.a_src = bin_a_with_impl;
+    State.b_src = bin_b_v2;
+    const run4 = try Runner.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b" });
+    const fresh4 = try Runner.run(a, t.io, lease.pool, fresh_home, &.{ "bin_a", "bin_b" });
+    try t.expect(!run4[1].from_seed);
+    try t.expectEqual(@as(usize, 1), run4[1].made_own);
+    try t.expect(run4[1].held_own >= 2);
+    try t.expectEqualSlices(u8, fresh4[0].code, run4[0].code);
+    try t.expectEqualSlices(u8, fresh4[1].code, run4[1].code);
+
+    // 5. Shifting crate ID (building bin_b alone at crate 2 after bin_b at crate 3) cleanly falls back to `lib-*`
+    //    with 0 library re-mono and matches a fresh build bit-for-bit.
+    const run5 = try Runner.run(a, t.io, lease.pool, home, &.{"bin_b"});
+    const fresh5 = try Runner.run(a, t.io, lease.pool, fresh_home, &.{"bin_b"});
+    try t.expect(run5[0].from_seed);
+    try t.expectEqual(@as(usize, 0), run5[0].made_lib);
+    try t.expectEqualSlices(u8, fresh5[0].code, run5[0].code);
 }

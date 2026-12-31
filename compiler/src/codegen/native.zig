@@ -458,11 +458,13 @@ fn optimizeCached(
     defer_build_local: bool,
 ) !ssa.Module {
     if (goal == .build) {
-        var pruned = input.*;
-        pruned.functions = try input.functions.clone(a);
-        // Prune unreachable functions before inlining so dead code is never rewritten.
-        try opt.reach(a, &pruned, .functions);
-        var view = try opt.inlineSingle(a, &pruned);
+        var view = if (input.entries != null) blk: {
+            var pruned = input.*;
+            pruned.functions = try input.functions.clone(a);
+            // Prune unreachable functions before inlining so dead code is never rewritten.
+            try opt.reach(a, &pruned, .functions);
+            break :blk try opt.inlineSingle(a, &pruned);
+        } else try opt.inlineSingle(a, input);
         try ssa.Devirt.clearTagsCow(a, &view, input);
         view.devirt = .{};
         try opt.reach(a, &view, .all);
