@@ -2074,6 +2074,24 @@ test "rust.flow the value of a const block has the lifetimes that its use needs"
 }
 
 // Every row was run through rustc.
+test "rust.flow a const block infers elided lifetimes in call type arguments" {
+    const n = " const fn identity<T>(x:T)->T{x}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){const{identity::<&str>(\"x\")};}" ++ n, 0 },
+        .{ "fn f(){let _: &'static str=const{identity::<&'_ str>(\"x\")};}" ++ n, 0 },
+        .{ "fn f(){const{identity::<&'static str>(\"x\")};}" ++ n, 0 },
+        .{
+            "fn f(){let _:(&'static str,&'static str)=const{identity::<(&str,&str)>((\"x\",\"y\"))};}" ++ n,
+            0,
+        },
+        .{
+            "fn f<'a>(x:&'a u8)->&'static u8 {or(const{identity::<O<&u8>>(O::N)},x)} enum O<T>{N,V(T)} fn or<T>(o:O<T>,x:T)->T{x}" ++ n,
+            1,
+        },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
