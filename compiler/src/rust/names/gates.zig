@@ -675,6 +675,8 @@ test "rust.names cfg removes elements and statements, and no other expression" {
         .{ "let _=[m!(#[cfg(false)] 1)]; let _=v![#[cfg(false)] 1]; m!(#[cfg(false)] 1)", 0, 0 },
         .{ "macro_rules! n { () => { #[cfg(all())] m!(#[cfg(false)] 1) } } let _=[n!()];", 0, 0 },
         .{ "let _=[#[cfg(all())] m!(#[cfg(any())] { Gone::B })];", 0, 0 },
+        .{ "let _=[#[coverage(off)] m!(#[cfg(any())] 1),2];", 0, 0 },
+        .{ "let _=#[allow(unused)] m!(#[cfg(false)] 1);", 1, 0 },
         .{ "g2(#[cfg(all())] m!(#[cfg(false)] 1)); let _=(#[cfg(all())] m!(#[cfg(false)] 1),);", 0, 0 },
         .{ "let _=[(#[allow(unused)] m!(#[cfg(false)] 1))];", 1, 1 },
         .{ "#[cfg(false)] {let _=(#[cfg(false)] 1);}", 0, 1 },

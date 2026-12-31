@@ -489,6 +489,40 @@ test "rust.package a manifest allows what rustc's lints name" {
     try testing.expectError(error.LintLevel, parse(a, package ++ "[lints.rust]\nunsafe_code = 'alow'", "a", null));
 }
 
+test "rust.package a lint table cannot repeat its level" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "[package]\nname='a'\n[lints.rust";
+    for ([_]S{
+        ".overflowing_literals]\nlevel='allow'\nlevel='deny'",
+        "]\noverflowing_literals='allow'\noverflowing_literals='deny'",
+        "]\noverflowing_literals='allow'\noverflowing_literals.level='deny'",
+    }) |fields| {
+        try testing.expectError(error.LintLevel, parse(a, try mem.concat(a, u8, &.{ prefix, fields }), "a", null));
+    }
+}
+
+test "rust.package a lint table cannot repeat its priority" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const prefix = "[package]\nname='a'\n[lints.rust]\noverflowing_literals=";
+    try testing.expectError(error.LintPriority, parse(arena.allocator(), prefix ++
+        "{level='allow',priority=1,priority=-1}", "a", null));
+}
+
+test "rust.package workspace lint inheritance requires a boolean" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "[package]\nname='a'\n[lints]\nworkspace=";
+    const ws = "[workspace.lints.rust]\npatterns_in_fns_without_body='allow'";
+    for ([_]S{ "\"true\"", "['true']", "{}", "true\nworkspace=false" }) |value| {
+        errdefer debug.print("workspace={s}\n", .{value});
+        try testing.expectError(error.ManifestBoolean, parse(a, try mem.concat(a, u8, &.{ prefix, value }), "a", ws));
+    }
+}
+
 test "rust.package lint priorities must be TOML integers" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

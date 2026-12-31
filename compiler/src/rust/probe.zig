@@ -911,6 +911,27 @@ test "rust.host a compiler probe without libraries rejects cfg on a required exp
     try t.expectStringStartsWith(answer.gap, "GapAsyncProbe ");
 }
 
+test "rust.host a compiler probe ignores attributes of a removed macro statement" {
+    const t = std.testing;
+    const Input = struct {
+        fn read(_: A, source: S) !S {
+            return source;
+        }
+    };
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.read };
+    const args = [_]S{ "--crate-type=lib", "--edition=2021" };
+    const source = "macro_rules! m { () => { #[cfg(any())] { 1 } } } pub fn f() { #[allow(unused)] m!() }";
+    const answer = try run(a, &(args ++ [_]S{source}), ctx);
+    try t.expect(answer == .stdout);
+    const active = try std.mem.replaceOwned(u8, a, source, "any()", "all()");
+    const kept = try run(a, &(args ++ [_]S{active}), ctx);
+    try t.expect(kept == .gap);
+    try t.expectStringStartsWith(kept.gap, "unjudged attribute of an expression ");
+}
+
 test "rust.host a compiler probe with a gap anywhere is never rejected" {
     const t = std.testing;
     const Input = struct {
@@ -1057,7 +1078,7 @@ test "rust.host a compiler probe needs the feature of what it uses" {
             }
             if (!eql(path, "lib.rs")) return error.FileNotFound;
             return
-            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, stmt_expr_attributes, m)] #![no_core] #![stable(feature = "s", since = "1")]
+            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, stmt_expr_attributes, yeet_expr, m)] #![no_core] #![stable(feature = "s", since = "1")]
             \\#[lang = "sized"] #[stable(feature = "s", since = "1")] pub trait Sized {}
             \\#[lang = "copy"] #[stable(feature = "s", since = "1")] pub trait Copy {} impl Copy for u8 {}
             \\#[stable(feature = "s", since = "1")] pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;
@@ -1151,4 +1172,26 @@ test "rust.host a compiler probe needs the feature of what it uses" {
     const both = try run(a, &.{ "--crate-type=lib", "--edition=2021", "--cap-lints=allow", "-" }, ctx);
     try t.expect(both == .gap);
     try t.expectStringStartsWith(both.gap, "GapAsyncProbe ");
+    const yeet = "pub fn f() { do yeet; }";
+    const args: []const S = &.{ "--crate-type=lib", "--edition=2021", "-" };
+    for ([_]struct { S, S }{
+        .{ yeet, "E0658 yeet_expr " },
+        .{ "pub fn f() { for await x in 0 {} }", "E0658 async_for_loop " },
+        .{ "pub fn f() { let _ = for<'a> |x: &'a u8| -> &'a u8 { x }; }", "E0658 closure_lifetime_binder " },
+    }) |case| {
+        Files.text = case[0];
+        const disabled = try run(a, args, ctx);
+        try t.expect(disabled == .rejected);
+        try t.expectStringStartsWith(disabled.rejected, case[1]);
+    }
+    for ([_]struct { S, S }{
+        .{ yeet ++ "\npub async fn later() {}", "GapAsyncProbe " },
+        .{ "#![feature(yeet_expr)] " ++ yeet, "YeetExpression " },
+        .{ "#![feature(yeet_expr)] #[coverage(off)] " ++ yeet, "YeetExpression " },
+    }) |case| {
+        Files.text = case[0];
+        const gap = try run(a, args, ctx);
+        try t.expect(gap == .gap);
+        try t.expectStringStartsWith(gap.gap, case[1]);
+    }
 }
