@@ -1413,8 +1413,8 @@ pub fn For(comptime Config: type) type {
                 return frequency.edgeWeight(self.func, self.often, self.edge_often, from, to);
             }
 
-            /// A phi was counted as a store, and what comes to it as a load. In one web that is no move, wherever it
-            /// is.
+            /// A phi or copy was counted as a store, and what comes to it as a load. In one web that is no move,
+            /// wherever it is.
             fn inside(
                 func: *const Function,
                 alive: *const Alive,
@@ -1422,22 +1422,33 @@ pub fn For(comptime Config: type) type {
                 edge_often: []const [2]u32,
                 webs: webs_.Webs,
             ) void {
-                for (func.insts.items(.op), 0..) |op, i| {
-                    if (op != .phi or alive.of(i).len == 0) continue;
+                const ops = func.insts.items(.op);
+                const lhss = func.insts.items(.lhs);
+                for (ops, 0..) |op, i| {
+                    if (alive.of(i).len == 0) continue;
                     const web = webs.find(@intCast(i));
                     const block = alive.home[i];
                     const here = often[block];
-                    var stored: u64 = 0;
-                    var loaded: u64 = 0;
-                    for (func.phiArgsOf(i)) |inc| {
-                        const edge = frequency.edgeWeight(func, often, edge_often, inc.block, block);
-                        if (webs.find(inc.value) == web) {
-                            loaded += edge;
-                        } else {
-                            stored += edge;
+                    if (op == .phi) {
+                        var stored: u64 = 0;
+                        var loaded: u64 = 0;
+                        for (func.phiArgsOf(i)) |inc| {
+                            const edge = frequency.edgeWeight(func, often, edge_often, inc.block, block);
+                            if (webs.find(inc.value) == web) {
+                                loaded += edge;
+                            } else {
+                                stored += edge;
+                            }
+                        }
+                        webs.web[web].worth = webs.web[web].worth - loaded - here + @min(here, stored);
+                    } else if (op == .copy) {
+                        const src = lhss[i];
+                        if (src < ops.len and webs.find(src) == web) {
+                            const dup = 2 * @as(u64, here);
+                            assert(webs.web[web].worth >= dup);
+                            webs.web[web].worth -= dup;
                         }
                     }
-                    webs.web[web].worth = webs.web[web].worth - loaded - here + @min(here, stored);
                 }
             }
 
@@ -5022,4 +5033,47 @@ test "x86 regalloc remat worth, call-save swap eviction, and two-address recolor
             try t.expectEqual(@as(u64, 142), run(&v, 21));
         }
     }
+}
+
+test "regalloc inside subtracts coalesced copy traffic from web worth" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b = try ssa.SsaBuilder.init(a, "coalesced_copy_worth", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const one = try b.constU64(1);
+    try b.declareVar(0, .u64);
+    try b.writeVar(0, entry, n);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const x = try b.readVar(0, loop);
+    const dec = try b.sub(x, one);
+    // Coalesced `.copy` in the same web: emits zero move/spill traffic in `Plan.parts()`.
+    const copied = try b.know(dec, .{});
+    try b.writeVar(0, loop, copied);
+    try b.branch(copied, loop, exit);
+    try b.sealBlock(loop);
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(copied);
+    const f = try b.finish();
+
+    const plan = try TightColdArch.Plan.init(a, &f, .native, null, &.{});
+    const ops = f.insts.items(.op);
+    const copy_id: u32 = @intCast(mem.findScalar(ssa.Op, ops, .copy).?);
+    const sub_id: u32 = @intCast(mem.findScalar(ssa.Op, ops, .sub).?);
+    const web = plan.placing.webs.find(copy_id);
+    try t.expectEqual(web, plan.placing.webs.find(sub_id));
+    // Exact worth: entry param store + loop sub store + loop sub read + loop branch read + exit ret read.
+    // Neither the coalesced phi nor the coalesced `.copy` should add phantom `+2 * often[loop]` traffic.
+    const expected: u64 = @as(u64, plan.often[entry]) + 3 * @as(u64, plan.often[loop]) + plan.often[exit];
+    try t.expectEqual(expected, plan.placing.webs.web[web].worth);
 }
