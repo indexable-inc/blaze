@@ -5,7 +5,7 @@ const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
 const S = []const u8;
 const Group = @FieldType(b.Tree, "group");
-const limit = 256;
+const limit = @import("../nesting.zig").limit;
 
 pub const Stack = struct {
     const End = struct { end: usize, delimiter: b.Delimiter, close: b.Span };
@@ -120,6 +120,22 @@ pub fn encode(s: *Server, scratch: []u8, trees: []const b.Tree) !S {
     }
     std.mem.writeInt(u64, scratch[0..8], count, .little);
     return scratch[0 .. scratch.len - w.rest.len];
+}
+
+test "rust.host macro output nests as deep as source" {
+    const t = std.testing;
+    const span: b.Span = @fromBackingInt(1);
+    var trees: [@import("../nesting.zig").limit]b.Tree = undefined;
+    for (&trees, 0..) |*tree, i| tree.* = .{ .group = .{
+        .delimiter = .paren,
+        .open = span,
+        .close = span,
+        .entire = span,
+        .stream = if (i + 1 == trees.len) null else @fromBackingInt(@intCast(trees.len - i - 1)),
+    } };
+    const storage = try t.allocator.alloc(u8, 32 * trees.len);
+    defer t.allocator.free(storage);
+    try validate(try b.encode(storage, &trees), 1);
 }
 
 test "rust.host nested transport round trips group extents and rejects crossing boundaries" {

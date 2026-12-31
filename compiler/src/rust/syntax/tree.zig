@@ -604,9 +604,7 @@ pub const Tree = struct {
         if (n == .none or self.tag(n) != .ty_path) return self.lengthPath(n);
         const path = self.as(.ty_path, n).path;
         if (self.tag(path) != .path) return null;
-        const segments = self.list(self.as(.path, path).segments);
-        if (segments.len == 0) return null;
-        const args = self.as(.segment, segments[segments.len - 1]).args;
+        const args = self.lastArgs(path);
         if (args == .none or self.tag(args) != .angle_args) return null;
         return self.as(.angle_args, args).length.unwrap();
     }
@@ -688,9 +686,8 @@ pub const Tree = struct {
         if (self.tag(bound) != .bound_trait) return null;
         const tr = self.as(.bound_trait, bound);
         if (tr.binder.len != 0 or @as(u32, @bitCast(tr.flags)) != 0) return null;
-        const path = self.as(.path, tr.path);
-        if (path.qself != .none or path.segments.len == 0) return null;
-        const args = self.as(.segment, self.list(path.segments)[path.segments.len - 1]).args;
+        if (self.as(.path, tr.path).qself != .none) return null;
+        const args = self.lastArgs(tr.path);
         if (args == .none or self.tag(args) != .angle_args or self.as(.angle_args, args).args.len != 1) return null;
         const subject = self.as(.path, self.as(.ty_path, b.ty).path);
         if (subject.global != .no or subject.qself != .none or subject.segments.len != 2) return null;
@@ -735,6 +732,12 @@ pub const Tree = struct {
 
     pub fn list(self: *const Tree, l: List) []const Index {
         return self.lists.items[l.start..][0..l.len];
+    }
+
+    /// The arguments of the last segment of `path`, or none.
+    pub fn lastArgs(self: *const Tree, path: Index) Index {
+        const segments = self.list(self.as(.path, path).segments);
+        return if (segments.len == 0) .none else self.as(.segment, segments[segments.len - 1]).args;
     }
 
     pub fn get(self: *const Tree, n: Index) Node {

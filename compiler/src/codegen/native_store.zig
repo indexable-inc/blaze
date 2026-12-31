@@ -15,7 +15,9 @@ const opt = @import("../ir/opt.zig");
 const work_pool = @import("../fast/work_pool.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
+pub const Shelf = pack.Shelf;
 pub const TestFiles = pack.Files;
+const assert = std.debug.assert;
 
 /// Bit flags mixed into per-function native cache keys.
 pub const KeyFlags = struct {
@@ -84,6 +86,11 @@ pub const Inventory = struct {
 pub const Store = struct {
     inventory: ?*Inventory = null,
     extern_syms: []const S = &.{},
+    extern_libs: []const ?opt.Library = &.{},
+    any_miss: std.atomic.Value(bool) = .init(false),
+    captured: bool = false,
+    opened_rows_len: usize = 0,
+    opened_rows_ptr: usize = 0,
     pack: pack.Store,
 
     pub fn open(
@@ -98,9 +105,29 @@ pub const Store = struct {
         const lease = if (m.functions.items.len >= 16) work_pool.acquireSharedPool() catch null else null;
         defer if (lease) |owned| owned.release();
         const team = if (lease) |owned| owned.pool else null;
+        const extern_libs = try a.alloc(?opt.Library, m.extern_syms.items.len);
+        errdefer a.free(extern_libs);
+        for (m.extern_syms.items, extern_libs) |sym, *slot| {
+            slot.* = std.meta.stringToEnum(opt.Library, sym);
+        }
+        const loaded: pack.Store = try .openPackWithTeam(
+            a,
+            io,
+            home,
+            options,
+            @tagName(target),
+            cpu,
+            m,
+            .native,
+            team,
+        );
+        const rows = if (loaded.shelf_entry) |entry| &entry.rows else &loaded.rows;
         return .{
             .extern_syms = m.extern_syms.items,
-            .pack = try .openPackWithTeam(a, io, home, options, @tagName(target), cpu, m, .native, team),
+            .extern_libs = extern_libs,
+            .opened_rows_len = rows.entries.len,
+            .opened_rows_ptr = @intFromPtr(rows.entries.bytes),
+            .pack = loaded,
         };
     }
 
@@ -126,12 +153,12 @@ pub const Store = struct {
         fp_masks: ?[]const u16,
         flags: u8,
     ) !pack.Batch {
-        std.debug.assert(m.functions.items.len == s.pack.keys.len);
+        assert(m.functions.items.len == s.pack.keys.len);
         var batch: pack.Batch = .{ .domain = s.pack.domain };
         for (order) |i| {
-            std.debug.assert(i < m.functions.items.len);
+            assert(i < m.functions.items.len);
             const key = s.keyOf(&m.functions.items[i], masks, fp_masks, flags) orelse continue;
-            if (!s.pack.rows.contains(key)) try batch.want(a, key);
+            if (!s.pack.hasRow(key)) try batch.want(a, key);
         }
         return batch;
     }
@@ -148,13 +175,17 @@ pub const Store = struct {
     ) ?pack.Key {
         if (f.machine != null) return null;
         var h = KeyHash.init(.{});
-        var body = f.*;
-        if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
-        ssa.digest.nativeBody(&h, body);
+        if (builtin.is_test and s.pack.options.omit_instructions) {
+            var body = f.*;
+            body.insts = .{};
+            ssa.digest.nativeBody(&h, &body);
+        } else {
+            ssa.digest.nativeBody(&h, f);
+        }
         if (key_flags != 0) add(&h, key_flags);
         const track_extern_lib = (key_flags & KeyFlags.build_local_opt) != 0 and s.extern_syms.len != 0;
         if (masks != null or track_extern_lib) {
-            if (masks) |table| if (fp_masks) |fp_table| std.debug.assert(fp_table.len == table.len);
+            if (masks) |table| if (fp_masks) |fp_table| assert(fp_table.len == table.len);
             const ops = f.insts.items(.op);
             const lhss = f.insts.items(.lhs);
             const auxs = f.insts.items(.aux);
@@ -167,7 +198,9 @@ pub const Store = struct {
                     }
                 } else if (track_extern_lib and op == .extern_addr) {
                     // Deferred stack coloring classifies known C-library calls by extern symbol name.
-                    const lib: ?opt.Library = if (lhs < s.extern_syms.len)
+                    const lib: ?opt.Library = if (lhs < s.extern_libs.len)
+                        s.extern_libs[lhs]
+                    else if (lhs < s.extern_syms.len)
                         std.meta.stringToEnum(opt.Library, s.extern_syms[lhs])
                     else
                         null;
@@ -203,7 +236,10 @@ pub const Store = struct {
         result: anytype,
     ) A.Error!bool {
         const key = s.keyOf(f, masks, fp_masks, flags) orelse return false;
-        var r = s.pack.lookup(i, key) orelse return false;
+        var r = s.pack.lookup(i, key) orelse {
+            if (!s.any_miss.load(.monotonic)) s.any_miss.store(true, .monotonic);
+            return false;
+        };
         const T = std.meta.Child(@TypeOf(result));
         const x = r.one(a, T.Saved) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -223,6 +259,22 @@ pub const Store = struct {
     /// After all checks and before addresses are written into the patches.
     pub fn capture(s: *Store, results: anytype) A.Error!void {
         if (s.inventory) |inv| try inv.collect(&s.pack, results);
+        const rows = if (s.pack.shelf_entry) |entry| &entry.rows else &s.pack.rows;
+        const unchanged_rows = rows.entries.len == s.opened_rows_len and
+            @intFromPtr(rows.entries.bytes) == s.opened_rows_ptr;
+        const first_capture = !s.captured;
+        s.captured = true;
+        if (first_capture and unchanged_rows and !s.any_miss.load(.monotonic)) {
+            var hits: usize = 0;
+            for (s.pack.keys) |maybe| {
+                if (maybe) |key| {
+                    if (std.debug.runtime_safety) assert(s.pack.hasRow(key));
+                    hits += 1;
+                }
+            }
+            s.pack.hits += hits;
+            return;
+        }
         return s.pack.publish(results, {}, saveCode);
     }
 
