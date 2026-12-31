@@ -244,7 +244,7 @@ fn linesBelow(a: A, tables: []const Table, header: []const S) ![]const Line {
                 .level = try Line.levelOf(t.field("level")),
                 .priority = try Line.priorityOf(t.field("priority")),
             }),
-            else => {},
+            else => if (eq(rest[1], "priority")) return error.LintPriority,
         }
     }
     mem.sort(Line, out.items, {}, Line.before);
@@ -450,7 +450,7 @@ test "rust.package a manifest allows what rustc's lints name" {
             (try parse(a, try mem.concat(a, u8, &.{ package, case[0] }), "a", case[1])).unchecked_lints,
         );
     }
-    for ([_]S{ "'high'", "'1'", "1000" }) |priority| {
+    for ([_]S{ "'high'", "'1'", "1000", "{}", "{ value = 1 }" }) |priority| {
         try testing.expectError(
             error.LintPriority,
             parse(

@@ -673,6 +673,9 @@ fn inspect(
         }
         return;
     }
+    if (word == known("cfg") and place.node != .none and syntax_tree.tag(place.node) == .expr_attrs) {
+        try crate.conditional_exprs.put(crate.a, place, {});
+    }
     if (word == known("rustc_intrinsic") and syntax_tree.tag(place.node) == .item_fn) {
         if (attr_place.buffer != place.buffer) {
             crate.quotes = true;

@@ -424,7 +424,7 @@ const Walk = struct {
             .expr_attrs => |x| {
                 const stands = try w.free.find(w.a, w.c, w.at);
                 const removed = w.c.inactive.contains(w.at);
-                if (stands != .element and (removed or w.conditional(token, x.attrs))) {
+                if (stands != .element and (removed or w.c.conditional_exprs.contains(w.at))) {
                     try w.out.append(w.a, .{
                         .place = w.at,
                         .what = "`#[cfg]` is only of the expression after it and cannot remove that: put `{ }` around the statement",
@@ -438,17 +438,6 @@ const Walk = struct {
             },
             else => {},
         }
-    }
-
-    /// Whether our own language has a `#[cfg]` here. Where one holds, Rust says that a feature is missing. Our language
-    /// has the feature, so it would show the mistake only on targets where none holds. One that a `#[cfg_attr]` gives
-    /// is not looked for.
-    fn conditional(w: Walk, token: tree.Token, attrs: tree.List) bool {
-        if (!w.c.view(w.at.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) return false;
-        for (w.c.ast(w.at.buffer).list(attrs)) |n| {
-            if (wordAt(w.c, .{ .buffer = w.at.buffer, .node = n }) == known(cfg_word)) return true;
-        }
-        return false;
     }
 
     fn tail(w: Walk, x: @FieldType(tree.Node, "stmt_expr")) !void {
@@ -660,8 +649,7 @@ test "rust.names cfg removes elements and statements, and no other expression" {
         }
     };
     const t = std.testing;
-    // How often rustc refuses to remove an expression, with the feature `stmt_expr_attributes`, and how often our own
-    // language refuses the same with `cfg(true)`.
+    // The last column counts errors in Blaze after changing each false condition to true.
     for ([_]struct { Str, usize, usize }{
         .{ "let _=(#[cfg(false)] 1,2); #[cfg(false)] 1; #[cfg(false)] 1", 0, 0 },
         // Nobody asks for the features of what is removed.
@@ -677,6 +665,11 @@ test "rust.names cfg removes elements and statements, and no other expression" {
         .{ "let _=#[cfg(false)] 1; let _=(#[cfg(false)] 1); let _=||#[cfg(false)] 1;", 3, 3 },
         .{ "let _=m!(#[cfg(false)] 1u8); let _=m!(#[cfg(false)] 1u8).count_ones();", 2, 2 },
         .{ "match 1{_=>#[cfg(false)] 1}; if #[cfg(false)] true {}", 2, 2 },
+        .{ "#[cfg(all())] 1+2", 1, 1 },
+        .{ "#[cfg_attr(all(), cfg(all()))] 1+2", 1, 1 },
+        .{ "#[cfg_attr(all(), cfg_attr(all(), cfg(all())))] 1+2", 1, 1 },
+        .{ "#[cfg_attr(any(), cfg(all()))] 1+2", 0, 0 },
+        .{ "let _=(#[cfg_attr(all(), cfg(all()))] 1,2);", 0, 0 },
     }) |case| {
         for ([_]struct { ids.Edition, bool }{ .{ .rust2021, false }, .{ .blaze, false }, .{ .blaze, true } }) |run| {
             const edition, const holds = run;

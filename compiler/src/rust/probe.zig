@@ -402,12 +402,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     for (written.items) |use| {
         const word = switch (use.kind) {
             .feature => "E0658",
-            // A fault of the crate already, and so noted above.
-            .refused => continue,
+            .refused => "invalid_attribute",
             .unjudged => "unjudged",
         };
         const text = try fmt.allocPrint(mem, "{s} {s}", .{ word, use.what });
-        try verdict.note(use.kind == .feature, text, top, use.place, null);
+        try verdict.note(use.kind != .unjudged, text, top, use.place, null);
     }
     const local = try a.create(ty.Types.Local);
     defer a.destroy(local);
@@ -883,6 +882,22 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     try t.expectError(error.UndeclaredProbeOutput, run(a, &.{ "--out-dir", "/other" }, ctx));
     try t.expectError(error.UnsupportedProbeArgument, run(a, &.{"--version=other"}, ctx));
     try t.expectError(error.InvalidProbeEdition, run(a, &.{"--edition=2050"}, ctx));
+}
+
+test "rust.host a compiler probe without libraries rejects cfg on a required expression" {
+    const t = std.testing;
+    const Input = struct {
+        fn read(_: A, _: S) !S {
+            return "pub fn f() { let _ = #[cfg(any())] 1u8; }";
+        }
+    };
+    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.read };
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    switch (try run(arena.allocator(), &.{ "--crate-type=lib", "--cap-lints=allow", "-" }, ctx)) {
+        .rejected => |text| try t.expectStringStartsWith(text, "invalid_attribute "),
+        .stdout, .gap => return error.NotRejected,
+    }
 }
 
 test "rust.host a compiler probe with a gap anywhere is never rejected" {

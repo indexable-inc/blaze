@@ -14,20 +14,17 @@ const Crate = names.Crate;
 const Place = @import("defs.zig").Place;
 const Symbols = @import("../symbols.zig").Symbols;
 const testing = std.testing;
+const mem = std.mem;
 
 /// What the attributes say of it, each inside of those before it. Null when none names it or its group.
 pub fn said(lint: model.Lint, c: *const Crate, attrs: []const Place) ?Ruling {
     var out: ?Ruling = null;
     for (attrs) |p| {
-        const t = c.ast(p.buffer);
-        const tokens = c.view(p.buffer).tokens;
         const word = @import("attrs.zig").wordAt(c, p) orelse continue;
         const level = std.meta.stringToEnum(model.Level, c.text(word)) orelse continue;
-        const args = t.as(.attr, p.node).args;
-        for (@backingInt(args.start)..@backingInt(args.end)) |i| {
-            // The last word of `clippy::name` is no lint of rustc's.
-            if (i > @backingInt(args.start) and tokens.tags[i - 1] == .colon_colon) continue;
-            if (lint.answers(c.text(tokens.text.at(i)))) out = Ruling.within(level.ruling(), out);
+        const args = c.ast(p.buffer).as(.attr, p.node).args;
+        if (@import("shapes.zig").namesLint(c.view(p.buffer), @backingInt(args.start), @backingInt(args.end), lint)) {
+            out = Ruling.within(level.ruling(), out);
         }
     }
     return out;
@@ -35,16 +32,24 @@ pub fn said(lint: model.Lint, c: *const Crate, attrs: []const Place) ?Ruling {
 
 /// What the attributes around a node in a body say of lints.
 pub const Heard = struct {
+    a: mem.Allocator,
     /// Those that speak of one, up to the item. A block with items hands them to those.
-    places: []const Place = &.{},
+    places: std.ArrayList(Place) = .empty,
     /// Of a number that its type cannot hold, where rustc hears it.
     numbers: ?Ruling = null,
     /// The block of the function or loop around the node, once its attributes are heard.
     body: ?Place = null,
 
-    /// What was heard after `outer`, of which this is a copy: a place is only added behind the others.
-    pub fn since(h: Heard, outer: Heard) []const Place {
-        return h.places[outer.places.len..];
+    const Mark = struct { count: usize, numbers: ?Ruling, body: ?Place };
+
+    pub fn mark(h: *const Heard) Mark {
+        return .{ .count = h.places.items.len, .numbers = h.numbers, .body = h.body };
+    }
+
+    pub fn restore(h: *Heard, outer: Mark) void {
+        h.places.shrinkRetainingCapacity(outer.count);
+        h.numbers = outer.numbers;
+        h.body = outer.body;
     }
 
     pub fn hear(h: *Heard, c: *const Crate, attrs: []const Place) !void {
@@ -54,11 +59,7 @@ pub const Heard = struct {
 
     /// For the items in the node alone.
     pub fn hearItems(h: *Heard, c: *const Crate, attrs: []const Place) !void {
-        for (attrs) |p| {
-            if (speaks(c, p)) {
-                h.places = try std.mem.concat(c.a, Place, &.{ h.places, &.{p} });
-            }
-        }
+        for (attrs) |p| if (speaks(c, p)) try h.places.append(h.a, p);
     }
 
     pub fn hearNumbers(h: *Heard, c: *const Crate, attrs: []const Place) void {
@@ -118,7 +119,7 @@ pub fn wraps(q: anytype, owner: ids.Def, at: Place) bool {
 }
 
 /// Whether a macro of another crate than `owner`'s wrote it. Only that crate can change what the macro writes.
-fn foreign(c: *const Crate, owner: ids.Def, written: ids.Context) bool {
+pub fn foreign(c: *const Crate, owner: ids.Def, written: ids.Context) bool {
     var context = written;
     // Each mark is older than the one that is written over it.
     while (context != .root) {
@@ -146,7 +147,7 @@ const Fixture = struct {
         f.arena.deinit();
     }
 
-    fn read(_: std.mem.Allocator, source: []const u8) anyerror![]const u8 {
+    fn read(_: mem.Allocator, source: []const u8) anyerror![]const u8 {
         return source;
     }
 
@@ -172,7 +173,7 @@ const Fixture = struct {
     fn function(c: *const Crate) !ids.Def {
         for (0..c.count()) |i| {
             const d = try ids.Def.init(c.options.id, @intCast(i));
-            if (c.column(d, .kind) == .fn_ and std.mem.eql(u8, c.text(c.column(d, .name)), "f")) return d;
+            if (c.column(d, .kind) == .fn_ and mem.eql(u8, c.text(c.column(d, .name)), "f")) return d;
         }
         return error.MissingFunction;
     }
@@ -216,6 +217,12 @@ test "rust.names the lint for `mut` before a parameter without a body is heard a
             .{ 1, 0, 1 },
         },
         .{ "#![allow(clippy::" ++ lint ++ ")] trait T { fn f(mut self); }", .{ 1, 0, 1 } },
+        .{
+            "#![feature(register_tool)] #![register_tool(future_incompatible)] " ++
+                "#![allow(future_incompatible::custom)] trait T { fn f(mut self); }",
+            .{ 1, 0, 1 },
+        },
+        .{ "#![allow(clippy::other, " ++ lint ++ ", reason = \"test\")] trait T { fn f(mut self); }", .{ 0, 0, 1 } },
         .{ "#![allow(unused)] trait T { fn f(mut self); }", .{ 1, 0, 1 } },
         .{ "#[allow(" ++ lint ++ ")] mod m { trait T { fn f(mut self); } }", .{ 0, 0, 1 } },
         .{ "#[warn(" ++ lint ++ ")] trait T { fn f(mut self); }", .{ 0, 0, 1 } },
@@ -313,6 +320,24 @@ test "rust.names an item of a block has the lints of what is around the block" {
         const f = try Fixture.function(&c);
         try testing.expectEqual(case[1], allowed(.overflowing_literals, &c, &c, f, c.column(f, .place), null));
     }
+}
+
+test "rust.names the lint attributes of a statement do not retain every prefix or reach its sibling" {
+    const lint = "#[allow(overflowing_literals)] ";
+    const repeated: [1024][lint.len]u8 = @splat(lint.*);
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const source = try mem.concat(
+        fixture.arena.allocator(),
+        u8,
+        &.{ "fn g() { ", mem.sliceAsBytes(&repeated), "let _x = 1; { fn f() {} } }" },
+    );
+    const c = try fixture.crate(source, .rust2021, .unsaid, null);
+    try testing.expectEqual(0, c.faults().len);
+    const f = try Fixture.function(&c);
+    try testing.expect(!allowed(.overflowing_literals, &c, &c, f, c.column(f, .place), null));
+    try testing.expect(fixture.arena.queryCapacity() < 4 * 1024 * 1024);
 }
 
 test "rust.names the attributes in the body of a function and on a parameter are read once" {
