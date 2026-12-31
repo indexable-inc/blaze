@@ -11,8 +11,10 @@ const fixture = @import("places_fixture.zig");
 const client = fixture.client;
 const clientOf = fixture.clientOf;
 const newest = fixture.newest;
+const heap = std.heap;
 
 /// Each token that a macro gave has a place, and is written there unless the macro added it.
+/// Buffer 0 is the caller's file, not a macro answer.
 fn everyTokenHasPlace(c: *const names.Crate) !void {
     try t.expect(c.sources().len > 1);
     for (c.sources()[1..], 1..) |src, b| {
@@ -60,7 +62,7 @@ test "rust.names what a macro of another crate adds is at its call" {
         .{ .call = "fn f() { provider::checks!(); }", .at = null },
     }) |case| {
         errdefer debug.print("{s}\n", .{case.call});
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const c = try client(a, provider, try mem.concat(a, u8, &.{ caller, case.call }));
@@ -81,7 +83,7 @@ test "rust.names what an old assertion takes from a macro of another crate has p
     const provider =
         "#[rustc_builtin_macro(assert)] pub macro check() {} #[rustc_diagnostic_item = \"core_panic_2015_macro\"] pub macro old($x:expr) { { let _ = 1; $x } }";
     const caller = "fn f(v: bool) { provider::check!(v, \"message\"); }";
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const c = try clientOf(arena.allocator(), provider, caller, .rust2018);
     errdefer for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
@@ -116,7 +118,7 @@ test "rust.names `line!` in what a macro of another crate adds is the line of it
         .{ .call = "concat!(\nline!())", .line = "3" },
     }) |case| {
         errdefer debug.print("{s}\n", .{case.call});
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const c = try client(a, provider, try mem.concat(a, u8, &.{ caller, "const X: u8 = ", case.call, ";" }));
@@ -125,5 +127,126 @@ test "rust.names `line!` in what a macro of another crate adds is the line of it
         const word = c.view(newest(c)).word(0);
         // `concat!` gives a text, and `line!` a number.
         try t.expectEqualStrings(case.line, mem.cutSuffix(u8, word, "u32") orelse mem.trim(u8, word, "\""));
+    }
+}
+
+test "rust.names the writer of an expression or an item decides whether it can use our extensions" {
+    const files = struct {
+        fn read(_: mem.Allocator, file: Str) !Str {
+            // `main.rs` and `main.bl` share one text, so an include of either name finds it.
+            return texts.get(std.fs.path.stem(file)) orelse error.FileNotFound;
+        }
+
+        const dep =
+            \\#[macro_export] macro_rules! pair {
+            \\    ($left:expr, $right:expr $(,)?) => { pub struct Fragment; };
+            \\    ($($tokens:tt)*) => { pub struct Tokens; };
+            \\}
+            \\#[macro_export] macro_rules! relay {
+            \\    ($e:expr) => { $crate::pair!{ $e, 9 } };
+            \\    ($($tokens:tt)*) => { pub struct Tokens; };
+            \\}
+            \\#[macro_export] macro_rules! after {
+            \\    ($v:vis $word:ident $($tokens:tt)*) => { $crate::item!{ $v $word $($tokens)* } };
+            \\}
+            \\#[macro_export] macro_rules! item {
+            \\    ($item:item) => { pub struct Fragment; };
+            \\    ($($tokens:tt)*) => { pub struct Tokens; };
+            \\}
+            \\#[macro_export] macro_rules! generated {
+            \\    () => { $crate::pair!{ with rate = credit { paid(2) }, 9 } };
+            \\}
+            \\#[macro_export] macro_rules! make {
+            \\    () => { #[macro_export] macro_rules! made { () => { $crate::pair!{ with rate = credit { paid(2) }, 9 } } } };
+            \\}
+            \\#[macro_export] macro_rules! wrap {
+            \\    ($($body:tt)*) => { #[macro_export] macro_rules! wrapped { () => { $($body)* } } };
+            \\}
+            \\#[rustc_macro_transparency = "transparent"] pub macro clear() {
+            \\    $crate::pair!{ with rate = credit { paid(2) }, 9 }
+            \\}
+        ;
+        const include = "#[rustc_builtin_macro(include)] macro_rules! include {()=>{}}";
+        const texts = std.StaticStringMap(Str).initComptime(.{
+            .{ "lib", dep },
+            .{ "beside", "#[path=\"other.bl\"] mod other;" ++ dep },
+            .{ "other", "" },
+            .{ "middle", "dep::make!(); dep::wrap!{ dep::pair!{ with rate = credit { paid(2) }, 9 } }" },
+            .{ "main", "dep::pair!(with rate = credit { paid(2) }, 9,);" },
+            .{ "outer", include ++ "include!(\"main.bl\");" },
+            .{ "inner", include ++ "include!(\"main.rs\");" },
+            .{ "forward", "dep::relay!(with rate = credit { paid(2) });" },
+            .{ "after", "dep::after!(type Either = u8 | u16;);" },
+            .{ "generated", "dep::generated!();" },
+            .{ "made", "middle::made!();" },
+            .{ "here", "dep::make!(); made!();" },
+            .{ "wrapped", "middle::wrapped!();" },
+            .{ "clear", "dep::clear!();" },
+        });
+    };
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(names.Symbols);
+    try syms.init(a);
+    // The writer of the expression or item decides: the caller, or the crate whose macro has it in its template.
+    for ([_]struct { lib: Str, middle: Str, caller: Str, fragment: bool }{
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "main.rs", .fragment = false },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "main.bl", .fragment = true },
+        // What is included has its own writer.
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "outer.rs", .fragment = true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "inner.bl", .fragment = false },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "forward.rs", .fragment = false },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "forward.bl", .fragment = true },
+        // The macro writes the invisible group of the visibility, also of none. The item after it is the caller's.
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "after.bl", .fragment = true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "generated.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "generated.rs", .fragment = true },
+        // The buffers of the caller say nothing of the files of the other crate.
+        .{ .lib = "beside.rs", .middle = "middle.rs", .caller = "generated.rs", .fragment = false },
+        // A macro of `dep` writes the macro that is called, in `middle` or in the caller.
+        .{ .lib = "lib.rs", .middle = "middle.bl", .caller = "made.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "made.rs", .fragment = true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "here.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "here.rs", .fragment = true },
+        // `middle` gives a macro of `dep` the body of that macro.
+        .{ .lib = "lib.rs", .middle = "middle.bl", .caller = "wrapped.rs", .fragment = true },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "wrapped.bl", .fragment = false },
+        // The tokens of a transparent macro have the context of the call.
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "clear.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "clear.rs", .fragment = true },
+    }) |case| {
+        errdefer debug.print("{s} and {s}, called in {s}\n", .{ case.lib, case.middle, case.caller });
+        const dep = try names.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "dep",
+            .file = case.lib,
+            .read = files.read,
+            .edition = .rust2024,
+        });
+        try t.expectEqual(0, dep.faults().len);
+        const middle = try names.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "middle",
+            .file = case.middle,
+            .read = files.read,
+            .edition = .rust2024,
+            .deps = &.{.{ .name = "dep", .crate = &dep }},
+        });
+        try t.expectEqual(0, middle.faults().len);
+        const c = try names.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(2),
+            .name = "caller",
+            .file = case.caller,
+            .read = files.read,
+            .edition = .rust2024,
+            .deps = &.{ .{ .name = "dep", .crate = &dep }, .{ .name = "middle", .crate = &middle } },
+        });
+        try t.expectEqual(0, c.faults().len);
+        const expected = if (case.fragment) "Fragment" else "Tokens";
+        try t.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
     }
 }

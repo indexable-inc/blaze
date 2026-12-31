@@ -6,6 +6,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const cfg = @import("cfg.zig");
+const paths = @import("../paths.zig");
 const modules = @import("modules.zig");
 const tt = @import("tt.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
@@ -24,7 +25,15 @@ pub const Parsed = struct { view: tt.View, src: Str, tree: tree.Tree, node: tree
 pub const Loaded = struct { child: modules.Child, parsed: anyerror!Parsed };
 
 /// What makes a file's tree. What stays lives in `keep` at its exact size, the index of delimiters in `texts`.
-pub fn parse(keep: A, texts: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition: ids.Edition) !Parsed {
+pub fn parse(
+    keep: A,
+    texts: A,
+    scratch: *Scratch,
+    symbols: *tt.Symbols,
+    src: Str,
+    edition: ids.Edition,
+    file: Str,
+) !Parsed {
     const timer = @import("../../accel/platform.zig").Timer.start();
     defer timer.report("parse");
     const top = scratch.mark();
@@ -37,6 +46,7 @@ pub fn parse(keep: A, texts: A, scratch: *Scratch, symbols: *tt.Symbols, src: St
         edition,
         .unspelled,
     );
+    tokens.blaze_file = paths.isBlazeFile(file);
     var view = tt.index(texts, symbols, tokens, @fromBackingInt(0)) catch |err| switch (err) {
         error.MismatchedDelimiter, error.UnclosedDelimiter, error.InvalidToken => return lose(
             keep,
@@ -187,7 +197,7 @@ pub const Files = struct {
 
     fn load(f: *Files, scratch: *Scratch, dir: Dir, name: Str, path: ?Str) anyerror!Loaded {
         const child = try dir.child(f.a, f.texts.allocator(), name, path, false, f.read);
-        const parsed = parse(f.a, f.texts.allocator(), scratch, f.symbols, child.source.?, f.edition);
+        const parsed = parse(f.a, f.texts.allocator(), scratch, f.symbols, child.source.?, f.edition, child.file.?);
         if (parsed) |*p| try f.ask(scratch, p, child.dir) else |_| {}
         return .{ .child = child, .parsed = parsed };
     }
@@ -347,11 +357,11 @@ test "rust.names a file without a tree says at which token it broke" {
         .{ "fn a() { /* abc }", 9, "this comment has no end" },
         .{ "fn a() { 1 + ; }", 13, "expected identifier" },
     }) |case| {
-        const made = try parse(a, a, &scratch, syms, case[0], .rust2021);
+        const made = try parse(a, a, &scratch, syms, case[0], .rust2021, "lib.rs");
         const why = made.tree.faults()[0];
         try t.expect(made.lost);
         try t.expectEqual(case[1], made.view.tokens.starts.?.at(@backingInt(why.token)));
         try t.expectEqualStrings(case[2], why.message);
     }
-    try t.expect(!(try parse(a, a, &scratch, syms, "fn a() { [(1)] }", .rust2021)).lost);
+    try t.expect(!(try parse(a, a, &scratch, syms, "fn a() { [(1)] }", .rust2021, "lib.rs")).lost);
 }

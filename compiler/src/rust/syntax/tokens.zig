@@ -293,11 +293,7 @@ pub const Tokens = struct {
     }
 
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {
-        return switch (self.origin) {
-            .file => self.edition,
-            .loose => |o| o[token].edition,
-            .kept => |k| k.runs[k.words[token].run].edition,
-        };
+        return if (self.origin == .file) self.edition else self.origin.at(token).edition;
     }
 
     pub fn blazeFileAt(self: *const Tokens, token: u32) bool {
@@ -346,6 +342,16 @@ test "rust.syntax kept origins are the ones that were made" {
             try t.expectEqual(x, tokens.origin.at(i));
             try t.expectEqual(x.context, tokens.context(@intCast(i)));
             try t.expectEqual(x.edition, tokens.editionAt(@intCast(i)));
+            try t.expectEqual(x.blaze_file, tokens.blazeFileAt(@intCast(i)));
         }
     }
+    const file: Tokens = .{
+        .tags = &.{},
+        .text = .{ .all = &.{} },
+        .edition = .rust2021,
+        .blaze_file = true,
+        .origin = .file,
+    };
+    try t.expectEqual(.rust2021, file.editionAt(0));
+    try t.expect(file.blazeFileAt(0));
 }

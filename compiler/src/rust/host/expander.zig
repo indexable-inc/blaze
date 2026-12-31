@@ -977,8 +977,8 @@ const Spans = struct {
     }
 };
 
-/// `site`, of a call, for what a macro of the crate `maker` makes there. The maker decides the edition and is the
-/// writer.
+/// `site`, of a call, for what a macro of the crate `maker` makes there. The maker decides the edition.
+/// A procedural macro has no per-token file, so the maker crate's root file is the writer.
 fn siteOf(maker: *const Crate, site: Tokens.Origin) Tokens.Origin {
     var out = site;
     out.joint = false;
@@ -1129,7 +1129,7 @@ test "rust.host a macro crate is the writer of what its macros make" {
     const a = arena.allocator();
     const files = struct {
         fn read(_: A, _: S) anyerror!S {
-            return "";
+            return error.FileNotFound;
         }
     };
     const syms = try a.create(tt.Symbols);
@@ -1141,9 +1141,11 @@ test "rust.host a macro crate is the writer of what its macros make" {
             .id = @fromBackingInt(@as(u32, @intCast(i))),
             .name = "sample",
             .file = file,
+            .source = "",
             .read = files.read,
             .edition = edition,
         });
+        try t.expectEqual(0, c.faults().len);
     }
     for (&crates, [_]bool{ false, true }) |*maker, blaze| {
         for ([_]bool{ false, true }) |caller| {

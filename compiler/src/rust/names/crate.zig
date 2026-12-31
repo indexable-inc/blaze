@@ -570,8 +570,9 @@ pub const Crate = struct {
             if (src.tokens.origin.len()) |n| {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
-                // An argument is older than the call. A token that stands in this very buffer is one that the macro
-                // added.
+                // An argument is older than the call and has the root context. A token of this crate's
+                // template keeps its definition span and a context. A builtin or another crate's template
+                // writes a span in this buffer, so the walk stops and the token stands at the call.
                 if (o.context == .root and o.span.olderThan(at.buffer)) {
                     at = o.span;
                     continue;
@@ -1332,11 +1333,6 @@ pub const Crate = struct {
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
         tokens.buffer = try c.nextBuffer();
-        // A file owns its language. An `include!` is a call whose text is already in `texts`.
-        if (from == .file)
-            tokens.tokens.blaze_file = paths.isBlazeFile(from.file)
-        else if (c.texts.getPtr(tokens.buffer)) |written|
-            tokens.tokens.blaze_file = paths.isBlazeFile(written.file);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
@@ -1573,6 +1569,7 @@ pub fn build(a: A, o: Options) !Crate {
         o.symbols,
         o.source orelse try o.read(files.texts.allocator(), o.file),
         o.edition,
+        o.file,
     );
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });

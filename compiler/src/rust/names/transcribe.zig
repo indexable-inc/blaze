@@ -133,11 +133,8 @@ const State = struct {
         origin.context = try s.layer(origin.context);
         // The span of another crate says nothing here. The token stands where it is added, as one of a builtin does:
         // whoever asks for its place gets the call.
-        if (s.marks.layers) |l| {
-            if (l.foreign) |f| {
-                origin.span = .{ .buffer = f.target, .token = @intCast(s.rows.len) };
-            }
-        }
+        const foreign = if (s.marks.layers) |l| l.foreign else null;
+        if (foreign) |f| origin.span = .{ .buffer = f.target, .token = @intCast(s.rows.len) };
         return origin;
     }
 

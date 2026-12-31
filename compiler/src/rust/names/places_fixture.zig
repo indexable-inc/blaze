@@ -6,8 +6,8 @@ const Str = []const u8;
 const A = std.mem.Allocator;
 const t = std.testing;
 
-pub fn read(_: A, text: Str) !Str {
-    return text;
+pub fn read(_: A, _: Str) !Str {
+    return error.FileNotFound;
 }
 
 /// The crate `caller`, which has the crate `provider` under that name.
@@ -23,7 +23,8 @@ pub fn clientOf(a: A, provider: Str, caller: Str, edition: ids.Edition) !*names.
         .symbols = symbols,
         .id = @fromBackingInt(0),
         .name = "provider",
-        .file = provider,
+        .file = "lib.rs",
+        .source = provider,
         .read = read,
         .edition = .rust2021,
     });
@@ -33,7 +34,8 @@ pub fn clientOf(a: A, provider: Str, caller: Str, edition: ids.Edition) !*names.
         .symbols = symbols,
         .id = @fromBackingInt(1),
         .name = "caller",
-        .file = caller,
+        .file = "main.rs",
+        .source = caller,
         .read = read,
         .edition = edition,
         .deps = &.{.{ .name = "provider", .crate = lib }},

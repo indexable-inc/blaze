@@ -62,14 +62,15 @@ pub const Context = enum(u32) { root = 0, _ };
 pub const Mark = struct { macro: Def, written: Context = .root };
 
 /// Where a token came from. Expanded tokens keep the span they had in the
-/// macro definition or the call. An expanded token whose span is in its own
-/// buffer was added there, by a builtin or by the template of another crate's
-/// macro, and stands at the call. In a source file every token has such a span.
+/// macro definition or the call. A token of this crate's template keeps that
+/// definition span, and `context` says a macro added it. A builtin, or the
+/// template of another crate's macro, writes a span in the buffer being made,
+/// and the token stands at the call. In a source file every token has such a span.
 pub const Span = struct {
     buffer: Buffer,
     token: u32,
 
-    /// Whether this span names a buffer with a smaller id than `buffer`.
+    /// Whether this span is in a buffer made before `buffer`.
     pub fn olderThan(self: Span, buffer: Buffer) bool {
         return @backingInt(self.buffer) < @backingInt(buffer);
     }

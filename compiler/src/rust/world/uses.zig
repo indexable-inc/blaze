@@ -355,7 +355,8 @@ pub const Uses = struct {
             {
                 return null;
             }
-            // A token that stands in this very buffer, or whose span is not older, was added here.
+            // A span in this buffer, or one that is not older, was added here. A token of this crate's
+            // template keeps its definition span; `written` needs that span, so the walk follows it.
             if (!o.span.olderThan(at.buffer)) return null;
             at = o.span;
         }
