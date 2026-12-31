@@ -65,7 +65,16 @@ pub const Mark = struct { macro: Def, written: Context = .root };
 /// macro definition or the call. An expanded token whose span is in its own
 /// buffer was added there, by a builtin or by the template of another crate's
 /// macro, and stands at the call. In a source file every token has such a span.
-pub const Span = struct { buffer: Buffer, token: u32 };
+pub const Span = struct {
+    buffer: Buffer,
+    token: u32,
+
+    /// Whether this span names a token of an older buffer. Each buffer comes from an older one, so a span
+    /// that is not older was added in the buffer that holds it.
+    pub fn olderThan(self: Span, buffer: Buffer) bool {
+        return @backingInt(self.buffer) < @backingInt(buffer);
+    }
+};
 
 pub const Edition = @import("edition.zig").Edition;
 

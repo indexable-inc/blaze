@@ -357,7 +357,7 @@ pub const Uses = struct {
             }
             // A token that stands in this very buffer is one that the macro added. A span that is not older
             // cannot be followed: each buffer comes from an older one.
-            if (@backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
+            if (!o.span.olderThan(at.buffer)) return null;
             at = o.span;
         }
         // A macro can give its own word the place of another one.

@@ -572,7 +572,7 @@ pub const Crate = struct {
                 const o = src.tokens.origin.at(at.token);
                 // An argument is older than the call. A token that stands in this very buffer is one that the macro
                 // added.
-                if (o.context == .root and o.span.buffer != at.buffer) {
+                if (o.context == .root and o.span.olderThan(at.buffer)) {
                     at = o.span;
                     continue;
                 }
@@ -1263,8 +1263,7 @@ pub const Crate = struct {
 
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
-        tokens.buffer = c.nextBuffer();
-        tokens.tokens.blaze_file = c.writtenInBlaze(tokens.buffer, from);
+        tokens.buffer = try c.nextBuffer();
         const top = c.scratch.mark();
         defer c.scratch.rewind(top);
         const a = c.scratch.allocator();
@@ -1324,24 +1323,17 @@ pub const Crate = struct {
 
     /// The id `source` will give the next buffer. Nothing may add a buffer before that call: spans written
     /// against this id name the expansion that is about to be parsed.
-    pub fn nextBuffer(c: *const Crate) ids.Buffer {
-        return @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    }
-
-    /// Whether the file that owns `buffer` is a `.bl` file. An `include!` stores that file on the next id
-    /// before the tokens are parsed.
-    fn writtenInBlaze(c: *const Crate, buffer: ids.Buffer, from: @FieldType(defs.Source, "from")) bool {
-        return switch (from) {
-            .file => |file| paths.isBlazeFile(file),
-            .call => if (c.texts.getPtr(buffer)) |written| paths.isBlazeFile(written.file) else false,
-        };
+    pub fn nextBuffer(c: *const Crate) error{TooManyBuffers}!ids.Buffer {
+        const n = std.math.cast(u32, c.buffers.items.len) orelse return error.TooManyBuffers;
+        return @fromBackingInt(n);
     }
 
     /// The next buffer of this crate.
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
-        tokens.buffer = c.nextBuffer();
-        tokens.tokens.blaze_file = c.writtenInBlaze(tokens.buffer, from);
+        tokens.buffer = try c.nextBuffer();
+        // A file owns its language. An `include!` already set the same bit from the included name.
+        if (from == .file) tokens.tokens.blaze_file = paths.isBlazeFile(from.file);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;

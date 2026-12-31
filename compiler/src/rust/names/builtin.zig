@@ -19,6 +19,7 @@ const mem = std.mem;
 const meta = std.meta;
 const testing = std.testing;
 const Bytes = std.ArrayList(u8);
+const paths = @import("../paths.zig");
 
 pub const Env = struct { key: []const u8, value: []const u8 };
 pub const Options = struct {
@@ -99,7 +100,9 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             );
             if (opts.included) |dest| dest.* = included;
             if (key == .include) {
-                return (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
+                var included_tokens = (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
+                included_tokens.blaze_file = paths.isBlazeFile(included.file);
+                return included_tokens;
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },
@@ -493,7 +496,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         Key.unreachable_
     else
         meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
-    const target = c.nextBuffer();
+    const target = try c.nextBuffer();
     var needs: cfg.Needs = .{};
     var options: Options = .{ .cfg = c.unkeyed.cfg, .needs = &needs, .file = loc.file, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
@@ -534,9 +537,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
             break :blk try run(a, name, try tt.index(c.work, c.symbols, file_arg, p.buffer), 0, 1, options);
         } else try run(a, name, v, start, end, options);
         try c.raw.append(c.a, if (key == .include) included.file else try c.a.dupe(u8, included.file));
-        if (key == .include) {
-            try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
-        }
+        if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
         return result;
     }
     if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, 0), false);

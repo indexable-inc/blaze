@@ -327,7 +327,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
                     .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
-                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = c.nextBuffer() },
+                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = try c.nextBuffer() },
                 },
             });
         }
@@ -620,33 +620,36 @@ test "rust.names the writer of an expression or an item decides whether it can u
     const syms = try a.create(front.Symbols);
     try syms.init(a);
     // The writer of the expression or item decides: the caller, or the crate whose macro has it in its template.
-    for ([_]struct { []const u8, []const u8, []const u8, bool }{
-        .{ "lib.rs", "middle.rs", "main.rs", false },
-        .{ "lib.rs", "middle.rs", "main.bl", true },
+    for ([_]struct { lib: []const u8, middle: []const u8, caller: []const u8, fragment: bool }{
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "main.rs", .fragment = false },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "main.bl", .fragment = true },
         // What is included has its own writer.
-        .{ "lib.rs", "middle.rs", "outer.rs", true },
-        .{ "lib.rs", "middle.rs", "inner.bl", false },
-        .{ "lib.rs", "middle.rs", "forward.rs", false },
-        .{ "lib.rs", "middle.rs", "forward.bl", true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "outer.rs", .fragment = true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "inner.bl", .fragment = false },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "forward.rs", .fragment = false },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "forward.bl", .fragment = true },
         // The macro writes the invisible group of the visibility, also of none. The item after it is the caller's.
-        .{ "lib.rs", "middle.rs", "after.bl", true },
-        .{ "lib.rs", "middle.rs", "generated.bl", false },
-        .{ "lib.bl", "middle.rs", "generated.rs", true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "after.bl", .fragment = true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "generated.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "generated.rs", .fragment = true },
         // The buffers of the caller say nothing of the files of the other crate.
-        .{ "beside.rs", "middle.rs", "generated.rs", false },
+        .{ .lib = "beside.rs", .middle = "middle.rs", .caller = "generated.rs", .fragment = false },
         // A macro of `dep` writes the macro that is called, in `middle` or in the caller.
-        .{ "lib.rs", "middle.bl", "made.bl", false },
-        .{ "lib.bl", "middle.rs", "made.rs", true },
-        .{ "lib.rs", "middle.rs", "here.bl", false },
-        .{ "lib.bl", "middle.rs", "here.rs", true },
+        .{ .lib = "lib.rs", .middle = "middle.bl", .caller = "made.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "made.rs", .fragment = true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "here.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "here.rs", .fragment = true },
         // `middle` gives a macro of `dep` the body of that macro.
-        .{ "lib.rs", "middle.bl", "wrapped.rs", true },
-        .{ "lib.bl", "middle.rs", "wrapped.bl", false },
+        .{ .lib = "lib.rs", .middle = "middle.bl", .caller = "wrapped.rs", .fragment = true },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "wrapped.bl", .fragment = false },
         // The tokens of a transparent macro have the context of the call.
-        .{ "lib.rs", "middle.rs", "clear.bl", false },
-        .{ "lib.bl", "middle.rs", "clear.rs", true },
+        .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "clear.bl", .fragment = false },
+        .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "clear.rs", .fragment = true },
     }) |case| {
-        const lib, const between, const file, const fragment = case;
+        const lib = case.lib;
+        const between = case.middle;
+        const file = case.caller;
+        const fragment = case.fragment;
         errdefer debug.print("{s} and {s}, called in {s}\n", .{ lib, between, file });
         const dep = try front.build(a, .{
             .symbols = syms,

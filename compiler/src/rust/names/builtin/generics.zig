@@ -402,7 +402,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     };
     const result = try @import("../tt.zig").lex(a, c.symbols, out.items, origin.edition);
     const origins = try a.alloc(Tokens.Origin, result.tokens.tags.len);
-    const target = c.nextBuffer();
+    const target = try c.nextBuffer();
     for (result.tokens.text.all, origins, 0..) |s, *o, i| {
         o.* = origin;
         o.joint = result.origin(@intCast(i)).joint;
