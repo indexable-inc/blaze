@@ -19,6 +19,8 @@ const ArrayList = std.ArrayList;
 const atomic = std.atomic;
 const math = std.math;
 const mem = std.mem;
+const assert = std.debug.assert;
+const meta = std.meta;
 
 fn numbered(comptime T: type) bool {
     return T == Term or T == Arg or T == Def or T == Symbol;
@@ -32,13 +34,35 @@ pub const Topic = enum(u32) { checked, graph, graph_in_const, asked, instance, n
 /// Stands for all of a program's own crates, where definitions go by names that an edit elsewhere leaves alone.
 pub const own_key: Key = @splat(0xff);
 const own_crate = math.maxInt(u11);
+/// Restricts serialized definitions to crates strictly below `limit`, plus one optional isolated target crate `extra`.
+pub const CrateScope = struct {
+    limit: usize,
+    extra: ?usize = null,
+
+    pub fn allowsCrate(s: CrateScope, crate: usize) bool {
+        return crate < s.limit or (s.extra != null and crate == s.extra.?);
+    }
+
+    pub fn allowsDef(s: CrateScope, d: Def) bool {
+        return d == Def.none or (!d.isMade() and s.allowsCrate(d.crate));
+    }
+
+    pub fn restricts(s: CrateScope, total_crates: usize) bool {
+        if (s.limit >= total_crates) return false;
+        if (s.extra) |extra| {
+            if (s.limit + 1 == total_crates and extra == s.limit) return false;
+        }
+        return true;
+    }
+};
+
 /// The definitions of a program's own crates, which are those from `below` on, with a name for each.
 pub const Own = struct {
     offsets: []const usize,
     below: usize,
     names: []const u128,
-    /// Optional exclusive crate upper bound. Any definition with `crate >= limit` is rejected.
-    limit: ?usize = null,
+    /// Optional crate scope. Any definition outside `scope` is rejected with `error.CrateOutOfBounds`.
+    scope: ?CrateScope = null,
 
     fn position(o: Own, d: Def) ?usize {
         if (d.isMade() or d == Def.none or d.crate >= o.offsets.len) return null;
@@ -109,35 +133,107 @@ pub fn headerMatches(bytes: []align(8) const u8, key: Key, total_bytes: usize) b
     return at[6] <= total_bytes and total_bytes - at[6] == head.bodies;
 }
 
-/// Returns whether every `Def` reachable inside `root` is `Def.none` or lies strictly below crate `limit`.
-/// Iterative (no recursion on type depth).
-pub fn termInLimit(a: A, ts: ty.Types, root: Term, limit: usize) A.Error!bool {
+/// Memoized variant of `termInScope` sharing `cache` (allocated in `cache_a`) across rows for one `scope`.
+/// Iterative (no recursion on type depth); relies on `ty.Types` being an immutable DAG.
+pub fn termInScopeCached(
+    cache_a: A,
+    work_a: A,
+    ts: ty.Types,
+    root: Term,
+    scope: CrateScope,
+    cache: *IdMap(Term, bool),
+) A.Error!bool {
     if (ty.isKnown(root)) return true;
-    var seen: IdMap(Term, void) = .empty;
-    defer seen.deinit(a);
-    var work: ArrayList(Term) = .empty;
-    defer work.deinit(a);
-    try work.append(a, root);
-    while (work.pop()) |t| {
-        if (ty.isKnown(t)) continue;
-        std.debug.assert(!t.isLocal());
-        if ((try seen.getOrPut(a, t)).found_existing) continue;
-        const kind = ts.get(t);
-        switch (kind) {
-            .list => |items| for (items) |x| try work.append(a, x.term()),
-            inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct")
-                inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| {
-                    const F = @FieldType(@TypeOf(x), name);
-                    if (F == Term) try work.append(a, @field(x, name));
-                    if (F == Arg) try work.append(a, @field(x, name).term());
-                    if (F == Def) {
-                        const d = @field(x, name);
-                        if (d != Def.none and (d.isMade() or d.crate >= limit)) return false;
+    if (cache.get(root)) |ok| return ok;
+    const Frame = struct { t: Term, checked: bool };
+    var stack: ArrayList(Frame) = .empty;
+    defer stack.deinit(work_a);
+    try stack.append(work_a, .{ .t = root, .checked = false });
+    while (stack.pop()) |frame| {
+        if (ty.isKnown(frame.t)) continue;
+        assert(!frame.t.isLocal());
+        if (cache.get(frame.t) != null) continue;
+        const kind = ts.get(frame.t);
+        if (!frame.checked) {
+            var direct_ok = true;
+            switch (kind) {
+                .list => {},
+                inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct")
+                    inline for (comptime meta.fieldNames(@TypeOf(x))) |name| {
+                        if (@FieldType(@TypeOf(x), name) == Def and !scope.allowsDef(@field(x, name))) {
+                            direct_ok = false;
+                        }
+                    },
+            }
+            if (!direct_ok) {
+                try cache.put(cache_a, frame.t, false);
+                continue;
+            }
+            try stack.append(work_a, .{ .t = frame.t, .checked = true });
+            switch (kind) {
+                .list => |items| for (items) |x| {
+                    const child = x.term();
+                    if (!ty.isKnown(child) and cache.get(child) == null) {
+                        try stack.append(work_a, .{ .t = child, .checked = false });
                     }
                 },
+                inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct")
+                    inline for (comptime meta.fieldNames(@TypeOf(x))) |name| {
+                        const F = @FieldType(@TypeOf(x), name);
+                        if (F == Term) {
+                            const child = @field(x, name);
+                            if (!ty.isKnown(child) and cache.get(child) == null) {
+                                try stack.append(work_a, .{ .t = child, .checked = false });
+                            }
+                        }
+                        if (F == Arg) {
+                            const child = @field(x, name).term();
+                            if (!ty.isKnown(child) and cache.get(child) == null) {
+                                try stack.append(work_a, .{ .t = child, .checked = false });
+                            }
+                        }
+                    },
+            }
+        } else {
+            var all_ok = true;
+            switch (kind) {
+                .list => |items| for (items) |x| {
+                    const child = x.term();
+                    if (!ty.isKnown(child) and !cache.get(child).?) {
+                        all_ok = false;
+                        break;
+                    }
+                },
+                inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct")
+                    inline for (comptime meta.fieldNames(@TypeOf(x))) |name| {
+                        const F = @FieldType(@TypeOf(x), name);
+                        if (F == Term) {
+                            const child = @field(x, name);
+                            if (!ty.isKnown(child) and !cache.get(child).?) all_ok = false;
+                        }
+                        if (F == Arg) {
+                            const child = @field(x, name).term();
+                            if (!ty.isKnown(child) and !cache.get(child).?) all_ok = false;
+                        }
+                    },
+            }
+            try cache.put(cache_a, frame.t, all_ok);
         }
     }
-    return true;
+    return cache.get(root).?;
+}
+
+/// Returns whether every `Def` reachable inside `root` is `Def.none` or permitted by `scope`.
+/// Iterative (no recursion on type depth).
+pub fn termInScope(a: A, ts: ty.Types, root: Term, scope: CrateScope) A.Error!bool {
+    var cache: IdMap(Term, bool) = .empty;
+    defer cache.deinit(a);
+    return termInScopeCached(a, a, ts, root, scope, &cache);
+}
+
+/// Returns whether every `Def` reachable inside `root` is `Def.none` or lies strictly below crate `limit`.
+pub fn termInLimit(a: A, ts: ty.Types, root: Term, limit: usize) A.Error!bool {
+    return termInScope(a, ts, root, .{ .limit = limit });
 }
 
 pub const Writer = struct {
@@ -184,7 +280,7 @@ pub const Writer = struct {
             if (v == Def.none) return v;
             if (v.isMade()) return error.GapMadeItem;
             if (w.own) |own| {
-                if (own.limit) |limit| if (v.crate >= limit) return error.CrateOutOfBounds;
+                if (own.scope) |scope| if (!scope.allowsCrate(v.crate)) return error.CrateOutOfBounds;
             }
             const mine = if (w.own) |own| own.position(v) else null;
             const slot = try w.crate_of.getOrPut(w.a, if (mine != null) own_crate else v.crate);
@@ -216,7 +312,7 @@ pub const Writer = struct {
 
     fn term(w: *Writer, t: Term) error{ OutOfMemory, GapMadeItem, TooManyDefinitions, CrateOutOfBounds }!Term {
         if (ty.isKnown(t)) return t;
-        std.debug.assert(!t.isLocal());
+        assert(!t.isLocal());
         if (w.term_of.get(t)) |n| return @fromBackingInt(n);
         const kind = w.ts.get(t);
         // The parts come first, so that a reader ends, and so that nothing is added while this one is written.
@@ -225,7 +321,7 @@ pub const Writer = struct {
                 _ = try w.term(x.term());
             },
             inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct")
-                inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| {
+                inline for (comptime meta.fieldNames(@TypeOf(x))) |name| {
                     const F = @FieldType(@TypeOf(x), name);
                     if (F == Term) _ = try w.term(@field(x, name));
                     if (F == Arg) _ = try w.term(@field(x, name).term());
@@ -246,6 +342,149 @@ pub const Writer = struct {
         const mine: Term = @fromBackingInt(n);
         if (mine.isLocal()) return error.OutOfMemory;
         return mine;
+    }
+
+    fn hasNumbered(comptime T: type) bool {
+        if (numbered(T)) return true;
+        return switch (@typeInfo(T)) {
+            .pointer => |p| hasNumbered(p.child),
+            .optional => |o| hasNumbered(o.child),
+            .array => |arr| hasNumbered(arr.child),
+            .@"struct" => |s| if (s.layout == .@"packed") false else inline for (comptime meta.fieldNames(T)) |name| {
+                if (hasNumbered(@FieldType(T, name))) break true;
+            } else false,
+            .@"union" => inline for (comptime meta.fieldNames(T)) |name| {
+                if (hasNumbered(@FieldType(T, name))) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    fn hasPointer(comptime T: type) bool {
+        return switch (@typeInfo(T)) {
+            .pointer => true,
+            .optional => |o| hasPointer(o.child),
+            .@"struct", .@"union" => inline for (comptime meta.fieldNames(T)) |name| {
+                if (hasPointer(@FieldType(T, name))) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// Pre-interns all `Term`, `Arg`, `Def`, and `Symbol` values reachable in `x` in the exact encounter order of
+    /// `squeeze.WriterBy(*Writer).one`, skipping non-numbered subtrees at compile time.
+    pub fn intern(w: *Writer, comptime T: type, x: *const T) void {
+        w.internNext(T, x);
+    }
+
+    fn internNext(w: *Writer, comptime T: type, x: *const T) void {
+        if (comptime !hasNumbered(T)) return;
+        w.internValue(T, x);
+        if (comptime hasPointer(T)) w.internBehind(T, x);
+    }
+
+    fn internValue(w: *Writer, comptime T: type, v: *const T) void {
+        if (comptime !hasNumbered(T)) return;
+        if (comptime numbered(T)) {
+            _ = w.out(T, v.*);
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .array => |arr| for (v) |*inner| w.internValue(arr.child, inner),
+            .optional => |o| if (v.*) |*inner| w.internValue(o.child, inner),
+            .@"struct" => |s| if (s.layout != .@"packed") inline for (comptime meta.fieldNames(T)) |name| {
+                w.internValue(@FieldType(T, name), &@field(v, name));
+            },
+            .@"union" => switch (v.*) {
+                inline else => |*x| w.internValue(meta.Child(@TypeOf(x)), x),
+            },
+            else => {},
+        }
+    }
+
+    fn internBehind(w: *Writer, comptime T: type, v: *const T) void {
+        if (comptime !hasNumbered(T)) return;
+        switch (@typeInfo(T)) {
+            .pointer => |p| if (p.size == .slice) {
+                if (comptime hasPointer(p.child)) {
+                    for (v.*) |*x| w.internNext(p.child, x);
+                } else {
+                    for (v.*) |*x| w.internValue(p.child, x);
+                }
+            } else w.internNext(p.child, v.*),
+            .optional => |o| if (v.*) |*inner| w.internBehind(o.child, inner),
+            .@"struct" => inline for (comptime meta.fieldNames(T)) |name| {
+                if (comptime hasPointer(@FieldType(T, name))) w.internBehind(@FieldType(T, name), &@field(v, name));
+            },
+            .@"union" => switch (v.*) {
+                inline else => |*x| if (comptime hasPointer(meta.Child(@TypeOf(x))))
+                    w.internBehind(meta.Child(@TypeOf(x)), x),
+            },
+            else => {},
+        }
+    }
+
+    /// Read-only view of an interned `Writer` for lock-free parallel encoding.
+    pub const Lookup = struct {
+        w: *const Writer,
+
+        pub const RowBytes = squeeze.WriterBy(*const Lookup);
+
+        pub fn moves(comptime V: type) bool {
+            return numbered(V);
+        }
+
+        pub fn out(l: *const Lookup, comptime V: type, v: V) V {
+            if (V == Term) {
+                if (ty.isKnown(v)) return v;
+                assert(!v.isLocal());
+                return @fromBackingInt(l.w.term_of.get(v).?);
+            }
+            if (V == Arg) return .of(v.sort, l.out(Term, v.term()));
+            if (V == Def) {
+                if (v == Def.none) return v;
+                assert(!v.isMade());
+                const mine = if (l.w.own) |own| own.position(v) else null;
+                const crate_slot = l.w.crate_of.get(if (mine != null) own_crate else v.crate).?;
+                if (mine) |at| {
+                    const idx = l.w.own_of.get(@intCast(at)).?;
+                    const def: Def = .{ .crate = @intCast(crate_slot), .index = @intCast(idx) };
+                    assert(def != Def.none);
+                    return def;
+                }
+                const def: Def = .{ .crate = @intCast(crate_slot), .index = v.index };
+                assert(def != Def.none);
+                return def;
+            }
+            if (v == .empty) return v;
+            return @fromBackingInt(l.w.symbol_of.get(v).?);
+        }
+
+        pub fn bytes(l: *const Lookup, a: A) RowBytes {
+            return .{ .by = l, .a = a };
+        }
+    };
+
+    pub fn lookup(w: *const Writer) Lookup {
+        assert(w.failed == null);
+        return .{ .w = w };
+    }
+
+    /// Pre-sizes term and definition interning tables from a prior record's dimensions to avoid repeated rehashes.
+    pub fn reserveFrom(w: *Writer, prev: *const Record) A.Error!void {
+        const terms = prev.head.terms;
+        if (terms != 0) {
+            try w.term_of.ensureTotalCapacity(w.a, terms + terms / 8);
+            try w.term_ends.ensureTotalCapacity(w.a, terms + terms / 8);
+            try w.term_bytes.ensureTotalCapacity(w.a, prev.head.term_bytes + prev.head.term_bytes / 8);
+        }
+        if (prev.own) |own| {
+            if (own.len != 0) {
+                const cap: u32 = @intCast(own.len + own.len / 8);
+                try w.own_of.ensureTotalCapacity(w.a, cap);
+                try w.own_names.ensureTotalCapacity(w.a, cap);
+            }
+        }
     }
 
     /// `a` is where the bytes grow.
@@ -269,8 +508,14 @@ pub const Writer = struct {
         });
     }
 
-    /// The whole file. `keys` names each crate of the program, by its number there.
-    pub fn finish(w: *Writer, key: Key, keys: []const Key) ![]align(8) const u8 {
+    fn finishInto(
+        w: *Writer,
+        out_a: A,
+        key: Key,
+        keys: []const Key,
+        bodies_len: u64,
+        tail: ?[]const u8,
+    ) ![]align(8) const u8 {
         mem.sortUnstable(Row, w.rows.items, {}, Row.before);
         const crates = try w.a.alloc(Key, w.crates.items.len);
         for (w.crates.items, crates) |n, *to| to.* = if (w.own != null and n == own_crate) own_key else keys[n];
@@ -289,22 +534,34 @@ pub const Writer = struct {
             .rows = @intCast(w.rows.items.len),
             .text = @intCast(text.items.len),
             .term_bytes = @intCast(w.term_bytes.items.len),
-            .bodies = w.bodies.items.len,
+            .bodies = bodies_len,
         };
         const at = head.plan();
-        const all = try w.a.alignedAlloc(u8, .@"8", at[6] + w.bodies.items.len);
-        @memset(all[0..at[6]], 0);
+        const extra = if (tail) |t| t.len else 0;
+        const buf = try out_a.alignedAlloc(u8, .@"8", at[6] + extra);
+        @memset(buf[0..at[6]], 0);
         const parts = [_][]const u8{
             mem.sliceAsBytes(crates), mem.sliceAsBytes(ends),
             text.items,               mem.sliceAsBytes(w.term_ends.items),
             w.term_bytes.items,       mem.sliceAsBytes(w.rows.items),
-            w.bodies.items,
         };
-        for (parts, at) |x, start| @memcpy(all[start..][0..x.len], x);
-        @memcpy(all[0..@sizeOf(Header)], mem.asBytes(&head));
-        head.sum = Sum.hash(0, all[8..at[6]]);
-        @memcpy(all[0..8], mem.asBytes(&head.sum));
-        return all;
+        for (parts, at[0..6]) |x, start| @memcpy(buf[start..][0..x.len], x);
+        if (tail) |t| @memcpy(buf[at[6]..], t);
+        @memcpy(buf[0..@sizeOf(Header)], mem.asBytes(&head));
+        head.sum = Sum.hash(0, buf[8..at[6]]);
+        @memcpy(buf[0..8], mem.asBytes(&head.sum));
+        return buf;
+    }
+
+    /// Serializes only the header and index tables into `out_a` for scatter-gather callers that supply `bodies_len`
+    /// body bytes directly as trailing slices without copying them into one contiguous buffer.
+    pub fn finishHead(w: *Writer, out_a: A, key: Key, keys: []const Key, bodies_len: u64) ![]align(8) const u8 {
+        return w.finishInto(out_a, key, keys, bodies_len, null);
+    }
+
+    /// The whole file. `keys` names each crate of the program, by its number there.
+    pub fn finish(w: *Writer, key: Key, keys: []const Key) ![]align(8) const u8 {
+        return w.finishInto(w.a, key, keys, w.bodies.items.len, w.bodies.items);
     }
 };
 

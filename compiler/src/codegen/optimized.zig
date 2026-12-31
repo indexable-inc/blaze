@@ -214,7 +214,7 @@ pub const Session = struct {
             try s.touched.put(sa, key, {});
             if (slot.hit) {
                 s.hits += 1;
-                if (store.rows.get(key)) |old| {
+                if (store.getRow(key)) |old| {
                     if (!old.base) s.outside += 1;
                 } else {
                     s.outside += 1;
@@ -223,7 +223,7 @@ pub const Session = struct {
             }
             s.made += 1;
             s.outside += 1;
-            if (store.rows.contains(key) or s.pending.contains(key)) continue;
+            if (store.hasRow(key) or s.pending.contains(key)) continue;
             // A 0-byte payload is the sentinel for an unchanged function (encoded bodies are >= 20 bytes).
             if (unchanged[i]) {
                 try s.pending.put(sa, key, "");
@@ -466,7 +466,7 @@ const Round = struct {
 
         var key: pack.Key = undefined;
         h.final(&key);
-        const bytes: ?[]const u8 = if (c.session.store.?.rows.get(key)) |row|
+        const bytes: ?[]const u8 = if (c.session.store.?.getRow(key)) |row|
             row.bytes
         else
             c.session.pending.get(key);
