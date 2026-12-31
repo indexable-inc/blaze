@@ -24,9 +24,12 @@ pub const Session = struct {
     options: pack.Options,
     target: []const u8,
     cpu: @import("../cpu_features.zig").CpuFeatures,
+    use_cross_round: bool = true,
     hits: usize = 0,
+    cross_round_hits: usize = 0,
     arena: ?heap.ArenaAllocator = null,
     store: ?pack.Store = null,
+    pack_loaded: bool = false,
     global_pieces: []const GlobalPiece = &.{},
     global_pieces_source_len: usize = 0,
     /// Distinct keys checked across all rounds in this session, in first-seen order.
@@ -43,7 +46,53 @@ pub const Session = struct {
     round: ?Round = null,
 
     pub fn kept(s: *Session) Kept {
-        return .{ .context = s, .calls = &.{ .open = open, .take = take, .close = close } };
+        return .{
+            .context = s,
+            .calls = &.{ .open = open, .take = take, .close = close },
+            .cross_round = if (s.options.goal == .speed and s.use_cross_round) .{
+                .context = s,
+                .calls = &.{ .load = crossRoundLoad, .save = crossRoundSave, .report = crossRoundReport },
+            } else null,
+        };
+    }
+
+    fn ensureStoreMeta(s: *Session, m: *const ssa.Module) A.Error!*pack.Store {
+        if (s.arena == null) s.arena = .init(heap.smp_allocator);
+        const sa = s.arena.?.allocator();
+        if (s.store == null) {
+            s.store = try pack.Store.initMeta(
+                sa,
+                s.io,
+                s.home,
+                s.options,
+                s.target,
+                s.cpu,
+                m,
+                .opt,
+            );
+            s.pack_loaded = false;
+        }
+        return &s.store.?;
+    }
+
+    fn crossRoundLoad(context: *anyopaque, a: A, m: *const ssa.Module, team: ?*ssa.jobs.Team) !?[]const u8 {
+        const s = of(context);
+        const store = try s.ensureStoreMeta(m);
+        return store.readSidecar(a, "xround", team);
+    }
+
+    fn crossRoundSave(context: *anyopaque, m: *const ssa.Module, bytes: []const u8, team: ?*ssa.jobs.Team) !void {
+        const s = of(context);
+        const store = try s.ensureStoreMeta(m);
+        const sa = s.arena.?.allocator();
+        _ = try store.writeSidecar(sa, "xround", bytes, team);
+    }
+
+    fn crossRoundReport(context: *anyopaque, restored: usize, recomputed: usize) void {
+        const s = of(context);
+        s.cross_round_hits += restored;
+        s.hits += restored;
+        s.made += recomputed;
     }
 
     pub fn deinit(s: *Session) void {
@@ -52,12 +101,13 @@ pub const Session = struct {
         if (s.arena) |*a| a.deinit();
         s.arena = null;
         s.store = null;
+        s.pack_loaded = false;
     }
 
     /// Publish all newly optimized rows collected across the session's rounds in one pack write.
     pub fn finish(s: *Session) A.Error!void {
         const store = &(s.store orelse return);
-        if (s.pending.count() == 0) return;
+        if (!s.pack_loaded or s.pending.count() == 0) return;
         const sa = s.arena.?.allocator();
         const lease = @import("../fast/work_pool.zig").acquireSharedPool() catch null;
         defer if (lease) |owned| owned.release();
@@ -90,21 +140,12 @@ pub const Session = struct {
     ) !void {
         const s = of(context);
         assert(s.round == null);
-        if (s.arena == null) s.arena = .init(heap.smp_allocator);
-        const sa = s.arena.?.allocator();
-        if (s.store == null) {
-            s.store = try pack.Store.openPackWithTeam(
-                sa,
-                s.io,
-                s.home,
-                s.options,
-                s.target,
-                s.cpu,
-                m,
-                .opt,
-                team,
-            );
+        const store = try s.ensureStoreMeta(m);
+        if (!s.pack_loaded) {
+            try store.loadPack(team);
+            s.pack_loaded = true;
         }
+        const sa = s.arena.?.allocator();
         if (s.global_pieces.len == 0 or s.global_pieces_source_len != m.pieces.items.len) {
             s.global_pieces = try collectGlobalPieces(sa, m);
             s.global_pieces_source_len = m.pieces.items.len;
@@ -150,17 +191,18 @@ pub const Session = struct {
         };
     }
 
-    fn take(context: *anyopaque, a: A, scratch: A, i: usize, f: *F) !bool {
-        return of(context).round.?.take(a, scratch, i, f);
+    fn take(context: *anyopaque, a: A, scratch: A, i: usize, f: *F, borrowed: bool) !Kept.Hit {
+        return of(context).round.?.take(a, scratch, i, f, borrowed);
     }
 
-    fn close(context: *anyopaque, m: *const ssa.Module) !void {
+    fn close(context: *anyopaque, m: *const ssa.Module, unchanged: []const bool) !void {
         const s = of(context);
         const r = &s.round.?;
         defer {
             r.deinit();
             s.round = null;
         }
+        assert(unchanged.len == m.functions.items.len);
         const store = &s.store.?;
         const sa = s.arena.?.allocator();
         var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
@@ -182,9 +224,15 @@ pub const Session = struct {
             s.made += 1;
             s.outside += 1;
             if (store.rows.contains(key) or s.pending.contains(key)) continue;
+            // A 0-byte payload is the sentinel for an unchanged function (encoded bodies are >= 20 bytes).
+            if (unchanged[i]) {
+                try s.pending.put(sa, key, "");
+                continue;
+            }
             _ = scratch_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
             w = .{ .by = {}, .a = scratch_arena.allocator() };
             if (!try encode(&w, r, i, f)) continue;
+            assert(w.bytes.items.len != 0);
             const copy = try sa.dupe(u8, w.bytes.items);
             try s.pending.put(sa, key, copy);
             s.pending_payload_bytes += copy.len;
@@ -405,8 +453,8 @@ const Round = struct {
         smp.free(c.slots);
     }
 
-    fn take(c: *Round, a: A, scratch: A, i: usize, f: *F) !bool {
-        if (f.machine != null or f.insts.len == 0) return false;
+    fn take(c: *Round, a: A, scratch: A, i: usize, f: *F, borrowed: bool) !Kept.Hit {
+        if (f.machine != null or f.insts.len == 0) return .miss;
         var refs: Refs = .{};
 
         var h = Hash.init(.{});
@@ -414,7 +462,7 @@ const Round = struct {
         digest.add(&h, c.is_final);
         digest.add(&h, c.layout);
         digest.add(&h, if (c.settled) |s| s[i] else false);
-        if (!try c.hashModuleFacts(&h, scratch, i, f, &refs)) return false;
+        if (!try c.hashModuleFacts(&h, scratch, i, f, &refs)) return .miss;
 
         var key: pack.Key = undefined;
         h.final(&key);
@@ -423,14 +471,19 @@ const Round = struct {
         else
             c.session.pending.get(key);
         if (bytes) |payload| {
+            if (payload.len == 0) {
+                if (borrowed) f.* = try f.clone(a);
+                c.slots[i] = .{ .key = key, .hit = true };
+                return .unchanged;
+            }
             var reader: squeeze.Reader = .{ .by = {}, .bytes = payload };
             try restore(&reader, a, f, &refs);
             c.slots[i] = .{ .key = key, .hit = true };
-            return true;
+            return .changed;
         }
         c.slots[i] = .{ .key = key, .hit = false };
         c.refs[i] = try refs.save(heap.smp_allocator);
-        return false;
+        return .miss;
     }
 
     fn hashModuleFacts(c: *const Round, h: *Hash, scratch: A, fn_idx: usize, f: *const F, refs: *Refs) A.Error!bool {
@@ -583,47 +636,74 @@ fn hashCanonicalInsts(h: *Hash, f: *const F, refs: *const Refs) void {
     }
 }
 
-fn hashFixedGlobal(h: *Hash, smp: A, m: *const ssa.Module, off: u32, refs: *Refs) A.Error!bool {
-    const part = findFixed(m, off) orelse {
-        digest.add(h, false);
-        return true;
-    };
-    digest.add(h, true);
-    const len = part.at + part.len - off;
-    digest.add(h, m.globals.items[off..][0..len]);
-    const pointers = fixedPointers(m, off, len);
-    digest.add(h, pointers.len);
-    for (pointers) |p| {
-        const materializes = p.tables.len == 0;
-        digest.add(h, p.at -% off);
-        digest.add(h, p.len);
-        digest.add(h, materializes);
-        digest.add(h, meta.activeTag(p.target));
-        if (!materializes) continue;
-        switch (p.target) {
-            .rodata => |at| {
-                const can_place = p.len != 0 or p.object == at;
-                digest.add(h, can_place);
-                if (!can_place) continue;
-                digest.add(h, try refs.rodata.intern(smp, at));
-                hashRodata(h, m, at, p.len);
-            },
-            .global => |at| {
-                const can_place = p.len != 0 or p.object == at;
-                digest.add(h, can_place);
-                if (!can_place) continue;
-                digest.add(h, try refs.globals.intern(smp, at));
-                if (findFixed(m, at)) |nested| {
-                    const nlen = nested.at + nested.len - at;
-                    if (fixedPointers(m, at, nlen).len != 0) return false;
-                    digest.add(h, true);
-                    digest.add(h, m.globals.items[at..][0..nlen]);
-                } else {
-                    digest.add(h, false);
-                }
-            },
-            .function => |fn_id| digest.add(h, try refs.fns.intern(smp, fn_id)),
-            .external => {},
+const max_fixed_nodes: usize = 64;
+const max_fixed_depth: u8 = 8;
+
+comptime {
+    assert(max_fixed_nodes > 0);
+    assert(max_fixed_depth > 0);
+}
+
+fn hashFixedGlobal(h: *Hash, smp: A, m: *const ssa.Module, root_off: u32, refs: *Refs) A.Error!bool {
+    const WorkItem = struct { off: u32, depth: u8 };
+    var queue: [max_fixed_nodes]WorkItem = undefined;
+    var visited: [max_fixed_nodes]u32 = undefined;
+    var q_head: usize = 0;
+    var q_tail: usize = 1;
+    var visited_len: usize = 1;
+    queue[0] = .{ .off = root_off, .depth = 0 };
+    visited[0] = root_off;
+
+    while (q_head < q_tail) : (q_head += 1) {
+        const item = queue[q_head];
+        const off = item.off;
+        const part = findFixed(m, off) orelse {
+            digest.add(h, false);
+            continue;
+        };
+        digest.add(h, true);
+        const len = part.at + part.len - off;
+        digest.add(h, m.globals.items[off..][0..len]);
+        const pointers = fixedPointers(m, off, len);
+        digest.add(h, pointers.len);
+        for (pointers) |p| {
+            const materializes = p.tables.len == 0;
+            digest.add(h, p.at -% off);
+            digest.add(h, p.len);
+            digest.add(h, materializes);
+            digest.add(h, meta.activeTag(p.target));
+            if (!materializes) continue;
+            switch (p.target) {
+                .rodata => |at| {
+                    const can_place = p.len != 0 or p.object == at;
+                    digest.add(h, can_place);
+                    if (!can_place) continue;
+                    digest.add(h, try refs.rodata.intern(smp, at));
+                    hashRodata(h, m, at, p.len);
+                },
+                .global => |at| {
+                    const can_place = p.len != 0 or p.object == at;
+                    digest.add(h, can_place);
+                    if (!can_place) continue;
+                    digest.add(h, try refs.globals.intern(smp, at));
+                    var seen = false;
+                    for (visited[0..visited_len]) |v| {
+                        if (v == at) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    digest.add(h, seen);
+                    if (seen) continue;
+                    if (item.depth + 1 >= max_fixed_depth or q_tail >= max_fixed_nodes) return false;
+                    visited[visited_len] = at;
+                    visited_len += 1;
+                    queue[q_tail] = .{ .off = at, .depth = item.depth + 1 };
+                    q_tail += 1;
+                },
+                .function => |fn_id| digest.add(h, try refs.fns.intern(smp, fn_id)),
+                .external => {},
+            }
         }
     }
     return true;

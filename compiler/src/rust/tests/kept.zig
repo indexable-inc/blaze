@@ -686,3 +686,162 @@ test "rust.kept save skips rewriting instances-1 on small edits when prior save 
     const code = (try @import("../../codegen/x86_64.zig").compileModule(m, &product.module, .native)).bytes.items;
     try t.expectEqualSlices(u8, fresh.code, code);
 }
+
+test "rust.kept saveShared excludes target-crate generic arguments and seeds another target cleanly" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lib_src = prelude ++
+        \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\pub fn add_one(x: i32) -> i32 { x + 1 }
+        \\pub fn id<T>(v: T) -> T { v }
+    ;
+    const bin_a_src =
+        \\struct PrivateA(i32);
+        \\pub fn start(x: i32) -> i32 { let p = lib::id(PrivateA(x)); lib::add_one(p.0) }
+    ;
+    const bin_b_src =
+        \\pub fn start(x: i32) -> i32 { lib::add_one(x) + 10 }
+    ;
+    const Reader = struct {
+        threadlocal var bin: S = "";
+
+        fn readFile(_: A, file: S) !S {
+            return if (std.mem.eql(u8, file, "lib.rs")) lib_src else bin;
+        }
+    };
+
+    const shared_key: reuse.Key = @splat(21);
+    var shared_bytes: []align(16) const u8 = &.{};
+
+    // Build target A and save shared library instances (crate < 1).
+    {
+        var m_arena: heap.ArenaAllocator = .init(t.allocator);
+        defer m_arena.deinit();
+        const m = m_arena.allocator();
+        Reader.bin = bin_a_src;
+        var s: Session = try .init(m, &.{});
+        const lib_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "lib",
+            .file = "lib.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+        });
+        const bin_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(1),
+            .name = "bin_a",
+            .file = "bin_a.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+            .deps = &.{.{ .name = "lib", .crate = lib_c }},
+        });
+        var db = try s.queries(@intCast(pool.threadCount()));
+        var past: reuse.Past = .{ .key = @splat(7) };
+        const found = try check.program(
+            m,
+            t.allocator,
+            &db,
+            &.{ .{ .crate = lib_c }, .{ .crate = bin_c } },
+            .{ .pool = pool },
+            &past,
+            .graph,
+            null,
+        );
+        try t.expectEqual(0, found.status());
+        const kept = try Kept.openWithSeed(m, t.allocator, &db, &past, @splat(9), &.{}, null, .{ .pool = pool });
+        defer kept.close();
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try kept.keeper(),
+        };
+        try mono.fromDatabase(m, &db, bin_c, pool, &product, null);
+        _ = try kept.finishLocal(m);
+        const parts = (try kept.saveShared(m, shared_key, 1, null)).?;
+        shared_bytes = try Built.aligned(a, parts);
+        // Probe confirms stored unit count is 1 (`lib::add_one`, excluding `lib::id::<PrivateA>` and `start`),
+        // and rejects truncated or structurally invalid files.
+        try t.expectEqual(@as(?usize, 1), Kept.probeSharedUnits(&db, &kept.reuse.facts, shared_key, 1, shared_bytes));
+        try t.expectEqual(
+            @as(?usize, null),
+            Kept.probeSharedUnits(&db, &kept.reuse.facts, shared_key, 1, shared_bytes[0 .. shared_bytes.len - 1]),
+        );
+    }
+
+    // Build target B seeding from `shared_bytes`: reuses `lib::add_one` with 0 library instances made.
+    {
+        var m_arena: heap.ArenaAllocator = .init(t.allocator);
+        defer m_arena.deinit();
+        const m = m_arena.allocator();
+        Reader.bin = bin_b_src;
+        var s: Session = try .init(m, &.{});
+        const lib_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "lib",
+            .file = "lib.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+        });
+        const bin_c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(1),
+            .name = "bin_b",
+            .file = "bin_b.rs",
+            .read = Reader.readFile,
+            .edition = .rust2024,
+            .deps = &.{.{ .name = "lib", .crate = lib_c }},
+        });
+        var db = try s.queries(@intCast(pool.threadCount()));
+        var past: reuse.Past = .{ .key = @splat(8) };
+        const found = try check.program(
+            m,
+            t.allocator,
+            &db,
+            &.{ .{ .crate = lib_c }, .{ .crate = bin_c } },
+            .{ .pool = pool },
+            &past,
+            .graph,
+            null,
+        );
+        try t.expectEqual(0, found.status());
+        const kept = try Kept.openWithSeed(
+            m,
+            t.allocator,
+            &db,
+            &past,
+            @splat(10),
+            &.{},
+            .{ .key = shared_key, .bytes = shared_bytes, .limit = 1 },
+            .{ .pool = pool },
+        );
+        defer kept.close();
+        try t.expect(kept.reuse.from_seed);
+        try t.expectEqual(@as(?reuse.Key, null), kept.proof);
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try kept.keeper(),
+        };
+        try mono.fromDatabase(m, &db, bin_c, pool, &product, null);
+        _ = try kept.finishLocal(m);
+        var lib_held: usize = 0;
+        var lib_made: usize = 0;
+        for (kept.used.items) |x| {
+            const d = db.types.get(x.key).fn_def.def;
+            if (d.crate == 0) {
+                if (x.from == .held) lib_held += 1 else lib_made += 1;
+            }
+        }
+        try t.expectEqual(@as(usize, 1), lib_held);
+        try t.expectEqual(@as(usize, 0), lib_made);
+        // No new shared instances -> saveShared skips rewriting; target save still writes bin_b's own file.
+        try t.expectEqual(@as(?[]const S, null), try kept.saveShared(m, shared_key, 1, kept.rows.count()));
+        try t.expect((try kept.save(m)) != null);
+    }
+}

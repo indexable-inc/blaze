@@ -622,3 +622,83 @@ test "internal_abi pins wrappers with mandatory tail returns even when their res
     try testing.expectEqual(IrType.u64, m.functions.items[wrapper_id].ret_type);
     try testing.expectEqual(IrType.u64, m.functions.items[target_id].ret_type);
 }
+
+test "internal_abi parallel CallIndex, memoized escape analysis, and parallel rewrites match serial output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const build = struct {
+        fn make(alloc: mem.Allocator) !struct { m: Module, entry: ssa.FnId } {
+            var m: Module = .{};
+            const ext_sym = try m.internExternSym(alloc, "custom_escape");
+            var callees: [16]ssa.FnId = undefined;
+            for (&callees, 0..) |*slot, k| {
+                var cb = try ssa.SsaBuilder.init(alloc, "callee", &.{ .ptr, .u64 }, .u64);
+                defer cb.deinit();
+                cb.switchToBlock(try cb.createBlock());
+                const ptr = try cb.param(0);
+                const c = try cb.param(1);
+                const v0 = try cb.load64(ptr, 0);
+                const v1 = try cb.load64(ptr, 8);
+                try cb.ret(try cb.add(try cb.add(v0, v1), try cb.add(c, try cb.constU64(k + 1))));
+                var cf = try cb.finish();
+                cf.attrs.inlining = .never;
+                slot.* = try m.addFunction(alloc, cf);
+            }
+            var callers: [16]ssa.FnId = undefined;
+            for (&callers, 0..) |*slot, k| {
+                var kb = try ssa.SsaBuilder.init(alloc, "caller", &.{.u64}, .u64);
+                defer kb.deinit();
+                kb.switchToBlock(try kb.createBlock());
+                const x = try kb.param(0);
+                const buf = try kb.stackAlloc(16, 8);
+                try kb.store64(buf, x, 0);
+                try kb.store64(buf, try kb.add(x, try kb.constU64(k + 2)), 8);
+                // Half the callers escape `buf` via an unknown extern call; half keep it private.
+                if ((k & 1) == 1) {
+                    const ext = try kb.externAddr(ext_sym);
+                    _ = try kb.callIndirect(ext, .void, &.{buf});
+                }
+                const r = try kb.call(callees[k], .u64, &.{ buf, try kb.constU64(7) });
+                try kb.ret(r);
+                var kf = try kb.finish();
+                kf.attrs.inlining = .never;
+                slot.* = try m.addFunction(alloc, kf);
+            }
+            var eb = try ssa.SsaBuilder.init(alloc, "entry", &.{.u64}, .u64);
+            defer eb.deinit();
+            eb.switchToBlock(try eb.createBlock());
+            const p = try eb.param(0);
+            var sum = try eb.constU64(0);
+            for (callers) |cid| sum = try eb.add(sum, try eb.call(cid, .u64, &.{p}));
+            try eb.ret(sum);
+            const entry = try m.addFunction(alloc, try eb.finish());
+            m.entries = try alloc.dupe(ssa.FnId, &.{entry});
+            return .{ .m = m, .entry = entry };
+        }
+    }.make;
+
+    var serial = try build(a);
+    var parallel = try build(a);
+    const serial_dirty = try a.alloc(bool, serial.m.functions.items.len);
+    @memset(serial_dirty, false);
+    const parallel_dirty = try a.alloc(bool, parallel.m.functions.items.len);
+    @memset(parallel_dirty, false);
+
+    const lease = try ssa.jobs.lease(parallel.m.functions.items.len, 4);
+    defer if (lease) |owned| owned.release();
+    const team = if (lease) |owned| owned.pool else null;
+
+    const s_stats = try internal_abi.runWith(a, a, &serial.m, serial_dirty, null, null, null);
+    const p_stats = try internal_abi.runWith(a, a, &parallel.m, parallel_dirty, null, null, team);
+    try ssa.validateModule(a, &serial.m);
+    try ssa.validateModule(a, &parallel.m);
+    try testing.expectEqual(s_stats, p_stats);
+    try testing.expect(p_stats.const_params >= 16);
+    try testing.expect(p_stats.promoted_params >= 8);
+    try testing.expectEqualSlices(bool, serial_dirty, parallel_dirty);
+    for (serial.m.functions.items, parallel.m.functions.items) |*sf, *pf| {
+        try testing.expectEqual(ssa.digest.of(sf), ssa.digest.of(pf));
+    }
+}

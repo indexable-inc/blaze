@@ -26,6 +26,7 @@ const mem = std.mem;
 const crypto = std.crypto;
 const assert = std.debug.assert;
 const ArrayList = std.ArrayList;
+const heap = std.heap;
 
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 const Wanted = union(enum) {
@@ -123,17 +124,109 @@ pub const Kept = struct {
     const Used = struct { name: u128, key: T, record: *const Record, from: From };
     const Head = extern struct { magic: u64 = 0x33736e69_6f625a42, graph: u64, lost: u32, program: u32 = 0 };
 
+    /// Fallback shared library-prefix instances-1 file used when the target's own file misses.
+    pub const Seed = struct {
+        key: portable.Key,
+        bytes: []align(16) const u8,
+        limit: usize,
+    };
+
+    const Parsed = struct {
+        head: Head,
+        graph: []align(16) const u8,
+        body: []align(8) const u8,
+    };
+
+    pub const header_probe_size = start + reuse.head_size;
+    pub const body_probe_size = @sizeOf(portable.Header);
+
+    fn passKey(given: portable.Key) portable.Key {
+        var key = given;
+        const left_out = mem.readInt(u64, key[0..8], .little) ^ @import("../ir/passes.zig").key();
+        mem.writeInt(u64, key[0..8], left_out, .little);
+        return key;
+    }
+
+    fn parseFile(bytes: []align(16) const u8) ?Parsed {
+        if (bytes.len < @sizeOf(Head)) return null;
+        const head = mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
+        if (head.magic != (Head{ .graph = 0, .lost = 0 }).magic or
+            bytes.len < start or
+            head.graph > bytes.len - start or
+            pad(@intCast(head.graph)) > bytes.len - start - head.graph)
+        {
+            return null;
+        }
+        const graph: []align(16) const u8 = @alignCast(bytes[start..][0..@intCast(head.graph)]);
+        const body: []align(8) const u8 = @alignCast(bytes[start + graph.len + pad(graph.len) ..]);
+        return .{ .head = head, .graph = graph, .body = body };
+    }
+
+    /// Whether `bytes` holds a valid reuse graph matching `db`, `facts`, and `given` (without reading the shared seed).
+    pub fn matches(db: *const DB, facts: *const Facts, given: portable.Key, bytes: []align(16) const u8) bool {
+        const parsed = parseFile(bytes) orelse return false;
+        const world_key = reuse.Reuse.worldKey(db, facts, passKey(given), db.crates.unkept.len);
+        return reuse.Reuse.graphMatches(parsed.graph, world_key);
+    }
+
+    /// Returns the offset of the portable record body if `front_prefix` begins a structurally valid header matching
+    /// `db`, `facts`, `given`, `limit`, and `file_size`, along with its unit count.
+    pub fn probeSharedFront(
+        db: *const DB,
+        facts: *const Facts,
+        given: portable.Key,
+        limit: usize,
+        file_size: usize,
+        front_prefix: []align(16) const u8,
+    ) ?struct { units: usize, body_offset: usize, world_key: portable.Key } {
+        if (front_prefix.len < header_probe_size or file_size < header_probe_size + body_probe_size) return null;
+        const head = mem.bytesToValue(Head, front_prefix[0..@sizeOf(Head)]);
+        if (head.magic != (Head{ .graph = 0, .lost = 0 }).magic) return null;
+        const graph_len = std.math.cast(usize, head.graph) orelse return null;
+        if (graph_len < reuse.head_size or graph_len > file_size - start) return null;
+        const padding = pad(graph_len);
+        if (padding > file_size - start - graph_len) return null;
+        const body_offset = start + graph_len + padding;
+        if (file_size - body_offset < body_probe_size) return null;
+        const world_key = reuse.Reuse.worldKey(db, facts, passKey(given), limit);
+        const units = reuse.Reuse.graphHeaderUnits(
+            @alignCast(front_prefix[start..][0..reuse.head_size]),
+            world_key,
+            graph_len,
+        ) orelse return null;
+        return .{ .units = units, .body_offset = body_offset, .world_key = world_key };
+    }
+
+    /// Validates the portable record header of a probed shared instances-1 file against its remaining file size.
+    pub fn probeSharedBody(world_key: portable.Key, body_size: usize, body_prefix: []align(8) const u8) bool {
+        return portable.headerMatches(body_prefix, world_key, body_size);
+    }
+
+    /// Full in-memory probe helper for callers that already have the file bytes.
+    pub fn probeSharedUnits(
+        db: *const DB,
+        facts: *const Facts,
+        given: portable.Key,
+        limit: usize,
+        bytes: []align(16) const u8,
+    ) ?usize {
+        const front = probeSharedFront(db, facts, given, limit, bytes.len, bytes) orelse return null;
+        const body: []align(8) const u8 = @alignCast(bytes[front.body_offset..]);
+        if (!probeSharedBody(front.world_key, body.len, body)) return null;
+        return front.units;
+    }
+
     /// What one thread needs. Its worker asks what `reuse.zig` compares, and its reads are those of the thread's lane
     /// too.
     pub const Side = struct {
         reads: reads.Reads,
         worker: DB.Worker,
         walk: digest.Walk(digest.Quick, Names),
-        arena: std.heap.ArenaAllocator,
+        arena: heap.ArenaAllocator,
         /// Per-worker arena backed by `Kept.locked` (`Kept.a`) so parallel decoding never contends on `k.a`. Not
         /// deinited in `close`: decoded function names and constant bytes stay owned by `Kept.a` until the caller's
         /// arena ends.
-        decode: std.heap.ArenaAllocator,
+        decode: heap.ArenaAllocator,
         nodes: IdMap(Def, []const defs.Place) = .empty,
 
         fn name(s: *Side, key: T) A.Error!?u128 {
@@ -169,18 +262,11 @@ pub const Kept = struct {
         bytes: []align(16) const u8,
         team: Team,
     ) !*Kept {
-        var key = given;
-        const left_out = mem.readInt(u64, key[0..8], .little) ^ @import("../ir/passes.zig").key();
-        mem.writeInt(u64, key[0..8], left_out, .little);
-        const k = try a.create(Kept);
-        k.main = fresh(a, db);
-        // A check that found every verdict in its file asked nothing, not even for the index.
-        if (!db.indexed) {
-            var q = db.worker(db.a, 0);
-            q.reads = &k.main;
-            try q.buildIndex();
-        }
-        const sides = try a.alloc(Side, team.size());
+        return openWithSeed(a, backing, db, past, given, bytes, null, team);
+    }
+
+    fn initSides(a: A, backing: A, db: *DB, count: usize) !struct { sides: []Side, workers: []*DB.Worker } {
+        const sides = try a.alloc(Side, count);
         const workers = try a.alloc(*DB.Worker, sides.len);
         for (sides, workers, 0..) |*s, *w, i| {
             s.* = .{
@@ -194,31 +280,64 @@ pub const Kept = struct {
             s.worker.query_scratch = backing;
             w.* = &s.worker;
         }
-        const head: ?Head = if (bytes.len >= @sizeOf(Head)) mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]) else null;
-        const whole = if (head) |h|
-            h.magic == (Head{ .graph = 0, .lost = 0 }).magic and
-                bytes.len >= start and
-                h.graph <= bytes.len - start and
-                pad(@intCast(h.graph)) <= bytes.len - start - h.graph
+        return .{ .sides = sides, .workers = workers };
+    }
+
+    /// Like `open`, falling back to `seed` (a shared library-prefix instances-1 file) when `bytes` misses.
+    pub fn openWithSeed(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        given: portable.Key,
+        bytes: []align(16) const u8,
+        seed: ?Seed,
+        team: Team,
+    ) !*Kept {
+        const key = passKey(given);
+        const k = try a.create(Kept);
+        k.main = fresh(a, db);
+        // A check that found every verdict in its file asked nothing, not even for the index.
+        if (!db.indexed) {
+            var q = db.worker(db.a, 0);
+            q.reads = &k.main;
+            try q.buildIndex();
+        }
+        const lane_state = try initSides(a, backing, db, team.size());
+        const own_file = parseFile(bytes);
+        const seed_file = if (seed) |s| parseFile(s.bytes) else null;
+        const reuse_seed: ?reuse.Seed = if (seed) |s|
+            if (seed_file) |sf| .{ .key = passKey(s.key), .bytes = sf.graph, .limit = s.limit } else null
         else
-            false;
-        const graph: []align(16) const u8 = if (whole) @alignCast(bytes[start..][0..@intCast(head.?.graph)]) else &.{};
+            null;
         k.* = .{
             .a = a,
             .locked = .{ .child = a },
             .backing = backing,
             .db = db,
             .team = team,
-            .reuse = try .beside(a, backing, db, if (past) |p| p.facts else null, key, graph, workers, team),
+            .reuse = try .beside(
+                a,
+                backing,
+                db,
+                if (past) |p| p.facts else null,
+                key,
+                if (own_file) |f| f.graph else &.{},
+                reuse_seed,
+                lane_state.workers,
+                team,
+            ),
             .checked = if (past) |p| p.lanes else &.{},
-            .sides = sides,
-            .workers = workers,
+            .sides = lane_state.sides,
+            .workers = lane_state.workers,
             .main = k.main,
             .file = null,
-            .lost = if (whole) head.?.lost else 0,
+            .lost = 0,
         };
+        const active = if (k.reuse.from_seed) seed_file else own_file;
+        k.lost = if (active) |f| f.head.lost else 0;
         const locked_a = k.locked.allocator();
-        for (sides) |*s| {
+        for (lane_state.sides) |*s| {
             s.decode = .init(locked_a);
             s.walk = .{
                 .a = s.arena.allocator(),
@@ -227,25 +346,33 @@ pub const Kept = struct {
                 .names = .{ .facts = &k.reuse.facts },
             };
         }
-        if (whole and k.reuse.old.units.len != 0) {
-            const n = k.reuse.old.units.len - @as(usize, @intFromBool(head.?.program == 1));
-            try k.read(@alignCast(bytes[start + graph.len + pad(graph.len) ..]), n);
-            if (k.rows.count() != 0) {
-                try k.used.ensureTotalCapacity(a, k.rows.count());
-                try k.summaries.ensureTotalCapacity(a, @intCast(k.rows.count()));
-            }
-            if (head.?.program == 1 and k.lost == 0 and k.file != null and k.rows.count() == n) {
-                if (k.reuse.heldBeside(n)) |layout| {
-                    if (layout == k.layoutKey(layout & 1 != 0)) {
-                        k.proof = graphKey(graph);
-                    }
+        if (active) |f| try k.loadActive(a, f);
+        // Whoever makes one again hears of what went wrong here.
+        db.told.clearRetainingCapacity();
+        for (lane_state.sides) |*s| s.worker.faults.clearRetainingCapacity();
+        return k;
+    }
+
+    fn loadActive(k: *Kept, a: A, f: Parsed) !void {
+        if (k.reuse.old.units.len == 0) return;
+        const n = k.reuse.old.units.len - @as(usize, @intFromBool(f.head.program == 1));
+        try k.read(f.body, n, k.reuse.read_key);
+        if (k.rows.count() != 0) {
+            try k.used.ensureTotalCapacity(a, k.rows.count());
+            try k.summaries.ensureTotalCapacity(a, @intCast(k.rows.count()));
+        }
+        if (!k.reuse.from_seed and
+            f.head.program == 1 and
+            k.lost == 0 and
+            k.file != null and
+            k.rows.count() == n)
+        {
+            if (k.reuse.heldBeside(n)) |layout| {
+                if (layout == k.layoutKey(layout & 1 != 0)) {
+                    k.proof = graphKey(f.graph);
                 }
             }
         }
-        // Whoever makes one again hears of what went wrong here.
-        db.told.clearRetainingCapacity();
-        for (sides) |*s| s.worker.faults.clearRetainingCapacity();
-        return k;
     }
 
     const zeros: [16]u8 = @splat(0);
@@ -288,13 +415,13 @@ pub const Kept = struct {
         return out;
     }
 
-    fn read(k: *Kept, bytes: []align(8) const u8, count: usize) !void {
+    fn read(k: *Kept, bytes: []align(8) const u8, count: usize, record_key: portable.Key) !void {
         var numbers: std.AutoHashMapUnmanaged(portable.Key, u11) = .empty;
         for (try k.crates(), 0..) |x, i| try numbers.put(k.a, x, @intCast(i));
         const file = portable.Record.open(
             k.a,
             bytes,
-            k.reuse.key,
+            record_key,
             k.db.types,
             k.db.symbols,
             &numbers,
@@ -439,6 +566,15 @@ pub const Kept = struct {
         const code = &x.record.result.code.?;
         const f = &code.function;
         if (f.machine != null) return false;
+        if (w.own) |own| {
+            if (own.limit != null) {
+                _ = w.out(T, x.key);
+                if (w.failed) |err| {
+                    w.failed = null;
+                    return if (err == error.OutOfMemory) error.OutOfMemory else false;
+                }
+            }
+        }
         const side = &k.sides[0];
         const needs = try w.a.alloc(Wanted, x.record.needs.len);
         for (x.record.needs, needs) |from, *to| to.* = switch (from) {
@@ -683,14 +819,15 @@ pub const Kept = struct {
                 k.lost,
             });
         }
-        if (made <= k.lost + k.rows.count() / 8 and
+        if (!k.reuse.from_seed and
+            made <= k.lost + k.rows.count() / 8 and
             k.file != null and
             (k.program == null or k.proof != null or k.lost != 0))
         {
             return null;
         }
         k.proof = null;
-        var arena: std.heap.ArenaAllocator = .init(k.backing);
+        var arena: heap.ArenaAllocator = .init(k.backing);
         defer arena.deinit();
         const count = k.used.items.len;
         const keep = try arena.allocator().alloc(bool, count + @as(usize, @intFromBool(k.program != null)));
@@ -741,6 +878,147 @@ pub const Kept = struct {
         @memset(front, 0);
         @memcpy(front[0..@sizeOf(Head)], mem.asBytes(&head));
         const file = try a.dupe(u8, try w.finish(k.reuse.key, try k.crates()));
+        return try a.dupe(S, &.{ front, graph, zeros[0..pad(graph.len)], file });
+    }
+
+    fn defInLimit(d: Def, limit: usize) bool {
+        return d == Def.none or (!d.isMade() and d.crate < limit);
+    }
+
+    /// Pre-checks that `x`'s key, needs, data, and summary reference only definitions strictly below crate `limit`
+    /// so rejected target-specific rows never intern orphaned terms or symbols into `portable.Writer`.
+    fn canShareRow(k: *const Kept, a: A, x: *const Used, limit: usize) A.Error!bool {
+        const ts = k.db.types;
+        if (!try portable.termInLimit(a, ts, x.key, limit)) return false;
+        const code = &x.record.result.code.?;
+        if (code.function.machine != null) return false;
+        if (k.summaries.get(x.key)) |maybe_summary| {
+            if (maybe_summary) |summary| {
+                for (summary.callees) |callee| if (!try portable.termInLimit(a, ts, callee, limit)) return false;
+            }
+        }
+        for (x.record.needs) |need| switch (need) {
+            .function => |c| if (!try portable.termInLimit(a, ts, c.key, limit) or
+                !try portable.termInLimit(a, ts, c.signature.term, limit)) return false,
+            .demanded => |d| if (!try portable.termInLimit(a, ts, d.callee.key, limit) or
+                !try portable.termInLimit(a, ts, d.callee.signature.term, limit)) return false,
+            .address => |addr| if (!try portable.termInLimit(a, ts, addr.key, limit)) return false,
+            .machine => |m| if (m.code.refs.len != 0 or
+                !try portable.termInLimit(a, ts, m.signature.term, limit)) return false,
+            .table, .recast => |tbl| if (!try portable.termInLimit(a, ts, tbl.source, limit) or
+                !try portable.termInLimit(a, ts, tbl.interface, limit)) return false,
+            .virtual_site => |t| if (!try portable.termInLimit(a, ts, t, limit)) return false,
+            .static => |st| {
+                if (!defInLimit(st.def, limit)) return false;
+                if (st.form == .function and !try portable.termInLimit(a, ts, st.form.function, limit)) return false;
+            },
+            .site => |s| if (s.site.crate >= limit) return false,
+            .bounds, .routine, .personality, .@"resume", .end => {},
+        };
+        for (code.data) |datum| {
+            for (datum.links) |link| {
+                if (link.to == .function and !try portable.termInLimit(a, ts, link.to.function, limit)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn sharedCandidates(k: *const Kept, limit: usize) struct { total: usize, fresh: usize } {
+        var total: usize = 0;
+        var fresh_count: usize = 0;
+        for (k.used.items) |x| {
+            if (x.key.isLocal()) continue;
+            const def = k.db.types.get(x.key).fn_def.def;
+            if (def.isMade() or def.crate >= limit) continue;
+            total += 1;
+            if (x.from == .made and !(k.reuse.from_seed and k.rows.contains(x.name))) fresh_count += 1;
+        }
+        return .{ .total = total, .fresh = fresh_count };
+    }
+
+    /// Saves a shared library-prefix instances-1 file containing only instances whose key, data, needs, and reads
+    /// stay strictly below crate `limit`. Must be called before `save`, which clears `k.reuse.old`.
+    pub fn saveShared(
+        k: *Kept,
+        a: A,
+        given: portable.Key,
+        limit: usize,
+        existing_units: ?usize,
+    ) !?[]const S {
+        assert(limit > k.reuse.facts.crates);
+        assert(limit < k.db.crates.unkept.len);
+        const lanes = k.lanes.?;
+        const counts = k.sharedCandidates(limit);
+        if (counts.total == 0) return null;
+        if (existing_units) |existing| {
+            if (counts.fresh == 0 or counts.total < existing) return null;
+            const threshold = if (k.reuse.from_seed) k.lost + existing / 8 else existing / 8;
+            if (counts.fresh <= threshold) return null;
+        }
+        const shared_key = passKey(given);
+        const out_key = reuse.Reuse.worldKey(k.db, &k.reuse.facts, shared_key, limit);
+        var arena: heap.ArenaAllocator = .init(k.backing);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const count = k.used.items.len;
+        const keep = try scratch.alloc(bool, count);
+        const eligible = try scratch.alloc(bool, count);
+        const list = try scratch.alloc(reuse.Reuse.Beside, count);
+        var w: portable.Writer = .{
+            .a = scratch,
+            .ts = k.db.types,
+            .text = k.db.symbols,
+            .own = .{
+                .offsets = k.db.offsets,
+                .below = k.reuse.facts.below,
+                .names = k.reuse.facts.names,
+                .limit = limit,
+            },
+        };
+        var any_written = false;
+        for (k.used.items, keep, eligible, list, 0..) |*x, *yes, *elig, *to, i| {
+            yes.* = false;
+            elig.* = false;
+            if (x.key.isLocal()) continue;
+            const def = k.db.types.get(x.key).fn_def.def;
+            if (def.isMade() or def.crate >= limit) continue;
+            if (!try k.canShareRow(scratch, x, limit)) continue;
+            elig.* = true;
+            yes.* = try k.write(&w, @intCast(i), x);
+            if (yes.*) any_written = true;
+            to.* = .{ .name = x.name, .from = switch (x.from) {
+                .held => |old| .{ .held = old },
+                .made => |m| .{ .made = .{ .lane = m.lane, .ref = m.ref } },
+            } };
+        }
+        if (!any_written) return null;
+        const written = try scratch.dupe(bool, keep);
+        const graph = try k.reuse.saveBesideShared(a, list, keep, lanes, k.workers, k.team, shared_key, limit) orelse
+            return null;
+        var row: usize = 0;
+        var n: u32 = 0;
+        for (written, keep) |had, yes| {
+            if (had) {
+                defer row += 1;
+                if (!yes) continue;
+                w.rows.items[n] = w.rows.items[row];
+                w.rows.items[n].item = n;
+                n += 1;
+            }
+        }
+        assert(row == w.rows.items.len);
+        if (n == 0) return null;
+        if (existing_units) |existing| if (n < existing) return null;
+        w.rows.shrinkRetainingCapacity(n);
+        try w.row(0, .names, &.{ "", mem.sliceAsBytes(w.own_names.items) });
+        var lost: u32 = 0;
+        for (eligible, keep) |elig, yes| lost += @intFromBool(elig and !yes);
+        // Shared library caches never carry a target program receipt.
+        const head: Head = .{ .graph = graph.len, .lost = lost, .program = 0 };
+        const front = try a.alloc(u8, start);
+        @memset(front, 0);
+        @memcpy(front[0..@sizeOf(Head)], mem.asBytes(&head));
+        const file = try a.dupe(u8, try w.finish(out_key, try k.crates()));
         return try a.dupe(S, &.{ front, graph, zeros[0..pad(graph.len)], file });
     }
 

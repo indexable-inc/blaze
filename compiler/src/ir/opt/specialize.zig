@@ -3,10 +3,10 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 
 pub const max_clones = 16;
-const Key = struct {
+pub const Key = struct {
     target: u32,
     mask: u32,
-    values: [ssa.MAX_PARAMS]u64,
+    values: [ssa.MAX_PARAMS]u64 = @splat(0),
 
     fn matches(self: *const Key, caller: *const ssa.Function, args: []const u32) bool {
         var bits = self.mask;
@@ -45,6 +45,70 @@ pub const Variants = struct {
     keys: [max_clones]Key = undefined,
     count: usize = 0,
 
+    /// Whether `(id, i, target)` produces a non-empty constant specialization binding mask.
+    pub fn qualifies(module: *const ssa.Module, id: usize, i: usize, target: u32) bool {
+        return computeMask(module, id, i, target) != 0;
+    }
+
+    fn computeMask(module: *const ssa.Module, id: usize, i: usize, target: u32) u32 {
+        const f = &module.functions.items[target];
+        if (f.param_count == 0 or f.insts.len > 128 or f.blocks.items.len < 2 or f.blocks.items.len > 16) return 0;
+        const caller = &module.functions.items[id];
+        // A cold edge must not spend a limited clone slot before a hot site.
+        if (f.attrs.cold or caller.attrs.cold) return 0;
+        const args = caller.physicalArgs(i);
+        for (args) |arg| {
+            if (caller.insts.items(.op)[arg] == .const_u64) break;
+        } else return 0;
+        var mask: u32 = 0;
+        for (f.blocks.items) |block| {
+            const term = f.insts.get(block.inst_end - 1);
+            if (term.op == .branch) mask |= bindings(f, caller, args, term.lhs, 2) orelse continue;
+        }
+        return mask;
+    }
+
+    /// Redirects `(id, i, target)` only if it matches an already-seeded key; returns false if it would
+    /// create a new clone or does not qualify.
+    pub fn redirectSeeded(
+        self: *const Variants,
+        module: *ssa.Module,
+        id: usize,
+        i: usize,
+        target: u32,
+    ) enum { none, matched, would_create } {
+        const mask = computeMask(module, id, i, target);
+        if (mask == 0) return .none;
+        const caller = &module.functions.items[id];
+        const args = caller.physicalArgs(i);
+        const targets = caller.insts.items(.aux);
+        var variants: usize = 0;
+        for (self.keys[0..self.count], 0..) |*prior, j| {
+            if (prior.target != target) continue;
+            variants += 1;
+            if (prior.mask == mask and prior.matches(caller, args)) {
+                targets[i] = @intCast(self.first + j);
+                return .matched;
+            }
+        }
+        if (variants >= 2 or self.count == max_clones) return .none;
+        return .would_create;
+    }
+
+    /// Materializes a clone body directly from a previously recorded `Key`.
+    pub fn instantiate(a: std.mem.Allocator, f: *const ssa.Function, key: *const Key) !ssa.Function {
+        var clone = try f.clone(a);
+        clone.profile_count = 0;
+        clone.profile_cold = false;
+        errdefer clone.deinit(a);
+        for (clone.insts.items(.op), clone.insts.items(.aux), 0..) |kind, param, j| {
+            if (kind == .param and key.mask & (@as(u32, 1) << @intCast(param)) != 0) {
+                clone.insts.set(j, ssa.Inst.makeConst(clone.param_types[param], key.values[param]));
+            }
+        }
+        return clone;
+    }
+
     pub fn redirect(
         self: *Variants,
         a: std.mem.Allocator,
@@ -53,21 +117,11 @@ pub const Variants = struct {
         i: usize,
         target: u32,
     ) !void {
-        const f = &module.functions.items[target];
-        if (f.param_count == 0 or f.insts.len > 128 or f.blocks.items.len < 2 or f.blocks.items.len > 16) return;
-        const caller = &module.functions.items[id];
-        // A cold edge must not spend a limited clone slot before a hot site.
-        if (f.attrs.cold or caller.attrs.cold) return;
-        const args = caller.physicalArgs(i);
-        for (args) |arg| {
-            if (caller.insts.items(.op)[arg] == .const_u64) break;
-        } else return;
-        var mask: u32 = 0;
-        for (f.blocks.items) |block| {
-            const term = f.insts.get(block.inst_end - 1);
-            if (term.op == .branch) mask |= bindings(f, caller, args, term.lhs, 2) orelse continue;
-        }
+        const mask = computeMask(module, id, i, target);
         if (mask == 0) return;
+        const f = &module.functions.items[target];
+        const caller = &module.functions.items[id];
+        const args = caller.physicalArgs(i);
         const targets = caller.insts.items(.aux);
         var variants: usize = 0;
         for (self.keys[0..self.count], 0..) |*prior, j| {
@@ -80,8 +134,7 @@ pub const Variants = struct {
         }
         if (variants >= 2 or self.count == max_clones) return;
         const key = &self.keys[self.count];
-        key.target = target;
-        key.mask = mask;
+        key.* = .{ .target = target, .mask = mask };
         var clone = try f.clone(a);
         // The profile measured all calls to the generic body, not this variant.
         clone.profile_count = 0;

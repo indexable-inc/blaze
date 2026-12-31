@@ -731,6 +731,7 @@ test "rust.mono optimized cache survives ID shifts, caches final round, and inva
         .io = t.io,
         .target = "x86_64_linux",
         .cpu = .{},
+        .use_cross_round = false,
         .options = .{ .name = "opt-shifts", .goal = .speed },
     };
     for ([_]Case{
@@ -827,6 +828,104 @@ test "rust.mono optimized cache survives ID shifts, caches final round, and inva
         try t.expectEqual(case.expect_hits, session.hits);
         // Verify udiv in worker was strength-reduced in final_each and restored identically.
         try t.expect(mem.findScalar(ssa.Op, actual.functions.items[worker_id].insts.items(.op), .umulh) != null);
+    }
+}
+
+test "rust.mono opt-1 stores 0-byte sentinel for unchanged functions without mutating borrowed input" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    var m: ssa.Module = .{};
+    // Already-optimal leaf (`ret (add param0 5)`): `pipeline.optimize` leaves it unchanged -> 0-byte sentinel.
+    var leaf = try ssa.SsaBuilder.init(a, "unchanged_leaf", &.{.u64}, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(5)));
+    var lf = try leaf.finish();
+    lf.attrs.inlining = .never;
+    const leaf_id = try m.addFunction(a, lf);
+
+    var entry = try ssa.SsaBuilder.init(a, "entry", &.{.u64}, .u64);
+    defer entry.deinit();
+    entry.switchToBlock(try entry.createBlock());
+    try entry.ret(try entry.call(leaf_id, .u64, &.{try entry.param(0)}));
+    const entry_id = try m.addFunction(a, try entry.finish());
+    m.entries = &.{entry_id};
+
+    const leaf_before = ssa.digest.of(&m.functions.items[leaf_id]);
+    const expected = try optimized(a, t.allocator, &m, .speed);
+
+    // Cold run populates opt-1 with 0-byte sentinel rows for unchanged functions.
+    {
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .options = .{ .name = "opt-unchanged-sentinel", .goal = .speed },
+        };
+        defer session.deinit();
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        try t.expectEqual(@as(usize, 0), session.hits);
+        var sentinel_rows: usize = 0;
+        var it = session.pending.valueIterator();
+        while (it.next()) |bytes| {
+            if (bytes.len == 0) {
+                sentinel_rows += 1;
+            }
+        }
+        try t.expect(sentinel_rows >= 1);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(ssa.digest.of(x), ssa.digest.of(y));
+        }
+    }
+
+    // Warm run hits the 0-byte sentinel, yields bit-identical output, and leaves borrowed input untouched.
+    {
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .use_cross_round = false,
+            .options = .{ .name = "opt-unchanged-sentinel", .goal = .speed },
+        };
+        defer session.deinit();
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        try t.expect(session.hits >= 2);
+        try t.expectEqual(leaf_before, ssa.digest.of(&m.functions.items[leaf_id]));
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(ssa.digest.of(x), ssa.digest.of(y));
+        }
+    }
+
+    // Editing the leaf invalidates its sentinel row cleanly.
+    var edited = try ssa.SsaBuilder.init(a, "unchanged_leaf", &.{.u64}, .u64);
+    defer edited.deinit();
+    edited.switchToBlock(try edited.createBlock());
+    try edited.ret(try edited.add(try edited.param(0), try edited.constU64(9)));
+    var ef = try edited.finish();
+    ef.attrs.inlining = .never;
+    m.functions.items[leaf_id] = ef;
+    const expected_edited = try optimized(a, t.allocator, &m, .speed);
+    {
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .options = .{ .name = "opt-unchanged-sentinel", .goal = .speed },
+        };
+        defer session.deinit();
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session, false);
+        for (expected_edited.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(ssa.digest.of(x), ssa.digest.of(y));
+        }
     }
 }
 
@@ -1449,5 +1548,588 @@ test "codegen.native build mode defers stack coloring behind native-1, tracks ex
         try t.expectEqual(m_a.m.functions.items.len, hits);
         _ = try build(a, t.io, home, target, &m_b.m, &hits, opts);
         try t.expectEqual(m_b.m.functions.items.len, hits);
+    }
+}
+
+test "cross-round speed cache restores unchanged functions without opening opt-1 on leaf edits and ID shifts" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = ssa.digest;
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const buildMod = struct {
+        fn run(al: A, leaf_delta: u64, shift: bool) !struct { m: ssa.Module, entry: ssa.FnId } {
+            var m: ssa.Module = .{};
+            if (shift) {
+                _ = try m.addAlignedRodata(al, "pad_rodata", 1);
+                const pad_g = try m.addGlobal(al, &@as([16]u8, @splat(0)), 8);
+                try m.pieces.append(al, .{ .at = pad_g, .len = 16, .alignment = 8, .global = true });
+                _ = try m.internExternSym(al, "pad_ext");
+                var dead = try ssa.SsaBuilder.init(al, "dead_shift", &.{}, .u64);
+                defer dead.deinit();
+                dead.switchToBlock(try dead.createBlock());
+                try dead.ret(try dead.constU64(0));
+                _ = try m.addFunction(al, try dead.finish());
+            }
+            var helpers: [18]ssa.FnId = undefined;
+            for (0..helpers.len) |k| {
+                var b = try ssa.SsaBuilder.init(al, "helper", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                const q = try b.udiv(p, try b.constU64(k + 3));
+                try b.ret(try b.add(q, try b.constU64(k * 7 + 1)));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                helpers[k] = try m.addFunction(al, f);
+            }
+            var leaf = try ssa.SsaBuilder.init(al, "edited_leaf", &.{.u64}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            const lp = try leaf.param(0);
+            try leaf.ret(try leaf.add(try leaf.udiv(lp, try leaf.constU64(5)), try leaf.constU64(leaf_delta)));
+            var lf = try leaf.finish();
+            lf.attrs.inlining = .never;
+            const leaf_id = try m.addFunction(al, lf);
+
+            var entry_b = try ssa.SsaBuilder.init(al, "entry", &.{.u64}, .u64);
+            defer entry_b.deinit();
+            entry_b.switchToBlock(try entry_b.createBlock());
+            const x = try entry_b.param(0);
+            try entry_b.ret(try entry_b.call(leaf_id, .u64, &.{x}));
+            const entry = try m.addFunction(al, try entry_b.finish());
+
+            var other_b = try ssa.SsaBuilder.init(al, "other_entry", &.{.u64}, .u64);
+            defer other_b.deinit();
+            other_b.switchToBlock(try other_b.createBlock());
+            const ox = try other_b.param(0);
+            var sum = try other_b.constU64(0);
+            for (helpers) |hid| {
+                sum = try other_b.add(sum, try other_b.call(hid, .u64, &.{ox}));
+            }
+            try other_b.ret(sum);
+            const other_entry = try m.addFunction(al, try other_b.finish());
+            m.entries = try al.dupe(ssa.FnId, &.{ entry, other_entry });
+            return .{ .m = m, .entry = entry };
+        }
+    }.run;
+
+    const opts: saved.Options = .{ .name = "xround-leaf", .goal = .speed };
+    // 1. Cold run records `.xround` snapshot.
+    const cold_mod = try buildMod(a, 11, false);
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &cold_mod.m, .speed, executable.host_vectors, &s, false);
+        try s.finish();
+        const expected = try optimized(a, t.allocator, &cold_mod.m, .speed);
+        try t.expectEqual(@as(usize, 0), s.cross_round_hits);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+    }
+
+    // 2. Warm 0-edit + ID shift restores all surviving functions without opening `opt-1`.
+    const shift_mod = try buildMod(a, 11, true);
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &shift_mod.m, .speed, executable.host_vectors, &s, false);
+        const expected = try optimized(a, t.allocator, &shift_mod.m, .speed);
+        try t.expectEqual(@as(usize, 21), s.cross_round_hits);
+        try t.expect(!s.pack_loaded);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+    }
+
+    // 3. 1-line leaf edit restores all 18 untouched helpers via Tier 2 without opening `opt-1`, bit-identical to cold.
+    const edit_mod = try buildMod(a, 29, false);
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &edit_mod.m, .speed, executable.host_vectors, &s, false);
+        const expected = try optimized(a, t.allocator, &edit_mod.m, .speed);
+        try t.expectEqual(@as(usize, 19), s.cross_round_hits);
+        try t.expect(!s.pack_loaded);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+    }
+    var native_hits: usize = 0;
+    const cached_img = try build(a, t.io, home, .x86_64_linux, &edit_mod.m, &native_hits, opts);
+    const fresh_img = try emit(a, .x86_64_linux, &edit_mod.m, .speed);
+    try t.expectEqualSlices(
+        u8,
+        try fresh_img.link(a, edit_mod.entry, "m"),
+        try cached_img.link(a, edit_mod.entry, "m"),
+    );
+}
+
+test "cross-round speed cache invalidates on callee edits, site-count flips, internal_abi edits, and depth-2 globals" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = ssa.digest;
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    // 1. Site-count `uses == 1` <-> `uses == 2` transitions + callee body edit + internal_abi caller change.
+    const buildSiteMod = struct {
+        fn run(al: A, b_calls_shared: bool, shared_const: u64, b_abi_arg: ?u64) !struct {
+            m: ssa.Module,
+            entry: ssa.FnId,
+        } {
+            var m: ssa.Module = .{};
+            // Medium callee: too big for general auto-inlining, eligible when sole caller (`uses == 1`).
+            var sh = try ssa.SsaBuilder.init(al, "shared_mid", &.{.u64}, .u64);
+            defer sh.deinit();
+            sh.switchToBlock(try sh.createBlock());
+            var acc = try sh.param(0);
+            for (0..45) |k| {
+                acc = try sh.udiv(acc, try sh.constU64(3 + (k % 7)));
+                acc = try sh.add(acc, try sh.constU64(shared_const + k));
+            }
+            try sh.ret(acc);
+            const shared_id = try m.addFunction(al, try sh.finish());
+
+            // Non-inlined ABI target: constant-param specialization depends on all live callers agreeing.
+            var abi_t = try ssa.SsaBuilder.init(al, "abi_target", &.{ .u64, .u64 }, .u64);
+            defer abi_t.deinit();
+            abi_t.switchToBlock(try abi_t.createBlock());
+            const p0 = try abi_t.param(0);
+            const p1 = try abi_t.param(1);
+            try abi_t.ret(try abi_t.add(try abi_t.mul(p0, try abi_t.constU64(3)), p1));
+            var af = try abi_t.finish();
+            af.attrs.inlining = .never;
+            const abi_id = try m.addFunction(al, af);
+
+            // Caller A always calls `shared_mid` and `abi_target(5, x)`.
+            var ca = try ssa.SsaBuilder.init(al, "caller_a", &.{.u64}, .u64);
+            defer ca.deinit();
+            ca.switchToBlock(try ca.createBlock());
+            const xa = try ca.param(0);
+            const r1 = try ca.call(shared_id, .u64, &.{xa});
+            const r2 = try ca.call(abi_id, .u64, &.{ try ca.constU64(5), xa });
+            try ca.ret(try ca.add(r1, r2));
+            var caf = try ca.finish();
+            caf.attrs.inlining = .never;
+            const ca_id = try m.addFunction(al, caf);
+
+            // Caller B optionally calls `shared_mid` and optionally calls `abi_target(b_abi_arg, x)`.
+            var cb = try ssa.SsaBuilder.init(al, "caller_b", &.{.u64}, .u64);
+            defer cb.deinit();
+            cb.switchToBlock(try cb.createBlock());
+            const xb = try cb.param(0);
+            var sb = xb;
+            if (b_calls_shared) sb = try cb.add(sb, try cb.call(shared_id, .u64, &.{xb}));
+            if (b_abi_arg) |arg| sb = try cb.add(sb, try cb.call(abi_id, .u64, &.{ try cb.constU64(arg), xb }));
+            try cb.ret(sb);
+            var cbf = try cb.finish();
+            cbf.attrs.inlining = .never;
+            const cb_id = try m.addFunction(al, cbf);
+
+            // Unrelated helpers that should stay cached across edits.
+            var extras: [10]ssa.FnId = undefined;
+            for (0..extras.len) |k| {
+                var eb = try ssa.SsaBuilder.init(al, "extra", &.{.u64}, .u64);
+                defer eb.deinit();
+                eb.switchToBlock(try eb.createBlock());
+                try eb.ret(try eb.add(try eb.param(0), try eb.constU64(100 + k)));
+                var ef = try eb.finish();
+                ef.attrs.inlining = .never;
+                extras[k] = try m.addFunction(al, ef);
+            }
+
+            var main_b = try ssa.SsaBuilder.init(al, "entry", &.{.u64}, .u64);
+            defer main_b.deinit();
+            main_b.switchToBlock(try main_b.createBlock());
+            const xm = try main_b.param(0);
+            var total = try main_b.add(try main_b.call(ca_id, .u64, &.{xm}), try main_b.call(cb_id, .u64, &.{xm}));
+            for (extras) |eid| total = try main_b.add(total, try main_b.call(eid, .u64, &.{xm}));
+            try main_b.ret(total);
+            const entry = try m.addFunction(al, try main_b.finish());
+            m.entries = try al.dupe(ssa.FnId, &.{entry});
+            return .{ .m = m, .entry = entry };
+        }
+    }.run;
+
+    const cases = [_]struct { b_shared: bool, sh_c: u64, b_abi: ?u64 }{
+        // Cold: sole caller of `shared_mid` (`uses == 1`), sole caller of `abi_target(5, _)`.
+        .{ .b_shared = false, .sh_c = 1, .b_abi = null },
+        // Add 2nd caller of `shared_mid` (`uses` 1 -> 2) and conflicting caller of `abi_target(7, _)`.
+        .{ .b_shared = true, .sh_c = 1, .b_abi = 7 },
+        // Edit `shared_mid` body while keeping 2 callers.
+        .{ .b_shared = true, .sh_c = 9, .b_abi = 7 },
+        // Remove 2nd caller of `shared_mid` (`uses` 2 -> 1) and remove conflicting `abi_target` caller.
+        .{ .b_shared = false, .sh_c = 9, .b_abi = null },
+    };
+    const site_opts: saved.Options = .{ .name = "xround-sites", .goal = .speed };
+    for (cases) |c| {
+        const built = try buildSiteMod(a, c.b_shared, c.sh_c, c.b_abi);
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = site_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &built.m, .speed, executable.host_vectors, &s, false);
+        try s.finish();
+        const expected = try optimized(a, t.allocator, &built.m, .speed);
+        try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+    }
+
+    // 2. Depth-2 fixed global (`outer_g -> inner_g -> byte`): both `opt-1` and cross-round hit and invalidate cleanly.
+    const buildDepth2 = struct {
+        fn run(al: A, inner_val: u8) !ssa.Module {
+            var m: ssa.Module = .{};
+            const inner_g = try m.addGlobal(al, &.{ inner_val, 0, 0, 0, 0, 0, 0, 0 }, 8);
+            try m.pieces.append(al, .{ .at = inner_g, .len = 8, .alignment = 8, .global = true });
+            try m.fix(al, inner_g, 8);
+            const outer_g = try m.addGlobal(al, &@as([8]u8, @splat(0)), 8);
+            try m.pieces.append(al, .{ .at = outer_g, .len = 8, .alignment = 8, .global = true });
+            try m.fix(al, outer_g, 8);
+            try m.data_pointers.append(al, .{
+                .at = outer_g,
+                .len = 8,
+                .object = inner_g,
+                .target = .{ .global = inner_g },
+            });
+
+            var f_b = try ssa.SsaBuilder.init(al, "read_depth2", &.{.u64}, .u64);
+            defer f_b.deinit();
+            f_b.switchToBlock(try f_b.createBlock());
+            const p = try f_b.load64(try f_b.globalAddr(outer_g), 0);
+            const ptr = try f_b.reinterpret(p, .ptr);
+            const v = try f_b.load8(ptr, 0);
+            try f_b.ret(try f_b.add(try f_b.param(0), v));
+            const fid = try m.addFunction(al, try f_b.finish());
+            m.entries = try al.dupe(ssa.FnId, &.{fid});
+            return m;
+        }
+    }.run;
+
+    var mem_files: @import("pack.zig").Files = .{ .a = a };
+    const d2_opts: saved.Options = .{ .name = "xround-depth2", .goal = .speed, .files = &mem_files };
+    const d2_a = try buildDepth2(a, 42);
+    const d2_b = try buildDepth2(a, 99);
+    // Cold run populates both `opt-1` (depth-2 fixed global) and `.xround`.
+    {
+        var s: Session = .{ .home = "/mem", .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = d2_opts };
+        defer s.deinit();
+        _ = try optimizeCached(a, t.allocator, &d2_a, .speed, executable.host_vectors, &s, false);
+        try s.finish();
+    }
+    // Warm `opt-1` without cross-round must hit on the depth-2 fixed global.
+    {
+        var s: Session = .{
+            .home = "/mem",
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = .{},
+            .use_cross_round = false,
+            .options = d2_opts,
+        };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &d2_a, .speed, executable.host_vectors, &s, false);
+        try t.expect(s.hits >= 1);
+        const expected = try optimized(a, t.allocator, &d2_a, .speed);
+        try t.expectEqual(digest.of(&expected.functions.items[0]), digest.of(&actual.functions.items[0]));
+    }
+    // Warm cross-round hit on identical depth-2 global.
+    {
+        var s: Session = .{ .home = "/mem", .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = d2_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &d2_a, .speed, executable.host_vectors, &s, false);
+        try t.expectEqual(@as(usize, 1), s.cross_round_hits);
+        const expected = try optimized(a, t.allocator, &d2_a, .speed);
+        try t.expectEqual(digest.of(&expected.functions.items[0]), digest.of(&actual.functions.items[0]));
+    }
+    // Changing `inner_val` from 42 -> 99 must invalidate and match cold output bit-for-bit.
+    {
+        var s: Session = .{ .home = "/mem", .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = d2_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &d2_b, .speed, executable.host_vectors, &s, false);
+        const expected = try optimized(a, t.allocator, &d2_b, .speed);
+        try t.expectEqual(digest.of(&expected.functions.items[0]), digest.of(&actual.functions.items[0]));
+    }
+    // Corrupted `.xround` sidecar must fall back cleanly with bit-identical output.
+    {
+        var it = mem_files.contents.iterator();
+        while (it.next()) |entry| {
+            if (mem.endsWith(u8, entry.key_ptr.*, ".xround")) {
+                const bad = try a.dupe(u8, entry.value_ptr.*);
+                bad[bad.len - 1] ^= 0xaa;
+                entry.value_ptr.* = bad;
+            }
+        }
+        var s: Session = .{ .home = "/mem", .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = d2_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &d2_b, .speed, executable.host_vectors, &s, false);
+        try t.expectEqual(@as(usize, 0), s.cross_round_hits);
+        const expected = try optimized(a, t.allocator, &d2_b, .speed);
+        try t.expectEqual(digest.of(&expected.functions.items[0]), digest.of(&actual.functions.items[0]));
+    }
+}
+
+test "cross-round speed cache handles devirt impl addition, materialized cone retry, and program budget boundary" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = ssa.digest;
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    // 1. Devirt impl addition: 1 closed target (devirt promoted) -> add 2nd target -> bit-exact to cold.
+    const buildDevirt = struct {
+        fn run(al: A, two_targets: bool) !ssa.Module {
+            var m: ssa.Module = .{};
+            var impl_a = try ssa.SsaBuilder.init(al, "impl_a", &.{.u64}, .u64);
+            defer impl_a.deinit();
+            impl_a.switchToBlock(try impl_a.createBlock());
+            try impl_a.ret(try impl_a.add(try impl_a.param(0), try impl_a.constU64(11)));
+            const a_id = try m.addFunction(al, try impl_a.finish());
+
+            var impl_b = try ssa.SsaBuilder.init(al, "impl_b", &.{.u64}, .u64);
+            defer impl_b.deinit();
+            impl_b.switchToBlock(try impl_b.createBlock());
+            try impl_b.ret(try impl_b.add(try impl_b.param(0), try impl_b.constU64(22)));
+            const b_id = try m.addFunction(al, try impl_b.finish());
+
+            const vt_a = try m.addAlignedRodata(al, &@as([16]u8, @splat(0)), 8);
+            try m.vtable_entries.append(al, .{ .rodata_offset = vt_a + 8, .callee = a_id });
+            const vt_b = try m.addAlignedRodata(al, &@as([16]u8, @splat(0)), 8);
+            try m.vtable_entries.append(al, .{ .rodata_offset = vt_b + 8, .callee = b_id });
+
+            const targets = if (two_targets)
+                try al.dupe(ssa.Devirt.Target, &.{
+                    .{
+                        .type_digest = 1,
+                        .vtable_offset = vt_a + 8,
+                        .span_offset = vt_a,
+                        .span_len = 16,
+                        .callee = a_id,
+                        .impl_crate = 0,
+                    },
+                    .{
+                        .type_digest = 2,
+                        .vtable_offset = vt_b + 8,
+                        .span_offset = vt_b,
+                        .span_len = 16,
+                        .callee = b_id,
+                        .impl_crate = 0,
+                    },
+                })
+            else
+                try al.dupe(ssa.Devirt.Target, &.{
+                    .{
+                        .type_digest = 1,
+                        .vtable_offset = vt_a + 8,
+                        .span_offset = vt_a,
+                        .span_len = 16,
+                        .callee = a_id,
+                        .impl_crate = 0,
+                    },
+                });
+            m.devirt.targets = targets;
+            m.devirt.sites = try al.dupe(ssa.Devirt.Site, &.{.{
+                .slot = 0,
+                .digest = 0x1234,
+                .targets_start = 0,
+                .targets_len = @intCast(targets.len),
+                .closed = true,
+                .slot_offset = 8,
+            }});
+
+            var caller = try ssa.SsaBuilder.init(al, "dispatch", &.{ .ptr, .u64 }, .u64);
+            defer caller.deinit();
+            caller.switchToBlock(try caller.createBlock());
+            const vtbl = try caller.param(0);
+            const arg = try caller.param(1);
+            const slot = try caller.load32(vtbl, 8);
+            const fn_ptr = try caller.reinterpret(slot, .ptr);
+            const res = try caller.callIndirect(fn_ptr, .u64, &.{arg});
+            try caller.ret(res);
+            var caller_fn = try caller.finish();
+            caller_fn.insts.items(.aux)[slot] = 0;
+            const caller_id = try m.addFunction(al, caller_fn);
+            m.entries = try al.dupe(ssa.FnId, &.{caller_id});
+            return m;
+        }
+    }.run;
+
+    const devirt_opts: saved.Options = .{ .name = "xround-devirt", .goal = .speed };
+    const dv1 = try buildDevirt(a, false);
+    const dv2 = try buildDevirt(a, true);
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = devirt_opts };
+        defer s.deinit();
+        _ = try optimizeCached(a, t.allocator, &dv1, .speed, executable.host_vectors, &s, false);
+        try s.finish();
+    }
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = devirt_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &dv1, .speed, executable.host_vectors, &s, false);
+        try t.expect(s.cross_round_hits >= 1);
+        const expected = try optimized(a, t.allocator, &dv1, .speed);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+    }
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = devirt_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &dv2, .speed, executable.host_vectors, &s, false);
+        const expected = try optimized(a, t.allocator, &dv2, .speed);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+    }
+
+    // 2. Materialized direct call via fixed global `DataPointer` (`retry_cone` widens `Cone(Dirty)` and hits Tier 2).
+    const buildMat = struct {
+        fn run(al: A, dirty_const: u64) !ssa.Module {
+            var m: ssa.Module = .{};
+            var helper = try ssa.SsaBuilder.init(al, "small_helper", &.{.u64}, .u64);
+            defer helper.deinit();
+            helper.switchToBlock(try helper.createBlock());
+            try helper.ret(try helper.add(try helper.param(0), try helper.constU64(7)));
+            const helper_id = try m.addFunction(al, try helper.finish());
+
+            const fn_slot = try m.addGlobal(al, &@as([8]u8, @splat(0)), 8);
+            try m.pieces.append(al, .{ .at = fn_slot, .len = 8, .alignment = 8, .global = true });
+            try m.fix(al, fn_slot, 8);
+            try m.data_pointers.append(al, .{ .at = fn_slot, .len = 8, .target = .{ .function = helper_id } });
+
+            var clean_ids: [16]ssa.FnId = undefined;
+            for (0..clean_ids.len) |k| {
+                var cb = try ssa.SsaBuilder.init(al, "clean_fn", &.{.u64}, .u64);
+                defer cb.deinit();
+                cb.switchToBlock(try cb.createBlock());
+                const x = try cb.param(0);
+                try cb.ret(try cb.add(try cb.udiv(x, try cb.constU64(k + 3)), try cb.constU64(k + 1)));
+                var cf = try cb.finish();
+                cf.attrs.inlining = .never;
+                clean_ids[k] = try m.addFunction(al, cf);
+            }
+
+            // Dirty entry loads `helper_id` through fixed global `fn_slot` so round-0 `loads` materializes `.call`.
+            var db = try ssa.SsaBuilder.init(al, "dirty_mat", &.{.u64}, .u64);
+            defer db.deinit();
+            db.switchToBlock(try db.createBlock());
+            const dx = try db.param(0);
+            const fp = try db.load64(try db.globalAddr(fn_slot), 0);
+            const call_res = try db.callIndirect(try db.reinterpret(fp, .ptr), .u64, &.{dx});
+            try db.ret(try db.add(call_res, try db.constU64(dirty_const)));
+            const dirty_id = try m.addFunction(al, try db.finish());
+
+            var main_b = try ssa.SsaBuilder.init(al, "other_entry", &.{.u64}, .u64);
+            defer main_b.deinit();
+            main_b.switchToBlock(try main_b.createBlock());
+            const mx = try main_b.param(0);
+            var sum = try main_b.constU64(0);
+            for (clean_ids) |cid| sum = try main_b.add(sum, try main_b.call(cid, .u64, &.{mx}));
+            try main_b.ret(sum);
+            const other_id = try m.addFunction(al, try main_b.finish());
+            m.entries = try al.dupe(ssa.FnId, &.{ dirty_id, other_id });
+            return m;
+        }
+    }.run;
+
+    const mat_opts: saved.Options = .{ .name = "xround-mat", .goal = .speed };
+    const mat1 = try buildMat(a, 10);
+    const mat2 = try buildMat(a, 20);
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = mat_opts };
+        defer s.deinit();
+        _ = try optimizeCached(a, t.allocator, &mat1, .speed, executable.host_vectors, &s, false);
+        try s.finish();
+    }
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = mat_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &mat2, .speed, executable.host_vectors, &s, false);
+        try t.expect(s.cross_round_hits >= 16);
+        try t.expect(!s.pack_loaded);
+        const expected = try optimized(a, t.allocator, &mat2, .speed);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+    }
+
+    // 3. Global program budget exhaustion boundary: both same-budget and shifted-budget edits stay bit-exact.
+    const buildBudget = struct {
+        fn run(al: A, leaf_val: u64, extra_ops: usize) !ssa.Module {
+            var m: ssa.Module = .{};
+            // Inlinable medium callee (~105 insts); 20 callers * 12 calls > 16,384 global budget ceiling.
+            var med = try ssa.SsaBuilder.init(al, "med_callee", &.{.u64}, .u64);
+            defer med.deinit();
+            med.switchToBlock(try med.createBlock());
+            var mv = try med.param(0);
+            for (0..50) |k| {
+                mv = try med.udiv(mv, try med.constU64(3 + (k % 5)));
+                mv = try med.add(mv, try med.constU64(k + 1));
+            }
+            try med.ret(mv);
+            const med_id = try m.addFunction(al, try med.finish());
+
+            var callers: [20]ssa.FnId = undefined;
+            for (0..callers.len) |k| {
+                var cb = try ssa.SsaBuilder.init(al, "budget_caller", &.{.u64}, .u64);
+                defer cb.deinit();
+                cb.switchToBlock(try cb.createBlock());
+                var acc = try cb.param(0);
+                for (0..12) |_| acc = try cb.call(med_id, .u64, &.{acc});
+                try cb.ret(try cb.add(acc, try cb.constU64(k)));
+                var cf = try cb.finish();
+                cf.attrs.inlining = .never;
+                callers[k] = try m.addFunction(al, cf);
+            }
+
+            var leaf = try ssa.SsaBuilder.init(al, "budget_leaf", &.{.u64}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            var lv = try leaf.add(try leaf.param(0), try leaf.constU64(leaf_val));
+            for (0..extra_ops) |k| lv = try leaf.udiv(lv, try leaf.constU64(3 + (k % 5)));
+            try leaf.ret(lv);
+            var lf = try leaf.finish();
+            lf.attrs.inlining = .never;
+            const leaf_id = try m.addFunction(al, lf);
+
+            var entries: [21]ssa.FnId = undefined;
+            @memcpy(entries[0..20], &callers);
+            entries[20] = leaf_id;
+            m.entries = try al.dupe(ssa.FnId, &entries);
+            return m;
+        }
+    }.run;
+
+    const bud_opts: saved.Options = .{ .name = "xround-budget", .goal = .speed };
+    const bud_cold = try buildBudget(a, 1, 0);
+    const bud_same = try buildBudget(a, 2, 0);
+    const bud_grow = try buildBudget(a, 2, 400);
+    {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = bud_opts };
+        defer s.deinit();
+        _ = try optimizeCached(a, t.allocator, &bud_cold, .speed, executable.host_vectors, &s, false);
+        try s.finish();
+    }
+    for ([_]ssa.Module{ bud_same, bud_grow }) |bm| {
+        var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = bud_opts };
+        defer s.deinit();
+        const actual = try optimizeCached(a, t.allocator, &bm, .speed, executable.host_vectors, &s, false);
+        const expected = try optimized(a, t.allocator, &bm, .speed);
+        try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
     }
 }

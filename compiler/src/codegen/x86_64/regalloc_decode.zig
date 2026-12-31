@@ -1711,7 +1711,12 @@ fn decodeVexBody(
             const imm = r.byte();
             return .{ .kind = .op, .rd = reg_x, .a = rm_x, .width = vec_width, .upper = !wide_vec and imm == 0xee };
         },
-        0xd7 => if (w == 0) return if (gpr(m.reg) == SP) null else .{ .kind = .op, .rd = gpr(m.reg), .a = rm_x },
+        0xd7 => if (w == 0) return if (gpr(m.reg) == SP) null else .{
+            .kind = .op,
+            .rd = gpr(m.reg),
+            .a = rm_x,
+            .width = vec_width,
+        },
         else => {},
     };
     if (!wide_vec and (pp == 2 or pp == 3) and w == 1) switch (op) {
@@ -2002,9 +2007,12 @@ fn decodeEvex(r: *Reader) ?Step {
         return null;
     }
 
-    if (map == 2 and pp == 2 and vvvv == 0 and x_bit == 0 and b3 == 0) {
-        if (op == 0x28 or op == 0x38) {
+    if (map == 2 and pp == 2 and vvvv == 0) {
+        if ((op == 0x28 or op == 0x38) and x_bit == 0 and b3 == 0) {
             return .{ .kind = .op, .rd = reg_x, .a = K0 + (m.rm & 7), .width = vec_width };
+        }
+        if (op == 0x29 and w == 0 and r3 == 0 and r4 == 0) {
+            return .{ .kind = .op, .rd = K0 + (m.reg & 7), .a = rm_x, .width = vec_width };
         }
         return null;
     }

@@ -892,7 +892,7 @@ pub const Crate = struct {
 
     /// Whether a function around the item of `owner` binds the name before that item, in a block still open there.
     /// Only a name that means nothing asks.
-    fn outerLocal(c: *const Crate, owner: Def, name: Symbol) bool {
+    fn outerLocal(c: *Crate, owner: Def, name: Symbol) A.Error!bool {
         const rows = c.home(owner).rows;
         const parents = rows.items(.parent);
         const places = rows.items(.place);
@@ -901,7 +901,7 @@ pub const Crate = struct {
             if (!c.isBlock(parents[item.index])) continue;
             var body = parents[item.index];
             while (c.isBlock(body)) body = parents[body.index];
-            if (body != c.table.root and c.binds(places[body.index], places[item.index], name)) return true;
+            if (body != c.table.root and try c.binds(places[body.index], places[item.index], name)) return true;
         }
         return false;
     }
@@ -911,23 +911,119 @@ pub const Crate = struct {
         return d != c.table.root and r.kind == .module and r.name == .empty;
     }
 
-    fn binds(c: *const Crate, body: Place, item: Place, name: Symbol) bool {
+    fn binds(c: *Crate, body: Place, item: Place, name: Symbol) A.Error!bool {
         if (body.buffer != item.buffer) return false;
         const t = c.ast(body.buffer);
-        const tags = c.view(body.buffer).tokens.tags;
-        const first = @backingInt(t.token(body.node));
-        var i = @backingInt(t.token(item.node));
+        const v = c.view(body.buffer);
+        const tags = v.tokens.tags;
+        const item_tok = @backingInt(t.token(item.node));
+        var first = @backingInt(t.token(body.node));
+        var root = body.node;
+        if (t.tag(body.node) == .item_fn) {
+            const f = t.as(.item_fn, body.node);
+            if (f.body != .none) {
+                const blk_start = @backingInt(t.token(f.body));
+                if (item_tok >= blk_start) {
+                    if (try paramsBind(c, body.buffer, t, v, f.params, name)) return true;
+                    first = blk_start;
+                    root = f.body;
+                }
+            }
+        }
+        if (item_tok <= first) return false;
+        const top = c.scratch.mark();
+        defer c.scratch.rewind(top);
+        const a = c.scratch.allocator();
+        var hits: List(u32) = .empty;
+        var i = item_tok;
         var closed: usize = 0;
         while (i > first) {
             i -= 1;
             switch (tags[i]) {
+                .eof => break,
                 .r_brace => closed += 1,
                 .l_brace => closed -|= 1,
-                else => if (closed == 0 and c.view(body.buffer).tokens.text.at(i) == name) for (0..t.len()) |n| {
-                    const node: tree.Index = @fromBackingInt(@as(u32, @intCast(n)));
-                    if (t.tag(node) == .pat_bind and @backingInt(t.as(.pat_bind, node).name) == i) return true;
-                },
+                else => if (closed == 0 and v.tokens.text.at(i) == name) try hits.append(a, i),
             }
+        }
+        if (hits.items.len == 0) return false;
+        // Spliced bodies live exclusively in `t.grown`, so skip `t.kept` when `root` was spliced.
+        if (t.grown) |g| {
+            if (hasPatBindInSlice(t, g.rows.items(.tag), t.kept.tags.len, hits.items)) return true;
+        }
+        return @backingInt(root) < t.kept.tags.len and hasPatBindInSlice(t, t.kept.tags, 0, hits.items);
+    }
+
+    fn paramsBind(
+        c: *Crate,
+        buffer: ids.Buffer,
+        t: *const tree.Tree,
+        v: tt.View,
+        params: tree.List,
+        name: Symbol,
+    ) A.Error!bool {
+        const list = t.list(params);
+        if (list.len == 0) return false;
+        const top = c.scratch.mark();
+        defer c.scratch.rewind(top);
+        const a = c.scratch.allocator();
+        var work: List(tree.Index) = .empty;
+        for (list) |param| {
+            if (t.tag(param) != .param or !c.active(.{ .buffer = buffer, .node = param })) continue;
+            const pat = t.as(.param, param).pat;
+            if (pat != .none) try work.append(a, pat);
+        }
+        while (work.pop()) |pat| {
+            switch (t.get(pat)) {
+                .pat_bind => |x| {
+                    if (v.tokens.text.at(@backingInt(x.name)) == name) return true;
+                    if (x.sub != .none) try work.append(a, x.sub);
+                },
+                .pat_field => |x| {
+                    if (c.active(.{ .buffer = buffer, .node = pat }) and x.pat != .none) try work.append(a, x.pat);
+                },
+                inline .pat_ref, .pat_deref, .pat_box, .pat_paren, .pat_guard => |x| {
+                    if (x.pat != .none) try work.append(a, x.pat);
+                },
+                inline .pat_tuple, .pat_slice, .pat_tuple_struct => |x| try work.appendSlice(a, t.list(x.elems)),
+                .pat_struct => |x| try work.appendSlice(a, t.list(x.fields)),
+                .pat_or => |x| try work.appendSlice(a, t.list(x.alts)),
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// `hits` holds strictly descending token indices where `name` appeared at open brace depth.
+    fn hasPatBindInSlice(
+        t: *const tree.Tree,
+        node_tags: []const tree.Tag,
+        base: usize,
+        hits: []const u32,
+    ) bool {
+        debug.assert(hits.len != 0);
+        const max_hit = hits[0];
+        const min_hit = hits[hits.len - 1];
+        debug.assert(max_hit >= min_hit);
+        var at: usize = 0;
+        while (mem.findScalarPos(tree.Tag, node_tags, at, .pat_bind)) |idx| {
+            at = idx + 1;
+            const node: tree.Index = @fromBackingInt(@as(u32, @intCast(base + idx)));
+            const tok = @backingInt(t.as(.pat_bind, node).name);
+            if (tok < min_hit or tok > max_hit) continue;
+            if (containsDescending(hits, tok)) return true;
+        }
+        return false;
+    }
+
+    fn containsDescending(hits: []const u32, target: u32) bool {
+        var lo: usize = 0;
+        var hi: usize = hits.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const v = hits[mid];
+            if (v == target) return true;
+            if (v > target) lo = mid + 1 else hi = mid;
         }
         return false;
     }
@@ -1130,7 +1226,7 @@ pub const Crate = struct {
             c.reader == .body and c.reader.body.constants != 0;
         const code: defs.Code = problem orelse if (outer)
             .outer_parameter
-        else if (!global and seg.len == 1 and ns == .values and c.outerLocal(owner, seg[0]))
+        else if (!global and seg.len == 1 and ns == .values and try c.outerLocal(owner, seg[0]))
             if (in_constant) .constant_local else .outer_local
         else
             .unresolved_path;
