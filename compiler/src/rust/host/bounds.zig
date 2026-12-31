@@ -244,7 +244,9 @@ test "rust.host.bounds worker.c has the same numbers, and reads the bounds in th
     try testing.expectEqual(1, mem.count(u8, all, fmt.comptimePrint("MAX_PROCESSES = {d} ", .{Limits.processes_max})));
     const joined = try mem.replaceOwned(u8, testing.allocator, all, "\"\n    \"", "");
     defer testing.allocator.free(joined);
-    try testing.expectEqual(1, mem.count(u8, joined, fmt.comptimePrint("\"{f}\"", .{std.zig.fmtString(protocol)})));
+    const literal = try fmt.allocPrint(testing.allocator, "\"{f}\"", .{std.zig.fmtString(protocol)});
+    defer testing.allocator.free(literal);
+    try testing.expectEqual(1, mem.count(u8, joined, literal));
 }
 
 test "rust.host.bounds the protocol has every option that a worker knows" {
