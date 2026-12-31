@@ -3,10 +3,13 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Address = @import("address.zig");
+const derived = @import("derived.zig");
 const Bits = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const mem = std.mem;
+const assert = std.debug.assert;
 pub const UNWRITTEN: Id = NONE - 1;
 const Memory = @This();
 
@@ -89,8 +92,8 @@ pub const Place = struct {
     /// Resolves single-root pointer phis (such as induction pointers `p = phi(base, p + stride)` or
     /// `gap = phi(base, p)`) to their unique common base when every non-cyclic incoming edge agrees.
     fn phiRoot(f: *const ssa.Function, start: Id, through: bool, allow_reinterpret: bool) ?Id {
-        std.debug.assert(start < f.insts.len);
-        std.debug.assert(f.insts.items(.op)[start] == .phi);
+        assert(start < f.insts.len);
+        assert(f.insts.items(.op)[start] == .phi);
         var seen: [16]Id = undefined;
         var seen_len: usize = 1;
         seen[0] = start;
@@ -104,7 +107,7 @@ pub const Place = struct {
                 const step = linear(f, inc.value, through, allow_reinterpret);
                 if (step.from >= f.insts.len or !isWord(f, step.from)) return null;
                 if (f.insts.items(.op)[step.from] == .phi) {
-                    if (std.mem.findScalar(Id, seen[0..seen_len], step.from) != null) continue;
+                    if (mem.findScalar(Id, seen[0..seen_len], step.from) != null) continue;
                     if (seen_len >= seen.len) return null;
                     seen[seen_len] = step.from;
                     seen_len += 1;
@@ -214,7 +217,7 @@ pub const Place = struct {
     }
 
     fn pushWork(work: *[16]Id, seen: *[16]Id, len: *usize, id: Id) bool {
-        if (std.mem.findScalar(Id, seen[0..len.*], id) != null) return true;
+        if (mem.findScalar(Id, seen[0..len.*], id) != null) return true;
         if (len.* >= work.len) return false;
         work[len.*] = id;
         seen[len.*] = id;
@@ -233,6 +236,17 @@ pub const Place = struct {
         return b -% a < n or a -% b < m;
     }
 };
+
+/// Whether `i` is a non-unwinding C-library `call_indirect` that writes no memory
+/// (`memcmp`, `bcmp`, `strlen`, or a zero-length `memcpy`/`memmove`/`memset`).
+pub fn isReadOnlyLibrary(module: ?*const ssa.Module, f: *const ssa.Function, i: usize) bool {
+    if (f.unwinds(i)) return false;
+    const kind = derived.library(module, f, i) orelse return false;
+    if (kind.isReadOnly()) return true;
+    const args = f.callArgsOf(i);
+    return args.len >= 3 and args[2] < f.insts.len and
+        f.insts.items(.op)[args[2]] == .const_u64 and f.constValueAt(args[2]) == 0;
+}
 
 const Base = enum { slot, parameter, scoped, global, literal, heap, unknown };
 
@@ -296,11 +310,45 @@ pub const Access = struct {
             f.param_noalias_mask & (@as(u32, 1) << @intCast(x.aux)) != 0;
     }
 
-    /// What call `i` writes when its callee writes only through the first argument. Null: anything.
-    pub fn ofCall(f: *const ssa.Function, i: usize, callees: ssa.CalleeFacts) ?Access {
+    /// Byte range accessed behind `ptr` for an optional length operand. Positive constant lengths
+    /// within `u32` produce an exact span; dynamic, zero, or oversized lengths yield a whole-root access.
+    pub fn ofRange(f: *const ssa.Function, ptr: Id, len_id: ?Id) Access {
+        if (len_id) |lid| {
+            if (lid < f.insts.len and f.insts.items(.op)[lid] == .const_u64) {
+                const len = f.constValueAt(lid);
+                if (len > 0 and len <= std.math.maxInt(u32)) {
+                    return Access.init(f, ptr, 0, @intCast(len));
+                }
+            }
+        }
+        var access = Access.init(f, ptr, 0, 0);
+        access.ptr = NONE;
+        access.origin.known = false;
+        // Unknown-range accesses behind a nullable heap pointer may reach outside the null guard page.
+        if (access.base == .heap) access.base = .unknown;
+        return access;
+    }
+
+    /// What call `i` writes when its callee writes only through the first argument (direct `.call` with
+    /// `writes_only_arg0`, or mutating C-library `.call_indirect` such as `memcpy`/`memmove`/`memset`).
+    /// Null: anything.
+    pub fn ofCall(
+        f: *const ssa.Function,
+        i: usize,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) ?Access {
         const x = f.insts.get(i);
         // What a callee wrote before it unwinds is not among its facts.
-        if (x.op != .call or x.aux >= callees.len or x.ty.isPair() or x.rhs == 0 or f.unwinds(i)) return null;
+        if (x.ty.isPair() or x.rhs == 0 or f.unwinds(i)) return null;
+        if (x.op == .call_indirect) {
+            const kind = derived.library(module, f, i) orelse return null;
+            if (!kind.writesDst()) return null;
+            const args = f.callArgsOf(i);
+            assert(args.len >= 3);
+            return Access.ofRange(f, args[0], args[2]);
+        }
+        if (x.op != .call or x.aux >= callees.len) return null;
         const does = callees[x.aux];
         if (!does.writes_only_arg0) return null;
         const ptr = f.callArgsOf(i)[0];
@@ -451,25 +499,81 @@ pub const Access = struct {
     }
 };
 
+const max_zero_ext_nodes = 128;
+const max_zero_ext_or_depth: u8 = 2;
+
 /// Whether `id` is already proven zero-extended to `width` bytes (1, 2, or 4) on a 64-bit word.
+/// Uses a bounded, deduplicated worklist so shared `select` DAGs resolve without tree blowup.
 /// SSA shift counts wrap modulo 64, so `lsr` must test the effective 6-bit shift count.
 pub fn zeroExtended(f: *const ssa.Function, id: Id, width: u32) bool {
-    std.debug.assert(width == 1 or width == 2 or width == 4 or width == 8);
+    assert(width == 1 or width == 2 or width == 4 or width == 8);
     if (width >= 8) return true;
+    return zeroExtendedWalk(f, id, width, max_zero_ext_or_depth);
+}
+
+fn isLeafZeroExt(f: *const ssa.Function, id: Id, width: u32, mask: u64) bool {
+    if (id >= f.insts.len) return false;
     const x = f.insts.get(id);
-    const mask = (@as(u64, 1) << @intCast(width * 8)) - 1;
+    if (!x.ty.isInt()) return false;
     return switch (x.op) {
         .const_u64 => x.constVal() <= mask,
         .load8, .load16, .load32 => x.op.accessWidth() <= width,
-        .bit_and => (f.insts.items(.op)[x.lhs] == .const_u64 and f.constValueAt(x.lhs) <= mask) or
-            (f.insts.items(.op)[x.rhs] == .const_u64 and f.constValueAt(x.rhs) <= mask),
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
+        .ror32 => width >= 4,
         .lsr => blk: {
-            if (x.ty != .u64 or f.insts.items(.op)[x.rhs] != .const_u64) break :blk false;
+            if (x.ty != .u64 or x.rhs >= f.insts.len or f.insts.items(.op)[x.rhs] != .const_u64) break :blk false;
             const by: u6 = @truncate(f.constValueAt(x.rhs));
             break :blk by >= 64 - width * 8;
         },
         else => false,
     };
+}
+
+fn pushZeroExt(work: *[max_zero_ext_nodes]Id, len: *usize, id: Id) bool {
+    if (mem.findScalar(Id, work[0..len.*], id) != null) return true;
+    if (len.* >= work.len) return false;
+    work[len.*] = id;
+    len.* += 1;
+    return true;
+}
+
+fn zeroExtendedWalk(f: *const ssa.Function, start: Id, width: u32, or_depth: u8) bool {
+    var work: [max_zero_ext_nodes]Id = undefined;
+    var seen_len: usize = 1;
+    work[0] = start;
+    var head: usize = 0;
+    const mask = (@as(u64, 1) << @intCast(width * 8)) - 1;
+    while (head < seen_len) : (head += 1) {
+        const cur = work[head];
+        if (cur >= f.insts.len) return false;
+        const x = f.insts.get(cur);
+        if (!x.ty.isInt()) return false;
+        if (isLeafZeroExt(f, cur, width, mask)) continue;
+        switch (x.op) {
+            .copy => {
+                if (!pushZeroExt(&work, &seen_len, x.lhs)) return false;
+            },
+            .select => {
+                if (!pushZeroExt(&work, &seen_len, x.rhs)) return false;
+                if (!pushZeroExt(&work, &seen_len, x.aux)) return false;
+            },
+            .bit_or, .bit_xor => {
+                if (!pushZeroExt(&work, &seen_len, x.lhs)) return false;
+                if (!pushZeroExt(&work, &seen_len, x.rhs)) return false;
+            },
+            .bit_and => {
+                if (isLeafZeroExt(f, x.lhs, width, mask) or isLeafZeroExt(f, x.rhs, width, mask)) continue;
+                if (or_depth == 0) return false;
+                if (!zeroExtendedWalk(f, x.lhs, width, or_depth - 1) and
+                    !zeroExtendedWalk(f, x.rhs, width, or_depth - 1))
+                {
+                    return false;
+                }
+            },
+            else => return false,
+        }
+    }
+    return true;
 }
 
 /// Objects whose address never escapes beyond direct loads/stores, address arithmetic, comparisons, and `.lent` calls:
@@ -478,29 +582,75 @@ pub const Private = struct {
     params: u32 = 0,
     locals: Bits = .{ .words = &.{}, .bit_len = 0 },
 
-    pub fn init(a: Allocator, f: *const ssa.Function, callees: ssa.CalleeFacts) !Private {
+    pub fn init(
+        a: Allocator,
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) !Private {
         const n = f.insts.len;
         var params = f.param_noalias_mask;
         var locals = try Bits.init(a, n);
+        errdefer locals.deinit(a);
         var any_local = false;
-        for (f.insts.items(.op), 0..) |op, i| {
+        var need_uses = false;
+        for (f.insts.items(.op), f.insts.items(.ty), 0..) |op, ty, i| {
             if (op == .stack_alloc or (op == .call_indirect and Access.isFreshHeap(f, @intCast(i)))) {
                 locals.set(i);
                 any_local = true;
             }
+            if (op == .call_indirect and ty != .void and module != null) {
+                if (derived.library(module, f, i)) |kind| {
+                    if (kind.returnsDst()) need_uses = true;
+                }
+            }
         }
-        if (params != 0 or any_local) scanEscapes(f, callees, &params, if (any_local) locals else null);
+        if (params != 0 or any_local) {
+            var used: ?Bits = null;
+            defer if (used) |*u| u.deinit(a);
+            if (need_uses) {
+                var bits = try Bits.init(a, n);
+                for (0..n) |i| {
+                    var inputs = f.operands(i);
+                    while (inputs.next()) |use| if (use.value < n) bits.set(use.value);
+                }
+                used = bits;
+            }
+            scanEscapes(f, callees, module, &params, if (any_local) locals else null, used);
+        }
         return .{ .params = params, .locals = locals };
     }
 
     /// Zero-allocation parameter-only slice of `Private.init`.
-    pub fn unsharedParams(f: *const ssa.Function, callees: ssa.CalleeFacts) u32 {
+    pub fn unsharedParams(
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) u32 {
         var params = f.param_noalias_mask;
-        if (params != 0) scanEscapes(f, callees, &params, null);
+        if (params != 0) scanEscapes(f, callees, module, &params, null, null);
         return params;
     }
 
-    fn scanEscapes(f: *const ssa.Function, callees: ssa.CalleeFacts, params: *u32, locals: ?Bits) void {
+    fn hasUse(f: *const ssa.Function, id: Id, used: ?Bits) bool {
+        if (used) |bits| return bits.get(id);
+        const n = f.insts.len;
+        if (n > 2048) return true;
+        for (0..n) |j| {
+            var inputs = f.operands(j);
+            while (inputs.next()) |use| if (use.value == id) return true;
+        }
+        return false;
+    }
+
+    fn scanEscapes(
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+        params: *u32,
+        locals: ?Bits,
+        used: ?Bits,
+    ) void {
         const n = f.insts.len;
         for (0..n) |i| {
             const x = f.insts.get(i);
@@ -516,7 +666,7 @@ pub const Private = struct {
                 switch (x.op) {
                     .load8, .load16, .load32, .load64, .load128 => continue,
                     .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
-                    .copy, .reinterpret, .add, .sub, .gep => {
+                    .copy, .reinterpret, .add, .sub, .gep, .phi => {
                         const next = Place.of(f, @intCast(i), true);
                         if (next.from == origin and
                             (from.op != .call_indirect or (next.known and next.at < ssa.smallest_page)))
@@ -526,6 +676,16 @@ pub const Private = struct {
                     },
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
                     .call => if (callBorrows(f, callees, i, use.value)) continue,
+                    .call_indirect => if (use.kind == .argument and !f.unwinds(i)) {
+                        if (derived.library(module, f, i)) |kind| {
+                            assert(use.index >= x.lhs);
+                            const arg_idx = use.index - x.lhs;
+                            const dst_unused = x.ty == .void or !hasUse(f, @intCast(i), used);
+                            const safe_arg = (arg_idx == 0 and (kind.isReadOnly() or dst_unused)) or
+                                (arg_idx == 1 and kind.readsSrc());
+                            if (safe_arg) continue;
+                        }
+                    },
                     else => {},
                 }
                 if (is_param) params.* &= ~(@as(u32, 1) << @intCast(from.aux));
@@ -562,8 +722,23 @@ pub const Private = struct {
         return ops[a] == .param and ops[b] == .param and f.insts.items(.aux)[a] == f.insts.items(.aux)[b];
     }
 
-    /// Whether call `i` may write through an address derived from `access.origin.from`.
-    pub fn clobberedByCall(f: *const ssa.Function, callees: ssa.CalleeFacts, i: Id, access: Access) bool {
+    /// Whether call `i` (direct `.call` or C-library `.call_indirect`) may write through
+    /// an address derived from `access.origin.from`.
+    pub fn clobberedByCall(
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+        i: Id,
+        access: Access,
+    ) bool {
+        const op = f.insts.items(.op)[i];
+        if (op == .call_indirect) {
+            const kind = derived.library(module, f, i) orelse return false;
+            if (!kind.writesDst()) return false;
+            const args = f.callArgsOf(i);
+            return args.len != 0 and sameRoot(f, Place.of(f, args[0], true).from, access.origin.from);
+        }
+        assert(op == .call);
         for (f.callArgsOf(i), 0..) |arg, k| {
             if (sameRoot(f, Place.of(f, arg, true).from, access.origin.from) and
                 !ssa.Attributes.takes(callees, .unwritten, f, i, k))
@@ -754,7 +929,12 @@ pub const LoopWrites = struct {
         return writes.len == 0 and writes.call_len == 0 and !writes.opaque_writes and !writes.barrier;
     }
 
-    pub fn collect(f: *const ssa.Function, members: []const u32, callees: ssa.CalleeFacts) ?LoopWrites {
+    pub fn collect(
+        f: *const ssa.Function,
+        members: []const u32,
+        callees: ssa.CalleeFacts,
+        module: ?*const ssa.Module,
+    ) ?LoopWrites {
         var writes = LoopWrites{};
         const ops = f.insts.items(.op);
         const auxs = f.insts.items(.aux);
@@ -768,7 +948,7 @@ pub const LoopWrites = struct {
                 if (op == .call) {
                     const target = auxs[i];
                     if (target < callees.len and (callees[target].readonly or callees[target].noreturn_)) continue;
-                    if (Access.ofCall(f, i, callees)) |addr| {
+                    if (Access.ofCall(f, i, callees, module)) |addr| {
                         writes.addDef(f, addr);
                     } else {
                         writes.opaque_writes = true;
@@ -782,8 +962,14 @@ pub const LoopWrites = struct {
                     continue;
                 }
                 if (op == .call_indirect) {
-                    // Private objects never escape to indirect calls, so they survive opaque indirect calls.
-                    writes.opaque_writes = true;
+                    if (isReadOnlyLibrary(module, f, i)) continue;
+                    if (Access.ofCall(f, i, callees, module)) |addr| {
+                        writes.addDef(f, addr);
+                    } else {
+                        // Private objects never escape to unknown indirect calls, so they survive opaque indirect
+                        // calls.
+                        writes.opaque_writes = true;
+                    }
                     continue;
                 }
                 if (!op.isStore()) return null;
@@ -826,7 +1012,7 @@ pub const LoopWrites = struct {
         if (writes.opaque_writes) {
             if (!is_alone) return false;
             for (writes.calls[0..writes.call_len]) |call| {
-                if (Private.clobberedByCall(f, callees, call, addr)) return false;
+                if (Private.clobberedByCall(f, callees, null, call, addr)) return false;
             }
         }
         for (writes.defs[0..writes.len]) |def| {
@@ -1032,4 +1218,395 @@ test "Place.of recognizes scaled integer counter offsets and enclosing borrow sc
     // Inner borrow separated from `p_borrow` by `reinterpret -> add(8) -> reinterpret` must NOT inherit scope 1.
     const reint_acc = Access.init(&f, f_p_reint_inner, 0, 8);
     try t.expect(reint_acc.overlaps(q_acc, &f));
+}
+
+test "Private keeps single-root pointer-phi stack slots private and rejects mixed-root phis" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |mixed| {
+        var b = try ssa.SsaBuilder.init(a, "phi_private", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .ptr);
+
+        b.switchToBlock(entry);
+        const ext = try b.param(0);
+        const n = try b.param(1);
+        const slot = try b.stackAlloc(64, 8);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, slot);
+        try b.jump(head);
+
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const p = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        try b.store32(p, i, 0);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.writeVar(1, body, if (mixed) ext else try b.add(p, try b.constU64(4)));
+        try b.jump(head);
+        try b.sealBlock(head);
+
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(try b.load32(slot, 0));
+
+        var f = try b.finish();
+        defer f.deinit(a);
+        try ssa.validateFunc(a, &f, null);
+
+        var priv = try Private.init(a, &f, &.{}, null);
+        defer priv.locals.deinit(a);
+        const slot_id: Id = @intCast(mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
+        try t.expectEqual(!mixed, priv.alone(&f, Access.init(&f, slot_id, 0, 4)));
+    }
+}
+
+test "zeroExtended tracks copy, select, bitwise ops, depth bound, and rejects non-zero-extended arms" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "zero_ext", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const x = try b.param(1);
+    const cond = try b.param(2);
+
+    const l8 = try b.load8(p, 0);
+    const l16 = try b.load16(p, 2);
+    const l32 = try b.load32(p, 4);
+    const c_ff = try b.constU64(0xff);
+    const c_100 = try b.constU64(0x100);
+
+    // Positive cases for width=4, width=2, width=1.
+    const sel_ok32 = try b.select(.u64, cond, l32, l16);
+    const sel_copy = try b.know(sel_ok32, .{});
+    const and_ok16 = try b.bitAnd(x, l16);
+    const or_ok8 = try b.bitOr(l8, c_ff);
+    const xor_ok32 = try b.bitXor(sel_copy, and_ok16);
+    // Depth-5 shared DAG chain: copy -> copy -> select -> bit_or -> bit_xor -> load8.
+    const d1 = try b.bitXor(l8, c_ff);
+    const d2 = try b.bitOr(d1, l8);
+    const d3 = try b.select(.u64, cond, d2, l8);
+    const d4 = try b.know(d3, .{});
+    const d5 = try b.know(d4, .{});
+
+    // Negative cases: one unproved arm or too-wide operand.
+    const sel_bad = try b.select(.u64, cond, l32, x);
+    const or_bad8 = try b.bitOr(l8, c_100);
+    const xor_bad8 = try b.bitXor(l8, l16);
+    const and_bad = try b.bitAnd(x, cond);
+
+    // Anchor all values in the return sum so they stay live in the finished IR.
+    var acc = try b.add(sel_copy, and_ok16);
+    acc = try b.add(acc, or_ok8);
+    acc = try b.add(acc, xor_ok32);
+    acc = try b.add(acc, d4);
+    acc = try b.add(acc, d5);
+    acc = try b.add(acc, sel_bad);
+    acc = try b.add(acc, or_bad8);
+    acc = try b.add(acc, xor_bad8);
+    acc = try b.add(acc, and_bad);
+    try b.ret(acc);
+
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+
+    // Collect post-finish IDs by matching the emitted ops in order.
+    var sel_ids: [3]Id = undefined;
+    var sel_n: usize = 0;
+    var copy_ids: [3]Id = undefined;
+    var copy_n: usize = 0;
+    var and_ids: [2]Id = undefined;
+    var and_n: usize = 0;
+    var or_ids: [3]Id = undefined;
+    var or_n: usize = 0;
+    var xor_ids: [3]Id = undefined;
+    var xor_n: usize = 0;
+    for (f.insts.items(.op), 0..) |op, i| {
+        const id: Id = @intCast(i);
+        switch (op) {
+            .select => {
+                sel_ids[sel_n] = id;
+                sel_n += 1;
+            },
+            .copy => {
+                copy_ids[copy_n] = id;
+                copy_n += 1;
+            },
+            .bit_and => {
+                and_ids[and_n] = id;
+                and_n += 1;
+            },
+            .bit_or => {
+                or_ids[or_n] = id;
+                or_n += 1;
+            },
+            .bit_xor => {
+                xor_ids[xor_n] = id;
+                xor_n += 1;
+            },
+            else => {},
+        }
+    }
+    try t.expectEqual(@as(usize, 3), sel_n);
+    try t.expectEqual(@as(usize, 3), copy_n);
+    try t.expectEqual(@as(usize, 2), and_n);
+    try t.expectEqual(@as(usize, 3), or_n);
+    try t.expectEqual(@as(usize, 3), xor_n);
+
+    // sel_ok32 = select(l32, l16): zero-extended to 4 bytes, not 2 bytes.
+    try t.expect(zeroExtended(&f, sel_ids[0], 4));
+    try t.expect(!zeroExtended(&f, sel_ids[0], 2));
+    // sel_copy = copy(sel_ok32)
+    try t.expect(zeroExtended(&f, copy_ids[0], 4));
+    try t.expect(!zeroExtended(&f, copy_ids[0], 2));
+    // and_ok16 = bit_and(x, l16): zero-extended to 2 and 4 bytes, not 1 byte.
+    try t.expect(zeroExtended(&f, and_ids[0], 2));
+    try t.expect(zeroExtended(&f, and_ids[0], 4));
+    try t.expect(!zeroExtended(&f, and_ids[0], 1));
+    // or_ok8 = bit_or(l8, 0xff): zero-extended to 1, 2, 4 bytes.
+    try t.expect(zeroExtended(&f, or_ids[0], 1));
+    try t.expect(zeroExtended(&f, or_ids[0], 2));
+    // xor_ok32 = bit_xor(sel_copy, and_ok16): zero-extended to 4 bytes, not 2.
+    try t.expect(zeroExtended(&f, xor_ids[0], 4));
+    try t.expect(!zeroExtended(&f, xor_ids[0], 2));
+    // Depth-5+ shared select/copy DAG succeeds via bounded deduplicated worklist.
+    try t.expect(zeroExtended(&f, copy_ids[1], 1));
+    try t.expect(zeroExtended(&f, copy_ids[2], 1));
+    // Negative controls.
+    try t.expect(!zeroExtended(&f, sel_ids[2], 4));
+    try t.expect(!zeroExtended(&f, or_ids[2], 1));
+    try t.expect(zeroExtended(&f, or_ids[2], 2));
+    try t.expect(!zeroExtended(&f, xor_ids[2], 1));
+    try t.expect(zeroExtended(&f, xor_ids[2], 2));
+    try t.expect(!zeroExtended(&f, and_ids[1], 4));
+    // Out-of-bounds and NONE value IDs return false cleanly.
+    try t.expect(!zeroExtended(&f, NONE, 4));
+    try t.expect(!zeroExtended(&f, @intCast(f.insts.len), 1));
+}
+
+test "zeroExtended recognizes comparisons and ror32" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "zero_ext_cmp_ror", &.{ .u64, .f64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const cmp_int = try b.cmp(.cmp_ult, x, try b.constU64(9));
+    const cmp_flt = try b.cmp(.fcmp_lt, y, y);
+    const r32 = try b.binop(.ror32, .u64, x, try b.constU64(7));
+    try b.ret(try b.add(
+        r32,
+        try b.select(
+            .u64,
+            cmp_int,
+            try b.constU64(1),
+            try b.select(.u64, cmp_flt, try b.constU64(2), try b.constU64(3)),
+        ),
+    ));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+
+    const ops = f.insts.items(.op);
+    const cmp_id: Id = @intCast(mem.findScalar(ssa.Op, ops, .cmp_ult).?);
+    const fcmp_id: Id = @intCast(mem.findScalar(ssa.Op, ops, .fcmp_lt).?);
+    const ror_id: Id = @intCast(mem.findScalar(ssa.Op, ops, .ror32).?);
+    for ([_]u32{ 1, 2, 4 }) |w| {
+        try t.expect(zeroExtended(&f, cmp_id, w));
+        try t.expect(zeroExtended(&f, fcmp_id, w));
+    }
+    try t.expect(zeroExtended(&f, ror_id, 4));
+    try t.expect(!zeroExtended(&f, ror_id, 2));
+    try t.expect(!zeroExtended(&f, ror_id, 1));
+
+    // Worklist budget exhaustion (> max_zero_ext_nodes) refuses cleanly.
+    var b2 = try ssa.SsaBuilder.init(a, "zero_ext_limit", &.{.ptr}, .u64);
+    defer b2.deinit();
+    b2.switchToBlock(try b2.createBlock());
+    const p2 = try b2.param(0);
+    var cur = try b2.load8(p2, 0);
+    for (0..max_zero_ext_nodes) |_| cur = try b2.know(cur, .{});
+    try b2.ret(cur);
+    var f2 = try b2.finish();
+    defer f2.deinit(a);
+    try ssa.validateFunc(a, &f2, null);
+    const ret_val = f2.insts.items(.lhs)[f2.insts.len - 1];
+    try t.expect(!zeroExtended(&f2, ret_val, 1));
+}
+
+test "Access.ofCall, Private, and LoopWrites track C-library call_indirect ranges and non-escape" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. Private escape tracking for memcpy/memmove/memset/memcmp/bcmp/strlen and negative escape controls.
+    const EscCase = enum {
+        memcpy_src,
+        memcpy_dst_void,
+        memcpy_dst_unused_ptr,
+        memcpy_dst_ret_stored,
+        memcpy_dst_ret_loaded,
+        memmove_both_same,
+        memset_dst_void,
+        memset_val_ptr,
+        memcpy_len_ptr,
+        memcmp_args,
+        bcmp_args,
+        strlen_arg,
+        unknown_extern,
+    };
+    for (std.enums.values(EscCase)) |case| {
+        errdefer std.debug.print("esc case {t}\n", .{case});
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const sym_name: []const u8 = switch (case) {
+            .memcpy_src,
+            .memcpy_dst_void,
+            .memcpy_dst_unused_ptr,
+            .memcpy_dst_ret_stored,
+            .memcpy_dst_ret_loaded,
+            .memcpy_len_ptr,
+            => "memcpy",
+            .memmove_both_same => "memmove",
+            .memset_dst_void, .memset_val_ptr => "memset",
+            .memcmp_args => "memcmp",
+            .bcmp_args => "bcmp",
+            .strlen_arg => "strlen",
+            .unknown_extern => "custom_copy",
+        };
+        const sym = try m.internExternSym(a, sym_name);
+        var b = try ssa.SsaBuilder.init(a, "priv_lib", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ext = try b.param(0);
+        const n = try b.param(1);
+        const slot = try b.stackAlloc(32, 8);
+        const callee = try b.externAddr(sym);
+        const eight = try b.constU64(8);
+        var out_val = n;
+        switch (case) {
+            .memcpy_src => _ = try b.callIndirect(callee, .void, &.{ ext, slot, eight }),
+            .memcpy_dst_void => _ = try b.callIndirect(callee, .void, &.{ slot, ext, eight }),
+            .memcpy_dst_unused_ptr => _ = try b.callIndirect(callee, .ptr, &.{ slot, ext, eight }),
+            .memcpy_dst_ret_stored => {
+                const r = try b.callIndirect(callee, .ptr, &.{ slot, ext, eight });
+                try b.store64(ext, r, 0);
+            },
+            .memcpy_dst_ret_loaded => {
+                const r = try b.callIndirect(callee, .ptr, &.{ slot, ext, eight });
+                out_val = try b.load64(r, 0);
+            },
+            .memmove_both_same => _ = try b.callIndirect(
+                callee,
+                .void,
+                &.{ try b.add(slot, eight), slot, eight },
+            ),
+            .memset_dst_void => _ = try b.callIndirect(callee, .void, &.{ slot, try b.constU64(0), eight }),
+            .memset_val_ptr => _ = try b.callIndirect(callee, .void, &.{ ext, slot, eight }),
+            .memcpy_len_ptr => _ = try b.callIndirect(callee, .void, &.{ ext, ext, slot }),
+            .memcmp_args, .bcmp_args => out_val = try b.callIndirect(callee, .u64, &.{ slot, ext, eight }),
+            .strlen_arg => out_val = try b.callIndirect(callee, .u64, &.{slot}),
+            .unknown_extern => _ = try b.callIndirect(callee, .void, &.{ ext, slot, eight }),
+        }
+        try b.ret(out_val);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try ssa.validateFunc(a, &f, null);
+
+        var priv = try Private.init(a, &f, &.{}, &m);
+        defer priv.locals.deinit(a);
+        const slot_id: Id = @intCast(mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?);
+        const expect_private = switch (case) {
+            .memcpy_src,
+            .memcpy_dst_void,
+            .memcpy_dst_unused_ptr,
+            .memmove_both_same,
+            .memset_dst_void,
+            .memcmp_args,
+            .bcmp_args,
+            .strlen_arg,
+            => true,
+            .memcpy_dst_ret_stored,
+            .memcpy_dst_ret_loaded,
+            .memset_val_ptr,
+            .memcpy_len_ptr,
+            .unknown_extern,
+            => false,
+        };
+        try t.expectEqual(expect_private, priv.alone(&f, Access.init(&f, slot_id, 0, 8)));
+
+        // Verify `Access.ofCall` and `isReadOnlyLibrary` on the call_indirect instruction.
+        const ci: usize = mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect).?;
+        const want_ro = case == .memcmp_args or case == .bcmp_args or case == .strlen_arg;
+        try t.expectEqual(want_ro, isReadOnlyLibrary(&m, &f, ci));
+        const written = Access.ofCall(&f, ci, &.{}, &m);
+        if (want_ro or case == .unknown_extern) {
+            try t.expectEqual(@as(?Access, null), written);
+        } else {
+            try t.expect(written != null);
+            if (case == .memcpy_dst_void or case == .memset_dst_void) {
+                try t.expectEqual(@as(u32, 8), written.?.width);
+                try t.expect(!written.?.overlapsExact(Access.init(&f, slot_id, 8, 8), &f));
+                try t.expect(written.?.overlapsExact(Access.init(&f, slot_id, 0, 8), &f));
+            }
+        }
+    }
+
+    // 2. LoopWrites.collect recognizes read-only library calls and tracks write ranges of memcpy.
+    for ([_]enum { ro_memcmp, ro_strlen, ro_zero_memcpy, wr_const_disjoint, wr_const_overlap, wr_dyn }{
+        .ro_memcmp,
+        .ro_strlen,
+        .ro_zero_memcpy,
+        .wr_const_disjoint,
+        .wr_const_overlap,
+        .wr_dyn,
+    }) |case| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const sym_name: []const u8 = switch (case) {
+            .ro_memcmp => "memcmp",
+            .ro_strlen => "strlen",
+            else => "memcpy",
+        };
+        const sym = try m.internExternSym(a, sym_name);
+        var b = try ssa.SsaBuilder.init(a, "lw_lib", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        const ext = try b.param(0);
+        const n = try b.param(1);
+        const slot = try b.stackAlloc(32, 8);
+        const callee = try b.externAddr(sym);
+        switch (case) {
+            .ro_memcmp => _ = try b.callIndirect(callee, .u64, &.{ slot, ext, n }),
+            .ro_strlen => _ = try b.callIndirect(callee, .u64, &.{slot}),
+            .ro_zero_memcpy => _ = try b.callIndirect(callee, .void, &.{ slot, ext, try b.constU64(0) }),
+            .wr_const_disjoint => _ = try b.callIndirect(callee, .void, &.{ slot, ext, try b.constU64(8) }),
+            .wr_const_overlap => _ = try b.callIndirect(callee, .void, &.{ slot, ext, try b.constU64(24) }),
+            .wr_dyn => _ = try b.callIndirect(callee, .void, &.{ slot, ext, n }),
+        }
+        const loaded = try b.load64(slot, 16);
+        try b.ret(loaded);
+        var f = try b.finish();
+        defer f.deinit(a);
+        var priv = try Private.init(a, &f, &.{}, &m);
+        defer priv.locals.deinit(a);
+        const writes = LoopWrites.collect(&f, &.{0}, &.{}, &m).?;
+        const load_idx = mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
+        const load_inst = f.insts.get(load_idx);
+        const want_ro = case == .ro_memcmp or case == .ro_strlen or case == .ro_zero_memcpy;
+        try t.expectEqual(want_ro, writes.isReadOnly());
+        const want_unchanged = want_ro or case == .wr_const_disjoint;
+        try t.expectEqual(want_unchanged, writes.unchanged(&f, &.{}, &priv, load_inst));
+    }
 }

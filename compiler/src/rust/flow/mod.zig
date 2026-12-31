@@ -409,7 +409,10 @@ fn members(
                 c.*,
                 result,
                 edition,
-                written.overflows(q, c.record.def),
+                written.overflows(q, c.record.def) or
+                    (checks and
+                        (q.kind(h.owner) == .fn_ or q.kind(h.owner) == .assoc_fn) and
+                        written.inherits(q, h.owner)),
                 facts,
                 observations,
             );

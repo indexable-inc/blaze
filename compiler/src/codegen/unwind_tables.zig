@@ -3,8 +3,10 @@
 //! Every address in both is relative, so they go into the image behind the literals and no loader changes them.
 const std = @import("std");
 const common = @import("common.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const Landing = common.Landing;
 const math = std.math;
+const assert = std.debug.assert;
 const Bytes = std.ArrayListUnmanaged(u8);
 const A = std.mem.Allocator;
 
@@ -40,8 +42,45 @@ pub const Function = struct {
     end: u32,
     /// None if it calls nothing, so that no panic passes through it.
     frame: ?*const Frame,
+    /// Raw DWARF CFA instructions from assembly `.cfi_*` directives.
+    raw: ?Raw = null,
     landings: []const Landing = &.{},
+
+    pub const Raw = struct {
+        cfa: []const u8,
+        /// Omit the machine's default CIE initial instructions (`.cfi_startproc simple`).
+        simple: bool = false,
+    };
 };
+
+/// Appends PC-ordered entries covering `[base, base + len)` for a precompiled function's CFI procedures,
+/// filling gaps before, between, and after procedures with bare entries so every address maps accurately.
+pub fn appendRaw(
+    a: A,
+    list: *std.ArrayList(Function),
+    base: u32,
+    len: u32,
+    procs: []const ssa.Machine.Cfi,
+) Error!void {
+    assert(len > 0);
+    var cursor: u32 = 0;
+    for (procs) |proc| {
+        if (proc.start < cursor or proc.start >= proc.end or proc.end > len) return error.InvalidLanding;
+        if (proc.start > cursor) {
+            try list.append(a, .{ .start = base + cursor, .end = base + proc.start, .frame = null });
+        }
+        try list.append(a, .{
+            .start = base + proc.start,
+            .end = base + proc.end,
+            .frame = null,
+            .raw = .{ .cfa = proc.cfa, .simple = proc.simple },
+        });
+        cursor = proc.end;
+    }
+    if (cursor < len) {
+        try list.append(a, .{ .start = base + cursor, .end = base + len, .frame = null });
+    }
+}
 
 pub const Machine = struct {
     /// Bytes in a unit of `Landing`.
@@ -132,13 +171,13 @@ const Out = struct {
 };
 
 /// Appends the tables to `bytes`, whose first byte lies at `base` in the image. `personality` is the function
-/// that the unwinder asks about a frame with landing pads.
+/// that the unwinder asks about a frame with landing pads, or null when no frame has pads.
 pub fn write(
     a: A,
     bytes: *Bytes,
     base: u32,
     machine: Machine,
-    personality: u32,
+    personality: ?u32,
     functions: []const Function,
 ) Error!Tables {
     const o: Out = .{ .a = a, .bytes = bytes, .base = base };
@@ -149,9 +188,18 @@ pub fn write(
     var scratch: Bytes = .empty;
     defer scratch.deinit(a);
     var out: Tables = .{ .entries = entries };
+    var needs_simple = false;
+    var prev_end: u32 = 0;
     for (functions, sites) |f, *at| {
+        assert(f.frame == null or f.raw == null);
+        assert(f.start >= prev_end);
+        assert(f.end >= f.start);
+        prev_end = f.end;
+        if (f.raw) |raw| {
+            if (raw.simple and machine.initial.len != 0) needs_simple = true;
+        }
         if (f.landings.len != 0) {
-            if (f.frame == null) return error.InvalidLanding;
+            if (f.frame == null or personality == null) return error.InvalidLanding;
             out.pads = true;
             at.* = o.at();
             try callSites(o, &scratch, machine.unit, f);
@@ -159,14 +207,21 @@ pub fn write(
     }
     try o.pad(8);
     const start = o.at();
-    const plain = try shared(o, machine, null);
-    const landing = if (out.pads) try shared(o, machine, personality) else plain;
+    const plain = try shared(o, machine, null, false);
+    const simple_cie = if (needs_simple) try shared(o, machine, null, true) else plain;
+    const landing = if (out.pads) try shared(o, machine, personality.?, false) else plain;
     for (functions, entries, sites) |f, *entry, lsda| {
         entry.* = .{ .function = f.start, .at = null };
-        const frame = f.frame orelse continue;
+        if (f.frame == null and f.raw == null) continue;
+        assert(f.end > f.start);
         entry.at = math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
         const record = try o.open();
-        const cie = if (f.landings.len != 0) landing else plain;
+        const cie = if (f.landings.len != 0)
+            landing
+        else if (f.raw) |raw|
+            (if (raw.simple) simple_cie else plain)
+        else
+            plain;
         try o.word(@intCast(o.at() - cie));
         try o.relative(f.start);
         try o.word(f.end - f.start);
@@ -174,16 +229,20 @@ pub fn write(
             try o.byte(4);
             try o.relative(lsda);
         } else try o.byte(0);
-        try o.byte(cfa.def);
-        try o.number(frame.base);
-        try o.number(frame.size);
-        for (frame.saved[0..frame.len]) |s| {
-            std.debug.assert(s.below % 8 == 0);
-            if (s.reg < 64) try o.byte(cfa.offset | s.reg) else {
-                try o.byte(cfa.offset_extended);
-                try o.number(s.reg);
+        if (f.frame) |frame| {
+            try o.byte(cfa.def);
+            try o.number(frame.base);
+            try o.number(frame.size);
+            for (frame.saved[0..frame.len]) |s| {
+                assert(s.below % 8 == 0);
+                if (s.reg < 64) try o.byte(cfa.offset | s.reg) else {
+                    try o.byte(cfa.offset_extended);
+                    try o.number(s.reg);
+                }
+                try o.number(s.below / 8);
             }
-            try o.number(s.below / 8);
+        } else if (f.raw) |raw| {
+            try o.bytes.appendSlice(o.a, raw.cfa);
         }
         try o.close(record);
     }
@@ -194,7 +253,7 @@ pub fn write(
 }
 
 /// What the entries of many frames share (a CIE). Gives its place in the image.
-fn shared(o: Out, machine: Machine, personality: ?u32) Error!usize {
+fn shared(o: Out, machine: Machine, personality: ?u32, simple: bool) Error!usize {
     const at = o.at();
     const record = try o.open();
     try o.word(0);
@@ -210,7 +269,7 @@ fn shared(o: Out, machine: Machine, personality: ?u32) Error!usize {
         try o.byte(pcrel_sdata4);
     } else try o.byte(1);
     try o.byte(pcrel_sdata4);
-    try o.bytes.appendSlice(o.a, machine.initial);
+    if (!simple) try o.bytes.appendSlice(o.a, machine.initial);
     try o.close(record);
     return at;
 }

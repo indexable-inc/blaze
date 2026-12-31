@@ -7,502 +7,27 @@ const enc = aarch64.enc;
 const SP = aarch64.SP;
 const ph = @import("../peephole.zig");
 const proof = @import("../peephole_check.zig");
+const checks = @import("peephole_check.zig");
 const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
-const debug = std.debug;
+
+const optimized = checks.optimized;
+const refused = checks.refused;
+const returned = checks.returned;
+const heap = std.heap;
 const testing = std.testing;
 
 fn expectStream(before: []const u32, after: []const u32) !void {
-    const a = testing.allocator;
-    const copy = try a.dupe(u32, before);
-    defer a.free(copy);
-    const cuts = try a.alloc(u32, before.len);
-    defer a.free(cuts);
-    const n = try ph.optimize(a, copy, .strict, .{ .cuts = cuts });
-    try testing.expectEqualSlices(u32, after, copy[0..n]);
-    try proof.prove(a, .{
-        .old = .{ .words = before },
-        .new = .{ .words = copy[0..n] },
-        .returned = returned,
-        .cuts = cuts,
-    });
-}
-
-/// X0 and everything that a callee keeps.
-const returned: u64 = 0x7ff8_0001;
-
-fn refused(in: proof.Input) !bool {
-    var fault: proof.Fault = .{};
-    proof.run(testing.allocator, in, &fault) catch |err| return if (err == error.WrongPeephole) true else err;
-    return false;
-}
-
-/// Flips that keep the meaning where flags or the new target are dead: a
-/// branch's hint, ADD/SUB to ADDS/SUBS, MOV (ORR xzr) to ADDS xzr, and a
-/// compare that also writes its difference. Offset zero has a scaled and an
-/// unscaled spelling.
-pub fn harmless(word: u32, bit: u5) bool {
-    if (word >> 24 == 0x54) return bit == 4;
-    if (word & 0xFFBFFC00 == 0xF9000000) return bit == 24;
-    if (word & 0xFFE0FFE0 == 0xAA0003E0) return bit == 24;
-    if (word >> 24 == 0x8B or
-        word >> 24 == 0xCB or
-        ((word >> 23 == 0x122 or word >> 23 == 0x1A2) and word & 31 != 31))
-    {
-        return bit == 29;
-    }
-    return word & 0x9F00001F == 0x9100001F and word >> 29 & 1 == 1 and bit < 5 or
-        word & 0xFF80001F == 0xF200001F and bit < 5 or word & 0xFF20001F == 0xEB00001F and bit < 5;
-}
-
-const Rewrite = struct { name: []const u8, old: []const u32, live: u64 = returned, same: u32 = 0 };
-const rewrites = [_]Rewrite{
-    .{
-        .name = "vector reload",
-        .old = &.{ enc.ldrQ(0, SP, 5), enc.eor16B(16, 16, 0), enc.ldrQ(0, SP, 5), enc.orr16B(17, 17, 0), enc.RET },
-        .live = returned | 0x3_0001 << 32,
-    },
-    .{
-        .name = "double load",
-        .old = &.{ enc.ldr64Imm(9, 1, 4), enc.fmovGprToD(3, 9), enc.RET },
-        .live = returned | 1 << 35,
-    },
-    .{ .name = "double store", .old = &.{ enc.fmovDToGpr(9, 3), enc.str64Imm(9, 1, 4), enc.RET } },
-    .{ .name = "madd", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9), enc.RET } },
-    .{ .name = "msub", .old = &.{ enc.mulReg(9, 1, 2), enc.subReg(0, 3, 9), enc.RET } },
-    .{ .name = "add shifted", .old = &.{ enc.lslImm(9, 2, 5), enc.addReg(0, 1, 9), enc.RET } },
-    .{ .name = "sub shifted", .old = &.{ enc.lslImm(9, 2, 5), enc.subReg(0, 1, 9), enc.RET } },
-    .{ .name = "ldp", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
-    .{ .name = "stp", .old = &.{ enc.str64Imm(0, 2, 6), enc.str64Imm(1, 2, 7), enc.RET } },
-    .{
-        .name = "ldp across copy",
-        .old = &.{ enc.ldr64Imm(0, 2, 6), enc.movReg(3, 0), enc.ldr64Imm(1, 2, 7), enc.RET },
-        .live = returned | 10,
-    },
-    .{
-        .name = "stp across copy",
-        .old = &.{ enc.str64Imm(0, 2, 6), enc.movReg(0, 1), enc.str64Imm(0, 2, 7), enc.RET },
-    },
-    .{
-        .name = "ldp of halves, upper first",
-        .old = &.{ enc.ldr32Imm(0, 2, 7), enc.ldr32Imm(1, 2, 6), enc.RET },
-        .live = returned | 2,
-    },
-    .{ .name = "stp of halves, upper first", .old = &.{ enc.str32Imm(0, 2, 7), enc.str32Imm(1, 2, 6), enc.RET } },
-    .{
-        .name = "ldp over loads and a sum",
-        .old = &.{
-            enc.ldr64Imm(3, 2, 6), enc.ldr64Imm(4, 5, 1), enc.addReg(4, 4, 3), enc.ldrbImm(6, 2, 3),
-            enc.ldr64Imm(1, 2, 7), enc.RET,
-        },
-        .live = returned | 0x5a,
-    },
-    .{
-        .name = "stp of three neighbours, upper first",
-        .old = &.{ enc.str64Imm(0, 2, 2), enc.str64Imm(1, 2, 1), enc.str64Imm(3, 2, 0), enc.RET },
-    },
-    .{
-        .name = "stp next to a store that overlaps another",
-        .old = &.{
-            enc.str64Imm(0, 2, 3), enc.str32Imm(1, 2, 7), enc.str64Imm(3, 2, 1), enc.str64Imm(4, 2, 0),
-            enc.RET,
-        },
-    },
-    .{
-        .name = "ldp of vectors over a sum of them",
-        .old = &.{ enc.ldrQ(1, 2, 7), enc.orr16B(16, 16, 1), enc.ldrQ(0, 2, 8), enc.RET },
-        .live = returned | 0x1_0003 << 32,
-    },
-    .{
-        .name = "stp of vectors, upper first",
-        .old = &.{ enc.strQ(1, 2, 8), enc.strQ(0, 2, 7), enc.RET },
-        .live = returned,
-    },
-    .{
-        .name = "stp over a product",
-        .old = &.{ enc.str32Imm(0, 2, 6), enc.mulReg(1, 3, 4), enc.str32Imm(1, 2, 7), enc.RET },
-        .live = returned | 2,
-    },
-    .{ .name = "forward", .old = &.{ enc.str64Imm(1, SP, 1), enc.ldr64Imm(0, SP, 1), enc.RET } },
-    .{
-        .name = "cbz",
-        .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 3), enc.movReg(0, 1), enc.RET, enc.movReg(0, 2), enc.RET },
-    },
-    .{
-        .name = "csel",
-        .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movReg(0, 1), enc.b(2), enc.movReg(0, 2), enc.RET },
-    },
-    .{
-        .name = "cset",
-        .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movz(0, 0, 0), enc.b(2), enc.movz(0, 1, 0), enc.RET },
-    },
-    .{
-        .name = "back edge",
-        .old = &.{ enc.cbz(0, 4), enc.subImm(0, 0, 1, false), enc.movReg(1, 1), enc.b(-3), enc.RET },
-    },
-    .{
-        .name = "add overflow branch",
-        .old = &.{ enc.addReg(0, 1, 2), enc.cmpReg(0, 1), enc.bCond(.cc, 2), enc.RET, enc.brk(1) },
-    },
-    .{
-        .name = "add imm overflow branch",
-        .old = &.{ enc.addImm(0, 1, 7, false), enc.cmpReg(0, 1), enc.bCond(.cc, 2), enc.RET, enc.brk(1) },
-    },
-    .{
-        .name = "add imm overflow self",
-        .old = &.{ enc.addImm(0, 0, 7, false), enc.cmpImm(0, 7), enc.bCond(.cc, 2), enc.RET, enc.brk(1) },
-    },
-    .{
-        .name = "add overflow cset",
-        .live = returned | 1 << 9,
-        .old = &.{ enc.addReg(9, 1, 2), enc.cmpReg(9, 2), enc.cset(0, .cc), enc.RET },
-    },
-    .{
-        .name = "sub compare",
-        .live = returned | 1 << 9,
-        .old = &.{ enc.subReg(9, 1, 2), enc.cmpReg(1, 2), enc.cset(0, .cc), enc.RET },
-    },
-    .{
-        .name = "sub imm compare",
-        .live = returned | 1 << 9,
-        .old = &.{ enc.subImm(9, 1, 5, false), enc.cmpImm(1, 5), enc.cset(0, .cc), enc.RET },
-    },
-    .{
-        .name = "add32",
-        .old = &.{ enc.addReg(9, 1, 2), enc.andImm(0, 9, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET },
-    },
-    .{
-        .name = "sub32",
-        .old = &.{ enc.subReg(0, 1, 2), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET },
-    },
-    .{
-        .name = "add32 imm",
-        .old = &.{ enc.addImm(0, 1, 13, false), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET },
-    },
-    .{
-        .name = "mul32",
-        .old = &.{ enc.mulReg(0, 1, 2), enc.andImm(0, 0, enc.LogicalImm64.lowMask(0xffff_ffff).?), enc.RET },
-    },
-    .{
-        .name = "madd32",
-        .old = &.{
-            enc.mulReg(9, 1, 2),
-            enc.addReg(9, 3, 9),
-            enc.andImm(0, 9, enc.LogicalImm64.lowMask(0xffff_ffff).?),
-            enc.RET,
-        },
-    },
-    .{ .name = "ldrsb", .old = &.{ enc.ldrbImm(9, 1, 3), enc.sbfx(0, 9, .{ .first = 0, .last = 7 }), enc.RET } },
-    .{ .name = "ldursh", .old = &.{ 0x785f_e020, enc.sbfx(0, 0, .{ .first = 0, .last = 15 }), enc.RET } },
-    .{
-        .name = "ldrsw with a register",
-        .old = &.{ enc.ldrWRegShift(9, 1, 2, true), enc.sbfx(0, 9, .{ .first = 0, .last = 31 }), enc.RET },
-    },
-    // AND; CBZ; ADD shifted; ADD; MOV; B; LSR; MOV in a counted loop.
-    // Where word 3 counts, word 2 has just made both of its sources equal.
-    .{ .name = "shifted diamond", .live = returned | 3 << 9, .same = 0x9100_054b, .old = &.{
-        0x9240_0009,                 enc.cbz(9, 5),     enc.addRegLsl(10, 0, 0, 1),
-        enc.addImm(9, 10, 1, false), enc.movReg(11, 9), enc.b(3),
-        enc.lsrImm(9, 0, 1),         enc.movReg(11, 9), enc.movReg(0, 11),
-        enc.movz(9, 1, 0),           enc.cmpImm(0, 7),  enc.cset(0, .eq),
-        enc.RET,
-    } },
-    // Two uses of one literal, another, and two words, which stay.
-    .{ .name = "literals", .live = returned | 7 << 9, .old = &.{
-        enc.movz(9, 0x3030, 0), enc.movk(9, 0x3a30, 1), enc.movk(9, 0x303a, 2), enc.movk(9, 0x2d30, 3),
-        enc.cbz(0, 6),          enc.movz(10, 1, 0),     enc.movk(10, 2, 2),     enc.movk(10, 3, 3),
-        enc.movz(11, 5, 0),     enc.movk(11, 6, 1),     enc.movz(0, 0x3030, 0), enc.movk(0, 0x3a30, 1),
-        enc.movk(0, 0x303a, 2), enc.movk(0, 0x2d30, 3), enc.RET,
-    } },
-    .{ .name = "entry into a constant", .live = returned | 1 << 9, .old = &.{
-        enc.movz(9, 1, 0),  enc.movk(9, 2, 1), enc.movk(9, 3, 2), enc.movk(9, 4, 3), enc.subsImm(0, 0, 1),
-        enc.bCond(.ne, -2), enc.movReg(1, 1),  enc.RET,
-    } },
-    // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
-    .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
-        enc.ldaxp(6, 7, 1),      enc.cmpReg(6, 2),       enc.ccmpReg(7, 3, .eq, 0), enc.csel(9, 4, 6, .eq),
-        enc.csel(10, 5, 7, .eq), enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6),          enc.mulReg(9, 1, 2),
-        enc.addReg(0, 3, 9),     enc.RET,
-    } },
-};
-
-test "peephole every rewrite is proved and every flipped bit in its words is refused" {
-    const a = testing.allocator;
-    var flips: usize = 0;
-    var missed: usize = 0;
-    for (rewrites) |r| {
-        errdefer debug.print("rewrite {s}\n", .{r.name});
-        const words = try a.dupe(u32, r.old);
-        defer a.free(words);
-        const cuts = try a.alloc(u32, words.len);
-        defer a.free(cuts);
-        const n = try ph.optimize(a, words, .strict, .{ .cuts = cuts });
-        try testing.expect(!std.mem.eql(u32, r.old, words[0..n]));
-        const in = proof.Input{
-            .old = .{ .words = r.old },
-            .new = .{ .words = words[0..n] },
-            .returned = r.live,
-            .cuts = cuts,
-        };
-        try proof.prove(a, in);
-        for (words[0..n], 0..) |word, k| {
-            for (0..32) |bit| {
-                words[k] = word ^ @as(u32, 1) << @intCast(bit);
-                defer words[k] = word;
-                flips += 1;
-                if (!harmless(word, @intCast(bit)) and words[k] != r.same and !try refused(in)) {
-                    debug.print("{s}: word {d} 0x{x} passed as 0x{x}\n", .{ r.name, k, word, words[k] });
-                    missed += 1;
-                }
-            }
-        }
-    }
-    try testing.expectEqual(0, missed);
-    try testing.expect(flips > 1000);
-}
-
-test "peephole check refuses each unproved side condition" {
-    const x = enc.addReg(0, 0, 9);
-    const mul = enc.mulReg(9, 1, 2);
-    const Case = struct {
-        name: []const u8,
-        old: []const u32,
-        new: []const u32,
-        cuts: []const u32,
-        calls: []const proof.Call = &.{},
-    };
-    const none = std.math.maxInt(u32);
-    for ([_]Case{
-        .{
-            .name = "temporary read again",
-            .old = &.{ mul, x, enc.addReg(0, 0, 9), enc.RET },
-            .new = &.{ enc.maddReg(0, 1, 2, 0), enc.addReg(0, 0, 9), enc.RET },
-            .cuts = &.{ 0, 0, 1, 2 },
-        },
-        .{
-            .name = "temporary read in the next block",
-            .old = &.{ mul, x, enc.cbz(3, 2), enc.movReg(0, 9), enc.RET },
-            .new = &.{ enc.maddReg(0, 1, 2, 0), enc.cbz(3, 2), enc.movReg(0, 9), enc.RET },
-            .cuts = &.{ 0, 0, 1, 2, 3 },
-        },
-        .{
-            .name = "temporary is an argument",
-            .old = &.{ mul, x, enc.blr(16), enc.RET },
-            .new = &.{ enc.maddReg(0, 1, 2, 0), enc.blr(16), enc.RET },
-            .cuts = &.{ 0, 0, 1, 2 },
-            .calls = &.{.{ .pos = 2, .reads = 1 << 9, .lost = 0x7ffff }},
-        },
-        .{
-            .name = "temporary survives the call",
-            .old = &.{ mul, x, enc.blr(16), enc.movReg(0, 9), enc.RET },
-            .new = &.{ enc.maddReg(0, 1, 2, 0), enc.blr(16), enc.movReg(0, 9), enc.RET },
-            .cuts = &.{ 0, 0, 1, 2, 3 },
-            .calls = &.{.{ .pos = 2, .reads = 1, .lost = 1 }},
-        },
-        .{
-            .name = "second entry",
-            .old = &.{ enc.cbz(3, 2), mul, x, enc.RET },
-            .new = &.{ enc.cbz(3, 1), enc.maddReg(0, 1, 2, 0), enc.RET },
-            .cuts = &.{ 0, 1, 1, 2 },
-        },
-        .{
-            .name = "flags read after a register test",
-            .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 2), enc.RET, enc.cset(0, .cs), enc.RET },
-            .new = &.{ enc.cbz(3, 2), enc.RET, enc.cset(0, .cs), enc.RET },
-            .cuts = &.{ 0, 0, 1, 2, 3 },
-        },
-        .{
-            .name = "base lost to the first load",
-            .old = &.{ enc.ldr64Imm(2, 2, 0), enc.ldr64Imm(0, 2, 1), enc.RET },
-            .new = &.{ enc.ldp64(2, 0, 2, 0), enc.RET },
-            .cuts = &.{ 0, 0, 1 },
-        },
-        .{
-            .name = "loads exchanged",
-            .old = &.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(3, 2, 0), enc.RET },
-            .new = &.{ enc.ldp64(0, 3, 2, 0), enc.RET },
-            .cuts = &.{ 0, 0, 1 },
-        },
-        .{
-            .name = "stores exchanged",
-            .old = &.{ enc.str32Imm(0, 2, 1), enc.str32Imm(3, 2, 0), enc.RET },
-            .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET },
-            .cuts = &.{ 0, 0, 1 },
-        },
-        .{
-            .name = "loads in the other order around a store",
-            .old = &.{ enc.ldr64Imm(0, 2, 2), enc.str64Imm(4, 5, 0), enc.ldr64Imm(3, 2, 0), enc.RET },
-            .new = &.{ enc.ldr64Imm(3, 2, 0), enc.str64Imm(4, 5, 0), enc.ldr64Imm(0, 2, 2), enc.RET },
-            .cuts = &.{ 0, none, none, 3 },
-        },
-        .{
-            .name = "stores that are no neighbours in the other order",
-            .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(4, 5, 0), enc.RET },
-            .new = &.{ enc.str64Imm(4, 5, 0), enc.str64Imm(0, 2, 0), enc.RET },
-            .cuts = &.{ 0, none, 2 },
-        },
-        .{
-            .name = "stores that overlap in the other order",
-            .old = &.{ enc.str64Imm(0, 2, 0), enc.str32Imm(4, 2, 1), enc.RET },
-            .new = &.{ enc.str32Imm(4, 2, 1), enc.str64Imm(0, 2, 0), enc.RET },
-            .cuts = &.{ 0, none, 2 },
-        },
-        .{
-            .name = "a word loaded from before the store of its half",
-            .old = &.{ enc.str64Imm(3, 2, 0), enc.str32Imm(4, 2, 1), enc.ldr64Imm(0, 2, 0), enc.RET },
-            .new = &.{ enc.str64Imm(3, 2, 0), enc.str32Imm(4, 2, 1), enc.movReg(0, 3), enc.RET },
-            .cuts = &.{ 0, none, none, 3 },
-        },
-        .{
-            .name = "one of two equal loads dropped",
-            .old = &.{ enc.ldr64Imm(0, 2, 0), enc.ldr64Imm(9, 2, 0), enc.RET },
-            .new = &.{ enc.ldr64Imm(0, 2, 0), enc.RET },
-            .cuts = &.{ 0, 1, 1 },
-        },
-        .{
-            .name = "a word as two halves",
-            .old = &.{ enc.str64Imm(0, 2, 0), enc.str64Imm(3, 2, 1), enc.RET },
-            .new = &.{ enc.stp32(0, 3, 2, 0), enc.RET },
-            .cuts = &.{ 0, 0, 1 },
-        },
-        .{
-            .name = "base lost to the upper load",
-            .old = &.{ enc.ldr32Imm(2, 2, 1), enc.ldr32Imm(0, 2, 0), enc.RET },
-            .new = &.{ enc.ldp32(0, 2, 2, 0), enc.RET },
-            .cuts = &.{ 0, 0, 1 },
-        },
-        .{
-            .name = "load dropped",
-            .old = &.{ enc.ldr64Imm(9, 2, 0), enc.RET },
-            .new = &.{enc.RET},
-            .cuts = &.{ 0, 0 },
-        },
-        .{
-            .name = "changed vector slot",
-            .old = &.{ enc.ldrQ(0, SP, 1), enc.strQ(3, SP, 1), enc.ldrQ(0, SP, 1), enc.RET },
-            .new = &.{ enc.ldrQ(0, SP, 1), enc.strQ(3, SP, 1), enc.RET },
-            .cuts = &.{ 0, 1, 2, 2 },
-        },
-        .{
-            .name = "non-stack vector reload",
-            .old = &.{ enc.ldrQ(0, 3, 1), enc.ldrQ(0, 3, 1), enc.RET },
-            .new = &.{ enc.ldrQ(0, 3, 1), enc.RET },
-            .cuts = &.{ 0, 1, 1 },
-        },
-        .{
-            .name = "store dropped",
-            .old = &.{ enc.str64Imm(9, 2, 0), enc.RET },
-            .new = &.{enc.RET},
-            .cuts = &.{ 0, 0 },
-        },
-        .{
-            .name = "call dropped",
-            .old = &.{ enc.blr(16), enc.RET },
-            .new = &.{enc.RET},
-            .cuts = &.{ 0, 0 },
-            .calls = &.{.{ .pos = 0, .reads = 0, .lost = 0 }},
-        },
-        .{ .name = "loop left", .old = &.{enc.b(0)}, .new = &.{enc.RET}, .cuts = &.{0} },
-        .{
-            .name = "loop without a cut",
-            .old = &.{ enc.movz(0, 1, 0), enc.b(0) },
-            .new = &.{ enc.movz(0, 1, 0), enc.RET },
-            .cuts = &.{ 0, none },
-        },
-        .{
-            .name = "entry moved",
-            .old = &.{ enc.movz(0, 1, 0), enc.RET },
-            .new = &.{ enc.movz(0, 2, 0), enc.movz(0, 1, 0), enc.RET },
-            .cuts = &.{ 1, 2 },
-        },
-        .{ .name = "wrong exit", .old = &.{enc.brk(3)}, .new = &.{enc.brk(4)}, .cuts = &.{0} },
-    }) |c| {
-        errdefer debug.print("side condition: {s}\n", .{c.name});
-        const same = proof.Input{
-            .old = .{ .words = c.old },
-            .new = .{ .words = c.old },
-            .returned = returned,
-            .calls = c.calls,
-            .cuts = &.{ 0, 1, 2, 3, 4 },
-        };
-        try proof.prove(testing.allocator, same);
-        var in = same;
-        in.new.words = c.new;
-        in.cuts = c.cuts;
-        try testing.expect(try refused(in));
-    }
-}
-
-test "peephole check follows any number of calls in one block" {
-    var words: [64]u32 = @splat(enc.blr(16));
-    words[63] = enc.RET;
-    var calls: [63]proof.Call = undefined;
-    for (&calls, 0..) |*c, i| c.* = .{ .pos = @intCast(i), .reads = 1, .lost = 0x3ffff };
-    var cuts: [64]u32 = undefined;
-    for (&cuts, 0..) |*c, i| c.* = @intCast(i);
-    var in = proof.Input{
-        .old = .{ .words = &words },
-        .new = .{ .words = &words },
-        .returned = returned,
-        .calls = &calls,
-        .cuts = &cuts,
-    };
-    try proof.prove(testing.allocator, in);
-    var other = words;
-    for (0..63) |i| {
-        other[i] = enc.blr(17);
-        defer other[i] = words[i];
-        in.new.words = &other;
-        try testing.expect(try refused(in));
-    }
-}
-
-test "peephole check sees a wrong last use and a relocation left behind" {
-    const a = testing.allocator;
-    // The claim that word 0 has one reader is false: word 2 reads it too.
-    const old = [_]u32{ enc.mulReg(9, 1, 2), enc.addReg(0, 0, 9), enc.addReg(0, 0, 9), enc.RET };
-    var words = old;
-    var cuts: [old.len]u32 = undefined;
-    const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{0}, .cuts = &cuts });
-    try testing.expectEqual(3, n);
-    try testing.expect(try refused(.{
-        .old = .{ .words = &old },
-        .new = .{ .words = words[0..n] },
-        .returned = returned,
-        .cuts = &cuts,
-    }));
-
-    const plain = [_]u32{ enc.movReg(1, 1), enc.NOP, enc.NOP, enc.NOP, enc.NOP, enc.RET };
-    const in = proof.Input{
-        .old = .{
-            .words = &plain,
-            .patches = .{ .fn_ptr = &.{.{ .pos = 1, .rd = 0, .value = 9 }}, .call = &.{.{ .pos = 4, .value = 8 }} },
-        },
-        .new = .{
-            .words = plain[1..],
-            .patches = .{ .fn_ptr = &.{.{ .pos = 0, .rd = 0, .value = 9 }}, .call = &.{.{ .pos = 3, .value = 8 }} },
-        },
-        .calls = &.{.{ .pos = 4, .reads = 1, .lost = 0x7ffff }},
-        .returned = returned,
-        .cuts = &.{ 0, 0, 1, 2, 3, 4 },
-    };
-    try proof.prove(a, in);
-    for ([_]@import("../../regalloc_check.zig").Patches{
-        .{ .call = in.new.patches.call },
-        .{ .fn_ptr = in.new.patches.fn_ptr },
-        .{ .fn_ptr = &.{.{ .pos = 1, .rd = 0, .value = 9 }}, .call = &.{.{ .pos = 4, .value = 8 }} },
-        .{ .fn_ptr = &.{.{ .pos = 0, .rd = 1, .value = 9 }}, .call = in.new.patches.call },
-        .{ .fn_ptr = &.{.{ .pos = 0, .rd = 0, .value = 8 }}, .call = in.new.patches.call },
-        .{ .fn_ptr = in.new.patches.fn_ptr, .call = &.{.{ .pos = 3, .value = 9 }} },
-    }) |patches| {
-        var bad = in;
-        bad.new.patches = patches;
-        try testing.expect(try refused(bad));
-    }
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const made = try optimized(arena.allocator(), before, .{});
+    try testing.expectEqualSlices(u32, after, made.words);
+    try proof.prove(testing.allocator, made.in);
 }
 
 test "a carry that only a branch reads is the condition of the branch" {
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     for ([_]bool{ false, true }) |sum| {
         for ([_]bool{ false, true }) |once| {
             for ([_]bool{ false, true }) |nonzero| {
@@ -516,71 +41,49 @@ test "a carry that only a branch reads is the condition of the branch" {
                     enc.movReg(0, 1),
                     enc.RET,
                 };
-                var words = old;
-                var cuts: [old.len]u32 = undefined;
-                const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{1}, .cuts = &cuts });
-                try testing.expectEqual(old.len - 1, n);
-                try testing.expectEqual(enc.bCond(if (nonzero) .cs else .cc, 3), words[1]);
-                const in: proof.Input = .{
-                    .old = .{ .words = &old },
-                    .new = .{ .words = words[0..n] },
-                    .returned = returned,
-                    .cuts = &cuts,
-                };
+                const made = try optimized(arena.allocator(), &old, .{ .last_use = &.{1} });
+                try testing.expectEqual(old.len - 1, made.words.len);
+                try testing.expectEqual(enc.bCond(if (nonzero) .cs else .cc, 3), made.words[1]);
                 // Another reader makes the claim about the last use false, and the check sees it.
                 if (!once) {
-                    try testing.expect(try refused(in));
+                    try testing.expect(try refused(made.in));
                     continue;
                 }
-                try proof.prove(a, in);
-                words[1] ^= 1;
-                try testing.expect(try refused(in));
+                try proof.prove(testing.allocator, made.in);
+                made.words[1] ^= 1;
+                try testing.expect(try refused(made.in));
             }
         }
     }
 }
 
 test "a branch over a jump tests the opposite condition once" {
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     for ([_]u32{ enc.cbz(1, 2), enc.cbnz(1, 2), enc.bCond(.lt, 2), enc.bCond(.ge, 2) }) |cond| {
         const old = [_]u32{ enc.cmpImm(1, 3), cond, enc.b(3), enc.movReg(0, 2), enc.RET, enc.movReg(0, 3), enc.RET };
-        var words = old;
-        var cuts: [old.len]u32 = undefined;
-        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
-        try testing.expectEqual(old.len - 1, n);
-        const in: proof.Input = .{
-            .old = .{ .words = &old },
-            .new = .{ .words = words[0..n] },
-            .returned = returned,
-            .cuts = &cuts,
-        };
-        try proof.prove(a, in);
-        words[1] ^= if (cond >> 24 == 0x54) @as(u32, 1) else 1 << 24;
-        try testing.expect(try refused(in));
+        const made = try optimized(arena.allocator(), &old, .{});
+        try testing.expectEqual(old.len - 1, made.words.len);
+        try proof.prove(testing.allocator, made.in);
+        made.words[1] ^= if (cond >> 24 == 0x54) @as(u32, 1) else 1 << 24;
+        try testing.expect(try refused(made.in));
     }
 }
 
 test "a bit branch over a jump keeps its bit and branches the other way" {
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     const mask = enc.encodeLogicalImm64(@as(u64, 1) << 31).?;
     const old = [_]u32{
         enc.andImm(9, 1, mask), enc.cbnz(9, 2),   enc.b(3), enc.movReg(0, 2),
         enc.RET,                enc.movReg(0, 3), enc.RET,
     };
-    var words = old;
-    var cuts: [old.len]u32 = undefined;
-    const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{0}, .cuts = &cuts });
-    try testing.expectEqual(old.len - 2, n);
-    try testing.expectEqual(@as(u32, 0x3600_0000 | 31 << 19 | 3 << 5 | 1), words[0]);
-    const in: proof.Input = .{
-        .old = .{ .words = &old },
-        .new = .{ .words = words[0..n] },
-        .returned = returned,
-        .cuts = &cuts,
-    };
-    try proof.prove(a, in);
-    words[0] ^= 1 << 24;
-    try testing.expect(try refused(in));
+    const made = try optimized(arena.allocator(), &old, .{ .last_use = &.{0} });
+    try testing.expectEqual(old.len - 2, made.words.len);
+    try testing.expectEqual(@as(u32, 0x3600_0000 | 31 << 19 | 3 << 5 | 1), made.words[0]);
+    try proof.prove(testing.allocator, made.in);
+    made.words[0] ^= 1 << 24;
+    try testing.expect(try refused(made.in));
 }
 
 test "a branch over a jump relocates a loop back edge" {
@@ -611,7 +114,8 @@ test "a branch over a jump keeps a second entry to that jump" {
 }
 
 test "a bit that only a branch reads is asked by the branch" {
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     for ([_]u6{ 0, 5, 31, 32, 63 }) |k| {
         for ([_]bool{ false, true }) |nonzero| {
             for ([_]u5{ 9, 1 }) |t| {
@@ -625,10 +129,8 @@ test "a bit that only a branch reads is asked by the branch" {
                         enc.movReg(0, 2),
                         enc.RET,
                     };
-                    var words = old;
-                    var cuts: [old.len]u32 = undefined;
-                    const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{0}, .cuts = &cuts });
-                    try testing.expectEqual(old.len - 1, n);
+                    const made = try optimized(arena.allocator(), &old, .{ .last_use = &.{0} });
+                    try testing.expectEqual(old.len - 1, made.words.len);
                     // From the manual: b5 0110110 b40 imm14 Rt, and the next bit says which way.
                     const want = @as(u32, k >> 5) << 31 |
                         0x3600_0000 |
@@ -636,21 +138,15 @@ test "a bit that only a branch reads is asked by the branch" {
                         @as(u32, k & 31) << 19 |
                         3 << 5 |
                         1;
-                    try testing.expectEqual(want, words[0]);
-                    const in: proof.Input = .{
-                        .old = .{ .words = &old },
-                        .new = .{ .words = words[0..n] },
-                        .returned = returned,
-                        .cuts = &cuts,
-                    };
+                    try testing.expectEqual(want, made.words[0]);
                     if (!once) {
-                        try testing.expect(try refused(in));
+                        try testing.expect(try refused(made.in));
                         continue;
                     }
-                    try proof.prove(a, in);
+                    try proof.prove(testing.allocator, made.in);
                     for (0..32) |bit| {
-                        words[0] = want ^ @as(u32, 1) << @intCast(bit);
-                        try testing.expect(try refused(in));
+                        made.words[0] = want ^ @as(u32, 1) << @intCast(bit);
+                        try testing.expect(try refused(made.in));
                     }
                 }
             }
@@ -661,32 +157,25 @@ test "a bit that only a branch reads is asked by the branch" {
     far[0] = enc.andImm(9, 1, enc.encodeLogicalImm64(4).?);
     far[1] = enc.cbz(9, 8200);
     far[8299] = enc.RET;
-    try testing.expectEqual(far.len, try ph.optimize(a, &far, .strict, .{ .last_use = &.{0} }));
+    try testing.expectEqual(far.len, try ph.optimize(testing.allocator, &far, .strict, .{ .last_use = &.{0} }));
     var two = [_]u32{ enc.andImm(9, 1, enc.encodeLogicalImm64(6).?), enc.cbz(9, 2), enc.movReg(0, 2), enc.RET };
-    try testing.expectEqual(two.len, try ph.optimize(a, &two, .strict, .{ .last_use = &.{0} }));
+    try testing.expectEqual(two.len, try ph.optimize(testing.allocator, &two, .strict, .{ .last_use = &.{0} }));
 }
 
 test "a sum with nothing is compared with what it was made of" {
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     for (0..2) |k| {
         const old = [_]u32{ enc.movz(16, 0, 0), enc.addReg(9, 16, 2), enc.cmpReg(9, 2), enc.cset(0, .cc), enc.RET };
-        var words = old;
-        var cuts: [old.len]u32 = undefined;
-        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        const made = try optimized(arena.allocator(), &old, .{});
         try testing.expectEqualSlices(
             u32,
             &.{ enc.movz(16, 0, 0), enc.addsReg(9, 16, 2), enc.cset(0, .cs), enc.RET },
-            words[0..n],
+            made.words,
         );
-        const in: proof.Input = .{
-            .old = .{ .words = &old },
-            .new = .{ .words = words[0..n] },
-            .returned = returned,
-            .cuts = &cuts,
-        };
-        try proof.prove(a, in);
-        words[2] = enc.cset(0, if (k == 0) .cc else .eq);
-        try testing.expect(try refused(in));
+        try proof.prove(testing.allocator, made.in);
+        made.words[2] = enc.cset(0, if (k == 0) .cc else .eq);
+        try testing.expect(try refused(made.in));
     }
 }
 
@@ -698,98 +187,77 @@ test "a sum is compared with its last constant, after another one was added" {
             try testing.expectEqual(x < k, @addWithOverflow(rest, @as(u8, @intCast(k)))[1] == 1);
         }
     }
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     for ([_]u12{ 2, 8, 300 }) |first| {
         for (0..4) |fault| {
             const old = [_]u32{
                 enc.addImm(9, 11, first, false), enc.addImm(10, 9, 8, false), enc.cmpImm(10, 8),
                 enc.csel(0, 3, 10, .cc),         enc.RET,
             };
-            var words = old;
-            var cuts: [old.len]u32 = undefined;
-            const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+            const made = try optimized(arena.allocator(), &old, .{});
             try testing.expectEqualSlices(
                 u32,
                 &.{ old[0], enc.addsImm(10, 9, 8, false), enc.csel(0, 3, 10, .cs), enc.RET },
-                words[0..n],
+                made.words,
             );
-            const in: proof.Input = .{
-                .old = .{ .words = &old },
-                .new = .{ .words = words[0..n] },
-                .returned = returned,
-                .cuts = &cuts,
-            };
-            try proof.prove(a, in);
+            try proof.prove(testing.allocator, made.in);
             // The other way around, another condition, and the carry of another sum with the same result.
             switch (fault) {
-                0 => words[2] = enc.csel(0, 3, 10, .cc),
-                1 => words[2] = enc.csel(0, 3, 10, .eq),
-                2 => words[1] = enc.addsImm(10, 11, first + 8, false),
-                3 => words[1] = enc.addsImm(10, 9, 9, false),
+                0 => made.words[2] = enc.csel(0, 3, 10, .cc),
+                1 => made.words[2] = enc.csel(0, 3, 10, .eq),
+                2 => made.words[1] = enc.addsImm(10, 11, first + 8, false),
+                3 => made.words[1] = enc.addsImm(10, 9, 9, false),
                 else => unreachable,
             }
-            try testing.expect(try refused(in));
+            try testing.expect(try refused(made.in));
         }
     }
 }
 
 test "a sum is compared with a part that is a sum itself" {
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     for (0..2) |k| {
         const old = [_]u32{
             enc.addImm(2, 11, 5, false), enc.movz(16, 255, 0), enc.addReg(9, 16, 2),
             enc.cmpReg(9, 2),            enc.cset(0, .cc),     enc.RET,
         };
-        var words = old;
-        var cuts: [old.len]u32 = undefined;
-        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        const made = try optimized(arena.allocator(), &old, .{});
         try testing.expectEqualSlices(
             u32,
             &.{ old[0], old[1], enc.addsReg(9, 16, 2), enc.cset(0, .cs), enc.RET },
-            words[0..n],
+            made.words,
         );
-        const in: proof.Input = .{
-            .old = .{ .words = &old },
-            .new = .{ .words = words[0..n] },
-            .returned = returned,
-            .cuts = &cuts,
-        };
-        try proof.prove(a, in);
+        try proof.prove(testing.allocator, made.in);
         // Asked of another sum, or the other way around, it is wrong.
-        if (k == 0) words[3] = enc.cset(0, .cc) else words[2] = enc.addsReg(9, 16, 11);
-        try testing.expect(try refused(in));
+        if (k == 0) made.words[3] = enc.cset(0, .cc) else made.words[2] = enc.addsReg(9, 16, 11);
+        try testing.expect(try refused(made.in));
     }
 }
 
 test "a sum with two constants is compared with the last" {
-    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     for (0..3) |k| {
         const old = [_]u32{
             enc.addImm(2, 11, 5, false), enc.addImm(9, 2, 8, false), enc.cmpImm(9, 8),
             enc.cset(0, .cc),            enc.RET,
         };
-        var words = old;
-        var cuts: [old.len]u32 = undefined;
-        const n = try ph.optimize(a, &words, .strict, .{ .cuts = &cuts });
+        const made = try optimized(arena.allocator(), &old, .{});
         try testing.expectEqualSlices(
             u32,
             &.{ old[0], enc.addsImm(9, 2, 8, false), enc.cset(0, .cs), enc.RET },
-            words[0..n],
+            made.words,
         );
-        const in: proof.Input = .{
-            .old = .{ .words = &old },
-            .new = .{ .words = words[0..n] },
-            .returned = returned,
-            .cuts = &cuts,
-        };
-        try proof.prove(a, in);
+        try proof.prove(testing.allocator, made.in);
         // Asked the other way around, of the first sum, or of both constants at once, it is wrong.
         switch (k) {
-            0 => words[2] = enc.cset(0, .cc),
-            1 => words[1] = enc.addsImm(9, 11, 8, false),
-            else => words[1] = enc.addsImm(9, 11, 13, false),
+            0 => made.words[2] = enc.cset(0, .cc),
+            1 => made.words[1] = enc.addsImm(9, 11, 8, false),
+            else => made.words[1] = enc.addsImm(9, 11, 13, false),
         }
-        try testing.expect(try refused(in));
+        try testing.expect(try refused(made.in));
     }
 }
 
@@ -825,7 +293,7 @@ test "peephole integer, shift and explicitly contracted FP words" {
         .{ enc.ldrbImm(9, 1, 3), byte, enc.strbImm(9, 1, 4) },
     }) |stays| try expectStream(&(stays ++ .{enc.RET}), &(stays ++ .{enc.RET}));
     for (cases) |case| {
-        errdefer debug.print("peephole {s}\n", .{case.name});
+        errdefer std.debug.print("peephole {s}\n", .{case.name});
         try expectStream(&.{ case.first, case.second, enc.RET }, &.{ case.fused, enc.RET });
     }
     for ([_]u32{ enc.faddD(0, 3, 0), enc.fsubD(0, 3, 0) }, [_]u32{ 0x1f42_0c20, 0x1f42_8c20 }) |op, fused| {

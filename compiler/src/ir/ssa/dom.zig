@@ -1,5 +1,6 @@
 const ssa = @import("mod.zig");
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Function = ssa.Function;
@@ -226,13 +227,47 @@ fn acyclic(func: *const Function, work: []BlockId, remaining: []u32) bool {
 // Count natural loops, not backedges. Latches that share a header seed a
 // single reverse walk. Dominance excludes backward edges in shuffled DAGs.
 pub fn loopDepths(scratch: Allocator, func: *const Function, work: []BlockId, depth: []u32) !void {
+    _ = try walkLoops(scratch, func, work, depth, null, null);
+}
+
+/// Computes natural-loop depths and forest in one dominator pass: for each block `b`,
+/// `loop_head[b]` is its innermost natural loop header (or `NONE` if outside all loops),
+/// and for each loop header `h`, `loop_parent[h]` is its immediately enclosing natural loop
+/// header (or `NONE` if outermost). Returns the maximum natural loop nesting depth.
+pub fn loopForest(
+    scratch: Allocator,
+    func: *const Function,
+    work: []BlockId,
+    depth: []u32,
+    loop_head: []u32,
+    loop_parent: []u32,
+) !u32 {
+    const n = func.blocks.items.len;
+    assert(work.len == n);
+    assert(depth.len == n);
+    assert(loop_head.len == n);
+    assert(loop_parent.len == n);
+    return walkLoops(scratch, func, work, depth, loop_head, loop_parent);
+}
+
+fn walkLoops(
+    scratch: Allocator,
+    func: *const Function,
+    work: []BlockId,
+    depth: []u32,
+    loop_head: ?[]u32,
+    loop_parent: ?[]u32,
+) !u32 {
+    if (loop_head) |lh| @memset(lh, NONE);
+    if (loop_parent) |lp| @memset(lp, NONE);
     const dag = acyclic(func, work, depth);
     @memset(depth, 0);
-    if (dag) return;
+    if (dag) return 0;
     var dom = try computeDominators(scratch, func);
     defer dom.deinit(scratch);
     var seen = try Bitset.init(scratch, depth.len);
     defer seen.deinit(scratch);
+    var max_depth: u32 = 0;
     for (dom.rpo_order) |header| {
         var len: usize = 0;
         for (func.predsOf(header)) |tail| {
@@ -246,6 +281,14 @@ pub fn loopDepths(scratch: Allocator, func: *const Function, work: []BlockId, de
             work[len] = tail;
             len += 1;
         }
+        if (len == 0) continue;
+        // Outer loop headers strictly dominate inner headers, so `loop_head[header]`
+        // already holds the immediately enclosing loop header when visited in RPO order.
+        if (loop_parent) |lp| {
+            const parent = loop_head.?[header];
+            assert(parent == NONE or dom.rpo_num[parent] < dom.rpo_num[header]);
+            lp[header] = parent;
+        }
         // Skip the header so we never walk into the preheader.
         var cursor: usize = 1;
         while (cursor < len) : (cursor += 1) {
@@ -257,7 +300,54 @@ pub fn loopDepths(scratch: Allocator, func: *const Function, work: []BlockId, de
         }
         for (work[0..len]) |b| {
             depth[b] += 1;
+            if (depth[b] > max_depth) max_depth = depth[b];
+            if (loop_head) |lh| lh[b] = header;
             seen.clear(b);
         }
     }
+    return max_depth;
+}
+
+test "loopForest separates sibling, sequential, and nested natural loops" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b = try ssa.SsaBuilder.init(a, "loop_forest", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const outer = try b.createBlock();
+    const inner = try b.createBlock();
+    const seq = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(outer);
+    b.switchToBlock(outer);
+    try b.branch(x, inner, seq);
+    b.switchToBlock(inner);
+    try b.branch(x, inner, outer);
+    b.switchToBlock(seq);
+    try b.branch(x, seq, exit);
+    b.switchToBlock(exit);
+    try b.ret(x);
+    const f = try b.finish();
+
+    const nb = f.blocks.items.len;
+    const work = try a.alloc(BlockId, nb);
+    const depth = try a.alloc(u32, nb);
+    const head = try a.alloc(u32, nb);
+    const parent = try a.alloc(u32, nb);
+    const max_d = try loopForest(a, &f, work, depth, head, parent);
+    try t.expectEqual(@as(u32, 2), max_d);
+    try t.expectEqual(NONE, head[entry]);
+    try t.expectEqual(outer, head[outer]);
+    try t.expectEqual(NONE, parent[outer]);
+    try t.expectEqual(inner, head[inner]);
+    try t.expectEqual(outer, parent[inner]);
+    try t.expectEqual(seq, head[seq]);
+    try t.expectEqual(NONE, parent[seq]);
+    try t.expectEqual(NONE, head[exit]);
 }
