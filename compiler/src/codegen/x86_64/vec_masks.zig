@@ -26,16 +26,19 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     const shrn_enc = ssa.VectorOp.shrn.encode();
     const word0_enc = ssa.VectorOp.vword0.encode();
     const mask_enc = ssa.VectorOp.vmask_u8x16.encode();
+    const max_enc = ssa.VectorOp.max.encode();
     var has_shrn = false;
     var has_word0 = false;
     var has_mask = false;
+    var has_max = false;
     for (ops, auxs) |op, aux| {
         if (op != .v128) continue;
         if (aux == shrn_enc) has_shrn = true;
         if (aux == word0_enc) has_word0 = true;
         if (aux == mask_enc) has_mask = true;
+        if (aux == max_enc) has_max = true;
     }
-    if (!has_shrn and !has_word0 and !has_mask) return null;
+    if (!has_shrn and !has_word0 and !has_mask and !has_max) return null;
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -89,15 +92,9 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
         }
     }
 
-    // 2. Rewrite closed `shrn(byte_mask, 4)` groups to `vmask_u8x16` (1-insn `pmovmskb`/`vpmovmskb`).
-    var shrn_hits: usize = 0;
-    if (has_shrn) {
-        const block_of = try s.alloc(Block, n);
-        for (source.blocks.items, 0..) |blk, bi| {
-            @memset(block_of[blk.inst_start..blk.inst_end], @intCast(bi));
-        }
-
-        // Build CSR user lists so group closure checks are O(edges) without quadratic scans.
+    // Build CSR user lists when needed for `shrn` group closure or zero-tested `max` lowering.
+    var uses: UserGraph = .{ .off = &.{}, .users = &.{}, .counts = &.{} };
+    if (has_shrn or has_max) {
         const use_counts = try s.alloc(u32, n);
         @memset(use_counts, 0);
         for (0..n) |u| {
@@ -124,15 +121,25 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 }
             }
         }
-        const Uses = UserGraph{ .off = use_off, .users = users, .counts = use_counts };
-        const lane_counts = try findLaneCounts(s, source, Uses);
+        uses = .{ .off = use_off, .users = users, .counts = use_counts };
+    }
+
+    // 2. Rewrite closed `shrn(byte_mask, 4)` groups to `vmask_u8x16` (1-insn `pmovmskb`/`vpmovmskb`).
+    var shrn_hits: usize = 0;
+    if (has_shrn) {
+        const block_of = try s.alloc(Block, n);
+        for (source.blocks.items, 0..) |blk, bi| {
+            @memset(block_of[blk.inst_start..blk.inst_end], @intCast(bi));
+        }
+
+        const lane_counts = try findLaneCounts(s, source, uses);
 
         var visited = try Bits.init(s, n);
         for (0..n) |i| {
             const seed: Id = @intCast(i);
             if (visited.get(seed)) continue;
             if (!isByteMaskShrn4(source, seed)) continue;
-            if (try rewriteShrnGroup(s, source, &known, block_of, Uses, lane_counts, &visited, &plan, seed)) {
+            if (try rewriteShrnGroup(s, source, &known, block_of, uses, lane_counts, &visited, &plan, seed)) {
                 shrn_hits += 1;
             }
         }
@@ -152,7 +159,56 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
         }
     }
 
-    if (mask64_hits == 0 and shrn_hits == 0 and sign_hits == 0) return null;
+    // 4. Rewrite zero-tested `max(v)` (e.g. `loop_search.prefix` any-nonzero checks) to `vmask_u8x16`.
+    var max_hits: usize = 0;
+    if (has_max) {
+        const eq_enc = ssa.VectorOp.veq_u8x16.encode();
+        const splat64_enc = ssa.VectorOp.vsplat64.encode();
+        outer: for (0..n) |i| {
+            if (ops[i] != .v128 or auxs[i] != max_enc) continue;
+            const id: Id = @intCast(i);
+            const ulist = uses.of(id);
+            if (ulist.len == 0) continue;
+            for (ulist) |u| {
+                const ux = source.insts.get(u);
+                if (!((ux.op == .branch and ux.lhs == id) or isZeroCompare(source, u, id) != null)) {
+                    continue :outer;
+                }
+            }
+            const in_vec = source.insts.items(.lhs)[i];
+            if (onlySignBitSource(source, &known, in_vec)) |src| {
+                _ = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = src, .rhs = src, .aux = mask_enc });
+            } else {
+                const zero_w = try plan.emit(ssa.Inst.makeConst(.u64, 0));
+                const zero_v = try plan.emit(.{
+                    .op = .v128,
+                    .ty = .u8x16,
+                    .lhs = zero_w,
+                    .rhs = zero_w,
+                    .aux = splat64_enc,
+                });
+                const eq_zero = try plan.emit(.{
+                    .op = .v128,
+                    .ty = .u8x16,
+                    .lhs = in_vec,
+                    .rhs = zero_v,
+                    .aux = eq_enc,
+                });
+                const zero_mask = try plan.emit(.{
+                    .op = .v128,
+                    .ty = .u64,
+                    .lhs = eq_zero,
+                    .rhs = eq_zero,
+                    .aux = mask_enc,
+                });
+                _ = try plan.immediate(.bit_xor, zero_mask, 0xffff);
+            }
+            try plan.stage(id, .replace);
+            max_hits += 1;
+        }
+    }
+
+    if (mask64_hits == 0 and shrn_hits == 0 and sign_hits == 0 and max_hits == 0) return null;
     assert(plan.edits.items.len != 0);
 
     var out = try source.clone(a);
@@ -199,6 +255,52 @@ fn isByteMask(f: *const Function, id: Id, depth: u8) bool {
         },
         else => false,
     };
+}
+
+fn isSignBitMask(f: *const Function, id: Id, depth: u8) bool {
+    if (depth == 0 or id >= f.insts.len) return false;
+    const x = f.insts.get(id);
+    if (x.op == .copy) return isSignBitMask(f, x.lhs, depth - 1);
+    const vop = vectorOp(f, id) orelse return false;
+    const sign_bytes: u64 = 0x8080_8080_8080_8080;
+    return switch (vop) {
+        .vsplat64 => x.lhs < f.insts.len and
+            f.insts.items(.op)[x.lhs] == .const_u64 and
+            f.constValueAt(x.lhs) == sign_bytes,
+        .vsplat32 => x.lhs < f.insts.len and
+            f.insts.items(.op)[x.lhs] == .const_u64 and
+            (f.constValueAt(x.lhs) & 0xffff_ffff) == 0x8080_8080,
+        .splat => x.lhs < f.insts.len and
+            f.insts.items(.op)[x.lhs] == .const_u64 and
+            (f.constValueAt(x.lhs) & 0xff) == 0x80,
+        .vwords => x.lhs < f.insts.len and x.rhs < f.insts.len and
+            f.insts.items(.op)[x.lhs] == .const_u64 and
+            f.insts.items(.op)[x.rhs] == .const_u64 and
+            f.constValueAt(x.lhs) == sign_bytes and
+            f.constValueAt(x.rhs) == sign_bytes,
+        else => false,
+    };
+}
+
+/// When every byte of `raw` is either `0x00` or has bit 7 set (`0x80`/`0xff`), returns the vector whose byte
+/// sign bits determine whether any byte of `raw` is non-zero.
+fn onlySignBitSource(f: *const Function, known: *const opt.Facts, raw: Id) ?Id {
+    var cur = raw;
+    for (0..8) |_| {
+        if (cur >= f.insts.len) return null;
+        if (f.insts.items(.op)[cur] == .copy) {
+            cur = f.insts.items(.lhs)[cur];
+            continue;
+        }
+        break;
+    }
+    if (isByteMask(f, cur, 16)) return opt.vector_rules.signBitSource(known, cur);
+    if (vectorOp(f, cur) == .vand128) {
+        const x = f.insts.get(cur);
+        if (isSignBitMask(f, x.rhs, 4)) return opt.vector_rules.signBitSource(known, x.lhs);
+        if (isSignBitMask(f, x.lhs, 4)) return opt.vector_rules.signBitSource(known, x.rhs);
+    }
+    return null;
 }
 
 fn isByteMaskShrn4(f: *const Function, id: Id) bool {
@@ -902,7 +1004,7 @@ test "x86 vec_masks rewrites byte-mask shrn (forward, backward, branchless) and 
             try testing.expectEqual(@as(usize, 2), countPmovmskb(img.functionBytes(fwd_id)));
             try testing.expectEqual(@as(usize, 2), countPmovmskb(img.functionBytes(bwd_id)));
             try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(branchless_id)));
-            try testing.expectEqual(@as(usize, 4), countPmovmskb(img.functionBytes(mask64_id)));
+            try testing.expectEqual(@as(usize, if (cpu.avx2) 2 else 4), countPmovmskb(img.functionBytes(mask64_id)));
             // Escaping `shrn` must keep `packuswb` and not emit `pmovmskb`.
             try testing.expectEqual(@as(usize, 1), countPackuswb(img.functionBytes(escape_id)));
             try testing.expectEqual(@as(usize, 0), countPmovmskb(img.functionBytes(escape_id)));
@@ -1083,7 +1185,10 @@ test "x86 vec_masks folds sign-bit wrappers feeding vmask_u8x16 and mask64 with 
             try testing.expectEqual(@as(usize, 0), countPcmpgtb(img.functionBytes(eq_gt0_id)));
             try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(eq_gt0_id)));
             try testing.expectEqual(@as(usize, 0), countPcmpgtb(img.functionBytes(mask64_gt0_id)));
-            try testing.expectEqual(@as(usize, 4), countPmovmskb(img.functionBytes(mask64_gt0_id)));
+            try testing.expectEqual(
+                @as(usize, if (cpu.avx2) 2 else 4),
+                countPmovmskb(img.functionBytes(mask64_gt0_id)),
+            );
             try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(and80_id)));
             try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(sari7_id)));
             try testing.expectEqual(@as(usize, 1), countPcmpgtb(img.functionBytes(multi_use_id)));
@@ -1151,6 +1256,123 @@ test "x86 vec_masks folds sign-bit wrappers feeding vmask_u8x16 and mask64 with 
                     if (b.* & 0x80 != 0) want64 |= @as(u64, 1) << @intCast(idx);
                 }
                 try testing.expectEqual(want64, runMask64Gt0(&buf64));
+            }
+        }
+    }
+}
+
+fn countPmaxub(code: []const u8) usize {
+    const dec = regalloc_decode.Decoder{ .code = code };
+    var pos: u32 = 0;
+    var n: usize = 0;
+    while (pos < code.len) {
+        const s = dec.decode(pos) orelse unreachable;
+        const inst = code[pos..s.next];
+        if (inst.len >= 3) {
+            if ((inst[0] == 0xc5 and inst[2] == 0xde) or
+                (inst.len >= 4 and inst[0] == 0xc4 and inst[3] == 0xde) or
+                (inst[0] == 0x66 and ((inst[1] == 0x0f and inst[2] == 0xde) or
+                    (inst.len >= 4 and (inst[1] & 0xf0) == 0x40 and inst[2] == 0x0f and inst[3] == 0xde))))
+            {
+                n += 1;
+            }
+        }
+        pos = s.next;
+    }
+    return n;
+}
+
+test "x86 vec_masks rewrites zero-tested max to pmovmskb and keeps exact max when value escapes" {
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+    const host = @import("builtin");
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. Zero-tested `max(v & 0x80)` -> direct `pmovmskb(v)` with 0 `pmaxub`.
+    const sign_nz_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "max_sign_nz", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        b.switchToBlock(entry);
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const mask = try b.v128(.vsplat64, try b.constU64(0x8080_8080_8080_8080), NONE);
+        const mx = try b.v128(.max, try b.v128(.vand128, v, mask), NONE);
+        try b.branch(mx, yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.constU64(1));
+        b.switchToBlock(no);
+        try b.ret(try b.constU64(0));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. Zero-tested `max(v)` for arbitrary bytes -> `pcmpeqb(v, 0) + pmovmskb ^ 0xffff`, 0 `pmaxub`.
+    const any_nz_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "max_any_nz", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        const mx = try b.v128(.max, v, NONE);
+        try b.ret(try b.cmp(.cmp_ne, mx, try b.constU64(0)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 3. Negative control: escaping numeric `max(v)` must keep `pmaxub` and return exact max byte.
+    const exact_max_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "max_exact", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        try b.ret(try b.v128(.max, v, NONE));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const cpus = [_]CpuFeatures{
+        .{},
+        .{ .avx = true, .avx2 = true, .bmi1 = true, .bmi2 = true, .lzcnt = true },
+    };
+    inline for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+        for (cpus) |cpu| {
+            var img = try x86.compileModuleFor(a, &m, mode, cpu);
+            defer img.deinit(a);
+
+            try testing.expectEqual(@as(usize, 0), countPmaxub(img.functionBytes(sign_nz_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(sign_nz_id)));
+            try testing.expectEqual(@as(usize, 0), countPmaxub(img.functionBytes(any_nz_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(any_nz_id)));
+            try testing.expectEqual(@as(usize, 4), countPmaxub(img.functionBytes(exact_max_id)));
+            try testing.expectEqual(@as(usize, 0), countPmovmskb(img.functionBytes(exact_max_id)));
+
+            if (comptime host.cpu.arch == .x86_64) {
+                const host_cpu = CpuFeatures.native();
+                if (cpu.avx2 and (!host_cpu.avx or !host_cpu.avx2)) continue;
+                const abi: std.builtin.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var arena = try @import("../jit.zig").JitArena.load(a, &img);
+                defer arena.deinit();
+                const runSign = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, sign_nz_id);
+                const runAny = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, any_nz_id);
+                const runExact = try arena.getFn(*const fn ([*]const u8) callconv(abi) u64, exact_max_id);
+
+                var buf: [16]u8 = @splat(0);
+                try testing.expectEqual(@as(u64, 0), runSign(&buf));
+                try testing.expectEqual(@as(u64, 0), runAny(&buf));
+                try testing.expectEqual(@as(u64, 0), runExact(&buf));
+                for (0..16) |lane| {
+                    for ([_]u8{ 0x01, 0x40, 0x7f, 0x80, 0xff }) |val| {
+                        buf[lane] = val;
+                        try testing.expectEqual(@as(u64, @intFromBool((val & 0x80) != 0)), runSign(&buf));
+                        try testing.expectEqual(@as(u64, 1), runAny(&buf));
+                        try testing.expectEqual(@as(u64, val), runExact(&buf));
+                        buf[lane] = 0;
+                    }
+                }
             }
         }
     }

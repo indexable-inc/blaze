@@ -101,7 +101,13 @@ test "project.sonames a library is linked by the name that its file gives itself
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try tmp.dir.symLink(t.io, "/lib/" ++ triple ++ "/libgcc_s.so.1", "libanswer.so", .{});
+    // Debian has it in a directory of the triple, Arch and Fedora do not.
+    const real = for (system) |place| {
+        const path = try std.fs.path.join(a, &.{ place, "libgcc_s.so.1" });
+        Io.Dir.cwd().access(t.io, path, .{}) catch continue;
+        break path;
+    } else unreachable;
+    try tmp.dir.symLink(t.io, real, "libanswer.so", .{});
     try t.expectEqualStrings("libgcc_s.so.1", (try find(a, t.io, "answer", false, &.{dir})).?);
     try t.expectEqual(null, try find(a, t.io, "answer", false, &.{}));
     // Not a shared object.

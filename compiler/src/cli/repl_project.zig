@@ -118,7 +118,7 @@ pub const Request = struct {
                 .stays = true,
             } }, io, w, .{ .a = a }),
             .build => |bin| try commands.Command.execute(.{ .build = .{
-                .bin = bin,
+                .bins = if (bin) |*name| name[0..1] else &.{},
                 .stays = true,
             } }, io, w, .{ .a = a }),
             // MCP reads the session on stdout, so capture test output.

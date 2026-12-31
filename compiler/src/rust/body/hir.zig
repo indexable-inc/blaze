@@ -240,7 +240,7 @@ pub const PatNode = union(enum) {
     /// A unit constructor or a constant. `value` is the same path as an expression, present
     /// where it can be a constant.
     path: struct { path: *const Path, value: Opt(Expr) },
-    /// A literal or const block.
+    /// A literal, negated or not.
     value: Expr,
     range: struct { start: Opt(Expr), end: Opt(Expr), closed: bool },
     ref: struct { mutability: ty.Mutability, pat: Pat },

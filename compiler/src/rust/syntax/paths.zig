@@ -1,4 +1,5 @@
 //! Paths, generic arguments, parameters and predicates.
+const std = @import("std");
 const P = @import("parse.zig").Parser;
 const E = @import("parse.zig").Error;
 const t = @import("tree.zig");
@@ -166,14 +167,18 @@ fn argument(p: *P) E!t.Index {
     // A generic associated binding and a path type share the whole prefix.
     if (p.tree.tag(value) != .ty_path) return p.fail("expected associated item name");
     const prefix = p.tree.as(.path, p.tree.as(.ty_path, value).path);
-    if (prefix.global == .yes or prefix.qself != .none or prefix.segments.len != 1) {
+    if (prefix.global != .no or prefix.qself != .none or prefix.segments.len != 1) {
         return p.fail("expected single associated item name");
     }
     const segment = p.tree.list(prefix.segments)[0];
     const args = p.tree.as(.segment, segment).args;
     // Arguments precede the segment. Discard only its enclosing
     // segment, path and type, including the one-element segment list.
-    p.tree.grown.?.rows.len = @backingInt(segment);
+    const kept = p.tree.kept.tags.len;
+    std.debug.assert(@backingInt(segment) >= kept);
+    std.debug.assert(@backingInt(segment) < p.tree.len());
+    std.debug.assert(prefix.segments.start + prefix.segments.len == p.tree.lists.items.len);
+    p.tree.grown.?.rows.len = @backingInt(segment) - kept;
     p.tree.lists.shrinkRetainingCapacity(prefix.segments.start);
     return assoc(p, at, args);
 }
@@ -355,7 +360,7 @@ pub const Clause = enum { never, may, requires, ensures };
 pub fn clauseAt(p: *const P, offset: u32) ?Clause {
     if (!@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) return null;
     const next = p.peek(offset + 1);
-    inline for (comptime @import("std").enums.values(Clause)) |clause| {
+    inline for (comptime std.enums.values(Clause)) |clause| {
         if (p.wordAt(offset, @tagName(clause))) return switch (clause) {
             .never, .may => if (p.identAt(offset + 1) or next == .l_brace or next == .semi) clause else null,
             .requires, .ensures => switch (next) {
@@ -421,7 +426,6 @@ pub fn whereClause(p: *P, trailing: bool) E!t.List {
 }
 
 test "rust.syntax qualified paths preserve the trait boundary and associated arguments" {
-    const std = @import("std");
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

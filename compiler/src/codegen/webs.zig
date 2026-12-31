@@ -295,6 +295,8 @@ test "coalescing prefers a conditional loop back-edge phi over an in-block copy 
     const entry = try b.createBlock();
     const loop = try b.createBlock();
     const exit = try b.createBlock();
+    const ret_a = try b.createBlock();
+    const ret_b = try b.createBlock();
     b.switchToBlock(entry);
     try b.sealBlock(entry);
     const init_n = try b.param(0);
@@ -330,7 +332,14 @@ test "coalescing prefers a conditional loop back-edge phi over an in-block copy 
     try b.sealBlock(exit);
     const res_total = try b.readVar(1, exit);
     const res_cand = try b.readVar(2, exit);
-    try b.ret(try b.add(res_total, res_cand));
+    const sum = try b.add(res_total, res_cand);
+    try b.branch(res_cand, ret_a, ret_b);
+    b.switchToBlock(ret_a);
+    try b.sealBlock(ret_a);
+    try b.ret(sum);
+    b.switchToBlock(ret_b);
+    try b.sealBlock(ret_b);
+    try b.ret(res_total);
 
     const f = try b.finish();
     const alive = try Alive.init(a, &f);

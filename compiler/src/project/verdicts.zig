@@ -15,6 +15,9 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 const mem = std.mem;
+const fmt = std.fmt;
+const heap = std.heap;
+const ArrayList = std.ArrayList;
 
 pub const Key = [32]u8;
 /// All zero, as in a new file, equals no key.
@@ -88,8 +91,22 @@ pub const Own = struct {
     past: ?reuse.Past = null,
     /// The program, and all that decides about an answer and is not in its own crates.
     place: ?Place = null,
+    /// Per-leaf-crate identity digest indexed by `crate_id - place.?.shared.?.end`, isolating each leaf target's
+    /// `instances-1` key from unrelated sibling targets when `place.?.shared != null`.
+    shared_targets: []const Key = &.{},
 
-    pub const Place = struct { name: Key, key: Key };
+    pub const Shared = struct {
+        /// Exclusive upper crate index (`below .. end`) of the shared library prefix.
+        end: usize,
+        name: Key,
+        key: Key,
+    };
+
+    pub const Place = struct {
+        name: Key,
+        key: Key,
+        shared: ?Shared = null,
+    };
 };
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
@@ -120,6 +137,7 @@ pub fn judge(
                 const found = try check.editedWith(a, backing, db, roots, team, edit, depth, &past);
                 o.past = past;
                 o.place = bodies.place;
+                o.shared_targets = bodies.shared_targets;
                 return found;
             }
             return check.edited(a, backing, db, roots, team, edit, depth);
@@ -190,6 +208,7 @@ pub fn judge(
     if (own) |o| {
         o.past = bodies.past;
         o.place = bodies.place;
+        o.shared_targets = bodies.shared_targets;
     }
     return found;
 }
@@ -198,10 +217,111 @@ pub fn judge(
 /// number of files, so they need no cleaning, and one that finds another's starts from nothing.
 const Bodies = struct {
     path: []const u8 = "",
+    shared_path: []const u8 = "",
     place: Own.Place,
+    shared_targets: []const Key = &.{},
     past: ?reuse.Past = null,
 
     const slots = 1 << 10;
+
+    fn leafTargetKeys(
+        a: A,
+        db: *const session.Database,
+        plan: *const session.Plan,
+        asked_keys: []const session.Key,
+        end: usize,
+    ) A.Error![]const Key {
+        const total = db.crates.unkept.len;
+        const targets = try a.alloc(Key, total - end);
+        @memset(targets, @splat(0));
+        for (plan.built, 0..) |built, ui| {
+            const c = built orelse continue;
+            const cid = @backingInt(c.options.id);
+            if (cid < end or cid >= total) continue;
+            if (db.crates.unkept[cid] != c) continue;
+            var th = Blake3.init(.{});
+            th.update("isolated target 1");
+            const root = plan.portableRoot(plan.units[ui]);
+            th.update(mem.asBytes(&@as(u64, root.len)));
+            th.update(root);
+            th.update(&asked_keys[ui]);
+            th.final(&targets[cid - end]);
+        }
+        return targets;
+    }
+
+    /// Finds the contiguous workspace library prefix `below .. end` above `db.base` when safe to share across leaf
+    /// targets. Returns null if there is no strict prefix or any leaf crate defines global hooks or has name faults.
+    fn sharedPrefix(
+        a: A,
+        db: *const session.Database,
+        plan: *const session.Plan,
+        asked_keys: []const session.Key,
+        all: []const Key,
+        at: At,
+    ) A.Error!?Own.Shared {
+        const below = if (db.base) |b| b.crates.unkept.len else 0;
+        const total = db.crates.unkept.len;
+        if (total <= below + 1) return null;
+        const unit_of = try a.alloc(?usize, total);
+        @memset(unit_of, null);
+        for (plan.built, 0..) |built, ui| {
+            if (built) |c| {
+                const cid = @backingInt(c.options.id);
+                if (cid < total) unit_of[cid] = ui;
+            }
+        }
+        var end = below;
+        while (end < total) : (end += 1) {
+            const ui = unit_of[end] orelse break;
+            const unit = plan.units[ui];
+            if (unit.harness or unit.target.kind != .lib) break;
+            if (db.crates.unkept[end] != plan.built[ui].?) break;
+        }
+        if (end <= below or end >= total) return null;
+        // Soundness: no crate in `below .. end` may reference any crate at or above `end`.
+        for (db.crates.unkept[below..end]) |c| {
+            for (c.options.deps) |dep| if (@backingInt(dep.crate.options.id) >= end) return null;
+            for (c.options.libraries) |lib| if (@backingInt(lib.options.id) >= end) return null;
+            for (c.foreign.items) |other| if (other) |x| if (@backingInt(x.options.id) >= end) return null;
+        }
+        // Soundness: no leaf crate at or above `end` may define lang items, teardowns, foreign hooks, panic/allocator
+        // handlers, or carry name-resolution faults that could alter answers in `below .. end`.
+        for (db.crates.unkept[end..total]) |c| {
+            if (c.langItems().len != 0 or c.faults().len != 0) return null;
+            if (c.builtins.attributes.allocator != null or c.builtins.attributes.alloc_error != null) return null;
+            for (c.metadata.items) |m| {
+                if (m.asked.contains(.panic_handler) or m.asked.contains(.panic_runtime)) return null;
+            }
+        }
+        var sh = Blake3.init(.{});
+        sh.update("shared checked bodies 1");
+        sh.update(&.{ @intFromBool(db.obligations), @intFromBool(db.quotes) });
+        for (0..end) |cid| {
+            const ui = unit_of[cid] orelse continue;
+            const root = plan.portableRoot(plan.units[ui]);
+            sh.update(mem.asBytes(&@as(u64, cid)));
+            sh.update(mem.asBytes(&@as(u64, root.len)));
+            sh.update(root);
+            sh.update(&asked_keys[ui]);
+        }
+        var shared_name: Key = undefined;
+        sh.final(&shared_name);
+        sh = .init(.{});
+        sh.update(&shared_name);
+        sh.update(&sources.verdicts);
+        sh.update(&at.base);
+        sh.update(mem.asBytes(&@as(u64, below)));
+        sh.update(mem.asBytes(&@as(u64, end)));
+        for (0..below) |cid| {
+            const ui = unit_of[cid] orelse continue;
+            sh.update(mem.asBytes(&@as(u64, cid)));
+            sh.update(&all[ui]);
+        }
+        var shared_key: Key = undefined;
+        sh.final(&shared_key);
+        return .{ .end = end, .name = shared_name, .key = shared_key };
+    }
 
     fn open(
         a: A,
@@ -236,17 +356,49 @@ const Bodies = struct {
         for (plan.built, all) |built, *key| if (built) |c| if (@backingInt(c.options.id) < below) h.update(key);
         var key: Key = undefined;
         h.final(&key);
-        if (!asked) return .{ .place = .{ .name = name, .key = key } };
-        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/{x:0>3}", .{
+        const shared_place = try sharedPrefix(a, db, plan, asked_keys, all, at);
+        const shared_targets: []const Key = if (shared_place) |sp|
+            try leafTargetKeys(a, db, plan, asked_keys, sp.end)
+        else
+            &.{};
+        if (!asked) return .{
+            .place = .{ .name = name, .key = key, .shared = shared_place },
+            .shared_targets = shared_targets,
+        };
+        const path = try fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/{x:0>3}", .{
             at.home,
             mem.readInt(u16, name[0..2], .little) % slots,
         });
         const bytes: []align(16) const u8 = try publication.read(io, Io.Dir.cwd(), path, a, .@"16") orelse &.{};
-        return .{ .path = path, .place = .{ .name = name, .key = key }, .past = .{ .key = key, .bytes = bytes } };
+        var shared_path: []const u8 = "";
+        var seed: ?reuse.Seed = null;
+        if (shared_place) |sp| {
+            shared_path = try fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/lib-{x:0>3}", .{
+                at.home,
+                mem.readInt(u16, sp.name[0..2], .little) % slots,
+            });
+            const shared_bytes: []align(16) const u8 =
+                try publication.read(io, Io.Dir.cwd(), shared_path, a, .@"16") orelse &.{};
+            seed = .{ .key = sp.key, .bytes = shared_bytes, .limit = sp.end };
+        }
+        return .{
+            .path = path,
+            .shared_path = shared_path,
+            .place = .{ .name = name, .key = key, .shared = shared_place },
+            .shared_targets = shared_targets,
+            .past = .{ .key = key, .bytes = bytes, .shared = seed },
+        };
     }
 
     fn keep(b: *const Bodies, io: Io) !void {
         const past = b.past orelse return;
+        if (past.shared_left) |bytes| {
+            std.debug.assert(b.shared_path.len != 0);
+            try publication.write(io, Io.Dir.cwd(), b.shared_path, &.{bytes}, .{
+                .kind = .private,
+                .make_path = true,
+            });
+        }
         try publication.write(io, Io.Dir.cwd(), b.path, &.{past.left orelse return}, .{
             .kind = .private,
             .make_path = true,
@@ -543,7 +695,7 @@ test "rust.reuse a script that prints something else still finds what the last c
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const Unit = @import("../rust/package/mod.zig").Unit;
@@ -606,7 +758,7 @@ test "rust.reuse a script that prints something else still finds what the last c
             .stderr = "",
         }};
         var front = try session.Session.init(a, &.{});
-        var roots: std.ArrayList(check.Root) = .empty;
+        var roots: ArrayList(check.Root) = .empty;
         while (try plan.next(&front, Fixture.read)) |c| try roots.append(a, .{ .crate = c });
         var db = try front.queries(1);
         const plan_keys = try plan.keys(a);
@@ -646,7 +798,7 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const Unit = @import("../rust/package/mod.zig").Unit;
@@ -709,7 +861,7 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
             plan.printed = .{ .dir = worktree, .as = "" };
             State.source = src;
             var front = try session.Session.init(alloc, &.{});
-            var roots: std.ArrayList(check.Root) = .empty;
+            var roots: ArrayList(check.Root) = .empty;
             while (try plan.next(&front, State.read)) |c| try roots.append(alloc, .{ .crate = c });
             var db = try front.queries(1);
             const all_keys = try keys(alloc, &plan, store_at, .{});
@@ -765,7 +917,7 @@ test "rust.reuse two worktrees share checked-crates-1 and checked-bodies-1 while
 
 test "rust.reuse verdict content distinguishes decoded format_args builtin inputs across worktrees" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const names = @import("../rust/names/crate.zig");
@@ -797,4 +949,310 @@ test "rust.reuse verdict content distinguishes decoded format_args builtin input
         out.* = content(&c);
     }
     try t.expect(!mem.eql(u8, &digests[0], &digests[1]));
+}
+
+test "rust.reuse shared library prefix reuses checked-bodies-1 across binaries and guards global hooks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Unit = @import("../rust/package/mod.zig").Unit;
+    const base_src = @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
+    ;
+    const lib_v1 =
+        \\pub fn alpha(x: i32) -> i32 { x + 1 }
+        \\pub fn beta(x: i32) -> i32 { x + 2 }
+        \\pub fn gamma(x: i32) -> i32 { alpha(x) + beta(x) }
+    ;
+    const lib_v2 =
+        \\pub fn alpha(x: i32) -> i32 { x + 1 }
+        \\pub fn beta(x: i32) -> i32 { x + 20 }
+        \\pub fn gamma(x: i32) -> i32 { alpha(x) + beta(x) }
+    ;
+    const State = struct {
+        threadlocal var lib: []const u8 = "";
+        threadlocal var bin: []const u8 = "";
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "base")) return base_src;
+            if (mem.endsWith(u8, file, "src/lib.rs")) return lib;
+            return bin;
+        }
+    };
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const at: At = .{ .home = home, .base = @splat(5) };
+
+    const Run = struct {
+        fn checkTarget(
+            alloc: A,
+            io: Io,
+            store_at: At,
+            bin_name: []const u8,
+            lib_src: []const u8,
+            bin_src: []const u8,
+        ) !struct { checked_lib: usize, checked_bin: usize, place: Own.Place } {
+            var base_s = try session.Session.init(alloc, &.{});
+            const base_c = try base_s.add(.{
+                .symbols = base_s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "base",
+                .file = "base",
+                .read = State.read,
+                .edition = .rust2024,
+            });
+            var base_db = try base_s.queries(1);
+            var base_q = base_db.worker(alloc, 0);
+            try base_q.buildIndex();
+
+            const bin_path = try fmt.allocPrint(alloc, "src/bin/{s}.rs", .{bin_name});
+            const lib_unit: Unit = .{
+                .package = .{ .dir = "/ws", .workspace = "/ws", .name = "demo", .version = "1.0.0" },
+                .primary = true,
+                .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
+                .crate_name = "demo",
+                .root = "/ws/src/lib.rs",
+                .edition = .rust2024,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = false,
+                .harness = false,
+            };
+            var bin_unit = lib_unit;
+            bin_unit.target = .{ .kind = .bin, .name = bin_name, .path = bin_path };
+            bin_unit.crate_name = bin_name;
+            bin_unit.root = try fmt.allocPrint(alloc, "/ws/{s}", .{bin_path});
+            bin_unit.dependencies = &.{.{ .unit = 0, .extern_name = "demo" }};
+            const units = [_]Unit{ lib_unit, bin_unit };
+
+            var plan = try session.Plan.init(alloc, &units, &.{1});
+            plan.printed = .{ .dir = "/ws", .as = "" };
+            State.lib = lib_src;
+            State.bin = bin_src;
+            var front = try session.Session.init(alloc, &.{base_c});
+            front.base = &base_db;
+            var roots: ArrayList(check.Root) = .empty;
+            while (try plan.next(&front, State.read)) |c| try roots.append(alloc, .{ .crate = c });
+            var db = try front.queries(1);
+            var own: Own = .{};
+            const report = try judge(
+                alloc,
+                t.allocator,
+                io,
+                &db,
+                roots.items,
+                &plan,
+                store_at,
+                &own,
+                .{},
+                .flow,
+                null,
+                null,
+            );
+            if (report.status() != 0) {
+                for (report.faults) |f| {
+                    std.debug.print("verdicts test fault ({s}): {t} {s}\n", .{ bin_name, f.cause, f.reason });
+                }
+            }
+            try t.expectEqual(0, report.status());
+            var checked_lib: usize = 0;
+            var checked_bin: usize = 0;
+            if (own.past) |past| {
+                for (past.bodies) |d| {
+                    const c = db.crates.unkept[d.crate];
+                    if (c.column(d, .parent) == ids.Def.none) continue;
+                    if (d.crate == 1) checked_lib += 1 else checked_bin += 1;
+                }
+            }
+            return .{ .checked_lib = checked_lib, .checked_bin = checked_bin, .place = own.place.? };
+        }
+    };
+
+    const bin_a_src = "pub fn main() { let _ = demo::gamma(1); }";
+    const bin_b_src = "pub fn main() { let _ = demo::gamma(2); }";
+    const bin_c_src = "pub fn main() { let _ = demo::gamma(3); }";
+
+    // Cold build of bin_a checks all 3 library bodies + bin_a's main, populating shared checked-bodies-1.
+    const first = try Run.checkTarget(a, t.io, at, "bin_a", lib_v1, bin_a_src);
+    try t.expectEqual(@as(usize, 3), first.checked_lib);
+    try t.expectEqual(@as(usize, 1), first.checked_bin);
+    try t.expect(first.place.shared != null);
+    try t.expectEqual(@as(usize, 2), first.place.shared.?.end);
+
+    // Switching to bin_b (no edits) seeds from shared checked-bodies-1: 0 library bodies re-checked.
+    const second = try Run.checkTarget(a, t.io, at, "bin_b", lib_v1, bin_b_src);
+    try t.expectEqual(@as(usize, 0), second.checked_lib);
+    try t.expectEqual(@as(usize, 1), second.checked_bin);
+    try t.expectEqual(first.place.shared, second.place.shared);
+
+    // 1-line edit in demo::beta invalidates only beta (1 library body) when seeding a brand-new binary bin_c.
+    const edited_lib = try Run.checkTarget(a, t.io, at, "bin_c", lib_v2, bin_c_src);
+    try t.expectEqual(@as(usize, 1), edited_lib.checked_lib);
+    try t.expectEqual(@as(usize, 1), edited_lib.checked_bin);
+
+    // Negative controls: leaf binaries defining lang items, panic_handler, or global_allocator disable sharing.
+    const bin_lang = try Run.checkTarget(
+        a,
+        t.io,
+        at,
+        "bin_lang",
+        lib_v1,
+        "#![feature(lang_items)] #[lang=\"blaze_auto_copy\"] pub trait L {} pub fn main() {}",
+    );
+    try t.expectEqual(@as(?Own.Shared, null), bin_lang.place.shared);
+
+    const bin_panic = try Run.checkTarget(
+        a,
+        t.io,
+        at,
+        "bin_panic",
+        lib_v1,
+        "#[panic_handler] fn stop() -> ! { loop {} } pub fn main() {}",
+    );
+    try t.expectEqual(@as(?Own.Shared, null), bin_panic.place.shared);
+
+    const bin_foreign_hook = try Run.checkTarget(
+        a,
+        t.io,
+        at,
+        "bin_hook",
+        lib_v1,
+        "#![feature(lang_items)] unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(); } pub fn main() {}",
+    );
+    try t.expectEqual(@as(?Own.Shared, null), bin_foreign_hook.place.shared);
+
+    const bin_teardown = try Run.checkTarget(
+        a,
+        t.io,
+        at,
+        "bin_teardown",
+        lib_v1,
+        "#![feature(lang_items)] #[lang=\"drop_with\"] pub trait Cleanup {} pub fn main() {}",
+    );
+    try t.expectEqual(@as(?Own.Shared, null), bin_teardown.place.shared);
+
+    // Regression: a target with its own partial/type-only cache must not clobber a larger shared checked-bodies-1.
+    {
+        var base_s = try session.Session.init(a, &.{});
+        const base_c = try base_s.add(.{
+            .symbols = base_s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "base",
+            .file = "base",
+            .read = State.read,
+            .edition = .rust2024,
+        });
+        var base_db = try base_s.queries(1);
+        var base_q = base_db.worker(a, 0);
+        try base_q.buildIndex();
+        const lib_unit: Unit = .{
+            .package = .{ .dir = "/ws", .workspace = "/ws", .name = "demo", .version = "1.0.0" },
+            .primary = true,
+            .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
+            .crate_name = "demo",
+            .root = "/ws/src/lib.rs",
+            .edition = .rust2024,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = &.{},
+            .build_script = null,
+            .host = false,
+            .harness = false,
+        };
+        var bin_unit = lib_unit;
+        bin_unit.target = .{ .kind = .bin, .name = "bin_partial", .path = "src/bin/bin_partial.rs" };
+        bin_unit.crate_name = "bin_partial";
+        bin_unit.root = "/ws/src/bin/bin_partial.rs";
+        bin_unit.dependencies = &.{.{ .unit = 0, .extern_name = "demo" }};
+        const units = [_]Unit{ lib_unit, bin_unit };
+        var plan = try session.Plan.init(a, &units, &.{1});
+        plan.printed = .{ .dir = "/ws", .as = "" };
+        State.lib = lib_v2;
+        State.bin = "pub fn main() { let _ = demo::gamma(4); }";
+        var front = try session.Session.init(a, &.{base_c});
+        front.base = &base_db;
+        var roots: ArrayList(check.Root) = .empty;
+        while (try plan.next(&front, State.read)) |c| try roots.append(a, .{ .crate = c });
+        var db = try front.queries(1);
+        var own: Own = .{};
+        // Check with `own = null` (so lib stays `known` in checked-crates-1 after `bin_c`, skipping lib units),
+        // then verify a brand-new binary `bin_d` still reuses all 3 library bodies from shared checked-bodies-1.
+        const report = try judge(a, t.allocator, t.io, &db, roots.items, &plan, at, &own, .{}, .types, null, null);
+        try t.expectEqual(0, report.status());
+        const after_partial = try Run.checkTarget(
+            a,
+            t.io,
+            at,
+            "bin_d",
+            lib_v2,
+            "pub fn main() { let _ = demo::gamma(5); }",
+        );
+        try t.expectEqual(@as(usize, 0), after_partial.checked_lib);
+    }
+
+    // Global allocator attribute on a leaf binary also disables sharing (verified directly via Crate attribute).
+    {
+        var base_s = try session.Session.init(a, &.{});
+        const base_c = try base_s.add(.{
+            .symbols = base_s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "base",
+            .file = "base",
+            .read = State.read,
+            .edition = .rust2024,
+        });
+        var base_db = try base_s.queries(1);
+        var base_q = base_db.worker(a, 0);
+        try base_q.buildIndex();
+        const lib_unit: Unit = .{
+            .package = .{ .dir = "/ws", .workspace = "/ws", .name = "demo", .version = "1.0.0" },
+            .primary = true,
+            .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
+            .crate_name = "demo",
+            .root = "/ws/src/lib.rs",
+            .edition = .rust2024,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = &.{},
+            .build_script = null,
+            .host = false,
+            .harness = false,
+        };
+        var bin_unit = lib_unit;
+        bin_unit.target = .{ .kind = .bin, .name = "bin_alloc", .path = "src/bin/bin_alloc.rs" };
+        bin_unit.crate_name = "bin_alloc";
+        bin_unit.root = "/ws/src/bin/bin_alloc.rs";
+        bin_unit.dependencies = &.{.{ .unit = 0, .extern_name = "demo" }};
+        const units = [_]Unit{ lib_unit, bin_unit };
+        var plan = try session.Plan.init(a, &units, &.{1});
+        plan.printed = .{ .dir = "/ws", .as = "" };
+        State.lib = lib_v1;
+        State.bin =
+            \\#![feature(decl_macro, rustc_attrs)]
+            \\#[rustc_builtin_macro(global_allocator)] pub macro pool($t:tt) {}
+            \\struct S;
+            \\#[pool] static G: S = S;
+            \\pub fn main() {}
+        ;
+        var front = try session.Session.init(a, &.{base_c});
+        front.base = &base_db;
+        while (try plan.next(&front, State.read)) |_| {}
+        const bin_c = plan.built[1].?;
+        try t.expect(bin_c.builtins.attributes.allocator != null);
+        var db = try front.queries(1);
+        const asked_keys = try plan.asked(a);
+        const all = try keysWith(a, &plan, asked_keys, at, .{});
+        try t.expectEqual(@as(?Own.Shared, null), try Bodies.sharedPrefix(a, &db, &plan, asked_keys, all, at));
+    }
 }

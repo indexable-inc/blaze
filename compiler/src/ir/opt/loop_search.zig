@@ -294,11 +294,12 @@ const Search = struct {
         for (&parts, 0..) |*v, k| {
             v.* = try d.put(.{ .op = .peek128, .ty = .u8x16, .lhs = address, .rhs = @intCast(k * narrow) });
         }
-        var diff: Id = NONE;
-        for (parts) |v| {
-            const changed = try d.v128(.vxor128, v, expected);
-            diff = if (diff == NONE) changed else try d.v128(.vor128, diff, changed);
-        }
+        var changed: [wide / narrow]Id = undefined;
+        for (parts, &changed) |v, *c| c.* = try d.v128(.vxor128, v, expected);
+        // Pair (0|2) and (1|3) so adjacent chunks (0, 1) and (2, 3) widen to 256-bit vector OR.
+        const lo_hi = try d.v128(.vor128, changed[0], changed[2]);
+        const hi_hi = try d.v128(.vor128, changed[1], changed[3]);
+        var diff = try d.v128(.vor128, lo_hi, hi_hi);
         if (masked != NONE) diff = try d.v128(.vand128, diff, masked);
         try d.give(i, d.number(read), try d.immediate(.add, i, 1));
         try d.branch(try d.v128(.max, diff, diff), d.number(back), d.number(check));

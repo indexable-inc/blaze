@@ -1545,6 +1545,10 @@ test "daemon route parses --daemon before and after command without consuming op
     try t.expectEqual(3, r3.args.len);
     try t.expectEqualStrings("-o", r3.args[0]);
     try t.expectEqualStrings("--daemon", r3.args[1]);
+    const r4 = (try route(a, empty_env, &.{ "test", "pkg", "--bin", "a", "--daemon", "--bin", "b" })).?;
+    try t.expect(r4.explicit);
+    try t.expectEqualStrings("test", r4.cmd);
+    try t.expectEqualSlices(S, &.{ "pkg", "--bin", "a", "--bin", "b" }, r4.args);
     try t.expectEqual(@as(?Route, null), try route(a, empty_env, &.{ "--daemon", "daemon", "status" }));
     try t.expectEqual(@as(?Route, null), try route(a, empty_env, &.{ "run", "--daemon", "." }));
 }

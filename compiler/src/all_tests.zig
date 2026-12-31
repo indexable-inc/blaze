@@ -123,6 +123,7 @@ comptime {
     _ = @import("project/image_room.zig");
     _ = @import("project/import_fixes.zig");
     _ = @import("project/inputs.zig");
+    _ = @import("project/instances.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
@@ -355,6 +356,7 @@ comptime {
     _ = @import("rust/tests/body/passes/naked.zig");
     _ = @import("rust/tests/body/passes/patterns.zig");
     _ = @import("rust/tests/body/pattern.zig");
+    _ = @import("rust/tests/body/raw_address.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
     _ = @import("rust/tests/code_digest.zig");
