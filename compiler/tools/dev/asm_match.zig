@@ -897,6 +897,7 @@ test "names lose what a compiler adds" {
     try testing.expectEqualStrings("K<-1>::'\\\u{e9}@", try readable(a, "_ZN15K$LT$$u2d$1$GT$20_$u27$$u5c$$ue9$$SP$E"));
     try testing.expectEqualStrings("$ua$", try readable(a, "_ZN4$ua$E"));
     try testing.expectEqualStrings("$u1b$::$u85$::$u2028$", try readable(a, "_ZN5$u1b$5$u85$7$u2028$E"));
+    try testing.expectEqualStrings("$u202e$::$u200b$::$u301$", try readable(a, "_ZN7$u202e$7$u200b$6$u301$E"));
     // No character has these numbers.
     try testing.expectEqualStrings("$u$ud800$$uzz$", try readable(a, "_ZN15_$u$ud800$$uzz$E"));
     try testing.expectEqualStrings("rows::main::{closure}", try readable(a, "_RNCNvCs8agbAogSGIG_4rows4main0B3_"));

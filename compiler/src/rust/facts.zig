@@ -952,6 +952,10 @@ test "rust.facts another environment or configuration changes the parts that it 
         .{ .source = "fn one() -> &'static str { concat!(\"a\", env!(\"X\")) }", .changes = "b.one" },
         .{ .source = "fn one() -> (&'static str, i32) { own!(env!(\"X\")) }", .changes = "b.one" },
         .{ .source = "fn one() -> bool { cfg!(on) }", .changes = "b.one" },
+        .{
+            .source = "fn one() { #[cfg_attr(on, allow(overflowing_literals))] let _: u8 = 256; }",
+            .changes = "b.one",
+        },
         .{ .source = "const ONE: &str = env!(\"X\"); fn two() -> &'static str { ONE }", .changes = "b.ONE" },
         .{ .source = "fn one(#[cfg(on)] x: u8) {}", .changes = "s.one" },
         .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One c.One" },

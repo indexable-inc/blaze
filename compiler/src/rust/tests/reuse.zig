@@ -264,6 +264,13 @@ test "rust.reuse what a build script prints costs the bodies that read it, and n
         // Nothing reads it.
         .{ .below = "", .then = .{ .env = Printed.hash("xyz"), .flags = &.{"other"} }, .checked = "" },
         .{
+            .below = "fn small() { #[cfg_attr(on, allow(overflowing_literals))] let _: u8 = 256; }",
+            .first = .{ .flags = &.{"on"} },
+            .then = .{},
+            .checked = "small",
+            .right = false,
+        },
+        .{
             .below = "pub fn hash() -> &'static str { env!(\"HASH\") } pub fn uses() -> &'static str { hash() }",
             .above = "pub fn above() -> &'static str { dep::hash() }",
             .then = .{ .env = Printed.hash("longer") },
