@@ -14,7 +14,7 @@ fn rowOfSystem(io: Io, name: []const u8) !?u64 {
     if (os != .linux) return null;
     var buffer: [4096]u8 = undefined;
     const text = Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch |err| switch (err) {
-        error.Canceled => return err,
+        error.Canceled => return error.Canceled,
         else => return null,
     };
     return rowBytes(text, name);

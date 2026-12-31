@@ -264,7 +264,7 @@ pub const Runner = struct {
         var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
         const all_bytes = memory.total(self.io) catch |err| switch (err) {
-            error.Canceled => return err,
+            error.Canceled => return error.Canceled,
             else => return error.HostSupervisorFailed,
         };
         const bounds = limits.bounds(all_bytes);
