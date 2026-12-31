@@ -222,7 +222,8 @@ pub const Facts = struct {
 
     /// What a row says of `d`. `to` names definitions for the walk of `around`.
     fn scalars(f: *const Facts, out: *Sink, to: anytype, around: Def, d: Def) A.Error!void {
-        const row = f.db.crates.unkept[d.crate].row(d);
+        const c = f.db.crates.unkept[d.crate];
+        const row = c.row(d);
         out.word(@backingInt(row.kind));
         switch (row.vis) {
             .public => out.word(0),
@@ -231,10 +232,14 @@ pub const Facts = struct {
         out.word(@backingInt(meta.activeTag(row.const_context)));
         switch (row.const_context) {
             .argument, .array_length, .repeat_count, .condition, .inline_body, .record_default => {},
-            inline .parameter, .block => |p| try to.definition(out, around, p),
+            .parameter => |p| try to.definition(out, around, p),
+            .block => |p| {
+                try to.definition(out, around, p);
+                for (c.lintRulings(d).values) |ruling| out.word(if (ruling) |r| @backingInt(r) + 1 else 0);
+            },
         }
         // The names that attributes give. A macro can make one, and then no token of the attribute has it.
-        const m = f.db.crates.unkept[d.crate].metadata.items[d.index];
+        const m = c.metadata.items[d.index];
         inline for (comptime meta.fieldNames(Attrs), 0..) |field, i| {
             if (@FieldType(Attrs, field) == ?ids.Symbol) {
                 if (@field(m, field)) |s| {
@@ -1137,6 +1142,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "{ 6 }", "{ use inner::S; 6 }", true },
         .{ "{ 6 }", "{ const K: u8 = 6; static H: [u8; 2] = [K; 2]; fn own(x: u8) -> u8 { x } own(K) }", true },
         .{ "fn five() {} five()", "fn seven() {} seven()", true },
+        .{ "fn five() {} five()", "#[allow(overflowing_literals)] { fn five() -> u8 { 256 } five(); }", true },
         .{
             "{ 6 }",
             "{ #[allow(unused_imports)] use inner::S; #[inline] fn own() {} #[allow(dead_code)] static H: u8 = 1; 6 }",

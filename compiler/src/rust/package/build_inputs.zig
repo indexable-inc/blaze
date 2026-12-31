@@ -235,7 +235,17 @@ const Line = struct {
     fn priorityOf(written: ?toml.Field) error{LintPriority}!i8 {
         const field = written orelse return 0;
         if (field.quoted or field.array != null) return error.LintPriority;
-        return std.fmt.parseInt(i8, field.value, 0) catch return error.LintPriority;
+        const text = field.value;
+        if (mem.find(u8, text, "__") != null) return error.LintPriority;
+        const signed = text.len != 0 and (text[0] == '+' or text[0] == '-');
+        const digits = text[@intFromBool(signed)..];
+        if (digits.len > 1 and digits[0] == '0') {
+            switch (digits[1]) {
+                'b', 'o', 'x' => if (signed) return error.LintPriority,
+                else => return error.LintPriority,
+            }
+        }
+        return std.fmt.parseInt(i8, text, 0) catch return error.LintPriority;
     }
 };
 

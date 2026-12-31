@@ -568,59 +568,73 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
 /// the dot of a method call.
 const Free = struct {
     /// Those of a buffer that was asked about.
-    buffers: std.AutoHashMapUnmanaged(ids.Buffer, std.AutoHashMapUnmanaged(tree.Index, Stands)) = .empty,
+    buffers: std.AutoHashMapUnmanaged(ids.Buffer, Positions) = .empty,
+    const Positions = std.AutoHashMapUnmanaged(tree.Index, Stands);
 
     /// `#[cfg]` can remove an element or a statement, but not a receiver.
-    const Stands = enum { element, receiver };
+    const Stands = enum { element, receiver, expansion };
 
     /// Null if the attribute needs `stmt_expr_attributes` at this position.
     fn find(f: *Free, a: Allocator, c: *const Crate, from: defs.Place) !?Stands {
         var at = from;
+        // Each expansion leads back to the older buffer of its call.
         while (true) {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) == .stmt_macro) return .element;
             const slot = try f.buffers.getOrPut(a, at.buffer);
             if (!slot.found_existing) {
                 slot.value_ptr.* = .empty;
-                try collect(a, c.ast(at.buffer), c.view(at.buffer).tokens.tags, slot.value_ptr);
+                try collect(a, c, at.buffer, slot.value_ptr);
             }
-            if (slot.value_ptr.get(at.node)) |stands| return stands;
-            // What a macro makes stands where its call does.
-            const call = switch (c.sources()[@backingInt(at.buffer)].from) {
-                .file => return null,
-                .call => |call| call,
-            };
-            const made = c.output(call) orelse return null;
-            if (made.buffer != at.buffer or t.bare(c.view(at.buffer).tokens.tags, made.node) != at.node) return null;
-            at = call;
+            const stands = slot.value_ptr.get(at.node) orelse return null;
+            if (stands != .expansion) return stands;
+            at = c.sources()[@backingInt(at.buffer)].from.call;
         }
     }
 
-    fn collect(
-        a: Allocator,
-        t: *const tree.Tree,
-        tags: []const Token,
-        out: *std.AutoHashMapUnmanaged(tree.Index, Stands),
-    ) !void {
+    fn collect(a: Allocator, c: *const Crate, buffer: ids.Buffer, out: *Positions) !void {
+        const t = c.ast(buffer);
+        const tags = c.view(buffer).tokens.tags;
         for (0..t.len()) |i| {
             const list: []const tree.Index = switch (t.get(@fromBackingInt(@as(u32, @intCast(i))))) {
                 .expr_call => |x| t.list(x.args),
                 .expr_method => |x| method: {
-                    try out.put(a, t.bare(tags, x.receiver), .receiver);
+                    try mark(a, t, tags, out, x.receiver, .receiver);
                     break :method t.list(x.args);
                 },
                 inline .expr_tuple, .expr_array => |x| t.list(x.elems),
                 .stmt_expr => |x| {
-                    try out.put(a, t.bare(tags, x.value), .element);
+                    try mark(a, t, tags, out, x.value, .element);
                     continue;
                 },
                 else => continue,
             };
-            for (list) |n| {
-                const value = t.bare(tags, n);
-                if (t.tag(value) == .expr_attrs or t.tag(value) == .expr_macro or t.tag(value) == .expr_text) {
-                    try out.put(a, value, .element);
-                }
+            for (list) |n| try mark(a, t, tags, out, n, .element);
+        }
+        const from = c.sources()[@backingInt(buffer)].from;
+        if (from != .call) return;
+        const made = c.output(from.call) orelse return;
+        if (made.buffer == buffer) try mark(a, t, tags, out, made.node, .expansion);
+    }
+
+    // Attributes and invisible macro delimiters preserve the position. Written parentheses do not.
+    fn mark(
+        a: Allocator,
+        t: *const tree.Tree,
+        tags: []const Token,
+        out: *Positions,
+        n: tree.Index,
+        stands: Stands,
+    ) !void {
+        var value = t.bare(tags, n);
+        while (value != .none) {
+            switch (t.tag(value)) {
+                .expr_attrs => {
+                    try out.put(a, value, stands);
+                    value = t.bare(tags, t.as(.expr_attrs, value).value);
+                },
+                .expr_macro, .expr_text => return out.put(a, value, stands),
+                else => return,
             }
         }
     }
@@ -659,6 +673,7 @@ test "rust.names cfg removes elements and statements, and no other expression" {
             0,
         },
         .{ "let _=[m!(#[cfg(false)] 1)]; let _=v![#[cfg(false)] 1]; m!(#[cfg(false)] 1)", 0, 0 },
+        .{ "macro_rules! n { () => { #[cfg(all())] m!(#[cfg(false)] 1) } } let _=[n!()];", 0, 0 },
         .{ "let _=[#[cfg(all())] m!(#[cfg(any())] { Gone::B })];", 0, 0 },
         .{ "g2(#[cfg(all())] m!(#[cfg(false)] 1)); let _=(#[cfg(all())] m!(#[cfg(false)] 1),);", 0, 0 },
         .{ "let _=[(#[allow(unused)] m!(#[cfg(false)] 1))];", 1, 1 },

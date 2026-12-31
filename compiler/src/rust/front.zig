@@ -235,21 +235,25 @@ test "rust.front compiler ABI is constant, reserved and part of reuse" {
     }
 }
 
-/// The names of a crate, and the features that it uses without asking for them. `o` has a lane.
+/// The names of a crate, and the features that it uses without asking for them.
 fn checked(a: A, options: names.Options, triple: Str) !Crate {
+    var c = try resolved(a, options, triple);
+    // What stands on no library is one itself: `core`, or a test's file with lang items of its own.
+    if (options.libraries.len == 0) return c;
+    const lane = options.lane.?;
+    defer lane.work.reset(0);
+    try @import("names/gates.zig").check(lane.work.allocator(), &c);
+    return c;
+}
+
+fn resolved(a: A, options: names.Options, triple: Str) !Crate {
     var o = options;
     const env = try a.alloc(builtin.Env, o.env.len + 1);
     // env! reads the first match. A script cannot override the compiler.
     env[0] = .{ .key = "BLAZE_COMPILER_ABI", .value = try a.dupe(u8, &compilerAbi(triple)) };
     @memcpy(env[1..], o.env);
     o.env = env;
-    var c = try names.build(a, o);
-    // What stands on no library is one itself: `core`, or a test's file with lang items of its own.
-    if (o.libraries.len == 0) return c;
-    const lane = o.lane.?;
-    defer lane.work.reset(0);
-    try @import("names/gates.zig").check(lane.work.allocator(), &c);
-    return c;
+    return names.build(a, o);
 }
 
 /// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global`, `Shared` and `queries`.
@@ -313,17 +317,22 @@ pub fn Front(comptime Above: type) type {
         }
 
         pub fn add(s: *Self, options: names.Options) !*const Crate {
-            return s.addFor(options, s.triple);
+            return s.addFor(options, s.triple, checked);
         }
 
-        fn addFor(s: *Self, options: names.Options, triple: Str) !*const Crate {
+        /// A probe judges gates alongside bodies, since a gap in either can outweigh a rejection.
+        pub fn addProbe(s: *Self, options: names.Options) !*const Crate {
+            return s.addFor(options, s.triple, resolved);
+        }
+
+        fn addFor(s: *Self, options: names.Options, triple: Str, comptime build: anytype) !*const Crate {
             if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) {
                 return error.InvalidCrateOrder;
             }
             const c = try s.a.create(Crate);
             var o = options;
             o.lane = &s.lane;
-            c.* = try checked(s.a, o, triple);
+            c.* = try build(s.a, o, triple);
             try s.crates.append(s.a, c);
             return c;
         }
@@ -506,7 +515,11 @@ pub const Plan = struct {
         while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
         if (p.cursor == p.units.len) return null;
         const c = p.built[p.cursor] orelse blk: {
-            const c = try s.addFor(try p.options(s, p.cursor, s.crates.items.len, read), p.units[p.cursor].triple);
+            const c = try s.addFor(
+                try p.options(s, p.cursor, s.crates.items.len, read),
+                p.units[p.cursor].triple,
+                checked,
+            );
             p.built[p.cursor] = c;
             break :blk c;
         };
