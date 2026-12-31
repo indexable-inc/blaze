@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const general = @import("../../fast/general.zig").general;
+const FastArena = @import("../../fast/arena.zig");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const frequency = ssa.frequency;
@@ -197,6 +198,37 @@ pub const FunctionCode = struct {
         };
     }
 
+    fn copyFrom(dst: *FunctionCode, a: Allocator, src: *const FunctionCode, frame: u32) Allocator.Error!void {
+        const bytes: Bytes = if (src.bytes.items.len != 0)
+            .fromOwnedSlice(try a.dupe(u8, src.bytes.items))
+        else
+            .empty;
+        const refs: ArrayListUnmanaged(Relocation) = if (src.refs.items.len != 0)
+            .fromOwnedSlice(try a.dupe(Relocation, src.refs.items))
+        else
+            .empty;
+        const landings: ArrayListUnmanaged(common.Landing) = if (src.landings.items.len != 0)
+            .fromOwnedSlice(try a.dupe(common.Landing, src.landings.items))
+        else
+            .empty;
+        const split_branches: ArrayListUnmanaged(SplitBranch) = if (src.split_branches.items.len != 0)
+            .fromOwnedSlice(try a.dupe(SplitBranch, src.split_branches.items))
+        else
+            .empty;
+        dst.* = .{
+            .bytes = bytes,
+            .refs = refs,
+            .landings = landings,
+            .split_branches = split_branches,
+            .cold_split_offset = src.cold_split_offset,
+            .frame = frame,
+            .unwinding = src.unwinding,
+            .is_leaf = dst.is_leaf,
+            .clobber_mask = src.clobber_mask,
+            .fp_clobber_mask = src.fp_clobber_mask,
+        };
+    }
+
     fn summarize(
         r: *const FunctionCode,
         masks: []const u32,
@@ -261,6 +293,7 @@ const Batch = struct {
     const sort_buckets: usize = 2048;
     const small_inst_limit: usize = 256;
     const small_batch_width: usize = 16;
+    const worker_scratch_kept: usize = 1 << 20;
 
     module: *const ssa.Module,
     mode: CodegenMode,
@@ -273,7 +306,8 @@ const Batch = struct {
     masks: ?[]const u32,
     fp_masks: ?[]const u16,
     results: []FunctionCode,
-    arenas: []heap.ArenaAllocator,
+    arenas: []FastArena,
+    scratches: []FastArena,
     sorted: []usize,
     lower: CompileFn,
     store: ?*saved.Store,
@@ -295,7 +329,7 @@ const Batch = struct {
     }
 
     fn emit(self: *const Batch, worker_id: usize, i: usize) void {
-        const a = self.arenas[worker_id].allocator();
+        const out_a = self.arenas[worker_id].allocator();
         const f = &self.module.functions.items[i];
         const result = &self.results[i];
         result.clobber_mask = self.full_abi;
@@ -308,14 +342,23 @@ const Batch = struct {
             const flags: u8 = (if (self.split_cold) saved.KeyFlags.split_cold else 0) |
                 (if (self.allow_nonleaf_r15) saved.KeyFlags.allow_nonleaf_r15 else 0) |
                 (if (self.build_local_opt) saved.KeyFlags.build_local_opt else 0);
-            const found = store.takeWithFlags(a, i, f, self.masks, self.fp_masks, flags, result) catch |err| {
+            const found = store.takeWithFlags(out_a, i, f, self.masks, self.fp_masks, flags, result) catch |err| {
                 result.frame = err;
                 return;
             };
             if (found) return;
         }
-        result.frame = self.lower(
-            a,
+        // Lower into a per-worker scratch arena reset after each miss so per-function SSA/regalloc
+        // temporaries and growing output buffers never accumulate across the module.
+        const scratch = &self.scratches[worker_id];
+        defer scratch.reset(worker_scratch_kept);
+        var tmp_result: FunctionCode = .{
+            .is_leaf = result.is_leaf,
+            .clobber_mask = self.full_abi,
+            .fp_clobber_mask = self.full_fp_abi,
+        };
+        tmp_result.frame = self.lower(
+            scratch.allocator(),
             f,
             self.mode,
             self.cpu,
@@ -327,22 +370,27 @@ const Batch = struct {
                 .build_local_opt = self.build_local_opt,
                 .module = self.module,
             },
-            result,
+            &tmp_result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
         // Windows raises structured exceptions, for which nothing writes tables yet.
-        if (result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) {
-            result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
+        if (tmp_result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) {
+            tmp_result.frame = if (tmp_result.frame) |_| error.NoUnwindTables else |err| err;
         }
-        if (result.frame) |_| {
-            if (f.machine == null and f.convention == .system) {
-                if (self.masks) |masks| {
-                    const learned = result.summarize(masks, self.fp_masks.?, self.full_abi, self.full_fp_abi);
-                    result.clobber_mask = learned.gp;
-                    result.fp_clobber_mask = learned.fp;
-                }
+        const frame = tmp_result.frame catch |err| {
+            result.frame = err;
+            return;
+        };
+        if (f.machine == null and f.convention == .system) {
+            if (self.masks) |masks| {
+                const learned = tmp_result.summarize(masks, self.fp_masks.?, self.full_abi, self.full_fp_abi);
+                tmp_result.clobber_mask = learned.gp;
+                tmp_result.fp_clobber_mask = learned.fp;
             }
-        } else |_| {}
+        }
+        result.copyFrom(out_a, &tmp_result, frame) catch |err| {
+            result.frame = err;
+        };
     }
 
     fn dispatch(self: *Batch, team: ?*work_pool.WorkPool, jobs: []usize) void {
@@ -708,10 +756,15 @@ fn compileImpl(
 
     const results = try layout_alloc.alloc(FunctionCode, count);
     @memset(results, .{});
-    const workers = try layout_alloc.alloc(heap.ArenaAllocator, lanes);
-    // Only parallel workers require a thread-safe backing allocator.
-    for (workers) |*arena| arena.* = .init(if (team != null) general else a);
+    // Back worker output and per-miss scratch with `general` even on serial builds so
+    // `reset`/`deinit` always reclaim memory when the caller passes an `ArenaAllocator`.
+    const workers = try layout_alloc.alloc(FastArena, lanes);
+    for (workers) |*arena| arena.* = .init(general);
     defer for (workers) |*arena| arena.deinit();
+    const scratches = try layout_alloc.alloc(FastArena, lanes);
+    for (scratches) |*arena| arena.* = .init(general);
+    var scratches_alive = true;
+    defer if (scratches_alive) for (scratches) |*arena| arena.deinit();
 
     const split_cold = order_functions and !mode.isSfi();
     const full_abi = fullCallerSaved(mode);
@@ -828,6 +881,7 @@ fn compileImpl(
         .fp_masks = fp_masks,
         .results = results,
         .arenas = workers,
+        .scratches = scratches,
         .sorted = sorted,
         .lower = lower,
     };
@@ -840,6 +894,8 @@ fn compileImpl(
     }
     batch.dispatch(team, order[0..first]);
     if (masks) |table| try batch.callers(a, team, order, table, fp_masks.?);
+    for (scratches) |*arena| arena.deinit();
+    scratches_alive = false;
 
     // Worker completion order cannot change layout or error precedence.
     for (results) |*result| {
@@ -967,7 +1023,7 @@ fn compileImpl(
             code_len: u32,
             rodata_len: usize,
             extern_sym_count: usize,
-            arenas: []heap.ArenaAllocator,
+            arenas: []FastArena,
             globals: []ArrayListUnmanaged(common.GlobalPatch),
             externs: []ArrayListUnmanaged(common.ExternPatch),
             errors: []?CodegenError,
@@ -1893,5 +1949,157 @@ test "x86 parallel CSR callers, merge, and warm 0-miss store match fresh compila
         try t.expectEqualSlices(common.GlobalPatch, fresh.global_patches.items, cached.global_patches.items);
         try t.expectEqualSlices(common.ExternPatch, fresh.extern_patches.items, cached.extern_patches.items);
         try t.expectEqualDeep(fresh.unwind, cached.unwind);
+    }
+}
+
+test "x86 cold miss lowering resets per-worker scratch instead of retaining it in output arenas" {
+    const t = std.testing;
+    const PeakAllocator = struct {
+        child: Allocator,
+        live: usize = 0,
+        peak: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawAlloc(len, alignment, ra) orelse return null;
+            self.live += len;
+            if (self.live > self.peak) self.peak = self.live;
+            return ptr;
+        }
+
+        fn resize(ctx: *anyopaque, buf: []u8, alignment: mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.child.rawResize(buf, alignment, new_len, ra)) return false;
+            self.live = self.live - buf.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return true;
+        }
+
+        fn remap(ctx: *anyopaque, buf: []u8, alignment: mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawRemap(buf, alignment, new_len, ra) orelse return null;
+            self.live = self.live - buf.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return ptr;
+        }
+
+        fn free(ctx: *anyopaque, buf: []u8, alignment: mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(buf, alignment, ra);
+            self.live -= buf.len;
+        }
+    };
+
+    const Stub = struct {
+        fn lower(
+            a: Allocator,
+            _: *const ssa.Function,
+            _: CodegenMode,
+            _: CpuFeatures,
+            _: ?[]const u32,
+            _: ?[]const u16,
+            _: CompileOpts,
+            result: *FunctionCode,
+            _: ?*@import("../../ir/explain.zig").Trace,
+        ) CodegenError!u32 {
+            // Mirrors `compileFunction`: creates an inner ArenaAllocator backed by `a` that allocates
+            // substantial per-function scratch (both small and large blocks) and drops it on return.
+            var inner = heap.ArenaAllocator.init(a);
+            defer inner.deinit();
+            const tmp = inner.allocator();
+            const small_scratch = try tmp.alloc(u8, 64 << 10);
+            @memset(small_scratch, 0xaa);
+            const large_scratch = try tmp.alloc(u8, 512 << 10);
+            @memset(large_scratch, 0xbb);
+            try result.bytes.append(a, 0xc3);
+            return 0;
+        }
+    };
+
+    var build_arena = heap.ArenaAllocator.init(t.allocator);
+    defer build_arena.deinit();
+    const ba = build_arena.allocator();
+
+    var m: ssa.Module = .{};
+    for (0..64) |i| {
+        var b = try ssa.SsaBuilder.init(ba, "f", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        try b.ret(try b.add(p, try b.constU64(i)));
+        _ = try m.addFunction(ba, try b.finish());
+    }
+
+    // 1. Direct `Batch.emit` peak check: 64 cold misses * 576 KiB scratch = ~36 MiB if leaked;
+    //    with per-miss scratch reset, peak stays under 4 MiB and retained scratch <= worker_scratch_kept.
+    {
+        var peak: PeakAllocator = .{ .child = t.allocator };
+        const results = try t.allocator.alloc(FunctionCode, 64);
+        defer t.allocator.free(results);
+        @memset(results, .{});
+        var workers = [_]FastArena{FastArena.init(peak.allocator())};
+        defer workers[0].deinit();
+        var scratches = [_]FastArena{FastArena.init(peak.allocator())};
+        defer scratches[0].deinit();
+        const batch: Batch = .{
+            .module = &m,
+            .mode = .native,
+            .cpu = .{},
+            .split_cold = false,
+            .allow_nonleaf_r15 = true,
+            .build_local_opt = false,
+            .full_abi = fullCallerSaved(.native),
+            .full_fp_abi = fullFpCallerSaved(.native),
+            .masks = null,
+            .fp_masks = null,
+            .results = results,
+            .arenas = &workers,
+            .scratches = &scratches,
+            .sorted = &.{},
+            .lower = Stub.lower,
+            .store = null,
+        };
+        for (0..64) |i| batch.emit(0, i);
+        for (results) |*r| {
+            try t.expectEqual(@as(u32, 0), try r.frame);
+            try t.expectEqualSlices(u8, &.{0xc3}, r.bytes.items);
+        }
+        try t.expect(peak.peak < 4 << 20);
+        try t.expect(workers[0].capacity() < 256 << 10);
+        try t.expect(scratches[0].capacity() <= Batch.worker_scratch_kept);
+    }
+
+    // 2. End-to-end `compileWithOptions` with an arena-backed caller allocator across both
+    //    serial (< 16 functions) and parallel (>= 16 functions) paths must not retain scratch.
+    for ([_]usize{ 15, 64 }) |fn_count| {
+        var sub: ssa.Module = .{};
+        for (0..fn_count) |i| _ = try sub.addFunction(ba, m.functions.items[i]);
+        var peak: PeakAllocator = .{ .child = t.allocator };
+        var caller_arena = heap.ArenaAllocator.init(peak.allocator());
+        defer caller_arena.deinit();
+        var compiled = try compileWithOptions(
+            caller_arena.allocator(),
+            &sub,
+            .native,
+            .{},
+            Stub.lower,
+            null,
+            .{},
+        );
+        defer compiled.deinit(caller_arena.allocator());
+        try t.expectEqual(fn_count, compiled.fn_byte_lens.items.len);
+        try t.expect(peak.peak < 2 << 20);
     }
 }
