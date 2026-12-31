@@ -427,7 +427,7 @@ const Walk = struct {
                 if (stands != .element and (removed or w.c.conditional_exprs.contains(w.at))) {
                     try w.out.append(w.a, .{
                         .place = w.at,
-                        .what = "`#[cfg]` is only of the expression after it and cannot remove that: put `{ }` around the statement",
+                        .what = "this expression is required. Move `#[cfg]` before the enclosing statement or block",
                         .kind = .refused,
                     });
                     return;
