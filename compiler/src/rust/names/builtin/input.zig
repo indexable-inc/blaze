@@ -671,11 +671,12 @@ pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
         return if (c.options.printed) |printed| printed.file(c.a, p.text.file) else p.text.file;
     }
     const where = p.text.noted(p.byte);
-    const what: Crate.Line.What = if (mem.eql(u8, name, "line")) .line else .column;
-    const line: Crate.Line = .{ .token = p.at.token, .what = what, .is = switch (what) {
-        .line => where.line,
-        .column => where.column,
-    } };
+    const is_line = mem.eql(u8, name, "line");
+    const line: Crate.Line = .{
+        .token = p.at.token,
+        .what = if (is_line) .line else .column,
+        .is = if (is_line) where.line else where.column,
+    };
     const list = try c.lines.getOrPutValue(c.a, p.at.buffer, .empty);
     try list.value_ptr.append(c.a, line);
     return std.fmt.allocPrint(c.a, "{d}", .{line.is});
