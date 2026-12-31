@@ -4,6 +4,8 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const assert = std.debug.assert;
 
 pub const max_calls = 16;
 
@@ -65,13 +67,22 @@ pub const Graph = struct {
 const choices = @import("choices.zig");
 const State = enum { fresh, visiting, done };
 
+pub const Edge = packed struct(u32) {
+    target: u30,
+    kind: Kind,
+
+    pub const Kind = enum(u2) { call, tail_call, fn_ptr };
+};
+
 pub const Work = struct {
+    a: A,
     active: []bool,
     remaining: []u16,
     program_remaining: ?usize = null,
     leaves: Bitset,
     graphs: []Graph,
-    targets: []std.ArrayList(u32),
+    edges: []ArrayList(Edge),
+    edges_ready: []bool,
 
     /// All storage, including the cached edges, lives in the round driver's arena.
     pub fn init(a: A, capacity: usize) !Work {
@@ -80,36 +91,84 @@ pub const Work = struct {
         const remaining = try a.alloc(u16, capacity);
         // Preserve the old aggregate import ceiling even if cleanup repeatedly shrinks a caller.
         @memset(remaining, 3 * choices.limits.caller);
-        const targets = try a.alloc(std.ArrayList(u32), capacity);
-        @memset(targets, .empty);
+        const edges = try a.alloc(ArrayList(Edge), capacity);
+        @memset(edges, .empty);
+        const edges_ready = try a.alloc(bool, capacity);
+        @memset(edges_ready, false);
         return .{
+            .a = a,
             .active = active,
             .remaining = remaining,
             .leaves = try Bitset.init(a, capacity),
             .graphs = try a.alloc(Graph, capacity),
-            .targets = targets,
+            .edges = edges,
+            .edges_ready = edges_ready,
         };
     }
 
-    pub fn refresh(w: *Work, a: A, funcs: []const ssa.Function, changed: []const bool, first: bool) !void {
-        for (funcs, changed, 0..) |*f, dirty, i| {
-            const targets = &w.targets[i];
-            if (first or dirty) {
-                targets.clearRetainingCapacity();
-                var edges = ssa.remap.Edges{ .ops = f.insts.items(.op) };
-                while (edges.next(false)) |site| {
-                    const id = f.insts.items(.aux)[site];
-                    if (id < funcs.len) try targets.append(a, id);
+    pub fn syncEdgesRestricted(
+        w: *Work,
+        funcs: []const ssa.Function,
+        dirty: ?[]const bool,
+        restrict: ?[]const bool,
+    ) !void {
+        assert(funcs.len <= std.math.maxInt(u30));
+        assert(funcs.len <= w.edges.len);
+        for (funcs, 0..) |*f, i| {
+            if (restrict) |r| if (i >= r.len or !r[i]) continue;
+            if (w.edges_ready[i] and (dirty == null or i >= dirty.?.len or !dirty.?[i])) continue;
+            const list = &w.edges[i];
+            list.clearRetainingCapacity();
+            const ops = f.insts.items(.op);
+            const auxs = f.insts.items(.aux);
+            var iter = ssa.remap.Edges{ .ops = ops };
+            while (iter.next(true)) |site| {
+                const id = auxs[site];
+                if (id >= funcs.len) continue;
+                const kind: Edge.Kind = if (ops[site] == .fn_ptr)
+                    .fn_ptr
+                else if (f.tailCall(site))
+                    .tail_call
+                else
+                    .call;
+                try list.append(w.a, .{ .target = @intCast(id), .kind = kind });
+            }
+            w.edges_ready[i] = true;
+        }
+    }
+
+    pub fn syncEdges(w: *Work, funcs: []const ssa.Function, dirty: ?[]const bool) !void {
+        return w.syncEdgesRestricted(funcs, dirty, null);
+    }
+
+    pub fn refreshRestricted(
+        w: *Work,
+        funcs: []const ssa.Function,
+        changed: []const bool,
+        restrict: ?[]const bool,
+    ) !void {
+        try w.syncEdgesRestricted(funcs, changed, restrict);
+        for (0..funcs.len) |i| {
+            if (restrict) |r| {
+                if (i >= r.len or !r[i]) {
+                    w.active[i] = false;
+                    continue;
                 }
             }
+            const dirty = changed[i];
             w.active[i] = dirty;
             if (dirty) continue;
-            for (targets.items) |id| {
-                if (!changed[id]) continue;
+            for (w.edges[i].items) |edge| {
+                if (edge.kind == .fn_ptr) continue;
+                if (!changed[edge.target]) continue;
                 w.active[i] = true;
                 break;
             }
         }
+    }
+
+    pub fn refresh(w: *Work, _: A, funcs: []const ssa.Function, changed: []const bool) !void {
+        return w.refreshRestricted(funcs, changed, null);
     }
 };
 
@@ -161,10 +220,33 @@ pub fn stopCycles(a: A, graphs: []Graph) !void {
     }
 }
 
+/// Cached-edge variant of `findRecursive`, reading pre-extracted `Work.edges` instead of rescanning instructions.
+pub fn findRecursiveEdges(a: A, edge_lists: []const ArrayList(Edge), n: usize) !Bitset {
+    return findRecursiveImpl(a, n, .{ .edges = edge_lists }, null);
+}
+
+/// Restricted cached-edge variant of `findRecursive` scanning only nodes marked in `restrict`.
+pub fn findRecursiveEdgesRestricted(
+    a: A,
+    edge_lists: []const ArrayList(Edge),
+    n: usize,
+    restrict: ?[]const bool,
+) !Bitset {
+    return findRecursiveImpl(a, n, .{ .edges = edge_lists }, restrict);
+}
+
 /// Returns a bitset of functions participating in a direct call cycle with at least one
 /// non-tail call (growing the stack per cycle iteration). Iterative Tarjan SCC, O(V + E).
 pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
-    const n = funcs.len;
+    return findRecursiveImpl(a, funcs.len, .{ .funcs = funcs }, null);
+}
+
+const RecursiveSource = union(enum) {
+    edges: []const ArrayList(Edge),
+    funcs: []const ssa.Function,
+};
+
+fn findRecursiveImpl(a: A, n: usize, source: RecursiveSource, restrict: ?[]const bool) !Bitset {
     var recursive = try Bitset.init(a, n);
     errdefer recursive.deinit(a);
     if (n == 0) return recursive;
@@ -185,13 +267,14 @@ pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
     defer a.free(tarjan);
     var tarjan_len: usize = 0;
 
-    const Frame = struct { id: u32, edges: ssa.remap.Edges, child: u32 = ssa.NONE };
+    const Frame = struct { id: u32, pos: usize = 0, child: u32 = ssa.NONE };
     const stack = try a.alloc(Frame, n);
     defer a.free(stack);
 
     var next_index: u32 = 0;
     var next_comp: u32 = 0;
     for (0..n) |start| {
+        if (restrict) |r| if (start >= r.len or !r[start]) continue;
         if (index[start] != unvisited) continue;
         index[start] = next_index;
         low[start] = next_index;
@@ -199,7 +282,7 @@ pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
         tarjan[tarjan_len] = @intCast(start);
         tarjan_len += 1;
         on_stack.set(start);
-        stack[0] = .{ .id = @intCast(start), .edges = .{ .ops = funcs[start].insts.items(.op) } };
+        stack[0] = .{ .id = @intCast(start) };
         var depth: usize = 1;
         while (depth != 0) {
             const top = &stack[depth - 1];
@@ -208,11 +291,31 @@ pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
                 low[u] = @min(low[u], low[top.child]);
                 top.child = ssa.NONE;
             }
-            if (top.edges.next(false)) |site| {
-                const target = funcs[u].insts.items(.aux)[site];
+            const next_edge: ?struct { target: u32, is_tail: bool } = switch (source) {
+                .edges => |edge_lists| blk: {
+                    const list = edge_lists[u].items;
+                    while (top.pos < list.len and list[top.pos].kind == .fn_ptr) top.pos += 1;
+                    if (top.pos >= list.len) break :blk null;
+                    const edge = list[top.pos];
+                    top.pos += 1;
+                    break :blk .{ .target = edge.target, .is_tail = edge.kind == .tail_call };
+                },
+                .funcs => |funcs| blk: {
+                    var iter = ssa.remap.Edges{ .ops = funcs[u].insts.items(.op), .cursor = top.pos };
+                    const site = iter.next(false) orelse {
+                        top.pos = iter.cursor;
+                        break :blk null;
+                    };
+                    top.pos = iter.cursor;
+                    break :blk .{ .target = funcs[u].insts.items(.aux)[site], .is_tail = funcs[u].tailCall(site) };
+                },
+            };
+            if (next_edge) |edge| {
+                const target = edge.target;
                 if (target >= n) continue;
+                if (restrict) |r| if (target >= r.len or !r[target]) continue;
                 if (target == u) {
-                    if (!funcs[u].tailCall(site)) recursive.set(u);
+                    if (!edge.is_tail) recursive.set(u);
                     continue;
                 }
                 if (index[target] == unvisited) {
@@ -223,7 +326,7 @@ pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
                     tarjan[tarjan_len] = target;
                     tarjan_len += 1;
                     on_stack.set(target);
-                    stack[depth] = .{ .id = target, .edges = .{ .ops = funcs[target].insts.items(.op) } };
+                    stack[depth] = .{ .id = target };
                     depth += 1;
                 } else if (on_stack.get(target)) {
                     low[u] = @min(low[u], index[target]);
@@ -243,16 +346,24 @@ pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
                     const members = tarjan[tarjan_len..scc_end];
                     if (members.len > 1) {
                         var grows_stack = false;
-                        outer: for (members) |m| {
-                            var e = ssa.remap.Edges{ .ops = funcs[m].insts.items(.op) };
-                            while (e.next(false)) |site| {
-                                const target = funcs[m].insts.items(.aux)[site];
-                                if (target < n and comp[target] == scc_id and !funcs[m].tailCall(site)) {
+                        outer: for (members) |m| switch (source) {
+                            .edges => |edge_lists| for (edge_lists[m].items) |edge| {
+                                if (edge.kind == .call and edge.target < n and comp[edge.target] == scc_id) {
                                     grows_stack = true;
                                     break :outer;
                                 }
-                            }
-                        }
+                            },
+                            .funcs => |funcs| {
+                                var e = ssa.remap.Edges{ .ops = funcs[m].insts.items(.op) };
+                                while (e.next(false)) |site| {
+                                    const target = funcs[m].insts.items(.aux)[site];
+                                    if (target < n and comp[target] == scc_id and !funcs[m].tailCall(site)) {
+                                        grows_stack = true;
+                                        break :outer;
+                                    }
+                                }
+                            },
+                        };
                         if (grows_stack) {
                             for (members) |m| recursive.set(m);
                         }
@@ -262,8 +373,8 @@ pub fn findRecursive(a: A, funcs: []const ssa.Function) !Bitset {
             }
         }
     }
-    std.debug.assert(tarjan_len == 0);
-    std.debug.assert(next_index == n);
+    assert(tarjan_len == 0);
+    if (restrict == null) assert(next_index == n);
     return recursive;
 }
 
@@ -350,6 +461,11 @@ test "findRecursive detects self, 3-node, and mixed tail cycles while ignoring p
 
     var rec = try findRecursive(t.allocator, m.functions.items);
     defer rec.deinit(t.allocator);
+    var work = try Work.init(a, m.functions.items.len);
+    try work.syncEdges(m.functions.items, null);
+    var rec_edges = try findRecursiveEdges(t.allocator, work.edges, m.functions.items.len);
+    defer rec_edges.deinit(t.allocator);
+    for (0..m.functions.items.len) |idx| try t.expectEqual(rec.get(idx), rec_edges.get(idx));
     try t.expect(rec.get(0));
     try t.expect(!rec.get(1));
     try t.expect(rec.get(2));

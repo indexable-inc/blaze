@@ -4769,6 +4769,7 @@ const Lower = struct {
     split_cold: bool = false,
     allow_nonleaf_r15: bool = false,
     cold_split_offset: u32 = 0,
+    cold_blocks: []const bool = &.{},
     split_branches: ?*ArrayListUnmanaged(image.SplitBranch) = null,
     loc: []const Loc = &.{},
     edges: ArrayListUnmanaged(Edge) = .empty,
@@ -4923,6 +4924,7 @@ const Lower = struct {
             .native;
         const split = try @import("splits.zig").For(ra).runFp(c.tmp, c.f, kind, c.ipraMasks(), c.ipraFpMasks());
         if (split.map.len != 0) try c.follow(split.plan.func, split.map);
+        c.cold_blocks = split.plan.cold;
         allocation.* = try ra.settle(c.tmp, split.plan, kind);
         if (!c.strict) {
             const vector_homes = @import("vector_homes.zig");
@@ -6123,28 +6125,42 @@ const Lower = struct {
         const blocks = c.f.blocks.items;
         if (blocks.len < 2) return &.{};
         const cold = try c.tmp.alloc(bool, blocks.len);
-        @memset(cold, false);
+        const have_plan_cold = c.cold_blocks.len == blocks.len;
+        if (have_plan_cold) {
+            @memcpy(cold, c.cold_blocks);
+            for (0..blocks.len) |b| {
+                if (c.jt_absorbed.len != 0 and c.jt_absorbed[b]) cold[b] = false;
+            }
+        } else {
+            @memset(cold, false);
+        }
         const inst_ops = c.f.insts.items(.op);
         const auxs = c.f.insts.items(.aux);
-        var seeded = false;
+        var need_propagate = !have_plan_cold;
+        var any_cold = false;
         for (blocks, 0..) |blk, b_idx| {
             const b: u32 = @intCast(b_idx);
             if (c.jt_absorbed.len != 0 and c.jt_absorbed[b]) continue;
+            if (cold[b]) {
+                any_cold = true;
+                continue;
+            }
             if (blk.inst_end <= blk.inst_start) continue;
             const term = c.f.terminator(b);
-            if (term.op == .unwind and term.rhs != 0 and term.rhs < blocks.len) {
+            if (!have_plan_cold and term.op == .unwind and term.rhs != 0 and term.rhs < blocks.len) {
                 cold[term.rhs] = true;
-                seeded = true;
+                any_cold = true;
             }
             if (b == 0) continue;
-            var is_cold = term.op == .trap or c.f.isRare(b);
+            var is_cold = !have_plan_cold and (term.op == .trap or c.f.isRare(b));
             if (!is_cold) {
+                const check_rare_masks = !have_plan_cold or c.target() != c.system();
                 for (blk.inst_start..blk.inst_end) |i| {
                     if (inst_ops[i] == .syscall and auxs[i] == 1) {
                         is_cold = true;
                         break;
                     }
-                    if (inst_ops[i] == .call) {
+                    if (check_rare_masks and inst_ops[i] == .call) {
                         if (c.callee_clobbers) |masks| {
                             if (auxs[i] < masks.len and ssa.frequency.marked(masks[auxs[i]])) {
                                 is_cold = true;
@@ -6156,49 +6172,52 @@ const Lower = struct {
             }
             if (is_cold) {
                 cold[b] = true;
-                seeded = true;
+                any_cold = true;
+                need_propagate = true;
             }
         }
-        if (!seeded) return &.{};
+        if (!any_cold) return &.{};
 
-        // Mark blocks unreachable from entry without crossing a cold seed.
-        const visited = try c.tmp.alloc(bool, blocks.len);
-        @memset(visited, false);
-        const queue = try c.tmp.alloc(u32, blocks.len);
-        queue[0] = 0;
-        visited[0] = true;
-        var q_len: usize = 1;
-        var q_i: usize = 0;
-        while (q_i < q_len) : (q_i += 1) {
-            const b = queue[q_i];
-            if (blocks[b].inst_end <= blocks[b].inst_start) continue;
-            for (c.f.terminator(b).edges()) |next| {
-                if (next >= blocks.len or visited[next] or cold[next]) continue;
-                visited[next] = true;
-                queue[q_len] = next;
+        if (need_propagate) {
+            // Mark blocks unreachable from entry without crossing a cold seed.
+            const visited = try c.tmp.alloc(bool, blocks.len);
+            @memset(visited, false);
+            const queue = try c.tmp.alloc(u32, blocks.len);
+            queue[0] = 0;
+            visited[0] = true;
+            var q_len: usize = 1;
+            var q_i: usize = 0;
+            while (q_i < q_len) : (q_i += 1) {
+                const b = queue[q_i];
+                if (blocks[b].inst_end <= blocks[b].inst_start) continue;
+                for (c.f.terminator(b).edges()) |next| {
+                    if (next >= blocks.len or visited[next] or cold[next]) continue;
+                    visited[next] = true;
+                    queue[q_len] = next;
+                    q_len += 1;
+                }
+            }
+            for (1..blocks.len) |b| {
+                if (!visited[b]) cold[b] = true;
+            }
+            // Pull in blocks whose every successor is cold.
+            q_len = 0;
+            for (1..blocks.len) |b| {
+                if (!cold[b]) continue;
+                queue[q_len] = @intCast(b);
                 q_len += 1;
             }
-        }
-        for (1..blocks.len) |b| {
-            if (!visited[b]) cold[b] = true;
-        }
-        // Pull in blocks whose every successor is cold.
-        q_len = 0;
-        for (1..blocks.len) |b| {
-            if (!cold[b]) continue;
-            queue[q_len] = @intCast(b);
-            q_len += 1;
-        }
-        q_i = 0;
-        while (q_i < q_len) : (q_i += 1) {
-            for (c.f.predsOf(queue[q_i])) |p| {
-                if (p == 0 or cold[p]) continue;
-                for (c.f.terminator(p).edges()) |next| {
-                    if (next != ssa.NONE and (next >= blocks.len or !cold[next])) break;
-                } else {
-                    cold[p] = true;
-                    queue[q_len] = p;
-                    q_len += 1;
+            q_i = 0;
+            while (q_i < q_len) : (q_i += 1) {
+                for (c.f.predsOf(queue[q_i])) |p| {
+                    if (p == 0 or cold[p]) continue;
+                    for (c.f.terminator(p).edges()) |next| {
+                        if (next != ssa.NONE and (next >= blocks.len or !cold[next])) break;
+                    } else {
+                        cold[p] = true;
+                        queue[q_len] = p;
+                        q_len += 1;
+                    }
                 }
             }
         }
@@ -6432,6 +6451,7 @@ const Lower = struct {
                     .fast_return_swap = fast_swap,
                     .code_end = @intCast(exit),
                     .split_cold = split_arg,
+                    .align_loops = !lowering.f.attrs.cold,
                     .win = lowering.target() == .win64,
                 },
             );

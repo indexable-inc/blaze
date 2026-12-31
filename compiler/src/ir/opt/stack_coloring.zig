@@ -978,6 +978,18 @@ pub fn runModule(
     borrowed: bool,
     team: ?*ssa.jobs.Team,
 ) !u32 {
+    return runModuleRestricted(allocator, module, callees, borrowed, null, team);
+}
+
+/// Runs stack-slot coloring across candidate functions marked in `restrict` (or all when null).
+pub fn runModuleRestricted(
+    allocator: Allocator,
+    module: *Module,
+    callees: ssa.CalleeFacts,
+    borrowed: bool,
+    restrict: ?[]const bool,
+    team: ?*ssa.jobs.Team,
+) !u32 {
     if (!@import("../passes.zig").runs(.stack_coloring)) return 0;
     const n_fns = module.functions.items.len;
     if (n_fns == 0) return 0;
@@ -989,6 +1001,7 @@ pub fn runModule(
     const order = try a.alloc(usize, n_fns);
     var count: usize = 0;
     for (module.functions.items, 0..) |*f, id| {
+        if (restrict) |r| if (id >= r.len or !r[id]) continue;
         if (hasCandidates(f)) {
             order[count] = id;
             count += 1;
