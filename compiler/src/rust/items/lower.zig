@@ -264,7 +264,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     if (paths.object(q, d, &n)) |nodes| return @import("bounds.zig").dynamic(q, d, c, nodes);
     // Only the directly enclosing type contributes an object lifetime.
     if (tr.tag(n) != .ty_paren) c.object = null;
-    if (c.receiver) |r| r.read(q, d, n);
+    if (c.receiver) |r| r.noteSelfMention(q, d, n);
     switch (tr.get(n)) {
         .ty_path => |x| return paths.path(q, d, c, x.path),
         .ty_self_implicit => return selfType(q, d),

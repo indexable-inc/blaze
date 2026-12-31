@@ -8,7 +8,6 @@ const fold = @import("../types/fold.zig");
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 
-/// The lifetime that some inputs of a function offer to its output.
 pub const Said = union(enum) {
     none,
     unique: ty.Region,
@@ -44,7 +43,6 @@ pub const Said = union(enum) {
     }
 };
 
-/// What the inputs of a function offer to its output.
 pub const Offered = struct {
     receiver: Said = .none,
     others: Said = .none,
@@ -54,12 +52,10 @@ pub const Offered = struct {
 /// counts: `Self`, or the type that the header of the impl names. An alias of that type does not lead to `Self`.
 /// Blaze 2027 goes by the type instead: `typeLends`.
 pub const SelfBorrow = struct {
-    /// How often the type has named `Self` so far.
     mentions: u32 = 0,
     lent: Said = .none,
 
-    /// Reads one node of the type.
-    pub fn read(b: *SelfBorrow, q: anytype, d: Def, n: tree.Index) void {
+    pub fn noteSelfMention(b: *SelfBorrow, q: anytype, d: Def, n: tree.Index) void {
         b.mentions += @intFromBool(switch (q.source(d).tree.get(n)) {
             .ty_self_implicit => true,
             .ty_path => |x| writesSelf(q, d, x.path),

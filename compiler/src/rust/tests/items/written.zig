@@ -461,7 +461,6 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
 }
 
-// Every row was run through the pinned rustc.
 test "rust.items a receiver lends its lifetime where its type is written as `Self` or as in the header" {
     const defs = lang ++
         receivers ++
@@ -531,7 +530,7 @@ test "rust.items an `impl Trait` in a receiver lends the references to `Self` in
         "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} " ++
         "#[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} ";
     const macros = "macro_rules! m{($t:ty)=>{$t}} ";
-    // Every row was run through the pinned rustc. The body fits a result that has the lifetime of `x`.
+    // The body fits a result that has the lifetime of `x`.
     inline for (.{
         .{ "f(self:Fst<Self,impl Copy>,x:&u8)", true },
         .{ "f(self:Fst<Self,impl Tr<u8>>,x:&u8)", true },

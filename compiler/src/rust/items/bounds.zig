@@ -63,7 +63,6 @@ const Set = struct {
         for (q.source(d).tree.list(list)) |n| try s.bound(q, d, base, subject, n);
     }
 
-    /// The bounds of `d`, an `impl Trait` argument of a function.
     fn argument(s: *Set, q: anytype, d: Def, receiver: ?*SelfBorrow) Error!void {
         const owner = q.parent(d) orelse return q.fail(d, "argument owner");
         const own = (try q.generics(owner)).own;

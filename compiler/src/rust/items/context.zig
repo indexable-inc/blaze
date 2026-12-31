@@ -70,7 +70,6 @@ pub const Context = struct {
     /// The `_` that stands for the errors of a function, which read as `!` until its body says them.
     errors: tree.Index = .none,
 
-    /// For a type under one more binder.
     pub fn inside(c: *Context) Context {
         return .{
             .depth = c.depth + 1,
