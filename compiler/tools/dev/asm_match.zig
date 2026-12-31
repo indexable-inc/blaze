@@ -892,6 +892,8 @@ test "names lose what a compiler adds" {
     const old = "_ZN42_$LT$core..fmt..Formatter$u20$as$u20$X$GT$3fmt28_$u7b$$u7b$closure$u7d$$u7d$17h0000000000000001E";
     try testing.expectEqualStrings("<core::fmt::Formatter as X>::fmt::{{closure}}", try readable(a, old));
     try testing.expectEqualStrings("K<-1>::'\\\u{e9}@", try readable(a, "_ZN15K$LT$$u2d$1$GT$20_$u27$$u5c$$ue9$$SP$E"));
+    try testing.expectEqualStrings("$ua$", try readable(a, "_ZN4$ua$E"));
+    try testing.expectEqualStrings("$u1b$::$u85$::$u2028$", try readable(a, "_ZN5$u1b$5$u85$7$u2028$E"));
     // No character has these numbers.
     try testing.expectEqualStrings("$u$ud800$$uzz$", try readable(a, "_ZN15_$u$ud800$$uzz$E"));
     try testing.expectEqualStrings("rows::main::{closure}", try readable(a, "_RNCNvCs8agbAogSGIG_4rows4main0B3_"));
