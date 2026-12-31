@@ -99,9 +99,15 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             );
             if (opts.included) |dest| dest.* = included;
             if (key == .include) {
-                var included_tokens = (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
-                included_tokens.stampNamedFile(included.file);
-                return included_tokens;
+                return (try tt.lexInto(
+                    a,
+                    a,
+                    v.symbols,
+                    included.source,
+                    v.tokens.editionAt(start),
+                    .spelled,
+                    included.file,
+                )).tokens;
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },
@@ -139,6 +145,7 @@ pub fn generatedAt(a: A, v: tt.View, origin: Tokens.Origin, source: []const u8) 
         .text = out.tokens.text,
         .edition = origin.edition,
         .origin = .{ .loose = origins },
+        .blaze_file = false,
     };
 }
 
@@ -151,6 +158,7 @@ fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
         .text = .{ .all = try a.dupe(ids.Symbol, &.{ sym, .empty }) },
         .origin = .{ .loose = try a.dupe(Tokens.Origin, &.{ o, o }) },
         .edition = o.edition,
+        .blaze_file = false,
     };
 }
 
@@ -233,7 +241,13 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Need
     for (origins, first..) |*o, j| o.* = v.origin(@intCast(j));
     out[n] = .eof;
     text[n] = .empty;
-    return .{ .tags = out, .text = .{ .all = text }, .origin = .{ .loose = origins }, .edition = v.tokens.edition };
+    return .{
+        .tags = out,
+        .text = .{ .all = text },
+        .origin = .{ .loose = origins },
+        .edition = v.tokens.edition,
+        .blaze_file = v.tokens.blaze_file,
+    };
 }
 
 const scale = @import("../syntax/scale.zig");

@@ -119,7 +119,7 @@ pub const View = struct {
 };
 
 pub fn lex(a: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
-    return lexInto(a, a, symbols, src, edition, .spelled);
+    return lexInto(a, a, symbols, src, edition, .spelled, null);
 }
 
 /// For a source file: what stays lives in `keep`, the rest in `scratch`.
@@ -130,11 +130,12 @@ pub fn lexInto(
     src: []const u8,
     edition: ids.Edition,
     docs: @import("../syntax/source.zig").Docs,
+    file: ?[]const u8,
 ) !View {
     return index(
         keep,
         symbols,
-        try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs, null),
+        try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs, file),
         @fromBackingInt(0),
     );
 }
@@ -428,6 +429,7 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
             .text = .{ .all = rows.items(.text) },
             .origin = .{ .loose = rows.items(.origin) },
             .edition = v.tokens.edition,
+            .blaze_file = v.tokens.blaze_file,
         },
         v.buffer,
     );

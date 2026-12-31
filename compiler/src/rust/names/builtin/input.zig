@@ -112,6 +112,7 @@ const Builder = struct {
             .text = .{ .all = b.text.items },
             .origin = .{ .loose = b.origins.items },
             .edition = b.origins.items[b.origins.items.len - 1].edition,
+            .blaze_file = false,
         };
     }
 };
@@ -549,6 +550,7 @@ pub fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
         .text = .{ .all = words },
         .origin = .{ .loose = origins },
         .edition = v.tokens.editionAt(start),
+        .blaze_file = v.tokens.blaze_file,
     };
 }
 

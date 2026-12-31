@@ -270,6 +270,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
         .text = .{ .all = text[0 .. written + 1] },
         .origin = .{ .loose = from[0 .. written + 1] },
         .edition = call.edition,
+        .blaze_file = false,
     };
 }
 
@@ -477,6 +478,7 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
             .text = .{ .all = &.{ word, word, .empty } },
             .origin = .{ .loose = &.{ root, made, root } },
             .edition = .rust2021,
+            .blaze_file = false,
         },
         @fromBackingInt(0),
     );

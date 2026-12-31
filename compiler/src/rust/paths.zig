@@ -17,11 +17,6 @@ pub fn isBlazeFile(name: S) bool {
     return mem.endsWith(u8, name, ".bl");
 }
 
-/// Edition planning from a path. A missing Cargo target path stays Blaze, as a non-`.rs` name did.
-pub fn plannedBlaze(name: S) bool {
-    return name.len == 0 or isBlazeFile(name);
-}
-
 const path = std.fs.path;
 const A = std.mem.Allocator;
 const S = []const u8;

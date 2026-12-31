@@ -34,7 +34,7 @@ pub const Tokens = struct {
     starts: ?*const Near = null,
     edition: ids.Edition,
     /// Of a source file, an included one too: its name ends in `.bl`. It can still be on a Rust edition.
-    blaze_file: bool = false,
+    blaze_file: bool,
     /// Rust macro matchers must leave extension syntax for later arms.
     extensions: bool = true,
 
@@ -301,9 +301,8 @@ pub const Tokens = struct {
         return if (self.origin == .file) self.blaze_file else self.origin.at(token).blaze_file;
     }
 
-    /// A named file owns this bit. Lexing does not see the name.
-    pub fn stampNamedFile(self: *Tokens, file: []const u8) void {
-        self.blaze_file = paths.isBlazeFile(file);
+    pub fn matchesNamedFile(self: Tokens, file: []const u8) bool {
+        return self.blaze_file == paths.isBlazeFile(file);
     }
 };
 
@@ -340,6 +339,7 @@ test "rust.syntax kept origins are the ones that were made" {
             .tags = &.{},
             .text = .{ .all = &.{} },
             .edition = .rust2015,
+            .blaze_file = false,
             .origin = try (Tokens.Origins{ .loose = list }).keep(a),
         };
         try t.expectEqual(case.kept, tokens.origin == .kept);

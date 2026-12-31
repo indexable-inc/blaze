@@ -813,6 +813,7 @@ const Run = struct {
             .text = .{ .all = try a.dupe(ids.Symbol, read.text.all) },
             .origin = .{ .loose = origins },
             .edition = read.edition,
+            .blaze_file = false,
         };
     }
 

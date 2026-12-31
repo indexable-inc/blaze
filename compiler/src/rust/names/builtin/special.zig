@@ -83,12 +83,14 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
             .text = .{ .all = &.{.empty} },
             .origin = .{ .loose = try c.work.dupe(Tokens.Origin, &.{o}) },
             .edition = o.edition,
+            .blaze_file = false,
         },
         .expr_macro, .stmt_macro => .{
             .tags = &.{ .l_paren, .r_paren, .eof },
             .text = .{ .all = &.{ .empty, .empty, .empty } },
             .origin = .{ .loose = try c.work.dupe(Tokens.Origin, &.{ o, o, o }) },
             .edition = o.edition,
+            .blaze_file = false,
         },
         else => error.InvalidDiagnosticMacroPosition,
     };
@@ -118,7 +120,13 @@ fn surround(a: A, v: tt.View, start: u32, end: u32, prefix: []const Token, suffi
     }
     tags[len - 1] = .eof;
     text[len - 1] = .empty;
-    return .{ .tags = tags, .text = .{ .all = text }, .origin = .{ .loose = origins }, .edition = mark.edition };
+    return .{
+        .tags = tags,
+        .text = .{ .all = text },
+        .origin = .{ .loose = origins },
+        .edition = mark.edition,
+        .blaze_file = false,
+    };
 }
 
 fn generator(a: A, v: tt.View, start: u32, end: u32) !Tokens {

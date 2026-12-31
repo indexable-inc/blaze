@@ -927,7 +927,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *ArrayList([]const
             if (ed != null or dir.len <= base.len) {
                 const o: Owner = .{
                     .id = @intCast(crates.items.len),
-                    .edition = ed orelse if (paths.plannedBlaze(path)) null else .rust2015,
+                    .edition = ed orelse if (paths.isBlazeFile(path)) null else .rust2015,
                 };
                 try crates.append(a, dir);
                 try owners.put(a, dir, o);
@@ -938,7 +938,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *ArrayList([]const
         try files.append(a, .{
             .crate = owner.id,
             .path = path,
-            .edition = owner.edition orelse if (paths.plannedBlaze(path)) .blaze2027 else .rust2024,
+            .edition = owner.edition orelse if (paths.isBlazeFile(path)) .blaze2027 else .rust2024,
         });
     }
     mem.sort(File, files.items[start..], {}, struct {

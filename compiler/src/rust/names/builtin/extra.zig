@@ -304,6 +304,7 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
         .text = result.tokens.text,
         .origin = .{ .loose = origins },
         .edition = origin.edition,
+        .blaze_file = false,
     };
 }
 

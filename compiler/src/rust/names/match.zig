@@ -702,6 +702,7 @@ const Projection = struct {
                 .text = .{ .all = text[0 .. n + 1] },
                 .origin = .{ .loose = origins[0 .. n + 1] },
                 .edition = v.tokens.edition,
+                .blaze_file = v.tokens.blaze_file,
             },
         };
     }

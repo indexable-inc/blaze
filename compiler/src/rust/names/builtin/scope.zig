@@ -216,20 +216,9 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens
         const name = c.text(if (key == .empty) r.name else key);
         return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    return declarative(c, d, c.view(p.buffer), raw_first, raw_last);
+    return declarativeInto(c, d, c.view(p.buffer), raw_first, raw_last, try c.nextBuffer());
 }
 
-pub fn declarative(
-    c: *Crate,
-    d: Def,
-    source: tt.View,
-    raw_first: u32,
-    raw_last: u32,
-) !tokens.Tokens {
-    return declarativeInto(c, d, source, raw_first, raw_last, try c.nextBuffer());
-}
-
-/// Paste into `target`, which is already the buffer of an outer expansion.
 pub fn declarativeInto(
     c: *Crate,
     d: Def,

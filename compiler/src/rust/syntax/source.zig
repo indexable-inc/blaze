@@ -6,6 +6,7 @@ const scan = @import("lex_scan.zig");
 const ids = @import("../ids.zig");
 const symbols = @import("../symbols.zig");
 const tokens = @import("tokens.zig");
+const paths = @import("../paths.zig");
 const Tag = tokens.Tag;
 const A = std.mem.Allocator;
 const mem = std.mem;
@@ -131,17 +132,6 @@ pub fn lex(
     return lexInto(a, a, syms, bytes, edition, .spelled, null);
 }
 
-/// Lex a named file and stamp its language.
-pub fn lexNamed(
-    a: A,
-    syms: *symbols.Symbols,
-    bytes: []const u8,
-    edition: ids.Edition,
-    file: []const u8,
-) (A.Error || error{SourceTooLarge})!tokens.Tokens {
-    return lexInto(a, a, syms, bytes, edition, .spelled, file);
-}
-
 /// The columns live in `keep`, written once. `scratch` holds the raw tokens.
 pub fn lexInto(
     keep: A,
@@ -195,14 +185,14 @@ pub fn lexInto(
     }
     const near = try keep.create(@import("../../store/near.zig").Near);
     near.* = try .of(keep, c.starts[0..c.n]);
-    var out: tokens.Tokens = .{
+    const out: tokens.Tokens = .{
         .symbols = syms,
         .tags = c.tags[0..c.n],
         .text = .{ .all = c.text[0..c.n] },
         .starts = near,
         .edition = edition,
+        .blaze_file = if (file) |name| paths.isBlazeFile(name) else false,
     };
-    if (file) |name| out.stampNamedFile(name);
     return out;
 }
 

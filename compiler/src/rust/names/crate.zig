@@ -1343,9 +1343,9 @@ pub const Crate = struct {
         if (from == .call) debug.assert(parsed.view.buffer == id);
         tokens.buffer = id;
         if (from == .file)
-            tokens.tokens.stampNamedFile(from.file)
+            debug.assert(tokens.tokens.matchesNamedFile(from.file))
         else if (c.texts.getPtr(id)) |written|
-            tokens.tokens.stampNamedFile(written.file);
+            debug.assert(tokens.tokens.matchesNamedFile(written.file));
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
