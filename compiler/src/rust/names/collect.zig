@@ -565,7 +565,7 @@ const Walk = struct {
                         input.first,
                         input.last,
                         x.call.at,
-                        null,
+                        try c.nextBuffer(),
                     ) catch |err| return rejected(c, x.call.macro, x.call.at, err);
                     var out_ctx = ctx;
                     out_ctx.order = item_order;
@@ -1178,6 +1178,7 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
 
 const invoke = lexical.invoke;
 pub const declarative = lexical.declarative;
+pub const declarativeInto = lexical.declarativeInto;
 const lexical = @import("builtin/scope.zig");
 pub const definition = lexical.definition;
 const isOpaque = lexical.isOpaque;

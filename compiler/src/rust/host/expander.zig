@@ -349,9 +349,7 @@ const Run = struct {
         } else return error.UnknownMacro;
         var spans: Spans = .{ .a = r.a };
         const maker = r.c.home(call.macro);
-        const defined = maker.row(call.macro).place.buffer;
-        const file = if (maker.texts.getPtr(defined)) |written| written.file else maker.options.file;
-        var site = expansion.siteOf(maker.options.edition, file, call.site);
+        var site = expansion.siteOf(maker.options.edition, maker.writerFile(call.macro), call.site);
         for ([_]ids.Context{ unnamed, site.context, call.context }) |context| {
             site.context = context;
             _ = try spans.add(site);

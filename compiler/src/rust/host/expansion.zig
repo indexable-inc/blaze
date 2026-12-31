@@ -442,13 +442,13 @@ test "rust.host a macro crate is the writer of what its macros make" {
             try t.expect(!got.joint);
         }
     }
-    const rust_root = siteOf(.rust2018, "mod.bl", .{
+    const bl_module = siteOf(.rust2018, "mod.bl", .{
         .context = .root,
         .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
         .edition = .rust2024,
         .blaze_file = false,
     });
-    try t.expect(rust_root.blaze_file);
+    try t.expect(bl_module.blaze_file);
 }
 
 test "rust.host $crate keeps its macro, and a written crate has none" {

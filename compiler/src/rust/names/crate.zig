@@ -432,6 +432,12 @@ pub const Crate = struct {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
 
+    /// The file that defines `d`, or the crate root when that file is unknown.
+    pub fn writerFile(c: *const Crate, d: Def) []const u8 {
+        const defined = c.row(d).place.buffer;
+        return if (c.texts.getPtr(defined)) |written| written.file else c.options.file;
+    }
+
     pub fn count(c: *const Crate) usize {
         return c.rows.len;
     }
@@ -1342,10 +1348,7 @@ pub const Crate = struct {
             written.file
         else
             null;
-        if (named) |file| {
-            debug.assert(tokens.tokens.blaze_file == paths.isBlazeFile(file));
-            tokens.tokens.stampNamedFile(file);
-        }
+        if (named) |file| debug.assert(tokens.tokens.matchesNamedFile(file));
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;

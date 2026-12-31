@@ -181,7 +181,7 @@ fn parseCall(c: *Crate, p: Place, token: u32, call: Call) !?Place {
     const starts = try c.work.alloc(u32, out.tokens.tags.len);
     const origins = try c.work.alloc(@import("../syntax/tokens.zig").Tokens.Origin, starts.len);
     out.buffer = try c.nextBuffer();
-    out.tokens.blaze_file = literal.blaze_file;
+    out.tokens.stampWriter(literal.blaze_file);
     const generated = @import("builtin.zig").generatedOrigin(v, token);
     var holes = call.holes;
     for (starts, origins, 0..) |*offset, *o, i| {

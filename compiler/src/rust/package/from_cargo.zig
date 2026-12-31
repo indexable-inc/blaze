@@ -19,6 +19,11 @@ const fmt = std.fmt;
 const mem = std.mem;
 const Names = StringArrayHashMapUnmanaged(void);
 
+/// A Cargo target's planned edition. A missing path stays Blaze, as it did when any name but `.rs` did.
+fn cargoTargetEdition(file: S) m.Edition {
+    return if (file.len == 0 or paths.isBlazeFile(file)) .blaze2027 else .rust2024;
+}
+
 fn eq(x: S, y: S) bool {
     return mem.eql(u8, x, y);
 }
@@ -233,8 +238,7 @@ const Conversion = struct {
         const file = for (p.targets) |t| {
             if (t.kind != .build) break t.path;
         } else "";
-        // A missing target path still counts as Blaze, as it did when any name but `.rs` did.
-        const said: m.Edition = if (file.len == 0 or paths.isBlazeFile(file)) .blaze2027 else .rust2024;
+        const said = cargoTargetEdition(file);
         if (p.edition != said) facts.edition = p.edition;
         facts.manifest = try Io.Dir.cwd().readFileAlloc(
             c.io,
