@@ -55,9 +55,8 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         .param_impl,
         => return,
     }
-    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place, .heard = .{ .a = a } };
+    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place };
     defer {
-        w.heard.places.deinit(a);
         w.heads.deinit(a);
         w.stack.deinit(a);
         w.regions.deinit(a);
@@ -114,7 +113,7 @@ pub const Walk = struct {
     enclosing: ?ids.Def = null,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
-    heard: lints.Heard,
+    heard: lints.Heard = .{},
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
@@ -821,29 +820,27 @@ pub const Walk = struct {
         defer w.at = around;
         w.at.node = body;
         w.heard.body = w.at;
-        try w.heard.hear(w.c, try w.attributesOf(w.ast().as(.block, body).attrs) orelse return);
+        w.heard.hear(w.c, try w.attributesOf(w.ast().as(.block, body).attrs) orelse return);
     }
 
     /// Hears what the attributes of the present node say of lints. False if they leave it out.
     fn listen(w: *Walk, node: tree.Node) !bool {
         switch (node) {
-            // rustc looks for overflowing numbers in constants of their own, which do not hear these. A parameter's
-            // pattern does, and is told when its type is done.
-            inline .param, .param_self, .pat_field => |x| try w.heard.hearItems(
+            inline .param_self, .pat_field => |x| w.heard.hearItems(
                 w.c,
                 try w.attributesOf(x.attrs) orelse return false,
             ),
             .param_type, .param_const => if (w.c.owners.get(w.at)) |parameter| {
                 const attrs = w.c.attrs(parameter);
-                try w.heard.hearItems(w.c, attrs);
+                w.heard.hearItems(w.c, attrs);
                 if (lints.hears(.overflowing_literals, w.c.column(parameter, .kind))) w.heard.hearNumbers(w.c, attrs);
             },
             .block => |x| {
                 // The function or loop around it has heard this one.
                 if (meta.eql(w.heard.body, w.at)) return true;
-                try w.heard.hear(w.c, try w.attributesOf(x.attrs) orelse return false);
+                w.heard.hear(w.c, try w.attributesOf(x.attrs) orelse return false);
             },
-            inline .stmt_let, .arm, .expr_struct_field => |x| try w.heard.hear(
+            inline .stmt_let, .arm, .expr_struct_field => |x| w.heard.hear(
                 w.c,
                 try w.attributesOf(x.attrs) orelse return false,
             ),
@@ -852,7 +849,7 @@ pub const Walk = struct {
                 const value = w.ast().tag(w.ast().bare(w.c.view(w.at.buffer).tokens.tags, x.value));
                 if (node == .expr_attrs and value == .expr_closure) w.attrs = attrs;
                 // As in rustc, what a macro call gives does not hear the attributes of the call.
-                if (value != .expr_macro) try w.heard.hear(w.c, attrs);
+                if (value != .expr_macro) w.heard.hear(w.c, attrs);
             },
             .stmt_macro => |x| return try w.attributesOf(x.attrs) != null,
             else => {},
@@ -1026,8 +1023,8 @@ pub const Walk = struct {
         defer walker.barrier = barrier;
         const constants = walker.constants;
         defer walker.constants = constants;
-        const heard = walker.heard.mark();
-        defer walker.heard.restore(heard);
+        const heard = walker.heard;
+        defer walker.heard = heard;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1208,12 +1205,13 @@ pub const Walk = struct {
             .bound_outlives => |p| try walker.lifetime(p.lifetime),
             .lifetime => try walker.lifetime(t.token(node_index)),
             .param => |p| {
+                const attrs = try walker.attributesOf(p.attrs) orelse return;
+                walker.heard.hearItems(walker.c, attrs);
                 try walker.visit(p.ty);
                 try walker.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (walker.pattern == null) return;
-                // `listen` left the numbers out, for the type.
-                walker.heard.hearNumbers(walker.c, walker.heard.places.items[heard.count..]);
+                walker.heard.hearNumbers(walker.c, attrs);
                 try walker.visit(p.pat);
             },
             .param_self => |p| {

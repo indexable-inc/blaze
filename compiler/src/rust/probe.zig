@@ -428,6 +428,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             &verdict,
         ) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.RemovedExpression => try verdict.note(true, "invalid_attribute", d, null, null),
             // The query recorded why. Every other error names a construct.
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
         };
@@ -898,17 +899,16 @@ test "rust.host a compiler probe without libraries rejects cfg on a required exp
         variable,
         "pub fn f(mut a: u8) { #[cfg(any())] a = 1; }",
     }) |source| {
-        switch (try run(a, &(args ++ [_]S{source}), ctx)) {
-            .rejected => |text| try t.expectStringStartsWith(text, "invalid_attribute "),
-            .gap => |text| {
-                std.debug.print("{s}\n", .{text});
-                return error.UnexpectedGap;
-            },
-            .stdout => return error.NotRejected,
-        }
+        const answer = try run(a, &(args ++ [_]S{source}), ctx);
+        try t.expect(answer == .rejected);
+        try t.expectStringStartsWith(answer.rejected, "invalid_attribute ");
     }
+    const moved = "pub fn f(a: u8) { #[cfg(any())] let _ = a; }";
+    try t.expect(try run(a, &(args ++ [_]S{moved}), ctx) == .stdout);
     const both = variable ++ "\npub async fn later() {}";
-    try t.expectStringStartsWith((try run(a, &(args ++ [_]S{both}), ctx)).gap, "GapAsyncProbe ");
+    const answer = try run(a, &(args ++ [_]S{both}), ctx);
+    try t.expect(answer == .gap);
+    try t.expectStringStartsWith(answer.gap, "GapAsyncProbe ");
 }
 
 test "rust.host a compiler probe with a gap anywhere is never rejected" {

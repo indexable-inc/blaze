@@ -38,46 +38,57 @@ pub fn said(lint: model.Lint, c: *const Crate, attrs: []const Place) ?Ruling {
 
 /// What the attributes around a node in a body say of lints.
 pub const Heard = struct {
-    a: mem.Allocator,
-    /// Those that speak of one, up to the item. A block with items hands them to those.
-    places: std.ArrayList(Place) = .empty,
+    const all = std.enums.values(model.Lint);
+    const Set = std.EnumSet(model.Lint);
+
+    places: [all.len]Place = undefined,
+    effective: [all.len]Set = undefined,
+    count: u8 = 0,
+    forbidden: Set = .empty,
     /// Of a number that its type cannot hold, where rustc hears it.
     numbers: ?Ruling = null,
     /// The block of the function or loop around the node, once its attributes are heard.
     body: ?Place = null,
 
-    const Mark = struct { count: usize, numbers: ?Ruling, body: ?Place };
-
-    pub fn mark(h: *const Heard) Mark {
-        return .{ .count = h.places.items.len, .numbers = h.numbers, .body = h.body };
+    pub fn items(h: *const Heard) []const Place {
+        return h.places[0..h.count];
     }
 
-    pub fn restore(h: *Heard, outer: Mark) void {
-        h.places.shrinkRetainingCapacity(outer.count);
-        h.numbers = outer.numbers;
-        h.body = outer.body;
-    }
-
-    pub fn hear(h: *Heard, c: *const Crate, attrs: []const Place) !void {
-        try h.hearItems(c, attrs);
+    pub fn hear(h: *Heard, c: *const Crate, attrs: []const Place) void {
+        h.hearItems(c, attrs);
         h.hearNumbers(c, attrs);
     }
 
-    /// For the items in the node alone.
-    pub fn hearItems(h: *Heard, c: *const Crate, attrs: []const Place) !void {
-        for (attrs) |p| if (speaks(c, p)) try h.places.append(h.a, p);
+    /// Keep the attributes that still decide at least one lint, in source order.
+    pub fn hearItems(h: *Heard, c: *const Crate, attrs: []const Place) void {
+        for (attrs) |p| {
+            var changed: Set = .empty;
+            for (all) |lint| {
+                if (h.forbidden.contains(lint)) continue;
+                const ruling = said(lint, c, &.{p}) orelse continue;
+                changed.insert(lint);
+                if (ruling == .forbidden) h.forbidden.insert(lint);
+            }
+            if (changed.count() == 0) continue;
+            var kept: u8 = 0;
+            for (h.items(), h.effective[0..h.count]) |place, previous| {
+                const remaining = previous.differenceWith(changed);
+                if (remaining.count() == 0) continue;
+                h.places[kept] = place;
+                h.effective[kept] = remaining;
+                kept += 1;
+            }
+            std.debug.assert(kept < all.len);
+            h.places[kept] = p;
+            h.effective[kept] = changed;
+            h.count = kept + 1;
+        }
     }
 
     pub fn hearNumbers(h: *Heard, c: *const Crate, attrs: []const Place) void {
         h.numbers = Ruling.within(said(.overflowing_literals, c, attrs), h.numbers);
     }
 };
-
-/// Whether the attribute at `p` says anything of a lint that Blaze has.
-fn speaks(c: *const Crate, p: Place) bool {
-    for (std.enums.values(model.Lint)) |lint| if (said(lint, c, &.{p}) != null) return true;
-    return false;
-}
 
 /// Whether the attributes of such a definition count for what is in it. The numbers in the bounds and the default of
 /// a type parameter are constants of their own.
