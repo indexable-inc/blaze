@@ -234,7 +234,20 @@ pub const Command = struct {
         if (!has_pin) return false;
         const parts = wanted orelse return false;
         if (try brokenStore(a, store)) return true;
-        return try zigPresent(a, store.io, parts.zig) and !try parts.same(a, store);
+        if (!try zigPresent(a, store.io, parts.zig) or try parts.same(a, store)) return false;
+        // Only an upgrade needs the whole library. Installation measures it again under the store lock.
+        var scratch: Arena = .init(heap.smp_allocator);
+        defer scratch.deinit();
+        _ = host.tool_broker.Tools.measure(scratch.allocator(), store.io, parts.zig) catch |err| switch (err) {
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.FileNotFound,
+            error.NotDir,
+            error.SymLinkLoop,
+            => return false,
+            else => return err,
+        };
+        return true;
     }
 
     /// An ordinary store (`roots == 0`) that is `stale` needs reinstallation; a populated corpus (`roots != 0`) keeps
@@ -1086,6 +1099,36 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
     // Until it is there, the outputs are read as they are.
     try t.expect(!try fetched.same(a, brought));
     try t.expect(!try Command.stale(a, brought, fetched, true));
+}
+
+test "rust.check stale host tools keep replay when the new Zig cannot be measured" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const older, const newer = try sampleParts(a, tmp.dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "zig/lib/std.zig", .data = "pub const x = 1;" });
+    try tmp.dir.createDirPath(t.io, "host");
+    const home = try tmp.dir.realPathFileAlloc(t.io, "host", a);
+    const store = (try host.images.Builder.install(a, t.io, home, older)).store;
+    try t.expect(try Command.staleOrdinary(a, store, newer, true));
+    for ([_]S{ "zig/zig", "zig/lib", "zig/lib/std.zig" }) |component| {
+        const permissions = (try tmp.dir.statFile(t.io, component, .{})).permissions;
+        try tmp.dir.setFilePermissions(t.io, component, .fromMode(0), .{});
+        const measured = host.tool_broker.Tools.measure(a, t.io, newer.zig);
+        const stale = Command.staleOrdinary(a, store, newer, true);
+        try tmp.dir.setFilePermissions(t.io, component, permissions, .{});
+        if (measured) |_| {
+            return error.SkipZigTest;
+        } else |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => {},
+            else => return err,
+        }
+        try t.expect(!try stale);
+    }
 }
 
 test "rust.check stale host tools upgrade ordinary stores, preserve populated corpora, and detect broken stores" {
