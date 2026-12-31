@@ -209,57 +209,43 @@ pub const Command = struct {
 
     /// Installs `parts` beside an existing populated corpus without touching `ready`, swapping `target` only after the
     /// replacement opens.
-    fn swapPublished(
-        making: *const Making,
-        target: *Replay,
-        ready: host.images.Parts,
-        known: ?*host.known.Known,
-    ) !void {
-        var store = try making.installParts(target.store.home, ready, known);
+    fn swapPublished(making: *const Making, target: *Replay, ready: host.images.Parts) !void {
+        var store = try making.installParts(target.store.home, ready, target.store.known);
         store.roots = target.store.roots;
         const next: Replay = .{ .store = store, .cache = try store.cached(making.a, true) };
         target.close();
         target.* = next;
     }
 
-    fn replacePublished(
-        making: *const Making,
-        target: *Replay,
-        parts: host.images.Parts,
-        known: ?*host.known.Known,
-    ) !void {
+    fn replacePublished(making: *const Making, target: *Replay, parts: host.images.Parts) !void {
         const ready = try provision(making.a, making.io, parts, making.w) orelse return;
-        try swapPublished(making, target, ready, known);
+        try swapPublished(making, target, ready);
     }
 
-    /// What to run scripts with: the tools beside this program, once Zig is provisioned for them, also when `published`
-    /// has the same. Without them those of `published`, except a worker that another blaze brought. If the compiler
-    /// among those is gone, the pinned one takes its place.
+    /// The tools beside this program, or else those of `published` with this blaze's worker. Their Zig is there when
+    /// this returns: the pinned one, if theirs is gone.
     fn liveParts(
         making: *const Making,
         published: host.images.Store,
         comptime find_beside: anytype,
         comptime ensure: anytype,
     ) !?host.images.Parts {
-        if (try find_beside(making.a, making.io, making.home)) |shipped| {
-            return ensure(making.a, making.io, shipped, making.w);
+        var parts = try find_beside(making.a, making.io, making.home) orelse
+            try host.images.Parts.installed(making.a, published) orelse return null;
+        if (!try inputs.there(making.io, parts.zig)) {
+            parts.zig = try host.images.Parts.compiler(making.a, making.home);
         }
-        var parts = try host.images.Parts.installed(making.a, published) orelse return null;
-        if (try inputs.there(making.io, parts.zig)) return parts;
-        parts.zig = try host.images.Parts.compiler(making.a, making.home);
         return ensure(making.a, making.io, parts, making.w);
     }
 
-    /// Runs scripts with `parts` from now on, and those of the workspace too if it has some. The published store
-    /// changes only in memory. So an ordinary one that is upgraded here, and not by `open`, because not all of the
-    /// tools are beside this program, is upgraded again by the next command that misses an output.
+    /// Runs scripts with `parts` from now on. With `mine` the plan needs units of the workspace, so its store gets them
+    /// too. The published store changes only in memory. `open` upgrades an ordinary one for good, but only with all
+    /// tools beside this program. Without them each command that misses an output does this again.
     fn use(self: *Command, parts: host.images.Parts, mine: bool) !void {
         const making = self.making;
-        const known = self.published.store.known;
-        if (!try parts.same(making.a, self.published.store)) {
-            try swapPublished(making, &self.published, parts, known);
-        }
+        if (!try parts.same(making.a, self.published.store)) try swapPublished(making, &self.published, parts);
         if (!mine) return;
+        const known = self.published.store.known;
         const next = try Place.open(making.a, try making.installParts(try making.directory(), parts, known));
         if (self.own) |old| old.close();
         self.own = next;
@@ -283,7 +269,7 @@ pub const Command = struct {
                         replayed.close();
                         opened = null;
                     } else {
-                        try replacePublished(making, replayed, parts, known);
+                        try replacePublished(making, replayed, parts);
                     }
                 }
             }
@@ -316,7 +302,7 @@ pub const Command = struct {
         if (try host.images.Store.open(a, io, try making.directory())) |found| {
             var store = madeBy(found, native);
             store.known = known;
-            if (store.macro_files == null) try store.bring(a, try self.published.store.macroFiles(a));
+            if (store.macro_files == null) try store.bring(a, try self.published.store.macroFiles());
             if (try ownMatches(a, store, self.published.store, shipped)) self.own = try .open(a, store);
         }
         try known.keep();
@@ -992,6 +978,96 @@ test "rust.check a refused compile is remembered by this compiler, and nothing t
     try t.expect(!try live.refusedBefore(0, @splat(7)));
 }
 
+/// Tools for a test, as small files in `dir`: an older blaze's and this one's, which differ in the worker.
+fn sampleParts(a: A, dir: Io.Dir) ![2]host.images.Parts {
+    const io = std.testing.io;
+    const protocol = @import("../rust/host/bounds.zig").protocol;
+    try dir.createDirPath(io, "zig/lib");
+    for ([_][2]S{
+        .{ "worker1", protocol ++ "1" },
+        .{ "worker2", protocol ++ "2" },
+        .{ "shim", "s1" },
+        .{ "parents", "p1" },
+        .{ "lib", host.bridge.text ++ "1" },
+        .{ "zig/zig", "z1" },
+    }) |file| try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    const base = try dir.realPathFileAlloc(io, ".", a);
+    var parts: [2]host.images.Parts = undefined;
+    for (&parts, [_]S{ "worker1", "worker2" }) |*p, worker| p.* = .{
+        .worker = try path.join(a, &.{ base, worker }),
+        .library = try path.join(a, &.{ base, "lib" }),
+        .shim = try path.join(a, &.{ base, "shim" }),
+        .parents = try path.join(a, &.{ base, "parents" }),
+        .zig = try path.join(a, &.{ base, "zig" }),
+    };
+    return parts;
+}
+
+test "rust.check scripts run with this blaze's worker, also when only the files for macros came with it" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const older, const newer = try sampleParts(a, tmp.dir);
+    var out: Io.Writer.Allocating = .init(a);
+    const making: Making = .{ .a = a, .io = t.io, .w = &out.writer, .workers = undefined, .home = base };
+    try tmp.dir.createDirPath(t.io, "corpus");
+    const home = try path.join(a, &.{ base, "corpus" });
+    // Both outcomes on every host, also on one without a pinned Zig.
+    const Fixture = struct {
+        var shipped: ?host.images.Parts = null;
+
+        fn beside(_: A, _: Io, _: S) !?host.images.Parts {
+            return shipped;
+        }
+
+        fn absent(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return null;
+        }
+
+        fn present(_: A, _: Io, parts: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return parts;
+        }
+    };
+    var filled = try making.installParts(home, older, null);
+    filled.count, filled.roots = .{ 250, 300 };
+    try filled.commit(a);
+    const corpus = (try host.images.Store.open(a, t.io, home)).?;
+    const ready = try corpus.readyText(a);
+    // Another checkout brings its library and worker for macros, and its tools without touching `ready`.
+    const upgraded = try making.installParts(home, newer, null);
+    try t.expect(!mem.eql(u8, corpus.tools, upgraded.tools));
+    const brought = (try host.images.Store.open(a, t.io, home)).?;
+    try t.expectEqualStrings(corpus.tools, brought.tools);
+    try t.expect(!try Command.ownMatches(a, brought, brought, null));
+
+    Fixture.shipped = newer;
+    try t.expectEqual(null, try Command.liveParts(&making, corpus, Fixture.beside, Fixture.absent));
+    for ([_]?host.images.Parts{ newer, null }) |shipped| {
+        Fixture.shipped = shipped;
+        const parts = (try Command.liveParts(&making, brought, Fixture.beside, Fixture.present)).?;
+        try t.expect(try parts.same(a, upgraded));
+        var command: Command = .{
+            .published = .{ .store = brought, .cache = try brought.cached(a, true) },
+            .making = &making,
+        };
+        defer command.close();
+        try command.use(parts, false);
+        try t.expect(command.own == null);
+        try command.use(parts, true);
+        try t.expectEqualStrings(upgraded.tools, command.own.?.store.tools);
+        try t.expectEqualStrings(upgraded.tools, command.published.store.tools);
+        try t.expectEqual(300, command.published.store.roots);
+        try t.expectEqualStrings(ready, try (try host.images.Store.open(a, t.io, home)).?.readyText(a));
+    }
+    try tmp.dir.rename("zig", tmp.dir, "away", t.io);
+    const fetched = (try Command.liveParts(&making, brought, Fixture.beside, Fixture.present)).?;
+    try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fetched.zig);
+}
+
 test "rust.check stale host tools upgrade ordinary stores, preserve populated corpora, and detect broken stores" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -1000,32 +1076,13 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const protocol = @import("../rust/host/bounds.zig").protocol;
-    for ([_]S{ "zig/lib", "ordinary/host", "ordinary/src/demo", "corpus", "own" }) |dir| {
-        try tmp.dir.createDirPath(t.io, dir);
-    }
-    for ([_][2]S{
-        .{ "worker1", protocol ++ "1" },
-        .{ "worker2", protocol ++ "2" },
-        .{ "shim", "s1" },
-        .{ "parents", "p1" },
-        .{ "lib", host.bridge.text ++ "1" },
-        .{ "zig/zig", "z1" },
-    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    for ([_]S{ "ordinary/host", "ordinary/src/demo", "corpus", "own" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     const at = struct {
         fn f(b: A, root: S, name: S) !S {
             return path.join(b, &.{ root, name });
         }
     }.f;
-    const old_parts: host.images.Parts = .{
-        .worker = try at(a, base, "worker1"),
-        .library = try at(a, base, "lib"),
-        .shim = try at(a, base, "shim"),
-        .parents = try at(a, base, "parents"),
-        .zig = try at(a, base, "zig"),
-    };
-    var new_parts = old_parts;
-    new_parts.worker = try at(a, base, "worker2");
+    const old_parts, const new_parts = try sampleParts(a, tmp.dir);
     var out_buf: Io.Writer.Allocating = .init(a);
     var making: Making = .{ .a = a, .io = t.io, .w = &out_buf.writer, .workers = undefined, .home = base };
 
@@ -1065,50 +1122,6 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try making.commit(racing_populated);
     const after_corpus = (try host.images.Store.open(a, t.io, corpus.home)).?;
     try t.expectEqualStrings(ready_before, try after_corpus.readyText(a));
-    // Exercise both provisioning outcomes on every host, including those without a pinned Zig.
-    const Fixture = struct {
-        var shipped: ?host.images.Parts = null;
-
-        fn findBeside(_: A, _: Io, _: S) !?host.images.Parts {
-            return shipped;
-        }
-
-        fn absent(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
-            return null;
-        }
-
-        fn present(_: A, _: Io, parts: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
-            return parts;
-        }
-    };
-    Fixture.shipped = new_parts;
-    try t.expectEqual(null, try Command.liveParts(&making, opened_corpus, Fixture.findBeside, Fixture.absent));
-    const live_parts = try Command.liveParts(&making, opened_corpus, Fixture.findBeside, Fixture.present);
-    try t.expectEqualDeep(new_parts, live_parts.?);
-    var replayed: Command = .{
-        .published = .{ .store = opened_corpus, .cache = try opened_corpus.cached(a, true) },
-        .making = &making,
-    };
-    defer replayed.close();
-    try replayed.use(new_parts, false);
-    try t.expectEqualStrings(upgraded_corpus.tools, replayed.published.store.tools);
-    try t.expectEqual(@as(usize, 300), replayed.published.store.roots);
-    try t.expectEqualStrings(ready_before, try (try host.images.Store.open(a, t.io, corpus.home)).?.readyText(a));
-    // The same where only the worker and the library for macros came with this program.
-    try t.expectEqualStrings(opened_corpus.tools, after_corpus.tools);
-    try t.expect(!try Command.ownMatches(a, after_corpus, after_corpus, null));
-    var partly: Command = .{
-        .published = .{ .store = after_corpus, .cache = try after_corpus.cached(a, true) },
-        .making = &making,
-    };
-    defer partly.close();
-    Fixture.shipped = null;
-    try partly.use((try Command.liveParts(&making, after_corpus, Fixture.findBeside, Fixture.absent)).?, false);
-    try t.expectEqualStrings(upgraded_corpus.tools, partly.published.store.tools);
-    try tmp.dir.rename("zig", tmp.dir, "away", t.io);
-    const fetched = (try Command.liveParts(&making, after_corpus, Fixture.findBeside, Fixture.present)).?;
-    try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fetched.zig);
-    try tmp.dir.rename("away", tmp.dir, "zig", t.io);
 
     // 3. Committed workspace store (`own`): rejects stale tools and accepts matching tools.
     const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);

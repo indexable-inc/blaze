@@ -1839,7 +1839,8 @@ const ConfinedTooling = struct {
     host_triple: S,
 };
 
-/// The worker that the tests start. A test is skipped where none was built, and fails with one of another build.
+/// The worker that the tests start. A test is skipped where none was built, and fails with one that
+/// reads something else.
 pub fn builtWorker(a: A) !S {
     const t = testing;
     const file: S = blk: {
@@ -1852,7 +1853,7 @@ pub fn builtWorker(a: A) !S {
     };
     const bytes = try Dir.cwd().readFileAlloc(t.io, file, a, .limited(256 << 20));
     if (mem.find(u8, bytes, @import("bounds.zig").protocol) != null) return file;
-    debug.print("{s} is of another build. `zig build host-macros` makes it again\n", .{file});
+    debug.print("{s} reads something else. `zig build host-macros` makes it again\n", .{file});
     return error.MacroWorkerOfAnotherBlaze;
 }
 

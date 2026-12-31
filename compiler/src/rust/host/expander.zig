@@ -124,7 +124,7 @@ pub const Macros = struct {
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
         const wide = try a.create(atomic.Value(bool));
         wide.* = .init(false);
-        const files = try store.macroFiles(a);
+        const files = try store.macroFiles();
         return .{
             .wide = wide,
             .io = store.io,
