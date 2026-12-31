@@ -37,8 +37,8 @@ pub fn evaluate(
         ),
     };
     const stored = try Stored.of(a, a, a, body, &.{});
-    const prior = queue.out.say(.{});
-    defer _ = queue.out.say(prior);
+    const prior = queue.out.said.take();
+    defer queue.out.said = prior;
     const asks = queue.mute();
     defer queue.asks = asks;
     var message: ?ids.Symbol = null;

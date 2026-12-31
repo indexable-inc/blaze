@@ -56,7 +56,7 @@ pub fn expectProgramIn(edition: ids.Edition, prefix: []const u8, source: []const
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
-    errdefer debug.print("source {s} fault {?s}\n", .{ source, product.fault });
+    errdefer debug.print("source {s} fault {?s}\n", .{ source, product.said.fault });
     try compile.singleEdition(a, try mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
@@ -71,7 +71,7 @@ pub fn expectAcross(dep: []const u8, src: []const u8, editions: [2]ids.Edition, 
     const a = arena.allocator();
     var s = try @import("../session.zig").Session.init(a, &.{});
     var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
-    errdefer debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
+    errdefer debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.said.fault });
     const macros = try compile.add(&s, dep, &product, editions[0], &.{});
     try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
@@ -390,7 +390,7 @@ test "rust.code a framework import reaches the library its block names" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        errdefer debug.print("{s}: {?s}\n", .{ case[0], out.said.fault });
         const written = comptime mem.startsWith(u8, case[0], "macro_rules!");
         const answer = compile.single(a, head ++ case[0] ++ if (written) "" else tail, null, &out);
         if (@typeInfo(@TypeOf(case[1])) == .error_set) {
@@ -450,7 +450,7 @@ test "rust.code a block for Linux names the file of a library that every system 
             defer arena.deinit();
             const a = arena.allocator();
             var out: mono.Product = .{ .target = target };
-            errdefer debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+            errdefer debug.print("{s}: {?s}\n", .{ case[0], out.said.fault });
             const block = if (case[0][0] == '#') " unsafe extern \"C\" { fn f() -> i32; }" else "";
             try compile.single(
                 a,
@@ -493,7 +493,7 @@ test "rust.code a library that a block names is loaded by its own path" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        errdefer debug.print("{s}: {?s}\n", .{ case[0], out.said.fault });
         try compile.single(
             a,
             start ++ case[0] ++ " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { run() }",
@@ -542,7 +542,7 @@ test "a loop over an iterator, a key function and wrappers of one block calls no
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
-    errdefer debug.print("fault {?s}\n", .{product.fault});
+    errdefer debug.print("fault {?s}\n", .{product.said.fault});
     try compile.single(a, program, null, &product);
     const m = &product.module;
     _ = try @import("../../ir/opt.zig").optimizeModule(a, m);
@@ -662,7 +662,7 @@ test "rust.code a program links what it needs of an archive" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{ .archives = case[0] };
-        errdefer debug.print("{?s}\n", .{out.fault});
+        errdefer debug.print("{?s}\n", .{out.said.fault});
         compile.single(a, source, null, &out) catch |err| {
             try t.expectEqual(case[1] orelse error.Compiles, @as(anyerror, err));
             continue;
@@ -727,7 +727,7 @@ test "rust.code every thread of a program has its own thread-locals of an archiv
             .cfg = &.{.{ .key = "target_os", .value = if (target == .aarch64_macos) "macos" else "linux" }},
             .archives = &.{.{ .name = "given", .bytes = archive }},
         };
-        errdefer debug.print("{t}: {?s}\n", .{ target, out.fault });
+        errdefer debug.print("{t}: {?s}\n", .{ target, out.said.fault });
         try compile.single(a, start ++
             \\#[link(name="given", kind="static")] unsafe extern "C" { fn threads() -> i32; fn threads_wide() -> i32; }
             \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
@@ -769,7 +769,7 @@ test "rust.code the entry of a program for Linux calls the constructors of an ar
             .cfg = &.{.{ .key = "target_os", .value = "linux" }},
             .archives = &.{.{ .name = given.name, .bytes = given.bytes, .whole = whole }},
         };
-        errdefer debug.print("{?s}\n", .{out.fault});
+        errdefer debug.print("{?s}\n", .{out.said.fault});
         try compile.single(a, source, null, &out);
         // It loads each address from the globals, and the loader puts the code of the archive there.
         const insts = out.module.functions.items[out.entry].insts;
@@ -878,7 +878,7 @@ test "rust.code statics lie in the sections they name, and start functions run b
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        errdefer debug.print("{s}: {?s}\n", .{ case[0], out.said.fault });
         const answer = compile.single(a, start ++ case[0] ++ main, null, &out);
         if (@as(?anyerror, case[2])) |fault| {
             try t.expectError(fault, answer);
@@ -950,7 +950,7 @@ const ArchiveImage = struct {
             .cfg = &.{.{ .key = "target_os", .value = if (win) "windows" else "linux" }},
             .archives = &.{archive},
         };
-        errdefer debug.print("{?s}\n", .{out.fault});
+        errdefer debug.print("{?s}\n", .{out.said.fault});
         const start = mono.fixture[0..comptime mem.indexOf(u8, mono.fixture, "fn leaf").?];
         try compile.single(a, start ++
             \\#[link(name="answer",kind="static")] unsafe extern "C" { fn answer() -> i32; }
@@ -1129,8 +1129,8 @@ test "rust.code x86 archive refuses an unknown relocation by member and kind" {
         error.GapObjectRelocation,
         compile.single(a, start ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { 0 }", null, &out),
     );
-    try t.expect(mem.find(u8, out.fault.?, "answer.o") != null);
-    try t.expect(mem.find(u8, out.fault.?, "SECREL7") != null);
+    try t.expect(mem.find(u8, out.said.fault.?, "answer.o") != null);
+    try t.expect(mem.find(u8, out.said.fault.?, "SECREL7") != null);
 }
 
 test "rust.code x86 archive refuses overflow before writing any byte of a field" {
@@ -1348,7 +1348,7 @@ test "rust.ext_named products and choices run in Blaze 2027, and no macro builds
         error.NameFault,
         compile.singleEdition(arena.allocator(), items ++ lang ++ made ++ uses ++ main, null, &product, .blaze2027),
     );
-    try testing.expectEqualStrings("compile_error", product.fault.?);
+    try testing.expectEqualStrings("compile_error", product.said.fault.?);
 }
 
 test "rust.mono overlapping task loans carry no atomic reference count" {
@@ -1511,7 +1511,7 @@ test "rust.code literal link_name calls local, foreign and archive symbols" {
             .cfg = &.{.{ .key = "target_os", .value = case.os }},
             .archives = &.{case.archive},
         };
-        errdefer debug.print("{t} {s}: {?s}\n", .{ case.target, case.decl, out.fault });
+        errdefer debug.print("{t} {s}: {?s}\n", .{ case.target, case.decl, out.said.fault });
         const body = if (mem.eql(u8, case.archive.name, "answer"))
             "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }"
         else

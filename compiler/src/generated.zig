@@ -194,7 +194,7 @@ fn compare(p: *const Program, finding: *Finding) !void {
         .signature = .{ .uniform = .{ .scalar = .u32, .arity = 1 } },
     }} };
     @import("rust/compile.zig").singleEdition(a, row.source, null, &product, edition) catch |err| {
-        if (product.fault) |fault| {
+        if (product.said.fault) |fault| {
             const len = @min(fault.len, finding.fault.len);
             @memcpy(finding.fault[0..len], fault[0..len]);
         }

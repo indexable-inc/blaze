@@ -76,10 +76,10 @@ test "rust.ext_effects instances and witnesses" {
             rust.compile.singleEdition(a, src, null, &out, .blaze)
         else
             rust.compile.single(a, src, null, &out);
-        errdefer debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        errdefer debug.print("{s} {s}\n", .{ case[0], out.said.fault orelse "" });
         if (case[1]) |expected| {
             try testing.expectError(error.EffectViolation, result);
-            try testing.expectEqualStrings(expected, out.fault.?);
+            try testing.expectEqualStrings(expected, out.said.fault.?);
         } else try result;
     }
 }
@@ -150,11 +150,11 @@ test "rust.ext_effects a bounds assertion panics, and what the panic does on its
             "fn get(",
             try mem.concat(a, u8, &.{ case[0], " fn get(" }),
         );
-        errdefer debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        errdefer debug.print("{s} {s}\n", .{ case[0], out.said.fault orelse "" });
         const result = rust.compile.single(a, src, null, &out);
         if (case[1]) |expected| {
             try testing.expectError(error.EffectViolation, result);
-            try testing.expectEqualStrings(expected, out.fault.?);
+            try testing.expectEqualStrings(expected, out.said.fault.?);
         } else try result;
     }
 }
@@ -191,7 +191,7 @@ test "rust.ext_effects trust stops just the promised effects at the caller bound
         entry ++
         "{safe()}";
     try testing.expectError(error.EffectViolation, rust.compile.single(arena.allocator(), src, null, &out));
-    try testing.expectEqualStrings("Forbidden effect alloc in main -> safe -> bridge -> leaf", out.fault.?);
+    try testing.expectEqualStrings("Forbidden effect alloc in main -> safe -> bridge -> leaf", out.said.fault.?);
 }
 
 test "rust.ext_effects trust requires one nonempty reason" {
@@ -275,18 +275,18 @@ test "rust.ext_effects pure pointers check targets and widen only to ordinary po
         const a = arena.allocator();
         var out: mono.Product = .{};
         const src = try mem.concat(a, u8, &.{ prelude, case[0] });
-        errdefer debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        errdefer debug.print("{s} {s}\n", .{ case[0], out.said.fault orelse "" });
         const result = rust.compile.singleEdition(a, src, null, &out, .blaze);
         switch (case[1]) {
             .accepted => try result,
             .effect => {
                 try testing.expectError(error.EffectViolation, result);
-                try testing.expect(mem.startsWith(u8, out.fault.?, "Forbidden effect diverge"));
+                try testing.expect(mem.startsWith(u8, out.said.fault.?, "Forbidden effect diverge"));
             },
             .mismatch => {
                 if (result) |_| {
                     return error.Accepted;
-                } else |err| if (!mem.startsWith(u8, out.fault orelse "", "mismatched_types")) {
+                } else |err| if (!mem.startsWith(u8, out.said.fault orelse "", "mismatched_types")) {
                     return err;
                 }
             },
@@ -543,7 +543,7 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        errdefer debug.print("{s} {s}\n", .{ case[0], out.said.fault orelse "" });
         const result = rust.compile.singleEdition(
             a,
             try mem.concat(
@@ -561,7 +561,7 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
         );
         if (case[1]) |expected| {
             try testing.expectError(error.EffectViolation, result);
-            try testing.expectEqualStrings(expected, out.fault.?);
+            try testing.expectEqualStrings(expected, out.said.fault.?);
         } else try result;
     }
 }
@@ -594,7 +594,7 @@ const Assembled = struct {
         text: []const u8,
     ) !bool {
         out.cfg = &.{.{ .key = "target_arch", .value = "x86_64" }};
-        errdefer debug.print("{s} {s} {s}\n", .{ f.head, text, out.fault orelse "" });
+        errdefer debug.print("{s} {s} {s}\n", .{ f.head, text, out.said.fault orelse "" });
         const source = try mem.concat(a, u8, &.{
             closures, before, "#[blaze::limit(", limit, ")] ",         f.head, " { let x: u32; unsafe { ",
             text,     " } ",  f.value,           " } ", entry ++ "{ ", f.call, " as i32 }",
@@ -602,7 +602,7 @@ const Assembled = struct {
         rust.compile.single(a, source, null, out) catch |err| {
             if (err != error.EffectViolation) return err;
             const fault = try mem.concat(a, u8, &.{ "Forbidden effect ", limit, " in f" });
-            try testing.expect(mem.startsWith(u8, out.fault.?, fault));
+            try testing.expect(mem.startsWith(u8, out.said.fault.?, fault));
             return true;
         };
         return false;
@@ -764,8 +764,8 @@ test "rust.ext_effects a module limits private functions and may only lifts inhe
         const result = rust.compile.singleEdition(a, src, null, &out, .blaze2027);
         if (case[1]) |expected| {
             try testing.expectError(error.EffectViolation, result);
-            try testing.expect(mem.startsWith(u8, out.fault.?, expected));
-            try testing.expect(mem.indexOf(u8, out.fault.?, "limit at ") != null);
+            try testing.expect(mem.startsWith(u8, out.said.fault.?, expected));
+            try testing.expect(mem.indexOf(u8, out.said.fault.?, "limit at ") != null);
         } else try result;
     }
 }
@@ -810,13 +810,13 @@ test "rust.ext_effects the limit of a file or a package leaves what a derive mak
                     @tagName(edition),
                     limit.bits,
                     case[0],
-                    out.fault orelse "",
+                    out.said.fault orelse "",
                 });
                 const result = rust.compile.singleEdition(a, src, null, &out, edition);
                 if (case[1]) |expected| {
                     try testing.expectError(error.EffectViolation, result);
-                    try testing.expect(mem.startsWith(u8, out.fault.?, expected));
-                    if (limit.bits != 0) try testing.expect(mem.endsWith(u8, out.fault.?, "package.bl:7)"));
+                    try testing.expect(mem.startsWith(u8, out.said.fault.?, expected));
+                    if (limit.bits != 0) try testing.expect(mem.endsWith(u8, out.said.fault.?, "package.bl:7)"));
                 } else try result;
             }
         }
@@ -861,13 +861,13 @@ test "rust.ext_effects a generic function answers for its walk and not for what 
             u8,
             &.{ fixture.prelude, fixture.walks, far, case[0], case[1], entry, "{each(|x| far(x)); 0}" },
         );
-        errdefer debug.print("{s}{s}: {s}\n", .{ case[0], case[1], out.fault orelse "" });
+        errdefer debug.print("{s}{s}: {s}\n", .{ case[0], case[1], out.said.fault orelse "" });
         const result = rust.compile.single(a, src, null, &out);
         if (case[2]) {
             try result;
         } else {
             try testing.expectError(error.EffectViolation, result);
-            try testing.expect(mem.startsWith(u8, out.fault.?, "Forbidden effect io in each -> "));
+            try testing.expect(mem.startsWith(u8, out.said.fault.?, "Forbidden effect io in each -> "));
         }
     }
 }

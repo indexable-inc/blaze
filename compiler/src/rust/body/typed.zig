@@ -215,13 +215,13 @@ pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reaso
         const at = s.text.place(s.offset);
         break :blk print(queue.scratch, " ({s}:{d}:{d})", .{ s.file, at.line, at.column }) catch |err| return err;
     } else "";
-    queue.out.fault = print(queue.a, "{s} at byte {d}: {s}{s}", .{
+    queue.out.said.fault = print(queue.a, "{s} at byte {d}: {s}{s}", .{
         @tagName(Code.bad_code),
         pos,
         reason,
         location,
     }) catch |err| return err;
-    queue.out.step = .bodies;
+    queue.out.said.step = .bodies;
     return error.BodyFault;
 }
 

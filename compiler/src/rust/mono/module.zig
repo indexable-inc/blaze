@@ -72,7 +72,7 @@ const Rule = struct {
         text.writer.print("{s} is `", .{r.place.items}) catch return error.OutOfMemory;
         show.writePaths(&text.writer, r.queue.ts, r.queue.q, t) catch return error.OutOfMemory;
         text.writer.writeAll("`, and a module cannot share that: " ++ why) catch return error.OutOfMemory;
-        r.queue.out.fault = text.written();
+        r.queue.out.said.fault = text.written();
         return error.ModuleType;
     }
 
@@ -294,7 +294,7 @@ pub fn make(queue: *Queue, m: *Module, workers: anytype) !void {
     else
         null;
     if (why) |x| {
-        out.fault = try fmt.allocPrint(queue.a, "`{s}` cannot be the entry of a module: {s}", .{ name, x });
+        out.said.fault = try fmt.allocPrint(queue.a, "`{s}` cannot be the entry of a module: {s}", .{ name, x });
         return error.ModuleEntry;
     }
     const said = try q.signature(d);
@@ -338,7 +338,7 @@ pub fn closed(queue: *Queue, starts: []const usize, edges: []const u32, names: [
     if (nearest) |x| return paths.refused(x.at, x.reason);
     const pool = &queue.pool;
     if (queue.sections.natives.items.len != 0 or queue.out.archives.len != 0) {
-        queue.out.fault = "a module cannot link C code, because nobody knows what that keeps";
+        queue.out.said.fault = "a module cannot link C code, because nobody knows what that keeps";
         return error.ModuleEffect;
     }
     // One of these is a second copy of what the program has, and it would be new after each load.
@@ -389,7 +389,7 @@ fn keeps(queue: *Queue, paths: Paths, d: Def, comptime what: S) anyerror {
         return paths.refused(@intCast(i), reason);
     }
     queue.out.at = d;
-    queue.out.fault = try fmt.allocPrint(
+    queue.out.said.fault = try fmt.allocPrint(
         queue.a,
         "the module has `{s}`, " ++ what ++ ". A module keeps nothing: put it in what the program passes in",
         .{try pathOf(queue, d)},
@@ -520,7 +520,7 @@ const Paths = struct {
             if (inside < 2 or last) try text.print(queue.a, "{s}{s}", .{ if (k == 0) "" else " -> ", p.names[v] });
         }
         try text.print(queue.a, ": `{s}` {s}", .{ p.names[at], reason });
-        queue.out.fault = text.items;
+        queue.out.said.fault = text.items;
         return error.ModuleEffect;
     }
 };

@@ -251,7 +251,7 @@ test "rust.digest code that is not known is refused at its place" {
         );
         var product: mono.Product = .{};
         const got: anyerror!void = compile.single(a, source, null, &product);
-        const said = product.fault orelse "nothing";
+        const said = product.said.fault orelse "nothing";
         if (got) |_| {
             debug.print("not refused: {s}\n", .{case.source});
             failed = true;
@@ -289,16 +289,16 @@ test "rust.digest names the call of this crate that leads to code that is not kn
         "#![feature(no_core)] #![no_core] #![no_main]\nfn go(f: fn() -> i32) -> i32 { dep::on(f) }\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { const D: [u64; 4] = dep::digest(go); if D[0] == 0 { 1 } else { 0 } }";
     var s = try @import("../session.zig").Session.init(a, &.{});
     var product: mono.Product = .{};
-    errdefer debug.print("{?s}\n", .{product.fault});
+    errdefer debug.print("{?s}\n", .{product.said.fault});
     const below = try compile.add(&s, dep, &product, .rust2024, &.{});
     try testing.expectError(
         error.UnknownCode,
         compile.onTop(a, &s, source, null, &product, .rust2024, &.{.{ .name = "dep", .crate = below }}),
     );
-    try testing.expect(mem.find(u8, product.fault.?, "a call in `entry::go`, at entry.rs:2:") != null);
+    try testing.expect(mem.find(u8, product.said.fault.?, "a call in `entry::go`, at entry.rs:2:") != null);
     try testing.expect(mem.find(
         u8,
-        product.fault.?,
+        product.said.fault.?,
         "leads to `entry::inner`, which calls a function pointer",
     ) != null);
 }
@@ -325,7 +325,7 @@ test "rust.digest is one number on every target" {
         .{ .win64, "windows" },
     }) |target| {
         var product: mono.Product = .{ .target = target[0], .cfg = &.{.{ .key = "target_os", .value = target[1] }} };
-        errdefer debug.print("{s}: {?s}\n", .{ target[1], product.fault });
+        errdefer debug.print("{s}: {?s}\n", .{ target[1], product.said.fault });
         try compile.single(a, source, null, &product);
         const data = try mem.concat(a, u8, &.{ product.module.rodata.items, product.module.globals.items });
         try testing.expect(data.len >= 32);

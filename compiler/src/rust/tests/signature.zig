@@ -49,7 +49,9 @@ const Said = struct {
             &.{},
         ) catch |err| {
             for (session.crates.items) |c| {
-                for (c.faults()) |f| return try std.fmt.allocPrint(a, "{s} {s}", .{ f.text, product.fault orelse "" });
+                for (c.faults()) |f| {
+                    return try std.fmt.allocPrint(a, "{s} {s}", .{ f.text, product.said.fault orelse "" });
+                }
             }
             return err;
         };
@@ -295,9 +297,9 @@ test "rust.signature a clause limits effects as the attribute does" {
                     " { unsafe(ffi) { leaf() } } #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { outer() }",
                 },
             );
-            errdefer std.debug.print("{s}: {?s}\n", .{ head, out.fault });
+            errdefer std.debug.print("{s}: {?s}\n", .{ head, out.said.fault });
             try t.expectError(error.EffectViolation, rust.compile.singleEdition(a, src, null, &out, .blaze2027));
-            try t.expectEqualStrings("Forbidden effect alloc in outer -> leaf (limit at entry.rs:7)", out.fault.?);
+            try t.expectEqualStrings("Forbidden effect alloc in outer -> leaf (limit at entry.rs:7)", out.said.fault.?);
         }
     }
 }

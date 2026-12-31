@@ -83,7 +83,7 @@ const lib_prelude =
 
 fn compileSingle(a: A, body: S, product: *mono.Product) !void {
     const source = try mem.concat(a, u8, &.{ dyn_prelude, body });
-    errdefer if (product.fault) |fault| std.debug.print("devirt fault: {s}\n", .{fault});
+    errdefer if (product.said.fault) |fault| std.debug.print("devirt fault: {s}\n", .{fault});
     try compile.single(a, source, null, product);
 }
 

@@ -3592,7 +3592,7 @@ fn checkedProgram(
     } else null;
     if (refused) |err| {
         if (entry != null or optimization.function != null) {
-            try diagnostics.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
+            try diagnostics.print("not built: {s}\n", .{product.said.fault orelse @errorName(err)});
             if (product.at != Def.none and !product.at.isMade()) {
                 if (try db.crates.unkept[product.at.crate].find(
                     db.crates.unkept[product.at.crate].row(product.at).place,
@@ -3604,7 +3604,7 @@ fn checkedProgram(
             }
             return null;
         }
-        try missing(a, target, db, root, workers, diagnostics, product.fault orelse @errorName(err), stopped);
+        try missing(a, target, db, root, workers, diagnostics, product.said.fault orelse @errorName(err), stopped);
         return null;
     }
     if (policy) |limits| {
@@ -3885,7 +3885,7 @@ fn missing(
         .coverage = &coverage,
         .from = .entry,
     }) catch |err| {
-        return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
+        return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.said.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
     const Cause = struct {

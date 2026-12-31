@@ -35,10 +35,10 @@ const Pair = struct {
         var product: rust.mono.Product = .{};
         const dep_src = try spelled(a, pair.from, try std.mem.concat(a, u8, &.{ lang, pair.dep }));
         const dep = rust.compile.add(&session, dep_src, &product, pair.from, &.{}) catch |err| {
-            std.debug.print("dependency {t} {?s}\n{s}\n", .{ pair.from, product.fault, dep_src });
+            std.debug.print("dependency {t} {?s}\n{s}\n", .{ pair.from, product.said.fault, dep_src });
             return err;
         };
-        errdefer std.debug.print("{t} -> {t} {s} {?s}\n", .{ pair.from, pair.to, src, product.fault });
+        errdefer std.debug.print("{t} -> {t} {s} {?s}\n", .{ pair.from, pair.to, src, product.said.fault });
         const root = try rust.compile.add(&session, src, &product, pair.to, &.{.{ .name = "dep", .crate = dep }});
         var db = try session.queries(1);
         const report = try rust.check.program(

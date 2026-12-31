@@ -317,7 +317,7 @@ pub fn build(
     const feedback = learned.?;
     out.bytes = source.len;
     mono.fromDatabase(a, &db, root, null, out, null) catch |err| {
-        const why = out.fault orelse return err;
+        const why = out.said.fault orelse return err;
         const faults = try a.alloc(Fault, 1);
         faults[0] = .{ .message = try a.dupe(u8, why) };
         return faults;

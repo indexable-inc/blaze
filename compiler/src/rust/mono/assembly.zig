@@ -240,7 +240,7 @@ pub const Block = struct {
             else outside: {
                 const name = b.o.outside.items[ref.symbol - b.o.symbols];
                 break :outside try provided(queue, name, depth) orelse {
-                    queue.out.fault = try fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
+                    queue.out.said.fault = try fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
                     return error.GapExternalAssemblySymbol;
                 };
             };
@@ -271,7 +271,7 @@ pub const Block = struct {
 /// The text says which instruction or operand the assembler does not know.
 pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    queue.out.fault = try fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{
+    queue.out.said.fault = try fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{
         @errorName(err),
         if (o.fault.len == 0) "" else ": ",
         o.fault,
@@ -357,7 +357,7 @@ pub const Globals = struct {
         // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
         for (b.o.weak.items) |name| {
             if (!Sections.bounds(queue.q.db.crates.inReuseKey()[d.crate], name)) {
-                queue.out.fault = try fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
+                queue.out.said.fault = try fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
                 return error.GapAssembly;
             }
         }
@@ -375,7 +375,7 @@ pub const Globals = struct {
     }
 
     fn duplicate(queue: anytype, name: []const u8) anyerror {
-        queue.out.fault = try fmt.allocPrint(queue.a, "DuplicateAssemblySymbol {s}", .{name});
+        queue.out.said.fault = try fmt.allocPrint(queue.a, "DuplicateAssemblySymbol {s}", .{name});
         return error.DuplicateAssemblySymbol;
     }
 

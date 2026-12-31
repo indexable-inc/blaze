@@ -647,7 +647,7 @@ pub fn run(table: []const Case, comptime generic: bool) !void {
             break :blk if (rust.compile.single(a, source.?, null, &out))
                 null
             else |err| if (err == error.FlowFault or err == error.GapFlow)
-                out.fault.?
+                out.said.fault.?
             else
                 @errorName(err);
         } else blk: {
@@ -717,7 +717,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer debug.print("{s}\n{s}\n fault {?s}\n", .{ case[1], case[2], out.fault });
+        errdefer debug.print("{s}\n{s}\n fault {?s}\n", .{ case[1], case[2], out.said.fault });
         try rust.compile.single(
             a,
             try mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }),

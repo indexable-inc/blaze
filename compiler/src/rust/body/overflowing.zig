@@ -48,7 +48,7 @@ pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
     while (d) |at| : (d = q.parent(at)) {
         // One of a type parameter sets no level for its default.
         if (q.kind(at) == .param_type) continue;
-        // Of two on one definition the last counts.
+        // The last attribute wins unless an outer `forbid` prevents the change.
         var attrs = std.mem.reverseIterator(q.attrs(at));
         while (attrs.next()) |p| {
             const src = q.src(at, p);
