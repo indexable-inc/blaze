@@ -5,7 +5,6 @@ const squeeze = @import("../fast/squeeze.zig");
 const add = ssa.digest.add;
 const tables = @import("unwind_tables.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
-const KeyHash = std.crypto.hash.Blake3;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
@@ -17,6 +16,7 @@ pub const Goal = pack.Goal;
 pub const Options = pack.Options;
 pub const Shelf = pack.Shelf;
 pub const TestFiles = pack.Files;
+pub const BufBlake3 = pack.BufBlake3;
 const assert = std.debug.assert;
 
 /// Bit flags mixed into per-function native cache keys.
@@ -174,7 +174,7 @@ pub const Store = struct {
         key_flags: u8,
     ) ?pack.Key {
         if (f.machine != null) return null;
-        var h = KeyHash.init(.{});
+        var h: BufBlake3 = .{};
         if (builtin.is_test and s.pack.options.omit_instructions) {
             var body = f.*;
             body.insts = .{};
@@ -241,7 +241,10 @@ pub const Store = struct {
             return false;
         };
         const T = std.meta.Child(@TypeOf(result));
-        const x = r.one(a, T.Saved) catch |err| switch (err) {
+        const x = (if (comptime @hasDecl(T.Saved, "decodeRow"))
+            T.Saved.decodeRow(&r, a)
+        else
+            r.one(a, T.Saved)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.OutOfStep => {
                 s.pack.keys[i] = null;
@@ -279,8 +282,13 @@ pub const Store = struct {
     }
 
     fn saveCode(w: *squeeze.Writer, _: void, _: usize, result: anytype) A.Error!bool {
-        const saved = result.save(result.frame catch return false);
-        try w.one(@TypeOf(saved), &saved);
+        const code = result.save(result.frame catch return false);
+        const Saved = @TypeOf(code);
+        if (comptime @hasDecl(Saved, "encodeRow")) {
+            try Saved.encodeRow(w, &code);
+        } else {
+            try w.one(Saved, &code);
+        }
         return true;
     }
 };
