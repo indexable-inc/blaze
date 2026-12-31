@@ -1429,6 +1429,7 @@ pub const Walk = struct {
                     if (!legacy.has(i)) {
                         try walker.visit(arg);
                     } else {
+                        // rustc asks for `gca_macroless_args` here too. The items refuse the `_` either way.
                         try walker.constant(
                             arg,
                             if (legacy.param(walker.c, i)) |x| .{ .parameter = x } else .argument,
