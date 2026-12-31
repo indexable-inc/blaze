@@ -55,16 +55,7 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
 
 /// The tools installed beside this program, without fetching the pinned Zig toolchain yet.
 fn beside(a: A, io: Io, home: S) !?host.images.Parts {
-    return whole(io, try host.images.Parts.beside(a, io, home));
-}
-
-/// `parts`, or null when one of the files is not there. Zig can be fetched.
-fn whole(io: Io, parts: host.images.Parts) !?host.images.Parts {
-    if (!try host.images.usableFile(io, parts.worker, .execute)) return null;
-    for ([_]S{ parts.library, parts.shim, parts.parents }) |file| {
-        if (!try host.images.usableFile(io, file, .read)) return null;
-    }
-    return parts;
+    return (try host.images.Parts.beside(a, io, home)).whole(io);
 }
 
 /// Ensures the pinned Zig toolchain exists for `parts`. Null where this platform has no pinned Zig.
@@ -79,32 +70,12 @@ fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.image
 fn usable(a: A, io: Io, home: S, store: host.images.Store) !?host.images.Parts {
     var parts = try host.images.Parts.installed(a, store) orelse return null;
     if (!try zigPresent(a, io, parts.zig)) parts.zig = try host.images.Parts.compiler(a, home);
-    return whole(io, parts);
+    return parts.whole(io);
 }
 
 fn zigPresent(a: A, io: Io, root: S) !bool {
-    for ([_]struct { S, Io.File.Kind }{ .{ "zig", .file }, .{ "lib", .directory } }) |part| {
-        const name, const kind = part;
-        const file = try path.join(a, &.{ root, name });
-        const stat = Io.Dir.cwd().statFile(io, file, .{ .follow_symlinks = false }) catch |err|
-            return switch (err) {
-                error.FileNotFound,
-                error.NotDir,
-                error.AccessDenied,
-                error.PermissionDenied,
-                error.SymLinkLoop,
-                => false,
-                else => err,
-            };
-        if (stat.kind != kind) return false;
-        if (@import("builtin").os.tag != .windows) {
-            Io.Dir.cwd().access(io, file, .{ .read = true, .execute = true }) catch |err| switch (err) {
-                error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.SymLinkLoop => return false,
-                else => return err,
-            };
-        }
-    }
-    return true;
+    return try host.images.usablePath(io, try path.join(a, &.{ root, "zig" }), .file, .execute) and
+        try host.images.usablePath(io, try path.join(a, &.{ root, "lib" }), .directory, .execute);
 }
 
 /// The tools beside this program.
@@ -233,7 +204,7 @@ pub const Command = struct {
     /// Whether a store lacks its toolchain metadata or worker binary, so replay itself cannot succeed.
     fn brokenStore(a: A, store: host.images.Store) !bool {
         if (try host.images.Parts.installed(a, store) == null) return true;
-        return !try host.images.usableFile(store.io, try store.tool(a, "worker"), .read);
+        return !try host.images.usablePath(store.io, try store.tool(a, "worker"), .file, .read);
     }
 
     /// A platform without a Zig pin can replay outputs but cannot replace the tools. With a pin, only a broken
@@ -529,6 +500,7 @@ pub const Command = struct {
                 .home = try making.directory(),
                 .tools = self.published.store.tools,
                 .macro_files = try self.published.store.macroFiles(),
+                .known = known,
             });
         }
         plan.scripts = found.outputs;
@@ -1074,7 +1046,7 @@ fn sampleParts(a: A, dir: Io.Dir) ![2]host.images.Parts {
         .{ "zig/zig", "z1" },
     }) |file| try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     if (@import("builtin").os.tag != .windows) {
-        for ([_]S{ "zig/zig", "worker1", "worker2" }) |file| {
+        for ([_]S{ "zig/zig", "worker1", "worker2", "shim" }) |file| {
             try dir.setFilePermissions(io, file, .fromMode(0o755), .{});
         }
     }
@@ -1117,8 +1089,11 @@ test "rust.check scripts run with this blaze's worker, also when only the files 
         var linked = newer;
         linked.worker = try path.join(a, &.{ base, "linked-worker" });
         try tmp.dir.symLink(t.io, newer.worker, "linked-worker", .{});
-        try t.expect(try whole(t.io, linked) == null);
-        try t.expect(try usable(a, t.io, base, brought) != null);
+        try t.expect(try linked.whole(t.io) == null);
+        const cached = (try usable(a, t.io, base, brought)).?;
+        try Io.Dir.cwd().setFilePermissions(t.io, cached.shim, .fromMode(0o644), .{});
+        try t.expect(try usable(a, t.io, base, brought) == null);
+        try Io.Dir.cwd().setFilePermissions(t.io, cached.shim, .fromMode(0o755), .{});
     }
     // What this blaze wants of a store that has another's worker. An ordinary one is installed again with it, once.
     const wanted = (try usable(a, t.io, base, brought)).?;
@@ -1352,19 +1327,11 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     consumers[1].host = false;
     consumers[1].build_script = null;
     consumers[1].dependencies = &.{.{ .extern_name = "demo", .unit = 0 }};
-    var local = try session.Plan.init(a, &consumers, &.{1});
-    var cold: Command = .{
-        .published = .{ .store = reopened_ordinary, .cache = try reopened_ordinary.cached(a, true) },
-        .making = &making,
-        .stored_macros = true,
-        .wanted = null,
-    };
-    defer cold.close();
-    try cold.outputs(a, &local);
-    const answers = local.macros.?.own orelse return error.MissingWorkspaceAnswers;
-    try t.expectEqualSlices(bool, &.{ false, true }, answers.units);
-    try t.expectEqualStrings(try making.directory(), answers.macros.home);
-    try t.expect(try host.images.Store.open(a, t.io, answers.macros.home) == null);
+    try checkMacroAnswers(a, &making, reopened_ordinary, &consumers, true);
+    var macros: host.modules.Planner = .{ .a = a, .io = t.io };
+    const provider = try macros.next(consumers[0], &.{}, null);
+    try seedProgram(a, reopened_ordinary, host.images.macroProgram(provider));
+    try checkMacroAnswers(a, &making, reopened_ordinary, &consumers, false);
     try checkBuildDependency(a, &making, reopened_ordinary, new_parts, &nested);
 
     var planner: host.modules.Planner = .{ .a = a, .io = t.io };
@@ -1387,6 +1354,9 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     if (@import("builtin").os.tag != .windows) {
         try Io.Dir.cwd().setFilePermissions(t.io, try after_move.tool(a, "worker"), .fromMode(0o644), .{});
         try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts, true));
+        const cached = (try host.images.Parts.installed(a, after_move)).?;
+        try Io.Dir.cwd().setFilePermissions(t.io, cached.shim, .fromMode(0o644), .{});
+        try t.expect(try usable(a, t.io, base, after_move) == null);
         try t.expect(!try new_parts.same(a, after_move));
     }
     var command: Command = .{
@@ -1443,6 +1413,30 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try t.expectError(error.MissingScriptTools, command.outputsWith(a, &plan, Spy.ensure));
 }
 
+fn checkMacroAnswers(a: A, making: *Making, store: host.images.Store, units: []const Unit, stored: bool) !void {
+    const t = std.testing;
+    var local = try session.Plan.init(a, units, &.{1});
+    var cold: Command = .{
+        .published = .{ .store = store, .cache = try store.cached(a, true) },
+        .making = making,
+        .stored_macros = stored,
+        .wanted = null,
+    };
+    defer cold.close();
+    try cold.outputs(a, &local);
+    const answers = local.macros.?.own orelse return error.MissingWorkspaceAnswers;
+    try t.expectEqualSlices(bool, &.{ false, true }, answers.units);
+    try t.expectEqualStrings(try making.directory(), answers.macros.home);
+    try t.expect(try host.images.Store.open(a, t.io, answers.macros.home) == null);
+}
+
+fn seedProgram(a: A, store: host.images.Store, id: [32]u8) !void {
+    const dummy = try path.join(a, &.{ store.home, "dummy-bin" });
+    try Io.Dir.cwd().writeFile(store.io, .{ .sub_path = dummy, .data = "script-bin" });
+    const builder: host.images.Builder = .{ .store = store };
+    try builder.adopt(a, id, store.native.?, dummy);
+}
+
 fn seedScript(
     a: A,
     store: host.images.Store,
@@ -1452,10 +1446,8 @@ fn seedScript(
     outputs: []const ?host.Output,
 ) ![32]u8 {
     const io = store.io;
-    const dummy = try path.join(a, &.{ store.home, "dummy-script-bin" });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = dummy, .data = "script-bin" });
+    try seedProgram(a, store, id);
     const builder: host.images.Builder = .{ .store = store };
-    try builder.adopt(a, id, store.native.?, dummy);
     const image = (try builder.image(a, units, index, id, outputs, .{})).?;
     var cache = try store.cached(a, true);
     defer cache.store.?.close(io);

@@ -202,13 +202,13 @@ fn exists(io: Io, path: S) !bool {
     return true;
 }
 
-pub fn usableFile(io: Io, path: S, mode: enum { read, execute }) !bool {
+pub fn usablePath(io: Io, path: S, kind: Io.File.Kind, mode: enum { read, execute }) !bool {
     const cwd = Dir.cwd();
     const info = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.PermissionDenied, error.AccessDenied, error.SymLinkLoop => return false,
         else => return err,
     };
-    if (info.kind != .file) return false;
+    if (info.kind != kind) return false;
     if (@import("builtin").os.tag != .windows) {
         cwd.access(io, path, .{ .read = true, .execute = mode == .execute }) catch |err| switch (err) {
             error.FileNotFound, error.PermissionDenied, error.AccessDenied, error.SymLinkLoop => return false,
@@ -313,7 +313,7 @@ pub const Store = struct {
             .library = try join(a, &.{ store.home, library }),
             .worker = try join(a, &.{ store.home, worker }),
         };
-        if (try usableFile(io, files.library, .read) and try usableFile(io, files.worker, .execute)) {
+        if (try usablePath(io, files.library, .file, .read) and try usablePath(io, files.worker, .file, .execute)) {
             store.macro_files = files;
         }
         return store;
@@ -370,8 +370,8 @@ pub const Store = struct {
     }
 
     fn bringWith(self: *Store, a: A, from: MacroFiles, exchange: Exchange) !void {
-        if (!try usableFile(self.io, from.library, .read)) return error.MissingMacroLibrary;
-        if (!try usableFile(self.io, from.worker, .execute)) return error.MissingMacroWorker;
+        if (!try usablePath(self.io, from.library, .file, .read)) return error.MissingMacroLibrary;
+        if (!try usablePath(self.io, from.worker, .file, .execute)) return error.MissingMacroWorker;
         // One that an earlier build left there could answer with a tag that this compiler does not know, or read
         // something else.
         const files: MacroFiles = .{
@@ -834,6 +834,17 @@ pub const Parts = struct {
         };
     }
 
+    /// Null when a tool is unusable. Zig can still be fetched.
+    pub fn whole(self: Parts, io: Io) !?Parts {
+        for ([_]S{ self.worker, self.shim }) |file| {
+            if (!try usablePath(io, file, .file, .execute)) return null;
+        }
+        for ([_]S{ self.library, self.parents }) |file| {
+            if (!try usablePath(io, file, .file, .read)) return null;
+        }
+        return self;
+    }
+
     /// Whether `store` has these, and all of them.
     pub fn same(self: Parts, a: A, store: Store) !bool {
         const other = try installed(a, store) orelse return false;
@@ -843,9 +854,8 @@ pub const Parts = struct {
             else => return err,
         };
         if (!mem.eql(u8, zig, other.zig)) return false;
-        if (!try usableFile(store.io, other.worker, .execute) or
-            !try usableFile(store.io, try store.tool(a, worker_name), .execute))
-            return false;
+        if (try other.whole(store.io) == null) return false;
+        if (!try usablePath(store.io, try store.tool(a, worker_name), .file, .execute)) return false;
         for ([_][2]S{
             .{ self.worker, other.worker },
             .{ self.library, other.library },
@@ -857,8 +867,9 @@ pub const Parts = struct {
                 if (err == error.FileNotFound) return false else return err;
             if (!mem.eql(u8, &try Known.file(store.known, store.io, Dir.cwd(), pair[0]), &there)) return false;
         }
+        const bin = try store.tool(a, bin_folder);
         for (host.tool_broker.Tools.names) |name| {
-            if (!try exists(store.io, try join(a, &.{ try store.tool(a, bin_folder), name }))) return false;
+            if (!try usablePath(store.io, try join(a, &.{ bin, name }), .file, .execute)) return false;
         }
         return true;
     }
@@ -889,16 +900,9 @@ pub const Builder = struct {
         if (try Store.open(a, io, store.home)) |last| store.earlier = last.native;
         try cwd.createDirPath(io, try store.tool(a, bin_folder));
         try installFile(io, worker, try store.tool(a, worker_name));
-        for (host.tool_broker.Tools.names) |name| {
-            _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, bin_folder), name }), .{});
-        }
-        _ = try cwd.updateFile(
-            io,
-            from.parents,
-            cwd,
-            try join(a, &.{ try store.tool(a, bin_folder), parents_name }),
-            .{},
-        );
+        const bin = try store.tool(a, bin_folder);
+        for (host.tool_broker.Tools.names) |name| try installFile(io, shim, try join(a, &.{ bin, name }));
+        try installFile(io, from.parents, try join(a, &.{ bin, parents_name }));
         try replace(
             io,
             try store.tool(a, "toolchain"),
@@ -962,7 +966,7 @@ pub const Builder = struct {
 
 fn installFile(io: Io, from: S, to: S) !void {
     const cwd = Dir.cwd();
-    if (try usableFile(io, to, .read)) {
+    if (try usablePath(io, to, .file, .read)) {
         _ = try cwd.updateFile(io, from, cwd, to, .{});
     } else {
         // updateFile opens the destination to compare metadata, which fails for unreadable copies.
@@ -1226,7 +1230,11 @@ test "rust.host a new macro library keeps the tools and the output directories o
         .{ "zig/zig", "z" },                .{ "moved/zig", "z" },
     }) |file|
         try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
-    if (@import("builtin").os.tag != .windows) try tmp.dir.setFilePermissions(t.io, "worker", .fromMode(0o755), .{});
+    if (@import("builtin").os.tag != .windows) {
+        for ([_]S{ "worker", "shim", "shim2" }) |file| {
+            try tmp.dir.setFilePermissions(t.io, file, .fromMode(0o755), .{});
+        }
+    }
     const home = try join(a, &.{ base, "home" });
     const Made = struct {
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
@@ -1301,7 +1309,9 @@ test "rust.host a store that an older blaze filled keeps its outputs and gets a 
         .{ "parents", "p" },     .{ "zig/zig", "z" },        .{ "made", "program" },
     }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     if (@import("builtin").os.tag != .windows) {
-        for ([_]S{ "worker", "worker2" }) |file| try tmp.dir.setFilePermissions(t.io, file, .fromMode(0o755), .{});
+        for ([_]S{ "worker", "worker2", "shim" }) |file| {
+            try tmp.dir.setFilePermissions(t.io, file, .fromMode(0o755), .{});
+        }
     }
     const home = try join(a, &.{ base, "home" });
     const parts: Parts = .{
@@ -1384,7 +1394,11 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
         .{ "zig/zig", "z1" },
         .{ "zig2/zig", "z1" },
     }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
-    if (@import("builtin").os.tag != .windows) try tmp.dir.setFilePermissions(t.io, "worker", .fromMode(0o755), .{});
+    if (@import("builtin").os.tag != .windows) {
+        for ([_]S{ "worker", "shim", "shim2" }) |file| {
+            try tmp.dir.setFilePermissions(t.io, file, .fromMode(0o755), .{});
+        }
+    }
     const at = struct {
         fn f(b: A, root: S, name: S) !S {
             return join(b, &.{ root, name });
@@ -1419,7 +1433,15 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
     changed.zig = try at(a, base, "zig2");
     try t.expect(!try changed.same(a, store));
 
-    try Dir.cwd().deleteFile(t.io, try join(a, &.{ try store.tool(a, "bin"), "cc" }));
+    const cc = try join(a, &.{ try store.tool(a, "bin"), "cc" });
+    if (@import("builtin").os.tag != .windows) {
+        try Dir.cwd().setFilePermissions(t.io, cc, .fromMode(0o644), .{});
+        try t.expect(!try parts.same(a, store));
+        store = (try Builder.install(a, t.io, store.home, parts)).store;
+        try t.expect(try parts.same(a, store));
+        try Dir.cwd().access(t.io, cc, .{ .execute = true });
+    }
+    try Dir.cwd().deleteFile(t.io, cc);
     try t.expect(!try parts.same(a, store));
 
     // Offline replay: if the local Zig directory is absent, matching path still compares equal while a different path
