@@ -147,7 +147,7 @@ pub const Settled = struct {
     pub const Compared = struct {
         /// Every file that the check read or looked for.
         files: StringHashMapUnmanaged(Row),
-        /// Those of `files` that say something else now. Never empty.
+        /// Those of `files` that say something else now. Empty when reusing an unchanged build for unread tests.
         edited: StringHashMapUnmanaged(void),
     };
     pub const Held = union(enum) { no, edited: Compared, yes };

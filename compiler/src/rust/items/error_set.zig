@@ -24,10 +24,8 @@ pub fn argument(q: anytype, d: Def) ?struct { path: tree.Index, arg: tree.Index 
     while (ret != .none and tr.tag(ret) == .ty_paren) ret = tr.as(.ty_paren, ret).ty;
     if (ret == .none or tr.tag(ret) != .ty_path) return null;
     const path = tr.as(.ty_path, ret).path;
-    const whole = tr.as(.path, path);
-    if (whole.qself != .none or whole.segments.len == 0) return null;
-    const segments = tr.list(whole.segments);
-    const given = tr.as(.segment, segments[segments.len - 1]).args;
+    if (tr.as(.path, path).qself != .none) return null;
+    const given = tr.lastArgs(path);
     if (given == .none or tr.tag(given) != .angle_args) return null;
     const args = tr.list(tr.as(.angle_args, given).args);
     if (args.len != 2) return null;

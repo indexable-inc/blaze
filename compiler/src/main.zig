@@ -83,27 +83,27 @@ fn byName(name: Bytes, pkg: Package) std.math.Order {
     return mem.order(u8, name, pkg.name);
 }
 
-fn lookup(name: Bytes) ?Package {
-    return packages[std.sort.binarySearch(Package, packages[0..], name, byName) orelse return null];
+fn lookup(name: Bytes) ?*const Package {
+    return &packages[std.sort.binarySearch(Package, packages[0..], name, byName) orelse return null];
 }
 
 fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, ConflictingBinary }!void {
     if (!catalogName(build.dir)) return;
     const pkg = lookup(build.dir) orelse return error.UnknownPackage;
-    if (build.bin) |bin| if (!eq(bin, pkg.bin)) return error.ConflictingBinary;
+    if (build.bins.len != 0 and (build.bins.len != 1 or !eq(build.bins[0], pkg.bin))) return error.ConflictingBinary;
     build.dir = pkg.spec;
-    build.bin = pkg.bin;
+    build.bins = (&pkg.bin)[0..1];
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
 const features_usage = " [--no-default-features] [--features LIST] [--all-features]";
 const check_usage = "blaze check [--fresh] [--rust-version VERSION]" ++ features_usage ++ " [DIR | FILE.rs]";
 const opt_usage = " [--opt build|speed|size]";
-const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++
+const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME ... | --module NAME]" ++
     features_usage ++
     opt_usage ++
     " [--explain FILE [--explain-only TEXT]] [--without PASS,...] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
-const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++
+const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME ...]" ++
     features_usage ++
     opt_usage ++
     " [-- ARGS]\n  --inventory emits JSON lines before and during execution, --list stops after discovery. Use name filters or --exact. Require finished.complete=true.\nblaze test --weak [--limit N] [DIR]\n  Changes the code in up to N places (default 50), one at a time in a copy, and lists the changes that no test notices.";
@@ -296,7 +296,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
             ),
             error.ConflictingBinary => return diagnose(
                 "package '{s}' pins its binary. Omit '--bin {s}' or inspect 'blaze pkgs {s}'.",
-                .{ o.build.dir, o.build.bin.?, o.build.dir },
+                .{ o.build.dir, o.build.bins[0], o.build.dir },
             ),
         };
         if (o.saved) {
@@ -455,10 +455,11 @@ test "pkgs: run preserves explicit paths, files and remotes" {
         "/bin",    "src\\main", "C:\\bin",        "D:pkg",  "\\\\host\\share",
         "main.rs", "gh:a/b",    "github:a/b@ref", "gh:",    "github:",
     }) |dir| {
-        var build: commands.BuildOptions = .{ .dir = dir, .bin = "custom" };
+        var build: commands.BuildOptions = .{ .dir = dir, .bins = &.{"custom"} };
         try resolvePackage(&build);
         try t.expectEqualStrings(dir, build.dir);
-        try t.expectEqualStrings("custom", build.bin.?);
+        try t.expectEqual(1, build.bins.len);
+        try t.expectEqualStrings("custom", build.bins[0]);
     }
     var unknown: commands.BuildOptions = .{ .dir = "unknown.package" };
     try t.expectError(error.UnknownPackage, resolvePackage(&unknown));
@@ -474,13 +475,14 @@ test "pkgs: run pins source and binary and preserves grants and program argument
         var o = (try commands.RunOptions.parse(arena.allocator(), args[0..end])).?;
         try resolvePackage(&o.build);
         try t.expectEqualStrings(pkg.spec, o.build.dir);
-        try t.expectEqualStrings(pkg.bin, o.build.bin.?);
+        try t.expectEqual(1, o.build.bins.len);
+        try t.expectEqualStrings(pkg.bin, o.build.bins[0]);
         try t.expect(o.net);
         try t.expectEqualStrings("--bin", args[end + 1]);
-        var named: commands.BuildOptions = .{ .dir = pkg.name, .bin = pkg.bin };
+        var named: commands.BuildOptions = .{ .dir = pkg.name, .bins = &.{pkg.bin} };
         try resolvePackage(&named);
         try t.expectEqualStrings(pkg.spec, named.dir);
-        var conflict: commands.BuildOptions = .{ .dir = pkg.name, .bin = "" };
+        var conflict: commands.BuildOptions = .{ .dir = pkg.name, .bins = &.{""} };
         try t.expectError(error.ConflictingBinary, resolvePackage(&conflict));
     }
 }
