@@ -71,12 +71,26 @@ const Judged = struct {
     keys: []const Key,
     status: u8,
     own: Own,
+    crates: []const *const names.Crate,
     /// Bodies that no stored answer was found for.
     checked: usize = 0,
 
     fn of(a: A, at: At, plan: *session.Plan, read: anytype) !Judged {
+        return above(null, a, at, plan, read, .flow);
+    }
+
+    /// The same for crates that use those of `base`.
+    fn above(
+        base: ?*session.Database,
+        a: A,
+        at: At,
+        plan: *session.Plan,
+        read: anytype,
+        depth: check.Depth,
+    ) !Judged {
         const t = std.testing;
-        var front = try session.Session.init(a, &.{});
+        var front = try session.Session.init(a, if (base) |b| b.crates.unkept else &.{});
+        front.base = base;
         var roots: std.ArrayList(check.Root) = .empty;
         while (try plan.next(&front, read)) |c| {
             try sound(c);
@@ -95,17 +109,22 @@ const Judged = struct {
             at,
             &own,
             .{},
-            .flow,
+            depth,
             null,
             null,
         );
-        var j: Judged = .{ .keys = all, .status = report.status(), .own = own };
-        if (own.past) |past| {
-            for (past.bodies) |d| {
-                if (db.crates.unkept[d.crate].column(d, .parent) != ids.Def.none) j.checked += 1;
-            }
-        }
+        var j: Judged = .{ .keys = all, .status = report.status(), .own = own, .crates = db.crates.unkept };
+        for (0..j.crates.len) |crate| j.checked += j.checkedIn(crate);
         return j;
+    }
+
+    fn checkedIn(j: *const Judged, crate: usize) usize {
+        const past = j.own.past orelse return 0;
+        var n: usize = 0;
+        for (past.bodies) |d| {
+            if (d.crate == crate and j.crates[crate].column(d, .parent) != ids.Def.none) n += 1;
+        }
+        return n;
     }
 };
 
@@ -792,4 +811,140 @@ test "rust.reuse verdict content distinguishes tokens that only their macro tell
         }
     }
     try t.expect(changed != 0);
+}
+
+test "rust.reuse shared library prefix reuses checked-bodies-1 across binaries and guards global hooks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        threadlocal var lib: []const u8 = "";
+        threadlocal var bin: []const u8 = "";
+        /// What the build script of the library says.
+        threadlocal var printed: []const @import("../rust/host/directives.zig").Directive = &.{};
+
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "dep")) return lib;
+            if (!mem.eql(u8, file, "base")) return bin;
+            return @import("../rust/tests/programs.zig").items ++
+                \\#[lang="copy"] pub trait Copy {}
+                \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
+                \\pub mod prelude { pub mod rust_2021 { pub use crate::Copy; } }
+                \\#[prelude_import] use prelude::rust_2021::*;
+                \\// What `global_allocator` needs.
+                \\#[lang="alloc_layout"] struct Shape;
+                \\struct Boundary;
+                \\impl Shape {
+                \\    #[unstable(feature="ptr_alignment_type")] unsafe fn typed(a: usize, b: Boundary) -> Self { Shape }
+                \\}
+                \\#[stable(feature="global_alloc", since="1.0")] unsafe trait Memory {
+                \\    unsafe fn clear(&self, s: Shape) -> *mut u8 { loop {} }
+                \\    unsafe fn give(&self, s: Shape) -> *mut u8;
+                \\    unsafe fn take(&self, p: *mut u8, s: Shape);
+                \\    unsafe fn change(&self, p: *mut u8, s: Shape, n: usize) -> *mut u8 { loop {} }
+                \\}
+            ;
+        }
+
+        /// Checks the library, which is crate 1, and a program of this name that uses it.
+        fn run(a_: A, at: At, name: []const u8, depth: check.Depth) !Judged {
+            var below = try session.Session.init(a_, &.{});
+            _ = try below.add(.{
+                .symbols = below.symbols,
+                .id = @fromBackingInt(0),
+                .name = "base",
+                .file = "base",
+                .read = read,
+                .edition = .rust2024,
+            });
+            var base = try below.queries(1);
+            var worker = base.worker(a_, 0);
+            try worker.buildIndex();
+            var program = library;
+            program.target = .{ .kind = .bin, .name = name, .path = name };
+            program.crate_name = name;
+            program.root = name;
+            program.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
+            var plan = try session.Plan.init(a_, &.{ script_unit, built_by_script, program }, &.{2});
+            plan.scripts = &.{.{
+                .digest = @splat(0),
+                .out_dir = "/out",
+                .ordered = printed,
+                .stdout = "",
+                .stderr = "",
+            }};
+            return .above(&base, a_, at, &plan, read, depth);
+        }
+    };
+    const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(5) };
+    const lib =
+        \\pub fn alpha(x: i32) -> i32 { x + 1 }
+        \\pub fn beta(x: i32) -> i32 { x + 2 }
+        \\pub fn gamma(x: i32) -> i32 { alpha(x) + beta(x) }
+    ;
+    const edited = try mem.replaceOwned(u8, a, lib, "x + 2", "x + 20");
+    // How many bodies of the library are checked. A new program finds all but the edited ones. A check of the types
+    // alone keeps less than the shared file has, and must not write over it.
+    var shared: ?Own.Shared = null;
+    for ([_]struct { []const u8, []const u8, check.Depth, ?usize }{
+        .{ "one", lib, .flow, 3 },
+        .{ "two", lib, .flow, 0 },
+        .{ "three", edited, .flow, 1 },
+        .{ "four", edited, .types, null },
+        .{ "five", edited, .flow, 0 },
+    }, 1..) |case, n| {
+        const name, Fixture.lib, const depth, const checked = case;
+        errdefer debug.print("{s}\n", .{name});
+        Fixture.bin = try std.fmt.allocPrint(a, "pub fn main() {{ let _ = dep::gamma({d}); }}", .{n});
+        const judged = try Fixture.run(a, at, name, depth);
+        try t.expectEqual(0, judged.status);
+        if (checked) |count| {
+            try t.expectEqual(count, judged.checkedIn(1));
+            try t.expectEqual(1, judged.checkedIn(2));
+        }
+        const place = judged.own.place.?.shared.?;
+        try t.expectEqual(2, place.end);
+        if (n == 2) try t.expectEqual(shared, place);
+        shared = place;
+    }
+    // Each program finds what the one before it left, but a body only where the script says the same.
+    Fixture.lib = "#[cfg_attr(relaxed, allow(overflowing_literals))] pub fn gamma(_: i32) -> u8 { 256 }";
+    shared = null;
+    for ([_]struct { []const u8, bool, usize }{
+        .{ "relaxed", true, 1 },
+        .{ "strict", false, 1 },
+        .{ "relaxed again", true, 0 },
+    }) |case| {
+        const name, const relaxed, const checked = case;
+        errdefer debug.print("{s}\n", .{name});
+        Fixture.printed = if (relaxed) &.{.{ .cfg = "relaxed" }} else &.{};
+        const judged = try Fixture.run(a, at, name, .flow);
+        try t.expectEqual(relaxed, judged.status == 0);
+        try t.expectEqual(checked, judged.checkedIn(1));
+        const place = judged.own.place.?.shared.?;
+        if (shared) |before| try t.expectEqual(before, place);
+        shared = place;
+    }
+    // A program that defines something for all crates shares nothing.
+    Fixture.lib = lib;
+    for ([_][]const u8{
+        "#![feature(lang_items)] #[lang=\"blaze_auto_copy\"] pub trait L {}",
+        "#[panic_handler] fn stop() -> ! { loop {} }",
+        "#![feature(lang_items)] unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(); }",
+        "#![feature(lang_items)] #[lang=\"drop_with\"] pub trait Cleanup {}",
+        \\#![feature(decl_macro, rustc_attrs)]
+        \\#[rustc_builtin_macro(global_allocator)] pub macro pool($t:tt) {}
+        \\struct S;
+        \\#[pool] static G: S = S;
+        ,
+    }, 0..) |hook, n| {
+        errdefer debug.print("{s}\n", .{hook});
+        Fixture.bin = try mem.concat(a, u8, &.{ hook, " pub fn main() {}" });
+        const judged = try Fixture.run(a, at, try std.fmt.allocPrint(a, "hook{d}", .{n}), .flow);
+        try t.expectEqual(n == 4, judged.crates[2].builtins.attributes.allocator != null);
+        try t.expectEqual(null, judged.own.place.?.shared);
+    }
 }
