@@ -16,6 +16,7 @@ const Faces = @import("faces.zig").Faces;
 const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
+const paths = @import("../rust/paths.zig");
 
 pub const Unit = graph.Unit;
 const os_fast = @import("../fast/os_fast.zig");
@@ -608,7 +609,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .target = .{ .kind = .bin, .name = name, .path = file },
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),
-        .edition = if (@import("../rust/paths.zig").isBlazeFile(file)) .blaze2027 else .rust2024,
+        .edition = if (paths.isBlazeFile(file)) .blaze2027 else .rust2024,
         .features = features,
         .cfgs = flags.items,
         .env = &.{},

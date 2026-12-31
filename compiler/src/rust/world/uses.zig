@@ -355,9 +355,9 @@ pub const Uses = struct {
             {
                 return null;
             }
-            // A token that stands in this very buffer is one that the macro added.
-            if (o.span.buffer == at.buffer) return null;
-            std.debug.assert(@backingInt(o.span.buffer) < @backingInt(at.buffer));
+            // A token that stands in this very buffer is one that the macro added. A span that is not older
+            // cannot be followed: each buffer comes from an older one.
+            if (@backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
             at = o.span;
         }
         // A macro can give its own word the place of another one.
@@ -394,7 +394,7 @@ fn named(c: anytype, d: Def) ?Def {
 
 test "rust.world a word is in the body of the macro that wrote it, if that is of this crate" {
     const t = std.testing;
-    const places = @import("../names/places_test.zig");
+    const places = @import("../names/places_fixture.zig");
     const Str = []const u8;
     // Both crates begin with it, so each of its tokens has the same number in both.
     const both = "#[macro_export] macro_rules! make { () => { macro_rules! made { () => { struct S(Word); } } } }" ++

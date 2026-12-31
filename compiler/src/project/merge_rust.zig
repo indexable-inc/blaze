@@ -8,12 +8,13 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const mem = std.mem;
 const testing = std.testing;
+const paths = @import("../rust/paths.zig");
 
 pub fn read(a: A, path: S, text: S) !?Piece {
     const symbols = try a.create(@import("../rust/symbols.zig").Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const edition: @import("../rust/edition.zig").Edition = if (@import("../rust/paths.zig").isBlazeFile(path))
+    const edition: @import("../rust/edition.zig").Edition = if (paths.isBlazeFile(path))
         .blaze2027
     else
         .rust2024;

@@ -528,7 +528,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         const a = if (key == .include) c.a else c.work;
         var included: input.Included = undefined;
         options.included = &included;
-        var result = if (last > start + 1) blk: {
+        const result = if (last > start + 1) blk: {
             const path = try input.message(c, scope, p, v, start, last);
             const file_arg = try string(c.work, v, start, path, false);
             break :blk try run(a, name, try tt.index(c.work, c.symbols, file_arg, p.buffer), 0, 1, options);
@@ -536,7 +536,6 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         try c.raw.append(c.a, if (key == .include) included.file else try c.a.dupe(u8, included.file));
         if (key == .include) {
             try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
-            result.blaze_file = @import("../paths.zig").isBlazeFile(included.file);
         }
         return result;
     }

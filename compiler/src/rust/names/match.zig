@@ -12,6 +12,7 @@ const Symbol = ids.Symbol;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+const editions = @import("../edition.zig");
 pub const Parser = *const fn (A, *const tokens.Tokens, entry.Entry, u32) A.Error!entry.Parsed;
 pub const Fragment = enum {
     ident,
@@ -624,18 +625,21 @@ pub const Input = struct {
         if (self.projection == null) self.projection = try .init(a, self.view, self.first, self.last);
         return &self.projection.?;
     }
-
-    // The invisible parentheses of a forwarded expression come from the macro, as do those of an empty visibility
-    // before an item. The first other token comes from its writer, possibly a .bl file still on a Rust edition.
-    fn writerExtensions(self: *const Input, start: u32) bool {
-        const tags = self.view.tokens.tags;
-        var first = start;
-        while (first < tags.len and (tags[first] == .open_none or tags[first] == .close_none)) first += 1;
-        if (first == tags.len) return false;
-        const origin = self.view.origin(first);
-        return origin.blaze_file or @import("../edition.zig").enabled(.macro_extensions, origin.edition);
-    }
 };
+
+// The invisible parentheses of a forwarded expression come from the macro, as do those of an empty visibility
+// before an item. The first other token comes from its writer, possibly a .bl file still on a Rust edition.
+// `start` is an index in the tokens the fragment parser sees.
+fn writerExtensions(projected: *const tokens.Tokens, start: u32) bool {
+    const tags = projected.tags;
+    var first = start;
+    while (first < tags.len and (tags[first] == .open_none or tags[first] == .close_none)) first += 1;
+    if (first == tags.len) return false;
+    if (projected.origin == .file)
+        return projected.blaze_file or editions.enabled(.macro_extensions, projected.edition);
+    const origin = projected.origin.at(first);
+    return origin.blaze_file or editions.enabled(.macro_extensions, origin.edition);
+}
 
 const Projection = struct {
     tokens_: tokens.Tokens,
@@ -750,8 +754,8 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
     // An expression or an item is written whole by one writer. After a type the macro may go on with a `|` of its own.
     projection.tokens_.extensions = switch (kind) {
-        .expr, .expr_2021, .stmt, .block, .item => whole.writerExtensions(at),
-        else => @import("../edition.zig").enabled(.macro_extensions, edition),
+        .expr, .expr_2021, .stmt, .block, .item => writerExtensions(&projection.tokens_, start),
+        else => editions.enabled(.macro_extensions, edition),
     };
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);

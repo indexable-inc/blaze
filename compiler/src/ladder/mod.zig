@@ -938,7 +938,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *ArrayList([]const
         try files.append(a, .{
             .crate = owner.id,
             .path = path,
-            .edition = owner.edition orelse if (mem.endsWith(u8, path, ".rs")) .rust2024 else .blaze2027,
+            .edition = owner.edition orelse if (paths.isBlazeFile(path)) .blaze2027 else .rust2024,
         });
     }
     mem.sort(File, files.items[start..], {}, struct {

@@ -23,6 +23,7 @@ const batch = @import("batch.zig");
 const expansion = @import("expansion.zig");
 const b = @import("bridge.zig");
 const proc = @import("../names/proc.zig");
+const paths = @import("../paths.zig");
 const tt = @import("../names/tt.zig");
 const ids = @import("../ids.zig");
 const Crate = @import("../names/crate.zig").Crate;
@@ -982,7 +983,7 @@ fn siteOf(maker: *const Crate, site: Tokens.Origin) Tokens.Origin {
     var out = site;
     out.joint = false;
     out.edition = maker.options.edition;
-    out.blaze_file = @import("../paths.zig").isBlazeFile(maker.options.file);
+    out.blaze_file = paths.isBlazeFile(maker.options.file);
     return out;
 }
 

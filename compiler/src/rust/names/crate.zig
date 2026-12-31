@@ -549,11 +549,13 @@ pub const Crate = struct {
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
     /// `added`: a macro added the token, or an argument that it came from.
+    pub const Whence = struct { at: ids.Span, added: bool };
+
     pub fn whence(
         c: *const Crate,
         buffer: ids.Buffer,
         token: u32,
-    ) error{ InvalidOffset, ExpansionTraceOrder }!struct { at: ids.Span, added: bool } {
+    ) error{ InvalidOffset, ExpansionTraceOrder }!Whence {
         var at: ids.Span = .{ .buffer = buffer, .token = token };
         var added = false;
         var before: usize = std.math.maxInt(usize);
@@ -1262,6 +1264,7 @@ pub const Crate = struct {
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
         tokens.buffer = c.nextBuffer();
+        tokens.tokens.blaze_file = c.writtenInBlaze(tokens.buffer, from);
         const top = c.scratch.mark();
         defer c.scratch.rewind(top);
         const a = c.scratch.allocator();
@@ -1319,16 +1322,26 @@ pub const Crate = struct {
         );
     }
 
-    /// The one that `source` adds next.
+    /// The id `source` will give the next buffer. Nothing may add a buffer before that call: spans written
+    /// against this id name the expansion that is about to be parsed.
     pub fn nextBuffer(c: *const Crate) ids.Buffer {
         return @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    }
+
+    /// Whether the file that owns `buffer` is a `.bl` file. An `include!` stores that file on the next id
+    /// before the tokens are parsed.
+    fn writtenInBlaze(c: *const Crate, buffer: ids.Buffer, from: @FieldType(defs.Source, "from")) bool {
+        return switch (from) {
+            .file => |file| paths.isBlazeFile(file),
+            .call => if (c.texts.getPtr(buffer)) |written| paths.isBlazeFile(written.file) else false,
+        };
     }
 
     /// The next buffer of this crate.
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
         tokens.buffer = c.nextBuffer();
-        if (from == .file) tokens.tokens.blaze_file = paths.isBlazeFile(from.file);
+        tokens.tokens.blaze_file = c.writtenInBlaze(tokens.buffer, from);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;

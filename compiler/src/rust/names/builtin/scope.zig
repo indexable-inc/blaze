@@ -563,6 +563,7 @@ test "rust.names the writer of an expression or an item decides whether it can u
     const front = crate;
     const fixture = struct {
         fn read(_: Allocator, file: []const u8) ![]const u8 {
+            // `main.rs` and `main.bl` share one text, so an include of either name finds it.
             return texts.get(std.fs.path.stem(file)) orelse error.FileNotFound;
         }
 
