@@ -9,6 +9,7 @@ const ArrayList = std.ArrayList;
 const mem = std.mem;
 const testing = std.testing;
 const heap = std.heap;
+const debug = std.debug;
 
 const workspace_key = "workspace";
 const package_key = "package";
@@ -437,7 +438,7 @@ test "rust.package a manifest allows what rustc's lints name" {
         },
         .{ .patterns_in_fns_without_body, own ++ "'forbid'\nfuture_incompatible = 'allow'", null, .forbidden },
     }) |case| {
-        errdefer std.debug.print("{t}: {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{t}: {s}\n", .{ case[0], case[1] });
         try testing.expectEqual(
             case[3],
             (try parse(a, try mem.concat(a, u8, &.{ package, case[1] }), "a", case[2])).lints.ruled.get(case[0]),
@@ -454,7 +455,7 @@ test "rust.package a manifest allows what rustc's lints name" {
         .{ "[lints.rust]\nfuture_incompatible = 'deny'", null, true },
         .{ "[lints.clippy]\nall = 'deny'", null, false },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer debug.print("{s}\n", .{case[0]});
         try testing.expectEqual(
             case[2],
             (try parse(a, try mem.concat(a, u8, &.{ package, case[0] }), "a", case[1])).unchecked_lints,
@@ -476,6 +477,24 @@ test "rust.package a manifest allows what rustc's lints name" {
     }
     // So it is for a lint that Blaze does not have.
     try testing.expectError(error.LintLevel, parse(a, package ++ "[lints.rust]\nunsafe_code = 'alow'", "a", null));
+}
+
+test "rust.package lint priorities must be TOML integers" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "[package]\nname='a'\n[lints.rust.overflowing_literals]\nlevel='allow'\npriority=";
+    for ([_]S{ "0", "+0", "-0", "+1_2_7", "-128", "0x7_F", "0o1_77", "0b111_1111" }) |value| {
+        errdefer debug.print("priority={s}\n", .{value});
+        _ = try parse(a, try mem.concat(a, u8, &.{ prefix, value }), "a", null);
+    }
+    for ([_]S{
+        "01",   "-01", "+00",  "0_1", "1__0", "_1", "1_", "0x_1", "0x1__0", "0X1", "+0b1",
+        "-0o1", "128", "-129",
+    }) |value| {
+        errdefer debug.print("priority={s}\n", .{value});
+        try testing.expectError(error.LintPriority, parse(a, try mem.concat(a, u8, &.{ prefix, value }), "a", null));
+    }
 }
 
 test "rust.package a dotted lint level must be a string" {
