@@ -745,8 +745,6 @@ pub const Queue = struct {
 
     pub fn typeId(self: *Queue, original: T) !u128 {
         const t = try fold.eraseFree(self.ts, original);
-        // The digest includes names and the order of impls, which nothing records.
-        if (self.q.reads) |r| r.touch(.faulty);
         const id = try types.digest.of(self.scratch, self.a, self.ts, self.q, &self.type_names, t);
         const entry = try self.type_ids.getOrPut(self.a, id);
         if (entry.found_existing and entry.value_ptr.* != t) return error.GapCrateIdentity;
@@ -810,7 +808,6 @@ pub const Queue = struct {
                 .field_id => 3,
             };
             if (args_.len != arity) return error.CallArity;
-            if (q.q.reads) |r| r.touch(.faulty);
             const t = try p.represented(active, args_[0]);
             switch (op) {
                 .variants, .fields, .variant_name, .field_id, .actual, .field_name, .offset => try info.member(
@@ -1658,13 +1655,21 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.{ .address = key });
         const asks = self.mute();
         defer self.asks = asks;
+        const r = self.q.reads;
+        const record_new = r != null and !self.ids.contains(key);
+        if (record_new) r.?.open();
+        defer if (record_new) r.?.touch(r.?.close());
         const chosen = try self.dispatch.resolve(self, key);
         // Of an object's method this program has only slots, so a pointer needs a function that asks the table.
         const target = if (self.dispatch.vtables.methods.contains(key)) try callable.indirect(self, key) else chosen;
         if (target != key) {
             if (target != chosen) try self.demand(target, depth);
             try self.addressed(target, depth);
-            if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
+            if (self.ids.get(target)) |instance| {
+                self.origins.demanded.met(r, target);
+                if (record_new and !self.origins.demanded.at.contains(key)) self.origins.demanded.made(r, key);
+                try self.ids.put(self.a, key, instance);
+            }
             return;
         }
         return self.pointed(key, depth);
