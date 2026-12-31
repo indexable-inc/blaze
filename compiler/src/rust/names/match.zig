@@ -511,11 +511,16 @@ fn isLiteral(t: Tag) bool {
         t == .kw_false;
 }
 
-fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
+fn canStart(kind: Fragment, tag: Tag, input: View, start: u32, edition: ids.Edition) bool {
+    var t = tag;
+    var at = start;
+    while (t == .open_none and kind == .ty) {
+        if (input.origin(at).wrap == .statement or at + 1 >= input.tokens.tags.len) return false;
+        at += 1;
+        t = input.tokens.tags[at];
+    }
     if (t == .eof) return kind == .vis;
     if (t == .open_none) return switch (kind) {
-        // A captured literal or `-x` is no type, so the next arm gets it.
-        .ty => at + 1 < input.tokens.tags.len and canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition),
         .tt, .expr, .expr_2021, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal, .vis => true,
         else => false,
     };

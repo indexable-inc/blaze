@@ -104,7 +104,7 @@ pub const Tokens = struct {
         syntax,
         /// Only a matcher needs it. Syntax outside of a macro's arguments never has it.
         forward,
-        /// It ends a statement, after which no `;` has to follow. A matcher sees through it as through `forward`.
+        /// It ends a statement, after which no `;` has to follow.
         statement,
         /// On the first token of a captured path or name: the macro that puts it is older than edition 2021, where
         /// a path to a trait is a type. rustc gives the type the edition of the `$x` and not of what it stands for.

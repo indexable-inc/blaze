@@ -97,10 +97,12 @@ pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
 
 fn joinPunctuation(first: ids.Span, next: ids.Span) ids.Span {
     if (first.part.len == 0 or first.buffer != next.buffer or first.token != next.token or
-        first.part.whole != next.part.whole or first.part.offset + first.part.len != next.part.offset)
+        first.part.whole != next.part.whole)
         return first;
+    const end = @max(first.part.offset + first.part.len, next.part.offset + next.part.len);
     var joined = first;
-    joined.part.len += next.part.len;
+    joined.part.offset = @min(first.part.offset, next.part.offset);
+    joined.part.len = end - joined.part.offset;
     if (joined.part.len == tt.spelling(@fromBackingInt(joined.part.whole)).len) joined.part = .{};
     return joined;
 }
