@@ -88,7 +88,10 @@ pub const Splice = struct {
             // Only the body sees these, so `vis` is no more than the block around it, which can be a new one.
             s.taken.set(i);
             c.rows.set(d.index, r);
-            try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+            // One that did not move is recorded already, and two closures of an async one share a place.
+            if (!std.meta.eql(old.place, r.place)) {
+                try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+            }
             return d;
         }
         return null;
@@ -649,19 +652,26 @@ fn renumbered(
     try out.appendSlice(a, edits);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     each: for (lines.items) |x| {
+        const harness = x.what == .harness_line or x.what == .harness_column;
         var i: u32 = 0;
         var j: u32 = 0;
         for (edits) |e| {
             if (e.of.open > x.token) break;
-            if (x.token <= e.of.close and e.new == null) continue :each;
+            if (x.token <= e.of.close and e.new == null) {
+                if (harness) return error.NotSpliced;
+                continue :each;
+            }
             i = e.of.close;
             j = if (e.new == null) e.to else e.to + 1;
         }
-        const at = text.noted(new.tokens.starts.?.at(j + x.token - i));
+        const mapped = j + x.token - i;
+        std.debug.assert(mapped < new.tokens.tags.len);
+        const at = text.noted(new.tokens.starts.?.at(mapped));
         if (x.is == switch (x.what) {
-            .line => at.line,
-            .column => at.column,
+            .line, .harness_line => at.line,
+            .column, .harness_column => at.column,
         }) continue;
+        if (harness) return error.NotSpliced;
         const of = for (list) |f| {
             if (f.open < x.token and x.token < f.close) break f;
         } else return error.NotSpliced;
@@ -790,9 +800,9 @@ fn parse(
         .tokens = &buffer.tokens,
         .tree = try buffer.tree.fork(keep),
         .pos = start,
-        .current = buffer.tokens.tags[start],
         .full = true,
     };
+    state.current = state.classify(start);
     const node = (switch (what) {
         .body => @import("../syntax/stmts.zig").block(&state, .plain, .none),
         .function => read(&state),

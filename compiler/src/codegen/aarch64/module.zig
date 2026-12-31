@@ -120,6 +120,7 @@ const CompileBatch = struct {
     module: *const Module,
     mode: CodegenMode,
     cpu: types.CpuFeatures,
+    build_local_opt: bool = false,
 
     store: ?*saved.Store,
     ipra: Clobbers = .{},
@@ -156,14 +157,23 @@ const CompileBatch = struct {
             return;
         }
         if (batch.store) |store| {
-            const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, null, result) catch |err| {
+            const flags: u8 = if (batch.build_local_opt) saved.KeyFlags.build_local_opt else 0;
+            const found = store.takeWithFlags(
+                arena,
+                idx,
+                f,
+                batch.ipra.callee_clobbers,
+                null,
+                flags,
+                result,
+            ) catch |err| {
                 result.frame = err;
                 return;
             };
             if (found) return;
         }
         const wanted = @import("../../ir/explain.zig").Trace.code(batch.module, idx);
-        result.frame = compileFunction(
+        result.frame = function.compileFunctionWithOpts(
             arena,
             core.allocator(),
             arena,
@@ -171,6 +181,7 @@ const CompileBatch = struct {
             batch.mode,
             batch.cpu,
             batch.ipra.callee_clobbers,
+            .{ .build_local_opt = batch.build_local_opt, .module = batch.module },
             &result.words,
             &result.calls,
             &result.addresses,
@@ -191,9 +202,10 @@ const CompileBatch = struct {
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 
-    /// What a callee loses is known now. Whether it is rare was known before.
+    /// What a callee loses is known now. Coldness and profile heat metadata were set upfront.
     fn learn(mask: *u32, result: *const FnCompiled) void {
-        mask.* = mask.* & frequency.rare | result.clobber_mask;
+        comptime std.debug.assert(FULL_CALLER_SAVED & frequency.meta_mask == 0);
+        mask.* = (mask.* & frequency.meta_mask) | result.clobber_mask;
     }
 
     fn callers(
@@ -274,6 +286,11 @@ const CompileBatch = struct {
     }
 };
 
+pub const BuildOptions = struct {
+    order_functions: bool = false,
+    build_local_opt: bool = false,
+};
+
 pub fn compileOptimizedModuleFused(
     allocator: Allocator,
     module: *Module,
@@ -283,7 +300,7 @@ pub fn compileOptimizedModuleFused(
     var dirty: []bool = undefined;
     _ = try opt.rounds(allocator, module, .{}, &dirty);
     defer allocator.free(dirty);
-    return emit(true, true, allocator, module, mode, cpu, dirty, null, false);
+    return emit(true, true, allocator, module, mode, cpu, dirty, null, .{});
 }
 
 /// Compiles an entire `Module` into a flat, position-independent AArch64 image
@@ -303,7 +320,7 @@ pub fn compileFullAbi(
     mode: CodegenMode,
     cpu: types.CpuFeatures,
 ) CodegenError!CompiledModule {
-    return emit(false, false, allocator, module, mode, cpu, null, null, false);
+    return emit(false, false, allocator, module, mode, cpu, null, null, .{});
 }
 
 pub fn compileStored(
@@ -313,7 +330,7 @@ pub fn compileStored(
     cpu: types.CpuFeatures,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
-    return emit(false, true, a, m, mode, cpu, null, store, false);
+    return emit(false, true, a, m, mode, cpu, null, store, .{});
 }
 
 pub fn compileStoredWithLayout(
@@ -324,7 +341,18 @@ pub fn compileStoredWithLayout(
     store: ?*saved.Store,
     order_functions: bool,
 ) CodegenError!CompiledModule {
-    return emit(false, true, a, m, mode, cpu, null, store, order_functions);
+    return emit(false, true, a, m, mode, cpu, null, store, .{ .order_functions = order_functions });
+}
+
+pub fn compileStoredWithOptions(
+    a: Allocator,
+    m: *const Module,
+    mode: CodegenMode,
+    cpu: types.CpuFeatures,
+    store: ?*saved.Store,
+    options: BuildOptions,
+) CodegenError!CompiledModule {
+    return emit(false, true, a, m, mode, cpu, null, store, options);
 }
 
 fn emit(
@@ -336,8 +364,10 @@ fn emit(
     cpu: types.CpuFeatures,
     pending: ?[]bool,
     store: ?*saved.Store,
-    order_functions: bool,
+    options: BuildOptions,
 ) (if (fused) anyerror else CodegenError)!CompiledModule {
+    const order_functions = options.order_functions;
+    const build_local_opt = options.build_local_opt and !mode.isSfi();
     try regalloc_check.signatures(module);
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
@@ -363,8 +393,19 @@ fn emit(
         const results = try scratch.alloc(FnCompiled, count);
         const masks = if (ipra and !mode.isSfi()) try scratch.alloc(u32, count) else null;
         if (masks) |table| {
+            var any_profile = false;
+            for (module.functions.items) |*f| {
+                if (f.profile_count != 0) {
+                    any_profile = true;
+                    break;
+                }
+            }
             for (table, module.functions.items) |*mask, *f| {
-                mask.* = FULL_CALLER_SAVED | if (f.attrs.cold or f.attrs.noreturn_) frequency.rare else 0;
+                mask.* = FULL_CALLER_SAVED | frequency.encodeMaskMeta(
+                    any_profile,
+                    f.profile_count,
+                    f.attrs.cold or f.attrs.noreturn_,
+                );
             }
         }
         const lease = if (count >= 16) work_pool.acquireSharedPool() catch |err| switch (err) {
@@ -385,6 +426,7 @@ fn emit(
             .module = module,
             .mode = mode,
             .cpu = cpu,
+            .build_local_opt = build_local_opt,
             .arenas = workers,
             .results = results,
             .ipra = .{ .callee_clobbers = masks },
@@ -515,17 +557,55 @@ fn emit(
         };
         if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
         for (failures) |failure| if (failure) |err| return @errorCast(err);
-        if (module.personality != null and !mode.isSfi()) {
+        var has_asm_cfi = false;
+        for (module.functions.items) |f| {
+            if (f.machine) |machine| {
+                if (machine.cfi.len != 0) {
+                    has_asm_cfi = true;
+                    break;
+                }
+            }
+        }
+        if ((module.personality != null or has_asm_cfi) and !mode.isSfi()) {
             var list: std.ArrayList(unwind_tables.Function) = try .initCapacity(scratch, count);
             for (layout_order) |id| {
                 const r = &results[id];
                 const start = out.fn_byte_offsets.items[id];
-                if (r.words.items.len != 0) list.appendAssumeCapacity(.{
+                const len: u32 = @intCast(r.words.items.len * 4);
+                if (len == 0) continue;
+                const slot_end = slot_ends[id] * 4;
+                if (module.functions.items[id].machine) |machine| {
+                    if (machine.cfi.len != 0) {
+                        unwind_tables.appendRaw(scratch, &list, start, len, machine.cfi) catch |err|
+                            return switch (err) {
+                                error.InvalidLanding => error.WrongAllocation,
+                                else => |e| e,
+                            };
+                        if (start + len < slot_end) {
+                            try list.append(scratch, .{ .start = start + len, .end = slot_end, .frame = null });
+                        }
+                        continue;
+                    }
+                }
+                try list.append(scratch, .{
                     .start = start,
-                    .end = start + @as(u32, @intCast(r.words.items.len * 4)),
+                    .end = start + len,
                     .frame = if (r.unwind.frame) |*frame| frame else null,
                     .landings = try scratch.dupe(types.Landing, r.unwind.landings.items),
                 });
+                if (r.unwind.frame != null and start + len < slot_end) {
+                    try list.append(scratch, .{ .start = start + len, .end = slot_end, .frame = null });
+                }
+            }
+            if (padded > total and list.items.len != 0) {
+                const last = list.items[list.items.len - 1];
+                if (last.frame != null or last.raw != null) {
+                    try list.append(scratch, .{
+                        .start = @intCast(total * 4),
+                        .end = @intCast(padded * 4),
+                        .frame = null,
+                    });
+                }
             }
             functions = list.items;
         }
@@ -564,28 +644,30 @@ fn emit(
         }
     }
 
-    if (module.personality) |id| {
-        if (functions.len != 0) {
+    if (functions.len != 0) {
+        const personality_off: ?u32 = if (module.personality) |id| blk: {
             if (id >= out.fn_byte_offsets.items.len) return error.InvalidFunctionReference;
-            var bytes: ArrayListUnmanaged(u8) = .empty;
-            var unwind = unwind_tables.write(
-                scratch,
-                &bytes,
-                @intCast(out.words.items.len * 4),
-                .arm,
-                out.fn_byte_offsets.items[id],
-                functions,
-            ) catch |err| return switch (err) {
-                error.InvalidLanding => error.WrongAllocation,
-                else => |e| e,
-            };
-            // Error cleanup may only free entries owned by the output allocator.
-            unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, unwind.entries);
-            out.unwind = unwind;
-            const at = out.words.items.len;
-            try out.words.resize(allocator, at + bytes.items.len / 4);
-            @memcpy(mem.sliceAsBytes(out.words.items[at..]), bytes.items);
-        }
+            break :blk out.fn_byte_offsets.items[id];
+        } else null;
+        var bytes: ArrayListUnmanaged(u8) = .empty;
+        var unwind = unwind_tables.write(
+            scratch,
+            &bytes,
+            @intCast(out.words.items.len * 4),
+            .arm,
+            personality_off,
+            functions,
+        ) catch |err| return switch (err) {
+            error.InvalidLanding => error.WrongAllocation,
+            else => |e| e,
+        };
+        // Error cleanup may only free entries owned by the output allocator.
+        unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, unwind.entries);
+        out.unwind = unwind;
+        const at = out.words.items.len;
+        std.debug.assert(bytes.items.len % 4 == 0);
+        try out.words.resize(allocator, at + bytes.items.len / 4);
+        @memcpy(mem.sliceAsBytes(out.words.items[at..]), bytes.items);
     }
     return out;
 }
@@ -646,7 +728,7 @@ test "rust.mono native callers survive a changed constant but not a changed CPU"
         .{},
         other,
         other,
-    }, [_]usize{ 0, 2, 1, 1, 0, 2 }) |value, cpu, hits| {
+    }, [_]usize{ 0, 2, 1, 2, 0, 2 }) |value, cpu, hits| {
         var m: Module = .{};
         var leaf = try ssa.SsaBuilder.init(a, "dep", &.{}, .u64);
         defer leaf.deinit();
@@ -688,7 +770,8 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         .{ .sum = true, .hits = 17 },
         .{ .tier = .speed, .hits = 0 },
         .{ .tier = .speed, .hits = 17 },
-        .{ .hits = 0 },
+        // Prior `.build` rows survive compaction from the `.sum = true` variant and stay isolated from `.speed`.
+        .{ .hits = 17 },
     }) |case| {
         var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -730,5 +813,71 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
         try t.expectEqualDeep(expected.unwind, actual.unwind);
         for (actual.unwind.entries, 0..) |entry, i| try t.expectEqual(i != 16, entry.at != null);
+    }
+}
+
+test "aarch64 IPRA preserves PGO metadata across learn and rekeys native-1 on callee heat shifts" {
+    const t = std.testing;
+    // Direct check that learn() preserves rare + profiled + heat bits and stays disjoint from ABI clobbers.
+    var mask: u32 = FULL_CALLER_SAVED | frequency.encodeMaskMeta(true, 4096, false);
+    const leaf_result: FnCompiled = .{ .clobber_mask = 0x3 };
+    CompileBatch.learn(&mask, &leaf_result);
+    try t.expectEqual(@as(u32, 0x3), mask & ~frequency.meta_mask);
+    try t.expectEqual(@as(?u6, frequency.encodeHeat(4096)), frequency.maskHeat(mask));
+    try t.expect(!frequency.marked(mask));
+
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    const Step = struct { hot: u64, zero: u64, want_hits: usize };
+    for ([_]Step{
+        .{ .hot = 4096, .zero = 0, .want_hits = 0 },
+        .{ .hot = 4096, .zero = 0, .want_hits = 3 },
+        .{ .hot = 0, .zero = 4096, .want_hits = 0 },
+        .{ .hot = 0, .zero = 4096, .want_hits = 3 },
+        // Same log2 bucket (4096 -> 4200): caller and unchanged callee 0 both hit.
+        .{ .hot = 0, .zero = 4200, .want_hits = 2 },
+    }) |step| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: Module = .{};
+        for ([_]u64{ step.hot, step.zero }, 0..) |cnt, k| {
+            var lb = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+            defer lb.deinit();
+            lb.switchToBlock(try lb.createBlock());
+            try lb.ret(try lb.add(try lb.param(0), try lb.constU64(k + 11)));
+            var lf = try lb.finish();
+            lf.profile_count = cnt;
+            _ = try m.addFunction(a, lf);
+        }
+        var cb = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        defer cb.deinit();
+        const entry = try cb.createBlock();
+        const arm0 = try cb.createBlock();
+        const arm1 = try cb.createBlock();
+        const join = try cb.createBlock();
+        cb.switchToBlock(entry);
+        const x = try cb.param(0);
+        try cb.branch(x, arm0, arm1);
+        cb.switchToBlock(arm0);
+        try cb.writeVar(0, arm0, try cb.call(0, .u64, &.{x}));
+        try cb.jump(join);
+        cb.switchToBlock(arm1);
+        try cb.writeVar(0, arm1, try cb.call(1, .u64, &.{x}));
+        try cb.jump(join);
+        cb.switchToBlock(join);
+        try cb.ret(try cb.readVar(0, join));
+        var cf = try cb.finish();
+        cf.profile_count = 5000;
+        _ = try m.addFunction(a, cf);
+
+        var cache = try saved.Store.open(a, t.io, root, .{ .name = "arm-pgo-rekey" }, .aarch64_macos, .{}, &m);
+        const got = try compileStored(a, &m, .native, .{}, &cache);
+        const fresh = try compileModule(a, &m, .native, .{});
+        try t.expectEqual(step.want_hits, cache.pack.hits);
+        try t.expectEqualSlices(u32, fresh.words.items, got.words.items);
     }
 }

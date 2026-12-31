@@ -7,6 +7,7 @@ pub const Cache = @import("query.zig").Cache;
 pub const Frame = @import("query.zig").Frame;
 const math = std.math;
 const mem = std.mem;
+const assert = std.debug.assert;
 pub const Metadata = enum { none, length, vtable, foreign };
 pub const Class = enum { scalar, pair, aggregate, vector };
 
@@ -133,7 +134,7 @@ pub fn primitive(p: ty.Prim, word: u8) Layout {
 }
 
 pub fn pointer(nonnull: bool, metadata: Metadata, word: u8) Layout {
-    std.debug.assert(word == 4 or word == 8);
+    assert(word == 4 or word == 8);
     const wide = metadata == .length or metadata == .vtable;
     var out: Layout = if (wide)
         .{ .size = 2 * word, .alignment = word, .class = .pair, .offsets = if (word == 8) &.{ 0, 8 } else &.{ 0, 4 } }
@@ -367,6 +368,178 @@ pub fn unionLayout(fields: []const Layout, r: Repr) !Layout {
     return out;
 }
 
+/// Cap on saved coroutine locals tracked in the conflict matrix; locals past this degrade to non-overlapping.
+pub const max_overlap_locals: u32 = 512;
+
+pub const ConflictPos = struct { byte: usize, mask: u8 };
+
+pub fn conflictBytes(tracked: usize) usize {
+    assert(tracked <= max_overlap_locals);
+    if (tracked < 2) return 0;
+    const pairs = tracked * (tracked - 1) / 2;
+    return (pairs + 7) / 8;
+}
+
+pub fn conflictBit(i: usize, j: usize) ConflictPos {
+    assert(i != j);
+    assert(@max(i, j) < max_overlap_locals);
+    const lo = @min(i, j);
+    const hi = @max(i, j);
+    const bit = hi * (hi - 1) / 2 + lo;
+    return .{ .byte = bit >> 3, .mask = @as(u8, 1) << @intCast(bit & 7) };
+}
+
+pub fn conflicts(matrix: []const u8, i: usize, j: usize) bool {
+    if (i == j) return false;
+    if (matrix.len == 0) return true;
+    if (@max(i, j) >= max_overlap_locals) return true;
+    const pos = conflictBit(i, j);
+    assert(pos.byte < matrix.len);
+    return (matrix[pos.byte] & pos.mask) != 0;
+}
+
+const SavedOrder = struct {
+    fields: []const Layout,
+
+    fn before(ctx: SavedOrder, x: usize, y: usize) bool {
+        const a_field = ctx.fields[2 + x];
+        const b_field = ctx.fields[2 + y];
+        if (a_field.alignment != b_field.alignment) return a_field.alignment > b_field.alignment;
+        if (a_field.size != b_field.size) return a_field.size > b_field.size;
+        return x < y;
+    }
+};
+
+const PlacedSaved = struct { saved: usize, start: u64, end: u64 };
+const Interval = struct { start: u64, end: u64 };
+
+fn placeCoroutineHead(fields: []const Layout, offsets: []u64) !struct { base: u64, alignment: u32 } {
+    const state = fields[0];
+    const captures = fields[1];
+    assert(state.size != 0);
+    assert(state.metadata == .none);
+    assert(captures.metadata == .none);
+    const alignment = @max(state.alignment, captures.alignment);
+    if (captures.size == 0) {
+        offsets[0] = 0;
+        offsets[1] = 0;
+        return .{ .base = state.size, .alignment = alignment };
+    }
+    if (captures.alignment > state.alignment) {
+        offsets[1] = 0;
+        offsets[0] = try round(captures.size, state.alignment);
+        return .{ .base = try bounded(@as(u128, offsets[0]) + state.size), .alignment = alignment };
+    }
+    offsets[0] = 0;
+    offsets[1] = try round(state.size, captures.alignment);
+    return .{ .base = try bounded(@as(u128, offsets[1]) + captures.size), .alignment = alignment };
+}
+
+fn packTrackedSaved(
+    a: A,
+    fields: []const Layout,
+    matrix: []const u8,
+    tracked_items: []const usize,
+    saved_base: u64,
+    offsets: []u64,
+) !u64 {
+    const placed = try a.alloc(PlacedSaved, tracked_items.len);
+    defer a.free(placed);
+    const blocked = try a.alloc(Interval, tracked_items.len);
+    defer a.free(blocked);
+    var placed_len: usize = 0;
+    var max_end = saved_base;
+    for (tracked_items) |s| {
+        const f = fields[2 + s];
+        var blocked_len: usize = 0;
+        for (placed[0..placed_len]) |p| {
+            if (conflicts(matrix, s, p.saved)) {
+                blocked[blocked_len] = .{ .start = p.start, .end = p.end };
+                blocked_len += 1;
+            }
+        }
+        mem.sortUnstable(Interval, blocked[0..blocked_len], {}, struct {
+            fn less(_: void, x: Interval, y: Interval) bool {
+                return x.start < y.start;
+            }
+        }.less);
+        var cand = try round(saved_base, f.alignment);
+        for (blocked[0..blocked_len]) |b| {
+            if (b.start >= @as(u128, cand) + f.size) break;
+            if (b.end > cand) cand = try round(b.end, f.alignment);
+        }
+        const end = try bounded(@as(u128, cand) + f.size);
+        assert(cand >= saved_base);
+        assert(cand % f.alignment == 0);
+        for (blocked[0..blocked_len]) |b| assert(b.end <= cand or b.start >= end);
+        offsets[2 + s] = cand;
+        placed[placed_len] = .{ .saved = s, .start = cand, .end = end };
+        placed_len += 1;
+        max_end = @max(max_end, end);
+    }
+    return max_end;
+}
+
+/// Coroutine frame layout: field 0 (state) and field 1 (captures) stay non-overlapping, while
+/// non-conflicting saved locals (`fields[2..]`) share byte intervals greedily.
+pub fn coroutine(a: A, fields: []const Layout, matrix: []const u8) !Layout {
+    if (fields.len < 2) return error.InvalidCoroutineFrame;
+    const saved = fields.len - 2;
+    if (matrix.len == 0 or saved < 2) return record(a, fields, .{});
+    const tracked = @min(saved, @as(usize, max_overlap_locals));
+    if (matrix.len != conflictBytes(tracked)) return error.InvalidCoroutineFrame;
+
+    var tracked_count: usize = 0;
+    var excess_count: usize = 0;
+    for (fields[2..], 0..) |f, s| {
+        if (f.metadata != .none) return error.UnsizedCapture;
+        if (f.size == 0) continue;
+        if (s < max_overlap_locals) tracked_count += 1 else excess_count += 1;
+    }
+    if (tracked_count < 2) return record(a, fields, .{});
+
+    const offsets = try a.alloc(u64, fields.len);
+    errdefer a.free(offsets);
+    const head = try placeCoroutineHead(fields, offsets);
+    var max_align = head.alignment;
+    const tracked_items = try a.alloc(usize, tracked_count);
+    defer a.free(tracked_items);
+    const excess_items = try a.alloc(usize, excess_count);
+    defer a.free(excess_items);
+    var ti: usize = 0;
+    var ei: usize = 0;
+    for (fields[2..], 0..) |f, s| {
+        max_align = @max(max_align, f.alignment);
+        if (f.size == 0) {
+            offsets[2 + s] = 0;
+        } else if (s < max_overlap_locals) {
+            tracked_items[ti] = s;
+            ti += 1;
+        } else {
+            excess_items[ei] = s;
+            ei += 1;
+        }
+    }
+    mem.sortUnstable(usize, tracked_items, SavedOrder{ .fields = fields }, SavedOrder.before);
+    var max_end = try packTrackedSaved(a, fields, matrix, tracked_items, head.base, offsets);
+    if (excess_items.len != 0) {
+        mem.sortUnstable(usize, excess_items, SavedOrder{ .fields = fields }, SavedOrder.before);
+        for (excess_items) |s| {
+            const f = fields[2 + s];
+            const cand = try round(max_end, f.alignment);
+            const end = try bounded(@as(u128, cand) + f.size);
+            offsets[2 + s] = cand;
+            max_end = end;
+        }
+    }
+    return .{
+        .size = try round(max_end, max_align),
+        .alignment = max_align,
+        .class = .aggregate,
+        .offsets = offsets,
+    };
+}
+
 /// The first byte of a struct or union that some field leaves unset, given
 /// that no field has such a byte inside itself.
 pub fn gap(a: A, whole: Layout, fields: []const Layout, is_union: bool) !?u64 {
@@ -492,6 +665,118 @@ test "rust.layout oracle A through S and overflow" {
         try t.expectEqual(example.alignment, result.alignment);
     }
     try t.expectError(error.LayoutTooLarge, array(wide, 1 << 60));
+}
+
+test "rust.layout coroutine frame overlaps non-conflicting saved locals and respects conflicts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const byte = primitive(.u8, 8);
+    const wide = primitive(.u64, 8);
+    const page = try array(byte, 4096);
+
+    // Four non-conflicting 4 KiB saved locals share one 4 KiB slot behind the 1-byte state.
+    const disjoint_matrix = try a.alloc(u8, conflictBytes(4));
+    @memset(disjoint_matrix, 0);
+    const seq = try coroutine(a, &.{ byte, .{}, page, page, page, page }, disjoint_matrix);
+    try t.expectEqual(@as(u64, 4097), seq.size);
+    try t.expectEqual(@as(u32, 1), seq.alignment);
+    try t.expectEqualSlices(u64, &.{ 0, 0, 1, 1, 1, 1 }, seq.offsets);
+
+    // Pair (0, 1) conflicts while (2) conflicts with neither: 0 and 1 are disjoint, 2 overlaps 0.
+    const partial = try a.alloc(u8, conflictBytes(3));
+    @memset(partial, 0);
+    const pos01 = conflictBit(0, 1);
+    partial[pos01.byte] |= pos01.mask;
+    const mixed = try coroutine(a, &.{ byte, wide, page, page, page }, partial);
+    try t.expectEqual(@as(u32, 8), mixed.alignment);
+    try t.expectEqual(@as(u64, 0), mixed.offsets[1]);
+    try t.expectEqual(@as(u64, 8), mixed.offsets[0]);
+    try t.expectEqual(@as(u64, 9), mixed.offsets[2]);
+    try t.expectEqual(@as(u64, 9 + 4096), mixed.offsets[3]);
+    try t.expectEqual(@as(u64, 9), mixed.offsets[4]);
+    try t.expectEqual(try round(9 + 8192, 8), mixed.size);
+
+    // High-alignment ZST saved local raises frame alignment and stays at aligned offset 0.
+    const zst_align = Layout{ .size = 0, .alignment = 64 };
+    const with_zst_matrix = try a.alloc(u8, conflictBytes(3));
+    @memset(with_zst_matrix, 0);
+    const with_zst = try coroutine(a, &.{ byte, .{}, wide, wide, zst_align }, with_zst_matrix);
+    try t.expectEqual(@as(u32, 64), with_zst.alignment);
+    try t.expectEqual(@as(u64, 64), with_zst.size);
+    try t.expectEqual(@as(u64, 8), with_zst.offsets[2]);
+    try t.expectEqual(@as(u64, 8), with_zst.offsets[3]);
+    try t.expectEqual(@as(u64, 0), with_zst.offsets[4]);
+
+    // Excess saved locals beyond `max_overlap_locals` degrade gracefully to non-overlapping.
+    const total_saved = max_overlap_locals + 4;
+    const many_fields = try a.alloc(Layout, total_saved + 2);
+    many_fields[0] = byte;
+    many_fields[1] = .{};
+    for (many_fields[2..]) |*f| f.* = wide;
+    const cap_matrix = try a.alloc(u8, conflictBytes(max_overlap_locals));
+    @memset(cap_matrix, 0);
+    const capped = try coroutine(a, many_fields, cap_matrix);
+    // All 512 tracked locals share offset 8; the 4 excess locals sit sequentially at 16, 24, 32, 40.
+    try t.expectEqual(@as(u64, 48), capped.size);
+    for (0..max_overlap_locals) |k| try t.expectEqual(@as(u64, 8), capped.offsets[2 + k]);
+    for (0..4) |k| try t.expectEqual(@as(u64, 16 + k * 8), capped.offsets[2 + max_overlap_locals + k]);
+
+    // Empty matrix falls back to flat non-overlapping record layout.
+    const flat = try coroutine(a, &.{ byte, .{}, page, page }, &.{});
+    try t.expectEqual(@as(u64, 8193), flat.size);
+
+    // Random conflict graphs preserve alignment, head disjointness, and conflict non-overlap.
+    var prng = std.Random.DefaultPrng.init(0x5eed_c0de);
+    const rng = prng.random();
+    const kinds = [_]Layout{
+        byte,
+        primitive(.u16, 8),
+        primitive(.u32, 8),
+        wide,
+        try array(byte, 13),
+        try array(wide, 3),
+        .{},
+    };
+    for (0..32) |_| {
+        const saved = 8;
+        var fs: [saved + 2]Layout = undefined;
+        fs[0] = byte;
+        fs[1] = kinds[rng.uintLessThan(usize, kinds.len)];
+        for (0..saved) |k| fs[2 + k] = kinds[rng.uintLessThan(usize, kinds.len)];
+        var mat: [conflictBytes(saved)]u8 = @splat(0);
+        for (0..saved) |i| {
+            for (i + 1..saved) |j| {
+                if (rng.boolean()) {
+                    const bit = conflictBit(i, j);
+                    mat[bit.byte] |= bit.mask;
+                }
+            }
+        }
+        const out = try coroutine(a, &fs, &mat);
+        try t.expect(out.size % out.alignment == 0);
+        for (fs, out.offsets) |f, off| {
+            try t.expect(off % f.alignment == 0);
+            try t.expect(off + f.size <= out.size);
+        }
+        for (0..saved) |i| {
+            const fi = fs[2 + i];
+            if (fi.size == 0) continue;
+            const oi = out.offsets[2 + i];
+            // Disjoint from state and captures.
+            try t.expect(out.offsets[0] + fs[0].size <= oi or oi + fi.size <= out.offsets[0]);
+            if (fs[1].size != 0) {
+                try t.expect(out.offsets[1] + fs[1].size <= oi or oi + fi.size <= out.offsets[1]);
+            }
+            for (i + 1..saved) |j| {
+                const fj = fs[2 + j];
+                if (fj.size == 0 or !conflicts(&mat, i, j)) continue;
+                const oj = out.offsets[2 + j];
+                try t.expect(oi + fi.size <= oj or oj + fj.size <= oi);
+            }
+        }
+    }
 }
 
 test {

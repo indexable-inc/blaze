@@ -23,6 +23,7 @@ const glue = @import("glue.zig");
 const ends = @import("../code/dispatch.zig");
 const layouts = @import("../layout/mod.zig");
 const bodies = @import("../body/stored.zig");
+const written = @import("../body/written.zig");
 pub const Forms = @import("forms.zig").Forms;
 const names = @import("../names/crate.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -57,6 +58,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
+const virtual = @import("../code/virtual.zig");
 /// How many constants, or types with constants in them, may wait for each other: rustc has no limit of its own here.
 /// One takes the stack of eight steps of another stage at most.
 const constants_deep = @import("../nesting.zig").limit / 8;
@@ -192,8 +194,12 @@ pub const Product = struct {
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     cfg_flags: []const S = &.{},
+    /// The limit of its package, for a file compiled on its own.
+    limit: @import("../effect.zig").PackageLimit = .{},
     /// What build scripts made for the program to link.
     archives: []const Archive = &.{},
+    /// Dynamic libraries resolved by the linker step for this build.
+    linked_dylibs: []const S = &.{},
     /// Set for code that a running program loads, in place of `entry`.
     loads: ?loaded.Module = null,
     entry: ssa.FnId = 0,
@@ -466,11 +472,11 @@ pub const Queue = struct {
         },
         // `known` decodes what is in `called`.
         .nothing = &.{
-            "a",       "ahead",   "arena",      "asks",    "bounds", "c",      "compare",
-            "digests", "edges",   "evaluating", "forms",   "known",  "nested", "open",
-            "opened",  "origins", "out",        "outside", "pages",  "panic",  "preparing",
-            "program", "q",       "root",       "scratch", "shared", "ts",     "tupled",
-            "works",
+            "a",                    "ahead",         "arena",   "asks",      "bounds",     "c",     "called_upcasts",
+            "compare",              "const_upcasts", "digests", "edges",     "evaluating", "forms", "known",
+            "native_loader_import", "nested",        "open",    "opened",    "origins",    "out",   "outside",
+            "overflow",             "pages",         "panic",   "preparing", "program",    "q",     "root",
+            "scratch",              "shared",        "ts",      "tupled",    "ub_checks",  "works",
         },
     };
     comptime {
@@ -528,6 +534,10 @@ pub const Queue = struct {
     validity: code.validity.Known = .{},
 
     panic: @import("../package/cfg.zig").Panic = .abort,
+    /// Whether the program enables inherited overflow checks (`#[rustc_inherit_overflow_checks]`).
+    overflow: bool = false,
+    /// Whether the program enables preserved UB checks (`#![rustc_preserve_ub_checks]`).
+    ub_checks: bool = false,
     /// What becomes of the unwind edges of the body being prepared. `end`: no panic may leave it, and
     /// its cleanups do not run then, as in rustc.
     edges: enum { none, kept, end } = .none,
@@ -549,6 +559,12 @@ pub const Queue = struct {
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
     arena: ?*heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
+    /// Upcasts performed while evaluating each constant/promoted item, replayed to callers' `asks`.
+    const_upcasts: IdMap(Item, []const virtual.Key) = .empty,
+    /// Upcasts recorded while lowering each cached evaluator `const fn` body (keyed by body pointer).
+    called_upcasts: std.AutoHashMapUnmanaged(usize, []const virtual.Key) = .empty,
+    /// True when a linked native archive references a dynamic loader symbol (`dlopen`/`LoadLibrary*`).
+    native_loader_import: bool = false,
     origins: Origins = .{},
 
     /// The instances that other programs have too.
@@ -845,10 +861,19 @@ pub const Queue = struct {
         }
 
         /// A body is made once and runs for many constants, so what it calls is a part of it.
-        fn enters(context: *anyopaque, from: *const Body, to: *const Body) void {
+        fn enters(context: *anyopaque, from: *const Body, to: *const Body) anyerror!void {
             const p: *Program = @ptrCast(@alignCast(context));
-            const r = p.queue.q.reads orelse return;
-            const called = &p.queue.origins.called;
+            const self = p.queue;
+            if (self.called_upcasts.get(@intFromPtr(to))) |ups| {
+                for (ups) |edge| {
+                    if (self.asks) |a| {
+                        try a.add(.{ .recast = .{ .source = edge.source, .interface = edge.interface } });
+                    }
+                    if (self.dispatch.const_upcast_depth != 0) try self.dispatch.const_upcast_log.append(self.a, edge);
+                }
+            }
+            const r = self.q.reads orelse return;
+            const called = &self.origins.called;
             const ref = called.of(@intFromPtr(to));
             r.touch(ref);
             // The outermost body runs once and has no origin.
@@ -861,6 +886,12 @@ pub const Queue = struct {
             const r = self.q.reads;
             if (r) |x| x.open();
             defer if (r) |x| x.touch(x.close());
+            const up_start = self.dispatch.const_upcast_log.items.len;
+            self.dispatch.const_upcast_depth += 1;
+            defer {
+                self.dispatch.const_upcast_depth -= 1;
+                if (self.dispatch.const_upcast_depth == 0) self.dispatch.const_upcast_log.clearRetainingCapacity();
+            }
             const target = try self.dispatch.resolve(self, key);
             const f = self.ts.get(target).fn_def;
             if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
@@ -891,6 +922,7 @@ pub const Queue = struct {
             if (self.called.get(key)) |known| return known;
             const body = try runnable(self.a, &made);
             try self.called.put(self.a, key, body);
+            try self.saveCalledUpcasts(@intFromPtr(body), up_start);
             self.origins.called.made(r, @intFromPtr(body));
             return body;
         }
@@ -986,13 +1018,58 @@ pub const Queue = struct {
         );
     }
 
+    fn replayConstUpcasts(self: *Queue, asks: ?*record.Asks, key: Item) !void {
+        const ups = self.const_upcasts.get(key) orelse return;
+        for (ups) |edge| {
+            if (asks) |a| try a.add(.{ .recast = .{ .source = edge.source, .interface = edge.interface } });
+            if (self.dispatch.const_upcast_depth != 0) try self.dispatch.const_upcast_log.append(self.a, edge);
+        }
+    }
+
+    fn saveCalledUpcasts(self: *Queue, body_ptr: usize, start: usize) !void {
+        const raw = self.dispatch.const_upcast_log.items[start..];
+        if (raw.len == 0) return;
+        var deduped: ArrayList(virtual.Key) = .empty;
+        for (raw) |edge| {
+            for (deduped.items) |seen| {
+                if (seen.source == edge.source and seen.interface == edge.interface) break;
+            } else try deduped.append(self.a, edge);
+        }
+        try self.called_upcasts.put(self.a, body_ptr, try deduped.toOwnedSlice(self.a));
+    }
+
+    fn saveConstUpcasts(self: *Queue, asks: ?*record.Asks, key: Item, start: usize) !void {
+        const raw = self.dispatch.const_upcast_log.items[start..];
+        if (raw.len == 0) return;
+        var deduped: ArrayList(virtual.Key) = .empty;
+        for (raw) |edge| {
+            for (deduped.items) |seen| {
+                if (seen.source == edge.source and seen.interface == edge.interface) break;
+            } else try deduped.append(self.a, edge);
+        }
+        const owned = try deduped.toOwnedSlice(self.a);
+        try self.const_upcasts.put(self.a, key, owned);
+        if (asks) |a| {
+            for (owned) |edge| try a.add(.{ .recast = .{ .source = edge.source, .interface = edge.interface } });
+        }
+    }
+
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
         const r = self.q.reads;
-        if (self.pool.items.contains(key)) return self.origins.images.met(r, key);
+        if (self.pool.items.contains(key)) {
+            try self.replayConstUpcasts(self.asks, key);
+            return self.origins.images.met(r, key);
+        }
         if (r) |x| x.open();
         defer self.origins.images.close(r, key);
         const asks = self.mute();
         defer self.asks = asks;
+        const up_start = self.dispatch.const_upcast_log.items.len;
+        self.dispatch.const_upcast_depth += 1;
+        defer {
+            self.dispatch.const_upcast_depth -= 1;
+            if (self.dispatch.const_upcast_depth == 0) self.dispatch.const_upcast_log.clearRetainingCapacity();
+        }
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
@@ -1026,13 +1103,16 @@ pub const Queue = struct {
             if (item.def != key.def) {
                 try self.evaluate(item);
                 const value = self.pool.items.get(item).?;
-                return self.pool.item(key, value.t, value.image);
+                try self.pool.item(key, value.t, value.image);
+                try self.saveConstUpcasts(asks, key, up_start);
+                return;
             }
         }
         const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
         const image = try self.run(generic, key.args, self.evaluating.count());
         const t = try self.represent(generic.head.locals[0].ty, key.args);
         try self.pool.item(key, t, try self.valid(image, t, .constant));
+        try self.saveConstUpcasts(asks, key, up_start);
     }
 
     /// `image`, when it is a value of `t`.
@@ -1061,16 +1141,26 @@ pub const Queue = struct {
     /// A temporary that outlives its body is a constant of that body.
     pub fn promote(self: *Queue, body: *const Stored, key: Item, depth: u32) anyerror!void {
         const r = self.q.reads;
-        if (self.pool.items.contains(key)) return self.origins.images.met(r, key);
+        if (self.pool.items.contains(key)) {
+            try self.replayConstUpcasts(self.asks, key);
+            return self.origins.images.met(r, key);
+        }
         if (r) |x| x.open();
         defer self.origins.images.close(r, key);
         const index = key.promoted.?;
         if (index >= body.promoted.len or key.def != body.head.owner) return error.InvalidPromotion;
         const asks = self.mute();
         defer self.asks = asks;
+        const up_start = self.dispatch.const_upcast_log.items.len;
+        self.dispatch.const_upcast_depth += 1;
+        defer {
+            self.dispatch.const_upcast_depth -= 1;
+            if (self.dispatch.const_upcast_depth == 0) self.dispatch.const_upcast_log.clearRetainingCapacity();
+        }
         const inner = body.promoted[index];
         const image = try self.run(inner, key.args, depth);
         try self.pool.item(key, try self.represent(inner.head.locals[0].ty, key.args), image);
+        try self.saveConstUpcasts(asks, key, up_start);
     }
 
     /// Each level takes room on the stack.
@@ -1449,7 +1539,10 @@ pub const Queue = struct {
         self.origins.demanded.made(r, key);
         const target = try self.dispatch.resolve(self, key);
         // `resolve` registers an interface's methods when it first meets one of them.
-        if (self.dispatch.vtables.methods.contains(key)) return;
+        if (self.dispatch.vtables.methods.contains(key)) {
+            _ = try self.dispatch.vtables.registerSite(self.a, key);
+            return;
+        }
         if (target != key) {
             try self.demand(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
@@ -1639,6 +1732,30 @@ pub const Queue = struct {
         }
     }
 
+    /// Whether arithmetic in `d` is checked in this queue: always in constant evaluation, or when `d` inherits
+    /// overflow checks and the program enables them.
+    fn checkedGraph(self: *const Queue, d: Def) bool {
+        return self.program != null or (self.overflow and written.inherits(self.q, d));
+    }
+
+    /// Answer for `core::intrinsics::{overflow_checks,ub_checks}` inside `owner`. Constants always enable checks so
+    /// every crate sees one compile-time value; runtime honors crate options and inherited/preserved attributes.
+    pub fn runtimeCheck(self: *const Queue, owner: Def, kind: @FieldType(cfg.Rvalue, "runtime_check")) bool {
+        if (self.program != null) return true;
+        return switch (kind) {
+            .overflow => if (owner.isMade())
+                self.overflow
+            else
+                written.overflows(self.q, owner) or (self.overflow and written.inherits(self.q, owner)),
+            .ub => if (owner.isMade())
+                self.ub_checks
+            else
+                self.q.db.crates.inReuseKey()[owner.crate].options.ub_checks or
+                    (self.ub_checks and written.preservesUb(self.q, owner)),
+            .contracts => false,
+        };
+    }
+
     /// The graph that runs for `key`, and those of the closures in it. One graph serves all arguments,
     /// and `instance.zig` answers what it asks about them. Two things need the arguments earlier: the
     /// members that an `inline for` visits, and whether a type owes something that only the body can pay.
@@ -1651,10 +1768,10 @@ pub const Queue = struct {
         defer q.current = prev;
         q.current = d.owner();
         const checked = try self.checkedBody(d);
-        const in_const = self.program != null;
+        const checked_graph = self.checkedGraph(d);
         const whole: ?*const Family = if (checked.unrolled != 0) null else whole: {
             const prior = q.faults.items.len;
-            const found = graphs.graph(q, d, in_const) catch |err|
+            const found = graphs.graph(q, d, checked_graph) catch |err|
                 return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
             break :whole switch (found.*) {
                 .family => |*f| f,
@@ -1666,7 +1783,7 @@ pub const Queue = struct {
             };
         };
         if (whole) |f| if (!q.db.obligations or !try self.varies(d, checked)) return f;
-        const slot: Narrow = .{ .key = key, .in_const = in_const };
+        const slot: Narrow = .{ .key = key, .in_const = checked_graph };
         const r = q.reads;
         if (self.narrow.get(slot)) |known| {
             self.origins.narrow.met(r, slot);
@@ -1707,7 +1824,7 @@ pub const Queue = struct {
                 }
             }
         }
-        const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
+        const checks = self.checkedGraph(d) or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const output = try self.normalized(try graphs.declared(self.ts, q, d), key.args);
         var children: ArrayList(Body) = .empty;
         const result = flows.family(
@@ -2191,6 +2308,11 @@ pub const Queue = struct {
                     return error.GapVtable;
                 return .{ .number = found.offset - found.before };
             },
+            .recast => |t| try self.dispatch.recast(self, t.source, t.interface),
+            .virtual_site => |key| {
+                _ = try self.dispatch.resolve(self, key);
+                return .{ .number = try self.dispatch.vtables.registerSite(self.a, key) };
+            },
             .routine => |r| {
                 try self.softFloat(r.name, depth);
                 const instance = self.routines.get(r.name).?;
@@ -2385,20 +2507,30 @@ pub const Queue = struct {
     const Batch = struct {
         queue: *Queue,
         arenas: []heap.ArenaAllocator,
+        out: A = undefined,
         ids: []const usize = &.{},
         /// Instructions of each of `ids` so far.
         prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
-            // A stored body only needs its operands patched in the final copy.
-            if (p.queue.workOf(i).linked != null) return;
-            p.queue.out.module.functions.items[i] = p.queue.lower(
-                i,
-                p.arenas[worker.worker_id].allocator(),
-            ) catch |err| {
+            if (p.queue.workOf(i).linked) |l| {
+                p.queue.out.module.functions.items[i] = record.link(p.out, l.code.?, l.sites) catch |err| {
+                    p.queue.workOf(i).failure = err;
+                    return;
+                };
+                return;
+            }
+            const arena = &p.arenas[worker.worker_id];
+            defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            var f = p.queue.lower(i, arena.allocator()) catch |err| {
                 p.queue.workOf(i).failure = err;
                 return;
             };
+            retain(p.out, &f) catch |err| {
+                p.queue.workOf(i).failure = err;
+                return;
+            };
+            p.queue.out.module.functions.items[i] = f;
         }
 
         fn lowerOne(self: *const Batch, n: usize, worker: *work.WorkerCtx) void {
@@ -2625,17 +2757,16 @@ pub const Queue = struct {
             dest.* = values;
         }
         if (workers != null and n >= 2) {
-            const arenas = try self.a.alloc(heap.ArenaAllocator, workers.?.threadCount());
+            const thread_count = workers.?.threadCount();
+            const arenas = try self.a.alloc(heap.ArenaAllocator, thread_count);
             for (arenas) |*arena| arena.* = .init(general);
             defer for (arenas) |*arena| arena.deinit();
-            const batch: Batch = .{ .queue = self, .arenas = arenas };
+            var locked: @import("../../fast/sync.zig").LockedAllocator = .{ .child = self.a };
+            const batch: Batch = .{ .queue = self, .arenas = arenas, .out = locked.allocator() };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
-            for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
+            for (self.jobs.items, self.works.list.items) |job, mine| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (mine.failure) |err| return err;
-                if (mine.linked) |l| {
-                    func.* = try record.link(self.a, l.code.?, l.sites);
-                } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
@@ -2643,6 +2774,7 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         timer.lap("mono emit");
+        try @import("devirt.zig").build(self);
         if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
@@ -2842,6 +2974,8 @@ pub fn fromDatabase(
         .ts = .{ .global = db.types.global, .local = local },
         .pool = .{ .allocator = a, .module = &out.module },
         .panic = try root.options.panics(),
+        .overflow = root.options.edition.isBlaze() or root.options.overflow,
+        .ub_checks = root.options.ub_checks,
         .root = root,
     };
     out.module.word = queue.ts.word();
@@ -2860,6 +2994,8 @@ pub fn fromDatabase(
             .target = out.target,
             .code = measurement == null or out.compare,
             .obligations = db.obligations,
+            .overflow = queue.overflow,
+            .ub_checks = queue.ub_checks,
         },
         db.types.global.own > 1 and try queue.type_names.clash(a, a, db.crates.inReuseKey()),
     );

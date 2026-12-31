@@ -369,8 +369,6 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
                 if (g.parts[first].taken) continue;
                 var found: [8]u8 = undefined;
                 const turned, const parts = for ([_]bool{ false, true }) |turned| {
-                    // Two bytes the other way round take more to turn than to load.
-                    if (turned and size == 2) continue;
                     const parts = g.run(first, size, turned, &found);
                     if (parts.len != 0) break .{ turned, parts };
                 } else continue;
@@ -459,7 +457,11 @@ fn turn(plan: *Plan, value: Id, ty: ssa.IrType, size: u8) !Id {
     var v = value;
     var by: u64 = 8;
     while (by < @as(u64, size) * 8) : (by *= 2) {
-        const all: u64 = if (size == 8) math.maxInt(u64) else math.maxInt(u32);
+        const all: u64 = switch (size) {
+            8 => math.maxInt(u64),
+            4 => math.maxInt(u32),
+            else => math.maxInt(u16),
+        };
         const mask = try plan.emit(ssa.Inst.makeConst(.u64, all & @as(u64, switch (by) {
             8 => 0x00ff_00ff_00ff_00ff,
             16 => 0x0000_ffff_0000_ffff,
@@ -525,7 +527,7 @@ test "bytes side by side are one load, in either order, and not across a write o
         // A gap, the same byte twice, two bytes the other way round, and a write in the middle.
         .{ .at = &.{ 1, 3, 5, 7 }, .left = .{ 4, 0, 0, 0 } },
         .{ .at = &.{ 1, 1 }, .left = .{ 1, 0, 0, 0 } },
-        .{ .at = &.{ 2, 1 }, .left = .{ 2, 0, 0, 0 } },
+        .{ .at = &.{ 2, 1 }, .left = .{ 0, 1, 0, 0 } },
         .{ .at = &.{ 1, 2, 3, 4 }, .written = 2, .left = .{ 0, 2, 0, 0 } },
         .{ .at = &.{ 1, 2, 3, 4 }, .written = 1, .left = .{ 2, 1, 0, 0 } },
     }) |case| {
@@ -869,6 +871,74 @@ test "gather preserves dominance across branches when staging at last with cross
             }
             const r0 = try (try interp0.run(&orig, &.{ .{ .slot = s0 }, .{ .word = 2 }, .{ .word = cond } })).bits();
             const r1 = try (try interp1.run(&f, &.{ .{ .slot = s1 }, .{ .word = 2 }, .{ .word = cond } })).bits();
+            try t.expectEqual(r0, r1);
+        }
+    }
+}
+
+test "from_be_bytes and from_le_bytes coalesce to one wide load and reverseBytes" {
+    const t = std.testing;
+    const bit_count = @import("bit_count.zig");
+    const bytes = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    inline for (.{ u16, u32, u64 }) |Word| {
+        for ([_]bool{ false, true }) |big_endian| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var b = try ssa.SsaBuilder.init(a, "bytes_word", &.{.ptr}, .u64);
+            b.switchToBlock(try b.createBlock());
+            const p = try b.param(0);
+            const n_bytes: usize = @sizeOf(Word);
+            var w = try b.load8(p, 0);
+            for (1..n_bytes) |k| {
+                const byte = try b.load8(p, @intCast(k));
+                w = try b.bitOr(w, try b.shl(byte, try b.constU64(k * 8)));
+            }
+            var v = w;
+            if (big_endian) {
+                var by: u64 = 8;
+                while (by < @bitSizeOf(Word)) : (by *= 2) {
+                    const mask = try b.constU64(math.maxInt(Word) & @as(u64, switch (by) {
+                        8 => 0x00ff_00ff_00ff_00ff,
+                        16 => 0x0000_ffff_0000_ffff,
+                        else => 0xffff_ffff,
+                    }));
+                    const k = try b.constU64(by);
+                    v = try b.bitOr(try b.bitAnd(try b.lsr(v, k), mask), try b.shl(try b.bitAnd(v, mask), k));
+                }
+            }
+            try b.ret(v);
+            var f_orig = try b.finish();
+            var m: ssa.Module = .{};
+            const fid = try m.addFunction(a, try f_orig.clone(a));
+            _ = try @import("driver.zig").optimizeModule(a, &m);
+            const f = &m.functions.items[fid];
+            try ssa.validateFunc(a, f, null);
+            const ops = f.insts.items(.op);
+            const want_load: ssa.Op = switch (n_bytes) {
+                2 => .load16,
+                4 => .load32,
+                else => .load64,
+            };
+            try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, ops, want_load));
+            try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, ops, .load8));
+            const ret_val = f.insts.items(.lhs)[f.insts.len - 1];
+            if (big_endian) {
+                const src = bit_count.init(f).reverseBytes(ret_val, Word) orelse return error.TestUnexpectedResult;
+                try t.expectEqual(want_load, ops[src]);
+            } else {
+                try t.expectEqual(want_load, ops[ret_val]);
+            }
+            var interp0 = ssa.Interp.init(a, &m, .{});
+            var interp1 = ssa.Interp.init(a, &m, .{});
+            const s0 = try interp0.allocate(16, 8);
+            const s1 = try interp1.allocate(16, 8);
+            for (bytes, 0..) |byte, k| {
+                try interp0.store(.{ .slot = s0 }, @intCast(k), 1, .{ .word = byte });
+                try interp1.store(.{ .slot = s1 }, @intCast(k), 1, .{ .word = byte });
+            }
+            const r0 = try (try interp0.run(&f_orig, &.{.{ .slot = s0 }})).bits();
+            const r1 = try (try interp1.run(f, &.{.{ .slot = s1 }})).bits();
             try t.expectEqual(r0, r1);
         }
     }

@@ -250,7 +250,7 @@ const Plan = struct {
         if (n.root) try env.append(a, .{ .name = "CARGO_PRIMARY_PACKAGE", .value = "1" });
         var flags: ArrayList(S) = .empty;
         for (try cfg.flags(triple, if (host) .host else .target)) |flag| {
-            if (host or (self.opts.profile.has(flag) and n.checks.has(flag))) try flags.append(a, flag);
+            if (host or n.checks.hasFor(self.opts.profile, flag)) try flags.append(a, flag);
         }
         if (t.kind == .proc_macro) try flags.append(a, "proc_macro");
         if (harness) try flags.append(a, "test");
