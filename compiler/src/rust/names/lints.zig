@@ -130,7 +130,6 @@ fn foreign(c: *const Crate, owner: ids.Def, written: ids.Context) bool {
     return false;
 }
 
-/// The crates of one test.
 const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     symbols: Symbols,
@@ -170,7 +169,6 @@ const Fixture = struct {
         return names.build(f.arena.allocator(), options);
     }
 
-    /// The function `f`.
     fn function(c: *const Crate) !ids.Def {
         for (0..c.count()) |i| {
             const d = try ids.Def.init(c.options.id, @intCast(i));

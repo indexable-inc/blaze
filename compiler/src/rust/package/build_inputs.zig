@@ -397,7 +397,7 @@ test "rust.package a manifest allows what rustc's lints name" {
             null,
             .allowed,
         },
-        // Of two lines with one priority the group counts.
+        // At equal priority, reverse name order puts future_incompatible after patterns_in_fns_without_body.
         .{ .patterns_in_fns_without_body, own ++ "'deny'\nfuture_incompatible = 'allow'", null, .allowed },
         .{ .patterns_in_fns_without_body, own ++ "'allow'\nfuture_incompatible = 'deny'", null, .wrong },
         .{
