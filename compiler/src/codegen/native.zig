@@ -3,6 +3,8 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const saved = @import("native_store.zig");
+pub const Options = saved.Options;
+pub const PackShelf = saved.Shelf;
 pub const TestFiles = saved.TestFiles;
 const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
@@ -2131,5 +2133,192 @@ test "cross-round speed cache handles devirt impl addition, materialized cone re
         for (expected.functions.items, actual.functions.items) |*x, *y| {
             try t.expectEqual(digest.of(x), digest.of(y));
         }
+    }
+}
+
+test "rust.mono sibling targets share opt-1 and native-1 packs via disk and pack shelf while isolating xround" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const buildSibling = struct {
+        fn run(al: A, seed: u64, shift: bool) !struct { m: ssa.Module, entry: ssa.FnId } {
+            var m: ssa.Module = .{};
+            if (shift) {
+                var pad = try ssa.SsaBuilder.init(al, "pad_extra", &.{.u64}, .u64);
+                defer pad.deinit();
+                pad.switchToBlock(try pad.createBlock());
+                try pad.ret(try pad.add(try pad.param(0), try pad.constU64(seed + 1)));
+                var pf = try pad.finish();
+                pf.attrs.inlining = .never;
+                _ = try m.addFunction(al, pf);
+            }
+            var leaf = try ssa.SsaBuilder.init(al, "shared_leaf", &.{.u64}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            const q = try leaf.udiv(try leaf.param(0), try leaf.constU64(7));
+            try leaf.ret(try leaf.add(q, try leaf.constU64(19)));
+            var lf = try leaf.finish();
+            lf.attrs.inlining = .never;
+            const leaf_id = try m.addFunction(al, lf);
+
+            var callers: [6]ssa.FnId = undefined;
+            for (0..callers.len) |k| {
+                var cb = try ssa.SsaBuilder.init(al, "shared_caller", &.{.u64}, .u64);
+                defer cb.deinit();
+                cb.switchToBlock(try cb.createBlock());
+                const v = try cb.call(leaf_id, .u64, &.{try cb.param(0)});
+                try cb.ret(try cb.add(v, try cb.constU64(k + 1)));
+                var cf = try cb.finish();
+                cf.attrs.inlining = .never;
+                callers[k] = try m.addFunction(al, cf);
+            }
+
+            var main_b = try ssa.SsaBuilder.init(al, "main_fn", &.{.u64}, .u64);
+            defer main_b.deinit();
+            main_b.switchToBlock(try main_b.createBlock());
+            const p = try main_b.param(0);
+            var sum = try main_b.constU64(seed);
+            for (callers) |cid| sum = try main_b.add(sum, try main_b.call(cid, .u64, &.{p}));
+            try main_b.ret(sum);
+            var mf = try main_b.finish();
+            mf.attrs.inlining = .never;
+            const entry = try m.addFunction(al, mf);
+            m.entries = try al.dupe(ssa.FnId, &.{entry});
+            return .{ .m = m, .entry = entry };
+        }
+    }.run;
+
+    const sib_a = try buildSibling(a, 101, false);
+    const sib_b = try buildSibling(a, 202, true);
+    const opts_a: saved.Options = .{ .name = "demo:src/bin/a.rs:a", .shared_name = "demo:.", .goal = .speed };
+    const opts_b: saved.Options = .{ .name = "demo:src/bin/b.rs:b", .shared_name = "demo:.", .goal = .speed };
+
+    // 1. Disk sharing: Target A populates shared `opt-1` and `native-1` plus its own `.xround`.
+    var hits_a: usize = 0;
+    const img_a = try measured(a, t.io, home, .x86_64_linux, &sib_a.m, &hits_a, opts_a, null);
+    try t.expectEqual(@as(usize, 0), hits_a);
+    const fresh_a = try emit(a, .x86_64_linux, &sib_a.m, .speed);
+    try t.expectEqualSlices(u8, try fresh_a.link(a, sib_a.entry, "a"), try img_a.link(a, sib_a.entry, "a"));
+
+    // Target B (with shifted FnIds and different main) gets `opt-1` and `native-1` hits on the 7 shared functions!
+    {
+        var s_opt: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = executable.Target.x86_64_linux.features(),
+            .options = opts_b,
+        };
+        defer s_opt.deinit();
+        _ = try optimizeCached(
+            a,
+            t.allocator,
+            &sib_b.m,
+            .speed,
+            executable.Target.x86_64_linux.vectors(),
+            &s_opt,
+            false,
+        );
+        try t.expect(s_opt.hits >= 7);
+        try t.expectEqual(@as(usize, 0), s_opt.cross_round_hits);
+    }
+    var hits_b: usize = 0;
+    const img_b = try measured(a, t.io, home, .x86_64_linux, &sib_b.m, &hits_b, opts_b, null);
+    try t.expect(hits_b >= 7);
+    const fresh_b = try emit(a, .x86_64_linux, &sib_b.m, .speed);
+    try t.expectEqualSlices(u8, try fresh_b.link(a, sib_b.entry, "b"), try img_b.link(a, sib_b.entry, "b"));
+
+    // Target A's `.xround` sidecar was NOT clobbered by Target B.
+    {
+        var s_a2: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = executable.Target.x86_64_linux.features(),
+            .options = opts_a,
+        };
+        defer s_a2.deinit();
+        _ = try optimizeCached(
+            a,
+            t.allocator,
+            &sib_a.m,
+            .speed,
+            executable.Target.x86_64_linux.vectors(),
+            &s_a2,
+            false,
+        );
+        try t.expectEqual(@as(usize, 8), s_a2.cross_round_hits);
+        try t.expect(!s_a2.pack_loaded);
+    }
+
+    // 2. In-RAM `PackShelf` sharing: delete disk packs after Target 1 and free Target 1's arena;
+    // Target 2 still gets both `opt-1` and `native-1` hits from RAM with bit-identical linked output.
+    var tmp_shelf = t.tmpDir(.{});
+    defer tmp_shelf.cleanup();
+    var shelf_arena = heap.ArenaAllocator.init(t.allocator);
+    defer shelf_arena.deinit();
+    const shelf_home = try tmp_shelf.dir.realPathFileAlloc(t.io, ".", shelf_arena.allocator());
+    var pack_shelf: PackShelf = .{ .backing = t.allocator, .a = shelf_arena.allocator() };
+    defer pack_shelf.deinit();
+
+    const shelf_opts_a: saved.Options = .{
+        .name = "demo:src/bin/a.rs:a",
+        .shared_name = "demo:.",
+        .goal = .speed,
+        .shelf = &pack_shelf,
+    };
+    const shelf_opts_b: saved.Options = .{
+        .name = "demo:src/bin/b.rs:b",
+        .shared_name = "demo:.",
+        .goal = .speed,
+        .shelf = &pack_shelf,
+    };
+
+    {
+        var arena1 = heap.ArenaAllocator.init(t.allocator);
+        defer arena1.deinit();
+        const a1 = arena1.allocator();
+        const s1 = try buildSibling(a1, 101, false);
+        var h1: usize = 0;
+        _ = try measured(a1, t.io, shelf_home, .x86_64_linux, &s1.m, &h1, shelf_opts_a, null);
+        try t.expectEqual(@as(usize, 0), h1);
+    }
+
+    // Wipe the on-disk `.blaze/store` directory completely so Target 2 can only hit via `pack_shelf` in RAM.
+    try tmp_shelf.dir.deleteTree(t.io, ".blaze");
+
+    {
+        var arena2 = heap.ArenaAllocator.init(t.allocator);
+        defer arena2.deinit();
+        const a2 = arena2.allocator();
+        const s2 = try buildSibling(a2, 202, true);
+        var s_opt: Session = .{
+            .home = shelf_home,
+            .io = t.io,
+            .target = "x86_64_linux",
+            .cpu = executable.Target.x86_64_linux.features(),
+            .options = shelf_opts_b,
+        };
+        defer s_opt.deinit();
+        _ = try optimizeCached(
+            a2,
+            t.allocator,
+            &s2.m,
+            .speed,
+            executable.Target.x86_64_linux.vectors(),
+            &s_opt,
+            false,
+        );
+        try t.expect(s_opt.hits >= 7);
+
+        var h2: usize = 0;
+        const img2 = try measured(a2, t.io, shelf_home, .x86_64_linux, &s2.m, &h2, shelf_opts_b, null);
+        try t.expect(h2 >= 7);
+        try t.expectEqualSlices(u8, try fresh_b.link(a, sib_b.entry, "b"), try img2.link(a2, s2.entry, "b"));
     }
 }
