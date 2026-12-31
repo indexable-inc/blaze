@@ -899,6 +899,31 @@ const Small = struct {
     }
 };
 
+test "rust.facts sibling blocks digest a long lint attribute once" {
+    const t = std.testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lint = "overflowing_literals,";
+    const block = "{ fn f() {} } ";
+    const args: [1024][lint.len]u8 = @splat(lint.*);
+    const siblings: [128][block.len]u8 = @splat(block.*);
+    const source = try mem.concat(a, u8, &.{
+        "fn g() { #[allow(", mem.sliceAsBytes(&args), ")] { ", mem.sliceAsBytes(&siblings), "} }",
+    });
+    const facts = try Small.facts(a, source, null);
+    const c = facts.db.crates.unkept[0];
+    try t.expectEqual(0, c.faults().len);
+    const g = for (facts.db.definitions) |d| {
+        if (mem.eql(u8, c.text(c.row(d).name), "g")) break d;
+    } else return error.MissingFunction;
+    var attrs: usize = 0;
+    for (try facts.nodes(a, a, g)) |p| {
+        if (c.ast(p.buffer).tag(p.node) == .attr) attrs += 1;
+    }
+    try t.expectEqual(1, attrs);
+}
+
 test "rust.facts an edit changes the parts that it is in and nothing else" {
     const t = std.testing;
     const base =
@@ -967,6 +992,7 @@ test "rust.facts another environment or configuration changes the parts that it 
         .{ .source = "fn one() -> bool { cfg!(on) }", .changes = "b.one" },
         .{ .source = "const ONE: &str = env!(\"X\"); fn two() -> &'static str { ONE }", .changes = "b.ONE" },
         .{ .source = "fn one(#[cfg(on)] x: u8) {}", .changes = "s.one" },
+        .{ .source = "fn one() { #[cfg_attr(on, allow(overflowing_literals))] { fn f() {} } }", .changes = "b.one" },
         .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One c.One" },
         // What these decide is in no token of the item.
         .{ .source = "#[export_name = env!(\"X\")] fn one() {}", .changes = "s.one" },
