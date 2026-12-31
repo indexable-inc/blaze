@@ -15,6 +15,7 @@ const paths = @import("paths.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
 const LockedAllocator = @import("../fast/sync.zig").LockedAllocator;
+const os_fast = @import("../fast/os_fast.zig");
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
@@ -109,6 +110,10 @@ pub const Kept = struct {
     positions: bool = false,
     proof: ?reuse.Key = null,
     shared: ?*Shared = null,
+    /// True when `reuse.old` and `reuse.places` are borrowed from a shelf-owned `LoadedSeed` arena.
+    borrowed_donor: bool = false,
+    /// Optional read-only file mapping backing `reuse.old` and `file`, released in `close`.
+    mapped: ?[]align(heap.page_size_min) const u8 = null,
 
     /// Global terms belong to this database. Only the completed program
     /// publishes, so workers of the next one need no lock.
@@ -183,13 +188,6 @@ pub const Kept = struct {
         const graph: []align(16) const u8 = @alignCast(bytes[start..][0..@intCast(head.graph)]);
         const body: []align(8) const u8 = @alignCast(bytes[start + graph.len + pad(graph.len) ..]);
         return .{ .head = head, .graph = graph, .body = body };
-    }
-
-    /// Whether `bytes` holds a valid reuse graph matching `db`, `facts`, and `given` (without reading the shared seed).
-    pub fn matches(db: *const DB, facts: *const Facts, given: portable.Key, bytes: []align(16) const u8) bool {
-        const parsed = parseFile(bytes) orelse return false;
-        const world_key = reuse.Reuse.worldKey(db, facts, passKey(given), db.crates.unkept.len);
-        return reuse.Reuse.graphMatches(parsed.graph, world_key);
     }
 
     /// Returns the offset of the portable record body if `front_prefix` begins a structurally valid header matching
@@ -319,6 +317,7 @@ pub const Kept = struct {
         backing: A,
         db: *DB,
         facts: Facts,
+        lookup: *reuse.Lookup,
         given: portable.Key,
         limit: usize,
         bytes: []align(16) const u8,
@@ -334,11 +333,12 @@ pub const Kept = struct {
             @import("body/stored.zig").release(&s.worker);
             s.arena.deinit();
         };
-        const loaded_reuse = try reuse.Reuse.loadSeed(
+        const loaded_reuse = try reuse.Reuse.loadSeedWithLookup(
             a,
             backing,
             db,
             facts,
+            lookup,
             .{ .key = passKey(given), .bytes = sf.graph, .limit = limit },
             lane_state.workers,
             team,
@@ -367,6 +367,7 @@ pub const Kept = struct {
             .old = loaded_reuse.old,
             .places = loaded_reuse.places,
             .red = loaded_reuse.red,
+            .all_held = loaded_reuse.all_held,
             .holds = .{},
         };
         const n = if (loaded_reuse.old.units.len == 0)
@@ -374,7 +375,8 @@ pub const Kept = struct {
         else
             loaded_reuse.old.units.len - @as(usize, @intFromBool(sf.head.program == 1));
         var rows: IdMap(u128, u32) = .empty;
-        const file = try openPortable(a, backing, db, &tmp_reuse, sf.body, n, loaded_reuse.read_key, &rows);
+        const name_positions = try lookup.namePositions(&facts);
+        const file = try openPortable(a, db, &tmp_reuse, name_positions, sf.body, n, loaded_reuse.read_key, &rows);
         return .{
             .reuse = loaded_reuse,
             .file = file,
@@ -385,7 +387,7 @@ pub const Kept = struct {
     }
 
     /// Opens a `Kept` backed by a pre-validated `LoadedSeed` on the same shelf without re-reading disk or re-running
-    /// `redden` or `portable.Record.open`.
+    /// `redden` or `portable.Record.open`. `loaded` must outlive any `Shared` table this `Kept` publishes into.
     pub fn openWithLoadedSeed(
         a: A,
         backing: A,
@@ -415,6 +417,7 @@ pub const Kept = struct {
             .rows = loaded.rows,
             .row_count = loaded.row_count,
             .lost = loaded.lost,
+            .borrowed_donor = true,
         };
         k.initSideWalks();
         if (k.rows.count() != 0) {
@@ -437,6 +440,130 @@ pub const Kept = struct {
         }
     }
 
+    /// Validates `bytes` once against `given` and opens `Kept` on match, returning null with zero allocations in `a`
+    /// on miss.
+    pub fn tryOpen(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        given: portable.Key,
+        bytes: []align(16) const u8,
+        team: Team,
+    ) !?*Kept {
+        const f = parseFile(bytes) orelse return null;
+        const key = passKey(given);
+        const verified = reuse.Reuse.readMatching(db, &facts, key, f.graph, db.crates.unkept.len) orelse return null;
+        return try finishOpen(a, backing, db, past, facts, lookup, key, verified, false, f, team);
+    }
+
+    /// Validates a shared library-prefix `seed` once and opens `Kept` on match, returning null on miss.
+    pub fn tryOpenSeed(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        given: portable.Key,
+        seed: Seed,
+        team: Team,
+    ) !?*Kept {
+        const sf = parseFile(seed.bytes) orelse return null;
+        const verified = reuse.Reuse.readMatching(
+            db,
+            &facts,
+            passKey(seed.key),
+            sf.graph,
+            seed.limit,
+        ) orelse return null;
+        return try finishOpen(a, backing, db, past, facts, lookup, passKey(given), verified, true, sf, team);
+    }
+
+    /// Opens an empty `Kept` when neither the target's own file nor any shared seed matched.
+    pub fn openEmpty(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        given: portable.Key,
+        team: Team,
+    ) !*Kept {
+        return try finishOpen(a, backing, db, past, facts, lookup, passKey(given), null, false, null, team);
+    }
+
+    fn finishOpen(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        key: portable.Key,
+        verified: ?reuse.VerifiedGraph,
+        from_seed: bool,
+        active: ?Parsed,
+        team: Team,
+    ) !*Kept {
+        const k = try a.create(Kept);
+        var main_reads = freshReads(a, db);
+        // A check that found every verdict in its file asked nothing, not even for the index.
+        if (!db.indexed) {
+            var q = db.worker(db.a, 0);
+            q.reads = &main_reads;
+            try q.buildIndex();
+        }
+        const lane_state = try initSides(a, a, backing, db, team.size());
+        const buckets = if (lookup) |l| l.buckets else try facts.buckets(a);
+        var local_names: IdMap(u128, u32) = .empty;
+        defer local_names.deinit(backing);
+        const name_positions: ?*const IdMap(u128, u32) = if (verified != null) blk: {
+            if (lookup) |l| break :blk try l.namePositions(&facts);
+            local_names = try reuse.Lookup.initNames(backing, &facts);
+            break :blk &local_names;
+        } else null;
+        const r = if (verified) |v|
+            try reuse.Reuse.besideVerified(
+                a,
+                backing,
+                db,
+                facts,
+                buckets,
+                name_positions.?,
+                key,
+                v,
+                from_seed,
+                lane_state.workers,
+                team,
+            )
+        else
+            reuse.Reuse.besideEmpty(a, backing, db, facts, buckets, key);
+        k.* = .{
+            .a = a,
+            .locked = .{ .child = a },
+            .backing = backing,
+            .db = db,
+            .team = team,
+            .reuse = r,
+            .checked = if (past) |p| p.lanes else &.{},
+            .sides = lane_state.sides,
+            .workers = lane_state.workers,
+            .main = main_reads,
+            .file = null,
+            .lost = if (active) |f| f.head.lost else 0,
+        };
+        k.initSideWalks();
+        if (active) |f| try k.loadActive(a, f, name_positions.?);
+        // Whoever makes one again hears of what went wrong here.
+        db.told.clearRetainingCapacity();
+        for (lane_state.sides) |*s| s.worker.faults.clearRetainingCapacity();
+        return k;
+    }
+
     /// Like `open`, falling back to `seed` (a shared library-prefix instances-1 file) when `bytes` misses.
     pub fn openWithSeed(
         a: A,
@@ -448,61 +575,26 @@ pub const Kept = struct {
         seed: ?Seed,
         team: Team,
     ) !*Kept {
-        const key = passKey(given);
-        const k = try a.create(Kept);
-        k.main = freshReads(a, db);
-        // A check that found every verdict in its file asked nothing, not even for the index.
-        if (!db.indexed) {
-            var q = db.worker(db.a, 0);
-            q.reads = &k.main;
-            try q.buildIndex();
+        const facts = if (past) |p| p.facts orelse try Facts.read(a, backing, db, team) else try Facts.read(
+            a,
+            backing,
+            db,
+            team,
+        );
+        if (bytes.len != 0) {
+            if (try tryOpen(a, backing, db, past, facts, null, given, bytes, team)) |k| return k;
         }
-        const lane_state = try initSides(a, a, backing, db, team.size());
-        const own_file = parseFile(bytes);
-        const seed_file = if (seed) |s| parseFile(s.bytes) else null;
-        const reuse_seed: ?reuse.Seed = if (seed) |s|
-            if (seed_file) |sf| .{ .key = passKey(s.key), .bytes = sf.graph, .limit = s.limit } else null
-        else
-            null;
-        k.* = .{
-            .a = a,
-            .locked = .{ .child = a },
-            .backing = backing,
-            .db = db,
-            .team = team,
-            .reuse = try .beside(
-                a,
-                backing,
-                db,
-                if (past) |p| p.facts else null,
-                key,
-                if (own_file) |f| f.graph else &.{},
-                reuse_seed,
-                lane_state.workers,
-                team,
-            ),
-            .checked = if (past) |p| p.lanes else &.{},
-            .sides = lane_state.sides,
-            .workers = lane_state.workers,
-            .main = k.main,
-            .file = null,
-            .lost = 0,
-        };
-        const active = if (k.reuse.from_seed) seed_file else own_file;
-        k.lost = if (active) |f| f.head.lost else 0;
-        k.initSideWalks();
-        if (active) |f| try k.loadActive(a, f);
-        // Whoever makes one again hears of what went wrong here.
-        db.told.clearRetainingCapacity();
-        for (lane_state.sides) |*s| s.worker.faults.clearRetainingCapacity();
-        return k;
+        if (seed) |s| {
+            if (try tryOpenSeed(a, backing, db, past, facts, null, given, s, team)) |k| return k;
+        }
+        return try openEmpty(a, backing, db, past, facts, null, given, team);
     }
 
-    fn loadActive(k: *Kept, a: A, f: Parsed) !void {
+    fn loadActive(k: *Kept, a: A, f: Parsed, name_positions: *const IdMap(u128, u32)) !void {
         if (k.reuse.old.units.len == 0) return;
         const n = k.reuse.old.units.len - @as(usize, @intFromBool(f.head.program == 1));
         k.row_count = n;
-        k.file = try openPortable(a, k.backing, k.db, &k.reuse, f.body, n, k.reuse.read_key, &k.rows);
+        k.file = try openPortable(a, k.db, &k.reuse, name_positions, f.body, n, k.reuse.read_key, &k.rows);
         if (k.rows.count() != 0) {
             try k.used.ensureTotalCapacity(a, k.rows.count());
             try k.summaries.ensureTotalCapacity(a, @intCast(k.rows.count()));
@@ -567,9 +659,9 @@ pub const Kept = struct {
 
     fn openPortable(
         a: A,
-        backing: A,
         db: *DB,
         r: *const reuse.Reuse,
+        name_positions: *const IdMap(u128, u32),
         bytes: []align(8) const u8,
         count: usize,
         record_key: portable.Key,
@@ -592,16 +684,26 @@ pub const Kept = struct {
         const names = file.find(0, .names) orelse return null;
         if (names.rest.len % @sizeOf(u128) != 0) return null;
         const own = try a.alloc(Def, names.rest.len / @sizeOf(u128));
-        var at: IdMap(u128, u32) = .empty;
-        defer at.deinit(backing);
-        try at.ensureTotalCapacity(backing, @intCast(r.facts.names.len));
-        for (r.facts.names, 0..) |name, i| at.putAssumeCapacity(name, @intCast(i));
         for (own, 0..) |*d, i| {
             const name = mem.bytesToValue(u128, names.rest[i * @sizeOf(u128) ..][0..@sizeOf(u128)]);
-            d.* = if (at.get(name)) |p| db.definitions[r.facts.below + p] else .none;
+            d.* = if (name_positions.get(name)) |p| db.definitions[r.facts.below + p] else .none;
         }
         file.own = own;
-        for (0..count) |i| if (r.heldBeside(i)) |name| try rows.put(a, name, @intCast(i));
+        if (count != 0) {
+            if (r.all_held) {
+                try rows.ensureTotalCapacity(a, @intCast(count));
+                for (0..count) |i| {
+                    rows.putAssumeCapacity(r.old.names[r.old.units[i].what / 4], @intCast(i));
+                }
+            } else {
+                var held: usize = 0;
+                for (0..count) |i| held += @intFromBool(r.heldBeside(i) != null);
+                try rows.ensureTotalCapacity(a, @intCast(held));
+                for (0..count) |i| {
+                    if (r.heldBeside(i)) |name| rows.putAssumeCapacity(name, @intCast(i));
+                }
+            }
+        }
         return file;
     }
 
@@ -976,13 +1078,13 @@ pub const Kept = struct {
         assert(k.checked.len == past.lanes.len);
         assert(lanes.items.len == past.lanes.len);
         const Staged = struct { key: T, found: record.Keeper.Found };
+        const HeldEntry = struct { staged_index: usize, old_unit: u32 };
         const local_count = k.sides.len;
         const remapped = try k.a.alloc(?usize, local_count);
         @memset(remapped, null);
         var extra_lanes: ArrayList(*const reads.Reads) = .empty;
         var staged: ArrayList(Staged) = .empty;
-        var donor_id: ?u32 = null;
-        var new_donor: ?reuse.Donor = null;
+        var held: ArrayList(HeldEntry) = .empty;
         for (k.used.items) |x| {
             if (x.key.isLocal()) continue;
             if (private_crate) |crate| {
@@ -995,17 +1097,13 @@ pub const Kept = struct {
             switch (x.from) {
                 .donor => continue,
                 .held => |old| {
-                    const id = donor_id orelse blk: {
-                        new_donor = try k.reuse.cloneDonor(a);
-                        const next: u32 = @intCast(shared.donors.items.len);
-                        donor_id = next;
-                        break :blk next;
-                    };
                     const copied = try x.record.clone(a);
+                    const staged_index = staged.items.len;
                     try staged.append(k.a, .{
                         .key = x.key,
-                        .found = .{ .record = copied, .from = .{ .donor = .{ .id = id, .unit = old } } },
+                        .found = .{ .record = copied, .from = .{ .donor = .{ .id = 0, .unit = old } } },
                     });
+                    try held.append(k.a, .{ .staged_index = staged_index, .old_unit = old });
                 },
                 .made => |m| {
                     const copied = try x.record.clone(a);
@@ -1024,6 +1122,40 @@ pub const Kept = struct {
                     };
                     try staged.append(k.a, .{ .key = x.key, .found = .{ .record = copied, .from = from } });
                 },
+            }
+        }
+        var new_donor: ?reuse.Donor = null;
+        if (held.items.len != 0) {
+            const existing_id: ?u32 = if (k.borrowed_donor) blk: {
+                for (shared.donors.items, 0..) |d, i| {
+                    if (d.graph.units.ptr == k.reuse.old.units.ptr) break :blk @intCast(i);
+                }
+                break :blk null;
+            } else null;
+            if (existing_id) |id| {
+                for (held.items) |h| {
+                    staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = h.old_unit } };
+                }
+            } else {
+                const id: u32 = @intCast(shared.donors.items.len);
+                if (k.borrowed_donor) {
+                    new_donor = .{ .graph = k.reuse.old, .places = k.reuse.places };
+                    for (held.items) |h| {
+                        staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = h.old_unit } };
+                    }
+                } else if (held.items.len * 2 >= k.reuse.old.units.len) {
+                    new_donor = try k.reuse.cloneDonor(a);
+                    for (held.items) |h| {
+                        staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = h.old_unit } };
+                    }
+                } else {
+                    const old_units = try k.a.alloc(u32, held.items.len);
+                    for (held.items, old_units) |h, *u| u.* = h.old_unit;
+                    new_donor = try k.reuse.cloneDonorSubset(a, k.backing, old_units);
+                    for (held.items, 0..) |h, j| {
+                        staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = @intCast(j) } };
+                    }
+                }
             }
         }
         try shared.entries.ensureUnusedCapacity(a, @intCast(staged.items.len));
@@ -1491,6 +1623,10 @@ pub const Kept = struct {
         for (k.sides) |*s| {
             @import("body/stored.zig").release(&s.worker);
             s.arena.deinit();
+        }
+        if (k.mapped) |m| {
+            os_fast.releaseMapping(m);
+            k.mapped = null;
         }
     }
 };

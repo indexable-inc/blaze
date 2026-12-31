@@ -9,6 +9,7 @@ const mono = @import("../rust/mono/mod.zig");
 const publication = @import("../store/publication.zig");
 const Kept = @import("../rust/kept.zig").Kept;
 const Reads = @import("../rust/types/reads.zig").Reads;
+const os_fast = @import("../fast/os_fast.zig");
 const Team = @import("../fast/team.zig").Team;
 const verdicts = @import("verdicts.zig");
 const sources = @import("sources");
@@ -31,6 +32,8 @@ pub const Shelf = struct {
     share: bool = true,
     /// Of the check, then of the programs before: who made an answer says what it was made from.
     past: ?reuse.Past = null,
+    /// Shared bucket digests and definition-name positions built once per multi-target shelf.
+    lookup: ?reuse.Lookup = null,
     /// Geometrically growing backing storage for `past.lanes` so repeated publication stays linear.
     lanes: ArrayList(*const Reads) = .empty,
     shared: Kept.Shared = .{},
@@ -187,7 +190,6 @@ pub const Shelf = struct {
         h.final(&key);
         const path = try fmt.allocPrint(scratch, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, name[0] });
         comptime std.debug.assert(slots == 1 << 8);
-        const bytes: []align(16) const u8 = try publication.read(s.io, Io.Dir.cwd(), path, scratch, .@"16") orelse &.{};
         if (s.past == null) {
             s.past = s.own.past orelse .{ .key = from.key };
             if (s.past.?.lanes.len != 0) {
@@ -211,11 +213,14 @@ pub const Shelf = struct {
                 s.past.?.lanes = s.lanes.items;
             }
         }
+        if (s.share and s.lookup == null) {
+            s.lookup = try reuse.Lookup.init(s.a, &s.past.?.facts.?);
+        }
         const shared_info: ?Shared = if (from.shared) |sp|
             try s.sharedTarget(scratch, db, root, product, sp, panic_mode, root_overflow)
         else
             null;
-        const kept = try s.openKept(scratch, backing, db, key, bytes, shared_info, team);
+        const kept = try s.openKept(scratch, backing, db, key, path, shared_info, team);
         if (s.share) s.shared.join(kept, .{
             .target = product.target,
             .panic = panic_mode,
@@ -227,29 +232,58 @@ pub const Shelf = struct {
         return .{ .shelf = s, .path = path, .shared = shared_info, .kept = kept, .private_crate = private_crate };
     }
 
+    fn mapFile(io: Io, path: []const u8) Io.Cancelable!?[]align(heap.page_size_min) const u8 {
+        const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err|
+            return if (err == error.Canceled) error.Canceled else null;
+        defer file.close(io);
+        const stat = file.stat(io) catch |err|
+            return if (err == error.Canceled) error.Canceled else null;
+        if (stat.kind != .file) return null;
+        const size = std.math.cast(usize, stat.size) orelse return null;
+        if (size == 0) return null;
+        return os_fast.mapReadOnly(file, io, size) catch |err|
+            return if (err == error.Canceled) error.Canceled else null;
+    }
+
     fn openKept(
         s: *Shelf,
         scratch: A,
         backing: A,
         db: *session.Database,
         key: verdicts.Key,
-        bytes: []align(16) const u8,
+        path: []const u8,
         shared_info: ?Shared,
         team: Team,
     ) !*Kept {
-        const sh = shared_info orelse
-            return Kept.openWithSeed(scratch, backing, db, &s.past.?, key, bytes, null, team);
-        if (Kept.matches(db, &s.past.?.facts.?, key, bytes)) {
-            return Kept.openWithSeed(scratch, backing, db, &s.past.?, key, bytes, null, team);
+        const facts = s.past.?.facts.?;
+        const lookup: ?*reuse.Lookup = if (s.lookup) |*l| l else null;
+        var own_mapping = try mapFile(s.io, path);
+        errdefer if (own_mapping) |m| os_fast.releaseMapping(m);
+        if (own_mapping) |m| {
+            if (try Kept.tryOpen(scratch, backing, db, &s.past.?, facts, lookup, key, m, team)) |kept| {
+                kept.mapped = m;
+                own_mapping = null;
+                return kept;
+            }
+            os_fast.releaseMapping(m);
+            own_mapping = null;
         }
+        const sh = shared_info orelse
+            return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, team);
         if (!s.share) {
-            const shared_bytes: []align(16) const u8 =
-                try publication.read(s.io, Io.Dir.cwd(), sh.path, scratch, .@"16") orelse &.{};
-            const seed: ?Kept.Seed = if (shared_bytes.len != 0)
-                .{ .key = sh.key, .bytes = shared_bytes, .limit = sh.limit }
-            else
-                null;
-            return Kept.openWithSeed(scratch, backing, db, &s.past.?, key, bytes, seed, team);
+            var seed_mapping = try mapFile(s.io, sh.path);
+            errdefer if (seed_mapping) |m| os_fast.releaseMapping(m);
+            if (seed_mapping) |m| {
+                const seed: Kept.Seed = .{ .key = sh.key, .bytes = m, .limit = sh.limit };
+                if (try Kept.tryOpenSeed(scratch, backing, db, &s.past.?, facts, lookup, key, seed, team)) |kept| {
+                    kept.mapped = m;
+                    seed_mapping = null;
+                    return kept;
+                }
+                os_fast.releaseMapping(m);
+                seed_mapping = null;
+            }
+            return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, team);
         }
         const state = try s.seedState(sh);
         if (!state.read_disk) {
@@ -261,7 +295,8 @@ pub const Shelf = struct {
                     s.a,
                     backing,
                     db,
-                    s.past.?.facts.?,
+                    facts,
+                    lookup.?,
                     sh.key,
                     sh.limit,
                     shared_bytes,
@@ -278,7 +313,7 @@ pub const Shelf = struct {
         if (state.loaded) |*loaded| {
             return Kept.openWithLoadedSeed(scratch, backing, db, &s.past.?, key, loaded, team);
         }
-        return Kept.openWithSeed(scratch, backing, db, &s.past.?, key, &.{}, null, team);
+        return Kept.openEmpty(scratch, backing, db, &s.past.?, facts, lookup, key, team);
     }
 
     fn saveSharedCache(s: *Shelf, p: Place, scratch: A, sh: Shared) !bool {
@@ -692,6 +727,8 @@ test "project.instances multi-bin shelf shares donor graphs across targets and u
         donor_lib: usize,
         held_lib: usize,
         shared_made_lib: usize,
+        donor_count: usize,
+        has_lookup: bool,
         shared_path: []const u8,
     };
 
@@ -821,7 +858,9 @@ test "project.instances multi-bin shelf shares donor graphs across targets and u
                     }
                 }
                 const shared_path = try out_a.dupe(u8, place.shared.?.path);
+                const kept_ptr = place.kept;
                 try Shelf.close(place, target_a, true);
+                try t.expectEqual(@as(?[]align(heap.page_size_min) const u8, null), kept_ptr.mapped);
                 if (delete_shared_after_first and idx == 0) {
                     Io.Dir.cwd().deleteFile(io, shared_path) catch |err| switch (err) {
                         error.FileNotFound => {},
@@ -839,6 +878,8 @@ test "project.instances multi-bin shelf shares donor graphs across targets and u
                     .donor_lib = donor_lib,
                     .held_lib = held_lib,
                     .shared_made_lib = shared_made_lib,
+                    .donor_count = shelf.shared.donors.items.len,
+                    .has_lookup = shelf.lookup != null and shelf.lookup.?.names != null,
                     .shared_path = shared_path,
                 };
             }
@@ -873,14 +914,19 @@ test "project.instances multi-bin shelf shares donor graphs across targets and u
         }
     }
     const multi = try Multi.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b" }, true);
-    // Target 1 (bin_a) loads lib-* from disk into Shelf.seed_states and publishes `.donor`.
+    // Target 1 (bin_a) loads lib-* from disk into Shelf.seed_states and publishes `.donor` zero-copy.
     try t.expectEqual(@as(usize, 0), multi[0].made_lib);
     try t.expectEqual(@as(usize, 2), multi[0].held_lib);
+    try t.expectEqual(@as(usize, 1), multi[0].donor_count);
+    try t.expect(multi[0].has_lookup);
     // Target 2 (bin_b) runs AFTER lib-* was deleted from disk: 0 library instances re-made!
-    // It borrows lib_common via `.donor` from Target 1 and hits lib_b1..b3 from Shelf's cached LoadedSeed!
+    // It borrows lib_common via `.donor` from Target 1, hits lib_b1..b3 from Shelf's cached LoadedSeed,
+    // and reuses the existing LoadedSeed donor entry without duplicating it (`donor_count == 1`).
     try t.expectEqual(@as(usize, 0), multi[1].made_lib);
     try t.expectEqual(@as(usize, 1), multi[1].donor_lib);
     try t.expectEqual(@as(usize, 3), multi[1].held_lib);
+    try t.expectEqual(@as(usize, 1), multi[1].donor_count);
+    try t.expect(multi[1].has_lookup);
 
     // Bit-identical to fresh builds.
     const fresh_a = try Multi.run(a, t.io, lease.pool, fresh_home, &.{"bin_a"}, false);

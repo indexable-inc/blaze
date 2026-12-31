@@ -87,6 +87,36 @@ pub const LoadedSeed = struct {
     places: []const u32,
     red: DynamicBitSetUnmanaged,
     buckets: IdMap(u128, u128),
+    all_held: bool = false,
+};
+
+/// Immutable lookup tables derived once from `Facts` and `db.index`, shared across targets on one shelf.
+pub const Lookup = struct {
+    a: A,
+    buckets: IdMap(u128, u128),
+    names: ?IdMap(u128, u32) = null,
+
+    pub fn init(a: A, facts: *const Facts) A.Error!Lookup {
+        return .{ .a = a, .buckets = try facts.buckets(a) };
+    }
+
+    pub fn initNames(a: A, facts: *const Facts) A.Error!IdMap(u128, u32) {
+        var out: IdMap(u128, u32) = .empty;
+        try out.ensureTotalCapacity(a, @intCast(facts.names.len));
+        for (facts.names, 0..) |name, i| out.putAssumeCapacity(name, @intCast(i));
+        return out;
+    }
+
+    pub fn namePositions(l: *Lookup, facts: *const Facts) A.Error!*const IdMap(u128, u32) {
+        if (l.names == null) l.names = try initNames(l.a, facts);
+        return &l.names.?;
+    }
+};
+
+/// A validated reuse graph together with the world key it matched.
+pub const VerifiedGraph = struct {
+    key: Key,
+    graph: Graph,
 };
 
 /// The columns of a file, in its order: larger alignments first.
@@ -290,6 +320,8 @@ pub const Reuse = struct {
     places: []const u32 = &.{},
     /// By `flat`: what changed, or reads something that did.
     red: DynamicBitSetUnmanaged = .{},
+    /// True when `redden` short-circuited with zero invalidated units or pieces.
+    all_held: bool = false,
     /// By position times four plus `reads.Ask`: what holds as before.
     holds: DynamicBitSetUnmanaged,
     compared: usize = 0,
@@ -506,8 +538,17 @@ pub const Reuse = struct {
         return out;
     }
 
-    pub fn graphMatches(bytes: []align(16) const u8, key: Key) bool {
-        return Graph.read(bytes, key) != null;
+    /// Validates `bytes` once against `worldKey(db, facts, key, limit)` without copying or running `redden`.
+    pub fn readMatching(
+        db: *const Database,
+        facts: *const Facts,
+        key: Key,
+        bytes: []align(16) const u8,
+        limit: usize,
+    ) ?VerifiedGraph {
+        const expected = worldKey(db, facts, key, limit);
+        const g = Graph.read(bytes, expected) orelse return null;
+        return .{ .key = expected, .graph = g };
     }
 
     /// Returns the unit count from a graph header if `bytes` starts with a header matching `key`
@@ -536,83 +577,93 @@ pub const Reuse = struct {
         return r.worldUpTo(key, r.db.crates.unkept.len);
     }
 
-    /// For other answers about the same program, which have a file of their own: `old` is what it has of them, and `red`
-    /// what of it does not hold. `known` are the facts of a check that ran before. Each of the old answers is a unit,
-    /// whose name is that of the answer.
-    pub fn beside(
-        a: A,
-        backing: A,
-        db: *Database,
-        known: ?Facts,
-        key: Key,
-        bytes: []align(16) const u8,
-        seed: ?Seed,
-        workers: []const *Database.Worker,
-        team: Team,
-    ) !Reuse {
-        const facts = known orelse try Facts.read(a, backing, db, team);
-        var r: Reuse = .{
-            .a = a,
-            .backing = backing,
-            .db = db,
-            .facts = facts,
-            .buckets = try facts.buckets(a),
-            .key = undefined,
-            .holds = .{},
-        };
-        r.key = r.world(key);
-        r.read_key = r.key;
-        if (Graph.read(bytes, r.key)) |g| {
-            r.old = g;
-            if (seed) |s| {
-                const seed_key = r.worldUpTo(s.key, s.limit);
-                if (Graph.read(s.bytes, seed_key)) |sg| r.seed_units = sg.units.len;
-            }
-        } else if (seed) |s| {
-            const seed_key = r.worldUpTo(s.key, s.limit);
-            if (Graph.read(s.bytes, seed_key)) |g| {
-                r.old = g;
-                r.read_key = seed_key;
-                r.from_seed = true;
-                r.seed_units = g.units.len;
-            }
-        }
-        try r.redden(workers, team);
-        return r;
-    }
-
-    /// Parses and validates a shared library-prefix graph once so later targets on the same shelf skip re-validation.
-    pub fn loadSeed(
+    /// Opens a `beside` reuse view from an already-validated graph using shared bucket and name-position tables.
+    pub fn besideVerified(
         a: A,
         backing: A,
         db: *Database,
         known: Facts,
-        seed: Seed,
+        buckets: IdMap(u128, u128),
+        name_positions: *const IdMap(u128, u32),
+        key: Key,
+        verified: VerifiedGraph,
+        from_seed: bool,
         workers: []const *Database.Worker,
         team: Team,
-    ) !?LoadedSeed {
-        const seed_key = worldKey(db, &known, seed.key, seed.limit);
-        const g = Graph.read(seed.bytes, seed_key) orelse return null;
+    ) !Reuse {
+        const own_key = if (from_seed) worldKey(db, &known, key, db.crates.unkept.len) else verified.key;
         var r: Reuse = .{
             .a = a,
             .backing = backing,
             .db = db,
             .facts = known,
-            .buckets = try known.buckets(a),
-            .key = seed_key,
-            .read_key = seed_key,
-            .from_seed = true,
-            .seed_units = g.units.len,
-            .old = g,
+            .buckets = buckets,
+            .key = own_key,
+            .read_key = verified.key,
+            .from_seed = from_seed,
+            .seed_units = if (from_seed) verified.graph.units.len else null,
+            .old = verified.graph,
             .holds = .{},
         };
-        try r.redden(workers, team);
+        try r.reddenWith(name_positions, workers, team);
+        return r;
+    }
+
+    /// Opens an empty `beside` reuse view when neither the target's own file nor a seed matched.
+    pub fn besideEmpty(
+        a: A,
+        backing: A,
+        db: *Database,
+        known: Facts,
+        buckets: IdMap(u128, u128),
+        key: Key,
+    ) Reuse {
+        const own_key = worldKey(db, &known, key, db.crates.unkept.len);
         return .{
-            .read_key = seed_key,
+            .a = a,
+            .backing = backing,
+            .db = db,
+            .facts = known,
+            .buckets = buckets,
+            .key = own_key,
+            .read_key = own_key,
+            .holds = .{},
+        };
+    }
+
+    /// Parses and validates a shared library-prefix graph once so later targets on the same shelf skip re-validation.
+    pub fn loadSeedWithLookup(
+        a: A,
+        backing: A,
+        db: *Database,
+        known: Facts,
+        lookup: *Lookup,
+        seed: Seed,
+        workers: []const *Database.Worker,
+        team: Team,
+    ) !?LoadedSeed {
+        const verified = readMatching(db, &known, seed.key, seed.bytes, seed.limit) orelse return null;
+        const name_positions = try lookup.namePositions(&known);
+        const r = try besideVerified(
+            a,
+            backing,
+            db,
+            known,
+            lookup.buckets,
+            name_positions,
+            seed.key,
+            verified,
+            true,
+            workers,
+            team,
+        );
+        return .{
+            .read_key = verified.key,
             .old = r.old,
             .places = r.places,
             .red = r.red,
             .buckets = r.buckets,
+            .all_held = r.all_held,
         };
     }
 
@@ -638,6 +689,7 @@ pub const Reuse = struct {
             .old = loaded.old,
             .places = loaded.places,
             .red = loaded.red,
+            .all_held = loaded.all_held,
             .holds = .{},
         };
     }
@@ -651,6 +703,151 @@ pub const Reuse = struct {
             .places = try a.dupe(u32, r.places),
         };
     }
+
+    /// Clones only the subgraph reachable from `units` into `a`, renumbering the copied units to `0 .. units.len`.
+    pub fn cloneDonorSubset(r: *const Reuse, a: A, backing: A, units: []const u32) A.Error!Donor {
+        assert(r.old.units.len != 0);
+        assert(r.places.len == r.old.names.len);
+        assert(units.len != 0);
+        var scratch_arena: heap.ArenaAllocator = .init(backing);
+        defer scratch_arena.deinit();
+        var sub: SubsetCopy = .{ .s = scratch_arena.allocator(), .g = &r.old, .places = r.places };
+        if (r.old.facts.len != 0) try sub.facts.append(sub.s, r.old.facts[0]);
+        const out_units = try a.alloc(Unit, units.len);
+        for (units, out_units) |old_idx, *to| {
+            assert(old_idx < r.old.units.len);
+            const old_u = r.old.units[old_idx];
+            const new_name = try sub.copyName(old_u.what / 4);
+            to.* = .{
+                .what = new_name * 4 + old_u.what % 4,
+                .from = try sub.copyVertex(old_u.from),
+            };
+        }
+        try sub.drain();
+        assert(sub.out_places.items.len == sub.names.items.len);
+        return .{
+            .graph = .{
+                .names = if (sub.names.items.len != 0) try a.dupe(u128, sub.names.items) else &.{},
+                .facts = if (sub.facts.items.len != 0) try a.dupe(Fact, sub.facts.items) else &.{},
+                .buckets = if (sub.buckets.items.len != 0) try a.dupe(Bucket, sub.buckets.items) else &.{},
+                .steps = if (sub.steps.items.len != 0) try a.dupe(Step, sub.steps.items) else &.{},
+                .units = out_units,
+                .nodes = if (sub.nodes.items.len != 0) try a.dupe(Node, sub.nodes.items) else &.{},
+                .edges = if (sub.edges.items.len != 0) try a.dupe(Vertex, sub.edges.items) else &.{},
+            },
+            .places = if (sub.out_places.items.len != 0) try a.dupe(u32, sub.out_places.items) else &.{},
+        };
+    }
+
+    const SubsetCopy = struct {
+        s: A,
+        g: *const Graph,
+        places: []const u32,
+        names: List(u128) = .empty,
+        out_places: List(u32) = .empty,
+        facts: List(Fact) = .empty,
+        buckets: List(Bucket) = .empty,
+        steps: List(Step) = .empty,
+        nodes: List(Node) = .empty,
+        edges: List(Vertex) = .empty,
+        name_map: IdMap(u32, u32) = .empty,
+        fact_map: IdMap(u32, u32) = .empty,
+        bucket_map: IdMap(u32, u32) = .empty,
+        step_map: IdMap(u32, u32) = .empty,
+        node_map: IdMap(u32, u32) = .empty,
+        work: List(Work) = .empty,
+
+        const Work = union(enum) {
+            node: struct { old: u32, new: u32 },
+            step: struct { old: u32, new: u32 },
+        };
+
+        fn copyName(c: *SubsetCopy, old_idx: u32) A.Error!u32 {
+            const slot = try c.name_map.getOrPut(c.s, old_idx);
+            if (!slot.found_existing) {
+                const next: u32 = @intCast(c.names.items.len);
+                slot.value_ptr.* = next;
+                try c.names.append(c.s, c.g.names[old_idx]);
+                try c.out_places.append(c.s, c.places[old_idx]);
+            }
+            return slot.value_ptr.*;
+        }
+
+        fn copyVertex(c: *SubsetCopy, v: Vertex) A.Error!Vertex {
+            if (v == Vertex.nothing) return .nothing;
+            switch (v.kind) {
+                .fact => {
+                    if (v.index == 0) return .faulty;
+                    const slot = try c.fact_map.getOrPut(c.s, v.index);
+                    if (!slot.found_existing) {
+                        const old_f = c.g.facts[v.index];
+                        const new_name = try c.copyName(old_f.what / 4);
+                        const next: u32 = @intCast(c.facts.items.len);
+                        slot.value_ptr.* = next;
+                        try c.facts.append(c.s, .{
+                            .digest = old_f.digest,
+                            .what = new_name * 4 + old_f.what % 4,
+                        });
+                    }
+                    return .{ .kind = .fact, .index = @intCast(slot.value_ptr.*) };
+                },
+                .bucket => {
+                    const slot = try c.bucket_map.getOrPut(c.s, v.index);
+                    if (!slot.found_existing) {
+                        const next: u32 = @intCast(c.buckets.items.len);
+                        slot.value_ptr.* = next;
+                        try c.buckets.append(c.s, c.g.buckets[v.index]);
+                    }
+                    return .{ .kind = .bucket, .index = @intCast(slot.value_ptr.*) };
+                },
+                .node => {
+                    const slot = try c.node_map.getOrPut(c.s, v.index);
+                    if (!slot.found_existing) {
+                        const next: u32 = @intCast(c.nodes.items.len);
+                        slot.value_ptr.* = next;
+                        try c.nodes.append(c.s, .{ .start = 0, .len = 0 });
+                        try c.work.append(c.s, .{ .node = .{ .old = v.index, .new = next } });
+                    }
+                    return .{ .kind = .node, .index = @intCast(slot.value_ptr.*) };
+                },
+                .step => {
+                    const slot = try c.step_map.getOrPut(c.s, v.index);
+                    if (!slot.found_existing) {
+                        const old_s = c.g.steps[v.index];
+                        const new_name = try c.copyName(@intCast(old_s.what / width));
+                        const next: u32 = @intCast(c.steps.items.len);
+                        slot.value_ptr.* = next;
+                        try c.steps.append(c.s, .{
+                            .digest = old_s.digest,
+                            .what = @intCast(@as(usize, new_name) * width + old_s.what % width),
+                            .from = .nothing,
+                        });
+                        try c.work.append(c.s, .{ .step = .{ .old = v.index, .new = next } });
+                    }
+                    return .{ .kind = .step, .index = @intCast(slot.value_ptr.*) };
+                },
+                .unit, .piece => unreachable,
+            }
+        }
+
+        fn drain(c: *SubsetCopy) A.Error!void {
+            while (c.work.pop()) |w| switch (w) {
+                .node => |x| {
+                    const old_n = c.g.nodes[x.old];
+                    const first: u32 = @intCast(c.edges.items.len);
+                    try c.edges.ensureUnusedCapacity(c.s, old_n.len);
+                    for (c.g.edges[old_n.start..][0..old_n.len]) |e| {
+                        c.edges.appendAssumeCapacity(try c.copyVertex(e));
+                    }
+                    c.nodes.items[x.new] = .{ .start = first, .len = old_n.len };
+                },
+                .step => |x| {
+                    const from = try c.copyVertex(c.g.steps[x.old].from);
+                    c.steps.items[x.new].from = from;
+                },
+            };
+        }
+    };
 
     /// The name of old answer `i`, or null where it does not hold.
     pub fn heldBeside(r: *const Reuse, i: usize) ?u128 {
@@ -697,12 +894,24 @@ pub const Reuse = struct {
     }
 
     fn redden(r: *Reuse, workers: []const *Database.Worker, team: Team) !void {
+        return r.reddenWith(null, workers, team);
+    }
+
+    fn reddenWith(
+        r: *Reuse,
+        name_positions: ?*const IdMap(u128, u32),
+        workers: []const *Database.Worker,
+        team: Team,
+    ) !void {
         const g = &r.old;
         if (g.units.len + g.pieces.len == 0) return;
         var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         const a = arena.allocator();
-        r.places = try placesOf(r.a, r.backing, &r.facts, g);
+        r.places = if (name_positions) |at|
+            try placesOfWith(r.a, at, g)
+        else
+            try placesOf(r.a, r.backing, &r.facts, g);
         r.red = try .initEmpty(r.a, total(g));
         var queue: List(u32) = .empty;
         for (g.facts, 0..) |f, i| {
@@ -717,16 +926,39 @@ pub const Reuse = struct {
                 try queue.append(a, @intCast(i));
             }
         }
-        if (queue.items.len == 1 and !hasFaultyReader(g)) return;
+        if (queue.items.len == 1 and !hasFaultyReader(g)) {
+            r.all_held = true;
+            return;
+        }
         _ = try r.spread(a, &queue, try .of(a, g), workers, team);
     }
 
     fn hasFaultyReader(g: *const Graph) bool {
-        for (g.edges) |e| if (e == Vertex.faulty) return true;
+        const edges: []const u32 = @ptrCast(g.edges);
+        if (mem.indexOfScalar(u32, edges, @bitCast(Vertex.faulty)) != null) return true;
         for (g.steps) |s| if (s.from == Vertex.faulty) return true;
         for (g.units) |u| if (u.from == Vertex.faulty) return true;
         for (g.pieces) |p| if (p.from == Vertex.faulty) return true;
         return false;
+    }
+
+    /// Clears unreachable faulty nodes and steps after stripping faulty units so future zero-edit loads skip `Turned.of`.
+    fn clearBadVertices(k: *Keep, bad: *const DynamicBitSetUnmanaged) void {
+        const node_count = k.nodes.items.len;
+        for (k.nodes.items, 0..) |*n, ni| {
+            if (!bad.isSet(ni)) continue;
+            @memset(k.edges.items[n.start..][0..n.len], .nothing);
+            n.* = .{ .start = 0, .len = 0 };
+        }
+        for (k.steps.items, 0..) |*s, si| {
+            if (bad.isSet(node_count + si)) s.from = .nothing;
+        }
+        assert(!hasFaultyReader(&.{
+            .steps = k.steps.items,
+            .units = k.units.items,
+            .pieces = k.pieces.items,
+            .edges = k.edges.items,
+        }));
     }
 
     fn isFaulty(g: *const Graph, bad: *const DynamicBitSetUnmanaged, v: Vertex) bool {
@@ -795,10 +1027,12 @@ pub const Reuse = struct {
     const gone = math.maxInt(u32);
 
     fn placesOf(a: A, backing: A, facts: *const Facts, g: *const Graph) A.Error![]const u32 {
-        var at: IdMap(u128, u32) = .empty;
+        var at = try Lookup.initNames(backing, facts);
         defer at.deinit(backing);
-        try at.ensureTotalCapacity(backing, @intCast(facts.names.len));
-        for (facts.names, 0..) |name, i| at.putAssumeCapacity(name, @intCast(i));
+        return placesOfWith(a, &at, g);
+    }
+
+    fn placesOfWith(a: A, at: *const IdMap(u128, u32), g: *const Graph) A.Error![]const u32 {
         const places = try a.alloc(u32, g.names.len);
         for (places, g.names) |*to, name| to.* = at.get(name) orelse gone;
         return places;
@@ -1061,6 +1295,7 @@ pub const Reuse = struct {
             }
             k.units.shrinkRetainingCapacity(n);
             if (n == 0) return null;
+            clearBadVertices(&k, &bad);
         }
         const seed_world_key = r.worldUpTo(seed.key, limit);
         if (r.seed_units) |existing| {
@@ -1193,6 +1428,7 @@ pub const Reuse = struct {
                 }
             }
             k.units.shrinkRetainingCapacity(n);
+            clearBadVertices(&k, &bad);
         }
         if (crate_limit != null and k.units.items.len == 0) return null;
         return try r.writtenWithKey(a, &k, workers, team, out_key);
