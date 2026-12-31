@@ -160,7 +160,7 @@ pub const Fault = struct {
     related: ?Site = null,
     implied_by: ?Site = null,
     within: ?Within = null,
-    /// The types that `typed` is about, the temporary to name, or why a script has no output.
+    /// The type, name or literal panic message, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
     field: S = "",
@@ -643,7 +643,7 @@ const Lane = struct {
                         &.{},
                     .state = f.code.state(),
                     .codes = try typedCodes(l.keep, f.code),
-                    .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
+                    .reason = if (f.code == .literal_panic) f.left else @tagName(f.code),
                     .at = if (fieldAt(c, f)) |at| .{
                         .crate = c,
                         .place = at,
