@@ -3650,7 +3650,7 @@ fn checkedProgram(
     const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none)
         &.{}
     else
-        try mono.footprint.of(
+        try mono.footprint.ofWithTeam(
             a,
             &queries,
             root,
@@ -3660,6 +3660,7 @@ fn checkedProgram(
             product.threads,
             product.begins,
             try taken(a, root, if (dest) |d| d.select else null),
+            .{ .pool = workers },
         );
     const lowered = now();
     if (timing()) {
@@ -6739,6 +6740,115 @@ test "rust.check footprint short-circuit skips native codegen and linking withou
     try t.expectEqual(0, unmatched.status);
     try t.expectEqual(0, unmatched.kept[0]);
     try t.expectEqual(0, try runMade(a, t.io, unmatched, .{ .quiet = true }, &.{"nonexistent"}, &out.writer));
+}
+
+test "rust.check footprint parallel team matches single thread bit-for-bit" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer debug.print("{s}", .{out.written()});
+    const source =
+        \\use std::sync::atomic::{AtomicU32, Ordering};
+        \\#[blaze::footprint(clock, trusted = "samples a timer")] fn ticks() {}
+        \\#[blaze::footprint(world_clock, trusted = "virtual clock")] fn virtual_tick() -> u32 { fanout_a() }
+        \\#[blaze::footprint(location, trusted = "reads caller location")]
+        \\#[track_caller] fn where_at() -> &'static std::panic::Location<'static> { std::panic::Location::caller() }
+        \\#[blaze::footprint(hidden, trusted = "discarded")] fn discard(_: ()) { ticks(); }
+        \\#[blaze::footprint(settled, trusted = "initialized before tests")] static READY: AtomicU32 = AtomicU32::new(1);
+        \\#[blaze::footprint(sentinel, trusted = "distinguished address")] static EMPTY: AtomicU32 = AtomicU32::new(0);
+        \\#[blaze::footprint(compares, trusted = "checks identity only")] fn is_empty(p: &AtomicU32) -> bool { std::ptr::eq(p, &EMPTY) }
+        \\#[blaze::footprint(sets, trusted = "modifies env")] fn change_env() {}
+        \\#[blaze::footprint(traces, trusted = "reads backtrace")] fn trace_here() {}
+        \\static SHARED: AtomicU32 = AtomicU32::new(0);
+        \\#[inline(never)] fn leaf(x: u32) -> u32 { x.wrapping_mul(31).wrapping_add(17) }
+        \\macro_rules! make_leaves {
+        \\    ($($name:ident => $n:expr),* $(,)?) => {
+        \\        $(#[inline(never)] fn $name(x: u32) -> u32 { leaf(x ^ $n) })*
+        \\        #[inline(never)] fn fanout_a() -> u32 { 0 $(+ $name($n))* }
+        \\    };
+        \\}
+        \\make_leaves!(
+        \\    f00 => 0, f01 => 1, f02 => 2, f03 => 3, f04 => 4, f05 => 5, f06 => 6, f07 => 7,
+        \\    f08 => 8, f09 => 9, f10 => 10, f11 => 11, f12 => 12, f13 => 13, f14 => 14, f15 => 15,
+        \\    f16 => 16, f17 => 17, f18 => 18, f19 => 19, f20 => 20, f21 => 21, f22 => 22, f23 => 23,
+        \\    f24 => 24, f25 => 25, f26 => 26, f27 => 27, f28 => 28, f29 => 29, f30 => 30, f31 => 31
+        \\);
+        \\#[test] fn pure_wide() { assert!(fanout_a() > 0); discard(()); assert!(!is_empty(&READY)); }
+        \\#[test] fn world_wide() { assert!(virtual_tick() > 0); }
+        \\#[test] fn loc_a() { let _ = where_at(); assert!(fanout_a() > 0); }
+        \\#[test] fn loc_b() { let _ = where_at(); }
+        \\#[test] fn group_one() { SHARED.fetch_add(1, Ordering::Relaxed); assert!(fanout_a() > 0); }
+        \\#[test] fn group_two() { let _ = SHARED.load(Ordering::Relaxed); }
+        \\#[test] fn impure_clock() { ticks(); }
+        \\#[test] fn env_writer() { ticks(); change_env(); }
+        \\#[test] fn env_reader() { trace_here(); }
+        \\#[test] #[ignore] fn skipped_test() { assert!(fanout_a() > 0); }
+    ;
+    try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = source });
+    const loaded = try load(a, t.io, &trial.lib, trial.dir, trial.host, trial.lease.pool, &out.writer, .{
+        .tests = true,
+        .from = .fresh,
+        .depth = .graph,
+    });
+    defer if (loaded.program) |p| p.close();
+    const root_crate = loaded.package.plan.built[loaded.package.roots[0]].?;
+    var product: mono.Product = .{ .target = trial.host.convention() };
+    try mono.fromDatabase(a, loaded.db, root_crate, trial.lease.pool, &product, null);
+    var queries = loaded.db.worker(loaded.db.a, 0);
+    const multi = try pool.WorkPool.init(t.allocator, t.io, 4);
+    defer multi.deinit();
+
+    const partial = try a.alloc(bool, root_crate.tests.len);
+    for (partial, 0..) |*selected, i| selected.* = (i % 2) == 0;
+    const one_only = try a.alloc(bool, root_crate.tests.len);
+    @memset(one_only, false);
+    if (one_only.len != 0) one_only[0] = true;
+    for ([_]?[]const bool{ null, partial, one_only }) |runs| {
+        const single_tests = try mono.footprint.ofWithTeam(
+            a,
+            &queries,
+            root_crate,
+            &product.module,
+            product.owners,
+            product.spans,
+            product.threads,
+            product.begins,
+            runs,
+            .{},
+        );
+        const parallel_tests = try mono.footprint.ofWithTeam(
+            a,
+            &queries,
+            root_crate,
+            &product.module,
+            product.owners,
+            product.spans,
+            product.threads,
+            product.begins,
+            runs,
+            .{ .pool = multi },
+        );
+        try t.expectEqual(single_tests.len, parallel_tests.len);
+        for (single_tests, parallel_tests) |s, p| {
+            try t.expectEqualStrings(s.path, p.path);
+            try t.expectEqual(s.key, p.key);
+            try t.expectEqual(s.fixed, p.fixed);
+            try t.expectEqual(s.group, p.group);
+            try t.expectEqual(s.streams, p.streams);
+            try t.expectEqual(s.unread, p.unread);
+            if (s.outside) |so| {
+                try t.expectEqualStrings(so, p.outside orelse return error.TestUnexpectedResult);
+            } else {
+                try t.expect(p.outside == null);
+            }
+        }
+    }
 }
 
 test "rust.check runTests short-circuit honors rerun and child executable invalidation" {
