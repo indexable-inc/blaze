@@ -40,6 +40,12 @@ pub fn deferred(name: Str) bool {
     return eq(name, "derive") or eq(name, "derive_const");
 }
 
+fn canGenerate(c: *Crate, at: Place) !bool {
+    if (!c.atMacroLimit(at.buffer)) return true;
+    try c.fault(at, .recursion_limit, "item macro call");
+    return false;
+}
+
 pub fn attributes(c: *Crate, walk: anytype) !void {
     // Generated impls cannot add derives to the original list.
     const first = c.builtins.checked;
@@ -49,9 +55,9 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const row = c.row(d);
         if (row.kind == .constructor) continue;
         const state = &c.builtins.attributes;
-        if (state.allocator) |p| if (std.meta.eql(p, row.place))
+        if (state.allocator) |p| if (std.meta.eql(p, row.place) and try canGenerate(c, p))
             try @import("attributes.zig").allocatorShim(c, walk, d);
-        if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
+        if (state.alloc_error) |p| if (std.meta.eql(p, row.place) and try canGenerate(c, p))
             try @import("attributes.zig").failureShim(c, walk, d);
         try each(c, walk, d, c.attrs(d));
     }
@@ -87,6 +93,7 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
                     try c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
                     continue;
                 }
+                if (!try canGenerate(c, at)) continue;
                 const builtin = @import("../builtin.zig");
                 const scope = c.scope(d);
                 if (try generics.intercept(
@@ -228,9 +235,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         copy.* = copy.* or eq(name, "Copy");
         try found.append(c.work, .{ .tok = tok, .home = h, .name = name });
     }
-    if (found.items.len == 0) return;
-    if (c.atMacroLimit(at.buffer))
-        return c.fault(at, .recursion_limit, "item macro call");
+    if (found.items.len == 0 or !try canGenerate(c, at)) return;
     for (found.items) |x| {
         const tok = x.tok;
         const name = x.name;
@@ -695,6 +700,36 @@ pub fn formatterHelpers(h: *const Crate, method: Def) !Helpers {
     }
     if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
     return result;
+}
+
+test "rust.builtin an interceptor needs one expansion" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]Str{ "0", "1" }, 0..) |limit, impls| {
+        const source = try mem.concat(a, u8, &.{
+            "#![recursion_limit = \"", limit, "\"]\n",
+            \\struct Meter<T>(T);
+            \\#[blaze::intercept(Meter)] trait Gauge {}
+        });
+        const c = try @import("../crate.zig").build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = "lib.rs",
+            .source = source,
+            .read = @import("../proc.zig").Fake.read,
+            .edition = .blaze,
+        });
+        errdefer for (c.faults()) |fault| std.debug.print("{t} {s}\n", .{ fault.code, fault.text });
+        try t.expectEqual(1 - impls, c.faults().len);
+        if (impls == 0) try t.expectEqual(.recursion_limit, c.faults()[0].code);
+        try t.expectEqual(impls, mem.countScalar(@import("../defs.zig").Kind, c.rows.items(.kind), .impl));
+    }
 }
 
 test "rust.builtin foreign block derives wait for the outer attribute output" {

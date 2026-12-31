@@ -1004,7 +1004,7 @@ const Walk = struct {
     }
 
     pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
-        try w.collectOutput(.derived(w.c, scope, at), at, tokens);
+        try w.output(.derived(w.c, scope, at), at, tokens);
     }
 
     // Reject before queuing or expanding. Procedural macros run user code and builtins can reserve the next buffer.
@@ -1022,10 +1022,6 @@ const Walk = struct {
 
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         assert(!w.c.atMacroLimit(p.buffer));
-        try w.collectOutput(ctx, p, tokens);
-    }
-
-    fn collectOutput(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
         const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
             return c.fault(p, .syntax, @errorName(err));
