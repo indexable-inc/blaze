@@ -49,6 +49,16 @@ const tiny_caller_budget: usize = 4096;
 const recursive_stack_small_slot_bytes: u32 = 32;
 /// Cumulative non-small `stack_alloc` threshold (bytes) refused in recursive callers unless `#[inline(always)]`.
 const recursive_stack_limit_bytes: usize = 64;
+/// Maximum body size (instructions) for hot profiled callees in `--opt speed` builds.
+const pgo_hot_body_limit: usize = 1024;
+/// Minimum call-site block frequency (`2 * ssa.frequency.once`) treated as a hot loop site.
+const pgo_hot_site_freq: u32 = 2 * ssa.frequency.once;
+/// Minimum call-site block frequency (`ssa.frequency.once / 2`) eligible for hot-callee threshold boosts.
+const pgo_warm_site_freq: u32 = ssa.frequency.once / 2;
+/// Call-site block frequency strictly below this (`ssa.frequency.once / 8`) is profile-skewed cool.
+const pgo_cool_site_freq: u32 = ssa.frequency.once / 8;
+/// Callee sample ratio denominator for hot-callee bonuses (`callee_samples * 4 >= caller_samples`).
+const pgo_hot_callee_ratio_den: u64 = 4;
 
 /// Functions per parallel chunk in `inlineSingle` / `nativeExpressions`.
 /// Multiple of 64 (8 `u64` words = one 64-byte cache line) so per-chunk `Bitset` writes never share a word.
@@ -64,6 +74,13 @@ comptime {
     assert(tiny_caller_limit <= math.maxInt(u32));
     assert(recursive_stack_small_slot_bytes >= 32);
     assert(recursive_stack_limit_bytes > recursive_stack_small_slot_bytes);
+    assert(pgo_hot_body_limit >= 896);
+    assert(pgo_hot_body_limit <= choices.most);
+    assert(pgo_cool_site_freq > ssa.frequency.cold_weight);
+    assert(pgo_cool_site_freq < pgo_warm_site_freq);
+    assert(pgo_warm_site_freq < ssa.frequency.once);
+    assert(pgo_hot_site_freq > ssa.frequency.once);
+    assert(pgo_hot_callee_ratio_den >= 2);
 }
 
 /// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
@@ -950,7 +967,7 @@ const CallOrder = struct {
     fn init(
         a: Allocator,
         funcs: []const ssa.Function,
-        measured: usize,
+        any_profile: bool,
         work: ?*const call_graph.Work,
         restrict: ?[]const bool,
     ) !CallOrder {
@@ -967,7 +984,7 @@ const CallOrder = struct {
             root_n += 1;
         }
         const roots = roots_buf[0..root_n];
-        if (measured != 0) mem.sortUnstable(u32, roots, funcs, hotter);
+        if (any_profile) mem.sortUnstable(u32, roots, funcs, hotter);
 
         // Postorder without recursion. An address use also rules out sole use.
         const seen = try Bitset.init(a, funcs.len);
@@ -1283,17 +1300,23 @@ pub fn inlineActiveTracked(
 
     var total: u32 = 0;
 
-    var measured: usize = 0;
+    var any_profile = false;
+    for (module.functions.items) |*f| {
+        if (f.profile_count != 0) {
+            any_profile = true;
+            break;
+        }
+    }
     const eligible = if (work) |w| w.leaves else try Bitset.init(scratch, n_fns);
     for (module.functions.items, 0..) |*f, fi| {
-        if (specialize) measured += @intFromBool(f.profile_count != 0);
         if (restrict) |r| if (fi >= r.len or !r[fi]) continue;
         if (work) |w| if (!w.active[fi]) continue;
         eligible.clear(fi);
+        const hot_profiled = any_profile and f.profile_count > 0;
         const limit = switch (f.attrs.inlining) {
             .always => math.maxInt(usize),
-            .hint => @max(choices.limits.graph, max_insts *| 2),
-            .auto => @max(max_insts, choices.limits.graph),
+            .hint => @max(if (hot_profiled) pgo_hot_body_limit else choices.limits.graph, max_insts *| 2),
+            .auto => @max(max_insts, bodyLimit(.auto, hot_profiled)),
             .never => continue,
         };
         if (straight(f, limit)) eligible.set(fi);
@@ -1346,6 +1369,7 @@ pub fn inlineActiveTracked(
                 metas: []const devirt.FnMeta,
                 silent: ?Bitset,
                 speculate: bool,
+                any_profile: bool,
                 modified: ?[]bool,
                 pre_changed: []bool,
                 graphs: []Graph,
@@ -1375,7 +1399,9 @@ pub fn inlineActiveTracked(
                         self.totals[lane] += promoted;
                     }
                     self.totals[lane] += @intFromBool(quieter);
-                    if (f.attrs.inlining != .never) self.graphs[id] = classifyMeta(f, id, self.metas);
+                    if (f.attrs.inlining != .never) {
+                        self.graphs[id] = classifyMeta(f, id, self.metas, self.any_profile);
+                    }
                 }
             };
             const lanes = team.?.threadCount();
@@ -1389,6 +1415,7 @@ pub fn inlineActiveTracked(
                 .metas = metas,
                 .silent = silent,
                 .speculate = specialize,
+                .any_profile = any_profile,
                 .modified = modified,
                 .pre_changed = pre_changed,
                 .graphs = graphs,
@@ -1414,7 +1441,7 @@ pub fn inlineActiveTracked(
                     total += promoted;
                 }
                 total += @intFromBool(quieter);
-                if (f.attrs.inlining != .never) graphs[i] = classifyMeta(f, i, metas);
+                if (f.attrs.inlining != .never) graphs[i] = classifyMeta(f, i, metas, any_profile);
             }
         }
     } else {
@@ -1442,13 +1469,13 @@ pub fn inlineActiveTracked(
                 total += promoted;
             }
             total += @intFromBool(quieter);
-            if (f.attrs.inlining != .never) graphs[i] = classifyMeta(f, i, metas);
+            if (f.attrs.inlining != .never) graphs[i] = classifyMeta(f, i, metas, any_profile);
         }
     }
     if (work) |w| {
         try w.syncEdgesRestricted(module.functions.items, pre_changed, restrict);
     }
-    const order = try CallOrder.init(scratch, module.functions.items, measured, work, restrict);
+    const order = try CallOrder.init(scratch, module.functions.items, specialize and any_profile, work, restrict);
     if (hook) |h| {
         if (h.mode == .record and work != null) {
             if (specialize) {
@@ -1590,6 +1617,17 @@ pub fn inlineActiveTracked(
             }
         }
     }
+    // Frozen per-round profile metadata snapshot (matching `metas`) so serial and deferred
+    // parallel rewrites always observe identical callee masks.
+    const callee_masks: []const u32 = if (any_profile) blk: {
+        const masks = try scratch.alloc(u32, n_fns);
+        for (module.functions.items, metas, masks) |*f, meta, *dst| {
+            dst.* = calleeProfileMask(f, meta.inst_len);
+        }
+        break :blk masks;
+    } else &.{};
+    var caller_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+    defer caller_arena.deinit();
     for (0..order.ids.len) |rank| {
         const id = order.at(rank);
         if (work) |w| if (!w.active[id]) continue;
@@ -1636,16 +1674,34 @@ pub fn inlineActiveTracked(
         const initial_tiny = tiny_available;
         var selected: ArrayList(u32) = .empty;
         const caller_recursive = recursive.get(id);
-        var edges = ssa.remap.Edges{ .ops = insts.items(.op) };
+        const edges = ssa.remap.Edges{ .ops = insts.items(.op) };
         var count = edges;
+        var total_sites: usize = 0;
         while (count.next(false)) |i| {
+            total_sites += 1;
             const target = insts.items(.aux)[i];
             if (target >= n_fns) continue;
             const entry = &sites[target];
             if (entry.caller != id) entry.* = .{ .caller = @intCast(id) };
             entry.count +|= 1;
         }
-        while (edges.next(false)) |i| {
+        if (total_sites == 0) continue;
+        // Cold callers never receive hot bonuses and already enforce cold-site limits;
+        // skip per-block frequency analysis and sorting for them to keep compile work lean.
+        const prioritize_sites = any_profile and !module.functions.items[id].attrs.cold;
+        var site_cursor: SiteCursor = if (prioritize_sites) blk: {
+            _ = caller_arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            const prioritized = try collectCallSites(
+                caller_arena.allocator(),
+                &module.functions.items[id],
+                module.functions.items,
+                callee_masks,
+                total_sites,
+            );
+            break :blk .{ .prioritized = .{ .items = prioritized } };
+        } else .{ .linear = edges };
+        while (site_cursor.next()) |site_info| {
+            const i: usize = site_info.site;
             const target = insts.items(.aux)[i];
             if (hook) |h| {
                 if (h.mode == .replay and restrict != null and target < n_fns) {
@@ -1674,14 +1730,19 @@ pub fn inlineActiveTracked(
                 if (Trace.get(module, id)) |t| {
                     if (target < n_fns) {
                         const f = &module.functions.items[target];
-                        try t.refuse(target, @tagName(why), f.insts.len, bodyLimit(f.attrs.inlining));
+                        try t.refuse(
+                            target,
+                            @tagName(why),
+                            f.insts.len,
+                            bodyLimit(f.attrs.inlining, any_profile and f.profile_count > 0),
+                        );
                     }
                 }
                 if (why == .never) {
                     if (Trace.get(module, target)) |t| {
                         const f = &module.functions.items[target];
                         var plain: Graph = .{};
-                        const other = scan(f, target, module.functions.items, &plain, .auto);
+                        const other = scan(f, target, module.functions.items, &plain, .auto, any_profile);
                         const normal_room = normal_caller_limit -| (insts.len + added);
                         const tiny_room = tiny_caller_limit -| (insts.len + added);
                         const spent = (initial - available) + (initial_tiny - tiny_available);
@@ -1711,6 +1772,9 @@ pub fn inlineActiveTracked(
                             .tiny = would_be_tiny,
                             .caller_recursive = caller_recursive,
                             .return_exit = caller_recursive and isReturnExit(&module.functions.items[id], i),
+                            .any_profile = any_profile,
+                            .site_freq = site_info.freq,
+                            .site_cold = site_info.cold,
                         };
                         countOrder(t, c, other, false);
                     }
@@ -1815,6 +1879,9 @@ pub fn inlineActiveTracked(
                 .tiny = tiny,
                 .caller_recursive = caller_recursive,
                 .return_exit = caller_recursive and isReturnExit(&module.functions.items[id], i),
+                .any_profile = any_profile,
+                .site_freq = site_info.freq,
+                .site_cold = site_info.cold,
             };
             if (hook) |h| {
                 if (h.mode == .replay and
@@ -1981,6 +2048,14 @@ pub fn inlineActiveTracked(
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
         if (selected.items.len == 0) continue;
+        if (prioritize_sites and selected.items.len > 1) {
+            mem.sortUnstable(u32, selected.items, {}, std.sort.asc(u32));
+        }
+        if (selected.items.len > 1) {
+            for (selected.items[1..], selected.items[0 .. selected.items.len - 1]) |cur, prev| {
+                assert(cur > prev);
+            }
+        }
         if (work) |w| {
             const spent = (initial - available) + (initial_tiny - tiny_available);
             assert(spent <= w.remaining[id]);
@@ -2451,6 +2526,12 @@ pub const Call = struct {
     caller_recursive: bool = false,
     /// Whether this call immediately exits the caller by returning.
     return_exit: bool = false,
+    /// Whether the module carries PGO profile samples (`any_profile`).
+    any_profile: bool = false,
+    /// Estimated call-site block execution weight (`ssa.frequency.once` = entry; `0` = uncomputed).
+    site_freq: u32 = 0,
+    /// Whether the call-site block is classified cold by `ssa.frequency`.
+    site_cold: bool = false,
 
     /// What the program grows by when `cost` instructions take the place of this call. The arguments, the branch and
     /// the return go away, and the only call to a body takes the body with it.
@@ -2527,7 +2608,11 @@ fn isReturnExit(caller: *const ssa.Function, site: usize) bool {
 /// just another scalar argument. Only count a check when its outcome is known.
 fn estimate(c: Call, d: *Decision) void {
     const f = c.callee;
-    if (f.insts.len > choices.limits.graph or f.blocks.items.len == 0 or f.blocks.items.len > 64) {
+    const est_limit = if (c.any_profile and f.profile_count > 0)
+        @min(choices.most, @max(choices.limits.graph, pgo_hot_body_limit))
+    else
+        choices.limits.graph;
+    if (f.insts.len > est_limit or f.blocks.items.len == 0 or f.blocks.items.len > 64) {
         d.stack_bytes = stackBytes(f);
         return;
     }
@@ -2627,6 +2712,108 @@ pub fn why_inlined(c: Call) Decision {
 /// most of it goes away with the slots around the call.
 const cold_growth = 4;
 
+const CallSite = struct {
+    site: u32,
+    freq: u32,
+    cold: bool,
+    callee_samples: u64,
+
+    fn hotter(_: void, lhs: CallSite, rhs: CallSite) bool {
+        if (lhs.cold != rhs.cold) return !lhs.cold;
+        const ls = @as(u128, lhs.freq) * @as(u128, @max(@as(u64, 1), lhs.callee_samples));
+        const rs = @as(u128, rhs.freq) * @as(u128, @max(@as(u64, 1), rhs.callee_samples));
+        return if (ls != rs) ls > rs else lhs.site < rhs.site;
+    }
+};
+
+const SiteCursor = union(enum) {
+    linear: ssa.remap.Edges,
+    prioritized: struct { items: []const CallSite, pos: usize = 0 },
+
+    fn next(self: *SiteCursor) ?CallSite {
+        switch (self.*) {
+            .linear => |*edges| {
+                const i = edges.next(false) orelse return null;
+                return .{ .site = @intCast(i), .freq = 0, .cold = false, .callee_samples = 0 };
+            },
+            .prioritized => |*p| {
+                if (p.pos >= p.items.len) return null;
+                const item = p.items[p.pos];
+                p.pos += 1;
+                return item;
+            },
+        }
+    }
+};
+
+/// Encodes callee rarity and profile heat for `ssa.frequency.profileWithHeat`.
+/// Unmeasured or zero-length-span inlinable callees (`profile_count == 0`, `!attrs.cold`,
+/// `inlining != .never`) and `profile_cold` tiny/`#[inline]` helpers keep unknown heat so
+/// previously inlined helpers do not falsely mark their caller arms cold.
+fn calleeProfileMask(f: *const ssa.Function, inst_len: usize) u32 {
+    const source_cold = f.attrs.cold and !f.profile_cold;
+    const is_tiny_or_hint = f.attrs.inlining != .never and
+        (f.attrs.inlining == .hint or inst_len <= tiny_helper_insts);
+    const is_rare = f.attrs.noreturn_ or source_cold or (f.attrs.cold and !is_tiny_or_hint);
+    if (f.profile_count == 0 and !is_rare and f.attrs.inlining != .never) return 0;
+    return ssa.frequency.encodeMaskMeta(true, f.profile_count, is_rare);
+}
+
+fn collectCallSites(
+    tmp: Allocator,
+    caller: *const ssa.Function,
+    funcs: []const ssa.Function,
+    callee_masks: []const u32,
+    site_count: usize,
+) ![]CallSite {
+    assert(site_count != 0);
+    const blocks = caller.blocks.items;
+    assert(blocks.len != 0);
+    const prof: ?ssa.frequency.Profile = if (blocks.len > 1)
+        try ssa.frequency.profileWithHeat(
+            tmp,
+            caller,
+            u32,
+            callee_masks,
+            ssa.frequency.marked,
+            ssa.frequency.maskHeat,
+        )
+    else
+        null;
+    const out = try tmp.alloc(CallSite, site_count);
+    const ops = caller.insts.items(.op);
+    const auxs = caller.insts.items(.aux);
+    var edges = ssa.remap.Edges{ .ops = ops };
+    var blk_idx: usize = 0;
+    var n: usize = 0;
+    while (edges.next(false)) |i| {
+        while (blk_idx + 1 < blocks.len and i >= blocks[blk_idx].inst_end) blk_idx += 1;
+        assert(i >= blocks[blk_idx].inst_start);
+        assert(i < blocks[blk_idx].inst_end);
+        const target = auxs[i];
+        out[n] = .{
+            .site = @intCast(i),
+            .freq = if (prof) |p| p.often[blk_idx] else ssa.frequency.once,
+            .cold = if (prof) |p| p.cold[blk_idx] else false,
+            .callee_samples = if (target < funcs.len) funcs[target].profile_count else 0,
+        };
+        n += 1;
+    }
+    assert(n == site_count);
+    if (out.len > 1) mem.sortUnstable(CallSite, out, {}, CallSite.hotter);
+    return out;
+}
+
+fn pgoHotLimitBonus(c: Call, callee_hot: bool, site_hot_loop: bool, site_not_cool: bool) usize {
+    if (c.caller.attrs.cold) return 0;
+    if (callee_hot and site_hot_loop and c.caller.profile_count > 0) return c.limit;
+    if (callee_hot and site_not_cool) return c.limit / 2;
+    if (site_hot_loop and c.caller.profile_count > 0 and c.callee.profile_count == 0 and !c.callee.attrs.cold) {
+        return c.limit / 2;
+    }
+    return 0;
+}
+
 /// The decision if the source asked for `asked`.
 fn decide(c: Call, asked: Inlining) Decision {
     const f = c.callee;
@@ -2651,7 +2838,14 @@ fn decide(c: Call, asked: Inlining) Decision {
     estimate(c, &d);
     const total_cost = d.cost + d.trap_cost;
     d.growth = c.growth(total_cost);
-    if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
+    const profiled = c.any_profile or d.caller_samples != 0 or d.callee_samples != 0;
+    const site_hot_loop = profiled and !c.site_cold and c.site_freq >= pgo_hot_site_freq;
+    const site_not_cool = !c.site_cold and (c.site_freq == 0 or c.site_freq >= pgo_warm_site_freq);
+    const site_cool = profiled and !c.site_cold and c.site_freq != 0 and c.site_freq < pgo_cool_site_freq;
+    const callee_hot = d.callee_samples > 0 and
+        (d.callee_samples >= d.caller_samples or
+            (profiled and @as(u128, d.callee_samples) * pgo_hot_callee_ratio_den >= d.caller_samples));
+    d.limit +|= pgoHotLimitBonus(c, callee_hot, site_hot_loop, site_not_cool);
     if (c.uses == 1) d.limit +|= c.limit / 2;
     const specializes = d.direct != 0 or d.checks != 0 or d.folded != 0;
     if (specializes) d.limit +|= c.limit / 2;
@@ -2669,6 +2863,11 @@ fn decide(c: Call, asked: Inlining) Decision {
     if (c.caller_recursive and c.return_exit and f.blocks.items.len > 1)
         d.limit = @min(d.limit, tiny_helper_insts);
     if (asked == .hint) d.limit *|= 2;
+    // Throttle `.auto` inlining at profile-skewed cool sites that run far less often than caller entry.
+    if (asked == .auto and site_cool and !specializes) {
+        const scaled: usize = @intCast((@as(u128, d.limit) * c.site_freq) / ssa.frequency.once);
+        d.limit = @min(d.limit, @max(native_size, scaled));
+    }
     // Expanding the same graph at every site multiplies its branches and loops. Share the
     // allowance unless this site simplifies the graph or samples say the callee is hot.
     const repeated_floor = @min(d.limit, if (c.tiny) tiny_helper_insts else native_size);
@@ -2678,17 +2877,19 @@ fn decide(c: Call, asked: Inlining) Decision {
     const source_cold = f.attrs.cold and !f.profile_cold;
     // Zero out-of-line samples on a small or #[inline] helper do not prove its
     // call sites in non-cold callers are cold; hot sites were often already inlined.
+    const caller_or_site_cold = c.caller.attrs.cold or c.site_cold;
     const callee_cold = source_cold or
-        (f.attrs.cold and (c.caller.attrs.cold or (asked != .hint and !c.tiny)));
+        (f.attrs.cold and (caller_or_site_cold or (asked != .hint and !c.tiny)));
     if (@max(1, total_cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
     } else if (asked != .always and c.caller_recursive and d.stack_bytes >= recursive_stack_limit_bytes) {
         d.refused = .stack;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
-    } else if (asked != .always and (callee_cold or (c.caller.attrs.cold and d.growth > cold_growth))) {
+    } else if (asked != .always and (callee_cold or (caller_or_site_cold and d.growth > cold_growth))) {
         d.refused = .cold;
     } else if (asked == .auto and
+        !(callee_hot and site_hot_loop) and
         d.callee_samples != 0 and
         d.callee_samples < d.caller_samples and
         @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, choices.limits.graph) * d.callee_samples)
@@ -2701,7 +2902,10 @@ fn decide(c: Call, asked: Inlining) Decision {
 /// Counts a decision about a body that says `always` or `never`, and whether it would be another one without that.
 /// `plain` is what a scan without the attribute says of the body.
 fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) void {
-    const without = plain == null and c.callee.insts.len <= choices.limits.graph and decide(c, .auto).refused == null;
+    const hot_profiled = c.any_profile and c.callee.profile_count > 0;
+    const without = plain == null and
+        c.callee.insts.len <= bodyLimit(.auto, hot_profiled) and
+        decide(c, .auto).refused == null;
     trace.asked.decisions += 1;
     if (without != copied) trace.asked.changed += 1;
 }
@@ -2925,11 +3129,12 @@ fn effectiveAvailable(tiny: bool, fits_normal_room: bool, available: usize, tiny
 }
 
 /// The longest body that a call may bring in, whatever the call saves.
-fn bodyLimit(asked: Inlining) usize {
+fn bodyLimit(asked: Inlining, hot_profiled: bool) usize {
     return switch (asked) {
         .always => 1024,
-        .hint => 896,
-        .auto, .never => choices.limits.graph,
+        .hint => if (hot_profiled) pgo_hot_body_limit else 896,
+        .auto => if (hot_profiled) @max(choices.limits.graph, pgo_hot_body_limit) else choices.limits.graph,
+        .never => choices.limits.graph,
     };
 }
 
@@ -2937,22 +3142,29 @@ fn bodyLimit(asked: Inlining) usize {
 /// is copied like any other.
 fn classify(f: *const ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
     var graph: Graph = .{};
-    graph.refused = scan(f, id, funcs, &graph, f.attrs.inlining);
+    graph.refused = scan(f, id, funcs, &graph, f.attrs.inlining, false);
     return graph;
 }
 
-fn classifyMeta(f: *const ssa.Function, id: usize, metas: []const devirt.FnMeta) Graph {
+fn classifyMeta(f: *const ssa.Function, id: usize, metas: []const devirt.FnMeta, any_profile: bool) Graph {
     var graph: Graph = .{};
-    graph.refused = scan(f, id, metas, &graph, f.attrs.inlining);
+    graph.refused = scan(f, id, metas, &graph, f.attrs.inlining, any_profile);
     return graph;
 }
 
-fn scan(f: *const ssa.Function, id: usize, callees: anytype, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
+fn scan(
+    f: *const ssa.Function,
+    id: usize,
+    callees: anytype,
+    graph: *Graph,
+    asked: Inlining,
+    any_profile: bool,
+) ?call_graph.Refusal {
     const is_meta = @TypeOf(callees) == []const devirt.FnMeta;
     const blocks = f.blocks.items;
     if (blocks.len == 0) return .external;
     if (tails(f)) return .tail;
-    if (blocks.len > 64 or f.insts.len > bodyLimit(asked)) return .size;
+    if (blocks.len > 64 or f.insts.len > bodyLimit(asked, any_profile and f.profile_count > 0)) return .size;
     assert(blocks[0].inst_start == 0);
     if (f.ret_type.isPair()) {
         const bw = f.ret_type.byteWidth();
@@ -5141,6 +5353,401 @@ test "inliner inlineSingle serial and parallel produce identical SSA across mult
             try t.expectEqualSlices(ssa.BlockInfo, sf.blocks.items, pf.blocks.items);
             try t.expectEqualSlices(ssa.ValueId, sf.call_args.items, pf.call_args.items);
             try t.expectEqualSlices(ssa.PhiIncoming, sf.phi_incomings.items, pf.phi_incomings.items);
+        }
+    }
+}
+
+fn buildLinearAutoFn(a: Allocator, name: []const u8, ops_count: usize) !ssa.Function {
+    var b = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    var x = try b.param(0);
+    const k = try b.constU64(3);
+    for (0..ops_count) |_| {
+        x = try b.mul(x, k);
+        x = try b.bitXor(x, k);
+    }
+    try b.ret(x);
+    return b.finish();
+}
+
+fn buildGraphAutoFn(a: Allocator, name: []const u8, half_ops: usize) !ssa.Function {
+    var b = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    b.switchToBlock(entry);
+    const x0 = try b.param(0);
+    const k = try b.constU64(5);
+    const cond = try b.cmp(.cmp_ne, x0, try b.constU64(0));
+    try b.branch(cond, left, right);
+    b.switchToBlock(left);
+    var lx = x0;
+    for (0..half_ops) |_| {
+        lx = try b.mul(lx, k);
+        lx = try b.add(lx, x0);
+    }
+    try b.ret(lx);
+    b.switchToBlock(right);
+    var rx = x0;
+    for (0..half_ops) |_| {
+        rx = try b.bitXor(rx, k);
+        rx = try b.add(rx, x0);
+    }
+    try b.ret(rx);
+    return b.finish();
+}
+
+test "inliner PGO inlines hot loop call sites above default leaf and graph limits while unprofiled stays out" {
+    const t = testing;
+    const a = t.allocator;
+
+    // 1. Hot leaf (~244 insts > choices.limits.leaf = 155, uses = 2) inside a hot loop with callee < caller.
+    for ([_]bool{ false, true }) |with_pgo| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var leaf = try buildLinearAutoFn(a, "hot_leaf", 120);
+        try t.expect(leaf.insts.len > choices.limits.leaf);
+        if (with_pgo) leaf.profile_count = 2000;
+        const leaf_id = try m.addFunction(a, leaf);
+
+        // Two callers so `uses == 2` (no sole-use bonus).
+        var loop_b = try ssa.SsaBuilder.init(a, "hot_loop_caller", &.{.u64}, .u64);
+        defer loop_b.deinit();
+        const entry = try loop_b.createBlock();
+        const head = try loop_b.createBlock();
+        const body = try loop_b.createBlock();
+        const exit = try loop_b.createBlock();
+        loop_b.switchToBlock(entry);
+        const n = try loop_b.param(0);
+        try loop_b.jump(head);
+        loop_b.switchToBlock(head);
+        try loop_b.branch(n, body, exit);
+        loop_b.switchToBlock(body);
+        const step = try loop_b.call(leaf_id, .u64, &.{n});
+        try loop_b.branch(step, head, exit);
+        loop_b.switchToBlock(exit);
+        try loop_b.ret(n);
+        var loop_caller = try loop_b.finish();
+        if (with_pgo) loop_caller.profile_count = 5000;
+        const loop_id = try m.addFunction(a, loop_caller);
+
+        var other_b = try ssa.SsaBuilder.init(a, "other_caller", &.{.u64}, .u64);
+        defer other_b.deinit();
+        other_b.switchToBlock(try other_b.createBlock());
+        try other_b.ret(try other_b.call(leaf_id, .u64, &.{try other_b.param(0)}));
+        _ = try m.addFunction(a, try other_b.finish());
+
+        const inlined = try inlineSmallFunctions(a, &m, choices.limits.leaf);
+        try ssa.validateModule(a, &m);
+        const remaining = mem.countScalar(ssa.Op, m.functions.items[loop_id].insts.items(.op), .call);
+        if (with_pgo) {
+            try t.expect(inlined >= 1);
+            try t.expectEqual(@as(usize, 0), remaining);
+        } else {
+            try t.expectEqual(@as(u32, 0), inlined);
+            try t.expectEqual(@as(usize, 1), remaining);
+        }
+    }
+
+    // 2. Hot multi-block .auto graph (~820 insts > choices.limits.graph = 768, <= pgo_hot_body_limit = 1024).
+    for ([_]bool{ false, true }) |with_pgo| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var graph_fn = try buildGraphAutoFn(a, "hot_graph", 200);
+        try t.expect(graph_fn.insts.len > choices.limits.graph);
+        try t.expect(graph_fn.insts.len <= pgo_hot_body_limit);
+        if (with_pgo) graph_fn.profile_count = 4000;
+        const graph_id = try m.addFunction(a, graph_fn);
+
+        var loop_b = try ssa.SsaBuilder.init(a, "graph_loop_caller", &.{.u64}, .u64);
+        defer loop_b.deinit();
+        const entry = try loop_b.createBlock();
+        const head = try loop_b.createBlock();
+        const body = try loop_b.createBlock();
+        const exit = try loop_b.createBlock();
+        loop_b.switchToBlock(entry);
+        const n = try loop_b.param(0);
+        try loop_b.jump(head);
+        loop_b.switchToBlock(head);
+        try loop_b.branch(n, body, exit);
+        loop_b.switchToBlock(body);
+        const step = try loop_b.call(graph_id, .u64, &.{n});
+        try loop_b.branch(step, head, exit);
+        loop_b.switchToBlock(exit);
+        try loop_b.ret(n);
+        var loop_caller = try loop_b.finish();
+        if (with_pgo) loop_caller.profile_count = 5000;
+        const loop_id = try m.addFunction(a, loop_caller);
+
+        var other_b = try ssa.SsaBuilder.init(a, "other_graph_caller", &.{.u64}, .u64);
+        defer other_b.deinit();
+        other_b.switchToBlock(try other_b.createBlock());
+        try other_b.ret(try other_b.call(graph_id, .u64, &.{try other_b.param(0)}));
+        _ = try m.addFunction(a, try other_b.finish());
+
+        const inlined = try inlineSmallFunctions(a, &m, choices.limits.leaf);
+        try ssa.validateModule(a, &m);
+        const remaining = mem.countScalar(ssa.Op, m.functions.items[loop_id].insts.items(.op), .call);
+        if (with_pgo) {
+            try t.expect(inlined >= 1);
+            try t.expectEqual(@as(usize, 0), remaining);
+        } else {
+            try t.expectEqual(@as(u32, 0), inlined);
+            try t.expectEqual(@as(usize, 1), remaining);
+        }
+    }
+}
+
+test "inliner PGO keeps cold arm and zero-count call sites out-of-line even for hot shared helpers" {
+    const t = testing;
+    const a = t.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+
+    // 0: hot shared helper (~44 insts, profile_count = 5000) called in BOTH hot arm and cold arm.
+    var shared = try buildLinearAutoFn(a, "shared_hot", 20);
+    shared.profile_count = 5000;
+    const shared_id = try m.addFunction(a, shared);
+
+    // 1: emitted zero-sample cold handler (profile_cold = true, non-tiny).
+    var cold_sink = try buildLinearAutoFn(a, "cold_sink", 20);
+    cold_sink.attrs.cold = true;
+    cold_sink.profile_cold = true;
+    const cold_sink_id = try m.addFunction(a, cold_sink);
+
+    // 2: unmeasured previously-inlined non-cold helper (profile_count = 0, !attrs.cold) in a normal arm.
+    const unmeasured = try buildLinearAutoFn(a, "unmeasured_mid", 20);
+    const unmeasured_id = try m.addFunction(a, unmeasured);
+
+    // 3: hot caller: hot_arm calls shared + unmeasured; cold_arm calls shared then cold_sink.
+    var cb = try ssa.SsaBuilder.init(a, "mixed_arms", &.{.u64}, .u64);
+    defer cb.deinit();
+    const entry = try cb.createBlock();
+    const hot_arm = try cb.createBlock();
+    const cold_prep = try cb.createBlock();
+    const cold_arm = try cb.createBlock();
+    const join = try cb.createBlock();
+    cb.switchToBlock(entry);
+    const x = try cb.param(0);
+    try cb.branch(x, hot_arm, cold_prep);
+    cb.switchToBlock(hot_arm);
+    const h1 = try cb.call(shared_id, .u64, &.{x});
+    const h2 = try cb.call(unmeasured_id, .u64, &.{h1});
+    try cb.writeVar(0, hot_arm, h2);
+    try cb.jump(join);
+    cb.switchToBlock(cold_prep);
+    const c1 = try cb.call(shared_id, .u64, &.{x});
+    try cb.jump(cold_arm);
+    cb.switchToBlock(cold_arm);
+    const c2 = try cb.call(cold_sink_id, .u64, &.{c1});
+    try cb.writeVar(0, cold_arm, c2);
+    try cb.jump(join);
+    cb.switchToBlock(join);
+    try cb.ret(try cb.readVar(0, join));
+    var caller = try cb.finish();
+    caller.profile_count = 5000;
+    const caller_id = try m.addFunction(a, caller);
+
+    // Keep extra uses so none of the callees get sole-use 0-growth bypass.
+    var pin_b = try ssa.SsaBuilder.init(a, "pin_uses", &.{.u64}, .u64);
+    defer pin_b.deinit();
+    pin_b.switchToBlock(try pin_b.createBlock());
+    const px = try pin_b.param(0);
+    const p1 = try pin_b.call(shared_id, .u64, &.{px});
+    const p2 = try pin_b.call(unmeasured_id, .u64, &.{p1});
+    try pin_b.ret(try pin_b.call(cold_sink_id, .u64, &.{p2}));
+    var pin_fn = try pin_b.finish();
+    pin_fn.attrs.cold = true;
+    pin_fn.profile_cold = true;
+    _ = try m.addFunction(a, pin_fn);
+
+    _ = try inlineSmallFunctions(a, &m, choices.limits.leaf);
+    try ssa.validateModule(a, &m);
+
+    const got = &m.functions.items[caller_id];
+    var kept_shared: usize = 0;
+    var kept_cold_sink: usize = 0;
+    var kept_unmeasured: usize = 0;
+    for (got.insts.items(.op), got.insts.items(.aux)) |op, target| {
+        if (op != .call) continue;
+        if (target == shared_id) kept_shared += 1;
+        if (target == cold_sink_id) kept_cold_sink += 1;
+        if (target == unmeasured_id) kept_unmeasured += 1;
+    }
+    // `shared_hot` inlined in hot_arm (0 remaining there) but stayed out-of-line in cold_prep (1 remaining).
+    try t.expectEqual(@as(usize, 1), kept_shared);
+    // `cold_sink` stayed out-of-line; unmeasured non-cold helper in hot_arm inlined cleanly.
+    try t.expectEqual(@as(usize, 1), kept_cold_sink);
+    try t.expectEqual(@as(usize, 0), kept_unmeasured);
+
+    // Also verify profile-skewed cool arm (`site_freq < once / 8`) throttles .auto inlining.
+    const any_call_site = mem.findScalar(ssa.Op, got.insts.items(.op), .call).?;
+    const cool_d = why_inlined(.{
+        .caller = got,
+        .site = any_call_site,
+        .callee = &m.functions.items[unmeasured_id],
+        .uses = 2,
+        .limit = choices.limits.leaf,
+        .available = choices.limits.caller,
+        .program = choices.limits.caller,
+        .room = normal_caller_limit,
+        .raw = m.functions.items[unmeasured_id].insts.len,
+        .any_profile = true,
+        .site_freq = pgo_cool_site_freq - 1,
+        .site_cold = false,
+    });
+    try t.expectEqual(@as(?call_graph.Refusal, .cost), cool_d.refused);
+}
+
+test "inliner PGO prioritizes hot loop call sites over earlier warm sites under tight caller budget" {
+    const t = testing;
+    const a = t.allocator;
+
+    for ([_]bool{ false, true }) |with_pgo| {
+        var m: Module = .{};
+        defer m.deinit(a);
+
+        // 0: earlier warm callee (~64 insts)
+        var warm_fn = try buildLinearAutoFn(a, "warm_fn", 30);
+        if (with_pgo) warm_fn.profile_count = 50;
+        const warm_id = try m.addFunction(a, warm_fn);
+
+        // 1: later hot loop callee (~64 insts)
+        var hot_fn = try buildLinearAutoFn(a, "hot_fn", 30);
+        if (with_pgo) hot_fn.profile_count = 5000;
+        const hot_id = try m.addFunction(a, hot_fn);
+
+        // 2: caller calls warm_fn in entry BEFORE calling hot_fn inside a loop.
+        var cb = try ssa.SsaBuilder.init(a, "budget_caller", &.{.u64}, .u64);
+        defer cb.deinit();
+        const entry = try cb.createBlock();
+        const head = try cb.createBlock();
+        const body = try cb.createBlock();
+        const exit = try cb.createBlock();
+        cb.switchToBlock(entry);
+        const x = try cb.param(0);
+        const w = try cb.call(warm_id, .u64, &.{x});
+        try cb.jump(head);
+        cb.switchToBlock(head);
+        try cb.branch(w, body, exit);
+        cb.switchToBlock(body);
+        const h = try cb.call(hot_id, .u64, &.{w});
+        try cb.branch(h, head, exit);
+        cb.switchToBlock(exit);
+        try cb.ret(w);
+        var caller = try cb.finish();
+        if (with_pgo) caller.profile_count = 5000;
+        const caller_id = try m.addFunction(a, caller);
+
+        // Extra cold caller so both callees have uses == 2.
+        var pin_b = try ssa.SsaBuilder.init(a, "pin", &.{.u64}, .u64);
+        defer pin_b.deinit();
+        pin_b.switchToBlock(try pin_b.createBlock());
+        const px = try pin_b.param(0);
+        try pin_b.ret(try pin_b.call(hot_id, .u64, &.{try pin_b.call(warm_id, .u64, &.{px})}));
+        var pin_fn = try pin_b.finish();
+        pin_fn.attrs.cold = true;
+        _ = try m.addFunction(a, pin_fn);
+
+        // Tight caller budget: enough for exactly ONE ~60-cost callee, not both.
+        var work = try call_graph.Work.init(a, m.functions.items.len);
+        defer {
+            work.leaves.deinit(a);
+            a.free(work.active);
+            a.free(work.remaining);
+            a.free(work.graphs);
+            for (work.edges) |*e| e.deinit(a);
+            a.free(work.edges);
+            a.free(work.edges_ready);
+        }
+        work.remaining[caller_id] = 80;
+        const inlined = try inlineActive(a, &m, choices.limits.leaf, null, false, null, &work);
+        try ssa.validateModule(a, &m);
+        try t.expectEqual(@as(u32, 1), inlined);
+
+        const got = &m.functions.items[caller_id];
+        var kept_warm: usize = 0;
+        var kept_hot: usize = 0;
+        for (got.insts.items(.op), got.insts.items(.aux)) |op, target| {
+            if (op != .call) continue;
+            if (target == warm_id) kept_warm += 1;
+            if (target == hot_id) kept_hot += 1;
+        }
+        if (with_pgo) {
+            try t.expectEqual(@as(usize, 0), kept_hot);
+            try t.expectEqual(@as(usize, 1), kept_warm);
+        } else {
+            try t.expectEqual(@as(usize, 1), kept_hot);
+            try t.expectEqual(@as(usize, 0), kept_warm);
+        }
+    }
+}
+
+test "inliner PGO output is deterministic across serial and parallel execution" {
+    const t = testing;
+    const buildMod = struct {
+        fn make(a: Allocator) !Module {
+            var m: Module = .{};
+            var hot_a = try buildLinearAutoFn(a, "hot_a", 100);
+            hot_a.profile_count = 4000;
+            const hot_a_id = try m.addFunction(a, hot_a);
+
+            var hot_b = try buildLinearAutoFn(a, "hot_b", 20);
+            hot_b.profile_count = 6000;
+            const hot_b_id = try m.addFunction(a, hot_b);
+
+            var cold_c = try buildLinearAutoFn(a, "cold_c", 20);
+            cold_c.attrs.cold = true;
+            cold_c.profile_cold = true;
+            const cold_c_id = try m.addFunction(a, cold_c);
+
+            for (0..16) |k| {
+                var cb = try ssa.SsaBuilder.init(a, "worker", &.{.u64}, .u64);
+                defer cb.deinit();
+                const entry = try cb.createBlock();
+                const loop = try cb.createBlock();
+                const cold_arm = try cb.createBlock();
+                const exit = try cb.createBlock();
+                cb.switchToBlock(entry);
+                const x = try cb.param(0);
+                try cb.branch(x, loop, cold_arm);
+                cb.switchToBlock(loop);
+                const a1 = try cb.call(hot_a_id, .u64, &.{x});
+                const b1 = try cb.call(hot_b_id, .u64, &.{a1});
+                try cb.branch(b1, loop, exit);
+                cb.switchToBlock(cold_arm);
+                _ = try cb.call(cold_c_id, .u64, &.{x});
+                try cb.jump(exit);
+                cb.switchToBlock(exit);
+                try cb.ret(try cb.add(x, try cb.constU64(k)));
+                var f = try cb.finish();
+                f.profile_count = 5000 - @as(u64, @intCast(k)) * 100;
+                _ = try m.addFunction(a, f);
+            }
+            return m;
+        }
+    }.make;
+
+    const team = try pool.WorkPool.init(t.allocator, t.io, 4);
+    defer team.deinit();
+    for ([_]bool{ true, false }) |specialize| {
+        var serial_arena = heap.ArenaAllocator.init(t.allocator);
+        defer serial_arena.deinit();
+        var serial_m = try buildMod(serial_arena.allocator());
+        _ = try inlineActive(serial_arena.allocator(), &serial_m, choices.limits.leaf, null, specialize, null, null);
+        try ssa.validateModule(serial_arena.allocator(), &serial_m);
+
+        var par_arena = heap.ArenaAllocator.init(t.allocator);
+        defer par_arena.deinit();
+        var par_m = try buildMod(par_arena.allocator());
+        _ = try inlineActive(par_arena.allocator(), &par_m, choices.limits.leaf, null, specialize, team, null);
+        try ssa.validateModule(par_arena.allocator(), &par_m);
+
+        try t.expectEqual(serial_m.functions.items.len, par_m.functions.items.len);
+        for (serial_m.functions.items, par_m.functions.items) |*sf, *pf| {
+            try t.expectEqual(ssa.digest.of(sf), ssa.digest.of(pf));
         }
     }
 }
