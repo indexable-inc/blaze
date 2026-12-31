@@ -19,7 +19,7 @@
 const std = @import("std");
 const hir = @import("hir.zig");
 const typed = @import("typed.zig");
-const Refusal = @import("../state.zig").Refusal;
+const diagnostic = @import("../state.zig");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
@@ -218,8 +218,8 @@ pub const Checked = union(enum) {
         capture: ?ty.Ty = null,
 
         /// For who asks for the body and leaves this at its own definition.
-        pub fn reason(f: Fault, a: A) A.Error!Str {
-            return Refusal.write(a, @tagName(f.code), f.left);
+        pub fn refusal(f: Fault, q: *Worker) A.Error!diagnostic.Kept {
+            return .inBody(q, f.body, .typed, f.code, f.left);
         }
     };
     pub const Refused = struct {
@@ -582,8 +582,7 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
         .errors => |list| list,
         .faults => |fs| {
             const f = fs[0];
-            const reason = try Refusal.write(q.a, @tagName(f.code), try leftText(q, at.ts, f));
-            return q.inBody(d, f.body, f.code.state(), reason);
+            return q.repeat(d, try .inBody(q, f.body, .typed, f.code, try leftText(q, at.ts, f)));
         },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))
@@ -933,7 +932,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
-        .faults => |fs| q.inBody(owner, fs[0].body, fs[0].code.state(), try fs[0].reason(q.a)),
+        .faults => |fs| q.repeat(owner, try fs[0].refusal(q)),
         .refused => |r| r.answer(q, owner),
     };
 }
@@ -1038,7 +1037,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
-        .faults => |fs| return q.inBody(owner, fs[0].body, fs[0].code.state(), try fs[0].reason(q.a)),
+        .faults => |fs| return q.repeat(owner, try fs[0].refusal(q)),
         .refused => |r| return r.answer(q, owner),
     }
     return error.GapOpaqueDefinition;

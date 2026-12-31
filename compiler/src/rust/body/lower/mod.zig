@@ -334,13 +334,10 @@ fn Builder(comptime Names: type) type {
         /// Reads the attributes of `n`, a part of the body. The caller puts the answer back into `wraps` after it.
         pub fn heed(b: *B, n: I) ?overflow.Level {
             const outside = b.wraps;
-            const attrs = b.tree().leveling(n);
-            if (attrs.len == 0) return outside;
-            const src = b.source();
-            b.wraps = overflow.Level.scoped(
-                b.wraps,
-                overflow.said(b.symbols, &src.tokens, &src.tree, src.tree.list(attrs)),
-            );
+            if (comptime @TypeOf(b.names.*) == crate.Crate) {
+                if (b.tree().leveling(n).len != 0)
+                    b.wraps = overflow.Level.scoped(outside, b.names.body_levels.get(b.placeOf(n)));
+            }
             return outside;
         }
 

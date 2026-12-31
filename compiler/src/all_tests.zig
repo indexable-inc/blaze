@@ -328,7 +328,6 @@ comptime {
     _ = @import("rust/rustc.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
-    _ = @import("rust/state.zig");
     _ = @import("rust/symbols.zig");
     _ = @import("rust/syntax/attrs.zig");
     _ = @import("rust/syntax/expr.zig");

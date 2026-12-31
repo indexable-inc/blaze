@@ -28,6 +28,7 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const mem = std.mem;
 const testing = std.testing;
+const heap = std.heap;
 
 /// rustc gives this error no number: "lifetime may not live long enough".
 pub const lifetime = 1;
@@ -109,28 +110,19 @@ pub const Within = struct {
     left: S,
     evaluated: S,
 
-    /// Null for a reason that no body gave.
-    fn read(reason: S) ?Within {
-        const r: Refusal = .read(reason);
-        const code: BodyCode = if (std.meta.stringToEnum(typed_tree.Code, r.code)) |code|
-            .{ .typed = code }
-        else
-            .{ .flow = std.meta.stringToEnum(FlowCode, r.code) orelse return null };
-        // Flow leaves nothing but its code. An item can say "bound lifetimes of a trait".
-        if (code == .flow and r.left.len != 0) return null;
-        return .{ .code = code, .left = r.left, .evaluated = r.evaluated };
+    fn read(q: *Database.Worker, kept: ?Refusal) ?Within {
+        const r = kept orelse return null;
+        const code: BodyCode = switch (r.code) {
+            .typed => |n| .{ .typed = @fromBackingInt(n) },
+            .flow => |n| .{ .flow = @fromBackingInt(n) },
+        };
+        return .{ .code = code, .left = q.text(r.left), .evaluated = q.text(r.evaluated) };
     }
 };
 
-pub const BodyCode = union(enum) {
+pub const BodyCode = union(std.meta.Tag(Refusal.Code)) {
     typed: typed_tree.Code,
     flow: FlowCode,
-
-    comptime {
-        // `Within.read` would take one of two with the same name for the other.
-        @setEvalBranchQuota(100_000);
-        for (std.meta.fieldNames(FlowCode)) |name| std.debug.assert(!@hasField(typed_tree.Code, name));
-    }
 
     pub fn cause(x: BodyCode) Cause {
         return switch (x) {
@@ -357,12 +349,12 @@ const Lane = struct {
     q: Database.Worker,
     /// Answers and faults live as long as the session.
     keep: A,
-    scratch: std.heap.ArenaAllocator,
+    scratch: heap.ArenaAllocator,
     local: ty.Types.Local = undefined,
     ts: ty.Types = undefined,
     cache: flows.Cache = .{},
     /// The large ones of `cache`.
-    tables: std.heap.ArenaAllocator,
+    tables: heap.ArenaAllocator,
     depth: Depth,
     faults: ArrayList(Fault) = .empty,
     /// Definitions with a fault in their body.
@@ -415,7 +407,7 @@ const Lane = struct {
             if (f.node != .none) place.node = f.node;
             const other = f.other_impl;
             const reason = l.q.text(f.reason);
-            const within: ?Within = .read(reason);
+            const within = Within.read(&l.q, f.within);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
@@ -1520,15 +1512,42 @@ test "rust.check a fault of an item has the number that its reason starts with" 
     }
 }
 
-test "rust.check the reason of an item says which step refused a body, if one did" {
-    const t = testing;
-    for ([_]struct { S, ?BodyCode }{
-        .{ "mismatched_types u8", .{ .typed = .mismatched_types } },
-        .{ "moved", .{ .flow = .moved } },
-        .{ "moved while evaluating `two`", .{ .flow = .moved } },
-        .{ "bound lifetimes of a trait", null },
-        .{ "E0204", null },
-    }) |case| try t.expectEqualDeep(case[1], if (Within.read(case[0])) |x| x.code else null);
+test "rust.check a repeated body fault keeps its code, type and evaluation context" {
+    const Kept = @import("state.zig").Kept;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("session.zig").Session.init(a, &.{});
+    var db = try session.queries(1);
+    var q = db.worker(a, 0);
+    const d = Def.fromRaw(0);
+    const left = "K<\"a while evaluating b\">";
+    for ([_]struct { BodyCode, S, S, []const S }{
+        .{ .{ .typed = .mismatched_types }, "", "", &.{} },
+        .{ .{ .typed = .integer_out_of_range }, "u8", "", &.{} },
+        .{ .{ .typed = .mismatched_types }, "&mut i64", "`X`", &.{"X"} },
+        .{ .{ .typed = .mismatched_types }, left, "`X`", &.{"X"} },
+        .{ .{ .typed = .no_method }, "&str", "`f` while evaluating `X`", &.{ "f", "X" } },
+        .{ .{ .typed = .no_method }, "", "`f`", &.{"f"} },
+        .{ .{ .flow = .mismatched }, "", "", &.{} },
+        .{ .{ .flow = .moved }, "", "`two`", &.{"two"} },
+    }) |case| {
+        const code, const ty_text, const context, const calls = case;
+        var kept = switch (code) {
+            inline else => |c, step| try Kept.inBody(&q, d, step, c, ty_text),
+        };
+        for (calls) |name| kept = try kept.during(&q, a, name);
+        try testing.expectEqual(error.Reported, q.repeat(d, kept));
+        const found = q.behind(error.Reported).?.kept();
+        try testing.expectEqualDeep(
+            Within{ .code = code, .left = ty_text, .evaluated = context },
+            Within.read(&q, found.within).?,
+        );
+    }
+    for ([_]S{ "moved", "bound lifetimes of a trait", "E0204" }) |reason| {
+        try testing.expectEqual(error.Reported, q.fail(d, reason));
+        try testing.expectEqual(null, q.behind(error.Reported).?.within);
+    }
 }
 
 test "rust.check a check pauses only where a crate ends" {
@@ -1549,7 +1568,7 @@ test "rust.check a check pauses only where a crate ends" {
 fn checkUnderPressure(backing: A) !void {
     // Rebuild the session each time so interning and cached queries cannot
     // remove an allocation from the next replay. Scratch uses backing directly.
-    var arena = std.heap.ArenaAllocator.init(backing);
+    var arena = heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
     var session = try @import("session.zig").Session.init(a, &.{});

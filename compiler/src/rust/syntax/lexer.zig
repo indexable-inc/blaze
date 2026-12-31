@@ -385,10 +385,12 @@ test "all token columns and counts match scalar scans through four vectors" {
 
 /// The value of a byte or character literal, quotes included. Null when it is malformed.
 pub fn charValue(raw: []const u8) ?u32 {
-    const s = if (raw.len != 0 and raw[0] == 'b') raw[1..] else raw;
+    const byte = raw.len != 0 and raw[0] == 'b';
+    const s = if (byte) raw[1..] else raw;
     if (s.len < 3 or s[0] != '\'' or s[s.len - 1] != '\'') return null;
     const body = s[1 .. s.len - 1];
     if (body[0] != '\\') {
+        if (byte and !std.ascii.isAscii(body[0])) return null;
         return if (unicode.utf8ValidateSlice(body) and
             (unicode.utf8ByteSequenceLength(body[0]) catch return null) == body.len)
             unicode.utf8Decode(body) catch null
@@ -404,18 +406,19 @@ pub fn charValue(raw: []const u8) ?u32 {
         else => null,
     };
     if (body.len == 4 and body[1] == 'x') return fmt.parseInt(u8, body[2..], 16) catch null;
-    if (body.len < 5 or !mem.startsWith(u8, body, "\\u{") or body[body.len - 1] != '}') return null;
+    if (byte or body.len < 5 or !mem.startsWith(u8, body, "\\u{") or body[body.len - 1] != '}') return null;
     const cp = fmt.parseInt(u21, body[3 .. body.len - 1], 16) catch return null;
     return if (unicode.utf8ValidCodepoint(cp)) cp else null;
 }
 
 test "charValue decodes every escape and refuses malformed literals" {
     const cases = [_]struct { []const u8, ?u32 }{
-        .{ "'a'", 'a' },       .{ "b'('", '(' },             .{ "'\\''", '\'' }, .{ "b'\\\\'", '\\' },
-        .{ "b'\\xff'", 0xff }, .{ "'\\u{1F600}'", 0x1f600 },
+        .{ "'a'", 'a' },         .{ "b'('", '(' },             .{ "'\\''", '\'' }, .{ "b'\\\\'", '\\' },
+        .{ "b'\\xff'", 0xff },   .{ "'\\u{1F600}'", 0x1f600 },
         .{ "'é'", 0xe9 },
-        .{ "'\\0'", 0 },       .{ "'\\u{D800}'", null },     .{ "'ab'", null },  .{ "'\\q'", null },
-        .{ "''", null },
+        .{ "b'é'", null },
+        .{ "b'\\u{ff}'", null }, .{ "b'\\u{100}'", null },     .{ "'\\0'", 0 },    .{ "'\\u{D800}'", null },
+        .{ "'ab'", null },       .{ "'\\q'", null },           .{ "''", null },
     };
     for (cases) |c| try testing.expectEqual(c[1], charValue(c[0]));
 }

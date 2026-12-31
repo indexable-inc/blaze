@@ -6,6 +6,7 @@ const tree = @import("../syntax/tree.zig");
 const ids = @import("../ids.zig");
 const defs = @import("defs.zig");
 const cfg = @import("cfg.zig");
+const model = @import("../package/model.zig");
 const tt = @import("tt.zig");
 const lexer = @import("../syntax/lexer.zig");
 const Crate = @import("crate.zig").Crate;
@@ -205,6 +206,16 @@ fn eq(a: Str, b: Str) bool {
 /// The path of an attribute, if that is one word.
 pub fn wordOf(c: *const Crate, at: Place) ?ids.Symbol {
     return c.symbol(at, c.ast(at.buffer).attributeWord(at.node) orelse return null);
+}
+
+pub fn overflowing(c: *const Crate, at: Place) ?model.Overflowing {
+    const level = model.Overflowing.of(c.text(wordOf(c, at) orelse return null)) orelse return null;
+    const args = c.ast(at.buffer).as(.attr, at.node).args;
+    const v = c.view(at.buffer);
+    for (@backingInt(args.start)..@backingInt(args.end)) |i| {
+        if (eq(v.word(@intCast(i)), model.overflowing_lint)) return level;
+    }
+    return null;
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {

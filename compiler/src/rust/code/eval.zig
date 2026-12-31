@@ -1557,8 +1557,9 @@ fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) an
     const ts = frame.ts;
     var out: ArrayList(ty.Arg) = .empty;
     defer out.deinit(frame.a);
-    switch (ts.get(ts.bare(s.t))) {
-        .prim => |p| if (p == .str) {
+    const base = ts.bare(s.t);
+    switch (ts.get(base)) {
+        .prim, .arbitrary_int => if (base == ty.Ty.prim(.str)) {
             const len = std.math.cast(usize, s.len orelse return error.InvalidSlice) orelse
                 return error.GapStructuralConstant;
             for (0..len) |i| {

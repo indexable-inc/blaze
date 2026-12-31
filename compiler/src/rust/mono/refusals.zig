@@ -6,9 +6,7 @@ const Def = @import("../ids.zig").Def;
 const items = @import("../items/mod.zig");
 const Product = @import("mod.zig").Product;
 const DB = items.CrateDatabase;
-const Reason = state.Reason;
 const Kept = state.Kept;
-const Refusal = state.Refusal;
 const A = std.mem.Allocator;
 const state = @import("../state.zig");
 
@@ -285,23 +283,17 @@ pub const Failure = struct {
     /// What to say of `d`, which has no value for this reason. It names what failed if that is another item.
     pub fn told(f: Failure, q: *DB.Worker, a: A, d: Def) A.Error!Kept {
         const at = f.said.constant;
-        const why: Reason, const own = if (f.query) |x|
-            .{ .{ .state = x.state, .text = q.text(x.reason) }, x.def }
-        else
-            .{
-                .{ .state = if (program(f.err) == null) .gap else .wrong, .text = try words(a, f.err, f.said.fault) },
-                at,
-            };
+        const own = if (f.query) |x| x.def else at;
+        var why: Kept = if (f.query) |x| x.kept() else f.said.body orelse .{
+            .state = if (program(f.err) == null) .gap else .wrong,
+            .reason = try q.symbol(try words(a, f.err, f.said.fault)),
+        };
         const inner = at != d and at != Def.none;
         const failed = withName(q, if (inner) at else own);
         // A fault of `d` repeats none, unless it is in the body.
-        const from = if (inner) at else if (f.said.body != Def.none) f.said.body else if (own != d) own else Def.none;
+        why.from = if (inner) at else if (f.said.body) |body| body.from else if (own != d) own else Def.none;
         const named = failed != Def.none and failed != withName(q, d) and q.name(failed) != .empty;
-        return .{
-            .state = why.state,
-            .reason = try q.symbol(if (named) try Refusal.during(a, why.text, q.text(q.name(failed))) else why.text),
-            .from = from,
-        };
+        return if (named) try why.during(q, a, q.text(q.name(failed))) else why;
     }
 
     /// What to call `d` in a message: `nearestNamed`, or for a field or a parameter the item that has it.

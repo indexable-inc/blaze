@@ -554,13 +554,14 @@ pub fn Database(comptime Names: type) type {
 
             /// Reports for `d` what an answer kept.
             pub fn repeat(q: *Q, d: Def, kept: @import("../state.zig").Kept) Error {
-                try q.note(.{ .def = d, .state = kept.state, .reason = kept.reason, .from = kept.from });
+                try q.note(.{
+                    .def = d,
+                    .state = kept.state,
+                    .reason = kept.reason,
+                    .from = kept.from,
+                    .within = kept.within,
+                });
                 return error.Reported;
-            }
-
-            /// Reports for `d` a fault that stands in `body`: its own, or that of a constant which is checked with it.
-            pub fn inBody(q: *Q, d: Def, body: Def, state: State, reason: []const u8) Error {
-                return q.repeat(d, .{ .state = state, .reason = try q.symbol(reason), .from = body });
             }
 
             pub fn generics(q: *Q, d: Def) Error!*const query.Generics {
