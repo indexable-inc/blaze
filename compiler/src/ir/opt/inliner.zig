@@ -50,7 +50,13 @@ const recursive_stack_small_slot_bytes: u32 = 32;
 /// Cumulative non-small `stack_alloc` threshold (bytes) refused in recursive callers unless `#[inline(always)]`.
 const recursive_stack_limit_bytes: usize = 64;
 
+/// Functions per parallel chunk in `inlineSingle` / `nativeExpressions`.
+/// Multiple of 64 (8 `u64` words = one 64-byte cache line) so per-chunk `Bitset` writes never share a word.
+const native_chunk_fns: usize = 512;
+
 comptime {
+    assert(native_chunk_fns > 0);
+    assert(native_chunk_fns % 64 == 0);
     assert(native_size <= tiny_helper_insts);
     assert(tiny_helper_blocks <= @bitSizeOf(u8));
     assert(normal_caller_limit == native_caller_limit);
@@ -192,58 +198,153 @@ fn forwarded(
     return f.original(args[callee.insts.items(.aux)[eligible[target].param]]);
 }
 
+fn nativeChunkCount(len: usize) usize {
+    return len / native_chunk_fns + @intFromBool(len % native_chunk_fns != 0);
+}
+
+fn inlineSingleCaller(
+    a: Allocator,
+    view: *Module,
+    funcs: []const ssa.Function,
+    eligible: []const Replacement,
+    caller_id: usize,
+) Allocator.Error!void {
+    const caller = &view.functions.items[caller_id];
+    var shared = true;
+    var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
+    sites: while (edges.next(false)) |site| {
+        const id = caller.insts.items(.aux)[site];
+        if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
+        const f = &funcs[id];
+        if (f.profile_cold and caller.attrs.cold and f.attrs.inlining != .always) continue;
+        const args = caller.callArgsOf(site);
+        if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
+        var map: [ssa.MAX_PARAMS + native_size]ValueId = undefined;
+        for (1..args.len + 1) |i| {
+            const arg = args[f.insts.items(.aux)[i]];
+            if (caller.insts.items(.ty)[arg] != f.insts.items(.ty)[i]) continue :sites;
+            map[i] = arg;
+        }
+        for (args.len + 1..f.blocks.items[0].inst_end) |i| {
+            const value = f.original(@intCast(i));
+            if (value <= args.len) map[i] = map[value];
+        }
+        var result: Inst = switch (eligible[id]) {
+            .none => unreachable,
+            .operation => |i| f.insts.get(i),
+            .param => |v| .{ .op = .copy, .ty = f.ret_type, .lhs = v },
+            .forward => |i| .{
+                .op = .copy,
+                .ty = f.ret_type,
+                .lhs = forwarded(f, i, funcs, eligible, caller.attrs.cold) orelse continue,
+            },
+        };
+        operands(&result, &map);
+        if (shared) {
+            caller.insts = try caller.insts.clone(a);
+            shared = false;
+        }
+        if (Trace.get(view, caller_id)) |t| {
+            try t.insert(view, id, site, f, site, site + 1, @intCast(site), eligible[id] != .forward);
+        }
+        caller.insts.set(site, result);
+    }
+}
+
 /// Arena-backed view borrowing unchanged columns from the input. Always
 /// read a fixed set of callees per pass so traversal order cannot affect eligibility.
 pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
+    const lease = if (module.traces == null) try ssa.jobs.lease(module.functions.items.len, 0) else null;
+    defer if (lease) |owned| owned.release();
+    return inlineSingleWithTeam(a, module, if (lease) |owned| owned.pool else null);
+}
+
+fn inlineSingleWithTeam(a: Allocator, module: *const Module, maybe_team: ?*ssa.jobs.Team) !Module {
     var view = module.*;
     view.functions = try module.functions.clone(a);
     const funcs = module.functions.items;
+    if (funcs.len == 0) {
+        try Trace.capture(&view, "inline");
+        return view;
+    }
+    const team = if (view.traces == null and funcs.len >= ssa.jobs.team_min) maybe_team else null;
     const eligible = try a.alloc(Replacement, funcs.len);
     defer a.free(eligible);
-    for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
-    for (view.functions.items, 0..) |*caller, caller_id| {
-        var shared = true;
-        var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
-        sites: while (edges.next(false)) |site| {
-            const id = caller.insts.items(.aux)[site];
-            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
-            const f = &funcs[id];
-            if (f.profile_cold and caller.attrs.cold and f.attrs.inlining != .always) continue;
-            const args = caller.callArgsOf(site);
-            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
-            var map: [ssa.MAX_PARAMS + native_size]ValueId = undefined;
-            for (1..args.len + 1) |i| {
-                const arg = args[f.insts.items(.aux)[i]];
-                if (caller.insts.items(.ty)[arg] != f.insts.items(.ty)[i]) continue :sites;
-                map[i] = arg;
+    var any_eligible = false;
+    if (team) |workers| {
+        const n_chunks = nativeChunkCount(funcs.len);
+        var lane_any: [64]bool = @splat(false);
+        const Classify = struct {
+            funcs: []const ssa.Function,
+            eligible: []Replacement,
+            lane_any: *[64]bool,
+
+            fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
+                const lo = chunk * native_chunk_fns;
+                const hi = @min(lo + native_chunk_fns, ctx.funcs.len);
+                var found = false;
+                for (lo..hi) |id| {
+                    const ok = singleOperation(&ctx.funcs[id]);
+                    ctx.eligible[id] = ok;
+                    if (ok != .none) found = true;
+                }
+                if (found) ctx.lane_any[wc.worker_id] = true;
             }
-            for (args.len + 1..f.blocks.items[0].inst_end) |i| {
-                const value = f.original(@intCast(i));
-                if (value <= args.len) map[i] = map[value];
+        };
+        const cctx: Classify = .{ .funcs = funcs, .eligible = eligible, .lane_any = &lane_any };
+        workers.parallelFor(n_chunks, &cctx, Classify.run);
+        for (lane_any[0..workers.threadCount()]) |yes| {
+            if (yes) {
+                any_eligible = true;
+                break;
             }
-            var result: Inst = switch (eligible[id]) {
-                .none => unreachable,
-                .operation => |i| f.insts.get(i),
-                .param => |v| .{ .op = .copy, .ty = f.ret_type, .lhs = v },
-                .forward => |i| .{
-                    .op = .copy,
-                    .ty = f.ret_type,
-                    .lhs = forwarded(f, i, funcs, eligible, caller.attrs.cold) orelse continue,
-                },
+        }
+        if (any_eligible) {
+            var output: ssa.jobs.Output = .{ .child = a };
+            var failures: [64]?Allocator.Error = @splat(null);
+            const Rewrite = struct {
+                view: *Module,
+                funcs: []const ssa.Function,
+                eligible: []const Replacement,
+                output: *ssa.jobs.Output,
+                failures: *[64]?Allocator.Error,
+
+                fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
+                    if (ctx.failures[wc.worker_id] != null) return;
+                    const out_a = ctx.output.lane(wc.worker_id);
+                    const lo = chunk * native_chunk_fns;
+                    const hi = @min(lo + native_chunk_fns, ctx.funcs.len);
+                    for (lo..hi) |caller_id| {
+                        inlineSingleCaller(out_a, ctx.view, ctx.funcs, ctx.eligible, caller_id) catch |err| {
+                            ctx.failures[wc.worker_id] = err;
+                            return;
+                        };
+                    }
+                }
             };
-            operands(&result, &map);
-            if (shared) {
-                caller.insts = try caller.insts.clone(a);
-                shared = false;
+            const rctx: Rewrite = .{
+                .view = &view,
+                .funcs = funcs,
+                .eligible = eligible,
+                .output = &output,
+                .failures = &failures,
+            };
+            workers.parallelForSteal(n_chunks, &rctx, Rewrite.run);
+            for (failures[0..workers.threadCount()]) |maybe_err| if (maybe_err) |err| return err;
+        }
+    } else {
+        for (funcs, eligible) |*f, *ok| {
+            ok.* = singleOperation(f);
+            if (ok.* != .none) any_eligible = true;
+        }
+        if (any_eligible) {
+            for (0..funcs.len) |caller_id| {
+                try inlineSingleCaller(a, &view, funcs, eligible, caller_id);
             }
-            if (Trace.get(&view, caller_id)) |t| {
-                try t.insert(&view, id, site, f, site, site + 1, @intCast(site), eligible[id] != .forward);
-            }
-            caller.insts.set(site, result);
         }
     }
     try Trace.capture(&view, "inline");
-    try nativeExpressions(a, &view);
+    try nativeExpressions(a, &view, team);
     return view;
 }
 
@@ -399,9 +500,11 @@ fn selectNativeSites(
     var added: usize = 0;
     var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
     sites: while (edges.next(false)) |site| {
+        const target = caller.insts.items(.aux)[site];
+        // Skip non-eligible targets before reading `funcs[target]` so concurrent caller rewrites remain disjoint.
+        if (target >= funcs.len or (!leaves.get(target) and graphs[target].refused != null)) continue;
         if (caller.unwinds(site)) continue;
         if (refusal(id, funcs, site, leaves, graphs) != null) continue;
-        const target = caller.insts.items(.aux)[site];
         const f = &funcs[target];
         const args = caller.callArgsOf(site);
         if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
@@ -446,6 +549,8 @@ fn selectNativeSites(
     return .{ .sites = selected.items, .added = added };
 }
 
+const NativeFound = struct { any: bool, any_tiny: bool, any_graph: bool };
+
 fn collectNativeCandidates(
     a: Allocator,
     scratch: *heap.ArenaAllocator,
@@ -455,14 +560,146 @@ fn collectNativeCandidates(
     forwarders: Bitset,
     failed_compact: Bitset,
     graphs: []Graph,
-) !struct { any: bool, any_tiny: bool } {
+    team: ?*ssa.jobs.Team,
+) !NativeFound {
     const funcs = view.functions.items;
+    var any = false;
+    var any_tiny = false;
+    var any_graph = false;
+    if (team) |workers| {
+        const n_chunks = nativeChunkCount(funcs.len);
+        const lanes = workers.threadCount();
+        var lane_found: [64]NativeFound = @splat(.{ .any = false, .any_tiny = false, .any_graph = false });
+        var lane_compact: [64]ArrayListUnmanaged(usize) = @splat(.empty);
+        var lane_err: [64]?Allocator.Error = @splat(null);
+        defer for (lane_compact[0..lanes]) |*list| list.deinit(heap.smp_allocator);
+        const Scan = struct {
+            funcs: []const ssa.Function,
+            leaves: Bitset,
+            scalar_leaves: Bitset,
+            forwarders: Bitset,
+            failed_compact: Bitset,
+            graphs: []Graph,
+            lane_found: *[64]NativeFound,
+            lane_compact: *[64]ArrayListUnmanaged(usize),
+            lane_err: *[64]?Allocator.Error,
+
+            fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
+                const lane = wc.worker_id;
+                if (ctx.lane_err[lane] != null) return;
+                const lo = chunk * native_chunk_fns;
+                const hi = @min(lo + native_chunk_fns, ctx.funcs.len);
+                const w_lo = lo / 64;
+                const w_hi = @min(w_lo + native_chunk_fns / 64, ctx.leaves.words.len);
+                @memset(ctx.leaves.words[w_lo..w_hi], 0);
+                @memset(ctx.scalar_leaves.words[w_lo..w_hi], 0);
+                @memset(ctx.forwarders.words[w_lo..w_hi], 0);
+                @memset(ctx.graphs[lo..hi], .{ .refused = .size });
+                var found = ctx.lane_found[lane];
+                for (lo..hi) |id| {
+                    const f = &ctx.funcs[id];
+                    switch (nativeCandidate(f, id, ctx.funcs)) {
+                        .none => {},
+                        .scalar_leaf => {
+                            ctx.leaves.set(id);
+                            ctx.scalar_leaves.set(id);
+                            found.any = true;
+                            found.any_tiny = true;
+                        },
+                        .vector => |v| {
+                            if (v.has_stack) {
+                                if (!ctx.failed_compact.get(id)) {
+                                    ctx.lane_compact[lane].append(heap.smp_allocator, id) catch |err| {
+                                        ctx.lane_err[lane] = err;
+                                        return;
+                                    };
+                                }
+                                continue;
+                            }
+                            assert(mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null);
+                            if (v.has_encoded) {
+                                const g = classify(f, id, ctx.funcs);
+                                if (g.refused == null) {
+                                    ctx.graphs[id] = g;
+                                    found.any = true;
+                                    found.any_graph = true;
+                                }
+                            } else {
+                                ctx.leaves.set(id);
+                                found.any = true;
+                            }
+                        },
+                        .forwarder => {
+                            const g = classify(f, id, ctx.funcs);
+                            if (g.refused == null) {
+                                ctx.graphs[id] = g;
+                                ctx.forwarders.set(id);
+                                found.any = true;
+                                found.any_tiny = true;
+                                found.any_graph = true;
+                            }
+                        },
+                    }
+                }
+                ctx.lane_found[lane] = found;
+            }
+        };
+        const sctx: Scan = .{
+            .funcs = funcs,
+            .leaves = leaves,
+            .scalar_leaves = scalar_leaves,
+            .forwarders = forwarders,
+            .failed_compact = failed_compact,
+            .graphs = graphs,
+            .lane_found = &lane_found,
+            .lane_compact = &lane_compact,
+            .lane_err = &lane_err,
+        };
+        workers.parallelFor(n_chunks, &sctx, Scan.run);
+        for (lane_err[0..lanes]) |maybe_err| if (maybe_err) |err| return err;
+        var compact_total: usize = 0;
+        for (lane_found[0..lanes], lane_compact[0..lanes]) |fnd, list| {
+            any = any or fnd.any;
+            any_tiny = any_tiny or fnd.any_tiny;
+            any_graph = any_graph or fnd.any_graph;
+            compact_total += list.items.len;
+        }
+        if (compact_total != 0) {
+            const ids = try heap.smp_allocator.alloc(usize, compact_total);
+            defer heap.smp_allocator.free(ids);
+            var pos: usize = 0;
+            for (lane_compact[0..lanes]) |list| {
+                @memcpy(ids[pos..][0..list.items.len], list.items);
+                pos += list.items.len;
+            }
+            if (ids.len > 1) mem.sortUnstable(usize, ids, {}, std.sort.asc(usize));
+            for (ids) |id| {
+                _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+                const has_encoded = try compactVectorLeaf(a, scratch.allocator(), view, id) orelse {
+                    failed_compact.set(id);
+                    continue;
+                };
+                const now = &funcs[id];
+                assert(mem.findScalar(ssa.Op, now.insts.items(.op), .stack_alloc) == null);
+                if (has_encoded) {
+                    const g = classify(now, id, funcs);
+                    if (g.refused == null) {
+                        graphs[id] = g;
+                        any = true;
+                        any_graph = true;
+                    }
+                } else {
+                    leaves.set(id);
+                    any = true;
+                }
+            }
+        }
+        return .{ .any = any, .any_tiny = any_tiny, .any_graph = any_graph };
+    }
     leaves.clearAll();
     scalar_leaves.clearAll();
     forwarders.clearAll();
     @memset(graphs, .{ .refused = .size });
-    var any = false;
-    var any_tiny = false;
     for (funcs, 0..) |*f, id| switch (nativeCandidate(f, id, funcs)) {
         .none => {},
         .scalar_leaf => {
@@ -488,6 +725,7 @@ fn collectNativeCandidates(
                 if (g.refused == null) {
                     graphs[id] = g;
                     any = true;
+                    any_graph = true;
                 }
             } else {
                 leaves.set(id);
@@ -501,16 +739,17 @@ fn collectNativeCandidates(
                 forwarders.set(id);
                 any = true;
                 any_tiny = true;
+                any_graph = true;
             }
         },
     };
-    return .{ .any = any, .any_tiny = any_tiny };
+    return .{ .any = any, .any_tiny = any_tiny, .any_graph = any_graph };
 }
 
 /// Tiny marked expressions and straight-line vector leaves can contain literals,
 /// reads, casts, vector ops and local temporaries. Reuse the SSA remapper only
 /// for callers that need extra slots. The native view borrows all unchanged columns.
-fn nativeExpressions(a: Allocator, view: *Module) !void {
+fn nativeExpressions(a: Allocator, view: *Module, team: ?*ssa.jobs.Team) !void {
     const funcs = view.functions.items;
     var leaves = try Bitset.init(a, funcs.len);
     defer leaves.deinit(a);
@@ -528,6 +767,13 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
     var scratch = heap.ArenaAllocator.init(a);
     defer scratch.deinit();
 
+    const lanes = if (team) |workers| workers.threadCount() else 1;
+    var worker_scratches: [64]heap.ArenaAllocator = undefined;
+    if (team != null) {
+        for (worker_scratches[0..lanes]) |*arena| arena.* = .init(heap.smp_allocator);
+    }
+    defer if (team != null) for (worker_scratches[0..lanes]) |*arena| arena.deinit();
+
     var pass: usize = 0;
     while (pass < native_passes) : (pass += 1) {
         const found = try collectNativeCandidates(
@@ -539,39 +785,145 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
             forwarders,
             failed_compact,
             graphs,
+            team,
         );
         if (!found.any) return;
-        _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        try call_graph.stopCycles(scratch.allocator(), graphs);
+        if (found.any_graph) {
+            _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            try call_graph.stopCycles(scratch.allocator(), graphs);
+        }
         const caller_cap = if (found.any_tiny) tiny_caller_limit else native_caller_limit;
 
         var changed = false;
-        for (funcs, 0..) |*caller, id| {
-            // Never rewrite an eligible callee in the same pass that reads it, keeping output order-independent.
-            if (caller.insts.len > caller_cap or
-                caller.attrs.cold or
-                leaves.get(id) or
-                graphs[id].refused == null)
-            {
-                continue;
+        if (team) |workers| {
+            const n_chunks = nativeChunkCount(funcs.len);
+            var output: ssa.jobs.Output = .{ .child = a };
+            var lane_changed: [64]bool = @splat(false);
+            var lane_err: [64]?anyerror = @splat(null);
+            const Rewrite = struct {
+                view: *Module,
+                leaves: Bitset,
+                scalar_leaves: Bitset,
+                forwarders: Bitset,
+                failed_compact: Bitset,
+                graphs: []const Graph,
+                caller_growth: []NativeGrowth,
+                caller_cap: usize,
+                output: *ssa.jobs.Output,
+                scratches: *[64]heap.ArenaAllocator,
+                lane_changed: *[64]bool,
+                lane_err: *[64]?anyerror,
+
+                fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
+                    const lane = wc.worker_id;
+                    if (ctx.lane_err[lane] != null) return;
+                    const out_a = ctx.output.lane(lane);
+                    const local_scratch = &ctx.scratches[lane];
+                    const all = ctx.view.functions.items;
+                    const lo = chunk * native_chunk_fns;
+                    const hi = @min(lo + native_chunk_fns, all.len);
+                    var any_changed = false;
+                    for (lo..hi) |id| {
+                        const caller = &all[id];
+                        // Never rewrite an eligible callee in the same pass that reads it, keeping output
+                        // order-independent.
+                        if (caller.absent() or
+                            caller.insts.len > ctx.caller_cap or
+                            caller.attrs.cold or
+                            ctx.leaves.get(id) or
+                            ctx.graphs[id].refused == null)
+                        {
+                            continue;
+                        }
+                        _ = local_scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+                        const tmp = local_scratch.allocator();
+                        const pick = selectNativeSites(
+                            tmp,
+                            caller,
+                            id,
+                            all,
+                            ctx.leaves,
+                            ctx.scalar_leaves,
+                            ctx.forwarders,
+                            ctx.graphs,
+                            &ctx.caller_growth[id],
+                        ) catch |err| {
+                            ctx.lane_err[lane] = err;
+                            return;
+                        };
+                        if (pick.sites.len == 0) continue;
+                        rewrite(
+                            out_a,
+                            tmp,
+                            ctx.view,
+                            id,
+                            pick.added,
+                            ctx.leaves,
+                            ctx.graphs,
+                            pick.sites,
+                            null,
+                            .borrowed,
+                        ) catch |err| {
+                            ctx.lane_err[lane] = err;
+                            return;
+                        };
+                        ctx.failed_compact.clear(id);
+                        any_changed = true;
+                    }
+                    if (any_changed) ctx.lane_changed[lane] = true;
+                }
+            };
+            const rctx: Rewrite = .{
+                .view = view,
+                .leaves = leaves,
+                .scalar_leaves = scalar_leaves,
+                .forwarders = forwarders,
+                .failed_compact = failed_compact,
+                .graphs = graphs,
+                .caller_growth = caller_growth,
+                .caller_cap = caller_cap,
+                .output = &output,
+                .scratches = &worker_scratches,
+                .lane_changed = &lane_changed,
+                .lane_err = &lane_err,
+            };
+            workers.parallelForSteal(n_chunks, &rctx, Rewrite.run);
+            for (lane_err[0..lanes]) |maybe_err| if (maybe_err) |err| return err;
+            for (lane_changed[0..lanes]) |yes| {
+                if (yes) {
+                    changed = true;
+                    break;
+                }
             }
-            _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-            const tmp = scratch.allocator();
-            const pick = try selectNativeSites(
-                tmp,
-                caller,
-                id,
-                funcs,
-                leaves,
-                scalar_leaves,
-                forwarders,
-                graphs,
-                &caller_growth[id],
-            );
-            if (pick.sites.len == 0) continue;
-            try rewrite(a, tmp, view, id, pick.added, leaves, graphs, pick.sites, null, .borrowed);
-            failed_compact.clear(id);
-            changed = true;
+        } else {
+            for (funcs, 0..) |*caller, id| {
+                // Never rewrite an eligible callee in the same pass that reads it, keeping output order-independent.
+                if (caller.absent() or
+                    caller.insts.len > caller_cap or
+                    caller.attrs.cold or
+                    leaves.get(id) or
+                    graphs[id].refused == null)
+                {
+                    continue;
+                }
+                _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+                const tmp = scratch.allocator();
+                const pick = try selectNativeSites(
+                    tmp,
+                    caller,
+                    id,
+                    funcs,
+                    leaves,
+                    scalar_leaves,
+                    forwarders,
+                    graphs,
+                    &caller_growth[id],
+                );
+                if (pick.sites.len == 0) continue;
+                try rewrite(a, tmp, view, id, pick.added, leaves, graphs, pick.sites, null, .borrowed);
+                failed_compact.clear(id);
+                changed = true;
+            }
         }
         if (!changed) return;
     }
@@ -2583,19 +2935,19 @@ fn bodyLimit(asked: Inlining) usize {
 
 /// What copying a body takes, or why it stays where it is. The number of its blocks says nothing: a block that calls
 /// is copied like any other.
-fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
+fn classify(f: *const ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
     var graph: Graph = .{};
     graph.refused = scan(f, id, funcs, &graph, f.attrs.inlining);
     return graph;
 }
 
-fn classifyMeta(f: *ssa.Function, id: usize, metas: []const devirt.FnMeta) Graph {
+fn classifyMeta(f: *const ssa.Function, id: usize, metas: []const devirt.FnMeta) Graph {
     var graph: Graph = .{};
     graph.refused = scan(f, id, metas, &graph, f.attrs.inlining);
     return graph;
 }
 
-fn scan(f: *ssa.Function, id: usize, callees: anytype, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
+fn scan(f: *const ssa.Function, id: usize, callees: anytype, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
     const is_meta = @TypeOf(callees) == []const devirt.FnMeta;
     const blocks = f.blocks.items;
     if (blocks.len == 0) return .external;
@@ -4704,4 +5056,91 @@ test "inliner caps large multi-block exit callees in recursive callers while pre
     }
     try t.expectEqual(@as(usize, 2), kept_n);
     try t.expectEqualSlices(u32, &.{ big_cfg_id, rec_id }, &kept);
+}
+
+test "inliner inlineSingle serial and parallel produce identical SSA across multiple chunks" {
+    const t = testing;
+    var base_arena = heap.ArenaAllocator.init(t.allocator);
+    defer base_arena.deinit();
+    const ba = base_arena.allocator();
+
+    var m: Module = .{};
+    // 0: single-op #[inline] leaf
+    var op_b = try ssa.SsaBuilder.init(ba, "op_leaf", &.{.u64}, .u64);
+    defer op_b.deinit();
+    op_b.switchToBlock(try op_b.createBlock());
+    try op_b.ret(try op_b.add(try op_b.param(0), try op_b.constU64(7)));
+    var op_f = try op_b.finish();
+    op_f.attrs.inlining = .hint;
+    const op_id = try m.addFunction(ba, op_f);
+
+    // 1: multi-op scalar #[inline] leaf (handled by nativeExpressions)
+    var sc_b = try ssa.SsaBuilder.init(ba, "scalar_leaf", &.{.u64}, .u64);
+    defer sc_b.deinit();
+    sc_b.switchToBlock(try sc_b.createBlock());
+    const sp = try sc_b.param(0);
+    const s1 = try sc_b.mul(sp, try sc_b.constU64(3));
+    const s2 = try sc_b.add(s1, try sc_b.constU64(11));
+    try sc_b.ret(try sc_b.bitXor(s2, sp));
+    var sc_f = try sc_b.finish();
+    sc_f.attrs.inlining = .hint;
+    const sc_id = try m.addFunction(ba, sc_f);
+
+    // 2: #[inline(always)] forwarder to scalar_leaf
+    var fw_b = try ssa.SsaBuilder.init(ba, "fwd_leaf", &.{.u64}, .u64);
+    defer fw_b.deinit();
+    fw_b.switchToBlock(try fw_b.createBlock());
+    try fw_b.ret(try fw_b.call(sc_id, .u64, &.{try fw_b.param(0)}));
+    var fw_f = try fw_b.finish();
+    fw_f.attrs.inlining = .always;
+    const fw_id = try m.addFunction(ba, fw_f);
+
+    // 3: non-eligible callee
+    var slow_b = try ssa.SsaBuilder.init(ba, "slow_fn", &.{.u64}, .u64);
+    defer slow_b.deinit();
+    slow_b.switchToBlock(try slow_b.createBlock());
+    try slow_b.ret(try slow_b.add(try slow_b.param(0), try slow_b.constU64(99)));
+    var slow_f = try slow_b.finish();
+    slow_f.attrs.inlining = .never;
+    const slow_id = try m.addFunction(ba, slow_f);
+
+    // Fill > 1 chunk of mixed callers (calling op_id, fw_id, sc_id, slow_id).
+    const callers_n = native_chunk_fns + 97;
+    for (0..callers_n) |i| {
+        var cb = try ssa.SsaBuilder.init(ba, "caller", &.{.u64}, .u64);
+        defer cb.deinit();
+        cb.switchToBlock(try cb.createBlock());
+        const p = try cb.param(0);
+        const a1 = try cb.call(op_id, .u64, &.{p});
+        const a2 = try cb.call(if (i % 2 == 0) fw_id else sc_id, .u64, &.{a1});
+        const a3 = try cb.call(slow_id, .u64, &.{a2});
+        try cb.ret(try cb.add(a3, try cb.constU64(i)));
+        _ = try m.addFunction(ba, try cb.finish());
+    }
+
+    var serial_arena = heap.ArenaAllocator.init(t.allocator);
+    defer serial_arena.deinit();
+    const serial_view = try inlineSingleWithTeam(serial_arena.allocator(), &m, null);
+    try ssa.validateModule(serial_arena.allocator(), &serial_view);
+
+    for ([_]usize{ 1, 4 }) |workers| {
+        const team = try pool.WorkPool.init(t.allocator, t.io, workers);
+        defer team.deinit();
+        var par_arena = heap.ArenaAllocator.init(t.allocator);
+        defer par_arena.deinit();
+        const par_view = try inlineSingleWithTeam(par_arena.allocator(), &m, team);
+        try ssa.validateModule(par_arena.allocator(), &par_view);
+        try t.expectEqual(serial_view.functions.items.len, par_view.functions.items.len);
+        for (serial_view.functions.items, par_view.functions.items) |*sf, *pf| {
+            try t.expectEqual(ssa.digest.of(sf), ssa.digest.of(pf));
+            try t.expectEqualSlices(ssa.Op, sf.insts.items(.op), pf.insts.items(.op));
+            try t.expectEqualSlices(ssa.IrType, sf.insts.items(.ty), pf.insts.items(.ty));
+            try t.expectEqualSlices(ssa.ValueId, sf.insts.items(.lhs), pf.insts.items(.lhs));
+            try t.expectEqualSlices(ssa.ValueId, sf.insts.items(.rhs), pf.insts.items(.rhs));
+            try t.expectEqualSlices(u32, sf.insts.items(.aux), pf.insts.items(.aux));
+            try t.expectEqualSlices(ssa.BlockInfo, sf.blocks.items, pf.blocks.items);
+            try t.expectEqualSlices(ssa.ValueId, sf.call_args.items, pf.call_args.items);
+            try t.expectEqualSlices(ssa.PhiIncoming, sf.phi_incomings.items, pf.phi_incomings.items);
+        }
+    }
 }
