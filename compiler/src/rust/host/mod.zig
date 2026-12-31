@@ -613,14 +613,7 @@ test "rust.host confined script sees writable per-run HOME and XDG_CACHE_HOME wi
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const worker_path: S = blk: {
-        if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
-            const p = try fs.path.join(a, &.{ root, "worker" });
-            if (Io.Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
-        }
-        if (Io.Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-worker", a)) |p| break :blk p else |_| {}
-        return error.SkipZigTest;
-    };
+    const worker_path = try tool_broker.builtWorker(a);
     const zig_path: S = blk: {
         if (t.environ.getPosix("BLAZE_HOST_ZIG")) |z| break :blk z;
         if (t.environ.getPosix("HOME")) |h| {

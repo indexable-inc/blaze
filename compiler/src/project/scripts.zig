@@ -233,16 +233,21 @@ pub const Command = struct {
     }
 
     /// What to run scripts with: the tools beside this program, once Zig is provisioned for them, also when `published`
-    /// has the same. Without them those of `published`, except a worker that another blaze brought.
+    /// has the same. Without them those of `published`, except a worker that another blaze brought. If the compiler
+    /// among those is gone, the pinned one takes its place.
     fn liveParts(
         making: *const Making,
         published: host.images.Store,
         comptime find_beside: anytype,
         comptime ensure: anytype,
     ) !?host.images.Parts {
-        const shipped = try find_beside(making.a, making.io, making.home) orelse
-            return host.images.Parts.installed(making.a, published);
-        return ensure(making.a, making.io, shipped, making.w);
+        if (try find_beside(making.a, making.io, making.home)) |shipped| {
+            return ensure(making.a, making.io, shipped, making.w);
+        }
+        var parts = try host.images.Parts.installed(making.a, published) orelse return null;
+        if (try inputs.there(making.io, parts.zig)) return parts;
+        parts.zig = try host.images.Parts.compiler(making.a, making.home);
+        return ensure(making.a, making.io, parts, making.w);
     }
 
     /// Runs scripts with `parts` from now on, and those of the workspace too if it has some. The published store
@@ -1100,6 +1105,10 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     Fixture.shipped = null;
     try partly.use((try Command.liveParts(&making, after_corpus, Fixture.findBeside, Fixture.absent)).?, false);
     try t.expectEqualStrings(upgraded_corpus.tools, partly.published.store.tools);
+    try tmp.dir.rename("zig", tmp.dir, "away", t.io);
+    const fetched = (try Command.liveParts(&making, after_corpus, Fixture.findBeside, Fixture.present)).?;
+    try t.expectEqualStrings(try host.images.Parts.compiler(a, base), fetched.zig);
+    try tmp.dir.rename("away", tmp.dir, "zig", t.io);
 
     // 3. Committed workspace store (`own`): rejects stale tools and accepts matching tools.
     const own_store = try making.installParts(try at(a, base, "own"), old_parts, null);

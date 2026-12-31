@@ -1839,18 +1839,28 @@ const ConfinedTooling = struct {
     host_triple: S,
 };
 
-fn confinedTooling(a: A) !ConfinedTooling {
-    const builtin = @import("builtin");
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+/// The worker that the tests start. A test is skipped where none was built, and fails with one of another build.
+pub fn builtWorker(a: A) !S {
     const t = testing;
-    const worker_path: S = blk: {
+    const file: S = blk: {
         if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
             const p = try join(a, &.{ root, "worker" });
             if (Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
         }
-        if (Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-worker", a)) |p| break :blk p else |_| {}
-        return error.SkipZigTest;
+        break :blk Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-worker", a) catch
+            return error.SkipZigTest;
     };
+    const bytes = try Dir.cwd().readFileAlloc(t.io, file, a, .limited(256 << 20));
+    if (mem.find(u8, bytes, @import("bounds.zig").protocol) != null) return file;
+    debug.print("{s} is of another build. `zig build host-macros` makes it again\n", .{file});
+    return error.MacroWorkerOfAnotherBlaze;
+}
+
+fn confinedTooling(a: A) !ConfinedTooling {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    const worker_path = try builtWorker(a);
     const zig_dir: S = blk: {
         if (t.environ.getPosix("BLAZE_HOST_ZIG")) |z| break :blk fs.path.dirname(z).?;
         if (t.environ.getPosix("HOME")) |home| {
