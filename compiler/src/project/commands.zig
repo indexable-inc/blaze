@@ -899,8 +899,8 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
             .{err},
         ),
         error.MissingScriptTools => try w.writeAll(
-            "MissingScriptTools: a build script has to run, and its tools are neither all in the store nor beside blaze. " ++
-                "`zig build user` in compiler/ puts them there\n",
+            "MissingScriptTools: a build script has to run, but not all of its tools are in the store or beside " ++
+                "blaze. `zig build user` in compiler/ puts them beside it\n",
         ),
         else => try w.print("{t}\n", .{err}),
     }
