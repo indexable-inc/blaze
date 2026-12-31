@@ -239,6 +239,7 @@ comptime {
     _ = @import("rust/host/undecided.zig");
     _ = @import("rust/host/windows_acts.zig");
     _ = @import("rust/host/windows_box.zig");
+    _ = @import("rust/host/windows_worker.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
     _ = @import("rust/items/generics.zig");
