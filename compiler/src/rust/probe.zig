@@ -887,17 +887,32 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
 test "rust.host a compiler probe without libraries rejects cfg on a required expression" {
     const t = std.testing;
     const Input = struct {
-        fn read(_: A, _: S) !S {
-            return "pub fn f() { let _ = #[cfg(any())] 1u8; }";
+        fn read(_: A, source: S) !S {
+            return source;
         }
     };
     const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.read };
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    switch (try run(arena.allocator(), &.{ "--crate-type=lib", "--cap-lints=allow", "-" }, ctx)) {
-        .rejected => |text| try t.expectStringStartsWith(text, "invalid_attribute "),
-        .stdout, .gap => return error.NotRejected,
+    const a = arena.allocator();
+    const variable = "pub fn f(a: u8) { let _ = #[cfg(any())] a; }";
+    const args = [_]S{ "--crate-type=lib", "--edition=2021", "--cap-lints=allow" };
+    for ([_]S{
+        "pub fn f() { let _ = #[cfg(any())] 1u8; }",
+        variable,
+        "pub fn f(mut a: u8) { #[cfg(any())] a = 1; }",
+    }) |source| {
+        switch (try run(a, &(args ++ [_]S{source}), ctx)) {
+            .rejected => |text| try t.expectStringStartsWith(text, "invalid_attribute "),
+            .gap => |text| {
+                std.debug.print("{s}\n", .{text});
+                return error.UnexpectedGap;
+            },
+            .stdout => return error.NotRejected,
+        }
     }
+    const both = variable ++ "\npub async fn later() {}";
+    try t.expectStringStartsWith((try run(a, &(args ++ [_]S{both}), ctx)).gap, "GapAsyncProbe ");
 }
 
 test "rust.host a compiler probe with a gap anywhere is never rejected" {
@@ -1154,7 +1169,7 @@ test "rust.host a compiler probe needs the feature of what it uses" {
     switch (try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx)) {
         .rejected => |text| try t.expectStringStartsWith(
             text,
-            "invalid_attribute `#[cfg]` is only of the expression after it and cannot remove that: ",
+            "invalid_attribute this expression is required. Move `#[cfg]` before the enclosing statement or block",
         ),
         .stdout, .gap => return error.NotRejected,
     }

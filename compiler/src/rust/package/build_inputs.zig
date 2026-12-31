@@ -468,6 +468,31 @@ test "rust.package a manifest allows what rustc's lints name" {
     try testing.expectError(error.LintLevel, parse(a, package ++ "[lints.rust]\nunsafe_code = 'alow'", "a", null));
 }
 
+test "rust.package a dotted lint level must be a string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const prefix = "[package]\nname='a'\n[lints.rust]\npatterns_in_fns_without_body.level = ";
+    const a = arena.allocator();
+    const pkg = try parse(a, prefix ++ "'allow'", "a", null);
+    try testing.expectEqual(.allowed, pkg.lints.ruled.get(.patterns_in_fns_without_body));
+    try testing.expectError(error.LintLevel, parse(a, prefix ++ "{}", "a", null));
+}
+
+test "rust.package an array of lint tables cannot grant permission" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const package = "[package]\nname='a'\n";
+    try testing.expectError(error.LintLevel, parse(a, package ++
+        "[[lints.rust.patterns_in_fns_without_body]]\nlevel = 'allow'", "a", null));
+    try testing.expectError(error.LintLevel, parse(a, package ++
+        "[[lints.rust]]\noverflowing_literals = 'allow'", "a", null));
+    try testing.expectError(error.LintLevel, parse(a, package ++
+        "[[lints]]\nrust.overflowing_literals = 'allow'", "a", null));
+    try testing.expectError(error.LintLevel, parse(a, package ++ "[lints]\nworkspace = true", "a",
+        "[[workspace.lints.rust.overflowing_literals]]\nlevel = 'allow'"));
+}
+
 test "rust.package inherited and targeted manifest forms" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
