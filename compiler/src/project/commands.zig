@@ -644,26 +644,17 @@ fn openQueries(
                 file,
                 build_of,
             );
-            const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.reader(io), .{
-                .pool = workers,
-            })) {
-                .yes => reuse: {
-                    if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select)) {
-                        how.from.built.unread = true;
-                        break :reuse null;
-                    }
-                    if (how.from == .built) {
-                        how.from.built.dir = dir;
-                        how.from.built.alone = file != null;
-                        how.from.built.programs = record.built;
-                        if (how.tests) how.from.built.test_plan = ready.plan;
-                    }
-                    if (how.from == .kept and record.unchecked_lints) try messages.writeAll(lint_warning);
-                    return error.Unchanged;
-                },
-                .no => null,
-                .edited => |x| x,
-            };
+            const compared = try reuseSettled(
+                a,
+                io,
+                record,
+                try record.holds(a, corpus, ready.reader(io), .{ .pool = workers }),
+                how,
+                ready.plan,
+                dir,
+                file,
+                messages,
+            );
             if (cache.project_root) |root| {
                 try witness.note(try fs.path.join(a, &.{ root, "project.bl" }));
                 try witness.note(try fs.path.join(a, &.{ root, "blaze.lock" }));
@@ -779,6 +770,39 @@ fn openQueries(
         .program = above.program,
         .start = start,
         .built = built,
+    };
+}
+
+/// Turns a settled check result into the `Settled.Compared` fed to `ProgramImage`, or `error.Unchanged` when the
+/// previous check or built programs can be returned directly.
+fn reuseSettled(
+    a: A,
+    io: Io,
+    record: *Settled,
+    held: Settled.Held,
+    how: How,
+    ready_plan: session.Plan,
+    dir: S,
+    file: ?S,
+    messages: *Io.Writer,
+) !?Settled.Compared {
+    return switch (held) {
+        .yes => reuse: {
+            if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select)) {
+                how.from.built.unread = true;
+                break :reuse .{ .files = record.known, .edited = .empty };
+            }
+            if (how.from == .built) {
+                how.from.built.dir = dir;
+                how.from.built.alone = file != null;
+                how.from.built.programs = record.built;
+                if (how.tests) how.from.built.test_plan = ready_plan;
+            }
+            if (how.from == .kept and record.unchecked_lints) try messages.writeAll(lint_warning);
+            return error.Unchanged;
+        },
+        .no => null,
+        .edited => |x| x,
     };
 }
 
@@ -6824,6 +6848,79 @@ test "rust.check runTests short-circuit honors rerun and child executable invali
         &v3_out.writer,
     ));
     try t.expect(std.mem.find(u8, v3_out.written(), "running ") != null);
+}
+
+test "rust.reuse reuseSettled hands zero-edit compared to ProgramImage when selected tests are unread" {
+    const t = testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "pub fn f() -> i32 { 1 }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app-tests", .data = "test-bin" });
+    const bin = try fs.path.join(a, &.{ root, "app-tests" });
+
+    var cache = try project.registry(a, t.io, null);
+    const o: project.Options = .{ .dir = root, .backing = t.allocator, .goal = .targets };
+    const ready: project.Ready = try .of(a, &cache, null, o);
+    var witness: files.Witness = .{ .a = a, .io = t.io };
+    var opened = try ready.open(a, null, t.io, o, &witness);
+    defer opened.release();
+    var saved: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "tests-build");
+    const made_crates = try opened.made(a);
+    try saved.noteSources(a, made_crates);
+    try saved.keep(a, .{}, &witness, made_crates, .{ .made = &.{bin} });
+
+    // Record `first` as read and `second` as unread on `bin`.
+    const cases = [_]names.Case{
+        .{ .path = "first", .how = "false false __None __No", .ignored = false },
+        .{ .path = "second", .how = "false false __None __No", .ignored = false },
+    };
+    const tests_meta = [_]@import("../rust/mono/footprint.zig").Test{
+        .{ .path = "first", .key = @splat(1), .outside = null, .unread = false },
+        .{ .path = "second", .key = @splat(2), .outside = null, .unread = true },
+    };
+    try passed.note(a, t.io, bin, &tests_meta, &cases);
+
+    var out: Io.Writer.Allocating = .init(a);
+    // Selecting the unread test must mark `built.unread` and return zero-edit `Compared` (not `null` or `Unchanged`).
+    {
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "tests-build");
+        const held = try record.holds(a, root, ready.reader(t.io), .{});
+        try t.expect(held == .yes);
+        var built: Built = .{ .what = "tests-build" };
+        const compared = (try reuseSettled(a, t.io, &record, held, .{
+            .from = .{ .built = &built },
+            .depth = .graph,
+            .tests = true,
+            .select = .{ .words = &.{"second"}, .exact = false },
+        }, ready.plan, root, null, &out.writer)).?;
+        try t.expect(built.unread);
+        try t.expectEqual(0, compared.edited.count());
+        try t.expectEqual(record.known.count(), compared.files.count());
+    }
+    // Selecting only the already-read test must short-circuit with `error.Unchanged` and leave `built.unread == false`.
+    {
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "tests-build");
+        const held = try record.holds(a, root, ready.reader(t.io), .{});
+        try t.expect(held == .yes);
+        var built: Built = .{ .what = "tests-build" };
+        try t.expectError(error.Unchanged, reuseSettled(a, t.io, &record, held, .{
+            .from = .{ .built = &built },
+            .depth = .graph,
+            .tests = true,
+            .select = .{ .words = &.{"first"}, .exact = false },
+        }, ready.plan, root, null, &out.writer));
+        try t.expect(!built.unread);
+        try t.expectEqual(1, built.programs.made.len);
+    }
 }
 
 test "rust.check a test program has empty folders of its own, and a refused write is explained" {
