@@ -85,6 +85,8 @@ pub const Generics = struct {
         def: Def,
         sort: ty.Sort,
         synthetic: bool = false,
+        /// Number of synthetic lifetimes that the bounds of earlier `impl Trait` arguments use.
+        region_start: ?u32 = null,
         default: ?ty.Arg = null,
         /// A header placeholder has no definition of its own.
         hole: ?@import("../names/defs.zig").Place = null,

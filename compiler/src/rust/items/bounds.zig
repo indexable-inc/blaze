@@ -1,4 +1,4 @@
-//! Lower declaration bounds once, keeping the binder on each predicate.
+//! Lower declaration bounds, keeping the binder on each predicate.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
@@ -8,7 +8,6 @@ const query = @import("../types/query.zig");
 const paths = @import("paths.zig");
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
-const generics = @import("generics.zig");
 const SelfBorrow = @import("elision.zig").SelfBorrow;
 const Context = @import("context.zig").Context;
 const Def = ids.Def;
@@ -65,16 +64,16 @@ const Set = struct {
 
     fn argument(s: *Set, q: anytype, d: Def, receiver: ?*SelfBorrow) Error!void {
         const owner = q.parent(d) orelse return q.fail(d, "argument owner");
-        const own = (try q.generics(owner)).own;
-        const elides = own[0].sort == .region and own[0].synthetic;
-        var next = if (elides) try generics.argumentRegions(q, owner, d) else 0;
+        const g = try q.generics(owner);
+        const subject = try q.param(d);
+        var start = g.at(q.types.field(subject, .param, .index)).region_start;
         try s.bounds(q, d, .{
-            .impl_region = if (elides) &next else null,
+            .impl_region = if (start) |*next| next else null,
             .shown = lower.shows(q, owner),
             .receiver = receiver,
             // Each lifetime of a binder in here is bound inside of the signature.
             .depth = 1,
-        }, try q.param(d), q.node(d).ty_impl.bounds);
+        }, subject, q.node(d).ty_impl.bounds);
     }
 
     fn bound(s: *Set, q: anytype, d: Def, base: Context, subject: Term, n: tree.Index) Error!void {
