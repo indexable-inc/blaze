@@ -263,8 +263,8 @@ that changes one finds all outputs of a populated corpus. If the store has no fi
 If the one among the tools is another, the next command installs an ordinary store again, whose scripts then run again
 once. A populated corpus keeps its tools until a script has to run. Then the new ones are installed beside them, and the
 scripts of that plan run again. While Zig is missing, both are read as they are, unless one is broken.
-`MissingScriptTools`: a script or a macro crate has to be made, but the store lacks some of the tools for it and they are
-not beside `blaze` either.
+`MissingScriptTools`: a script or a macro crate has to be made, but not all tools for it are beside `blaze`, nor in the
+store. `ladder --scripts` takes only those beside it. `NoPinnedZig`: blaze has no Zig for this platform.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
 the same answers start no script. `HOST/<asks>/answers` holds that digest. `asks` has `macros.answers`, not the
 library: raise it when the library could have given a wrong answer.

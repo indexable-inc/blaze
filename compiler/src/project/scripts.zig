@@ -1131,7 +1131,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
     try t.expect(try Command.brokenStore(a, opened_own));
     try t.expect(try Command.stale(a, opened_own, without_zig));
-    try t.expect(!try Command.brokenStore(a, try making.installParts(own_store.home, new_parts, null)));
+    try t.expect(!try Command.brokenStore(a, try making.installParts(own_store.home, old_parts, null)));
 
     // 5. Offline replay vs live execution through `Command.outputs` when the local Zig directory is absent:
     // a real cached build script replays with zero provisioning calls, while a cache miss triggers provisioning before
