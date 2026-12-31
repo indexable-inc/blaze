@@ -394,8 +394,13 @@ fn named(c: anytype, d: Def) ?Def {
 
 test "rust.world a word is in the body of the macro that wrote it, if that is of this crate" {
     const t = std.testing;
-    const places = @import("../names/places_fixture.zig");
+    const names = @import("../names/crate.zig");
     const Str = []const u8;
+    const read = struct {
+        fn file(_: A, _: Str) !Str {
+            return error.FileNotFound;
+        }
+    }.file;
     // Both crates begin with it, so each of its tokens has the same number in both.
     const both = "#[macro_export] macro_rules! make { () => { macro_rules! made { () => { struct S(Word); } } } }" ++
         "#[macro_export] macro_rules! plain { () => { struct S(crate::Word); } }" ++
@@ -410,11 +415,34 @@ test "rust.world a word is in the body of the macro that wrote it, if that is of
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const c = try places.client(a, both, try std.mem.concat(a, u8, &.{ both, case.call }));
+        const symbols = try a.create(names.Symbols);
+        try symbols.init(a);
+        const lib = try a.create(names.Crate);
+        lib.* = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "provider",
+            .file = "lib.rs",
+            .source = both,
+            .read = read,
+            .edition = .rust2021,
+        });
+        try t.expectEqual(0, lib.faults().len);
+        const c = try a.create(names.Crate);
+        c.* = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(1),
+            .name = "caller",
+            .file = "main.rs",
+            .source = try std.mem.concat(a, u8, &.{ both, case.call }),
+            .read = read,
+            .edition = .rust2021,
+            .deps = &.{.{ .name = "provider", .crate = lib }},
+        });
         try t.expectEqual(0, c.faults().len);
-        var o: Outline = try .of(a, c, "", places.read);
+        var o: Outline = try .of(a, c, "", read);
         const u: Uses = try .of(a, &o);
-        const last = places.newest(c);
+        const last: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.sources().len - 1)));
         const v = c.view(last);
         const n: u32 = for (0..v.tokens.tags.len) |i| {
             if (std.mem.eql(u8, v.word(@intCast(i)), case.word)) break @intCast(i);

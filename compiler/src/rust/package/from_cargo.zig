@@ -11,6 +11,7 @@ const Unit = @import("units.zig").Unit;
 const A = std.mem.Allocator;
 const S = m.S;
 const path = std.fs.path;
+const paths = @import("../paths.zig");
 const ArrayList = std.ArrayList;
 const Io = std.Io;
 const StringArrayHashMapUnmanaged = std.StringArrayHashMapUnmanaged;
@@ -232,10 +233,8 @@ const Conversion = struct {
         const file = for (p.targets) |t| {
             if (t.kind != .build) break t.path;
         } else "";
-        const said: m.Edition = if (file.len == 0 or @import("../paths.zig").isBlazeFile(file))
-            .blaze2027
-        else
-            .rust2024;
+        // No target path is planned as Blaze, as an empty name is not a `.rs` file.
+        const said: m.Edition = if (file.len == 0 or paths.isBlazeFile(file)) .blaze2027 else .rust2024;
         if (p.edition != said) facts.edition = p.edition;
         facts.manifest = try Io.Dir.cwd().readFileAlloc(
             c.io,

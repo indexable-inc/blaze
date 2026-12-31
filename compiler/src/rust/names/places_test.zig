@@ -15,7 +15,7 @@ const heap = std.heap;
 
 /// Each token that a macro gave has a place, and is written there unless the macro added it.
 /// Buffer 0 is the caller's file, not a macro answer.
-fn everyTokenHasPlace(c: *const names.Crate) !void {
+fn everyMacroTokenHasPlace(c: *const names.Crate) !void {
     try t.expect(c.sources().len > 1);
     for (c.sources()[1..], 1..) |src, b| {
         for (0..src.tokens.tags.len) |i| {
@@ -67,7 +67,7 @@ test "rust.names what a macro of another crate adds is at its call" {
         const a = arena.allocator();
         const c = try client(a, provider, try mem.concat(a, u8, &.{ caller, case.call }));
         errdefer for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
-        try everyTokenHasPlace(c);
+        try everyMacroTokenHasPlace(c);
         try t.expectEqual(@intFromBool(case.at != null), c.faults().len);
         const at = case.at orelse continue;
         try t.expectEqualStrings("here", c.faults()[0].text);
@@ -88,7 +88,7 @@ test "rust.names what an old assertion takes from a macro of another crate has p
     const c = try clientOf(arena.allocator(), provider, caller, .rust2018);
     errdefer for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
     try t.expectEqual(0, c.faults().len);
-    try everyTokenHasPlace(c);
+    try everyMacroTokenHasPlace(c);
     const buffer = newest(c);
     var added: usize = 0;
     for (0..c.sources()[@backingInt(buffer)].tokens.tags.len) |i| {
