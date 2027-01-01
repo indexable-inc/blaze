@@ -98,6 +98,18 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
     return runTracked(a, f, scratch, null);
 }
 
+/// Promotes direct non-escaping stack fields across blocks via pruned `mem2reg` without running byte-level MemorySSA
+/// or SWAR packing, suitable for fast function-local `--opt build` cache misses.
+pub fn runMem2Reg(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
+    if (f.blocks.items.len < 2 or f.predsOf(0).len != 0) return false;
+    if (f.param_noalias_mask == 0 and mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var tracked = try directSlots(scratch, f);
+    defer tracked.deinit(scratch);
+    const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch);
+    if (trace) |t| if (promoted) try t.record(f, "mem2reg");
+    return promoted;
+}
+
 const Trace = @import("../explain.zig").Trace;
 
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {

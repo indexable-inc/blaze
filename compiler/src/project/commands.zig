@@ -788,6 +788,9 @@ fn reuseSettled(
 ) !?Settled.Compared {
     return switch (held) {
         .yes => reuse: {
+            if (how.from == .built and !record.outputs_settled) {
+                break :reuse .{ .files = record.known, .edited = .empty };
+            }
             if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select)) {
                 how.from.built.unread = true;
                 break :reuse .{ .files = record.known, .edited = .empty };
@@ -2949,6 +2952,7 @@ pub fn make(
         .own = loaded_package.judged,
         .share = multi_target,
     };
+    defer shelf.deinit();
     var pack_shelf: native.PackShelf = .{ .backing = scratchBacking(), .a = shelf_arena.allocator() };
     defer pack_shelf.deinit();
     // Build started child binaries before test harnesses so footprint reuse sees fresh child executables.
@@ -3197,27 +3201,34 @@ pub fn make(
     // build, so this one is not remembered as done. A build that skipped native codegen for any test harness leaves the
     // old binary on disk, so do not mark it settled.
     assert(kept.items.len == made.items.len);
-    if (status == 0 and
-        loaded_package.report.status() == 0 and
-        !linked and
-        !any_skipped and
-        build_options.result == null)
-    {
+    if (loaded_package.report.status() == 0) {
         if (loaded_package.settling) |settlement| {
-            settlement.record.keep(
-                a,
-                loaded_package.library.?.uses,
-                settlement.witness,
-                try loaded_package.package.made(a),
-                .{
-                    .made = made.items,
-                    .started = started.items,
-                    .modules = modules.items,
-                },
-            ) catch |err| try messages.print(
-                "the next build makes all of this again, because its record is not written: {t}\n",
-                .{err},
-            );
+            const outputs_settled = status == 0 and !linked and !any_skipped and build_options.result == null;
+            if (outputs_settled or loaded_package.program != null) {
+                const wrote = if (outputs_settled)
+                    settlement.record.keep(
+                        a,
+                        loaded_package.library.?.uses,
+                        settlement.witness,
+                        try loaded_package.package.made(a),
+                        .{
+                            .made = made.items,
+                            .started = started.items,
+                            .modules = modules.items,
+                        },
+                    )
+                else
+                    settlement.record.keepFrontend(
+                        a,
+                        loaded_package.library.?.uses,
+                        settlement.witness,
+                        try loaded_package.package.made(a),
+                    );
+                wrote catch |err| try messages.print(
+                    "the next build makes all of this again, because its record is not written: {t}\n",
+                    .{err},
+                );
+            }
         }
     }
     return .{
@@ -7031,6 +7042,63 @@ test "rust.reuse reuseSettled hands zero-edit compared to ProgramImage when sele
         }, ready.plan, root, null, &out.writer));
         try t.expect(!built.unread);
         try t.expectEqual(1, built.programs.made.len);
+    }
+}
+
+test "rust.reuse reuseSettled hands frontend-only build records to ProgramImage without skipping outputs" {
+    const t = testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "pub fn f() -> i32 { 1 }" });
+    const lib_rs = try fs.path.join(a, &.{ root, "src", "lib.rs" });
+
+    var cache = try project.registry(a, t.io, null);
+    const o: project.Options = .{ .dir = root, .backing = t.allocator, .goal = .targets };
+    const ready: project.Ready = try .of(a, &cache, null, o);
+    var witness: files.Witness = .{ .a = a, .io = t.io };
+    var opened = try ready.open(a, null, t.io, o, &witness);
+    defer opened.release();
+    var saved: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "linked-build");
+    const made_crates = try opened.made(a);
+    try saved.noteSources(a, made_crates);
+    try saved.keepFrontend(a, .{}, &witness, made_crates);
+
+    var out: Io.Writer.Allocating = .init(a);
+    // Unchanged sources must NOT short-circuit with `error.Unchanged`, and must hand zero-edit `Compared` to `ProgramImage`.
+    {
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "linked-build");
+        const held = try record.holds(a, root, ready.reader(t.io), .{});
+        try t.expect(held == .yes);
+        try t.expect(!record.outputs_settled);
+        var built: Built = .{ .what = "linked-build" };
+        const compared = (try reuseSettled(a, t.io, &record, held, .{
+            .from = .{ .built = &built },
+            .depth = .graph,
+        }, ready.plan, root, null, &out.writer)).?;
+        try t.expectEqual(0, compared.edited.count());
+        try t.expectEqual(record.known.count(), compared.files.count());
+    }
+    // Leading newline edit changes line numbers, so `holds` marks `src/lib.rs` edited for `ProgramImage` splicing.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "\npub fn f() -> i32 { 1 }" });
+    {
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "linked-build");
+        const held = try record.holds(a, root, ready.reader(t.io), .{});
+        var built: Built = .{ .what = "linked-build" };
+        const compared = (try reuseSettled(a, t.io, &record, held, .{
+            .from = .{ .built = &built },
+            .depth = .graph,
+        }, ready.plan, root, null, &out.writer)).?;
+        try t.expectEqual(1, compared.edited.count());
+        try t.expect(compared.edited.contains(lib_rs));
     }
 }
 

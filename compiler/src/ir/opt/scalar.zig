@@ -537,6 +537,18 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         }
 
         fn alias(self: *const Self, i: ValueId, id: ValueId) void {
+            // Never alias an integer instruction directly to a non-integer GP value (`.ptr`, `.quad_lo`, `.quad_hi`):
+            // integer-only ops (`u64_to_f64`, `i64_to_f64`, `select` cond) require `.isInt()`. Preserve the integer
+            // type with `.reinterpret`.
+            const src_ty = self.at(id).ty;
+            if (src_ty.isIntOrPtr() and !src_ty.isInt() and self.func.insts.items(.ty)[i].isInt()) {
+                if (self.func.insts.items(.op)[i] == .phi) return;
+                self.func.insts.items(.op)[i] = .reinterpret;
+                self.func.insts.items(.lhs)[i] = id;
+                self.func.insts.items(.rhs)[i] = NONE;
+                self.func.insts.items(.aux)[i] = NONE;
+                return;
+            }
             self.canonical[i] = id;
             if (self.is_const.get(id)) {
                 self.is_const.set(i);
@@ -656,6 +668,8 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 }
                 return self.gvn.is_bool.set(i);
             }
+            const same_ty = self.at(same).ty;
+            if (same_ty.isIntOrPtr() and !same_ty.isInt() and self.func.insts.items(.ty)[i].isInt()) return;
             self.alias(i, same);
             self.stats.folded += 1;
         }
@@ -1453,7 +1467,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 switch (found) {
                     .value => |id| {
                         if (tracing) try self.log.rule(i, func.insts.get(i), proof, id);
-                        canonical[i] = id;
+                        self.alias(i, id);
                         stats.folded += 1;
                         return;
                     },

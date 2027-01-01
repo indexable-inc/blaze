@@ -9,6 +9,7 @@ pub const OptLevel = pipeline.OptLevel;
 pub const optimizeFunc = pipeline.optimizeFunc;
 pub const optimizeFuncFor = pipeline.optimizeFuncFor;
 pub const optimizeFuncDev = pipeline.optimizeFuncDev;
+pub const optimizeBuildFunc = pipeline.optimizeBuildFunc;
 pub const optimizeScalar = pipeline.optimizeScalar;
 
 /// By name, so that a build can go without some.
@@ -22,6 +23,7 @@ pub const tried = @import("opt/tried.zig");
 const driver = @import("opt/driver.zig");
 pub const Kept = driver.Kept;
 pub const compactModule = driver.compactModule;
+pub const optimizeBuildModule = driver.optimizeBuildModule;
 pub const finish = driver.finish;
 pub const optimizeModule = driver.optimizeModule;
 pub const optimizeModuleWithOptions = driver.optimizeModuleWithOptions;

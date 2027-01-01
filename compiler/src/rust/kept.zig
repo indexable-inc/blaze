@@ -1821,6 +1821,38 @@ pub const Kept = struct {
         return k.saveThin(a, null);
     }
 
+    /// Whether this target rebuilt enough shareable library-prefix rows outside its loaded seed that a multi-target
+    /// shelf will refresh `lib-*` at `finish`, so per-target overlays should omit all in-scope rows via `.scope`.
+    pub fn wantsScopeThin(k: *const Kept, scratch: A, limit: usize) A.Error!bool {
+        if (k.seed == null and !k.reuse.from_seed) return true;
+        const seed_rows: *const IdMap(u128, u32) = if (k.seed) |sd| &sd.rows else &k.rows;
+        const seed_lost: usize = if (k.seed) |sd| sd.lost else k.lost;
+        const threshold = seed_lost + seed_rows.count() / 8;
+        var raw_fresh: usize = 0;
+        for (k.used.items) |x| {
+            if (x.from == .seed or (k.reuse.from_seed and x.from == .held)) continue;
+            if (x.key.isLocal()) continue;
+            const def = k.db.types.get(x.key).fn_def.def;
+            if (def.isMade() or def.crate >= limit) continue;
+            if (!seed_rows.contains(x.name)) raw_fresh += 1;
+        }
+        if (raw_fresh <= threshold) return false;
+        const scope: portable.CrateScope = .{ .limit = limit };
+        var cache: IdMap(T, bool) = .empty;
+        var shareable_fresh: usize = 0;
+        for (k.used.items) |x| {
+            if (x.from == .seed or (k.reuse.from_seed and x.from == .held)) continue;
+            if (x.key.isLocal()) continue;
+            const def = k.db.types.get(x.key).fn_def.def;
+            if (def.isMade() or def.crate >= limit) continue;
+            if (seed_rows.contains(x.name)) continue;
+            if (!try portable.termInScopeCached(scratch, scratch, k.db.types, x.key, scope, &cache)) continue;
+            shareable_fresh += 1;
+            if (shareable_fresh > threshold) return true;
+        }
+        return false;
+    }
+
     /// Saves this target's `instances-1` file, optionally as a thin overlay omitting rows covered by `thin`
     /// (backed by the shared `lib-*` seed).
     pub fn saveThin(k: *Kept, a: A, thin: ?Thin) !?[]const S {
@@ -1861,7 +1893,6 @@ pub const Kept = struct {
                 }
             },
             .scope => |sc| {
-                assert(k.seed == null);
                 receipt_kind = thin_scope_facts;
                 receipt_key = if (k.program != null)
                     scopeFactsKey(k.db, &k.reuse.facts, sc.world_key, sc.limit)
@@ -1869,9 +1900,15 @@ pub const Kept = struct {
                     null;
                 const shared_scope: portable.CrateScope = .{ .limit = sc.limit };
                 const cand_list = try scratch.alloc(reuse.Reuse.Beside, count);
+                const checked_cand = try scratch.alloc(bool, count);
+                @memset(checked_cand, false);
                 var any_cand = false;
                 var buf: [64]Wanted = undefined;
-                for (k.used.items, omit, cand_list) |*x, *om, *to| {
+                for (k.used.items, omit, checked_cand, cand_list) |*x, *om, *cc, *to| {
+                    if (x.from == .seed or (k.reuse.from_seed and x.from == .held)) {
+                        om.* = true;
+                        continue;
+                    }
                     if (x.key.isLocal()) continue;
                     const def = k.db.types.get(x.key).fn_def.def;
                     if (def.isMade() or def.crate >= sc.limit) continue;
@@ -1880,12 +1917,15 @@ pub const Kept = struct {
                     const summary = k.summaries.get(x.key).?;
                     if (!try k.canShareRow(scratch, row_a, x, summary, shared_scope, &scope_cache)) continue;
                     if (try k.buildWritten(x.key, x.record, summary, &buf, row_a, true) == null) continue;
-                    om.* = true;
+                    cc.* = true;
                     any_cand = true;
                     to.* = .{ .name = x.name, .from = besideFrom(x.from, null) };
                 }
                 if (any_cand) {
-                    _ = try k.reuse.filterSharedScope(cand_list, omit, lanes, base_donors, sc.limit);
+                    _ = try k.reuse.filterSharedScope(cand_list, checked_cand, lanes, base_donors, sc.limit);
+                    for (omit, checked_cand) |*om, passed| {
+                        if (passed) om.* = true;
+                    }
                 }
             },
         };
@@ -1932,6 +1972,7 @@ pub const Kept = struct {
         if (!k.reuse.from_seed and
             k.thin == write_thin and
             missing_from_own <= k.lost + k.rows.count() / 8 and
+            (!write_thin or k.row_count <= kept_candidates + kept_candidates / 2 + 64) and
             k.file != null and
             (k.program == null or k.proof != null or k.lost != 0))
         {
@@ -1963,7 +2004,7 @@ pub const Kept = struct {
                 .scope = own_scope,
             },
         };
-        if (!k.reuse.from_seed) {
+        if (!k.reuse.from_seed and kept_candidates * 2 >= k.row_count) {
             if (k.file) |prev| try w.reserveFrom(prev);
         }
         var own_scope_cache: IdMap(T, bool) = .empty;
@@ -2387,7 +2428,7 @@ pub const Kept = struct {
         limit: usize,
         existing_units: ?usize,
     ) !?[]const S {
-        const saved = try k.saveSharedWith(a, given, limit, existing_units, 0, 0, false) orelse return null;
+        const saved = try k.saveSharedWith(a, given, limit, existing_units, 0, 0, false, false) orelse return null;
         return saved.parts;
     }
 
@@ -2400,6 +2441,7 @@ pub const Kept = struct {
         saved_lanes: usize,
         saved_donors: usize,
         collect_names: bool,
+        force_refresh: bool,
     ) !?SharedSaved {
         assert(limit > k.reuse.facts.crates);
         assert(limit < k.db.crates.unkept.len);
@@ -2415,7 +2457,7 @@ pub const Kept = struct {
                 counts.fresh;
             if (effective_fresh == 0 or counts.total < existing) return null;
             const threshold = if (has_seed) seed_lost + existing / 8 else existing / 8;
-            if (effective_fresh <= threshold) return null;
+            if (!force_refresh and effective_fresh <= threshold) return null;
         }
         const shared_key = passKey(given);
         const out_key = reuse.Reuse.worldKey(k.db, &k.reuse.facts, shared_key, limit);
@@ -2537,6 +2579,7 @@ pub const Kept = struct {
         existing_units: ?usize,
         saved_lanes: usize,
         saved_donors: usize,
+        force_refresh: bool,
         team: Team,
     ) !?SharedSaved {
         assert(limit > facts.crates);
@@ -2577,7 +2620,7 @@ pub const Kept = struct {
             }
         }
         k.initSideWalks();
-        return k.saveSharedWith(a, given, limit, existing_units, saved_lanes, saved_donors, false);
+        return k.saveSharedWith(a, given, limit, existing_units, saved_lanes, saved_donors, false, force_refresh);
     }
 
     fn pad(len: usize) usize {

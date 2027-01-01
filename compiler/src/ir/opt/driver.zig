@@ -77,7 +77,7 @@ const Round = struct {
     effects_restrict: ?[]const bool = null,
 };
 
-const Goal = enum { dev, release, compact };
+const Goal = enum { dev, build, release, compact };
 
 /// Whether two function bodies have identical instructions, CFG blocks, preds, phis, and call args.
 fn sameBody(x: *const Function, y: *const Function) bool {
@@ -156,6 +156,16 @@ fn each(
             defer _ = work.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             const work_a = work.allocator();
             var copy = try f.clone(work_a);
+            if (goal == .build) {
+                try pipeline.optimizeBuildFunc(work_a, &copy, scratch.allocator(), trace);
+                if (!sameBody(f, &copy)) {
+                    self.body_changed[i] = true;
+                    const fresh = try copy.clone(output);
+                    if (!self.round.borrowed) f.deinit(output);
+                    f.* = fresh;
+                }
+                return;
+            }
             const level = if (goal == .dev) .dev else .release;
             self.stats[lane].merge(try pipeline.optimize(
                 level,
@@ -223,7 +233,7 @@ fn each(
     for (work_arenas) |*w| w.* = .init(heap.smp_allocator);
     defer for (work_arenas) |*w| w.deinit();
     // Before any worker replaces a function.
-    const callees: ssa.CalleeFacts = if (goal == .compact)
+    const callees: ssa.CalleeFacts = if (goal == .compact or goal == .build)
         &.{}
     else if (round.effects_cache) |ec| blk: {
         const res = try ec.refreshRestricted(module, round.effects_dirty, round.effects_restrict, team);
@@ -231,7 +241,7 @@ fn each(
         break :blk res;
     } else try effects.infer(arena.allocator(), module);
     var any_profile = false;
-    if (goal != .compact) {
+    if (goal != .compact and goal != .build) {
         for (module.functions.items) |*f| {
             if (f.profile_count != 0) {
                 any_profile = true;
@@ -301,6 +311,12 @@ pub fn finish(
         }
         scratch.reset();
     }
+}
+
+/// Runs `pipeline.optimizeBuildFunc` across all functions in `module` (used for non-deferred `--opt build` targets
+/// such as `wasm32` and `--explain`). The input columns are borrowed.
+pub fn optimizeBuildModule(allocator: Allocator, module: *Module, team: ?*ssa.jobs.Team) !void {
+    _ = try each(.build, allocator, module, null, team, .{ .borrowed = true });
 }
 
 /// Small code: one short round. The columns are borrowed.

@@ -28,10 +28,13 @@ const Replacement = union(enum) { none, operation: u32, param: u8, forward: u32 
 
 /// The most instructions, besides its parameters, of a function that is always worth more than its call.
 const native_size = 10;
+/// Maximum shape of a marked helper compacted before native leaf/forwarder classification.
+const tiny_compact_size = 32;
+const tiny_compact_blocks = 8;
 /// The most instructions, besides its parameters, of a straight-line vector leaf inlined before full optimization.
 const vector_leaf_size = 64;
 /// Bounded bottom-up passes for `nativeExpressions` (leaf -> intrinsic -> `#[inline(always)]` wrapper).
-const native_passes = 3;
+const native_passes = 6;
 /// Per-caller cumulative instruction growth budgets for `nativeExpressions`.
 const native_scalar_growth_limit = 128;
 const native_growth_limit = 512;
@@ -368,13 +371,15 @@ fn inlineSingleWithTeam(a: Allocator, module: *const Module, maybe_team: ?*ssa.j
 const NativeKind = union(enum) {
     none,
     scalar_leaf,
+    pair_leaf,
     vector: struct { has_stack: bool, has_encoded: bool },
     forwarder,
+    compact_tiny,
 };
 
 fn isScalarLeaf(f: *const ssa.Function) bool {
     const n: usize = f.param_count;
-    if (f.ret_type == .void or f.insts.len < n + 4 or f.insts.len > n + native_size) return false;
+    if (f.ret_type == .void or f.insts.len < n + 2 or f.insts.len > n + native_size) return false;
     for (f.blocks.items) |block| {
         for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| {
             if (op != .param and !substitutable(op)) return false;
@@ -383,19 +388,51 @@ fn isScalarLeaf(f: *const ssa.Function) bool {
     return true;
 }
 
-/// Thin `#[inline(always)]` single-call wrapper forwarding its parameters directly to one callee.
+/// Small marked helper with local temporaries or trivial multi-block control flow that may collapse into a
+/// scalar leaf, pair leaf, or `#[inline(always)]` forwarder after fast dev cleanup and pruned `mem2reg`.
+fn isTinyCompactCandidate(f: *const ssa.Function) bool {
+    const n: usize = f.param_count;
+    if (f.blocks.items.len == 0 or f.blocks.items.len > tiny_compact_blocks) return false;
+    if (f.insts.len < n + 2 or f.insts.len > n + tiny_compact_size) return false;
+    var calls: usize = 0;
+    var has_stack = false;
+    const ops = f.insts.items(.op);
+    const aux = f.insts.items(.aux);
+    for (ops, 0..) |op, i| {
+        switch (op) {
+            .call_indirect, .syscall, .unwind, .argument_area => return false,
+            .call => {
+                calls += 1;
+                if (calls > 1 or f.attrs.inlining != .always) return false;
+            },
+            .stack_alloc => {
+                if (aux[i] != NONE) return false;
+                has_stack = true;
+            },
+            else => {},
+        }
+    }
+    return has_stack or f.blocks.items.len > 1;
+}
+
+/// Thin `#[inline(always)]` single-call wrapper forwarding its parameters (with optional pure/load argument
+/// unpacking, as in closure call shims) directly to one callee.
 fn isAlwaysForwarder(f: *const ssa.Function, end: Inst, id: usize, funcs: []const ssa.Function) bool {
-    if (f.attrs.inlining != .always or f.blocks.items.len > 2 or f.insts.len > @as(usize, f.param_count) + 8) {
+    if (f.attrs.inlining != .always or f.blocks.items.len > 2 or f.insts.len > @as(usize, f.param_count) + 12) {
         return false;
     }
     var call_idx: ?u32 = null;
     for (f.blocks.items) |block| {
         for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1], block.inst_start + 1..) |op, i| {
-            if (op == .param or op == .copy) continue;
-            if (op == .call and call_idx == null) {
-                call_idx = @intCast(i);
-                continue;
+            if (call_idx == null) {
+                if (op == .param or substitutable(op)) continue;
+                if (op == .call) {
+                    call_idx = @intCast(i);
+                    continue;
+                }
+                return false;
             }
+            if (op == .copy) continue;
             return false;
         }
     }
@@ -406,10 +443,6 @@ fn isAlwaysForwarder(f: *const ssa.Function, end: Inst, id: usize, funcs: []cons
     else
         f.original(end.lhs) == ci and f.insts.items(.ty)[ci] == f.ret_type;
     if (!ret_ok or target >= funcs.len or target == id or funcs[target].attrs.noreturn_) return false;
-    for (f.callArgsOf(ci)) |arg| {
-        const v = f.original(arg);
-        if (v == 0 or v >= f.insts.len or f.insts.items(.op)[v] != .param) return false;
-    }
     return true;
 }
 
@@ -445,20 +478,27 @@ fn classifyVectorLeaf(f: *const ssa.Function) ?struct { has_stack: bool, has_enc
 fn nativeCandidate(f: *const ssa.Function, id: usize, funcs: []const ssa.Function) NativeKind {
     if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or
         (f.attrs.cold and !f.profile_cold) or
-        f.attrs.noreturn_ or
-        f.ret_type.isPair())
+        f.attrs.noreturn_)
     {
         return .none;
     }
     if (f.blocks.items.len == 0 or f.blocks.items.len > 16) return .none;
     const n: usize = f.param_count;
     if (f.insts.len < n + 2 or f.insts.len > n + vector_leaf_size) return .none;
-    const end = linearResult(f, f.ret_type) orelse return .none;
     if (tails(f)) return .none;
-    if (isScalarLeaf(f)) return .scalar_leaf;
-    if (isAlwaysForwarder(f, end, id, funcs)) return .forwarder;
-    if (classifyVectorLeaf(f)) |v| return .{ .vector = .{ .has_stack = v.has_stack, .has_encoded = v.has_encoded } };
-    return .none;
+    if (f.ret_type.isPair()) {
+        if (f.ret_type != .pair64) return .none;
+        if (pairLeaf(f)) return .pair_leaf;
+        return if (isTinyCompactCandidate(f)) .compact_tiny else .none;
+    }
+    if (linearResult(f, f.ret_type)) |end| {
+        if (isScalarLeaf(f)) return .scalar_leaf;
+        if (isAlwaysForwarder(f, end, id, funcs)) return .forwarder;
+        if (classifyVectorLeaf(f)) |v| {
+            return .{ .vector = .{ .has_stack = v.has_stack, .has_encoded = v.has_encoded } };
+        }
+    }
+    return if (isTinyCompactCandidate(f)) .compact_tiny else .none;
 }
 
 /// Whether `f` is safe to substitute a `.ptr` argument for a `.u64` parameter (or vice versa) without violating SSA
@@ -475,6 +515,35 @@ fn ptrIntSafe(f: *const ssa.Function) bool {
         else => {},
     };
     return true;
+}
+
+const CompactResult = struct {
+    kind: NativeKind = .none,
+    body: ?ssa.Function = null,
+};
+
+/// Compacts a small marked helper without dropping `Known`/`Borrow` annotations, returning its promoted native
+/// classification and cloned body when it collapses into a scalar leaf, pair leaf, or `#[inline(always)]` forwarder.
+fn compactTinyLeaf(out_a: Allocator, scratch: Allocator, funcs: []const ssa.Function, id: usize) !CompactResult {
+    var copy = try funcs[id].clone(scratch);
+    _ = try @import("pass.zig").optimizePass(.release, scratch, &copy, scratch, &.{}, false, null);
+    if (passes.runs(.slots) and try @import("sroa.zig").runMem2Reg(scratch, &copy, scratch, null)) {
+        _ = try @import("pass.zig").optimizePass(.release, scratch, &copy, scratch, &.{}, false, null);
+    }
+    if (try @import("cfg.zig").simplify(scratch, &copy, scratch, null)) {
+        _ = try @import("pass.zig").optimizePass(.release, scratch, &copy, scratch, &.{}, false, null);
+    }
+    const kind: NativeKind = blk: {
+        if (copy.ret_type == .pair64) {
+            break :blk if (pairLeaf(&copy)) .pair_leaf else .none;
+        }
+        const end = linearResult(&copy, copy.ret_type) orelse break :blk .none;
+        if (isScalarLeaf(&copy)) break :blk .scalar_leaf;
+        if (isAlwaysForwarder(&copy, end, id, funcs)) break :blk .forwarder;
+        break :blk .none;
+    };
+    if (kind == .none) return .{};
+    return .{ .kind = kind, .body = try copy.clone(out_a) };
 }
 
 /// Folds local temporary stack copies out of a straight-line vector candidate.
@@ -524,25 +593,32 @@ fn selectNativeSites(
         if (refusal(id, funcs, site, leaves, graphs) != null) continue;
         const f = &funcs[target];
         const args = caller.callArgsOf(site);
-        if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
-        var coerced = false;
-        for (args, 0..) |arg, i| {
-            const aty = caller.insts.items(.ty)[arg];
-            const pty = f.param_types[i];
-            if (aty == pty) continue;
-            if ((aty == .ptr and pty == .u64) or (aty == .u64 and pty == .ptr)) {
-                coerced = true;
-                continue;
+        if (f.ret_type.isPair()) {
+            if (args.len != @as(usize, f.param_count) + 1 or caller.insts.items(.ty)[site] != f.ret_type) continue;
+            for (args[1..], 0..) |arg, i| {
+                if (caller.insts.items(.ty)[arg] != f.param_types[i]) continue :sites;
             }
-            continue :sites;
+        } else {
+            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
+            var coerced = false;
+            for (args, 0..) |arg, i| {
+                const aty = caller.insts.items(.ty)[arg];
+                const pty = f.param_types[i];
+                if (aty == pty) continue;
+                if ((aty == .ptr and pty == .u64) or (aty == .u64 and pty == .ptr)) {
+                    coerced = true;
+                    continue;
+                }
+                continue :sites;
+            }
+            if (coerced and !ptrIntSafe(f)) continue;
         }
-        if (coerced and !ptrIntSafe(f)) continue;
         const is_scalar = scalar_leaves.get(target);
         const is_forwarder = forwarders.get(target);
         const raw_cost = if (leaves.get(target)) f.insts.len -| 3 else f.insts.len;
         if (is_scalar or is_forwarder) {
             const body_ops = f.insts.len -| (@as(usize, f.param_count) + 2 * f.blocks.items.len);
-            const net_growth = if (is_forwarder) 0 else body_ops -| (args.len + 2);
+            const net_growth = if (is_forwarder) body_ops -| 1 else body_ops -| (args.len + 2);
             if (growth.scalar_net + net_growth > native_scalar_growth_limit or
                 growth.scalar_raw + raw_cost > native_tiny_raw_limit or
                 caller.insts.len + added + raw_cost > tiny_caller_limit)
@@ -571,6 +647,7 @@ const NativeFound = struct { any: bool, any_tiny: bool, any_graph: bool };
 fn collectNativeCandidates(
     a: Allocator,
     scratch: *heap.ArenaAllocator,
+    worker_scratches: []heap.ArenaAllocator,
     view: *Module,
     leaves: Bitset,
     scalar_leaves: Bitset,
@@ -588,8 +665,10 @@ fn collectNativeCandidates(
         const lanes = workers.threadCount();
         var lane_found: [64]NativeFound = @splat(.{ .any = false, .any_tiny = false, .any_graph = false });
         var lane_compact: [64]ArrayListUnmanaged(usize) = @splat(.empty);
+        var lane_tiny: [64]ArrayListUnmanaged(usize) = @splat(.empty);
         var lane_err: [64]?Allocator.Error = @splat(null);
         defer for (lane_compact[0..lanes]) |*list| list.deinit(heap.smp_allocator);
+        defer for (lane_tiny[0..lanes]) |*list| list.deinit(heap.smp_allocator);
         const Scan = struct {
             funcs: []const ssa.Function,
             leaves: Bitset,
@@ -599,6 +678,7 @@ fn collectNativeCandidates(
             graphs: []Graph,
             lane_found: *[64]NativeFound,
             lane_compact: *[64]ArrayListUnmanaged(usize),
+            lane_tiny: *[64]ArrayListUnmanaged(usize),
             lane_err: *[64]?Allocator.Error,
 
             fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
@@ -617,11 +697,19 @@ fn collectNativeCandidates(
                     const f = &ctx.funcs[id];
                     switch (nativeCandidate(f, id, ctx.funcs)) {
                         .none => {},
-                        .scalar_leaf => {
+                        .scalar_leaf, .pair_leaf => {
                             ctx.leaves.set(id);
                             ctx.scalar_leaves.set(id);
                             found.any = true;
                             found.any_tiny = true;
+                        },
+                        .compact_tiny => {
+                            if (!ctx.failed_compact.get(id)) {
+                                ctx.lane_tiny[lane].append(heap.smp_allocator, id) catch |err| {
+                                    ctx.lane_err[lane] = err;
+                                    return;
+                                };
+                            }
                         },
                         .vector => |v| {
                             if (v.has_stack) {
@@ -670,16 +758,94 @@ fn collectNativeCandidates(
             .graphs = graphs,
             .lane_found = &lane_found,
             .lane_compact = &lane_compact,
+            .lane_tiny = &lane_tiny,
             .lane_err = &lane_err,
         };
         workers.parallelFor(n_chunks, &sctx, Scan.run);
         for (lane_err[0..lanes]) |maybe_err| if (maybe_err) |err| return err;
         var compact_total: usize = 0;
-        for (lane_found[0..lanes], lane_compact[0..lanes]) |fnd, list| {
+        var tiny_total: usize = 0;
+        for (lane_found[0..lanes], lane_compact[0..lanes], lane_tiny[0..lanes]) |fnd, list, tlist| {
             any = any or fnd.any;
             any_tiny = any_tiny or fnd.any_tiny;
             any_graph = any_graph or fnd.any_graph;
             compact_total += list.items.len;
+            tiny_total += tlist.items.len;
+        }
+        if (tiny_total != 0) {
+            const tids = try heap.smp_allocator.alloc(usize, tiny_total);
+            defer heap.smp_allocator.free(tids);
+            const results = try heap.smp_allocator.alloc(CompactResult, tiny_total);
+            defer heap.smp_allocator.free(results);
+            @memset(results, .{});
+            var pos: usize = 0;
+            for (lane_tiny[0..lanes]) |list| {
+                @memcpy(tids[pos..][0..list.items.len], list.items);
+                pos += list.items.len;
+            }
+            if (tids.len > 1) mem.sortUnstable(usize, tids, {}, std.sort.asc(usize));
+            var output: ssa.jobs.Output = .{ .child = a };
+            var compact_err: [64]?anyerror = @splat(null);
+            const CompactTiny = struct {
+                funcs: []const ssa.Function,
+                ids: []const usize,
+                results: []CompactResult,
+                output: *ssa.jobs.Output,
+                scratches: []heap.ArenaAllocator,
+                errors: *[64]?anyerror,
+
+                fn run(ctx: *const @This(), idx: usize, wc: *pool.WorkerCtx) void {
+                    const lane = wc.worker_id;
+                    if (ctx.errors[lane] != null) return;
+                    const local = &ctx.scratches[lane];
+                    _ = local.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+                    ctx.results[idx] = compactTinyLeaf(
+                        ctx.output.lane(lane),
+                        local.allocator(),
+                        ctx.funcs,
+                        ctx.ids[idx],
+                    ) catch |err| {
+                        ctx.errors[lane] = err;
+                        return;
+                    };
+                }
+            };
+            const cctx: CompactTiny = .{
+                .funcs = funcs,
+                .ids = tids,
+                .results = results,
+                .output = &output,
+                .scratches = worker_scratches,
+                .errors = &compact_err,
+            };
+            workers.parallelForSteal(tids.len, &cctx, CompactTiny.run);
+            for (compact_err[0..lanes]) |maybe_err| if (maybe_err) |err| return err;
+            for (tids, results) |id, res| {
+                const body = res.body orelse {
+                    failed_compact.set(id);
+                    continue;
+                };
+                view.functions.items[id] = body;
+                switch (res.kind) {
+                    .scalar_leaf, .pair_leaf => {
+                        leaves.set(id);
+                        scalar_leaves.set(id);
+                        any = true;
+                        any_tiny = true;
+                    },
+                    .forwarder => {
+                        const g = classify(&funcs[id], id, funcs);
+                        if (g.refused == null) {
+                            graphs[id] = g;
+                            forwarders.set(id);
+                            any = true;
+                            any_tiny = true;
+                            any_graph = true;
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
         }
         if (compact_total != 0) {
             const ids = try heap.smp_allocator.alloc(usize, compact_total);
@@ -719,11 +885,41 @@ fn collectNativeCandidates(
     @memset(graphs, .{ .refused = .size });
     for (funcs, 0..) |*f, id| switch (nativeCandidate(f, id, funcs)) {
         .none => {},
-        .scalar_leaf => {
+        .scalar_leaf, .pair_leaf => {
             leaves.set(id);
             scalar_leaves.set(id);
             any = true;
             any_tiny = true;
+        },
+        .compact_tiny => {
+            if (failed_compact.get(id)) continue;
+            _ = scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            const res = try compactTinyLeaf(a, scratch.allocator(), funcs, id);
+            const body = res.body orelse {
+                failed_compact.set(id);
+                continue;
+            };
+            if (Trace.get(view, id)) |t| try t.record(&body, "sroa");
+            view.functions.items[id] = body;
+            switch (res.kind) {
+                .scalar_leaf, .pair_leaf => {
+                    leaves.set(id);
+                    scalar_leaves.set(id);
+                    any = true;
+                    any_tiny = true;
+                },
+                .forwarder => {
+                    const g = classify(&funcs[id], id, funcs);
+                    if (g.refused == null) {
+                        graphs[id] = g;
+                        forwarders.set(id);
+                        any = true;
+                        any_tiny = true;
+                        any_graph = true;
+                    }
+                },
+                else => unreachable,
+            }
         },
         .vector => |v| {
             var has_encoded = v.has_encoded;
@@ -796,6 +992,7 @@ fn nativeExpressions(a: Allocator, view: *Module, team: ?*ssa.jobs.Team) !void {
         const found = try collectNativeCandidates(
             a,
             &scratch,
+            worker_scratches[0..lanes],
             view,
             leaves,
             scalar_leaves,
@@ -5750,4 +5947,322 @@ test "inliner PGO output is deterministic across serial and parallel execution" 
             try t.expectEqual(ssa.digest.of(sf), ssa.digest.of(pf));
         }
     }
+}
+
+test "inliner nativeExpressions compacts tiny marked scalar, branch, and pair leaves deterministically" {
+    const t = testing;
+    const buildMod = struct {
+        fn make(a: Allocator) !Module {
+            var m: Module = .{};
+
+            // 0: stack-wrapped #[inline] scalar leaf (`param -> stack_alloc -> store64 -> load64 -> jump -> ret`).
+            var wrap_b = try ssa.SsaBuilder.init(a, "wrap_id", &.{.u64}, .u64);
+            defer wrap_b.deinit();
+            const w0 = try wrap_b.createBlock();
+            const w1 = try wrap_b.createBlock();
+            wrap_b.switchToBlock(w0);
+            const wp = try wrap_b.param(0);
+            const wslot = try wrap_b.stackAlloc(8, 8);
+            try wrap_b.store64(wslot, wp, 0);
+            const wld = try wrap_b.load64(wslot, 0);
+            try wrap_b.jump(w1);
+            wrap_b.switchToBlock(w1);
+            try wrap_b.ret(wld);
+            var wrap_fn = try wrap_b.finish();
+            wrap_fn.attrs.inlining = .hint;
+            const wrap_id = try m.addFunction(a, wrap_fn);
+
+            // 1: constant-branch multi-block #[inline(always)] leaf (`0 ^ 1 == 1 -> branch -> ret 1`).
+            var br_b = try ssa.SsaBuilder.init(a, "const_flag", &.{}, .u64);
+            defer br_b.deinit();
+            const b0 = try br_b.createBlock();
+            const b1 = try br_b.createBlock();
+            const b2 = try br_b.createBlock();
+            const b3 = try br_b.createBlock();
+            br_b.switchToBlock(b0);
+            const flag_slot = try br_b.stackAlloc(8, 8);
+            const c0 = try br_b.constU64(0);
+            const c1 = try br_b.constU64(1);
+            try br_b.store64(flag_slot, c0, 0);
+            const x = try br_b.bitXor(c0, c1);
+            try br_b.jump(b3);
+            br_b.switchToBlock(b1);
+            const one = try br_b.constU64(1);
+            try br_b.store64(flag_slot, one, 0);
+            try br_b.jump(b2);
+            br_b.switchToBlock(b2);
+            const res = try br_b.load64(flag_slot, 0);
+            try br_b.ret(res);
+            br_b.switchToBlock(b3);
+            const eq = try br_b.cmp(.cmp_eq, x, c1);
+            try br_b.branch(eq, b1, b2);
+            var br_fn = try br_b.finish();
+            br_fn.attrs.inlining = .always;
+            const br_id = try m.addFunction(a, br_fn);
+
+            // 2: #[inline] pair64 leaf with a local temporary stack_alloc before storing into the pair slot.
+            var pair_b = try ssa.SsaBuilder.init(a, "make_pair", &.{ .u64, .u64 }, .pair64);
+            defer pair_b.deinit();
+            const p0 = try pair_b.createBlock();
+            pair_b.switchToBlock(p0);
+            const pa = try pair_b.param(0);
+            const pb = try pair_b.param(1);
+            const tmp = try pair_b.stackAlloc(8, 8);
+            try pair_b.store64(tmp, pa, 0);
+            const pa2 = try pair_b.load64(tmp, 0);
+            const out_slot = try pair_b.stackAlloc(16, 8);
+            try pair_b.store64(out_slot, pa2, 0);
+            try pair_b.store64(out_slot, pb, 8);
+            try pair_b.ret(out_slot);
+            var pair_fn = try pair_b.finish();
+            pair_fn.attrs.inlining = .hint;
+            const pair_id = try m.addFunction(a, pair_fn);
+
+            // 3+: enough callers to trigger parallel team execution (>= team_min).
+            for (0..32) |_| {
+                var cb = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+                defer cb.deinit();
+                const entry = try cb.createBlock();
+                cb.switchToBlock(entry);
+                const arg = try cb.param(0);
+                const v0 = try cb.call(wrap_id, .u64, &.{arg});
+                const v1 = try cb.call(br_id, .u64, &.{});
+                const pslot = try cb.stackAlloc(16, 8);
+                _ = try cb.call(pair_id, .pair64, &.{ pslot, v0, v1 });
+                const lo = try cb.load64(pslot, 0);
+                const hi = try cb.load64(pslot, 8);
+                try cb.ret(try cb.add(lo, hi));
+                _ = try m.addFunction(a, try cb.finish());
+            }
+            return m;
+        }
+    }.make;
+
+    const team = try pool.WorkPool.init(t.allocator, t.io, 4);
+    defer team.deinit();
+
+    var serial_arena = heap.ArenaAllocator.init(t.allocator);
+    defer serial_arena.deinit();
+    const s_in = try buildMod(serial_arena.allocator());
+    var s_out = try inlineSingleWithTeam(serial_arena.allocator(), &s_in, null);
+    try ssa.validateModule(serial_arena.allocator(), &s_out);
+
+    var par_arena = heap.ArenaAllocator.init(t.allocator);
+    defer par_arena.deinit();
+    const p_in = try buildMod(par_arena.allocator());
+    var p_out = try inlineSingleWithTeam(par_arena.allocator(), &p_in, team);
+    try ssa.validateModule(par_arena.allocator(), &p_out);
+
+    try t.expectEqual(s_out.functions.items.len, p_out.functions.items.len);
+    for (s_out.functions.items[3..], p_out.functions.items[3..]) |*sf, *pf| {
+        try t.expectEqual(@as(?usize, null), mem.findScalar(ssa.Op, sf.insts.items(.op), .call));
+        try t.expectEqual(ssa.digest.of(sf), ssa.digest.of(pf));
+    }
+
+    // Regression: forwarding `store64(slot, ptr) -> load64(u64, slot) -> u64_to_f64` must preserve integer type
+    // via `.reinterpret` so SSA validation passes, and `Known` copies must survive tiny-leaf compaction.
+    var reg_arena = heap.ArenaAllocator.init(t.allocator);
+    defer reg_arena.deinit();
+    const ra = reg_arena.allocator();
+    var rm: Module = .{};
+
+    var pf_b = try ssa.SsaBuilder.init(ra, "ptr_to_f64", &.{.ptr}, .f64);
+    defer pf_b.deinit();
+    pf_b.switchToBlock(try pf_b.createBlock());
+    const pp = try pf_b.param(0);
+    const psl = try pf_b.stackAlloc(8, 8);
+    try pf_b.store64(psl, pp, 0);
+    const bits = try pf_b.load64(psl, 0);
+    try pf_b.ret(try pf_b.convertFloat(bits, .f64, false));
+    var pf_fn = try pf_b.finish();
+    pf_fn.attrs.inlining = .hint;
+    const pf_id = try rm.addFunction(ra, pf_fn);
+
+    var kn_b = try ssa.SsaBuilder.init(ra, "known_nz", &.{.u64}, .u64);
+    defer kn_b.deinit();
+    kn_b.switchToBlock(try kn_b.createBlock());
+    const kp = try kn_b.param(0);
+    const ksl = try kn_b.stackAlloc(8, 8);
+    try kn_b.store64(ksl, kp, 0);
+    const kld = try kn_b.load64(ksl, 0);
+    const kcopy = try kn_b.know(kld, .{ .nonzero = true });
+    try kn_b.ret(kcopy);
+    var kn_fn = try kn_b.finish();
+    kn_fn.attrs.inlining = .hint;
+    const kn_id = try rm.addFunction(ra, kn_fn);
+
+    // Multi-block mixed `.ptr` and `.u64` stores across a constant branch -> `mem2reg` `.u64` phi -> `cfg.simplify`
+    // copy -> `scalar.copy` must preserve `.reinterpret` before `u64_to_f64`.
+    var mb_b = try ssa.SsaBuilder.init(ra, "branch_ptr_to_f64", &.{ .ptr, .u64 }, .f64);
+    defer mb_b.deinit();
+    const m0 = try mb_b.createBlock();
+    const m1 = try mb_b.createBlock();
+    const m2 = try mb_b.createBlock();
+    const m3 = try mb_b.createBlock();
+    mb_b.switchToBlock(m0);
+    const mp = try mb_b.param(0);
+    const mu = try mb_b.param(1);
+    const msl = try mb_b.stackAlloc(8, 8);
+    const cond = try mb_b.cmp(.cmp_eq, try mb_b.constU64(1), try mb_b.constU64(1));
+    try mb_b.branch(cond, m1, m2);
+    mb_b.switchToBlock(m1);
+    try mb_b.store64(msl, mp, 0);
+    try mb_b.jump(m3);
+    mb_b.switchToBlock(m2);
+    try mb_b.store64(msl, mu, 0);
+    try mb_b.jump(m3);
+    mb_b.switchToBlock(m3);
+    const mbits = try mb_b.load64(msl, 0);
+    try mb_b.ret(try mb_b.convertFloat(mbits, .f64, false));
+    var mb_fn = try mb_b.finish();
+    mb_fn.attrs.inlining = .hint;
+    const mb_id = try rm.addFunction(ra, mb_fn);
+
+    // Arithmetic identity (`add(ptr, 0)`) producing `.u64` before `u64_to_f64` must preserve `.reinterpret`.
+    var add0_b = try ssa.SsaBuilder.init(ra, "add_ptr_zero_to_f64", &.{.ptr}, .f64);
+    defer add0_b.deinit();
+    add0_b.switchToBlock(try add0_b.createBlock());
+    const ap = try add0_b.param(0);
+    const asl = try add0_b.stackAlloc(8, 8);
+    try add0_b.store64(asl, try add0_b.constU64(0), 0);
+    const azero = try add0_b.load64(asl, 0);
+    const asum = try add0_b.add(ap, azero);
+    try add0_b.ret(try add0_b.convertFloat(asum, .f64, false));
+    var add0_fn = try add0_b.finish();
+    add0_fn.attrs.inlining = .hint;
+    const add0_id = try rm.addFunction(ra, add0_fn);
+
+    var rc_b = try ssa.SsaBuilder.init(ra, "caller_reg", &.{ .ptr, .u64 }, .f64);
+    defer rc_b.deinit();
+    rc_b.switchToBlock(try rc_b.createBlock());
+    const r0 = try rc_b.param(0);
+    const r1 = try rc_b.param(1);
+    const fval = try rc_b.call(pf_id, .f64, &.{r0});
+    const mval = try rc_b.call(mb_id, .f64, &.{ r0, r1 });
+    const aval = try rc_b.call(add0_id, .f64, &.{r0});
+    const kval = try rc_b.call(kn_id, .u64, &.{r1});
+    try rc_b.ret(try rc_b.fadd(
+        try rc_b.fadd(try rc_b.fadd(fval, mval), aval),
+        try rc_b.convertFloat(kval, .f64, false),
+    ));
+    const rc_id = try rm.addFunction(ra, try rc_b.finish());
+
+    var r_out = try inlineSingleWithTeam(ra, &rm, null);
+    try ssa.validateModule(ra, &r_out);
+    const rc_got = &r_out.functions.items[rc_id];
+    try t.expectEqual(@as(?usize, null), mem.findScalar(ssa.Op, rc_got.insts.items(.op), .call));
+    var saw_known = false;
+    for (0..rc_got.insts.len) |i| {
+        const inst = rc_got.insts.get(i);
+        if (inst.op == .copy and ssa.Known.decode(inst) != null) saw_known = true;
+    }
+    try t.expect(saw_known);
+}
+
+test "inliner nativeExpressions collapses tuple-unpacking always forwarders and five-layer wrapper chains" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: non-inlined target taking 3 args (`env, a, b -> (a * 3 + b) + env`, non-commutative in a/b).
+    var target_b = try ssa.SsaBuilder.init(a, "closure_body", &.{ .u64, .u64, .u64 }, .u64);
+    defer target_b.deinit();
+    target_b.switchToBlock(try target_b.createBlock());
+    const t0 = try target_b.param(0);
+    const t1 = try target_b.param(1);
+    const t2 = try target_b.param(2);
+    const t3 = try target_b.mul(t1, try target_b.constU64(3));
+    try target_b.ret(try target_b.add(try target_b.add(t3, t2), t0));
+    var target_fn = try target_b.finish();
+    target_fn.attrs.inlining = .never;
+    const target_id = try m.addFunction(a, target_fn);
+
+    // 1: #[inline(always)] closure-shim forwarder unpacking a 2-field tuple pointer before calling target.
+    var shim_b = try ssa.SsaBuilder.init(a, "call_mut_shim", &.{ .ptr, .ptr }, .u64);
+    defer shim_b.deinit();
+    shim_b.switchToBlock(try shim_b.createBlock());
+    const s_env_ptr = try shim_b.param(0);
+    const s_args_ptr = try shim_b.param(1);
+    const s_env = try shim_b.load64(s_env_ptr, 0);
+    const s_a = try shim_b.load64(s_args_ptr, 0);
+    const s_b = try shim_b.load64(s_args_ptr, 8);
+    try shim_b.ret(try shim_b.call(target_id, .u64, &.{ s_env, s_a, s_b }));
+    var shim_fn = try shim_b.finish();
+    shim_fn.attrs.inlining = .always;
+    const shim_id = try m.addFunction(a, shim_fn);
+
+    // 2..6: 5-layer #[inline] scalar wrapper chain (`l0 -> l1 -> l2 -> l3 -> l4`).
+    var prev_id: u32 = undefined;
+    for (0..5) |layer| {
+        var lb = try ssa.SsaBuilder.init(a, "layer", &.{.u64}, .u64);
+        defer lb.deinit();
+        lb.switchToBlock(try lb.createBlock());
+        const lp = try lb.param(0);
+        if (layer == 0) {
+            try lb.ret(try lb.add(lp, try lb.constU64(1)));
+        } else {
+            try lb.ret(try lb.call(prev_id, .u64, &.{lp}));
+        }
+        var lf = try lb.finish();
+        lf.attrs.inlining = .hint;
+        prev_id = try m.addFunction(a, lf);
+    }
+    const top_layer_id = prev_id;
+
+    // 7: caller invokes the 5-layer chain and the tuple-unpacking call shim.
+    var cb = try ssa.SsaBuilder.init(a, "caller", &.{ .ptr, .u64, .u64 }, .u64);
+    defer cb.deinit();
+    cb.switchToBlock(try cb.createBlock());
+    const c_env = try cb.param(0);
+    const c_x = try cb.param(1);
+    const c_y = try cb.param(2);
+    const x1 = try cb.call(top_layer_id, .u64, &.{c_x});
+    const tuple = try cb.stackAlloc(16, 8);
+    try cb.store64(tuple, x1, 0);
+    try cb.store64(tuple, c_y, 8);
+    const out = try cb.call(shim_id, .u64, &.{ c_env, tuple });
+    try cb.ret(out);
+    const caller_id = try m.addFunction(a, try cb.finish());
+
+    // 8: caller invoking the 3-load forwarder 50 times must respect `native_scalar_growth_limit` (`50 * 3 > 128`).
+    var cap_b = try ssa.SsaBuilder.init(a, "caller_cap", &.{ .ptr, .ptr }, .u64);
+    defer cap_b.deinit();
+    cap_b.switchToBlock(try cap_b.createBlock());
+    const cap_env = try cap_b.param(0);
+    const cap_args = try cap_b.param(1);
+    var acc = try cap_b.constU64(0);
+    for (0..50) |_| {
+        const one = try cap_b.call(shim_id, .u64, &.{ cap_env, cap_args });
+        acc = try cap_b.add(acc, one);
+    }
+    try cap_b.ret(acc);
+    const cap_id = try m.addFunction(a, try cap_b.finish());
+
+    var res = try inlineSingleWithTeam(a, &m, null);
+    try ssa.validateModule(a, &res);
+
+    // The 5-layer chain and the tuple-unpacking shim must all inline, leaving only the direct call to `target_id`.
+    const caller = &res.functions.items[caller_id];
+    var call_count: usize = 0;
+    for (caller.insts.items(.op), caller.insts.items(.aux)) |op, aux| {
+        if (op == .call) {
+            call_count += 1;
+            try t.expectEqual(target_id, aux);
+        }
+    }
+    try t.expectEqual(@as(usize, 1), call_count);
+
+    // Budget cap: 3 extra ops/site -> floor(128 / 3) = 42 inlined to `target_id`, remaining 8 stay calls to `shim_id`.
+    const capped = &res.functions.items[cap_id];
+    var inlined_sites: usize = 0;
+    var kept_shims: usize = 0;
+    for (capped.insts.items(.op), capped.insts.items(.aux)) |op, aux| {
+        if (op == .call) {
+            if (aux == target_id) inlined_sites += 1 else if (aux == shim_id) kept_shims += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 42), inlined_sites);
+    try t.expectEqual(@as(usize, 8), kept_shims);
 }
