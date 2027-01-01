@@ -93,6 +93,30 @@ test "rust.names an eager foreign macro gives a procedural macro the call and ar
     , "provider::emit!");
 }
 
+test "rust.names an eager foreign macro in a transparent template stands at the template call" {
+    try expectEagerLocations(
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro wrap($x:ident) { provider::emit!($x) }
+        \\const S: &str = concat!(wrap!(argument));
+    , "wrap!");
+}
+
+test "rust.names an eager foreign macro forwarded by a transparent template keeps its location" {
+    try expectEagerLocations(
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro pass($($t:tt)*) { $($t)* }
+        \\const S: &str = concat!(pass!(provider::emit!(argument)));
+    , "provider::emit!");
+}
+
+test "rust.names an eager foreign macro inside a transparent wrapper of concat stands at the wrapper" {
+    try expectEagerLocations(
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro wrap($x:ident) { concat!(provider::emit!($x)) }
+        \\const S: &str = wrap!(argument);
+    , "wrap!");
+}
+
 fn expectEagerLocations(comptime source: Str, comptime call: Str) !void {
     const provider =
         \\#[proc_macro] pub fn inspect() {}
