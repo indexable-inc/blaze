@@ -34,7 +34,7 @@ const tiny_compact_blocks = 8;
 /// The most instructions, besides its parameters, of a straight-line vector leaf inlined before full optimization.
 const vector_leaf_size = 64;
 /// Bounded bottom-up passes for `nativeExpressions` (leaf -> intrinsic -> `#[inline(always)]` wrapper).
-const native_passes = 3;
+const native_passes = 6;
 /// Per-caller cumulative instruction growth budgets for `nativeExpressions`.
 const native_scalar_growth_limit = 128;
 const native_growth_limit = 512;
@@ -415,19 +415,24 @@ fn isTinyCompactCandidate(f: *const ssa.Function) bool {
     return has_stack or f.blocks.items.len > 1;
 }
 
-/// Thin `#[inline(always)]` single-call wrapper forwarding its parameters directly to one callee.
+/// Thin `#[inline(always)]` single-call wrapper forwarding its parameters (with optional pure/load argument
+/// unpacking, as in closure call shims) directly to one callee.
 fn isAlwaysForwarder(f: *const ssa.Function, end: Inst, id: usize, funcs: []const ssa.Function) bool {
-    if (f.attrs.inlining != .always or f.blocks.items.len > 2 or f.insts.len > @as(usize, f.param_count) + 8) {
+    if (f.attrs.inlining != .always or f.blocks.items.len > 2 or f.insts.len > @as(usize, f.param_count) + 12) {
         return false;
     }
     var call_idx: ?u32 = null;
     for (f.blocks.items) |block| {
         for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1], block.inst_start + 1..) |op, i| {
-            if (op == .param or op == .copy) continue;
-            if (op == .call and call_idx == null) {
-                call_idx = @intCast(i);
-                continue;
+            if (call_idx == null) {
+                if (op == .param or substitutable(op)) continue;
+                if (op == .call) {
+                    call_idx = @intCast(i);
+                    continue;
+                }
+                return false;
             }
+            if (op == .copy) continue;
             return false;
         }
     }
@@ -438,10 +443,6 @@ fn isAlwaysForwarder(f: *const ssa.Function, end: Inst, id: usize, funcs: []cons
     else
         f.original(end.lhs) == ci and f.insts.items(.ty)[ci] == f.ret_type;
     if (!ret_ok or target >= funcs.len or target == id or funcs[target].attrs.noreturn_) return false;
-    for (f.callArgsOf(ci)) |arg| {
-        const v = f.original(arg);
-        if (v == 0 or v >= f.insts.len or f.insts.items(.op)[v] != .param) return false;
-    }
     return true;
 }
 
@@ -617,7 +618,7 @@ fn selectNativeSites(
         const raw_cost = if (leaves.get(target)) f.insts.len -| 3 else f.insts.len;
         if (is_scalar or is_forwarder) {
             const body_ops = f.insts.len -| (@as(usize, f.param_count) + 2 * f.blocks.items.len);
-            const net_growth = if (is_forwarder) 0 else body_ops -| (args.len + 2);
+            const net_growth = if (is_forwarder) body_ops -| 1 else body_ops -| (args.len + 2);
             if (growth.scalar_net + net_growth > native_scalar_growth_limit or
                 growth.scalar_raw + raw_cost > native_tiny_raw_limit or
                 caller.insts.len + added + raw_cost > tiny_caller_limit)
@@ -6156,4 +6157,112 @@ test "inliner nativeExpressions compacts tiny marked scalar, branch, and pair le
         if (inst.op == .copy and ssa.Known.decode(inst) != null) saw_known = true;
     }
     try t.expect(saw_known);
+}
+
+test "inliner nativeExpressions collapses tuple-unpacking always forwarders and five-layer wrapper chains" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: non-inlined target taking 3 args (`env, a, b -> (a * 3 + b) + env`, non-commutative in a/b).
+    var target_b = try ssa.SsaBuilder.init(a, "closure_body", &.{ .u64, .u64, .u64 }, .u64);
+    defer target_b.deinit();
+    target_b.switchToBlock(try target_b.createBlock());
+    const t0 = try target_b.param(0);
+    const t1 = try target_b.param(1);
+    const t2 = try target_b.param(2);
+    const t3 = try target_b.mul(t1, try target_b.constU64(3));
+    try target_b.ret(try target_b.add(try target_b.add(t3, t2), t0));
+    var target_fn = try target_b.finish();
+    target_fn.attrs.inlining = .never;
+    const target_id = try m.addFunction(a, target_fn);
+
+    // 1: #[inline(always)] closure-shim forwarder unpacking a 2-field tuple pointer before calling target.
+    var shim_b = try ssa.SsaBuilder.init(a, "call_mut_shim", &.{ .ptr, .ptr }, .u64);
+    defer shim_b.deinit();
+    shim_b.switchToBlock(try shim_b.createBlock());
+    const s_env_ptr = try shim_b.param(0);
+    const s_args_ptr = try shim_b.param(1);
+    const s_env = try shim_b.load64(s_env_ptr, 0);
+    const s_a = try shim_b.load64(s_args_ptr, 0);
+    const s_b = try shim_b.load64(s_args_ptr, 8);
+    try shim_b.ret(try shim_b.call(target_id, .u64, &.{ s_env, s_a, s_b }));
+    var shim_fn = try shim_b.finish();
+    shim_fn.attrs.inlining = .always;
+    const shim_id = try m.addFunction(a, shim_fn);
+
+    // 2..6: 5-layer #[inline] scalar wrapper chain (`l0 -> l1 -> l2 -> l3 -> l4`).
+    var prev_id: u32 = undefined;
+    for (0..5) |layer| {
+        var lb = try ssa.SsaBuilder.init(a, "layer", &.{.u64}, .u64);
+        defer lb.deinit();
+        lb.switchToBlock(try lb.createBlock());
+        const lp = try lb.param(0);
+        if (layer == 0) {
+            try lb.ret(try lb.add(lp, try lb.constU64(1)));
+        } else {
+            try lb.ret(try lb.call(prev_id, .u64, &.{lp}));
+        }
+        var lf = try lb.finish();
+        lf.attrs.inlining = .hint;
+        prev_id = try m.addFunction(a, lf);
+    }
+    const top_layer_id = prev_id;
+
+    // 7: caller invokes the 5-layer chain and the tuple-unpacking call shim.
+    var cb = try ssa.SsaBuilder.init(a, "caller", &.{ .ptr, .u64, .u64 }, .u64);
+    defer cb.deinit();
+    cb.switchToBlock(try cb.createBlock());
+    const c_env = try cb.param(0);
+    const c_x = try cb.param(1);
+    const c_y = try cb.param(2);
+    const x1 = try cb.call(top_layer_id, .u64, &.{c_x});
+    const tuple = try cb.stackAlloc(16, 8);
+    try cb.store64(tuple, x1, 0);
+    try cb.store64(tuple, c_y, 8);
+    const out = try cb.call(shim_id, .u64, &.{ c_env, tuple });
+    try cb.ret(out);
+    const caller_id = try m.addFunction(a, try cb.finish());
+
+    // 8: caller invoking the 3-load forwarder 50 times must respect `native_scalar_growth_limit` (`50 * 3 > 128`).
+    var cap_b = try ssa.SsaBuilder.init(a, "caller_cap", &.{ .ptr, .ptr }, .u64);
+    defer cap_b.deinit();
+    cap_b.switchToBlock(try cap_b.createBlock());
+    const cap_env = try cap_b.param(0);
+    const cap_args = try cap_b.param(1);
+    var acc = try cap_b.constU64(0);
+    for (0..50) |_| {
+        const one = try cap_b.call(shim_id, .u64, &.{ cap_env, cap_args });
+        acc = try cap_b.add(acc, one);
+    }
+    try cap_b.ret(acc);
+    const cap_id = try m.addFunction(a, try cap_b.finish());
+
+    var res = try inlineSingleWithTeam(a, &m, null);
+    try ssa.validateModule(a, &res);
+
+    // The 5-layer chain and the tuple-unpacking shim must all inline, leaving only the direct call to `target_id`.
+    const caller = &res.functions.items[caller_id];
+    var call_count: usize = 0;
+    for (caller.insts.items(.op), caller.insts.items(.aux)) |op, aux| {
+        if (op == .call) {
+            call_count += 1;
+            try t.expectEqual(target_id, aux);
+        }
+    }
+    try t.expectEqual(@as(usize, 1), call_count);
+
+    // Budget cap: 3 extra ops/site -> floor(128 / 3) = 42 inlined to `target_id`, remaining 8 stay calls to `shim_id`.
+    const capped = &res.functions.items[cap_id];
+    var inlined_sites: usize = 0;
+    var kept_shims: usize = 0;
+    for (capped.insts.items(.op), capped.insts.items(.aux)) |op, aux| {
+        if (op == .call) {
+            if (aux == target_id) inlined_sites += 1 else if (aux == shim_id) kept_shims += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 42), inlined_sites);
+    try t.expectEqual(@as(usize, 8), kept_shims);
 }

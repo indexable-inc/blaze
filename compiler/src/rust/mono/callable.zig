@@ -15,6 +15,24 @@ const ArrayList = std.ArrayList;
 /// A body that has no item of its own, and its type.
 pub const Made = struct { body: *const Stored, signature: ty.FnShape };
 
+/// Whether `key` is a compiler-synthesized callable lang-trait method shim (`Fn`/`FnMut`/`FnOnce` or async
+/// variants for a closure, coroutine closure, function item, or function pointer).
+pub fn isCallShim(q: anytype, ts: ty.Types, key: T) bool {
+    const f = ts.get(key).fn_def;
+    if (f.def.isMade() or q.kind(f.def) != .assoc_fn) return false;
+    const owner = q.parent(f.def) orelse return false;
+    switch (q.langOf(owner) orelse return false) {
+        .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => {},
+        else => return false,
+    }
+    const args = ts.items(f.args);
+    if (args.len != 2) return false;
+    return switch (ts.tag(args[0].term())) {
+        .closure, .coroutine_closure, .fn_def, .fn_ptr => true,
+        else => false,
+    };
+}
+
 /// `body` as a function of its own under `key`.
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);

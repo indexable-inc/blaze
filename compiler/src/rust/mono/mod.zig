@@ -2781,13 +2781,18 @@ pub const Queue = struct {
         timer.lap("mono emit");
         try @import("devirt.zig").build(self);
         if (self.out.order) |query| try query.ask(self);
-        for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
+        for (self.out.module.functions.items, owners, self.jobs.items, 0..) |*f, d, job, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             if (d.isMade()) continue;
             const data = @import("../items/data.zig");
-            if (f.attrs.inlining == .auto) f.attrs.inlining = switch (data.inlining(self.q, d)) {
-                inline else => |asked| @field(@TypeOf(f.attrs.inlining), @tagName(asked)),
-            };
+            if (f.attrs.inlining == .auto) {
+                f.attrs.inlining = switch (data.inlining(self.q, d)) {
+                    inline else => |asked| @field(@TypeOf(f.attrs.inlining), @tagName(asked)),
+                };
+                if (f.attrs.inlining == .auto and callable.isCallShim(self.q, self.ts, job.key)) {
+                    f.attrs.inlining = .always;
+                }
+            }
             if (data.hasAttribute(self.q, d, .cold)) f.attrs.cold = true;
             if (d == self.dispatch.system_allocate) f.system_heap = .allocate;
             if (d == self.dispatch.system_release) f.system_heap = .release;
