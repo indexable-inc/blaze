@@ -148,7 +148,7 @@ pub const Ready = struct {
     }
 
     /// The part for one system: see `session.Plan.half`.
-    pub fn half(ready: Ready, a: A, triple: S, faces: []const ?S) !Ready {
+    pub fn half(ready: Ready, a: A, triple: S, faces: @FieldType(session.Plan, "faces")) !Ready {
         var out = ready;
         out.plan = try ready.plan.half(a, triple, faces);
         var roots: ArrayList(usize) = .empty;

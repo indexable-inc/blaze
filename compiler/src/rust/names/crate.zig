@@ -75,6 +75,8 @@ pub const Options = struct {
     /// It is to run, so it needs a `main`.
     program: bool = false,
     proc_macro_target: bool = false,
+    /// For declarations of another system's macros, whether each writer used Blaze, in registration order.
+    face_writers: ?[]const bool = null,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
     deps: []const Dependency = &.{},
@@ -595,9 +597,6 @@ pub const Crate = struct {
             if (src.tokens.origin.len()) |n| {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
-                // An argument is older than the call and has the root context. A token of this crate's
-                // template keeps its definition span and a context. A builtin or another crate's template
-                // writes a span in this buffer, so the walk stops and the token stands at the call.
                 if (o.context == .root and o.span.olderThan(at.buffer)) {
                     at = o.span;
                     continue;

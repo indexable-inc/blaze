@@ -348,7 +348,7 @@ const Run = struct {
             if (m.def == call.macro) break i;
         } else return error.UnknownMacro;
         var spans: Spans = .{ .a = r.a };
-        var site = try expansion.siteOf(r.c, call.macro, call.site);
+        var site = expansion.siteOf(r.c, home.list[index], call.site);
         for ([_]ids.Context{ unnamed, site.context, call.context }) |context| {
             site.context = context;
             _ = try spans.add(site);

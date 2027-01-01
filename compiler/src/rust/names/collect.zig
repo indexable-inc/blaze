@@ -1,6 +1,8 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
+const Tokens = @import("../syntax/tokens.zig").Tokens;
+const Entry = @import("../syntax/entry.zig").Entry;
 const defs = @import("defs.zig");
 const attrs = @import("attrs.zig");
 const tt = @import("tt.zig");
@@ -986,7 +988,7 @@ const Walk = struct {
         return if (marked == w.c.symbol(p, last)) null else marked;
     }
 
-    pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
+    pub fn derived(w: *Walk, scope: Def, at: Place, tokens: Tokens) !void {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
     }
 
@@ -1002,26 +1004,21 @@ const Walk = struct {
         return true;
     }
 
-    fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
+    fn output(w: *Walk, ctx: Context, p: Place, tokens: Tokens) anyerror!void {
         if (try w.refuseAtLimit(ctx, p)) return;
         return w.parseOutput(ctx, p, tokens);
     }
 
-    fn parseOutput(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
+    fn parseOutput(w: *Walk, ctx: Context, p: Place, tokens: Tokens) anyerror!void {
         const c = w.c;
-        const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            return c.fault(p, .syntax, @errorName(err));
-        };
-        if (w.statementCall(ctx, p))
-            return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
-        const kind = c.column(ctx.parent, .kind);
-        const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
+        const kind: Entry = if (w.statementCall(ctx, p)) .stmts else switch (c.column(ctx.parent, .kind)) {
             .trait => .trait_items,
             .impl => .impl_items,
             .foreign_mod => .foreign_items,
             else => .items,
-        });
+        };
+        const out = try parseExpansion(c, p, tokens, kind) orelse return;
+        if (kind == .stmts) return w.expanded(ctx, out);
         const t = c.ast(out.buffer);
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
         try w.list(made(c, ctx, out.buffer), out.buffer, t.as(.root, out.node).items);
@@ -1078,7 +1075,7 @@ const Walk = struct {
     }
 
     /// Whether `macro` is a procedural derive that this build can run.
-    pub fn derive(w: *Walk, d: Def, at: Place, macro: Def, site: @import("../syntax/tokens.zig").Tokens.Origin) !bool {
+    pub fn derive(w: *Walk, d: Def, at: Place, macro: Def, site: Tokens.Origin) !bool {
         try proc.claim(w.c, d, proc.helpersOf(w.c, macro) orelse return false);
         try w.queueDerive(d, at, macro, site);
         return true;
@@ -1090,7 +1087,7 @@ const Walk = struct {
         d: Def,
         at: Place,
         macro: Def,
-        site: @import("../syntax/tokens.zig").Tokens.Origin,
+        site: Tokens.Origin,
     ) !void {
         const c = w.c;
         const input = proc.deriveInput(c, d, at) catch |err| {
@@ -1150,7 +1147,7 @@ const Walk = struct {
     }
 };
 
-fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
+fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?Tokens {
     if (c.unkeyed.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
     return invoke(c, d, p, args, scope) catch |err| {
         try rejected(c, d, p, err);
@@ -1209,7 +1206,7 @@ pub fn expandBody(
     p: Place,
     n: tree.Index,
     args: tree.Range,
-    kind: @import("../syntax/entry.zig").Entry,
+    kind: Entry,
 ) !void {
     const t = c.ast(p.buffer);
     const path = Place{ .buffer = p.buffer, .node = n };
@@ -1240,9 +1237,14 @@ pub fn expandBody(
         if (try c.macroPathRefused(p, n, d, false)) return;
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
+    _ = try parseExpansion(c, p, tokens, kind);
+}
+
+fn parseExpansion(c: *Crate, p: Place, tokens: Tokens, kind: Entry) !?Place {
     const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return c.fault(p, .syntax, @errorName(err));
+        try c.fault(p, .syntax, @errorName(err));
+        return null;
     };
-    _ = try c.parse(v, "", .{ .call = p }, kind);
+    return try c.parse(v, "", .{ .call = p }, kind);
 }

@@ -330,15 +330,26 @@ pub fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
 
 /// The text that a builtin reads. `p` is the builtin's own call.
 pub fn message(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32) !Str {
-    return part(c, scope, p, v, start, end, 0, false);
+    return part(c, scope, p, v, start, end, .{}, false);
 }
 
-pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
+const Nesting = struct {
+    depth: usize = 0,
+    enclosing_call: ?ids.Span = null,
+
+    fn site(n: Nesting, c: *const Crate, v: tt.View, first: u32) !ids.Span {
+        const call = n.enclosing_call orelse return (try c.whence(v.buffer, first)).at;
+        const origin = v.origin(first);
+        return if (origin.context == .root) origin.span else call;
+    }
+};
+
+pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, nested: Nesting) anyerror!Str {
     var out: ArrayList(u8) = .empty;
     var i = start;
     while (i < end) {
         const stop = try delimiter(v, i, end);
-        try out.appendSlice(c.a, try part(c, scope, p, v, i, stop, depth, true));
+        try out.appendSlice(c.a, try part(c, scope, p, v, i, stop, nested, true));
         i = stop + 1;
     }
     return out.items;
@@ -351,7 +362,7 @@ fn part(
     v: tt.View,
     start: u32,
     end: u32,
-    depth: usize,
+    nested: Nesting,
     scalar: bool,
 ) anyerror!Str {
     const tags = v.tokens.tags;
@@ -384,7 +395,7 @@ fn part(
     }
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
         if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| {
-            return eager(c, scope, p, d, v, first, i + 2, last - 1, depth, scalar);
+            return eager(c, scope, p, d, v, first, i + 2, last - 1, nested, scalar);
         }
     }
     const r = collect.bangPath(
@@ -398,10 +409,10 @@ fn part(
             (c.reader != .body and !c.eager_discovery)) return error.UnresolvedEagerMacro;
         const hit = try c.foundMacro(c.scope(scope), path.items, p, .call) orelse return error.UnresolvedEagerMacro;
         if (hit == .err) return error.BuiltinReported;
-        return eager(c, scope, p, hit.def, v, first, i + 2, last - 1, depth, scalar);
+        return eager(c, scope, p, hit.def, v, first, i + 2, last - 1, nested, scalar);
     };
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
-    return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
+    return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, nested, scalar);
 }
 
 pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: Str, bytes: bool) !Included {
@@ -434,17 +445,17 @@ pub fn variable(
     v: tt.View,
     start: u32,
     end: u32,
-    depth: usize,
+    nested: Nesting,
     optional: bool,
 ) !Variable {
     const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
     if (start >= last) return error.MissingVariable;
     const stop = try delimiter(v, start, last);
-    const key = try part(c, scope, p, v, start, stop, depth, false);
+    const key = try part(c, scope, p, v, start, stop, nested, false);
     var diagnostic: ?Str = null;
     if (stop < last) {
         if (optional or try delimiter(v, stop + 1, last) != last) return error.ExpectedLiteral;
-        diagnostic = try part(c, scope, p, v, stop + 1, last, depth, false);
+        diagnostic = try part(c, scope, p, v, stop + 1, last, nested, false);
     }
     const value = for (c.unkeyed.env) |entry| {
         if (mem.eql(u8, key, entry.key)) break entry.value;
@@ -461,20 +472,21 @@ fn eager(
     first: u32,
     begin: u32,
     stop: u32,
-    nested: usize,
+    nested: Nesting,
     scalar: bool,
 ) anyerror!Str {
     // The last path segment precedes the bang and opening delimiter.
     if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
-    const depth = if (nested == 0) 1 + @as(usize, (try c.enclosingFile(v.buffer)).depth) else nested;
+    const depth = if (nested.depth == 0) 1 + @as(usize, (try c.enclosingFile(v.buffer)).depth) else nested.depth;
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
     const name = if (c.home(d).metadata.items[d.index].builtin) |key|
         c.text(if (key == .empty) c.column(d, .name) else key)
     else
         "";
     if (name.len == 0 or mem.eql(u8, name, "cfg_select") or (scalar and mem.eql(u8, name, "cfg"))) {
+        const call = try nested.site(c, v, first);
         var needs: @import("../cfg.zig").Needs = .{};
         const out = if (name.len != 0)
             try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.unkeyed.cfg, .needs = &needs })
@@ -490,7 +502,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .eager = v.origin(first).span });
+            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .eager = call });
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));
@@ -499,17 +511,19 @@ fn eager(
         // An expression takes one `;` after what a macro wrote.
         const end = out.tags.len - 1;
         const semi = end > 1 and out.tags[end - 1] == .semi;
-        return part(c, scope, p, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
+        const next: Nesting = .{ .depth = depth + 1, .enclosing_call = call };
+        return part(c, scope, p, expanded, 0, @intCast(end - @intFromBool(semi)), next, scalar);
     }
+    const next: Nesting = .{ .depth = depth + 1, .enclosing_call = nested.enclosing_call };
     if (mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
-    if (mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, depth + 1);
+    if (mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, next);
     if (mem.eql(u8, name, "env")) {
-        const resolved = try variable(c, scope, p, v, begin, stop, depth + 1, false);
+        const resolved = try variable(c, scope, p, v, begin, stop, next, false);
         return resolved.required(c, p);
     }
     if (mem.eql(u8, name, "include_str")) {
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
-        const path = try part(c, scope, p, v, begin, last, depth + 1, false);
+        const path = try part(c, scope, p, v, begin, last, next, false);
         const included = try readInclude(
             c.a,
             c.options.read,

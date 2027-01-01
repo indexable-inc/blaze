@@ -83,6 +83,14 @@ test "rust.names an eager foreign macro gives a procedural macro the call and ar
         \\macro_rules! wrap { ($x:ident) => { concat!(provider::emit!($x)) } }
         \\const S: &str = wrap!(argument);
     , "wrap!");
+    try expectEagerLocations(
+        \\macro_rules! wrap { ($x:ident) => { concat!(provider::emit!($x)) } }
+        \\const S: &str = concat!(wrap!(argument));
+    , "wrap!");
+    try expectEagerLocations(
+        \\macro_rules! pass { ($($t:tt)*) => { $($t)* } }
+        \\const S: &str = concat!(pass!(provider::emit!(argument)));
+    , "provider::emit!");
 }
 
 fn expectEagerLocations(comptime source: Str, comptime call: Str) !void {
