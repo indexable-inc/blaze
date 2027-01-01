@@ -597,7 +597,7 @@ pub const Crate = struct {
             if (src.tokens.origin.len()) |n| {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
-                if (o.context == .root and o.span.olderThan(at.buffer)) {
+                if (o.followsSpan() and o.span.olderThan(at.buffer)) {
                     at = o.span;
                     continue;
                 }
@@ -606,6 +606,12 @@ pub const Crate = struct {
             const site = src.from.call;
             at = .{ .buffer = site.buffer, .token = @backingInt(c.ast(site.buffer).token(site.node)) };
         }
+    }
+
+    /// The location of a macro input, or null when it stands at the call.
+    pub fn findOrigin(c: *const Crate, o: Tokens.Origin) !?Spot {
+        if (!o.followsSpan()) return null;
+        return c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token);
     }
 
     /// Where a person finds `place`, or its token `first`.

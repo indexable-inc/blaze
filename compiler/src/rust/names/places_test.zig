@@ -107,12 +107,31 @@ test "rust.names an eager foreign macro forwarded by a transparent template keep
         \\pub macro pass($($t:tt)*) { $($t)* }
         \\const S: &str = concat!(pass!(provider::emit!(argument)));
     , "provider::emit!");
+    try expectEagerLocations(
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro pass($($t:tt)*) { $($t)* }
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro wrap($x:ident) { provider::emit!($x) }
+        \\const S: &str = concat!(pass!(wrap!(argument)));
+    , "wrap!");
 }
 
 test "rust.names an eager foreign macro inside a transparent wrapper of concat stands at the wrapper" {
     try expectEagerLocations(
         \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro wrap($x:ident) { concat!(provider::inspect!(crate $x)) }
+        \\const S: &str = wrap!(argument);
+    , "wrap!");
+    try expectEagerLocations(
+        \\#[rustc_macro_transparency = "transparent"]
         \\pub macro wrap($x:ident) { concat!(provider::emit!($x)) }
+        \\const S: &str = wrap!(argument);
+    , "wrap!");
+    try expectEagerLocations(
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro pass($($t:tt)*) { $($t)* }
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro wrap($x:ident) { concat!(pass!(provider::emit!($x))) }
         \\const S: &str = wrap!(argument);
     , "wrap!");
 }
@@ -137,7 +156,7 @@ fn expectEagerLocations(comptime source: Str, comptime call: Str) !void {
             for ([_]Str{ call, "argument" }, input.first..) |want, i| {
                 const origin = input.view.origin(@intCast(i));
                 try t.expectEqual(.root, origin.context);
-                const spot = (try c.find(.{ .buffer = origin.span.buffer, .node = .none }, origin.span.token)).?;
+                const spot = try c.findOrigin(origin) orelse (try c.find(calls[0].at, null)).?;
                 try t.expectEqual(mem.find(u8, caller, want).?, spot.offset);
             }
             answers[0] = .{ .tokens = (try @import("tt.zig").lex(c.work, c.symbols, "\"ok\"", .rust2021)).tokens };
@@ -189,11 +208,16 @@ test "rust.names a refused include leaves the next expansion at its own call" {
     try t.expectEqual(mem.find(u8, caller, "fine!()").?, spot.offset);
 }
 
-test "rust.names what an old assertion takes from a macro of another crate has places of its own" {
+test "rust.names what an old assertion takes from a foreign or transparent macro has places of its own" {
     // Before 2021 the message is given to a macro of `core`, and what that adds goes into the answer of `assert!`.
-    const provider =
-        "#[rustc_builtin_macro(assert)] pub macro check() {} #[rustc_diagnostic_item = \"core_panic_2015_macro\"] pub macro old($x:expr) { { let _ = 1; $x } }";
-    const caller = "fn f(v: bool) { provider::check!(v, \"message\"); }";
+    const check = "#[rustc_builtin_macro(assert)] pub macro check() {}";
+    const old = "#[rustc_diagnostic_item = \"core_panic_2015_macro\"] pub macro old($x:expr) { { let _ = 1; $x } }";
+    try expectPastedLocations(check ++ old, "fn f(v: bool) { provider::check!(v, \"message\"); }");
+    try expectPastedLocations("", check ++ "#[rustc_macro_transparency = \"transparent\"]" ++ old ++
+        "fn f(v: bool) { check!(v, \"message\"); }");
+}
+
+fn expectPastedLocations(provider: Str, caller: Str) !void {
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const c = try clientOf(arena.allocator(), provider, caller, .{ .edition = .rust2018 });

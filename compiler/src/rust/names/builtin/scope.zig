@@ -326,19 +326,17 @@ pub fn rules(
                 .context = if (mode == .transparent) caller else context,
                 .crate_keyword = if (mode == .@"opaque") context else .root,
                 .dollar_crate = context,
+                .target = if (h == c and mode != .transparent) .definition else switch (placement) {
+                    .next => if (h == c) .transparent else .{ .buffer = try c.nextBuffer() },
+                    .paste => |target| .{ .buffer = target },
+                    .eager => |call| .{ .call = call },
+                },
                 .layers = .{
                     .macro = d,
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
                     .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
-                    .foreign = if (h == c) null else .{
-                        .marks = h.contexts.items,
-                        .target = switch (placement) {
-                            .next => .{ .buffer = try c.nextBuffer() },
-                            .paste => |target| .{ .buffer = target },
-                            .eager => |call| .{ .call = call },
-                        },
-                    },
+                    .foreign_marks = if (h == c) null else h.contexts.items,
                 },
             });
         }

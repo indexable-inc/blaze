@@ -627,13 +627,10 @@ pub const Input = struct {
     }
 };
 
-// The invisible parentheses of a forwarded expression come from the macro, as do those of an empty visibility
-// before an item. The first other token comes from its writer, possibly a .bl file still on a Rust edition.
-// `start` is an index in the tokens the fragment parser sees.
 fn writerExtensions(projected: *const tokens.Tokens, start: u32) bool {
     const tags = projected.tags;
     var first = start;
-    while (first < tags.len and (tags[first] == .open_none or tags[first] == .close_none)) first += 1;
+    while (first < tags.len and tags[first] == .open_none) first += 1;
     if (first == tags.len) return false;
     return projected.blazeFileAt(first) or editions.enabled(.macro_extensions, projected.editionAt(first));
 }

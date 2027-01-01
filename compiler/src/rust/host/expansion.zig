@@ -43,9 +43,11 @@ pub fn allOrigins(
     const out = try a.alloc(Tokens.Origin, sent.len + derived.len);
     @memcpy(out[0..sent.len], sent);
     for (out[sent.len..], derived) |*o, d| {
+        const place = try originFor(sent, d.place);
         const context = try originFor(sent, d.context);
         o.* = .{
-            .span = (try originFor(sent, d.place)).span,
+            .span = place.span,
+            .transparent_definition = place.transparent_definition,
             .context = context.context,
             .edition = context.edition,
             .blaze_file = context.blaze_file,
@@ -523,6 +525,7 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     var made = root;
     made.context = @fromBackingInt(7);
     made.blaze_file = true;
+    made.transparent_definition = true;
     made.span.token = 1;
     const word = try symbols.intern("crate");
     const view = try tt.index(
@@ -562,11 +565,18 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     const both = try allOrigins(
         a,
         &.{ root, made },
-        &.{.{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) }},
+        &.{
+            .{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) },
+            .{ .place = @fromBackingInt(2), .end = @fromBackingInt(2), .context = @fromBackingInt(1) },
+        },
     );
     try t.expectEqual(made.context, both[2].context);
     try t.expect(both[2].blaze_file);
     try t.expectEqual(root.span, both[2].span);
+    try t.expect(!both[2].transparent_definition);
+    try t.expectEqual(ids.Context.root, both[3].context);
+    try t.expectEqual(made.span, both[3].span);
+    try t.expect(!both[3].followsSpan());
 }
 
 pub fn checkGenerated(a: A, frames: []const S) !void {

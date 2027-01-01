@@ -48,6 +48,7 @@ const Builder = struct {
         o.joint = false;
         // Nobody wrote it, so its place is the call and not the argument.
         o.span = span;
+        o.transparent_definition = false;
         try b.origins.append(b.c.work, o);
     }
 
@@ -340,7 +341,7 @@ const Nesting = struct {
     fn site(n: Nesting, c: *const Crate, v: tt.View, first: u32) !ids.Span {
         const call = n.enclosing_call orelse return (try c.whence(v.buffer, first)).at;
         const origin = v.origin(first);
-        return if (origin.context == .root) origin.span else call;
+        return if (origin.followsSpan()) origin.span else call;
     }
 };
 

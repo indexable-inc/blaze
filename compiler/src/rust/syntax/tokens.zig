@@ -119,6 +119,8 @@ pub const Tokens = struct {
         edition: ids.Edition,
         /// Written in a `.bl` file, by the caller or by a macro of any crate.
         blaze_file: bool,
+        /// The span points to a local transparent template's definition. Diagnostics use the invocation.
+        transparent_definition: bool = false,
         /// No space before the next punctuation token.
         joint: bool = false,
         /// What `stringify!` knows of the space before the next token, of any kind.
@@ -129,6 +131,11 @@ pub const Tokens = struct {
         dollar: bool = false,
         /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
         arguments: bool = false,
+
+        /// Whether to follow the span for a location or stand at the macro call.
+        pub fn followsSpan(o: Origin) bool {
+            return o.context == .root and !o.transparent_definition;
+        }
     };
 
     pub const Origins = union(enum) {
@@ -198,6 +205,7 @@ pub const Tokens = struct {
                             .first = x.span.token -| (1 << 12),
                             .edition = x.edition,
                             .blaze_file = x.blaze_file,
+                            .transparent_definition = x.transparent_definition,
                         });
                     }
                 }
@@ -222,13 +230,15 @@ pub const Tokens = struct {
         first: u32,
         edition: ids.Edition,
         blaze_file: bool,
-        zero: [2]u8 = @splat(0),
+        transparent_definition: bool,
+        zero: u8 = 0,
 
         fn holds(r: Run, x: Origin) bool {
             return r.context == x.context and
                 r.buffer == x.span.buffer and
                 r.edition == x.edition and
                 r.blaze_file == x.blaze_file and
+                r.transparent_definition == x.transparent_definition and
                 x.span.token >= r.first and
                 x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
         }
@@ -242,6 +252,11 @@ pub const Tokens = struct {
         dollar: bool,
         arguments: bool,
     };
+    comptime {
+        std.debug.assert(@sizeOf(Origin) == 20);
+        std.debug.assert(@sizeOf(Run) == 16);
+    }
+
     pub const Kept = struct {
         const most = 1 << 12;
         words: []const Word,
@@ -255,6 +270,7 @@ pub const Tokens = struct {
                 .span = .{ .buffer = run.buffer, .token = run.first + w.past },
                 .edition = run.edition,
                 .blaze_file = run.blaze_file,
+                .transparent_definition = run.transparent_definition,
                 .joint = w.joint,
                 .spacing = w.spacing,
                 .wrap = w.wrap,
@@ -332,6 +348,7 @@ test "rust.syntax kept origins are the ones that were made" {
             .dollar = r.boolean(),
             .arguments = r.boolean(),
             .blaze_file = r.boolean(),
+            .transparent_definition = r.boolean(),
         };
         const tokens: Tokens = .{
             .tags = &.{},

@@ -88,7 +88,10 @@ fn inRoot(c: *const names.Crate, place: defs.Place) bool {
 }
 
 pub fn listed(a: A, c: *const names.Crate) ![]const Macro {
-    const list = try registered(a, c);
+    return entries(a, c, try registered(a, c));
+}
+
+pub fn entries(a: A, c: *const names.Crate, list: []const Registered) ![]const Macro {
     const out = try a.alloc(Macro, list.len);
     for (out, list) |*m, found| m.* = .{ .name = c.text(c.column(found.def, .name)), .kind = found.kind };
     return out;

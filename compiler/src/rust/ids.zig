@@ -61,10 +61,10 @@ pub const Context = enum(u32) { root = 0, _ };
 /// `root` when the template is of another crate, whose contexts mean nothing here.
 pub const Mark = struct { macro: Def, written: Context = .root };
 
-/// A macro argument keeps its own span. A local template keeps its definition span.
-/// A foreign template gives new tokens spans in the output buffer, or the invocation's
-/// span when an eager expansion has no buffer. Some builtins write spans in their
-/// output buffer too. Those tokens stand at the call.
+/// A macro argument keeps its own span. A local template keeps its definition span for navigation.
+/// A foreign template gives new tokens spans in the output buffer. A transparent local template
+/// does the same when pasted into a builtin. Both use the call for a temporary eager expansion.
+/// Tokens with spans in their own buffer stand at the call.
 pub const Span = struct {
     buffer: Buffer,
     token: u32,

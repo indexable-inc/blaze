@@ -259,9 +259,12 @@ const Caller = struct {
         } else return error.MacroCrateNotPlanned;
         self.why = if (unit < self.macros.why.len) self.macros.why[unit] else "";
         const id = self.macros.ids[unit] orelse return error.MacroCrateWaitsForBuildScript;
-        const program = try self.macros.program(self.macros, c.a, id, try macros.listed(a, c.home(macro))) orelse
+        const maker = c.home(macro);
+        const list = try macros.registered(a, maker);
+        const entries = try macros.entries(a, maker, list);
+        const program = try self.macros.program(self.macros, c.a, id, entries) orelse
             return error.MacroProgramNotCompiled;
-        const found: Home = .{ .id = id, .program = program, .list = try macros.registered(c.a, c.home(macro)) };
+        const found: Home = .{ .id = id, .program = program, .list = try c.a.dupe(macros.Registered, list) };
         self.why = "";
         try self.homes.put(c.a, macro.owner(), found);
         return found;
@@ -840,18 +843,12 @@ const Run = struct {
         const parts = try r.a.alloc(Part, list.len);
         const number = r.numbered(at);
         for (list, parts, w.origins, w.until, 1..) |*loc, *part, o, until, own| {
-            const spot = (if (own > 3 and o.context == .root)
-                try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token)
-            else
-                null) orelse call;
+            const spot = (if (own > 3) try r.c.findOrigin(o) else null) orelse call;
             var end = spot.offset + spot.len;
             if (until != own) {
-                const last = w.origins[until - 1];
-                if (last.context == .root) {
-                    if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
-                        if (close.text == spot.text and close.offset >= spot.offset) {
-                            end = close.offset + @max(1, close.len);
-                        }
+                if (try r.c.findOrigin(w.origins[until - 1])) |close| {
+                    if (close.text == spot.text and close.offset >= spot.offset) {
+                        end = close.offset + @max(1, close.len);
                     }
                 }
             }

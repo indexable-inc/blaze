@@ -52,6 +52,8 @@ const Marks = struct {
     context: ids.Context,
     crate_keyword: ids.Context,
     dollar_crate: ids.Context,
+    /// Where template tokens stand. Captures keep their input spans.
+    target: union(enum) { definition, transparent, buffer: ids.Buffer, call: ids.Span } = .definition,
     /// Where a template with contexts of its own adds marks. Null: all its tokens get `context`.
     layers: ?struct {
         macro: ids.Def,
@@ -60,12 +62,8 @@ const Marks = struct {
         transparent: bool,
         /// Null when no procedural macro can ask.
         variables: ?*Variables = null,
-        /// When the template is another crate's. Contexts and buffers are numbered per crate.
-        foreign: ?struct {
-            marks: []const ids.Mark,
-            /// The buffer that will hold the answer, or the call itself for a temporary eager expansion.
-            target: union(enum) { buffer: ids.Buffer, call: ids.Span },
-        },
+        /// Contexts are numbered per crate.
+        foreign_marks: ?[]const ids.Mark,
     } = null,
 };
 
@@ -131,8 +129,9 @@ const State = struct {
     fn mark(s: *State, i: u32) Error!Tokens.Origin {
         var origin = s.template.origin(i);
         origin.context = try s.layer(origin.context);
-        const foreign = if (s.marks.layers) |l| l.foreign else null;
-        if (foreign) |f| origin.span = switch (f.target) {
+        origin.transparent_definition = s.marks.target == .transparent;
+        origin.span = switch (s.marks.target) {
+            .definition, .transparent => origin.span,
             .buffer => |buffer| .{ .buffer = buffer, .token = @intCast(s.rows.len) },
             .call => |call| call,
         };
@@ -144,7 +143,7 @@ const State = struct {
         if (written == .root or l.transparent) return s.marks.context;
         const slot = try s.layered.getOrPut(s.a, written);
         if (!slot.found_existing) {
-            try l.to.append(s.keep, .{ .macro = l.macro, .written = if (l.foreign == null) written else .root });
+            try l.to.append(s.keep, .{ .macro = l.macro, .written = if (l.foreign_marks == null) written else .root });
             slot.value_ptr.* = @fromBackingInt(@as(u32, @intCast(l.to.items.len)));
         }
         return slot.value_ptr.*;
@@ -154,7 +153,7 @@ const State = struct {
     // bound. It names the same crate however many expansions carry it.
     fn bound(s: *State, context: ids.Context) Error!ids.Context {
         const l = s.marks.layers orelse return context;
-        const from = (l.foreign orelse return context).marks;
+        const from = l.foreign_marks orelse return context;
         const i = @backingInt(context) - 1;
         if (i >= from.len) return error.InvalidTemplate;
         const d = from[i].macro;
