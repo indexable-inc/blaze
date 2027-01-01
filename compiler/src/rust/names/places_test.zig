@@ -78,6 +78,14 @@ test "rust.names what a macro of another crate adds is at its call" {
 }
 
 test "rust.names an eager foreign macro gives a procedural macro the call and argument locations" {
+    try expectEagerLocations("const S: &str = concat!(provider::emit!(argument));", "provider::emit!");
+    try expectEagerLocations(
+        \\macro_rules! wrap { ($x:ident) => { concat!(provider::emit!($x)) } }
+        \\const S: &str = wrap!(argument);
+    , "wrap!");
+}
+
+fn expectEagerLocations(comptime source: Str, comptime call: Str) !void {
     const provider =
         \\#[proc_macro] pub fn inspect() {}
         \\#[macro_export] macro_rules! emit { ($x:ident) => { crate::inspect!(crate $x) } }
@@ -85,8 +93,8 @@ test "rust.names an eager foreign macro gives a procedural macro the call and ar
     const caller =
         \\pub use provider::inspect;
         \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
-        \\const S: &str = concat!(provider::emit!(argument));
-    ;
+        \\
+    ++ source;
     const Inspector = struct {
         const proc = @import("proc.zig");
 
@@ -94,7 +102,7 @@ test "rust.names an eager foreign macro gives a procedural macro the call and ar
             try t.expectEqual(1, calls.len);
             const input = calls[0].input;
             try t.expectEqual(2, input.last - input.first);
-            for ([_]Str{ "provider::emit!", "argument" }, input.first..) |want, i| {
+            for ([_]Str{ call, "argument" }, input.first..) |want, i| {
                 const origin = input.view.origin(@intCast(i));
                 try t.expectEqual(.root, origin.context);
                 const spot = (try c.find(.{ .buffer = origin.span.buffer, .node = .none }, origin.span.token)).?;

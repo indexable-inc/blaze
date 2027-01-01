@@ -459,19 +459,31 @@ test "rust.host a macro crate is the writer of what its macros make" {
             .edition = maker.edition,
         });
         try t.expectEqual(0, lib.faults().len);
-        const macro = lib.lookup(lib.table.root, .macros, try lib.intern("inspect")).?.def;
-        for ([_]bool{ false, true }) |caller| {
-            const got = try siteOf(&lib, macro, .{
-                .context = .root,
-                .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
-                .edition = .rust2024,
-                .joint = true,
-                .blaze_file = caller,
-            });
-            try t.expectEqual(maker.blaze, got.blaze_file);
-            try t.expectEqual(maker.edition, got.edition);
-            try t.expectEqual(4, got.span.token);
-            try t.expect(!got.joint);
+        const face = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(1),
+            .name = "lib",
+            .file = maker.file,
+            .source = try @import("macros.zig").face(a, &lib),
+            .read = files.read,
+            .edition = maker.edition,
+        });
+        try t.expectEqual(0, face.faults().len);
+        for ([_]*const names.Crate{ &lib, &face }) |writer| {
+            const macro = writer.lookup(writer.table.root, .macros, try writer.intern("inspect")).?.def;
+            for ([_]bool{ false, true }) |caller| {
+                const got = try siteOf(writer, macro, .{
+                    .context = .root,
+                    .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
+                    .edition = .rust2024,
+                    .joint = true,
+                    .blaze_file = caller,
+                });
+                try t.expectEqual(maker.blaze, got.blaze_file);
+                try t.expectEqual(maker.edition, got.edition);
+                try t.expectEqual(4, got.span.token);
+                try t.expect(!got.joint);
+            }
         }
     }
 }
