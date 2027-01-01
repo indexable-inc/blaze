@@ -20,6 +20,8 @@ const fmt = std.fmt;
 const mem = std.mem;
 const ArrayList = std.ArrayList;
 const heap = std.heap;
+const platform = @import("../accel/platform.zig");
+const debug = std.debug;
 
 /// For the programs of one build, one after the other.
 pub const Shelf = struct {
@@ -39,8 +41,11 @@ pub const Shelf = struct {
     shared: Kept.Shared = .{},
     /// Per-`(path, key, limit)` shared library-prefix seed cache kept for the lifetime of this shelf.
     seed_states: ArrayList(SeedState) = .empty,
+    /// Borrowed database pointer captured on `open`, used when `finish` flushes deferred shared caches.
+    db: ?*session.Database = null,
 
     const slots = 1 << 8;
+    const lib_slots: u16 = 1 << 10;
 
     const SeedState = struct {
         path: []const u8,
@@ -50,6 +55,7 @@ pub const Shelf = struct {
         read_disk: bool = false,
         known_units: ?usize = null,
         probed: bool = false,
+        dirty: bool = false,
         /// `s.lanes.items.len` watermark at the last successful `saveShared` write for this seed.
         saved_lanes: usize = 0,
         /// `s.shared.donors.items.len` watermark at the last successful `saveShared` write for this seed.
@@ -142,10 +148,13 @@ pub const Shelf = struct {
         sh.update(&sp.key);
         var shared_key: verdicts.Key = undefined;
         sh.final(&shared_key);
+        const world_key = Kept.sharedWorldKey(db, &s.past.?.facts.?, shared_key, sp.end);
+        const slot = mem.readInt(u16, world_key[0..2], .little) % lib_slots;
+        comptime debug.assert(lib_slots == 1 << 10);
         const shared_path = try fmt.allocPrint(
             scratch,
-            "{s}/.blaze/store/instances-1/lib-{x:0>2}",
-            .{ s.home, shared_name[0] },
+            "{s}/.blaze/store/instances-1/lib-{x:0>3}",
+            .{ s.home, slot },
         );
         return .{ .path = shared_path, .key = shared_key, .limit = sp.end };
     }
@@ -229,7 +238,7 @@ pub const Shelf = struct {
         else
             .{ .limit = db.crates.unkept.len };
         const path = try fmt.allocPrint(scratch, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, name[0] });
-        comptime std.debug.assert(slots == 1 << 8);
+        comptime debug.assert(slots == 1 << 8);
         if (s.past == null) {
             s.past = s.own.past orelse .{ .key = from.key };
             if (s.past.?.lanes.len != 0) {
@@ -268,6 +277,12 @@ pub const Shelf = struct {
             .overflow = root_overflow,
             .ub_checks = root.options.ub_checks,
         };
+        s.db = db;
+        // Flush any dirty shared-prefix seed caches before `s.shared.join` clears entries/donors on an options flip.
+        if (s.share and s.shared.options != null and !std.meta.eql(s.shared.options.?, share_options)) {
+            try s.flushShared(backing, team);
+            for (s.seed_states.items) |*st| st.saved_donors = 0;
+        }
         // Only decode LoadedSeed rows directly into `s.a` when `s.shared` will retain them (matching options), so
         // alternating options on one shelf never accumulate duplicate decoded copies in `s.a`.
         const shelf_decode: ?A = if (s.share and
@@ -406,8 +421,8 @@ pub const Shelf = struct {
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                if (@import("../accel/platform.zig").timing()) {
-                    std.debug.print("shared instances save skipped: {t}\n", .{err});
+                if (platform.timing()) {
+                    debug.print("shared instances save skipped: {t}\n", .{err});
                 }
                 return false;
             },
@@ -418,8 +433,8 @@ pub const Shelf = struct {
         }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {
-                if (@import("../accel/platform.zig").timing()) {
-                    std.debug.print("shared instances write skipped: {t}\n", .{err});
+                if (platform.timing()) {
+                    debug.print("shared instances write skipped: {t}\n", .{err});
                 }
                 return false;
             },
@@ -431,22 +446,89 @@ pub const Shelf = struct {
         return true;
     }
 
+    fn flushShared(s: *Shelf, backing: A, team: Team) !void {
+        if (!s.share) return;
+        const db = s.db orelse return;
+        const past = if (s.past) |*p| p else return;
+        const facts = past.facts orelse return;
+        const lookup = if (s.lookup) |*l| l else return;
+        for (s.seed_states.items) |*st| {
+            if (!st.dirty) continue;
+            st.dirty = false;
+            if (!st.probed) {
+                st.known_units = if (st.loaded) |l|
+                    l.rows.count()
+                else
+                    try probeShared(s.io, st.path, db, &facts, st.key, st.limit);
+                st.probed = true;
+            }
+            var write_arena: heap.ArenaAllocator = .init(backing);
+            defer write_arena.deinit();
+            const write_a = write_arena.allocator();
+            const saved = Kept.saveSharedFromShelf(
+                write_a,
+                backing,
+                db,
+                facts,
+                lookup,
+                &s.shared,
+                s.lanes.items,
+                if (st.loaded) |*l| l else null,
+                st.key,
+                st.limit,
+                st.known_units,
+                st.saved_lanes,
+                st.saved_donors,
+                team,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    if (platform.timing()) {
+                        debug.print("shared instances save skipped: {t}\n", .{err});
+                    }
+                    continue;
+                },
+            } orelse continue;
+            publication.write(s.io, Io.Dir.cwd(), st.path, saved.parts, .{
+                .kind = .private,
+                .make_path = true,
+            }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => {
+                    if (platform.timing()) {
+                        debug.print("shared instances write skipped: {t}\n", .{err});
+                    }
+                    continue;
+                },
+            };
+            st.known_units = saved.units;
+            st.probed = true;
+            st.saved_lanes = s.lanes.items.len;
+            st.saved_donors = s.shared.donors.items.len;
+            st.loaded = null;
+            st.read_disk = false;
+        }
+    }
+
+    /// Flushes deferred multi-target shared library-prefix caches once all targets in this shelf complete.
+    pub fn finish(s: *Shelf, backing: A, team: Team) !void {
+        try s.flushShared(backing, team);
+    }
+
     /// After the program is linked, or was refused.
     pub fn close(p: Place, scratch: A, whole: bool) !void {
         const s = p.shelf;
         defer p.kept.close();
         _ = try p.kept.finishLocal(scratch);
         if (!whole) return;
-        const wrote_shared = if (p.shared) |sh| try s.saveSharedCache(p, scratch, sh) else false;
         if (s.share) {
             try p.kept.publish(&s.shared, &s.past.?, &s.lanes, s.a, p.private_crate);
-            if (wrote_shared) {
-                if (p.shared) |sh| {
-                    const state = try s.seedState(sh);
-                    state.saved_lanes = s.lanes.items.len;
-                    state.saved_donors = s.shared.donors.items.len;
-                }
+            if (p.shared) |sh| {
+                const state = try s.seedState(sh);
+                state.dirty = true;
             }
+        } else if (p.shared) |sh| {
+            _ = try s.saveSharedCache(p, scratch, sh);
         }
         const parts = try p.kept.save(scratch) orelse return;
         try publication.write(s.io, Io.Dir.cwd(), p.path, parts, .{ .kind = .private, .make_path = true });
@@ -602,7 +684,7 @@ test "project.instances shared library prefix reuses instances-1 across binaries
             );
             if (report.status() != 0) {
                 for (report.faults) |f| {
-                    std.debug.print("instances test fault ({s}): {t} {s}\n", .{ bin_name, f.cause, f.reason });
+                    debug.print("instances test fault ({s}): {t} {s}\n", .{ bin_name, f.cause, f.reason });
                 }
             }
             try t.expectEqual(0, report.status());
@@ -944,6 +1026,7 @@ test "project.instances multi-bin shelf shares donor graphs across targets and u
                     .shared_path = shared_path,
                 };
             }
+            try shelf.finish(t.allocator, .{ .pool = pool });
             return out;
         }
     };
@@ -1215,6 +1298,7 @@ test "project.instances isolated targets hit own instances-1 across --bin list c
                     .held_own = held_own,
                 };
             }
+            try shelf.finish(t.allocator, .{ .pool = pool });
             return out;
         }
     };
@@ -1429,4 +1513,238 @@ test "project.instances shared library prefix isolates target-defined symbol pro
     try t.expect(b1.from_seed);
     try t.expectEqualSlices(u8, b_fresh.code, b1.code);
     try t.expect(!mem.eql(u8, a_fresh.code, b_fresh.code));
+}
+
+test "project.instances defers shared lib-* write to Shelf.finish and isolates distinct world keys" {
+    const t = std.testing;
+    const check = @import("../rust/check.zig");
+    const work = @import("../fast/work_pool.zig");
+    const Unit = @import("../rust/package/mod.zig").Unit;
+
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const base_src = @import("../rust/tests/programs.zig").items ++
+        \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
+    ;
+    const lib_src =
+        \\pub fn lib_common(x: i32) -> i32 { x + 1 }
+        \\pub fn lib_a(x: i32) -> i32 { x + 2 }
+        \\pub fn lib_b(x: i32) -> i32 { x + 3 }
+    ;
+    const bin_a_src =
+        \\#![no_main]
+        \\#[inline(never)]
+        \\pub fn start(x: i32) -> i32 { demo::lib_common(x) + demo::lib_a(x) }
+    ;
+    const bin_b_src =
+        \\#![no_main]
+        \\#[inline(never)]
+        \\pub fn start(x: i32) -> i32 { demo::lib_common(x) + demo::lib_b(x) }
+    ;
+    const bin_c_src =
+        \\#![no_main]
+        \\#[inline(never)]
+        \\pub fn start(x: i32) -> i32 { demo::lib_a(x) + demo::lib_b(x) }
+    ;
+    const bin_d_src =
+        \\#![no_main]
+        \\#[inline(never)]
+        \\pub fn start(x: i32) -> i32 { demo::lib_common(x) + demo::lib_a(x) + demo::lib_b(x) }
+    ;
+
+    const State = struct {
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "base")) return base_src;
+            if (mem.endsWith(u8, file, "src/lib.rs")) return lib_src;
+            if (mem.endsWith(u8, file, "bin_a.rs")) return bin_a_src;
+            if (mem.endsWith(u8, file, "bin_b.rs")) return bin_b_src;
+            if (mem.endsWith(u8, file, "bin_c.rs")) return bin_c_src;
+            if (mem.endsWith(u8, file, "bin_d.rs")) return bin_d_src;
+            return error.FileNotFound;
+        }
+    };
+
+    const Runner = struct {
+        const Res = struct {
+            shared_path: []const u8,
+            existed_before_finish: bool,
+            existed_after_finish: bool,
+            from_seed: bool,
+            made_lib: usize,
+            held_lib: usize,
+        };
+
+        fn fileExists(io: Io, path: []const u8) bool {
+            const f = Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+            f.close(io);
+            return true;
+        }
+
+        fn run(
+            out_a: A,
+            io: Io,
+            pool: *work.WorkPool,
+            home_dir: []const u8,
+            base_tag: u8,
+            bins: []const []const u8,
+        ) !Res {
+            var mem_arena = heap.ArenaAllocator.init(t.allocator);
+            defer mem_arena.deinit();
+            const m = mem_arena.allocator();
+            var base_s = try session.Session.init(m, &.{});
+            const base_c = try base_s.add(.{
+                .symbols = base_s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "base",
+                .file = "base",
+                .read = State.read,
+                .edition = .rust2024,
+            });
+            var base_db = try base_s.queries(@intCast(pool.threadCount()));
+            var base_q = base_db.worker(m, 0);
+            try base_q.buildIndex();
+            const lib_unit: Unit = .{
+                .package = .{ .dir = "/ws", .workspace = "/ws", .name = "demo", .version = "1.0.0" },
+                .primary = true,
+                .target = .{ .kind = .lib, .name = "demo", .path = "src/lib.rs" },
+                .crate_name = "demo",
+                .root = "/ws/src/lib.rs",
+                .edition = .rust2024,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = false,
+                .harness = false,
+            };
+            const units = try m.alloc(Unit, 1 + bins.len);
+            units[0] = lib_unit;
+            const asked = try m.alloc(usize, bins.len);
+            for (bins, 0..) |name, idx| {
+                var bin_unit = lib_unit;
+                const bin_path = try fmt.allocPrint(m, "src/bin/{s}.rs", .{name});
+                bin_unit.target = .{ .kind = .bin, .name = name, .path = bin_path };
+                bin_unit.crate_name = name;
+                bin_unit.root = try fmt.allocPrint(m, "/ws/{s}", .{bin_path});
+                bin_unit.dependencies = &.{.{ .unit = 0, .extern_name = "demo" }};
+                units[1 + idx] = bin_unit;
+                asked[idx] = 1 + idx;
+            }
+            var plan = try session.Plan.init(m, units, asked);
+            plan.printed = .{ .dir = "/ws", .as = "" };
+            var front = try session.Session.init(m, &.{base_c});
+            front.base = &base_db;
+            var roots: ArrayList(check.Root) = .empty;
+            while (try plan.next(&front, State.read)) |c| try roots.append(m, .{ .crate = c });
+            var db = try front.queries(@intCast(pool.threadCount()));
+            const at: verdicts.At = .{ .home = home_dir, .base = @splat(base_tag) };
+            var own: verdicts.Own = .{};
+            const report = try verdicts.judge(
+                m,
+                t.allocator,
+                io,
+                &db,
+                roots.items,
+                &plan,
+                at,
+                &own,
+                .{ .pool = pool },
+                .graph,
+                null,
+                null,
+            );
+            try t.expectEqual(0, report.status());
+
+            var shelf_arena = heap.ArenaAllocator.init(t.allocator);
+            defer shelf_arena.deinit();
+            var shelf: Shelf = .{
+                .a = shelf_arena.allocator(),
+                .io = io,
+                .home = home_dir,
+                .own = &own,
+                .share = bins.len > 1,
+            };
+            var shared_path: []const u8 = "";
+            var from_seed = false;
+            var made_lib: usize = 0;
+            var held_lib: usize = 0;
+            for (bins, 0..) |_, idx| {
+                var target_arena = heap.ArenaAllocator.init(t.allocator);
+                defer target_arena.deinit();
+                const target_a = target_arena.allocator();
+                const root = plan.built[1 + idx].?;
+                var product: mono.Product = .{
+                    .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                };
+                const place = (try shelf.open(
+                    target_a,
+                    t.allocator,
+                    &db,
+                    root,
+                    &product,
+                    .{ .pool = pool },
+                    @backingInt(root.options.id),
+                )).?;
+                product.kept = try place.kept.keeper();
+                try mono.fromDatabase(target_a, &db, root, pool, &product, null);
+                from_seed = place.kept.reuse.from_seed;
+                for (place.kept.used.items) |x| {
+                    if (db.types.get(x.key).fn_def.def.crate != 1) continue;
+                    switch (x.from) {
+                        .made => |lm| if (lm.lane >= place.kept.checked.len) {
+                            made_lib += 1;
+                        },
+                        .held => held_lib += 1,
+                        .donor => {},
+                    }
+                }
+                shared_path = try out_a.dupe(u8, place.shared.?.path);
+                try Shelf.close(place, target_a, true);
+            }
+            const before = fileExists(io, shared_path);
+            try shelf.finish(t.allocator, .{ .pool = pool });
+            const after = fileExists(io, shared_path);
+            return .{
+                .shared_path = shared_path,
+                .existed_before_finish = before,
+                .existed_after_finish = after,
+                .from_seed = from_seed,
+                .made_lib = made_lib,
+                .held_lib = held_lib,
+            };
+        }
+    };
+
+    // 1. Cold multi-bin Shelf defers lib-* write until Shelf.finish(), then unions both targets' lib instances.
+    const cold = try Runner.run(a, t.io, lease.pool, home, 11, &.{ "bin_a", "bin_b" });
+    try t.expect(!cold.existed_before_finish);
+    try t.expect(cold.existed_after_finish);
+    try t.expectEqual(@as(usize, 3), cold.made_lib);
+
+    // 2. Fresh single-target bin_c hits BOTH lib_a and lib_b from the single deferred lib-* file (0 re-made).
+    const hit_c = try Runner.run(a, t.io, lease.pool, home, 11, &.{"bin_c"});
+    try t.expect(hit_c.from_seed);
+    try t.expectEqualSlices(u8, cold.shared_path, hit_c.shared_path);
+    try t.expectEqual(@as(usize, 0), hit_c.made_lib);
+    try t.expectEqual(@as(usize, 2), hit_c.held_lib);
+
+    // 3. A different base/dep world key maps to its own lib-* slot without clobbering the first world's seed.
+    //    Verify using unseen bin_d (`from_seed == true`) so the hit must come from the first world's lib-* file.
+    const other = try Runner.run(a, t.io, lease.pool, home, 99, &.{ "bin_a", "bin_b" });
+    try t.expect(!mem.eql(u8, cold.shared_path, other.shared_path));
+    try t.expect(other.existed_after_finish);
+    const still_warm = try Runner.run(a, t.io, lease.pool, home, 11, &.{"bin_d"});
+    try t.expect(still_warm.from_seed);
+    try t.expectEqual(@as(usize, 0), still_warm.made_lib);
+    try t.expectEqual(@as(usize, 3), still_warm.held_lib);
 }

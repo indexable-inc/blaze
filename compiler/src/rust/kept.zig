@@ -29,6 +29,8 @@ const crypto = std.crypto;
 const assert = std.debug.assert;
 const ArrayList = std.ArrayList;
 const heap = std.heap;
+const stored = @import("body/stored.zig");
+const meta = std.meta;
 
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 const Wanted = union(enum) {
@@ -125,12 +127,16 @@ pub const Kept = struct {
     pub const Shared = struct {
         options: ?record.Options = null,
         entries: IdMap(T, record.Keeper.Found) = .empty,
+        /// Settled effect summaries for deferred `saveSharedFromShelf` serialization, kept separate from
+        /// `entries` so cross-target effect checking never mixes summaries from different builds.
+        summaries: record.Summaries = .empty,
         donors: ArrayList(reuse.Donor) = .empty,
 
         pub fn join(s: *Shared, k: *Kept, options: record.Options) void {
             if (s.options) |old| {
-                if (!std.meta.eql(old, options)) {
+                if (!meta.eql(old, options)) {
                     s.entries.clearRetainingCapacity();
+                    s.summaries.clearRetainingCapacity();
                     s.donors.clearRetainingCapacity();
                 }
             }
@@ -178,6 +184,10 @@ pub const Kept = struct {
         const left_out = mem.readInt(u64, key[0..8], .little) ^ @import("../ir/passes.zig").key();
         mem.writeInt(u64, key[0..8], left_out, .little);
         return key;
+    }
+
+    pub fn sharedWorldKey(db: *const DB, facts: *const Facts, given: portable.Key, limit: usize) portable.Key {
+        return reuse.Reuse.worldKey(db, facts, passKey(given), limit);
     }
 
     fn parseFile(bytes: []align(16) const u8) ?Parsed {
@@ -335,7 +345,7 @@ pub const Kept = struct {
         defer tmp_arena.deinit();
         const lane_state = try initSides(tmp_arena.allocator(), a, backing, db, team.size());
         defer for (lane_state.sides) |*s| {
-            @import("body/stored.zig").release(&s.worker);
+            stored.release(&s.worker);
             s.arena.deinit();
         };
         const loaded_reuse = try reuse.Reuse.loadSeedWithLookup(
@@ -901,7 +911,7 @@ pub const Kept = struct {
                 else
                     k.sides[0].nodes.get(item_of).?;
                 const node = for (nodes, 0..) |p, i| {
-                    if (std.meta.eql(p, place)) break i;
+                    if (meta.eql(p, place)) break i;
                 } else return null;
                 break :blk .{ .own_site = .{ .item = item_of, .node = @intCast(node), .called = s.called } };
             },
@@ -1060,10 +1070,14 @@ pub const Kept = struct {
                         }).?,
                         .carried => |old_i| blk: {
                             const old_row = ctx.k.file.?.find(old_i, .instance).?;
-                            break :blk ctx.k.file.?.one(row_a, Written, old_row.rest) catch {
+                            var carried = ctx.k.file.?.one(row_a, Written, old_row.rest) catch {
                                 ctx.err_oom.store(true, .monotonic);
                                 return;
                             };
+                            // Clear carried summaries so a unioned `lib-*` never pairs stale callers with fresh
+                            // callees.
+                            carried.summary = null;
+                            break :blk carried;
                         },
                     };
                     const rel_at = b.bytes.items.len;
@@ -1288,6 +1302,16 @@ pub const Kept = struct {
         return k.finishLocal(a);
     }
 
+    fn cloneSummary(a: A, summary: ?record.Summary) A.Error!?record.Summary {
+        const s = summary orelse return null;
+        return .{
+            .callees = try a.dupe(T, s.callees),
+            .local = s.local,
+            .trusted = s.trusted,
+            .previous = s.previous,
+        };
+    }
+
     /// Promotes shareable records, their donor graph (if any `.held` entries are promoted), and only the read lanes
     /// newly made entries depend on into arena `a`, so the caller can release the per-program arena `k.a` before the
     /// next target.
@@ -1302,7 +1326,12 @@ pub const Kept = struct {
         assert(k.lanes != null);
         assert(k.checked.len == past.lanes.len);
         assert(lanes.items.len == past.lanes.len);
-        const Staged = struct { key: T, found: record.Keeper.Found };
+        const Staged = struct {
+            key: T,
+            found: record.Keeper.Found,
+            has_summary: bool = false,
+            summary: ?record.Summary = null,
+        };
         const HeldEntry = struct { staged_index: usize, old_unit: u32 };
         const local_count = k.sides.len;
         const remapped = try k.a.alloc(?usize, local_count);
@@ -1324,9 +1353,26 @@ pub const Kept = struct {
                 .donor => continue,
                 .held => |old| {
                     const staged_index = staged.items.len;
+                    const has_settled = k.summaries.contains(x.key);
+                    const settled: ?record.Summary = if (has_settled) k.summaries.get(x.key).? else null;
+                    // Every published record clears `code.summary` so cross-target effect checking never mixes
+                    // summaries from different builds; `decode_in_shelf` keeps slices zero-copy via a shallow wrapper.
+                    var rec = x.record;
+                    if (k.decode_in_shelf and
+                        rec.result == .code and
+                        rec.result.code != null and
+                        rec.result.code.?.summary != null)
+                    {
+                        const shallow = try a.create(Record);
+                        shallow.* = rec.*;
+                        shallow.result.code.?.summary = null;
+                        rec = shallow;
+                    }
                     try staged.append(k.a, .{
                         .key = x.key,
-                        .found = .{ .record = x.record, .from = .{ .donor = .{ .id = 0, .unit = old } } },
+                        .found = .{ .record = rec, .from = .{ .donor = .{ .id = 0, .unit = old } } },
+                        .has_summary = has_settled,
+                        .summary = settled,
                     });
                     if (!k.decode_in_shelf) try to_clone.append(k.a, staged_index);
                     try held.append(k.a, .{ .staged_index = staged_index, .old_unit = old });
@@ -1346,15 +1392,36 @@ pub const Kept = struct {
                         break :blk .{ .made = .{ .lane = lane_index, .ref = m.ref } };
                     };
                     const staged_index = staged.items.len;
-                    try staged.append(k.a, .{ .key = x.key, .found = .{ .record = x.record, .from = from } });
+                    const has_settled = k.summaries.contains(x.key);
+                    const settled: ?record.Summary = if (has_settled) k.summaries.get(x.key).? else null;
+                    try staged.append(k.a, .{
+                        .key = x.key,
+                        .found = .{ .record = x.record, .from = from },
+                        .has_summary = has_settled,
+                        .summary = settled,
+                    });
                     try to_clone.append(k.a, staged_index);
                 },
             }
         }
+        // Retain finished read lanes that recomputed dependency queries during held-row validation so deferred
+        // `saveSharedFromShelf` observes updated edges even when those lanes produced no newly promoted `.made` rows.
+        for (k.sides, 0..) |*s, side_index| {
+            if (remapped[side_index] == null and s.reads.steps.items.len != 0) {
+                try extra_lanes.append(k.a, try s.reads.clone(a));
+            }
+        }
+        if (k.main.steps.items.len != 0) {
+            try extra_lanes.append(k.a, try k.main.clone(a));
+        }
         if (to_clone.items.len != 0) {
             if (to_clone.items.len <= 32 or k.team.size() <= 1) {
                 for (to_clone.items) |idx| {
-                    const cloned = try staged.items[idx].found.record.clone(a);
+                    var rec_copy = staged.items[idx].found.record.*;
+                    if (rec_copy.result == .code and rec_copy.result.code != null) {
+                        rec_copy.result.code.?.summary = null;
+                    }
+                    const cloned = try rec_copy.clone(a);
                     staged.items[idx].found.record = cloned;
                 }
             } else {
@@ -1370,8 +1437,11 @@ pub const Kept = struct {
 
                     fn one(ctx: *@This(), lane: usize, i: usize) void {
                         const idx = ctx.indices[i];
-                        const rec = ctx.staged[idx].found.record;
-                        const cloned = rec.clone(ctx.arenas[lane].allocator()) catch {
+                        var rec_copy = ctx.staged[idx].found.record.*;
+                        if (rec_copy.result == .code and rec_copy.result.code != null) {
+                            rec_copy.result.code.?.summary = null;
+                        }
+                        const cloned = rec_copy.clone(ctx.arenas[lane].allocator()) catch {
                             ctx.failed.store(true, .monotonic);
                             return;
                         };
@@ -1422,12 +1492,19 @@ pub const Kept = struct {
             }
         }
         try shared.entries.ensureUnusedCapacity(a, @intCast(staged.items.len));
+        try shared.summaries.ensureUnusedCapacity(a, @intCast(staged.items.len));
         try lanes.ensureUnusedCapacity(a, extra_lanes.items.len);
         if (new_donor != null) try shared.donors.ensureUnusedCapacity(a, 1);
+        for (staged.items) |*entry| {
+            if (entry.has_summary) entry.summary = try cloneSummary(a, entry.summary);
+        }
         lanes.appendSliceAssumeCapacity(extra_lanes.items);
         past.lanes = lanes.items;
         if (new_donor) |d| shared.donors.appendAssumeCapacity(d);
-        for (staged.items) |entry| shared.entries.putAssumeCapacity(entry.key, entry.found);
+        for (staged.items) |entry| {
+            shared.entries.putAssumeCapacity(entry.key, entry.found);
+            if (entry.has_summary) shared.summaries.putAssumeCapacity(entry.key, entry.summary);
+        }
     }
 
     /// The parts of the next file, or null where the old one is as good: what it lacks costs less than to write it.
@@ -1782,7 +1859,7 @@ pub const Kept = struct {
             _ = emit.row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
             const row_a = emit.row_arena.allocator();
             const entry: Used = .{ .name = name, .key = key, .record = found.record, .from = found.from };
-            const summary = found.record.result.code.?.summary;
+            const summary = if (s.summaries.get(key)) |settled| settled else found.record.result.code.?.summary;
             if (!try k.canShareRow(emit.scratch, row_a, &entry, summary, scope, emit.scope_cache)) continue;
             const ok = try k.internUsed(emit.w, row_a, key, found.record, summary);
             if (ok) emit.any_written = true;
@@ -1812,7 +1889,9 @@ pub const Kept = struct {
                 else => continue,
             };
             if (!try writtenInScope(emit.scratch, row_a, k.db.types, &decoded, scope, emit.scope_cache)) continue;
-            emit.w.intern(Written, &decoded);
+            var carried = decoded;
+            carried.summary = null;
+            emit.w.intern(Written, &carried);
             const ok = if (emit.w.failed) |err| blk: {
                 emit.w.failed = null;
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1855,9 +1934,13 @@ pub const Kept = struct {
         const counts = try k.sharedCandidates(limit, saved_lanes, saved_donors);
         if (counts.total == 0) return null;
         if (existing_units) |existing| {
-            if (counts.fresh == 0 or counts.total < existing) return null;
+            const effective_fresh = if (!k.reuse.from_seed and counts.total > existing)
+                @max(counts.fresh, counts.total - existing)
+            else
+                counts.fresh;
+            if (effective_fresh == 0 or counts.total < existing) return null;
             const threshold = if (k.reuse.from_seed) k.lost + existing / 8 else existing / 8;
-            if (counts.fresh <= threshold) return null;
+            if (effective_fresh <= threshold) return null;
         }
         const shared_key = passKey(given);
         const out_key = reuse.Reuse.worldKey(k.db, &k.reuse.facts, shared_key, limit);
@@ -1919,12 +2002,73 @@ pub const Kept = struct {
         var n: u32 = 0;
         for (keep.items) |yes| n += @intFromBool(yes);
         if (n == 0) return null;
-        if (existing_units) |existing| if (n < existing) return null;
+        if (existing_units) |existing| {
+            if (n < existing) return null;
+            if (!k.reuse.from_seed and counts.fresh == 0 and n <= existing + existing / 8) return null;
+        }
         var lost: u32 = 0;
         for (eligible.items, keep.items) |elig, yes| lost += @intFromBool(elig and !yes);
         // Shared library caches never carry a target program receipt.
         const parts = try k.encodeParts(a, scratch, &w, out_key, sources.items, keep.items, graph, lost, false);
         return .{ .parts = parts, .units = n };
+    }
+
+    /// Saves a shared library-prefix instances-1 file directly from accumulated multi-target `Shelf` state once
+    /// all targets finish, avoiding redundant full rewrites of `lib-*` after every binary.
+    pub fn saveSharedFromShelf(
+        a: A,
+        backing: A,
+        db: *DB,
+        facts: Facts,
+        lookup: *const reuse.Lookup,
+        shared: *Shared,
+        lanes: []const *const reads.Reads,
+        loaded: ?*const LoadedSeed,
+        given: portable.Key,
+        limit: usize,
+        existing_units: ?usize,
+        saved_lanes: usize,
+        saved_donors: usize,
+        team: Team,
+    ) !?SharedSaved {
+        assert(limit > facts.crates);
+        assert(limit < db.crates.unkept.len);
+        var scratch_arena: heap.ArenaAllocator = .init(backing);
+        defer scratch_arena.deinit();
+        const scratch = scratch_arena.allocator();
+        const lane_state = try initSides(scratch, scratch, backing, db, team.size());
+        const scope: reuse.Scope = .{ .limit = limit };
+        const r: reuse.Reuse = if (loaded) |l|
+            reuse.Reuse.besideFromSeed(scratch, backing, db, facts, passKey(given), scope, &l.reuse)
+        else
+            reuse.Reuse.besideEmpty(scratch, backing, db, facts, lookup.buckets, passKey(given), scope);
+        var k: Kept = .{
+            .a = scratch,
+            .locked = .{ .child = scratch },
+            .backing = backing,
+            .db = db,
+            .team = team,
+            .reuse = r,
+            .scope = scope,
+            .checked = lanes,
+            .lanes = lanes,
+            .shared = shared,
+            .sides = lane_state.sides,
+            .workers = lane_state.workers,
+            .main = freshReads(scratch, db),
+            .file = if (loaded) |l| l.file else null,
+            .rows = if (loaded) |l| l.rows else .empty,
+            .row_count = if (loaded) |l| l.row_count else 0,
+            .lost = if (loaded) |l| l.lost else 0,
+        };
+        defer {
+            for (k.sides) |*s| {
+                stored.release(&s.worker);
+                s.arena.deinit();
+            }
+        }
+        k.initSideWalks();
+        return k.saveSharedWith(a, given, limit, existing_units, saved_lanes, saved_donors);
     }
 
     fn pad(len: usize) usize {
@@ -1933,7 +2077,7 @@ pub const Kept = struct {
 
     pub fn close(k: *Kept) void {
         for (k.sides) |*s| {
-            @import("body/stored.zig").release(&s.worker);
+            stored.release(&s.worker);
             s.arena.deinit();
         }
         if (k.mapped) |m| {
