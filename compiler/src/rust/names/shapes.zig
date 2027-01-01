@@ -1,6 +1,7 @@
 //! The arguments that each attribute of the compiler takes. `rustc` reads the same shapes, so a row here is the
 //! one place that says what `#[inline]`, `#[repr]` or `#[link]` may hold. Whoever reads the attribute relies on it.
 const std = @import("std");
+const model = @import("../package/model.zig");
 const tt = @import("tt.zig");
 const Range = @import("cfg.zig").Range;
 const Str = []const u8;
@@ -210,16 +211,12 @@ pub fn hostLink(v: tt.View, start: u32, end: u32) bool {
         (tags[3] == .str_lit or tags[3] == .raw_str_lit) and eq(u8, inside(v.word(start + 3)), "host");
 }
 
-pub fn hasLint(v: tt.View, args: Range, name: Str) bool {
-    const r: Reader = .{ .v = v, .all = args };
-    var items = r.list(args) orelse return false;
-    while (items.next()) |item| {
-        if (tt.ident(r.single(item) orelse continue) and eq(u8, v.word(item.start), name)) return true;
-    }
-    return false;
-}
+pub const Lints = struct {
+    unchecked: bool = false,
+    overflowing: ?model.Overflowing = null,
+};
 
-pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool) ?Code {
+pub fn check(v: tt.View, name: Str, start: u32, end: u32, lints: *Lints) ?Code {
     const shape = shapes.get(name) orelse return null;
     const r: Reader = .{ .v = v, .all = .{ .start = start, .end = end } };
     return switch (shape) {
@@ -295,9 +292,10 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool
             var items = r.list(r.all) orelse return .malformed_attribute;
             while (items.next()) |item| {
                 if (r.single(item)) |tag| {
-                    if (tt.ident(tag) and @import("../package/model.zig").uncheckedLint(v.word(item.start), name)) {
-                        unchecked_lints.* = true;
-                    }
+                    if (!tt.ident(tag)) continue;
+                    const lint = v.word(item.start);
+                    if (eq(u8, lint, model.overflowing_lint)) lints.overflowing = model.Overflowing.of(name);
+                    if (model.uncheckedLint(lint, name)) lints.unchecked = true;
                     continue;
                 }
                 const value = r.value(.{ .start = item.start + 1, .end = item.end }) orelse continue;
@@ -515,7 +513,7 @@ test "rust.names an attribute takes the arguments that rustc reads" {
     }) |row| {
         errdefer std.debug.print("{s}\n", .{row[0]});
         const v = try tt.lex(a, symbols, row[0], .rust2024);
-        var unchecked_lints = false;
-        try std.testing.expectEqual(row[1], check(v, v.word(0), 1, @intCast(v.tokens.tags.len - 1), &unchecked_lints));
+        var lints: Lints = .{};
+        try std.testing.expectEqual(row[1], check(v, v.word(0), 1, @intCast(v.tokens.tags.len - 1), &lints));
     }
 }

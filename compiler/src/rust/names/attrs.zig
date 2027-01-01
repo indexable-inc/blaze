@@ -6,7 +6,6 @@ const tree = @import("../syntax/tree.zig");
 const ids = @import("../ids.zig");
 const defs = @import("defs.zig");
 const cfg = @import("cfg.zig");
-const model = @import("../package/model.zig");
 const tt = @import("tt.zig");
 const lexer = @import("../syntax/lexer.zig");
 const Crate = @import("crate.zig").Crate;
@@ -206,13 +205,6 @@ fn eq(a: Str, b: Str) bool {
 /// The path of an attribute, if that is one word.
 pub fn wordOf(c: *const Crate, at: Place) ?ids.Symbol {
     return c.symbol(at, c.ast(at.buffer).attributeWord(at.node) orelse return null);
-}
-
-pub fn overflowing(c: *const Crate, at: Place) ?model.Overflowing {
-    const level = model.Overflowing.of(c.text(wordOf(c, at) orelse return null)) orelse return null;
-    const args = c.ast(at.buffer).as(.attr, at.node).args;
-    const range: cfg.Range = .{ .start = @backingInt(args.start), .end = @backingInt(args.end) };
-    return if (@import("shapes.zig").hasLint(c.view(at.buffer), range, model.overflowing_lint)) level else null;
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
@@ -691,8 +683,11 @@ fn inspect(
         for (crate.unkeyed.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
         } else return crate.fault(attr_place, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
-    } else if (shapes.check(token_view, name, start, end, &crate.unchecked_lints)) |code| {
-        return crate.fault(attr_place, code, name);
+    } else {
+        var lints: shapes.Lints = .{};
+        if (shapes.check(token_view, name, start, end, &lints)) |code| return crate.fault(attr_place, code, name);
+        if (lints.unchecked) crate.unchecked_lints = true;
+        if (lints.overflowing) |level| try crate.overflow_levels.put(crate.a, attr_place, level);
     }
     const transparency = word == known("rustc_macro_transparency");
     const limit = word == known("recursion_limit") and

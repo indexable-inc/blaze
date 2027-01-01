@@ -224,7 +224,8 @@ pub const Crate = struct {
     /// By file: what `line!()` and `column!()` in it gave.
     lines: Map(ids.Buffer, List(Line)) = .empty,
     inactive: defs.Inactive = .empty,
-    body_levels: Map(Place, @import("../package/model.zig").Overflowing) = .empty,
+    /// By attribute and by the body node whose attributes set a level.
+    overflow_levels: Map(Place, @import("../package/model.zig").Overflowing) = .empty,
     params: Map(Key, Def) = .empty,
     owners: defs.Places = .{},
     edges: []Def = &.{},

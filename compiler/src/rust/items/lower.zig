@@ -536,32 +536,31 @@ const Refused = error{ TooLarge, NoMinus, Mismatch };
 
 /// What a type makes of a literal, or of one behind a minus, or why it refuses it.
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!(Refused!ty.Const) {
-    const found = bits(q, d, n, expected) catch |err| return switch (err) {
-        error.TooLarge, error.NoMinus, error.Mismatch => |why| @as(Refused!ty.Const, why),
-        error.Overflow => q.fail(d, "overflowing integer constant"),
-        error.InvalidCharacter => q.fail(d, "invalid integer constant"),
-        error.InvalidLiteral => q.fail(d, "invalid character literal"),
-        error.Untyped => q.fail(d, "unresolved integer constant type"),
-        error.NotScalar => q.gap(d, "non-scalar const literal"),
+    return switch (bits(q, d, n, expected)) {
+        .value => |value| try numbers.integerTerm(q.types, expected, value),
+        .refused => |why| @as(Refused!ty.Const, why),
+        .invalid => |err| switch (err) {
+            error.Overflow => q.fail(d, "overflowing integer constant"),
+            error.InvalidCharacter => q.fail(d, "invalid integer constant"),
+            error.InvalidLiteral => q.fail(d, "invalid character literal"),
+            error.Untyped => q.fail(d, "unresolved integer constant type"),
+            error.NotScalar => q.gap(d, "non-scalar const literal"),
+        },
     };
-    return try numbers.integerTerm(q.types, expected, found);
 }
 
-/// Whether `d` is a literal that its type refuses. False too for a text that `literal` refuses, and so its use.
+/// Only a typed refusal needs evaluation. The use reports an invalid literal directly.
 pub fn refused(q: anytype, d: Def) Error!bool {
-    return if (bits(q, d, q.column(d, .place).node, try q.typeOf(d))) |_| false else |err| switch (err) {
-        error.TooLarge, error.NoMinus, error.Mismatch => true,
-        else => false,
-    };
+    return bits(q, d, q.column(d, .place).node, try q.typeOf(d)) == .refused;
 }
 
-/// What `literal` puts in the type.
-fn bits(
-    q: anytype,
-    d: Def,
-    n: Index,
-    expected: ty.Ty,
-) (Refused || error{ Overflow, InvalidCharacter, InvalidLiteral, Untyped, NotScalar })!u128 {
+const Bits = union(enum) {
+    value: u128,
+    refused: Refused,
+    invalid: error{ Overflow, InvalidCharacter, InvalidLiteral, Untyped, NotScalar },
+};
+
+fn bits(q: anytype, d: Def, n: Index, expected: ty.Ty) Bits {
     const kind = q.types.get(expected);
     const scalar = kind == .prim or kind == .arbitrary_int;
     const src = q.source(d);
@@ -569,26 +568,31 @@ fn bits(
     const tok = @backingInt(src.tree.token(if (negative) src.tree.as(.expr_unary, n).value else n));
     const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
-    if (try magnitude(tag, text, kind)) |value| {
-        if (!scalar) return error.Untyped;
-        const int = numbers.integer(q.types, expected) orelse return error.Mismatch;
-        if (negative and !int.signed) return error.NoMinus;
-        if (!int.fits(value, negative)) return error.TooLarge;
-        return if (negative) 0 -% value else value;
+    const parsed = magnitude(tag, text, kind) catch |err| return switch (err) {
+        error.Mismatch => .{ .refused = error.Mismatch },
+        else => |why| .{ .invalid = why },
+    };
+    if (parsed) |value| {
+        if (!scalar) return .{ .invalid = error.Untyped };
+        const int = numbers.integer(q.types, expected) orelse return .{ .refused = error.Mismatch };
+        if (negative and !int.signed) return .{ .refused = error.NoMinus };
+        if (!int.fits(value, negative)) return .{ .refused = error.TooLarge };
+        return .{ .value = if (negative) 0 -% value else value };
     }
-    if (negative and tag != .float_lit) return error.NoMinus;
+    if (negative and tag != .float_lit) return .{ .refused = error.NoMinus };
     const own: ty.Prim = switch (tag) {
         .kw_true, .kw_false => .bool,
         .char_lit => .char,
         .byte_lit => .u8,
-        else => return if (scalar) error.Mismatch else error.NotScalar,
+        else => return if (scalar) .{ .refused = error.Mismatch } else .{ .invalid = error.NotScalar },
     };
-    if (expected != ty.Term.prim(own)) return error.Mismatch;
-    return switch (tag) {
+    if (expected != ty.Term.prim(own)) return .{ .refused = error.Mismatch };
+    const value: u128 = switch (tag) {
         .kw_true => 1,
         .kw_false => 0,
-        else => @import("../syntax/lexer.zig").charValue(text) orelse error.InvalidLiteral,
+        else => @import("../syntax/lexer.zig").charValue(text) orelse return .{ .invalid = error.InvalidLiteral },
     };
+    return .{ .value = value };
 }
 
 /// The number that the text of a literal says, before a minus. Null for a literal that is no integer.

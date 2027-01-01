@@ -336,7 +336,7 @@ fn Builder(comptime Names: type) type {
             const outside = b.wraps;
             if (comptime @TypeOf(b.names.*) == crate.Crate) {
                 if (b.tree().leveling(n).len != 0)
-                    b.wraps = overflow.Level.scoped(outside, b.names.body_levels.get(b.placeOf(n)));
+                    b.wraps = overflow.Level.scoped(outside, b.names.overflow_levels.get(b.placeOf(n)));
             }
             return outside;
         }

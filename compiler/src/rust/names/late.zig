@@ -822,12 +822,12 @@ pub const Walk = struct {
     fn heed(w: *Walk, place: Place, attrs: []const Place) !void {
         var level: ?Overflowing = null;
         for (attrs, 0..) |at, i| {
-            const inner = attributes.overflowing(w.c, at) orelse continue;
+            const inner = w.c.overflow_levels.get(at) orelse continue;
             level = Overflowing.scoped(level, inner);
             if (w.lint == null or Overflowing.scoped(w.lint.?.level, inner) == inner)
                 w.lint = .{ .level = inner, .attr = attrs[i..][0..1] };
         }
-        if (level) |local| try w.c.body_levels.put(w.c.a, place, local);
+        if (level) |local| try w.c.overflow_levels.put(w.c.a, place, local);
     }
 
     pub fn leveled(w: *const Walk) attributes.Attrs {

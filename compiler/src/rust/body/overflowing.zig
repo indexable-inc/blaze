@@ -6,7 +6,6 @@ const ids = @import("../ids.zig");
 const hir = @import("hir.zig");
 const written = @import("written.zig");
 pub const Level = @import("../package/model.zig").Overflowing;
-const attributes = @import("../names/attrs.zig");
 
 /// Whether the literal at `o` in the body of `owner` wraps. `inner` is what the attributes inside the body say.
 pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
@@ -33,7 +32,7 @@ pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
         // The last attribute wins unless an outer `forbid` prevents the change.
         var attrs = std.mem.reverseIterator(q.attrs(at));
         while (attrs.next()) |p| {
-            effective = Level.scoped(attributes.overflowing(c, p), effective);
+            effective = Level.scoped(c.overflow_levels.get(p), effective);
         }
     }
     return Level.scoped(level, effective) == .allowed;
