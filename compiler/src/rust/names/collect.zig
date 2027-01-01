@@ -548,7 +548,7 @@ const Walk = struct {
                         input.first,
                         input.last,
                         x.call.at,
-                        .next,
+                        .attribute,
                     ) catch |err| return rejected(c, x.call.macro, x.call.at, err);
                     var out_ctx = ctx;
                     out_ctx.order = item_order;

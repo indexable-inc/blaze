@@ -14,6 +14,7 @@ const S = []const u8;
 pub fn siteOf(c: *const names.Crate, macro: macros.Registered, site: Tokens.Origin) Tokens.Origin {
     var out = site;
     out.joint = false;
+    out.provenance = .invocation;
     out.edition = c.home(macro.def).options.edition;
     out.blaze_file = macro.blaze_file;
     return out;

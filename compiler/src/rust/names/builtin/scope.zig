@@ -216,7 +216,7 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens
         const name = c.text(if (key == .empty) r.name else key);
         return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    return rules(c, d, c.view(p.buffer), raw_first, raw_last, null, .next);
+    return rules(c, d, c.view(p.buffer), raw_first, raw_last, p, .next);
 }
 
 fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {
@@ -243,8 +243,8 @@ pub fn rules(
     source: tt.View,
     raw_first: u32,
     raw_last: u32,
-    attribute: ?Place,
-    placement: union(enum) { next, paste: ids.Buffer, eager: ids.Span },
+    at: Place,
+    placement: union(enum) { next, attribute, paste: ids.Buffer, eager: ids.Span },
 ) !tokens.Tokens {
     const h = c.home(d);
     const r = c.row(d);
@@ -292,7 +292,7 @@ pub fn rules(
         const key: Crate.Arm = .{ .def = d, .at = i };
         i = v.mate(rhs) + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
-        if (attr != (attribute != null)) continue;
+        if (attr != (placement == .attribute)) continue;
         const matcher = c.matchers.get(key) orelse blk: {
             const compiled = try @import("../match.zig").compile(
                 c.a,
@@ -305,7 +305,7 @@ pub fn rules(
             break :blk compiled;
         };
         if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
-            if (attribute) |at| {
+            if (attr) {
                 const wrapped = c.ast(at.buffer).as(.attr, at.node).is_unsafe == .yes;
                 if (wrapped != unsafe_arm) {
                     try c.fault(
@@ -331,9 +331,11 @@ pub fn rules(
                 },
                 .dollar_crate = context,
                 .target = switch (placement) {
-                    .next => if (h == c) .definition else .{ .expansion = try c.nextBuffer() },
-                    .paste => |target| if (h == c and mode != .transparent) .definition else .{ .expansion = target },
                     .eager => |call| .{ .invocation = call },
+                    else => if (h == c) .definition else .{ .expansion = .{
+                        .buffer = if (placement == .paste) placement.paste else try c.nextBuffer(),
+                        .call = .{ .buffer = at.buffer, .token = @backingInt(c.ast(at.buffer).token(at.node)) },
+                    } },
                 },
                 .layers = .{
                     .macro = d,

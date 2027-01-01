@@ -133,7 +133,7 @@ pub fn lang(c: *const Crate, h: *const Crate, word: Str) ?ids.Def {
     return null;
 }
 
-fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end: u32, target: ids.Buffer) !Tokens {
+fn legacyPanic(c: *Crate, h: *const Crate, p: Place, key: Str, start: u32, end: u32, target: ids.Buffer) !Tokens {
     const name = try c.intern(key);
     const id: Diagnostic = .{ .owner = h.options.id, .name = name };
     const d = c.builtins.legacy.get(id) orelse blk: {
@@ -144,7 +144,7 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end
         }
         return error.MissingEditionPanic;
     };
-    return @import("scope.zig").rules(c, d, v, start, end, null, .{ .paste = target });
+    return @import("scope.zig").rules(c, d, c.view(p.buffer), start, end, p, .{ .paste = target });
 }
 
 pub fn expand(
@@ -207,7 +207,7 @@ pub fn expand(
                     .unreachable_ => "unreachable_2015_macro",
                     else => null,
                 };
-                if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end, target);
+                if (diagnostic) |item| return legacyPanic(c, h, p, item, start, end, target);
             }
             var msg = start;
             var predicate_end = start;
@@ -234,7 +234,7 @@ pub fn expand(
                 if (msg != end and (edition == .rust2015 or edition == .rust2018)) {
                     const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
-                    const made = try legacyPanic(c, provider, v, item, msg, end, target);
+                    const made = try legacyPanic(c, provider, p, item, msg, end, target);
                     try b.paste(made);
                     try b.one(.r_brace, .empty, start);
                     return b.finish(end);
@@ -492,7 +492,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .eager = v.origin(first).span });
+            try @import("scope.zig").rules(c, d, v, begin, stop, p, .{ .eager = v.origin(first).span });
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));

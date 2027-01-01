@@ -598,6 +598,7 @@ pub const Crate = struct {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
                 if (o.followsSpan() and o.span.olderThan(at.buffer)) {
+                    if (o.provenance == .invocation) added = true;
                     at = o.span;
                     continue;
                 }

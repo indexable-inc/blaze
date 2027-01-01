@@ -392,6 +392,29 @@ fn named(c: anytype, d: Def) ?Def {
     return if (id.kindOf(c, parent) != null) parent else null;
 }
 
+test "rust.world a literal pasted into an old assertion keeps its local definition" {
+    const t = std.testing;
+    const fixture = @import("../names/places_fixture.zig");
+    for (fixture.old_assertions) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const c = try fixture.clientOf(a, case.provider, case.caller, .{ .edition = .rust2018 });
+        try t.expectEqual(0, c.faults().len);
+        var o = try Outline.of(a, c, "", fixture.read);
+        const uses = try Uses.of(a, &o);
+        const buffer = fixture.newest(c);
+        const literal = mem.findScalar(tokens.Tag, c.view(buffer).tokens.tags, .int_lit) orelse
+            return error.MissingLiteral;
+        const written = uses.identifier(buffer, @intCast(literal));
+        if (mem.find(u8, case.caller, "1;")) |offset| {
+            const at = written orelse return error.MissingDefinition;
+            try t.expectEqual(o.files[0].buffer, at.buffer);
+            try t.expectEqual(offset, o.start(at.buffer, at.token));
+        } else try t.expectEqual(null, written);
+    }
+}
+
 test "rust.world a word is in the body of the local macro that wrote it" {
     const t = std.testing;
     const fixture = @import("../names/places_fixture.zig");

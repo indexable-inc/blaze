@@ -233,12 +233,7 @@ test "rust.names a refused include leaves the next expansion at its own call" {
 }
 
 test "rust.names what an old assertion takes from a foreign or transparent macro has places of its own" {
-    // Before 2021 the message is given to a macro of `core`, and what that adds goes into the answer of `assert!`.
-    const check = "#[rustc_builtin_macro(assert)] pub macro check() {}";
-    const old = "#[rustc_diagnostic_item = \"core_panic_2015_macro\"] pub macro old($x:expr) { { let _ = 1; $x } }";
-    try expectPastedLocations(check ++ old, "fn f(v: bool) { provider::check!(v, \"message\"); }");
-    try expectPastedLocations("", check ++ "#[rustc_macro_transparency = \"transparent\"]" ++ old ++
-        "fn f(v: bool) { check!(v, \"message\"); }");
+    for (fixture.old_assertions) |case| try expectPastedLocations(case.provider, case.caller);
 }
 
 fn expectPastedLocations(provider: Str, caller: Str) !void {

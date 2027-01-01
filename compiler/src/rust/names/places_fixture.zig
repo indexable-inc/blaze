@@ -51,3 +51,16 @@ pub fn clientOf(a: A, provider: Str, caller: Str, options: struct {
 pub fn newest(c: *const names.Crate) ids.Buffer {
     return @fromBackingInt(@as(u32, @intCast(c.sources().len - 1)));
 }
+
+pub const old_assertions = blk: {
+    const check = "#[rustc_builtin_macro(assert)] pub macro check() {}";
+    const old = "#[rustc_diagnostic_item = \"core_panic_2015_macro\"] pub macro old($x:expr) { { let _ = 1; $x } }";
+    break :blk [_]struct { provider: Str, caller: Str }{
+        .{ .provider = check ++ old, .caller = "fn f(v: bool) { provider::check!(v, \"message\"); }" },
+        .{
+            .provider = "",
+            .caller = check ++ "#[rustc_macro_transparency = \"transparent\"]" ++ old ++
+                "fn f(v: bool) { check!(v, \"message\"); }",
+        },
+    };
+};
