@@ -7,6 +7,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const frequency = ssa.frequency;
 const common = @import("../common.zig");
 const saved = @import("../native_store.zig");
+const squeeze = @import("../../fast/squeeze.zig");
 const tables = @import("../unwind_tables.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const decode = @import("regalloc_decode.zig");
@@ -122,6 +123,8 @@ pub const SplitBranch = struct {
 
 pub const FunctionCode = struct {
     bytes: Bytes = .empty,
+    /// Zero-copy slice borrowed from the open native pack on cache hits; empty on fresh lowers.
+    borrowed_bytes: []const u8 = &.{},
     refs: ArrayListUnmanaged(Relocation) = .empty,
     landings: ArrayListUnmanaged(common.Landing) = .empty,
     split_branches: ArrayListUnmanaged(SplitBranch) = .empty,
@@ -132,8 +135,12 @@ pub const FunctionCode = struct {
     clobber_mask: u32 = 0,
     fp_clobber_mask: u16 = 0,
 
+    pub inline fn codeBytes(r: *const FunctionCode) []const u8 {
+        return if (r.borrowed_bytes.len != 0) r.borrowed_bytes else r.bytes.items;
+    }
+
     pub const Saved = struct {
-        bytes: []u8,
+        bytes: []const u8,
         refs: []Relocation,
         landings: []common.Landing,
         split_branches: []SplitBranch,
@@ -142,6 +149,55 @@ pub const FunctionCode = struct {
         unwinding: ?saved.Frame,
         mask: u32,
         fp_mask: u16,
+
+        const Meta = struct {
+            refs: []Relocation,
+            landings: []common.Landing,
+            split_branches: []SplitBranch,
+            cold_split_offset: u32,
+            frame: u32,
+            unwinding: ?saved.Frame,
+            mask: u32,
+            fp_mask: u16,
+        };
+
+        pub fn encodeRow(w: *squeeze.Writer, x: *const Saved) Allocator.Error!void {
+            const code_len = math.cast(u32, x.bytes.len) orelse return error.OutOfMemory;
+            try w.bytes.ensureUnusedCapacity(w.a, 4 + x.bytes.len);
+            w.bytes.appendSliceAssumeCapacity(&mem.toBytes(mem.nativeToLittle(u32, code_len)));
+            w.bytes.appendSliceAssumeCapacity(x.bytes);
+            const meta: Meta = .{
+                .refs = x.refs,
+                .landings = x.landings,
+                .split_branches = x.split_branches,
+                .cold_split_offset = x.cold_split_offset,
+                .frame = x.frame,
+                .unwinding = x.unwinding,
+                .mask = x.mask,
+                .fp_mask = x.fp_mask,
+            };
+            try w.one(Meta, &meta);
+        }
+
+        pub fn decodeRow(r: *squeeze.Reader, a: Allocator) squeeze.Reader.Error!Saved {
+            if (r.bytes.len < 4) return error.OutOfStep;
+            const code_len = mem.readInt(u32, r.bytes[0..4], .little);
+            if (code_len > r.bytes.len - 4) return error.OutOfStep;
+            const code = r.bytes[4 .. 4 + code_len];
+            r.bytes = r.bytes[4 + code_len ..];
+            const meta = try r.one(a, Meta);
+            return .{
+                .bytes = code,
+                .refs = meta.refs,
+                .landings = meta.landings,
+                .split_branches = meta.split_branches,
+                .cold_split_offset = meta.cold_split_offset,
+                .frame = meta.frame,
+                .unwinding = meta.unwinding,
+                .mask = meta.mask,
+                .fp_mask = meta.fp_mask,
+            };
+        }
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
             if (x.cold_split_offset != 0) {
@@ -164,13 +220,14 @@ pub const FunctionCode = struct {
     };
 
     pub fn save(r: *const FunctionCode, size: u32) Saved {
+        const code = r.codeBytes();
         if (r.cold_split_offset != 0) {
-            assert(r.cold_split_offset < r.bytes.items.len);
+            assert(r.cold_split_offset < code.len);
         } else {
             assert(r.split_branches.items.len == 0);
         }
         return .{
-            .bytes = r.bytes.items,
+            .bytes = code,
             .refs = r.refs.items,
             .landings = r.landings.items,
             .split_branches = r.split_branches.items,
@@ -185,7 +242,8 @@ pub const FunctionCode = struct {
     pub fn restore(r: *FunctionCode, x: Saved) void {
         const is_leaf = r.is_leaf;
         r.* = .{
-            .bytes = .fromOwnedSlice(x.bytes),
+            .bytes = .empty,
+            .borrowed_bytes = x.bytes,
             .refs = .fromOwnedSlice(x.refs),
             .landings = .fromOwnedSlice(x.landings),
             .split_branches = .fromOwnedSlice(x.split_branches),
@@ -238,12 +296,13 @@ pub const FunctionCode = struct {
     ) decode.ClobberMasks {
         assert(masks.len == fp_masks.len);
         const full: decode.ClobberMasks = .{ .gp = full_mask, .fp = full_fp_mask };
+        const code = r.codeBytes();
         // A return through a landing pad passed the unwinder, which keeps no volatile registers.
-        if (r.bytes.items.len == 0 or r.landings.items.len != 0) return full;
+        if (code.len == 0 or r.landings.items.len != 0) return full;
         for (r.refs.items) |ref| {
             if (ref == .external) return full;
         }
-        var out = decode.clobberMasks(r.bytes.items, r.refs.items, full_mask, full_fp_mask);
+        var out = decode.clobberMasks(code, r.refs.items, full_mask, full_fp_mask);
         for (r.refs.items) |ref| switch (ref) {
             .call => |p| {
                 if (p.callee >= masks.len) return full;
@@ -403,24 +462,29 @@ const Batch = struct {
             for (jobs) |i| self.emit(0, i);
             return;
         }
-        // Counting-sort by instruction length descending into `self.sorted[0..jobs.len]` in O(N),
-        // claiming heavy jobs one at a time and small jobs in batches to avoid atomic contention.
-        var ends: [sort_buckets + 1]usize = @splat(0);
-        for (jobs) |i| ends[@min(sort_buckets, self.module.functions.items[i].insts.len)] += 1;
-        const large = ends[sort_buckets];
-        var k: usize = sort_buckets;
-        while (k > 0) {
-            k -= 1;
-            ends[k] += ends[k + 1];
-        }
-        const sorted = self.sorted[0..jobs.len];
-        const small = ends[small_inst_limit];
-        for (jobs) |i| {
-            const end = &ends[@min(sort_buckets, self.module.functions.items[i].insts.len)];
-            end.* -= 1;
-            sorted[end.*] = i;
-        }
-        if (large > 1) mem.sortUnstable(usize, sorted[0..large], self.module, heavier);
+        const sorted: []const usize, const small: usize = if (jobs.len < 64)
+            .{ jobs, jobs.len }
+        else blk: {
+            // Counting-sort by instruction length descending into `self.sorted[0..jobs.len]` in O(N),
+            // claiming heavy jobs one at a time and small jobs in batches to avoid atomic contention.
+            var ends: [sort_buckets + 1]usize = @splat(0);
+            for (jobs) |i| ends[@min(sort_buckets, self.module.functions.items[i].insts.len)] += 1;
+            const large = ends[sort_buckets];
+            var k: usize = sort_buckets;
+            while (k > 0) {
+                k -= 1;
+                ends[k] += ends[k + 1];
+            }
+            const dst = self.sorted[0..jobs.len];
+            const small_pos = ends[small_inst_limit];
+            for (jobs) |i| {
+                const end = &ends[@min(sort_buckets, self.module.functions.items[i].insts.len)];
+                end.* -= 1;
+                dst[end.*] = i;
+            }
+            if (large > 1) mem.sortUnstable(usize, dst[0..large], self.module, heavier);
+            break :blk .{ dst, small_pos };
+        };
 
         const Driver = struct {
             cursor: std.atomic.Value(usize) align(128) = .init(0),
@@ -755,7 +819,6 @@ fn compileImpl(
     const layout_alloc = layout_arena.allocator();
 
     const results = try layout_alloc.alloc(FunctionCode, count);
-    @memset(results, .{});
     // Back worker output and per-miss scratch with `general` even on serial builds so
     // `reset`/`deinit` always reclaim memory when the caller passes an `ArenaAllocator`.
     const workers = try layout_alloc.alloc(FastArena, lanes);
@@ -771,35 +834,32 @@ fn compileImpl(
     const full_fp_abi = fullFpCallerSaved(mode);
     const masks = if (ipra and !mode.isSfi() and count != 0) try layout_alloc.alloc(u32, count) else null;
     const fp_masks = if (masks != null) try layout_alloc.alloc(u16, count) else null;
-    if (masks) |table| {
-        var any_profile = false;
+    var any_profile = false;
+    if (masks != null) {
         for (m.functions.items) |*f| {
             if (f.profile_count != 0) {
                 any_profile = true;
                 break;
             }
         }
-        for (table, m.functions.items) |*mask, *f| {
-            mask.* = full_abi | frequency.encodeMaskMeta(
-                any_profile,
-                f.profile_count,
-                f.attrs.cold or f.attrs.noreturn_,
-            );
-        }
-        @memset(fp_masks.?, full_fp_abi);
     }
 
-    // Single fused pre-scan for `is_leaf` and `moduleHasSfi` across all functions.
+    // Single fused parallel pre-scan initializing `results`, `masks`, `fp_masks`, `is_leaf`, and `has_sfi`.
     var has_sfi = false;
     const check_sfi = !mode.isSfi();
     const check_leaf = masks != null;
-    if (count != 0 and (check_sfi or check_leaf)) {
+    if (count != 0) {
         if (team) |pool| {
             const n_chunks = count / Batch.scan_chunk_fns + @intFromBool(count % Batch.scan_chunk_fns != 0);
             var lane_sfi: [64]bool = @splat(false);
             const PreScan = struct {
                 funcs: []const ssa.Function,
                 results: []FunctionCode,
+                masks: ?[]u32,
+                fp_masks: ?[]u16,
+                full_abi: u32,
+                full_fp_abi: u16,
+                any_profile: bool,
                 check_sfi: bool,
                 check_leaf: bool,
                 lane_sfi: *[64]bool,
@@ -809,22 +869,32 @@ fn compileImpl(
                     const hi = @min(lo + Batch.scan_chunk_fns, ctx.funcs.len);
                     var found_sfi = ctx.lane_sfi[wc.worker_id];
                     for (lo..hi) |i| {
-                        const ops = ctx.funcs[i].insts.items(.op);
+                        const f = &ctx.funcs[i];
                         var is_leaf = true;
-                        for (ops) |op| {
-                            switch (op) {
-                                .call, .call_indirect => {
-                                    is_leaf = false;
-                                    if (!ctx.check_sfi or found_sfi) break;
-                                },
-                                .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => {
-                                    found_sfi = true;
-                                    if (!ctx.check_leaf or !is_leaf) break;
-                                },
-                                else => {},
+                        if (ctx.check_sfi or ctx.check_leaf) {
+                            for (f.insts.items(.op)) |op| {
+                                switch (op) {
+                                    .call, .call_indirect => {
+                                        is_leaf = false;
+                                        if (!ctx.check_sfi or found_sfi) break;
+                                    },
+                                    .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => {
+                                        found_sfi = true;
+                                        if (!ctx.check_leaf or !is_leaf) break;
+                                    },
+                                    else => {},
+                                }
                             }
                         }
-                        if (ctx.check_leaf) ctx.results[i].is_leaf = is_leaf;
+                        ctx.results[i] = .{ .is_leaf = if (ctx.check_leaf) is_leaf else true };
+                        if (ctx.masks) |table| {
+                            table[i] = ctx.full_abi | frequency.encodeMaskMeta(
+                                ctx.any_profile,
+                                f.profile_count,
+                                f.attrs.cold or f.attrs.noreturn_,
+                            );
+                            ctx.fp_masks.?[i] = ctx.full_fp_abi;
+                        }
                     }
                     if (found_sfi) ctx.lane_sfi[wc.worker_id] = true;
                 }
@@ -832,6 +902,11 @@ fn compileImpl(
             const pctx: PreScan = .{
                 .funcs = m.functions.items,
                 .results = results,
+                .masks = masks,
+                .fp_masks = fp_masks,
+                .full_abi = full_abi,
+                .full_fp_abi = full_fp_abi,
+                .any_profile = any_profile,
                 .check_sfi = check_sfi,
                 .check_leaf = check_leaf,
                 .lane_sfi = &lane_sfi,
@@ -844,22 +919,32 @@ fn compileImpl(
                 }
             }
         } else {
-            for (m.functions.items, results) |*f, *r| {
+            for (m.functions.items, results, 0..) |*f, *r, i| {
                 var is_leaf = true;
-                for (f.insts.items(.op)) |op| {
-                    switch (op) {
-                        .call, .call_indirect => {
-                            is_leaf = false;
-                            if (!check_sfi or has_sfi) break;
-                        },
-                        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => {
-                            has_sfi = true;
-                            if (!check_leaf or !is_leaf) break;
-                        },
-                        else => {},
+                if (check_sfi or check_leaf) {
+                    for (f.insts.items(.op)) |op| {
+                        switch (op) {
+                            .call, .call_indirect => {
+                                is_leaf = false;
+                                if (!check_sfi or has_sfi) break;
+                            },
+                            .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => {
+                                has_sfi = true;
+                                if (!check_leaf or !is_leaf) break;
+                            },
+                            else => {},
+                        }
                     }
                 }
-                if (check_leaf) r.is_leaf = is_leaf;
+                r.* = .{ .is_leaf = if (check_leaf) is_leaf else true };
+                if (masks) |table| {
+                    table[i] = full_abi | frequency.encodeMaskMeta(
+                        any_profile,
+                        f.profile_count,
+                        f.attrs.cold or f.attrs.noreturn_,
+                    );
+                    fp_masks.?[i] = full_fp_abi;
+                }
             }
         }
     }
@@ -900,7 +985,7 @@ fn compileImpl(
     // Worker completion order cannot change layout or error precedence.
     for (results) |*result| {
         out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
-        const full_len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
+        const full_len = math.cast(u32, result.codeBytes().len) orelse return error.BranchOutOfRange;
         if (split_cold and result.cold_split_offset != 0) {
             assert(result.cold_split_offset < full_len);
             out.fn_byte_lens.appendAssumeCapacity(result.cold_split_offset);
@@ -948,7 +1033,7 @@ fn compileImpl(
         for (layout_order) |id| {
             const result = &results[id];
             if (result.cold_split_offset == 0) continue;
-            const full_len: u32 = @intCast(result.bytes.items.len);
+            const full_len: u32 = @intCast(result.codeBytes().len);
             assert(result.cold_split_offset < full_len);
             const cold_len = full_len - result.cold_split_offset;
             if (cold_split_count == 0) {
@@ -1037,19 +1122,20 @@ fn compileImpl(
                 const externs = &ctx.externs[lane];
                 for (lo..hi) |id| {
                     const result = &ctx.results[id];
+                    const code = result.codeBytes();
                     const base = ctx.offsets[id];
                     const hot_len = ctx.hot_lens[id];
                     const end = ctx.slot_ends[id];
                     assert(base + hot_len <= end);
-                    @memcpy(ctx.bytes[base..][0..hot_len], result.bytes.items[0..hot_len]);
+                    @memcpy(ctx.bytes[base..][0..hot_len], code[0..hot_len]);
                     @memset(ctx.bytes[base + hot_len .. end], 0x90);
                     const split = result.cold_split_offset;
                     var cold_base: u32 = 0;
                     var cold_len: u32 = 0;
                     if (split != 0) {
                         cold_base = ctx.cold_offsets[id];
-                        cold_len = @as(u32, @intCast(result.bytes.items.len)) - split;
-                        @memcpy(ctx.bytes[cold_base..][0..cold_len], result.bytes.items[split..]);
+                        cold_len = @as(u32, @intCast(code.len)) - split;
+                        @memcpy(ctx.bytes[cold_base..][0..cold_len], code[split..]);
                         for (result.split_branches.items) |br| {
                             assert((br.disp_off < split) != (br.target_off < split));
                             const final_disp = if (br.disp_off < split)
@@ -1234,12 +1320,21 @@ fn compileImpl(
                 }
                 hot_landings = all_landings[0..hot_n];
             }
-            try list.append(a, .{
-                .start = start,
-                .end = start + len,
-                .frame = if (results[fn_id].unwinding) |*frame| frame else null,
-                .landings = hot_landings,
-            });
+            if (has_asm_cfi) {
+                try list.append(a, .{
+                    .start = start,
+                    .end = start + len,
+                    .frame = if (results[fn_id].unwinding) |*frame| frame else null,
+                    .landings = hot_landings,
+                });
+            } else {
+                list.appendAssumeCapacity(.{
+                    .start = start,
+                    .end = start + len,
+                    .frame = if (results[fn_id].unwinding) |*frame| frame else null,
+                    .landings = hot_landings,
+                });
+            }
         }
         if (cold_split_count != 0) {
             for (layout_order) |fn_id| {
@@ -1250,7 +1345,7 @@ fn compileImpl(
                     continue;
                 };
                 const cold_start = cold_offsets[fn_id];
-                const cold_len = @as(u32, @intCast(results[fn_id].bytes.items.len)) - split;
+                const cold_len = @as(u32, @intCast(results[fn_id].codeBytes().len)) - split;
                 const all_landings = results[fn_id].landings.items;
                 var first_cold: usize = 0;
                 while (first_cold < all_landings.len and
@@ -1266,17 +1361,28 @@ fn compileImpl(
                     }
                     cold_landings = shifted;
                 }
-                try list.append(a, .{
-                    .start = cold_start,
-                    .end = cold_start + cold_len,
-                    .frame = frame,
-                    .landings = cold_landings,
-                });
+                if (has_asm_cfi) {
+                    try list.append(a, .{
+                        .start = cold_start,
+                        .end = cold_start + cold_len,
+                        .frame = frame,
+                        .landings = cold_landings,
+                    });
+                } else {
+                    list.appendAssumeCapacity(.{
+                        .start = cold_start,
+                        .end = cold_start + cold_len,
+                        .frame = frame,
+                        .landings = cold_landings,
+                    });
+                }
             }
         }
-        for (1..list.items.len) |k| {
-            assert(list.items[k].start >= list.items[k - 1].end);
-            assert(list.items[k].end > list.items[k].start);
+        if (std.debug.runtime_safety) {
+            for (1..list.items.len) |k| {
+                assert(list.items[k].start >= list.items[k - 1].end);
+                assert(list.items[k].end > list.items[k].start);
+            }
         }
         if (list.items.len != 0) {
             out.unwind = tables.write(a, &out.bytes, 0, .x86_64, personality_off, list.items) catch |err|
@@ -2102,4 +2208,48 @@ test "x86 cold miss lowering resets per-worker scratch instead of retaining it i
         try t.expectEqual(fn_count, compiled.fn_byte_lens.items.len);
         try t.expect(peak.peak < 2 << 20);
     }
+}
+
+test "x86 FunctionCode.Saved zero-copy decodeRow borrows code bytes and rejects truncated input" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const raw_code = [_]u8{ 0x55, 0x48, 0x89, 0xe5, 0xb8, 0x2a, 0x00, 0x00, 0x00, 0x5d, 0xc3 };
+    const refs = [_]Relocation{.{ .data = .{ .word_idx = 2, .rodata_offset = 16, .rd = 0 } }};
+    const orig: FunctionCode.Saved = .{
+        .bytes = &raw_code,
+        .refs = @constCast(&refs),
+        .landings = &.{},
+        .split_branches = &.{},
+        .cold_split_offset = 0,
+        .frame = 16,
+        .unwinding = null,
+        .mask = 0x5,
+        .fp_mask = 0x3,
+    };
+
+    var w: squeeze.Writer = .{ .by = {}, .a = a };
+    try FunctionCode.Saved.encodeRow(&w, &orig);
+
+    var r: squeeze.Reader = .{ .by = {}, .bytes = w.bytes.items };
+    const decoded = try FunctionCode.Saved.decodeRow(&r, a);
+    try t.expectEqualSlices(u8, &raw_code, decoded.bytes);
+    // Zero-copy guarantee: decoded code bytes slice directly into the pack row buffer.
+    try t.expectEqual(@intFromPtr(w.bytes.items.ptr) + 4, @intFromPtr(decoded.bytes.ptr));
+    try t.expectEqual(orig.frame, decoded.frame);
+    try t.expectEqual(orig.mask, decoded.mask);
+    try t.expectEqual(orig.fp_mask, decoded.fp_mask);
+
+    var restored: FunctionCode = .{};
+    restored.restore(decoded);
+    try t.expectEqual(@as(usize, 0), restored.bytes.items.len);
+    try t.expectEqualSlices(u8, &raw_code, restored.codeBytes());
+
+    // Truncated length header or code body must fail with OutOfStep.
+    var bad_hdr: squeeze.Reader = .{ .by = {}, .bytes = w.bytes.items[0..2] };
+    try t.expectError(error.OutOfStep, FunctionCode.Saved.decodeRow(&bad_hdr, a));
+    var bad_body: squeeze.Reader = .{ .by = {}, .bytes = w.bytes.items[0..8] };
+    try t.expectError(error.OutOfStep, FunctionCode.Saved.decodeRow(&bad_body, a));
 }

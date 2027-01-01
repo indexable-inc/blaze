@@ -29,10 +29,11 @@ const query = @import("types/query.zig");
 const assert = std.debug.assert;
 const meta = std.meta;
 pub const Scope = @import("types/portable.zig").CrateScope;
+const hash = std.hash;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 5;
+const version = 6;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -91,6 +92,13 @@ pub const LoadedSeed = struct {
     red: DynamicBitSetUnmanaged,
     buckets: IdMap(u128, u128),
     all_held: bool = false,
+
+    pub fn cloneDonor(l: *const LoadedSeed, a: A) A.Error!Donor {
+        return .{
+            .graph = try l.old.cloneDonorGraph(a),
+            .places = try a.dupe(u32, l.places),
+        };
+    }
 };
 
 /// Immutable lookup tables derived once from `Facts` and `db.index`, shared across targets on one shelf.
@@ -145,7 +153,50 @@ const Graph = struct {
         return out;
     }
 
-    fn bytes(g: *const Graph, a: A, key: Key) A.Error![]align(16) u8 {
+    const checksum_chunk: usize = 1 << 20;
+    const checksum_stack_chunks: usize = 2048; // 2 GiB stack budget before streaming fallback.
+
+    fn checksumChunk(payload: []const u8, i: usize) u64 {
+        const start = i * checksum_chunk;
+        const end = @min(start + checksum_chunk, payload.len);
+        return mem.nativeToLittle(u64, hash.Wyhash.hash(0, payload[start..end]));
+    }
+
+    fn checksumStream(payload: []const u8) u64 {
+        const chunks = (payload.len + checksum_chunk - 1) / checksum_chunk;
+        var h = hash.Wyhash.init(0);
+        for (0..chunks) |i| {
+            const s = checksumChunk(payload, i);
+            h.update(mem.asBytes(&s));
+        }
+        return h.final();
+    }
+
+    /// Deterministic fixed-chunk Wyhash over `payload`. Produces the exact same checksum for any `team` size.
+    fn checksum(payload: []const u8, team: Team) u64 {
+        if (payload.len <= checksum_chunk) return hash.Wyhash.hash(0, payload);
+        const chunks = (payload.len + checksum_chunk - 1) / checksum_chunk;
+        var stack_sums: [checksum_stack_chunks]u64 = undefined;
+        if (chunks > stack_sums.len) return checksumStream(payload);
+        const sums = stack_sums[0..chunks];
+        if (team.size() <= 1) {
+            for (sums, 0..) |*s, i| s.* = checksumChunk(payload, i);
+        } else {
+            const Ctx = struct {
+                payload: []const u8,
+                sums: []u64,
+
+                fn one(ctx: *@This(), _: usize, i: usize) void {
+                    ctx.sums[i] = checksumChunk(ctx.payload, i);
+                }
+            };
+            var ctx: Ctx = .{ .payload = payload, .sums = sums };
+            team.each(chunks, &ctx, Ctx.one);
+        }
+        return hash.Wyhash.hash(0, mem.sliceAsBytes(sums));
+    }
+
+    fn bytes(g: *const Graph, a: A, key: Key, team: Team) A.Error![]align(16) u8 {
         var head: Head = .{ .key = key, .counts = undefined };
         var size: usize = @sizeOf(Head);
         inline for (columns, &head.counts) |name, *n| {
@@ -160,16 +211,16 @@ const Graph = struct {
             at += from.len;
         }
         @memcpy(out[0..@sizeOf(Head)], mem.asBytes(&head));
-        const sum = std.hash.Wyhash.hash(0, out[16..]);
+        const sum = checksum(out[16..], team);
         @memcpy(out[0..8], mem.asBytes(&sum));
         return out;
     }
 
     /// Null for another key, and for a file that was not written to its end.
-    fn read(from: []align(16) const u8, key: Key) ?Graph {
+    fn read(from: []align(16) const u8, key: Key, team: Team) ?Graph {
         if (from.len < @sizeOf(Head)) return null;
         const head: *const Head = @ptrCast(from.ptr);
-        if (!mem.eql(u8, &head.key, &key) or head.sum != std.hash.Wyhash.hash(0, from[16..])) return null;
+        if (!mem.eql(u8, &head.key, &key)) return null;
         var g: Graph = .{};
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
@@ -179,7 +230,9 @@ const Graph = struct {
             @field(g, name) = @as([*]const T, @ptrCast(@alignCast(from[at..].ptr)))[0..n];
             at += len;
         }
-        return if (at == from.len) g else null;
+        if (at != from.len) return null;
+        if (head.sum != checksum(from[16..], team)) return null;
+        return g;
     }
 };
 
@@ -238,7 +291,7 @@ pub const Base = struct {
     pub fn of(a: A, backing: A, past: *const Past) A.Error!?Base {
         const facts = past.facts orelse return null;
         const from = past.left orelse past.bytes;
-        const g = Graph.read(from, past.world) orelse return null;
+        const g = Graph.read(from, past.world, .{}) orelse return null;
         if (g.units.len == 0) return null;
         const places = try Reuse.placesOf(a, backing, &facts, &g);
         const fact_at = try a.alloc(u32, facts.names.len * 4);
@@ -348,15 +401,15 @@ pub const Reuse = struct {
         };
         r.key = r.world(past.key);
         r.read_key = r.key;
-        if (Graph.read(past.bytes, r.key)) |g| {
+        if (Graph.read(past.bytes, r.key, team)) |g| {
             r.old = g;
             if (past.shared) |seed| {
                 const seed_key = r.worldUpTo(seed.key, seed.limit);
-                if (Graph.read(seed.bytes, seed_key)) |sg| r.seed_units = sg.units.len;
+                if (Graph.read(seed.bytes, seed_key, team)) |sg| r.seed_units = sg.units.len;
             }
         } else if (past.shared) |seed| {
             const seed_key = r.worldUpTo(seed.key, seed.limit);
-            if (Graph.read(seed.bytes, seed_key)) |g| {
+            if (Graph.read(seed.bytes, seed_key, team)) |g| {
                 r.old = g;
                 r.read_key = seed_key;
                 r.from_seed = true;
@@ -485,6 +538,9 @@ pub const Reuse = struct {
 
     fn hashCrate(h: *std.crypto.hash.Blake3, facts: *const Facts, c: *const @import("names/crate.zig").Crate) void {
         c.options.hash(h);
+        // `TypeId` crate digests hash each dependency's crate identity.
+        h.update(mem.asBytes(&c.options.deps.len));
+        for (c.options.deps) |dep| h.update(mem.asBytes(&@as(u32, @backingInt(dep.crate.options.id))));
         h.update(&.{@intFromBool(c.quotes)});
         // Knowing a dependency does not load its impls. A path can load it without changing any impl.
         add(h, c.loaded.items);
@@ -551,9 +607,10 @@ pub const Reuse = struct {
         key: Key,
         bytes: []align(16) const u8,
         scope: Scope,
+        team: Team,
     ) ?VerifiedGraph {
         const expected = worldKeyScoped(db, facts, key, scope);
-        const g = Graph.read(bytes, expected) orelse return null;
+        const g = Graph.read(bytes, expected, team) orelse return null;
         return .{ .key = expected, .graph = g };
     }
 
@@ -564,8 +621,9 @@ pub const Reuse = struct {
         key: Key,
         bytes: []align(16) const u8,
         limit: usize,
+        team: Team,
     ) ?VerifiedGraph {
-        return readMatchingScoped(db, facts, key, bytes, .{ .limit = limit });
+        return readMatchingScoped(db, facts, key, bytes, .{ .limit = limit }, team);
     }
 
     /// Returns the unit count from a graph header if `bytes` starts with a header matching `key`
@@ -661,7 +719,7 @@ pub const Reuse = struct {
         workers: []const *Database.Worker,
         team: Team,
     ) !?LoadedSeed {
-        const verified = readMatching(db, &known, seed.key, seed.bytes, seed.limit) orelse return null;
+        const verified = readMatching(db, &known, seed.key, seed.bytes, seed.limit, team) orelse return null;
         const name_positions = try lookup.namePositions(&known);
         const r = try besideVerified(
             a,
@@ -1384,7 +1442,7 @@ pub const Reuse = struct {
         const seed_world_key = r.worldUpTo(seed.key, limit);
         if (r.seed_units) |existing| {
             if (k.units.items.len < existing) {
-                const surviving = try r.survivingUnits(k.a, seed.bytes, seed_world_key, limit);
+                const surviving = try r.survivingUnits(k.a, seed.bytes, seed_world_key, limit, team);
                 if (k.units.items.len < surviving) return null;
             }
         }
@@ -1397,8 +1455,9 @@ pub const Reuse = struct {
         bytes: []align(16) const u8,
         key: Key,
         limit: usize,
+        team: Team,
     ) A.Error!usize {
-        const sg = Graph.read(bytes, key) orelse return 0;
+        const sg = Graph.read(bytes, key, team) orelse return 0;
         const places = if (r.from_seed) r.places else try placesOf(a, r.backing, &r.facts, &sg);
         var count: usize = 0;
         for (sg.units) |u| {
@@ -1465,6 +1524,86 @@ pub const Reuse = struct {
             r.worldUpTo(shared_key, limit),
             .{ .limit = limit },
         );
+    }
+
+    /// Evaluates which `keep` candidates have dependency subgraphs staying strictly inside `scope`, using the exact
+    /// same `Keep` reachability and forbidden-bucket checks as `saveBesideShared` without serializing a graph.
+    pub fn filterSharedScope(
+        r: *const Reuse,
+        list: []const Beside,
+        keep: []bool,
+        lanes: []const *const Reads,
+        donors: []const Donor,
+        limit: usize,
+    ) !bool {
+        assert(limit > r.facts.crates);
+        assert(limit < r.db.crates.unkept.len);
+        for (lanes) |l| {
+            if (l.broken) {
+                @memset(keep, false);
+                return false;
+            }
+        }
+        var arena: heap.ArenaAllocator = .init(r.backing);
+        defer arena.deinit();
+        var k: Keep = try .init(arena.allocator(), r, lanes, donors, .{ .limit = limit }, false);
+        for (list, keep) |x, yes| {
+            if (!yes) continue;
+            const from = switch (x.from) {
+                .made => |m| try k.now(m.lane, m.ref),
+                .held => |i| k.before(0, r.old.units[i].from) catch |err| switch (err) {
+                    error.StaleRead => {
+                        @memset(keep, false);
+                        return false;
+                    },
+                    else => return err,
+                },
+                .donor => |d| blk: {
+                    assert(d.id < donors.len);
+                    assert(d.unit < donors[d.id].graph.units.len);
+                    break :blk k.before(1 + d.id, donors[d.id].graph.units[d.unit].from) catch |err| switch (err) {
+                        error.StaleRead => {
+                            @memset(keep, false);
+                            return false;
+                        },
+                        else => return err,
+                    };
+                },
+            };
+            try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
+            try k.names.append(k.a, x.name);
+        }
+        k.drain() catch |err| switch (err) {
+            error.StaleRead => {
+                @memset(keep, false);
+                return false;
+            },
+            else => return err,
+        };
+        if (k.saw_faulty) {
+            const g: Graph = .{
+                .names = k.names.items,
+                .facts = k.facts.items,
+                .buckets = k.buckets.items,
+                .steps = k.steps.items,
+                .units = k.units.items,
+                .nodes = k.nodes.items,
+                .edges = k.edges.items,
+            };
+            const fast_bad = if (!k.old_saw_faulty)
+                try badNewVertices(k.a, &g, k.new_nodes.items, k.fresh.items)
+            else
+                null;
+            const bad = fast_bad orelse try badVertices(k.a, &g);
+            var i: usize = 0;
+            for (keep) |*yes| {
+                if (yes.*) {
+                    yes.* = !isFaulty(&g, &bad, k.units.items[i].from);
+                    i += 1;
+                }
+            }
+        }
+        return true;
     }
 
     fn saveBesideWith(
@@ -1586,7 +1725,7 @@ pub const Reuse = struct {
             .edges = k.edges.items,
             .text = k.text.items,
         };
-        return try out.bytes(a, out_key);
+        return try out.bytes(a, out_key, team);
     }
 
     /// Whether the old graph says all that a new one would.
@@ -1840,6 +1979,7 @@ const Keep = struct {
                     }
                 }
             }
+            try r.facts.addForbiddenProviderBuckets(a, sc, &k.forbidden_buckets);
         }
         // Most edits leave a graph of about the old or donor size.
         try k.names.ensureTotalCapacity(a, cap_names + cap_names / 8);
@@ -2058,14 +2198,17 @@ const Keep = struct {
             .fact => k.fact((ref.index - 1) / facts_mod.parts, (ref.index - 1) % facts_mod.parts),
             .bucket => blk: {
                 const key = k.lanes[lane].buckets.keys()[ref.index];
+                const called = k.r.facts.bucketName(key);
                 if (k.scope != null) {
                     if (!k.inScope(.fromRaw(key[0]))) break :blk k.markFaulty();
                     const Tag = meta.Tag(query.SelfKey);
                     if (key[1] == @backingInt(Tag.def) or key[1] == @backingInt(Tag.dynamic)) {
                         if (!k.inScope(.fromRaw(key[2]))) break :blk k.markFaulty();
+                    } else if (key[1] == @import("items/index.zig").Key.provider_tag) {
+                        if (k.forbidden_buckets.contains(called)) break :blk k.markFaulty();
                     }
                 }
-                break :blk k.bucket(&k.lane_bucket[lane][ref.index], k.r.facts.bucketName(key));
+                break :blk k.bucket(&k.lane_bucket[lane][ref.index], called);
             },
         };
     }
@@ -2237,4 +2380,58 @@ test "rust.reuse badNewVertices matches badVertices when fresh steps are clean a
     const full_tainted = try Reuse.badVertices(a, &g_tainted);
     try t.expect(!full_tainted.isSet(0) and full_tainted.isSet(1));
     try t.expect(full_tainted.isSet(2) and full_tainted.isSet(3) and !full_tainted.isSet(4));
+}
+
+test "rust.reuse Graph checksum is identical across serial, parallel, and streaming paths and catches corruption" {
+    const t = std.testing;
+    const work = @import("../fast/work_pool.zig");
+    const lease = try work.acquirePool(t.io, 4);
+    defer lease.release();
+    const par: Team = .{ .pool = lease.pool };
+
+    // Empty, small (<= 1 MiB), exact 1 MiB, 1 MiB + 1, and multi-chunk (> 3 MiB) payloads match serial vs parallel.
+    try t.expectEqual(Graph.checksum(&.{}, .{}), Graph.checksum(&.{}, par));
+    const small = try t.allocator.alloc(u8, 4096);
+    defer t.allocator.free(small);
+    for (small, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    try t.expectEqual(Graph.checksum(small, .{}), Graph.checksum(small, par));
+
+    const big_len = Graph.checksum_chunk * 3 + 12345;
+    const big = try t.allocator.alloc(u8, big_len);
+    defer t.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate((i *% 131) ^ (i >> 9));
+    for ([_]usize{ Graph.checksum_chunk, Graph.checksum_chunk + 1, big_len }) |len| {
+        const slice = big[0..len];
+        const serial_sum = Graph.checksum(slice, .{});
+        try t.expectEqual(serial_sum, Graph.checksum(slice, par));
+        if (len > Graph.checksum_chunk) try t.expectEqual(serial_sum, Graph.checksumStream(slice));
+    }
+
+    // Roundtrip a multi-chunk Graph through Graph.bytes and Graph.read with serial and parallel teams.
+    const text = try t.allocator.alloc(u8, Graph.checksum_chunk * 2 + 777);
+    defer t.allocator.free(text);
+    for (text, 0..) |*b, i| b.* = @truncate(i *% 17 +% 3);
+    const key: Key = @splat(0x5a);
+    const g: Graph = .{ .text = text };
+    const encoded_par = try g.bytes(t.allocator, key, par);
+    defer t.allocator.free(encoded_par);
+    const encoded_ser = try g.bytes(t.allocator, key, .{});
+    defer t.allocator.free(encoded_ser);
+    try t.expectEqualSlices(u8, encoded_ser, encoded_par);
+
+    const decoded_par = Graph.read(encoded_par, key, par) orelse return error.TestUnexpectedResult;
+    try t.expectEqualSlices(u8, text, decoded_par.text);
+    const decoded_ser = Graph.read(encoded_par, key, .{}) orelse return error.TestUnexpectedResult;
+    try t.expectEqualSlices(u8, text, decoded_ser.text);
+
+    // Bit flips in the first, middle, and final chunks must be rejected.
+    for ([_]usize{ @sizeOf(Head), @sizeOf(Head) + Graph.checksum_chunk + 17, encoded_par.len - 1 }) |pos| {
+        encoded_par[pos] ^= 0x01;
+        try t.expect(Graph.read(encoded_par, key, par) == null);
+        try t.expect(Graph.read(encoded_par, key, .{}) == null);
+        encoded_par[pos] ^= 0x01;
+    }
+
+    // Truncated buffer is rejected before full checksum.
+    try t.expect(Graph.read(encoded_par[0 .. encoded_par.len - 1], key, par) == null);
 }

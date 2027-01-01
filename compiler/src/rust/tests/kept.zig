@@ -629,12 +629,12 @@ test "rust.kept save skips rewriting instances-1 on small edits when prior save 
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Include a function calling `type_name` (which marks its reads `.faulty`, creating `lost == 1`),
+    // Include a function calling `blaze_function_digest` (which marks its reads `.faulty`, creating `lost == 1`),
     // plus enough normal functions so `made <= lost + rows / 8` holds after a 1-line edit.
     const src_v1 = prelude ++
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
-        \\#[rustc_intrinsic] fn type_name<T: ?Sized>() -> &'static str;
-        \\fn faulty_fn() -> i32 { let _ = type_name::<i32>(); 1 }
+        \\#[rustc_intrinsic] fn blaze_function_digest<T: ?Sized>() -> &'static str;
+        \\fn faulty_fn() -> i32 { let _ = blaze_function_digest::<fn()>(); 1 }
         \\fn f0(x: i32) -> i32 { x + 1 }
         \\fn f1(x: i32) -> i32 { x + 2 }
         \\fn f2(x: i32) -> i32 { x + 3 }
@@ -1237,7 +1237,7 @@ test "rust.kept saveShared unions disjoint library subsets instead of clobbering
                 }
             }
             const existing: ?usize = if (kept.reuse.from_seed) kept.rows.count() else null;
-            const saved = try kept.saveSharedWith(m, shared_key, 1, existing, 0, 0);
+            const saved = try kept.saveSharedWith(m, shared_key, 1, existing, 0, 0, false);
             const updated = if (saved) |x| try Built.aligned(out_a, x.parts) else null;
             return .{
                 .lib_held = lib_held,
@@ -1278,8 +1278,8 @@ test "rust.kept saved graph clears unreachable faulty vertices so zero-edit relo
 
     const src_v1 = prelude ++
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
-        \\#[rustc_intrinsic] fn type_name<T: ?Sized>() -> &'static str;
-        \\fn faulty_fn() -> i32 { let _ = type_name::<i32>(); 1 }
+        \\#[rustc_intrinsic] fn blaze_function_digest<T: ?Sized>() -> &'static str;
+        \\fn faulty_fn() -> i32 { let _ = blaze_function_digest::<fn()>(); 1 }
         \\fn f0(x: i32) -> i32 { x + 1 }
         \\fn f1(x: i32) -> i32 { x + 2 }
         \\fn start(x: i32) -> i32 { faulty_fn() + f0(x) + f1(x) }
@@ -1689,13 +1689,13 @@ test "rust.kept parallel chunk save matches single-worker save bit-for-bit and d
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Generate 80 distinct functions (> 64 parallel chunk threshold) plus one faulty intrinsic caller (`type_name`).
+    // Generate 80 distinct functions (> 64 parallel chunk threshold) plus one faulty intrinsic caller.
     var src: ArrayList(u8) = .empty;
     try src.appendSlice(a, prelude);
     try src.appendSlice(a,
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
-        \\#[rustc_intrinsic] fn type_name<T: ?Sized>() -> &'static str;
-        \\fn faulty_one() -> i32 { let _ = type_name::<i32>(); 1 }
+        \\#[rustc_intrinsic] fn blaze_function_digest<T: ?Sized>() -> &'static str;
+        \\fn faulty_one() -> i32 { let _ = blaze_function_digest::<fn()>(); 1 }
         \\
     );
     for (0..80) |i| {
@@ -1953,4 +1953,116 @@ test "rust.kept openWithLoadedSeed shelf decode promotes held records zero-copy 
     try t.expectEqual(@as(usize, 2), donor_lib);
     const saved2 = (try k2.save(target2_a)).?;
     try t.expect(saved2.len != 0);
+}
+
+test "rust.kept type_name, type_id, reflection, providers, and addressed methods persist with zero lost and invalidate" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const base = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[rustc_intrinsic] fn type_name<T: ?Sized>() -> &'static str;
+        \\#[rustc_intrinsic] const fn type_id<T: ?Sized>() -> u128;
+        \\#[rustc_intrinsic] const fn type_id_fields(id: u128, variant: usize) -> usize;
+        \\#[rustc_intrinsic] const fn blaze_type_name_of(id: u128) -> &'static str;
+        \\mod inner {
+        \\    pub struct Marker { pub a: i32, pub b: i32 }
+        \\}
+        \\use inner::Marker;
+        \\trait Apply { fn apply(x: i32) -> i32; }
+        \\struct PlusOne;
+        \\impl Apply for PlusOne { fn apply(x: i32) -> i32 { x + 1 } }
+        \\mod imp { extern "C" { pub fn ext_hook(x: i32) -> i32; } }
+        \\#[no_mangle]
+        \\pub extern "C" fn ext_hook(x: i32) -> i32 { x + 7 }
+        \\fn ask_name() -> i32 {
+        \\    let s: &str = type_name::<Marker>();
+        \\    unsafe { *(s as *const str as *const u8) as i32 }
+        \\}
+        \\fn ask_id() -> i32 {
+        \\    const ID: u128 = type_id::<Marker>();
+        \\    const FIELDS: usize = type_id_fields(ID, 0);
+        \\    const DIAG: &str = blaze_type_name_of(ID);
+        \\    let b = unsafe { *(DIAG as *const str as *const u8) as i32 };
+        \\    (ID as i32) ^ (FIELDS as i32) ^ b
+        \\}
+        \\fn ask_closure_id() -> i32 {
+        \\    fn of<T>(_: &T) -> i32 { type_id::<T>() as i32 }
+        \\    let c = |v: i32| v + 1;
+        \\    of(&c)
+        \\}
+        \\fn ask_addressed(x: i32) -> i32 {
+        \\    let fp: fn(i32) -> i32 = <PlusOne as Apply>::apply;
+        \\    fp(x) + <PlusOne as Apply>::apply(x)
+        \\}
+        \\fn ask_hook(x: i32) -> i32 { unsafe { imp::ext_hook(x) } }
+        \\fn start(x: i32) -> i32 {
+        \\    ask_name() + ask_id() + ask_closure_id() + ask_addressed(x) + ask_hook(x)
+        \\}
+    ;
+
+    // 1. Cold build saves with zero lost instances and unlocks `k.proof`.
+    const cold: Built = try .of(a, pool, base, .{}, .asked);
+    try t.expect(cold.left.instances.len != 0);
+
+    // 2. Unchanged reload hits 100% cache (made == "", k.proof held == true) and matches cold code bit-for-bit.
+    const warm: Built = try .of(a, pool, base, cold.left, .asked);
+    try t.expect(warm.held);
+    try t.expectEqualStrings("", warm.made);
+    try t.expect(warm.taken >= 6);
+    try t.expectEqualSlices(u8, cold.code, warm.code);
+
+    // 3. Renaming enclosing module (`mod inner` -> `mod renamed`) invalidates `type_name` and `type_id` callers.
+    const renamed = try std.mem.replaceOwned(
+        u8,
+        a,
+        base,
+        "mod inner {\n    pub struct Marker { pub a: i32, pub b: i32 }\n}\nuse inner::Marker;",
+        "mod renamed {\n    pub struct Marker { pub a: i32, pub b: i32 }\n}\nuse renamed::Marker;",
+    );
+    const inc_renamed: Built = try .of(a, pool, renamed, cold.left, .asked);
+    const fresh_renamed: Built = try .of(a, pool, renamed, .{}, .asked);
+    try t.expect(!inc_renamed.held);
+    try t.expectEqualSlices(u8, fresh_renamed.code, inc_renamed.code);
+
+    // 4. Changing struct fields invalidates reflected `type_id_fields`.
+    const extra_field = try std.mem.replaceOwned(
+        u8,
+        a,
+        base,
+        "pub struct Marker { pub a: i32, pub b: i32 }",
+        "pub struct Marker { pub a: i32, pub b: i32, pub c: i32 }",
+    );
+    const inc_field: Built = try .of(a, pool, extra_field, cold.left, .asked);
+    const fresh_field: Built = try .of(a, pool, extra_field, .{}, .asked);
+    try t.expectEqualSlices(u8, fresh_field.code, inc_field.code);
+
+    // 5. Inserting an earlier sibling closure shifts repeat index for `TypeId` and invalidates soundly.
+    const shifted = try std.mem.replaceOwned(
+        u8,
+        a,
+        base,
+        "    let c = |v: i32| v + 1;\n    of(&c)",
+        "    let _pre = |v: i32| v;\n    let c = |v: i32| v + 1;\n    of(&c)",
+    );
+    const inc_shifted: Built = try .of(a, pool, shifted, cold.left, .asked);
+    const fresh_shifted: Built = try .of(a, pool, shifted, .{}, .asked);
+    try t.expectEqualSlices(u8, fresh_shifted.code, inc_shifted.code);
+
+    // 6. Changing the `#[no_mangle]` provider symbol invalidates `ask_hook` soundly.
+    const swapped_hook = try std.mem.replaceOwned(
+        u8,
+        a,
+        base,
+        "#[no_mangle]\npub extern \"C\" fn ext_hook(x: i32) -> i32 { x + 7 }",
+        "#[export_name = \"other_hook\"]\npub extern \"C\" fn ext_hook_old(x: i32) -> i32 { x + 7 }\n#[no_mangle]\npub extern \"C\" fn ext_hook(x: i32) -> i32 { x + 99 }",
+    );
+    const inc_hook: Built = try .of(a, pool, swapped_hook, cold.left, .asked);
+    const fresh_hook: Built = try .of(a, pool, swapped_hook, .{}, .asked);
+    try t.expectEqualSlices(u8, fresh_hook.code, inc_hook.code);
+    try t.expect(!std.mem.eql(u8, cold.code, fresh_hook.code));
 }

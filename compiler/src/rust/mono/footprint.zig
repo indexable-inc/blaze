@@ -13,7 +13,12 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const digest = ssa.digest;
 const names = @import("../names/crate.zig");
 const show = @import("../types/show.zig");
-const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
+const items_mod = @import("../items/mod.zig");
+const CrateDatabase = items_mod.CrateDatabase;
+const Worker = CrateDatabase.Worker;
+const Team = @import("../../fast/team.zig").Team;
+const WorkerCtx = @import("../../fast/work_pool.zig").WorkerCtx;
+const general = @import("../../fast/general.zig").general;
 const Blake3 = std.crypto.hash.Blake3;
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -22,6 +27,10 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const math = std.math;
 const mem = std.mem;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const assert = std.debug.assert;
+const meta = std.meta;
+const sort = std.sort;
 
 pub const Key = [16]u8;
 /// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each
@@ -93,14 +102,126 @@ const system = std.StaticStringMap(System).initComptime(blk: {
 
 const Edge = struct { to: u32, distance: u32 };
 /// `own` has all that it says but for what the edges lead to.
+/// Visible edges (`boundary == false`) and trusted-boundary implementation edges (`boundary == true`)
+/// are mutually exclusive.
 const Node = struct {
-    own: Key,
-    edges: []const Edge,
-    /// A trusted boundary still depends on its implementation for the key.
-    implementation: []const Edge = &.{},
     outside: ?S = null,
-    looks: bool = false,
+    edges_ptr: [*]const Edge = undefined,
+    own: Key = undefined,
+    edges_len: u32 = 0,
     does: Does = .{},
+    ready: bool = false,
+    boundary: bool = false,
+    looks: bool = false,
+
+    comptime {
+        assert(@sizeOf(Node) == 48);
+    }
+
+    inline fn allEdges(n: *const Node) []const Edge {
+        return if (n.edges_len == 0) &.{} else n.edges_ptr[0..n.edges_len];
+    }
+
+    inline fn visibleEdges(n: *const Node) []const Edge {
+        return if (n.boundary) &.{} else n.allEdges();
+    }
+
+    inline fn implEdges(n: *const Node) []const Edge {
+        return if (n.boundary) n.allEdges() else &.{};
+    }
+
+    fn setEdges(n: *Node, edges: []const Edge) void {
+        n.edges_ptr = if (edges.len == 0) undefined else edges.ptr;
+        n.edges_len = @intCast(edges.len);
+    }
+};
+
+const NodeError = error{ OutOfMemory, GapEffectArguments, InvalidSymbol };
+
+/// Per-worker scratch and memo state so reachable node construction and test walks run lock-free.
+const Lane = struct {
+    arena: std.heap.ArenaAllocator,
+    q: *Worker,
+    owned_q: Worker = undefined,
+    known: AutoHashMapUnmanaged(Def, Role) = .empty,
+    edges: ArrayList(Edge) = .empty,
+    seen: []u32 = &.{},
+    number: []u32 = &.{},
+    round: u32 = 0,
+    order: ArrayList(u32) = .empty,
+    from: ArrayList(u32) = .empty,
+    implementations: ArrayList(u32) = .empty,
+    shared_scratch: ArrayList(u32) = .empty,
+    err: ?NodeError = null,
+    err_order: usize = math.maxInt(usize),
+
+    fn initBorrowed(lane: *Lane, q: *Worker) void {
+        lane.* = .{
+            .arena = .init(general),
+            .q = q,
+        };
+    }
+
+    fn initWorker(lane: *Lane, db: *CrateDatabase, db_lane: u32) void {
+        lane.* = .{
+            .arena = .init(general),
+            .q = undefined,
+        };
+        lane.owned_q = db.worker(lane.arena.allocator(), db_lane);
+        lane.q = &lane.owned_q;
+    }
+
+    fn ensureWalkScratch(lane: *Lane, total: usize) error{OutOfMemory}!u32 {
+        if (lane.seen.len == 0) {
+            lane.seen = try general.alloc(u32, total);
+            errdefer {
+                general.free(lane.seen);
+                lane.seen = &.{};
+            }
+            @memset(lane.seen, 0);
+            lane.number = try general.alloc(u32, total);
+        }
+        assert(lane.seen.len == total);
+        assert(lane.round < math.maxInt(u32));
+        lane.round += 1;
+        return lane.round;
+    }
+
+    fn freeWalkScratch(lane: *Lane) void {
+        if (lane.seen.len != 0) {
+            general.free(lane.seen);
+            general.free(lane.number);
+            lane.seen = &.{};
+            lane.number = &.{};
+        }
+        lane.order.deinit(general);
+        lane.order = .empty;
+        lane.from.deinit(general);
+        lane.from = .empty;
+        lane.implementations.deinit(general);
+        lane.implementations = .empty;
+        lane.shared_scratch.deinit(general);
+        lane.shared_scratch = .empty;
+    }
+
+    fn deinit(lane: *Lane) void {
+        lane.freeWalkScratch();
+        lane.edges.deinit(general);
+        lane.arena.deinit();
+    }
+
+    fn keepEdges(lane: *Lane) error{OutOfMemory}![]const Edge {
+        if (lane.edges.items.len == 0) return &.{};
+        return lane.arena.allocator().dupe(Edge, lane.edges.items);
+    }
+};
+
+const WalkResult = struct {
+    key: Key = @splat(0),
+    why: ?S = null,
+    does: Does = .{},
+    shared_nodes: []const u32 = &.{},
+    err: ?NodeError = null,
 };
 /// What one test does to others without memory that they share by name.
 const Does = packed struct(u8) {
@@ -129,20 +250,33 @@ const Does = packed struct(u8) {
 };
 
 const Graph = struct {
+    /// Minimum frontier size to fan out across worker lanes (matches `Team.batch`).
+    const parallel_min: usize = 17;
+
     a: A,
-    q: *Worker,
     m: *const ssa.Module,
     owners: []const Def,
-    /// By place. Those of threads are not here but in `threads`.
+    /// By place (`rodata` before `global`). Those of threads are not here but in `threads`.
     spans: []const Span,
+    global_span_start: usize,
     threads: []const Span,
     tables: []const ssa.VtableEntry,
     /// Functions, spans, threads, imports.
-    nodes: []?Node,
-    known: std.AutoHashMapUnmanaged(Def, Role) = .empty,
+    nodes: []Node,
+    lanes: []Lane,
+    team: Team,
+    pending: ArrayList(u32) = .empty,
+    from: ArrayList(u32) = .empty,
+    implementations: ArrayList(u32) = .empty,
     schedules: bool = false,
     child: bool = false,
     darwin: bool = false,
+
+    fn deinitScratch(g: *Graph) void {
+        g.pending.deinit(general);
+        g.from.deinit(general);
+        g.implementations.deinit(general);
+    }
 
     fn functions(g: *const Graph) u32 {
         return @intCast(g.m.functions.items.len);
@@ -150,79 +284,241 @@ const Graph = struct {
 
     // Only modules supply defaults. A nested function does not inherit a
     // promise made about its enclosing function.
-    fn role(g: *Graph, d: Def) error{ OutOfMemory, GapEffectArguments }!Role {
+    fn role(g: *const Graph, lane: *Lane, d: Def) error{ OutOfMemory, GapEffectArguments }!Role {
         if (d == Def.none or d.isMade()) return .ordinary;
-        if (g.known.get(d)) |r| return r;
-        const result = try effects.footprint(g.q, d) orelse inherited: {
-            var parent = g.q.parent(d);
-            while (parent) |p| : (parent = g.q.parent(p)) {
-                if (g.q.kind(p) != .module) continue;
-                break :inherited try g.role(p);
+        if (lane.known.get(d)) |r| return r;
+        const result = try effects.footprint(lane.q, d) orelse inherited: {
+            var parent = lane.q.parent(d);
+            while (parent) |p| : (parent = lane.q.parent(p)) {
+                if (lane.q.kind(p) != .module) continue;
+                break :inherited try g.role(lane, p);
             }
             break :inherited .ordinary;
         };
-        try g.known.put(g.a, d, result);
+        try lane.known.put(lane.arena.allocator(), d, result);
         return result;
     }
 
     fn span(g: *const Graph, global: bool, at: u32) ?Edge {
-        const n = std.sort.partitionPoint(
-            Span,
-            g.spans,
-            Span{ .at = at, .len = math.maxInt(u32), .global = global, .kind = .shared },
-            struct {
-                fn before(x: Span, s: Span) bool {
-                    return !Span.less({}, x, s);
-                }
-            }.before,
-        );
+        const base = if (global) g.global_span_start else 0;
+        const slice = if (global) g.spans[g.global_span_start..] else g.spans[0..g.global_span_start];
+        const n = sort.partitionPoint(Span, slice, at, struct {
+            fn before(target: u32, s: Span) bool {
+                return s.at <= target;
+            }
+        }.before);
         if (n == 0) return null;
-        const s = g.spans[n - 1];
+        const idx = base + n - 1;
+        const s = g.spans[idx];
+        assert(s.global == global);
         // One past the end is still an address of it.
-        if (s.global != global or at - s.at > s.len) return null;
-        return .{ .to = g.functions() + @as(u32, @intCast(n - 1)), .distance = at - s.at };
+        if (at - s.at > s.len) return null;
+        return .{ .to = g.functions() + @as(u32, @intCast(idx)), .distance = at - s.at };
     }
 
     fn import(g: *const Graph, sym: u32) Edge {
         return .{ .to = @intCast(g.functions() + g.spans.len + g.threads.len + sym), .distance = 0 };
     }
 
-    fn node(g: *Graph, i: u32) !*const Node {
-        const slot = &g.nodes[i];
-        if (slot.* == null) slot.* = made: {
-            const n = g.functions();
-            if (i < n) break :made try g.function(i);
+    fn makeNode(g: *const Graph, lane: *Lane, i: u32) NodeError!Node {
+        const n = g.functions();
+        const made = if (i < n)
+            try g.function(lane, i)
+        else blk: {
             const s = i - n;
-            if (s < g.spans.len) break :made try g.data(g.spans[s]);
+            if (s < g.spans.len) break :blk try g.data(lane, g.spans[s]);
             const t = s - g.spans.len;
-            if (t < g.threads.len) break :made try g.data(g.threads[t]);
-            break :made try g.imported(@intCast(t - g.threads.len));
+            if (t < g.threads.len) break :blk try g.data(lane, g.threads[t]);
+            break :blk try g.imported(lane, @intCast(t - g.threads.len));
         };
-        return &slot.*.?;
+        assert(made.ready);
+        return made;
     }
 
-    fn imported(g: *Graph, sym: u32) !Node {
+    /// When `strict` is false (speculative prebuild behind boundaries or locations),
+    /// any node build failure (including `OutOfMemory`) leaves the node unready so
+    /// the test walk reproduces it only if a passing test actually visits the node.
+    fn buildPending(g: *Graph, comptime strict: bool) if (strict) NodeError!void else void {
+        const items = g.pending.items;
+        if (items.len == 0) return;
+        if (items.len < parallel_min or g.lanes.len <= 1) {
+            const lane = &g.lanes[0];
+            for (items) |idx| {
+                assert(!g.nodes[idx].ready);
+                g.nodes[idx] = g.makeNode(lane, idx) catch |err| {
+                    if (strict) return err;
+                    continue;
+                };
+            }
+            return;
+        }
+        if (strict) {
+            for (g.lanes) |*lane| {
+                lane.err = null;
+                lane.err_order = math.maxInt(usize);
+            }
+        }
+        const Ctx = struct { g: *Graph, items: []const u32 };
+        var ctx: Ctx = .{ .g = g, .items = items };
+        g.team.each(items.len, &ctx, struct {
+            fn run(c: *Ctx, lane_id: usize, pos: usize) void {
+                assert(lane_id < c.g.lanes.len);
+                const lane = &c.g.lanes[lane_id];
+                const idx = c.items[pos];
+                assert(!c.g.nodes[idx].ready);
+                c.g.nodes[idx] = c.g.makeNode(lane, idx) catch |err| {
+                    if (strict and pos < lane.err_order) {
+                        lane.err = err;
+                        lane.err_order = pos;
+                    }
+                    return;
+                };
+            }
+        }.run);
+        if (strict) {
+            var first_err: ?NodeError = null;
+            var first_order: usize = math.maxInt(usize);
+            for (g.lanes) |lane| {
+                if (lane.err) |err| {
+                    if (lane.err_order < first_order) {
+                        first_order = lane.err_order;
+                        first_err = err;
+                    }
+                }
+            }
+            if (first_err) |err| return err;
+        }
+    }
+
+    /// `slice` must contain unique node indices (as guaranteed by BFS discovery lists).
+    fn buildRange(
+        g: *Graph,
+        slice: []const u32,
+        skip_location: bool,
+        comptime strict: bool,
+    ) if (strict) NodeError!void else void {
+        g.pending.clearRetainingCapacity();
+        for (slice) |at| {
+            if (g.nodes[at].ready) continue;
+            if (skip_location and g.kindOf(at) == .location) continue;
+            g.pending.append(general, at) catch {
+                if (strict) return error.OutOfMemory;
+                break;
+            };
+        }
+        return g.buildPending(strict);
+    }
+
+    /// Prebuilds every node reachable from the active test roots in wave-parallel passes
+    /// so per-test walks can run concurrently against an immutable `g.nodes` array.
+    /// Phase 1A (visible graph) is strict; Phases 1B/1C (boundary implementations and
+    /// locations) are speculative and stop cleanly on any error so outside-refused tests
+    /// cannot fail on unused subgraphs.
+    fn prebuildReachable(g: *Graph, roots: []const u32, seen: []u32) NodeError!void {
+        var visible_order: ArrayList(u32) = .empty;
+        defer visible_order.deinit(general);
+        var impl_order: ArrayList(u32) = .empty;
+        defer impl_order.deinit(general);
+        for (roots) |root| {
+            if (seen[root] != 1) {
+                seen[root] = 1;
+                try visible_order.append(general, root);
+            }
+        }
+        var any_looks = false;
+        var impl_oom = false;
+        var i: usize = 0;
+        var built_end: usize = 0;
+        while (i < visible_order.items.len) : (i += 1) {
+            if (i == built_end) {
+                try g.buildRange(visible_order.items[built_end..], true, true);
+                built_end = visible_order.items.len;
+            }
+            const at = visible_order.items[i];
+            if (g.kindOf(at) == .location) continue;
+            const n = &g.nodes[at];
+            assert(n.ready);
+            if (n.implEdges().len != 0 and !impl_oom) {
+                impl_order.append(general, at) catch {
+                    impl_oom = true;
+                };
+            }
+            any_looks = any_looks or n.looks;
+            for (n.visibleEdges()) |e| {
+                if (seen[e.to] != 1) {
+                    seen[e.to] = 1;
+                    try visible_order.append(general, e.to);
+                }
+            }
+        }
+        for (impl_order.items) |at| seen[at] = 2;
+        i = 0;
+        built_end = 0;
+        impl_loop: while (i < impl_order.items.len) : (i += 1) {
+            if (i == built_end) {
+                g.buildRange(impl_order.items[built_end..], true, false);
+                built_end = impl_order.items.len;
+            }
+            const at = impl_order.items[i];
+            if (g.kindOf(at) == .location) continue;
+            const n = &g.nodes[at];
+            if (!n.ready) continue;
+            for (n.allEdges()) |e| {
+                if (seen[e.to] != 2) {
+                    seen[e.to] = 2;
+                    impl_order.append(general, e.to) catch break :impl_loop;
+                }
+            }
+        }
+        if (any_looks) {
+            g.pending.clearRetainingCapacity();
+            for (visible_order.items) |at| {
+                if (g.kindOf(at) == .location and !g.nodes[at].ready) {
+                    g.pending.append(general, at) catch break;
+                }
+            }
+            g.buildPending(false);
+            g.pending.clearRetainingCapacity();
+            var queued: AutoHashMapUnmanaged(u32, void) = .empty;
+            defer queued.deinit(general);
+            loc_targets: for (visible_order.items) |at| {
+                if (g.kindOf(at) == .location and g.nodes[at].ready) {
+                    for (g.nodes[at].visibleEdges()) |e| {
+                        if (!g.nodes[e.to].ready) {
+                            const entry = queued.getOrPut(general, e.to) catch break :loc_targets;
+                            if (!entry.found_existing) {
+                                g.pending.append(general, e.to) catch break :loc_targets;
+                            }
+                        }
+                    }
+                }
+            }
+            g.buildPending(false);
+        }
+    }
+
+    fn imported(g: *const Graph, lane: *Lane, sym: u32) NodeError!Node {
         const text = g.m.extern_syms.items[sym];
-        var out: Node = .{ .own = keyOf(text), .edges = &.{} };
+        var out: Node = .{ .own = keyOf(text), .ready = true };
         const bare = bareName(ssa.Import.parse(text) catch return error.InvalidSymbol);
         if (system.get(bare)) |entry| {
             out.does.sets = entry.sets;
             out.outside = entry.outside;
         } else {
             const display = mem.cutPrefix(u8, bare, "\x01") orelse bare;
-            out.outside = try fmt.allocPrint(g.a, "it calls `{s}` of the system", .{display});
+            out.outside = try fmt.allocPrint(lane.arena.allocator(), "it calls `{s}` of the system", .{display});
         }
         return out;
     }
 
-    fn data(g: *Graph, s: Span) !Node {
+    fn data(g: *const Graph, lane: *Lane, s: Span) NodeError!Node {
         const all = if (s.global) g.m.globals.items else g.m.rodata.items;
         // The module leaves out the zeros at the end of a thread's block. `len` counts them.
         const bytes = if (s.kind == .thread)
             all[@min(s.at, all.len)..@min(s.at + s.len, all.len)]
         else
             all[s.at..][0..s.len];
-        var edges: ArrayList(Edge) = .empty;
+        lane.edges.clearRetainingCapacity();
         var h: Blake3 = .init(.{});
         h.update(@tagName(s.kind));
         digest.add(&h, @as(u64, s.len));
@@ -230,7 +526,7 @@ const Graph = struct {
         var outside: ?S = null;
         if (s.global) {
             const list = g.m.data_pointers.items;
-            var i = std.sort.partitionPoint(ssa.DataPointer, list, s.at, struct {
+            var i = sort.partitionPoint(ssa.DataPointer, list, s.at, struct {
                 fn before(at: u32, p: ssa.DataPointer) bool {
                     return p.at < at;
                 }
@@ -246,20 +542,22 @@ const Graph = struct {
                         break :to g.import(x.sym);
                     },
                 };
-                if (to) |e| try edges.append(g.a, e) else outside = lost;
+                if (to) |e| try lane.edges.append(general, e) else outside = lost;
             }
         } else {
-            var i = std.sort.partitionPoint(ssa.VtableEntry, g.tables, s.at, struct {
+            var i = sort.partitionPoint(ssa.VtableEntry, g.tables, s.at, struct {
                 fn before(at: u32, e: ssa.VtableEntry) bool {
                     return e.rodata_offset < at;
                 }
             }.before);
             while (i < g.tables.len and g.tables[i].rodata_offset < s.at + s.len) : (i += 1) {
                 digest.add(&h, g.tables[i].rodata_offset - s.at);
-                try edges.append(g.a, .{ .to = g.tables[i].callee, .distance = 0 });
+                try lane.edges.append(general, .{ .to = g.tables[i].callee, .distance = 0 });
             }
         }
-        return .{ .own = end(&h), .edges = edges.items, .outside = outside };
+        var out: Node = .{ .own = end(&h), .outside = outside, .ready = true };
+        out.setEdges(try lane.keepEdges());
+        return out;
     }
 
     const lost = "it uses data that the compiler cannot place";
@@ -311,11 +609,11 @@ const Graph = struct {
         return left.lhs;
     }
 
-    fn calleeRole(g: *Graph, id: u32) !Role {
-        return if (id < g.owners.len) g.role(g.owners[id]) else .ordinary;
+    fn calleeRole(g: *const Graph, lane: *Lane, id: u32) error{ OutOfMemory, GapEffectArguments }!Role {
+        return if (id < g.owners.len) g.role(lane, g.owners[id]) else .ordinary;
     }
 
-    fn importName(g: *Graph, f: *const ssa.Function, id: u32) !S {
+    fn importName(g: *const Graph, f: *const ssa.Function, id: u32) !S {
         const x = f.insts.get(id);
         if (x.op != .extern_addr) return "";
         return bareName(try ssa.Import.parse(g.m.extern_syms.items[x.lhs]));
@@ -323,7 +621,12 @@ const Graph = struct {
 
     // File::open already recorded all bytes before it returned. Only accept
     // a direct borrow from File, never a numeric descriptor or user AsRawFd.
-    fn mappedFile(g: *Graph, f: *const ssa.Function, i: usize) !bool {
+    fn mappedFile(
+        g: *const Graph,
+        lane: *Lane,
+        f: *const ssa.Function,
+        i: usize,
+    ) error{ OutOfMemory, GapEffectArguments }!bool {
         const args = f.physicalArgs(i);
         if (args.len != 6 or constant(f, intSource(f, args[2])) != 1 or constant(f, intSource(f, args[3])) != 2) {
             return false;
@@ -335,19 +638,19 @@ const Graph = struct {
         }
         const fd = f.insts.get(source);
         if (fd.op != .call or !onlyUse(f, args[4], i)) return false;
-        return try g.calleeRole(fd.aux) == .file_fd;
+        return try g.calleeRole(lane, fd.aux) == .file_fd;
     }
 
-    fn observedImport(g: *Graph, f: *const ssa.Function, symbol: u32) !bool {
+    fn observedImport(g: *const Graph, lane: *Lane, f: *const ssa.Function, symbol: u32) NodeError!bool {
         if (!g.child or !g.darwin) return false;
-        const name = try g.importName(f, symbol);
+        const name = g.importName(f, symbol) catch return error.InvalidSymbol;
         const eql = mem.eql;
         if (eql(u8, name, "gethostname") or eql(u8, name, "munmap")) return true;
         if (!eql(u8, name, "mmap") and !eql(u8, name, "sysconf")) return false;
         for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, i| {
             if (op != .call_indirect or callee != symbol) continue;
             if (!onlyUse(f, symbol, i)) return false;
-            if (eql(u8, name, "mmap")) return g.mappedFile(f, i);
+            if (eql(u8, name, "mmap")) return g.mappedFile(lane, f, i);
             const args = f.physicalArgs(i);
             // Darwin page size, configured and online CPUs, hostname limit.
             return args.len == 1 and switch (constant(f, intSource(f, args[0])) orelse return false) {
@@ -358,14 +661,18 @@ const Graph = struct {
         return false;
     }
 
-    fn descriptorCall(g: *Graph, f: *const ssa.Function, i: u32) !bool {
+    fn descriptorCall(g: *const Graph, lane: *Lane, f: *const ssa.Function, i: u32) NodeError!bool {
         if (!g.child or !g.schedules) return false;
-        const role_ = try g.calleeRole(f.insts.get(i).aux);
+        const role_ = try g.calleeRole(lane, f.insts.get(i).aux);
         if (role_ == .release_fd) return onlyUse(f, i, null);
         if (g.darwin and role_ == .file_fd) {
             for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, j| {
-                if (op != .call_indirect or !mem.eql(u8, try g.importName(f, callee), "mmap")) continue;
-                if (try g.mappedFile(f, j) and intSource(f, f.physicalArgs(j)[4]) == i) return true;
+                if (op != .call_indirect or
+                    !mem.eql(u8, g.importName(f, callee) catch return error.InvalidSymbol, "mmap"))
+                {
+                    continue;
+                }
+                if (try g.mappedFile(lane, f, j) and intSource(f, f.physicalArgs(j)[4]) == i) return true;
             }
         }
         if (role_ == .take_fd) {
@@ -375,15 +682,14 @@ const Graph = struct {
         return false;
     }
 
-    fn function(g: *Graph, i: u32) !Node {
+    fn function(g: *const Graph, lane: *Lane, i: u32) NodeError!Node {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
-        const is = try g.role(owner);
+        const is = try g.role(lane, owner);
         var out: Node = .{
-            .own = undefined,
-            .edges = &.{},
             .looks = is == .location,
             .does = .{ .hooks = is == .hooks, .sets = is == .sets, .traces = is == .traces },
+            .ready = true,
         };
         var boundary = false;
         out.outside = switch (is) {
@@ -414,9 +720,9 @@ const Graph = struct {
                 break :world null;
             },
             .hidden => {
-                var path: std.Io.Writer.Allocating = .init(g.a);
+                var path: std.Io.Writer.Allocating = .init(general);
                 defer path.deinit();
-                show.path(&path.writer, g.q, owner) catch return error.OutOfMemory;
+                show.path(&path.writer, lane.q, owner) catch return error.OutOfMemory;
                 var key: Blake3 = .init(.{});
                 digest.add(&key, .{ is, path.written() });
                 out.own = end(&key);
@@ -429,41 +735,38 @@ const Graph = struct {
             out.outside = "it runs assembly or C";
             return out;
         }
-        var edges: ArrayList(Edge) = .empty;
+        lane.edges.clearRetainingCapacity();
         var h: Blake3 = .init(.{});
         digest.add(&h, is);
-        // The same function with every number of the module gone.
-        var bare = f.*;
-        bare.name = "";
-        bare.insts = try f.insts.clone(g.a);
-        defer bare.insts.deinit(g.a);
-        const at = bare.insts.slice();
-        for (at.items(.op), at.items(.lhs), at.items(.aux), 0..) |op, *lhs, *aux, index| {
-            const place = lhs.*;
+        // Hash the function with every module-local number zeroed in place while streaming.
+        const at = f.insts.slice();
+        var has_reloc_lhs = false;
+        var has_reloc_aux = false;
+        for (at.items(.op), at.items(.lhs), at.items(.aux), 0..) |op, place, aux, index| {
             const to: ?Edge = switch (op) {
                 .call, .fn_ptr => to: {
-                    defer aux.* = 0;
-                    if (op == .call and try g.descriptorCall(f, @intCast(index))) {
-                        const via = try g.calleeRole(aux.*);
+                    has_reloc_aux = true;
+                    if (op == .call and try g.descriptorCall(lane, f, @intCast(index))) {
+                        const via = try g.calleeRole(lane, aux);
                         if (via == .take_fd) out.does.streams = true;
                         digest.add(&h, via);
                         continue;
                     }
                     // The library calls its instructions by functions that the compiler makes.
                     if (is == .instruction and op == .call) {
-                        if (g.m.functions.items[aux.*].machine) |machine| {
+                        if (g.m.functions.items[aux].machine) |machine| {
                             if (machine.refs.len == 0) {
                                 digest.add(&h, machine.code);
                                 continue;
                             }
                         }
                     }
-                    break :to .{ .to = aux.*, .distance = 0 };
+                    break :to .{ .to = aux, .distance = 0 };
                 },
                 .str_ptr, .global_addr, .extern_addr, .thread_addr => to: {
-                    defer lhs.* = 0;
+                    has_reloc_lhs = true;
                     if (op == .str_ptr) break :to g.span(false, place);
-                    if (op == .extern_addr and try g.observedImport(f, @intCast(index))) {
+                    if (op == .extern_addr and try g.observedImport(lane, f, @intCast(index))) {
                         digest.add(&h, g.m.extern_syms.items[place]);
                         continue;
                     }
@@ -476,7 +779,7 @@ const Graph = struct {
                 },
                 .syscall => {
                     // The same instruction stands for vectors.
-                    if (aux.* == ssa.SMULH or ssa.VectorOp.decode(aux.*) != null) continue;
+                    if (aux == ssa.SMULH or ssa.VectorOp.decode(aux) != null) continue;
                     out.outside = "it calls the system";
                     continue;
                 },
@@ -573,27 +876,30 @@ const Graph = struct {
             if (to) |e| {
                 if (op == .global_addr and
                     is == .compares and
-                    try g.role(g.spans[e.to - g.functions()].def) == .sentinel)
+                    try g.role(lane, g.spans[e.to - g.functions()].def) == .sentinel)
                 {
                     continue;
                 }
             }
             if (to) |e| {
-                try edges.append(g.a, e);
+                try lane.edges.append(general, e);
             } else {
-                out.outside = try fmt.allocPrint(g.a, "`{s}` uses data that the compiler cannot place ({t} at {d})", .{
-                    if (owner == Def.none or owner.isMade()) "made code" else g.q.text(g.q.name(owner)),
-                    op,
-                    place,
-                });
+                out.outside = try fmt.allocPrint(
+                    lane.arena.allocator(),
+                    "`{s}` uses data that the compiler cannot place ({t} at {d})",
+                    .{
+                        if (owner == Def.none or owner.isMade()) "made code" else lane.q.text(lane.q.name(owner)),
+                        op,
+                        place,
+                    },
+                );
             }
         }
-        digest.add(&h, bare);
+        hashBareFunction(&h, f, has_reloc_lhs, has_reloc_aux);
         out.own = end(&h);
-        if (boundary) {
-            out.implementation = edges.items;
-            out.outside = null;
-        } else out.edges = edges.items;
+        out.setEdges(try lane.keepEdges());
+        out.boundary = boundary;
+        if (boundary) out.outside = null;
         return out;
     }
 
@@ -608,47 +914,54 @@ const Graph = struct {
         round: u32,
         number: []u32,
         order: *ArrayList(u32),
-    ) !struct { Key, ?S } {
+    ) NodeError!struct { Key, ?S } {
         order.clearRetainingCapacity();
+        g.from.clearRetainingCapacity();
+        g.implementations.clearRetainingCapacity();
         var h: Blake3 = .init(.{});
         digest.add(&h, path); // Seed of the test world.
         digest.add(&h, how);
-        try order.append(g.a, root);
+        try order.append(general, root);
         seen[root] = round;
         number[root] = 0;
         // By number, who led to it.
-        var from: ArrayList(u32) = .empty;
-        defer from.deinit(g.a);
-        try from.append(g.a, root);
-        var implementations: ArrayList(u32) = .empty;
-        defer implementations.deinit(g.a);
+        try g.from.append(general, root);
         var reasons: std.StringArrayHashMapUnmanaged(S) = .empty;
         defer reasons.deinit(g.a);
         var looks = false;
         var i: usize = 0;
+        var built_end: usize = 0;
         while (i < order.items.len) : (i += 1) {
+            if (i == built_end) {
+                try g.buildRange(order.items[built_end..], true, true);
+                built_end = order.items.len;
+            }
             const at = order.items[i];
             if (g.kindOf(at) == .location) {
                 h.update("location");
                 continue;
             }
-            const n = try g.node(at);
+            const n = &g.nodes[at];
+            assert(n.ready);
             const refusal = n.outside orelse if (g.child) n.does.refusal() else null;
             if (refusal) |why| {
                 const entry = try reasons.getOrPut(g.a, why);
-                if (!entry.found_existing) entry.value_ptr.* = try g.through(why, at, from.items, number);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = try g.through(&g.lanes[0], g.a, why, at, g.from.items, number);
+                }
             }
-            if (n.implementation.len != 0) try implementations.append(g.a, at);
+            if (n.implEdges().len != 0) try g.implementations.append(general, at);
             looks = looks or n.looks;
             h.update(&n.own);
-            for (n.edges) |e| {
+            for (n.visibleEdges()) |e| {
                 if (seen[e.to] != round) {
                     seen[e.to] = round;
                     number[e.to] = @intCast(order.items.len);
-                    try order.append(g.a, e.to);
-                    try from.append(g.a, at);
+                    try order.append(general, e.to);
+                    try g.from.append(general, at);
                 }
-                digest.add(&h, .{ number[e.to], e.distance });
+                const edge_pair: [2]u32 = .{ number[e.to], e.distance };
+                h.update(mem.asBytes(&edge_pair));
             }
         }
         if (reasons.count() != 0) return .{ @splat(0), try mem.join(g.a, "\n  ", reasons.values()) };
@@ -657,40 +970,203 @@ const Graph = struct {
         const visible = order.items.len;
         defer order.items.len = visible;
         i = 0;
-        while (i < implementations.items.len) : (i += 1) {
-            const at = implementations.items[i];
+        var impl_built_end: usize = 0;
+        while (i < g.implementations.items.len) : (i += 1) {
+            if (i == impl_built_end) {
+                try g.buildRange(g.implementations.items[impl_built_end..], true, true);
+                impl_built_end = g.implementations.items.len;
+            }
+            const at = g.implementations.items[i];
             if (g.kindOf(at) == .location) continue;
-            const n = try g.node(at);
+            const n = &g.nodes[at];
+            assert(n.ready);
             if (number[at] >= visible) h.update(&n.own);
-            const edges = if (n.implementation.len != 0) n.implementation else n.edges;
+            const edges = n.allEdges();
             if (edges.len == 0) continue;
             digest.add(&h, .{ number[at], edges.len });
             for (edges) |e| {
                 if (seen[e.to] != round) {
                     seen[e.to] = round;
                     number[e.to] = @intCast(order.items.len);
-                    try order.append(g.a, e.to);
-                    try implementations.append(g.a, e.to);
+                    try order.append(general, e.to);
+                    try g.implementations.append(general, e.to);
                 }
-                digest.add(&h, .{ number[e.to], e.distance });
+                const edge_pair: [2]u32 = .{ number[e.to], e.distance };
+                h.update(mem.asBytes(&edge_pair));
             }
         }
         if (looks) {
+            g.pending.clearRetainingCapacity();
+            for (order.items[0..visible]) |at| {
+                if (g.kindOf(at) == .location and !g.nodes[at].ready) try g.pending.append(general, at);
+            }
+            try g.buildPending(true);
+            g.pending.clearRetainingCapacity();
+            var queued_targets: AutoHashMapUnmanaged(u32, void) = .empty;
+            defer queued_targets.deinit(general);
             for (order.items[0..visible]) |at| {
                 if (g.kindOf(at) == .location) {
-                    const n = try g.node(at);
+                    for (g.nodes[at].visibleEdges()) |e| {
+                        if (!g.nodes[e.to].ready and !(try queued_targets.getOrPut(general, e.to)).found_existing) {
+                            try g.pending.append(general, e.to);
+                        }
+                    }
+                }
+            }
+            try g.buildPending(true);
+            for (order.items[0..visible]) |at| {
+                if (g.kindOf(at) == .location) {
+                    const n = &g.nodes[at];
+                    assert(n.ready);
                     h.update(&n.own);
                     // The name of the file.
-                    for (n.edges) |e| h.update(&(try g.node(e.to)).own);
+                    for (n.visibleEdges()) |e| {
+                        assert(g.nodes[e.to].ready);
+                        h.update(&g.nodes[e.to].own);
+                    }
                 }
             }
         }
         return .{ end(&h), null };
     }
 
+    /// Walks one test concurrently against `g.nodes` after `prebuildReachable`.
+    /// Never mutates `g.nodes`; if speculative prebuild skipped an erroring node,
+    /// `makeNode` reproduces the exact error on the local lane.
+    fn walkTestReadOnly(
+        g: *const Graph,
+        lane: *Lane,
+        root: u32,
+        path: S,
+        how: S,
+        ignored: bool,
+    ) NodeError!WalkResult {
+        const round = try lane.ensureWalkScratch(g.nodes.len);
+        const seen = lane.seen;
+        const number = lane.number;
+        const order = &lane.order;
+        const from = &lane.from;
+        const implementations = &lane.implementations;
+        order.clearRetainingCapacity();
+        from.clearRetainingCapacity();
+        implementations.clearRetainingCapacity();
+        var h: Blake3 = .init(.{});
+        digest.add(&h, path);
+        digest.add(&h, how);
+        try order.append(general, root);
+        seen[root] = round;
+        number[root] = 0;
+        try from.append(general, root);
+        var reasons: std.StringArrayHashMapUnmanaged(S) = .empty;
+        defer reasons.deinit(general);
+        const lane_a = lane.arena.allocator();
+        var looks = false;
+        var i: usize = 0;
+        while (i < order.items.len) : (i += 1) {
+            const at = order.items[i];
+            if (g.kindOf(at) == .location) {
+                h.update("location");
+                continue;
+            }
+            const n = &g.nodes[at];
+            assert(n.ready);
+            const refusal = n.outside orelse if (g.child) n.does.refusal() else null;
+            if (refusal) |why| {
+                const entry = try reasons.getOrPut(general, why);
+                if (!entry.found_existing) entry.value_ptr.* = try g.through(lane, lane_a, why, at, from.items, number);
+            }
+            if (n.implEdges().len != 0) try implementations.append(general, at);
+            looks = looks or n.looks;
+            h.update(&n.own);
+            for (n.visibleEdges()) |e| {
+                if (seen[e.to] != round) {
+                    seen[e.to] = round;
+                    number[e.to] = @intCast(order.items.len);
+                    try order.append(general, e.to);
+                    try from.append(general, at);
+                }
+                const edge_pair: [2]u32 = .{ number[e.to], e.distance };
+                h.update(mem.asBytes(&edge_pair));
+            }
+        }
+        const visible = order.items.len;
+        var effect: Does = .{};
+        var shared_nodes: []const u32 = &.{};
+        if (!ignored) {
+            lane.shared_scratch.clearRetainingCapacity();
+            for (order.items[0..visible]) |node_index| {
+                const n = &g.nodes[node_index];
+                if (n.ready) effect.add(n.does);
+                if (g.kindOf(node_index) == .shared and
+                    try g.role(lane, g.spans[node_index - g.functions()].def) != .settled)
+                {
+                    try lane.shared_scratch.append(general, node_index);
+                }
+            }
+            if (lane.shared_scratch.items.len != 0) {
+                shared_nodes = try lane_a.dupe(u32, lane.shared_scratch.items);
+            }
+        }
+        if (reasons.count() != 0) {
+            return .{
+                .key = @splat(0),
+                .why = try mem.join(lane_a, "\n  ", reasons.values()),
+                .does = effect,
+                .shared_nodes = shared_nodes,
+            };
+        }
+        i = 0;
+        while (i < implementations.items.len) : (i += 1) {
+            const at = implementations.items[i];
+            if (g.kindOf(at) == .location) continue;
+            var fallback: Node = undefined;
+            const n: *const Node = if (g.nodes[at].ready) &g.nodes[at] else blk: {
+                fallback = try g.makeNode(lane, at);
+                break :blk &fallback;
+            };
+            if (number[at] >= visible) h.update(&n.own);
+            const edges = n.allEdges();
+            if (edges.len == 0) continue;
+            digest.add(&h, .{ number[at], edges.len });
+            for (edges) |e| {
+                if (seen[e.to] != round) {
+                    seen[e.to] = round;
+                    number[e.to] = @intCast(order.items.len);
+                    try order.append(general, e.to);
+                    try implementations.append(general, e.to);
+                }
+                const edge_pair: [2]u32 = .{ number[e.to], e.distance };
+                h.update(mem.asBytes(&edge_pair));
+            }
+        }
+        if (looks) {
+            for (order.items[0..visible]) |at| {
+                if (g.kindOf(at) == .location) {
+                    var loc_fallback: Node = undefined;
+                    const n: *const Node = if (g.nodes[at].ready) &g.nodes[at] else blk: {
+                        loc_fallback = try g.makeNode(lane, at);
+                        break :blk &loc_fallback;
+                    };
+                    h.update(&n.own);
+                    // The name of the file.
+                    for (n.visibleEdges()) |e| {
+                        var target_fallback: Node = undefined;
+                        const target: *const Node = if (g.nodes[e.to].ready) &g.nodes[e.to] else blk: {
+                            target_fallback = try g.makeNode(lane, e.to);
+                            break :blk &target_fallback;
+                        };
+                        h.update(&target.own);
+                    }
+                }
+            }
+        }
+        return .{ .key = end(&h), .why = null, .does = effect, .shared_nodes = shared_nodes };
+    }
+
     /// `why`, with the functions that lead from the test to it, the last of them first.
-    fn through(g: *Graph, why: S, last: u32, from: []const u32, number: []const u32) !S {
-        var out: std.Io.Writer.Allocating = .init(g.a);
+    fn through(g: *const Graph, lane: *Lane, out_a: A, why: S, last: u32, from: []const u32, number: []const u32) !S {
+        const q = lane.q;
+        var out: std.Io.Writer.Allocating = .init(out_a);
         const w = &out.writer;
         w.writeAll(why) catch return error.OutOfMemory;
         var at = last;
@@ -699,7 +1175,7 @@ const Graph = struct {
             if (at >= g.owners.len or
                 g.owners[at] == Def.none or
                 g.owners[at].isMade() or
-                g.q.text(g.q.name(g.owners[at])).len == 0)
+                q.text(q.name(g.owners[at])).len == 0)
             {
                 continue;
             }
@@ -708,20 +1184,27 @@ const Graph = struct {
                 break;
             }
             w.writeAll(if (n == 0) ": " else " < ") catch return error.OutOfMemory;
-            show.path(w, g.q, g.owners[at]) catch return error.OutOfMemory;
+            show.path(w, q, g.owners[at]) catch return error.OutOfMemory;
             n += 1;
         }
         return out.written();
     }
 
     /// Goes on where `walk` stopped, and only finds.
-    fn rest(g: *Graph, seen: []u32, round: u32, order: *ArrayList(u32)) !void {
+    fn rest(g: *Graph, seen: []u32, round: u32, order: *ArrayList(u32)) NodeError!void {
         var i: usize = 0;
+        var built_end: usize = 0;
         while (i < order.items.len) : (i += 1) {
-            for ((try g.node(order.items[i])).edges) |e| {
+            if (i == built_end) {
+                try g.buildRange(order.items[built_end..], false, true);
+                built_end = order.items.len;
+            }
+            const n = &g.nodes[order.items[i]];
+            assert(n.ready);
+            for (n.visibleEdges()) |e| {
                 if (seen[e.to] != round) {
                     seen[e.to] = round;
-                    try order.append(g.a, e.to);
+                    try order.append(general, e.to);
                 }
             }
         }
@@ -732,6 +1215,71 @@ const Graph = struct {
         return if (at < n or at - n >= g.spans.len) .data else g.spans[at - n].kind;
     }
 };
+
+/// Hashes `f` bit-identically to `digest.add(h, bare)` where `bare.name == ""` and
+/// module-local `lhs`/`aux` operands are zeroed, without cloning `f.insts`.
+fn hashBareFunction(h: *Blake3, f: *const ssa.Function, has_reloc_lhs: bool, has_reloc_aux: bool) void {
+    inline for (comptime meta.fieldNames(ssa.Function)) |field_name| {
+        if (comptime mem.eql(u8, field_name, "name")) {
+            digest.add(h, @as(S, ""));
+        } else if (comptime mem.eql(u8, field_name, "insts")) {
+            hashBareInsts(h, f.insts, has_reloc_lhs, has_reloc_aux);
+        } else {
+            digest.add(h, @field(f, field_name));
+        }
+    }
+}
+
+fn hashBareInsts(
+    h: *Blake3,
+    insts: @FieldType(ssa.Function, "insts"),
+    has_reloc_lhs: bool,
+    has_reloc_aux: bool,
+) void {
+    const columns = insts.slice();
+    digest.add(h, insts.len);
+    const zero: u32 = 0;
+    const zero_bytes = mem.asBytes(&zero);
+    inline for (comptime std.enums.values(meta.FieldEnum(ssa.Inst))) |field| {
+        const T = @FieldType(ssa.Inst, @tagName(field));
+        const col: []const T = columns.items(field);
+        if (comptime field == .lhs) {
+            if (has_reloc_lhs) {
+                comptime assert(T == u32);
+                comptime assert(meta.hasUniqueRepresentation(u32));
+                digest.add(h, col.len);
+                var start: usize = 0;
+                for (columns.items(.op), 0..) |op, idx| {
+                    if (op != .str_ptr and op != .global_addr and op != .extern_addr and op != .thread_addr) continue;
+                    if (idx > start) h.update(mem.sliceAsBytes(col[start..idx]));
+                    h.update(zero_bytes);
+                    start = idx + 1;
+                }
+                if (start < col.len) h.update(mem.sliceAsBytes(col[start..]));
+            } else {
+                digest.add(h, col);
+            }
+        } else if (comptime field == .aux) {
+            if (has_reloc_aux) {
+                comptime assert(T == u32);
+                comptime assert(meta.hasUniqueRepresentation(u32));
+                digest.add(h, col.len);
+                var start: usize = 0;
+                for (columns.items(.op), 0..) |op, idx| {
+                    if (op != .call and op != .fn_ptr) continue;
+                    if (idx > start) h.update(mem.sliceAsBytes(col[start..idx]));
+                    h.update(zero_bytes);
+                    start = idx + 1;
+                }
+                if (start < col.len) h.update(mem.sliceAsBytes(col[start..]));
+            } else {
+                digest.add(h, col);
+            }
+        } else {
+            digest.add(h, col);
+        }
+    }
+}
 
 fn bareName(i: ssa.Import) S {
     return i.name[0 .. mem.findScalar(u8, i.name, '$') orelse i.name.len];
@@ -760,6 +1308,28 @@ fn find(groups: []u32, i: u32) u32 {
 
 fn join(groups: []u32, x: u32, y: u32) void {
     groups[find(groups, x)] = find(groups, y);
+}
+
+fn recordShared(
+    work: A,
+    graph: *const Graph,
+    lane: *Lane,
+    shared: *AutoHashMapUnmanaged(u32, u32),
+    groups: []u32,
+    through: []S,
+    node_index: u32,
+    test_index: u32,
+) error{OutOfMemory}!void {
+    const first = try shared.getOrPut(work, node_index);
+    if (first.found_existing) {
+        join(groups, first.value_ptr.*, test_index);
+        for ([_]u32{ first.value_ptr.*, test_index }) |i| {
+            if (through[i].len == 0) {
+                const def = graph.spans[node_index - graph.functions()].def;
+                through[i] = if (def == Def.none) "memory" else lane.q.text(lane.q.name(def));
+            }
+        }
+    } else first.value_ptr.* = test_index;
 }
 
 /// Gives the tests of a group what each has to know of the others.
@@ -817,14 +1387,35 @@ pub fn of(
     begins: bool,
     runs: ?[]const bool,
 ) ![]const Test {
+    return ofWithTeam(a, worker, root, module, owners, spans, threads, begins, runs, .{});
+}
+
+/// Same as `of`, fanning out reachable node construction across `team`.
+pub fn ofWithTeam(
+    a: A,
+    worker: *Worker,
+    root: *const names.Crate,
+    module: *const ssa.Module,
+    owners: []const Def,
+    spans: []const Span,
+    threads: []const Span,
+    begins: bool,
+    runs: ?[]const bool,
+    team: Team,
+) ![]const Test {
     var timer = @import("../../accel/platform.zig").Timer.start();
-    std.debug.assert(root.tests.len == root.cases.len);
-    if (runs) |r| std.debug.assert(r.len == root.tests.len);
-    var arena = std.heap.ArenaAllocator.init(@import("../../fast/general.zig").general);
+    assert(root.tests.len == root.cases.len);
+    if (runs) |r| assert(r.len == root.tests.len);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const work = arena.allocator();
     const placed = try work.dupe(Span, spans);
     mem.sortUnstable(Span, placed, {}, Span.less);
+    const global_span_start = sort.partitionPoint(Span, placed, {}, struct {
+        fn isRodata(_: void, s: Span) bool {
+            return !s.global;
+        }
+    }.isRodata);
     const tables = try work.dupe(ssa.VtableEntry, module.vtable_entries.items);
     mem.sortUnstable(ssa.VtableEntry, tables, {}, struct {
         fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
@@ -832,33 +1423,53 @@ pub fn of(
         }
     }.less);
     const total = module.functions.items.len + placed.len + threads.len + module.extern_syms.items.len;
-    const nodes = try work.alloc(?Node, total);
-    @memset(nodes, null);
+    const nodes = try work.alloc(Node, total);
+    @memset(nodes, .{});
+    // Only fan out when the caller is not recording query reads on `worker`.
+    const effective_team: Team = if (worker.reads == null) team else .{};
+    const lanes = try work.alloc(Lane, effective_team.size());
+    if (worker.reads != null) {
+        assert(lanes.len == 1);
+        lanes[0].initBorrowed(worker);
+    } else {
+        const memo_lanes = worker.db.memo.waiting.items.len;
+        for (lanes, 0..) |*lane, lane_idx| {
+            const db_lane: u32 = if (lane_idx < memo_lanes) @intCast(lane_idx) else try worker.db.memo.join();
+            lane.initWorker(worker.db, db_lane);
+        }
+    }
+    defer for (lanes) |*lane| lane.deinit();
     var graph: Graph = .{
         .a = work,
-        .q = worker,
         .m = module,
         .owners = owners,
         .spans = placed,
+        .global_span_start = global_span_start,
         .threads = threads,
         .tables = tables,
         .nodes = nodes,
+        .lanes = lanes,
+        .team = effective_team,
     };
+    defer graph.deinitScratch();
     if (root.options.os) |os| {
         graph.darwin = mem.eql(u8, os, "macos");
         graph.schedules = graph.darwin or mem.eql(u8, os, "linux");
     }
-    var owner_index: std.AutoHashMapUnmanaged(Def, u32) = .empty;
+    var owner_index: AutoHashMapUnmanaged(Def, u32) = .empty;
     for (root.tests) |d| try owner_index.put(work, d, math.maxInt(u32));
-    for (owners, 0..) |d, i| {
-        if (owner_index.getPtr(d)) |to| {
-            to.* = @intCast(i);
+    if (owner_index.count() != 0) {
+        for (owners, 0..) |d, i| {
+            if (owner_index.getPtr(d)) |to| {
+                to.* = @intCast(i);
+            }
         }
     }
     const seen = try work.alloc(u32, total);
     @memset(seen, 0);
     const number = try work.alloc(u32, total);
     var order: ArrayList(u32) = .empty;
+    defer order.deinit(general);
     if (root.harness == Def.none) {
         graph.child = true;
         // A fresh process has no shared state with the harness. Its main
@@ -876,11 +1487,10 @@ pub fn of(
                     }
                     one[0] = .{ .path = "main", .key = key, .fixed = true, .outside = null };
                     for (order.items) |node_index| {
-                        if (graph.nodes[node_index]) |n| {
-                            if (n.does.streams) {
-                                one[0].streams = true;
-                                break;
-                            }
+                        const n = &graph.nodes[node_index];
+                        if (n.ready and n.does.streams) {
+                            one[0].streams = true;
+                            break;
                         }
                     }
                     break;
@@ -897,15 +1507,19 @@ pub fn of(
     const through = try work.alloc(S, out.len);
     @memset(through, "");
     // By span, a test that has it.
-    var shared: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var shared: AutoHashMapUnmanaged(u32, u32) = .empty;
     const does = try work.alloc(Does, out.len);
     @memset(does, .{});
+    const lane0 = &lanes[0];
+    const ActiveTest = struct { index: u32, root: u32 };
+    var active: ArrayList(ActiveTest) = .empty;
+    defer active.deinit(general);
     timer.lap("footprint index");
-    for (out, root.tests, root.cases, 1..) |*to, d, case, round| {
+    for (out, root.tests, root.cases, 0..) |*to, d, case, idx| {
         const f = owner_index.get(d).?;
         to.* = .{ .path = try a.dupe(u8, case.path), .key = @splat(0), .outside = null };
         if (runs) |r| {
-            if (!r[round - 1]) {
+            if (!r[idx]) {
                 to.outside = not_read;
                 to.unread = true;
                 continue;
@@ -915,36 +1529,110 @@ pub fn of(
             to.outside = "the compiler has no code of it";
             continue;
         }
-        const key, const why = try graph.walk(f, case.path, case.how, seen, @intCast(round), number, &order);
-        to.key = key;
-        if (case.ignored) {
-            // --ignored runs it in the same world, but it cannot affect an ordinary run.
-            to.fixed = why == null and !begins;
-            to.outside = "it is ignored";
-            continue;
+        try active.append(general, .{ .index = @intCast(idx), .root = f });
+    }
+    // Cap concurrent walking lanes so per-lane seen/number scratch stays bounded.
+    const walk_scratch_bytes_max: usize = 64 << 20;
+    const walk_pair_bytes = total * @sizeOf(u32) * 2;
+    const max_walk_lanes: usize = if (walk_pair_bytes == 0)
+        lanes.len
+    else
+        @max(1, @min(lanes.len, walk_scratch_bytes_max / walk_pair_bytes));
+    const walk_workers = @min(active.items.len, max_walk_lanes);
+    if (walk_workers >= 2 and effective_team.pool != null) {
+        const root_nodes = try work.alloc(u32, active.items.len);
+        for (active.items, root_nodes) |item, *slot| slot.* = item.root;
+        try graph.prebuildReachable(root_nodes, seen);
+        const results = try work.alloc(WalkResult, active.items.len);
+        @memset(results, .{});
+        const WalkCtx = struct {
+            g: *const Graph,
+            cases: @TypeOf(root.cases),
+            active: []const ActiveTest,
+            results: []WalkResult,
+            next: std.atomic.Value(usize) = .init(0),
+        };
+        var walk_ctx: WalkCtx = .{
+            .g = &graph,
+            .cases = root.cases,
+            .active = active.items,
+            .results = results,
+        };
+        defer for (lanes[0..walk_workers]) |*lane| lane.freeWalkScratch();
+        effective_team.pool.?.parallelFor(walk_workers, &walk_ctx, struct {
+            fn run(c: *WalkCtx, slot: usize, _: *WorkerCtx) void {
+                assert(slot < c.g.lanes.len);
+                const lane = &c.g.lanes[slot];
+                while (true) {
+                    const pos = c.next.fetchAdd(1, .monotonic);
+                    if (pos >= c.active.len) return;
+                    const item = c.active[pos];
+                    const case = c.cases[item.index];
+                    c.results[pos] = c.g.walkTestReadOnly(
+                        lane,
+                        item.root,
+                        case.path,
+                        case.how,
+                        case.ignored,
+                    ) catch |err| .{ .err = err };
+                }
+            }
+        }.run);
+        for (results) |res| if (res.err) |err| return err;
+        for (active.items, results) |item, res| {
+            const to = &out[item.index];
+            const case = root.cases[item.index];
+            to.key = res.key;
+            if (case.ignored) {
+                // --ignored runs it in the same world, but it cannot affect an ordinary run.
+                to.fixed = res.why == null and !begins;
+                to.outside = "it is ignored";
+                continue;
+            }
+            if (res.why) |w| to.outside = try a.dupe(u8, w);
+            does[item.index] = res.does;
+            for (res.shared_nodes) |node_index| {
+                try recordShared(work, &graph, lane0, &shared, groups, through, node_index, item.index);
+            }
         }
-        if (why) |w| to.outside = try a.dupe(u8, w);
-        for (order.items) |node_index| if (graph.nodes[node_index]) |n| does[round - 1].add(n.does);
-        for (order.items) |node_index| {
-            if (graph.kindOf(node_index) == .shared and
-                try graph.role(graph.spans[node_index - graph.functions()].def) != .settled)
-            {
-                const first = try shared.getOrPut(work, node_index);
-                if (first.found_existing) {
-                    join(groups, first.value_ptr.*, @intCast(round - 1));
-                    for ([_]u32{ first.value_ptr.*, @intCast(round - 1) }) |i| {
-                        if (through[i].len == 0) {
-                            const def = graph.spans[node_index - graph.functions()].def;
-                            through[i] = if (def == Def.none) "memory" else graph.q.text(graph.q.name(def));
-                        }
-                    }
-                } else first.value_ptr.* = @intCast(round - 1);
+    } else {
+        for (active.items) |item| {
+            const to = &out[item.index];
+            const case = root.cases[item.index];
+            const key, const why = try graph.walk(
+                item.root,
+                case.path,
+                case.how,
+                seen,
+                item.index + 1,
+                number,
+                &order,
+            );
+            to.key = key;
+            if (case.ignored) {
+                // --ignored runs it in the same world, but it cannot affect an ordinary run.
+                to.fixed = why == null and !begins;
+                to.outside = "it is ignored";
+                continue;
+            }
+            if (why) |w| to.outside = try a.dupe(u8, w);
+            for (order.items) |node_index| {
+                const n = &graph.nodes[node_index];
+                if (n.ready) does[item.index].add(n.does);
+            }
+            for (order.items) |node_index| {
+                if (graph.kindOf(node_index) == .shared and
+                    try graph.role(lane0, graph.spans[node_index - graph.functions()].def) != .settled)
+                {
+                    try recordShared(work, &graph, lane0, &shared, groups, through, node_index, item.index);
+                }
             }
         }
     }
     // The harness can also reach a test's shared memory through an allocator.
     // Only a settled static is exempt, regardless of its declaring crate.
-    const last: u32 = @intCast(out.len + 1);
+    // Ensure `last` stays strictly above prebuild's `seen` tags (1 and 2).
+    const last: u32 = @max(@as(u32, @intCast(out.len + 1)), 3);
     order.clearRetainingCapacity();
     for (root.tests) |d| {
         if (owner_index.get(d).? != math.maxInt(u32)) {
@@ -954,7 +1642,7 @@ pub fn of(
     for (owners, 0..) |d, i| {
         if (d == root.harness) {
             seen[i] = last;
-            try order.append(work, @intCast(i));
+            try order.append(general, @intCast(i));
         }
     }
     timer.lap("footprint walks");
@@ -968,7 +1656,7 @@ pub fn of(
                     t.outside = try fmt.allocPrint(
                         a,
                         "it uses `{s}`, which the harness changes too",
-                        .{if (def == Def.none) "memory" else graph.q.text(graph.q.name(def))},
+                        .{if (def == Def.none) "memory" else lane0.q.text(lane0.q.name(def))},
                     );
                 }
             }
@@ -994,6 +1682,7 @@ pub fn of(
         }
     }
     for (does, 0..) |x, i| {
+        if (!x.hooks and !(x.sets and !out[i].fixed)) continue;
         for (out, does) |*t, y| {
             if (t.outside == null) {
                 if (x.hooks) t.outside = try fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
@@ -1010,4 +1699,163 @@ pub fn of(
     try together(a, work, out, groups, through);
     timer.report("footprint groups");
     return out;
+}
+
+test "footprint zero-clone bare function hash matches cloned reference" {
+    const t = std.testing;
+    const Case = struct {
+        insts: []const ssa.Inst,
+        has_lhs: bool,
+        has_aux: bool,
+    };
+    const cases = [_]Case{
+        .{ .insts = &.{}, .has_lhs = false, .has_aux = false },
+        .{
+            .insts = &.{
+                .{ .op = .const_u64, .ty = .u64, .lhs = 7, .rhs = 11, .aux = 13 },
+                .{ .op = .add, .ty = .u64, .lhs = 0, .rhs = 0, .aux = 99 },
+                .{ .op = .ret, .ty = .u64, .lhs = 1, .rhs = 0, .aux = 42 },
+            },
+            .has_lhs = false,
+            .has_aux = false,
+        },
+        .{
+            .insts = &.{
+                .{ .op = .str_ptr, .ty = .ptr, .lhs = 100, .rhs = 1, .aux = 2 },
+                .{ .op = .global_addr, .ty = .ptr, .lhs = 200, .rhs = 3, .aux = 4 },
+                .{ .op = .add, .ty = .u64, .lhs = 0, .rhs = 1, .aux = 5 },
+                .{ .op = .extern_addr, .ty = .ptr, .lhs = 300, .rhs = 6, .aux = 7 },
+                .{ .op = .thread_addr, .ty = .ptr, .lhs = 400, .rhs = 8, .aux = 9 },
+            },
+            .has_lhs = true,
+            .has_aux = false,
+        },
+        .{
+            .insts = &.{
+                .{ .op = .call, .ty = .u64, .lhs = 10, .rhs = 11, .aux = 500 },
+                .{ .op = .fn_ptr, .ty = .ptr, .lhs = 12, .rhs = 13, .aux = 600 },
+                .{ .op = .sub, .ty = .u64, .lhs = 0, .rhs = 1, .aux = 700 },
+                .{ .op = .call, .ty = .void, .lhs = 14, .rhs = 15, .aux = 800 },
+            },
+            .has_lhs = false,
+            .has_aux = true,
+        },
+        .{
+            .insts = &.{
+                .{ .op = .str_ptr, .ty = .ptr, .lhs = 111, .rhs = 1, .aux = 222 },
+                .{ .op = .call, .ty = .u64, .lhs = 333, .rhs = 2, .aux = 444 },
+                .{ .op = .fn_ptr, .ty = .ptr, .lhs = 555, .rhs = 3, .aux = 666 },
+                .{ .op = .global_addr, .ty = .ptr, .lhs = 777, .rhs = 4, .aux = 888 },
+                .{ .op = .const_u64, .ty = .u64, .lhs = 999, .rhs = 5, .aux = 1010 },
+                .{ .op = .extern_addr, .ty = .ptr, .lhs = 1111, .rhs = 6, .aux = 1212 },
+                .{ .op = .thread_addr, .ty = .ptr, .lhs = 1313, .rhs = 7, .aux = 1414 },
+                .{ .op = .call, .ty = .void, .lhs = 1515, .rhs = 8, .aux = 1616 },
+            },
+            .has_lhs = true,
+            .has_aux = true,
+        },
+    };
+    for (cases, 0..) |case, idx| {
+        var f: ssa.Function = .{
+            .name = "some::module::fn_name",
+            .param_noalias_mask = @intCast(idx + 1),
+            .profile_count = 42 + idx,
+            .param_count = 2,
+            .ret_type = .u64,
+        };
+        defer f.deinit(t.allocator);
+        f.param_types[0] = .ptr;
+        f.param_types[1] = .u64;
+        for (case.insts) |inst| try f.insts.append(t.allocator, inst);
+        try f.blocks.append(t.allocator, .{
+            .inst_start = 0,
+            .inst_end = @intCast(case.insts.len),
+            .preds_start = 0,
+            .preds_len = 0,
+        });
+        try f.call_args.appendSlice(t.allocator, &.{ 0, 1 });
+
+        var bare = f;
+        bare.name = "";
+        bare.insts = try f.insts.clone(t.allocator);
+        defer bare.insts.deinit(t.allocator);
+        const slice = bare.insts.slice();
+        for (slice.items(.op), slice.items(.lhs), slice.items(.aux)) |op, *lhs, *aux| {
+            switch (op) {
+                .call, .fn_ptr => aux.* = 0,
+                .str_ptr, .global_addr, .extern_addr, .thread_addr => lhs.* = 0,
+                else => {},
+            }
+        }
+        var ref_h: Blake3 = .init(.{});
+        digest.add(&ref_h, bare);
+
+        var fast_h: Blake3 = .init(.{});
+        hashBareFunction(&fast_h, &f, case.has_lhs, case.has_aux);
+        try t.expectEqual(end(&ref_h), end(&fast_h));
+    }
+
+    // Verify packed [2]u32 edge pair bytes match `digest.add(&h, .{ u32, u32 })`.
+    for ([_][2]u32{ .{ 0, 0 }, .{ 1, 7 }, .{ math.maxInt(u32), 123456 } }) |pair| {
+        var ref_h: Blake3 = .init(.{});
+        digest.add(&ref_h, .{ pair[0], pair[1] });
+        var fast_h: Blake3 = .init(.{});
+        fast_h.update(mem.asBytes(&pair));
+        try t.expectEqual(end(&ref_h), end(&fast_h));
+    }
+}
+
+test "footprint split span lookup matches full Span.less search" {
+    const t = std.testing;
+    var spans = [_]Span{
+        .{ .at = 0, .len = 8, .global = false, .kind = .data },
+        .{ .at = 16, .len = 0, .global = false, .kind = .location },
+        .{ .at = 16, .len = 12, .global = false, .kind = .data },
+        .{ .at = 4, .len = 4, .global = true, .kind = .shared },
+        .{ .at = 20, .len = 10, .global = true, .kind = .data },
+    };
+    mem.sortUnstable(Span, &spans, {}, Span.less);
+    const split = sort.partitionPoint(Span, &spans, {}, struct {
+        fn isRodata(_: void, s: Span) bool {
+            return !s.global;
+        }
+    }.isRodata);
+    var m: ssa.Module = .{};
+    const g: Graph = .{
+        .a = t.allocator,
+        .m = &m,
+        .owners = &.{},
+        .spans = &spans,
+        .global_span_start = split,
+        .threads = &.{},
+        .tables = &.{},
+        .nodes = &.{},
+        .lanes = &.{},
+        .team = .{},
+    };
+    for ([_]bool{ false, true }) |global| {
+        for (0..40) |addr| {
+            const at: u32 = @intCast(addr);
+            const n = sort.partitionPoint(
+                Span,
+                &spans,
+                Span{ .at = at, .len = math.maxInt(u32), .global = global, .kind = .shared },
+                struct {
+                    fn before(x: Span, s: Span) bool {
+                        return !Span.less({}, x, s);
+                    }
+                }.before,
+            );
+            const expected: ?Edge = if (n == 0)
+                null
+            else blk: {
+                const s = spans[n - 1];
+                break :blk if (s.global != global or at - s.at > s.len)
+                    null
+                else
+                    .{ .to = @intCast(n - 1), .distance = at - s.at };
+            };
+            try t.expectEqual(expected, g.span(global, at));
+        }
+    }
 }

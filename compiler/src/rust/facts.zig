@@ -14,6 +14,8 @@ const Crate = @import("names/crate.zig").Crate;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
 const SelfKey = @import("types/query.zig").SelfKey;
+const IndexKey = @import("items/index.zig").Key;
+const CrateScope = @import("types/portable.zig").CrateScope;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
@@ -261,6 +263,93 @@ pub const Facts = struct {
         return out.end();
     }
 
+    /// Bucket name for a symbol provider of `kind` and symbol bytes `text`, matching `bucketName(IndexKey.provider(..))`.
+    pub fn providerBucketName(f: *const Facts, kind: IndexKey.ProviderKind, text: []const u8) u128 {
+        var out: Sink = .{};
+        out.wide(f.name(Def.none));
+        out.word(IndexKey.provider_tag);
+        out.word(@backingInt(kind));
+        out.bytes(text);
+        return out.end();
+    }
+
+    fn recordProviderBucket(
+        f: *const Facts,
+        a: A,
+        out: *IdMap(u128, u128),
+        kind: IndexKey.ProviderKind,
+        text: []const u8,
+        def_name: u128,
+        shell: u128,
+    ) A.Error!void {
+        const key = f.providerBucketName(kind, text);
+        const entry = try out.getOrPut(a, key);
+        var sum: Sink = .{};
+        if (entry.found_existing) sum.wide(entry.value_ptr.*);
+        sum.wide(def_name);
+        sum.wide(shell);
+        entry.value_ptr.* = sum.end();
+    }
+
+    fn forEachProviderName(
+        f: *const Facts,
+        c: *const Crate,
+        d: Def,
+        ctx: anytype,
+        comptime emit: fn (@TypeOf(ctx), IndexKey.ProviderKind, []const u8) A.Error!void,
+    ) A.Error!void {
+        const place = c.column(d, .place);
+        if (place.node == .none) return;
+        switch (c.ast(place.buffer).get(place.node)) {
+            .item_fn => |x| if (x.body == .none) return,
+            .item_static => |x| if (x.value == .none) return,
+            else => return,
+        }
+        const m = c.metadata.items[d.index];
+        if (m.asked.contains(.panic_handler)) {
+            return emit(ctx, .hook, "panic_impl");
+        }
+        if (m.asked.contains(.rustc_std_internal_symbol)) {
+            return emit(ctx, .internal, f.db.symbols.get(c.column(d, .name)));
+        }
+        const sym = m.export_name orelse if (m.asked.contains(.no_mangle)) c.column(d, .name) else return;
+        const raw = f.db.symbols.get(sym);
+        try emit(ctx, .exported, raw);
+        // A literal `\x01` symbol normalizes differently on ELF/COFF vs Mach-O; cover both normalized spellings.
+        if (mem.cutPrefix(u8, raw, "\x01")) |lit| {
+            if (lit.len != 0) {
+                try emit(ctx, .exported, lit);
+                if (lit.len > 1 and lit[0] == '_') try emit(ctx, .exported, lit[1..]);
+            }
+        }
+    }
+
+    /// Marks every symbol-provider bucket that contains a definition outside `scope` so scoped caches exclude it.
+    pub fn addForbiddenProviderBuckets(
+        f: *const Facts,
+        a: A,
+        scope: CrateScope,
+        out: *IdMap(u128, void),
+    ) A.Error!void {
+        const Ctx = struct {
+            f: *const Facts,
+            a: A,
+            out: *IdMap(u128, void),
+
+            fn put(ctx: @This(), kind: IndexKey.ProviderKind, text: []const u8) A.Error!void {
+                try ctx.out.put(ctx.a, ctx.f.providerBucketName(kind, text), {});
+            }
+        };
+        for (f.db.crates.unkept[f.crates..], f.crates..) |c, ci| {
+            if (scope.allowsCrate(ci)) continue;
+            for (c.rows.items(.kind), 0..) |kind, i| {
+                if (kind != .fn_ and kind != .static) continue;
+                const d: Def = .{ .crate = @intCast(ci), .index = @intCast(i) };
+                try f.forEachProviderName(c, d, Ctx{ .f = f, .a = a, .out = out }, Ctx.put);
+            }
+        }
+    }
+
     /// By `bucketName`, what each bucket that has something of the program's own holds.
     pub fn buckets(f: *const Facts, a: A) A.Error!IdMap(u128, u128) {
         var out: IdMap(u128, u128) = .empty;
@@ -272,6 +361,31 @@ pub const Facts = struct {
             for (index.defs[e.value_ptr.start..][0..e.value_ptr.len]) |d| sum.wide(f.name(d));
             const key: Bucket = .{ e.key_ptr.owner, e.key_ptr.tag, e.key_ptr.payload, @backingInt(e.key_ptr.name) };
             out.putAssumeCapacity(f.bucketName(key), sum.end());
+        }
+        const Ctx = struct {
+            f: *const Facts,
+            a: A,
+            out: *IdMap(u128, u128),
+            def_name: u128,
+            shell: u128,
+
+            fn put(ctx: @This(), kind: IndexKey.ProviderKind, text: []const u8) A.Error!void {
+                try ctx.f.recordProviderBucket(ctx.a, ctx.out, kind, text, ctx.def_name, ctx.shell);
+            }
+        };
+        for (f.db.crates.unkept[f.crates..], f.crates..) |c, ci| {
+            for (c.rows.items(.kind), 0..) |kind, i| {
+                if (kind != .fn_ and kind != .static) continue;
+                const d: Def = .{ .crate = @intCast(ci), .index = @intCast(i) };
+                const pos = f.position(d).?;
+                try f.forEachProviderName(c, d, Ctx{
+                    .f = f,
+                    .a = a,
+                    .out = &out,
+                    .def_name = f.names[pos],
+                    .shell = f.digests[pos * parts + @backingInt(Part.shell)],
+                }, Ctx.put);
+            }
         }
         return out;
     }

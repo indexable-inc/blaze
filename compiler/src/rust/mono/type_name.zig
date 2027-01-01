@@ -9,8 +9,6 @@ const Args = []const ty.Arg;
 const Writer = std.Io.Writer;
 
 pub fn of(queue: anytype, t: T) anyerror![]const u8 {
-    // Nothing records the names that it reads.
-    if (queue.q.reads) |r| r.touch(.faulty);
     var text: Writer.Allocating = .init(queue.scratch);
     var p: Printer(@TypeOf(queue)) = .{ .queue = queue, .ts = queue.ts, .w = &text.writer };
     p.term(t) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
@@ -30,11 +28,15 @@ pub fn Printer(comptime Queue: type) type {
         /// constant around it.
         fn parent(p: *Self, d: Def) ?Def {
             const q = p.queue.q;
+            q.read(d, .shell);
             var at = q.parent(d) orelse return null;
-            while (q.kind(at) == .module and q.name(at) == .empty) at = switch (q.column(at, .const_context)) {
-                .block => |body| body,
-                else => q.parent(at) orelse return at,
-            };
+            while (q.kind(at) == .module and q.name(at) == .empty) {
+                q.read(at, .shell);
+                at = switch (q.column(at, .const_context)) {
+                    .block => |body| body,
+                    else => q.parent(at) orelse return at,
+                };
+            }
             return at;
         }
 
@@ -55,6 +57,7 @@ pub fn Printer(comptime Queue: type) type {
         /// `args` are those of `d`, or none for an item around the one that has them.
         pub fn path(p: *Self, d: Def, args: Args) anyerror!void {
             const q = p.queue.q;
+            q.read(d, .shell);
             if (q.kind(d) == .impl) return p.impl(d, args);
             const up = p.parent(d) orelse return p.w.writeAll(q.text(q.name(d)));
             if (p.omit_arguments) return p.simple(d, up, &.{});
@@ -328,7 +331,10 @@ pub fn Printer(comptime Queue: type) type {
             var principal: ?@FieldType(ty.Kind, "exists_trait") = null;
             for (preds) |pred| switch (p.ts.get(pred.term())) {
                 .exists_trait => |x| principal = x,
-                .exists_projection => |x| try items.append(a, .{ .name = q.text(q.name(x.def)), .term = pred.term() }),
+                .exists_projection => |x| {
+                    q.read(x.def, .shell);
+                    try items.append(a, .{ .name = q.text(q.name(x.def)), .term = pred.term() });
+                },
                 .exists_auto => |x| {
                     var text: Writer.Allocating = .init(a);
                     var inner: Self = .{ .queue = p.queue, .ts = p.ts, .w = &text.writer };
@@ -537,6 +543,7 @@ pub fn Printer(comptime Queue: type) type {
                             try w.writeAll(" { ");
                             for (variant.fields, parts, 0..) |field, part, i| {
                                 if (i != 0) try w.writeAll(", ");
+                                q.read(field, .shell);
                                 try w.print("{s}: ", .{q.text(q.name(field))});
                                 try p.term(part.term());
                             }
