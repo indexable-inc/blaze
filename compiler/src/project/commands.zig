@@ -3192,6 +3192,7 @@ pub fn make(
         times.write += now() - start;
         try modules.append(a, out);
     }
+    try shelf.finish(scratchBacking(), .{ .pool = workers });
     // Nobody notes the archives and the system's libraries that a script asked for. An open condition is told at each
     // build, so this one is not remembered as done. A build that skipped native codegen for any test harness leaves the
     // old binary on disk, so do not mark it settled.
