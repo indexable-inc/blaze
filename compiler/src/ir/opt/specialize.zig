@@ -109,6 +109,12 @@ pub const Variants = struct {
         return clone;
     }
 
+    pub const RedirectResult = union(enum) {
+        none,
+        redirected: struct { clone_idx: u8, created: bool },
+        blocked: u8,
+    };
+
     pub fn redirect(
         self: *Variants,
         a: std.mem.Allocator,
@@ -116,23 +122,27 @@ pub const Variants = struct {
         id: usize,
         i: usize,
         target: u32,
-    ) !void {
+    ) !RedirectResult {
         const mask = computeMask(module, id, i, target);
-        if (mask == 0) return;
+        if (mask == 0) return .none;
         const f = &module.functions.items[target];
         const caller = &module.functions.items[id];
         const args = caller.physicalArgs(i);
         const targets = caller.insts.items(.aux);
         var variants: usize = 0;
+        var second_variant_idx: u8 = 0;
         for (self.keys[0..self.count], 0..) |*prior, j| {
             if (prior.target != target) continue;
             variants += 1;
+            if (variants == 2) second_variant_idx = @intCast(j);
             if (prior.mask == mask and prior.matches(caller, args)) {
                 targets[i] = @intCast(self.first + j);
-                return;
+                return .{ .redirected = .{ .clone_idx = @intCast(j), .created = false } };
             }
         }
-        if (variants >= 2 or self.count == max_clones) return;
+        if (variants >= 2) return .{ .blocked = second_variant_idx };
+        if (self.count == max_clones) return .{ .blocked = max_clones - 1 };
+        const clone_idx: u8 = @intCast(self.count);
         const key = &self.keys[self.count];
         key.* = .{ .target = target, .mask = mask };
         var clone = try f.clone(a);
@@ -148,6 +158,7 @@ pub const Variants = struct {
         }
         targets[i] = try module.addFunction(a, clone);
         self.count += 1;
+        return .{ .redirected = .{ .clone_idx = clone_idx, .created = true } };
     }
 };
 
