@@ -119,7 +119,7 @@ test "rust.names an eager foreign macro forwarded by a transparent template keep
 test "rust.names an eager foreign macro inside a transparent wrapper of concat stands at the wrapper" {
     try expectEagerLocations(
         \\#[rustc_macro_transparency = "transparent"]
-        \\pub macro wrap($x:ident) { concat!(provider::inspect!(crate $x)) }
+        \\pub macro wrap($x:ident) { concat!(provider::inspect!(crate marker $x)) }
         \\const S: &str = wrap!(argument);
     , "wrap!");
     try expectEagerLocations(
@@ -139,7 +139,7 @@ test "rust.names an eager foreign macro inside a transparent wrapper of concat s
 fn expectEagerLocations(comptime source: Str, comptime call: Str) !void {
     const provider =
         \\#[proc_macro] pub fn inspect() {}
-        \\#[macro_export] macro_rules! emit { ($x:ident) => { crate::inspect!(crate $x) } }
+        \\#[macro_export] macro_rules! emit { ($x:ident) => { crate::inspect!(crate marker $x) } }
     ;
     const caller =
         \\pub use provider::inspect;
@@ -152,10 +152,11 @@ fn expectEagerLocations(comptime source: Str, comptime call: Str) !void {
         fn run(_: *anyopaque, c: *names.Crate, calls: []const proc.Call, answers: []proc.Answer) !void {
             try t.expectEqual(1, calls.len);
             const input = calls[0].input;
-            try t.expectEqual(2, input.last - input.first);
-            for ([_]Str{ call, "argument" }, input.first..) |want, i| {
+            try t.expectEqual(3, input.last - input.first);
+            try t.expectEqual(.root, input.view.origin(input.first).context);
+            try t.expectEqual(.root, input.view.origin(input.last - 1).context);
+            for ([_]Str{ call, call, "argument" }, input.first..) |want, i| {
                 const origin = input.view.origin(@intCast(i));
-                try t.expectEqual(.root, origin.context);
                 const spot = try c.findOrigin(origin) orelse (try c.find(calls[0].at, null)).?;
                 try t.expectEqual(mem.find(u8, caller, want).?, spot.offset);
             }

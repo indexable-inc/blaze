@@ -118,6 +118,27 @@ test "rust.names a captured path needs no `::` before its arguments, also after 
     );
 }
 
+test "rust.names a tracked call made by a transparent foreign macro reports the invocation" {
+    const dep =
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro call($f:ident) { $f() }
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro pass($($t:tt)*) { $($t)* }
+    ;
+    const caller =
+        \\#![no_main]
+        \\#[lang="sized"] trait Sized {}
+        \\#[lang="panic_location"] struct Location<'a> { filename: &'a str, line: u32, col: u32 }
+        \\#[rustc_intrinsic] fn caller_location() -> &'static Location<'static>;
+        \\#[track_caller] fn tracked() -> i32 { caller_location().line as i32 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\
+    ;
+    const editions = [2]ids.Edition{ .rust2024, .rust2024 };
+    try expectAcross(dep, caller ++ "dep::pass!(\n    tracked()\n) }", editions, 8);
+    try expectAcross(dep, caller ++ "dep::call!(\n    tracked\n) }", editions, 7);
+}
+
 test "rust.names an argument of a macro is read in the edition of the crate that wrote it" {
     const dep =
         "#[macro_export] macro_rules! join { ($l:expr, $r:expr $(,)?) => { $l | $r } } #[macro_export] macro_rules! either { ($a:ty | $b:ty) => { 1 } }";
