@@ -33,9 +33,97 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
         defer arena.deinit();
         if (!try round(a, f, arena.allocator())) break;
         _ = try cfg.simplify(a, f, arena.allocator(), null);
+        // Rotating a constant-trip loop turns its pre-loop header phis into single-predecessor
+        // copies (e.g. `0 < 64`). Fold those constants so `cfg.simplify` drops the dead guard
+        // edge and collapses exit phis before register allocation.
+        for (0..4) |_| {
+            if (!foldConstants(f)) break;
+            if (!try cfg.simplify(a, f, arena.allocator(), null)) break;
+        }
         changed = true;
     }
     return changed;
+}
+
+fn isWordOrPtr(ty: ssa.IrType) bool {
+    return ty == .u64 or ty == .ptr or ty == .i1;
+}
+
+/// Peels up to 8 same-type word/pointer `.copy` hops so narrow copies (e.g. `u16`) are never bypassed
+/// and long copy chains stay bounded.
+fn peelWordCopy(f: *const F, start: ssa.ValueId) ssa.ValueId {
+    const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
+    var v = start;
+    for (0..8) |_| {
+        if (v >= ops.len or ops[v] != .copy or !isWordOrPtr(tys[v])) break;
+        const next = f.insts.items(.lhs)[v];
+        if (next >= ops.len or tys[next] != tys[v]) break;
+        v = next;
+    }
+    return v;
+}
+
+fn foldConstants(f: *F) bool {
+    const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
+    var folded_branch = false;
+    for (0..4) |_| {
+        var any = false;
+        for (f.blocks.items) |blk| {
+            for (blk.inst_start + 1..blk.inst_end) |i| {
+                const x = f.insts.get(i);
+                if (x.op == .branch) {
+                    if (x.lhs < ops.len and isWordOrPtr(tys[x.lhs])) {
+                        const orig = peelWordCopy(f, x.lhs);
+                        if (ops[orig] == .const_u64 and isWordOrPtr(tys[orig])) {
+                            if (orig != x.lhs) f.insts.items(.lhs)[i] = orig;
+                            folded_branch = true;
+                        }
+                    }
+                    continue;
+                }
+                if (x.op == .select) {
+                    if (isWordOrPtr(x.ty) and x.lhs < ops.len and isWordOrPtr(tys[x.lhs])) {
+                        const orig = peelWordCopy(f, x.lhs);
+                        if (ops[orig] == .const_u64 and isWordOrPtr(tys[orig])) {
+                            const chosen = if (f.insts.get(orig).constVal() != 0) x.rhs else x.aux;
+                            if (chosen < ops.len and tys[chosen] == x.ty) {
+                                f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = chosen });
+                                any = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (x.op.isBinary() and isWordOrPtr(x.ty) and
+                    x.lhs < ops.len and x.rhs < ops.len and
+                    isWordOrPtr(tys[x.lhs]) and isWordOrPtr(tys[x.rhs]))
+                {
+                    const l = peelWordCopy(f, x.lhs);
+                    const r = peelWordCopy(f, x.rhs);
+                    if (ops[l] == .const_u64 and ops[r] == .const_u64 and
+                        isWordOrPtr(tys[l]) and isWordOrPtr(tys[r]))
+                    {
+                        if (ssa.meaning.binary(x.op, f.insts.get(l).constVal(), f.insts.get(r).constVal())) |val| {
+                            f.insts.set(i, ssa.Inst.makeConst(x.ty, val));
+                            any = true;
+                        }
+                    } else if (l == r and x.op.isCompare()) {
+                        const eq_val: u64 = switch (x.op) {
+                            .cmp_eq, .cmp_le, .cmp_ule => 1,
+                            .cmp_ne, .cmp_lt, .cmp_ult => 0,
+                            else => continue,
+                        };
+                        f.insts.set(i, ssa.Inst.makeConst(x.ty, eq_val));
+                        any = true;
+                    }
+                }
+            }
+        }
+        if (!any) break;
+    }
+    return folded_branch;
 }
 
 fn round(a: A, f: *F, s: A) !bool {
@@ -187,4 +275,93 @@ test "a loop right behind the question of another keeps its one way in" {
     var f = try b.finish();
     defer f.deinit(a);
     try t.expect(!try run(a, &f, a));
+}
+
+test "rotating a constant-trip loop folds its pre-loop guard and drops dead exit phis" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]struct { start: u64, limit: u64, expect_loop: bool }{
+        .{ .start = 0, .limit = 64, .expect_loop = true },
+        .{ .start = 64, .limit = 64, .expect_loop = false },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "const_trip", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const top = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const seed = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(case.start));
+        try b.writeVar(1, entry, seed);
+        try b.jump(top);
+        b.switchToBlock(top);
+        const i = try b.readVar(0, top);
+        const acc = try b.readVar(1, top);
+        try b.branch(try b.cmp(.cmp_ult, i, try b.constU64(case.limit)), body, exit);
+        b.switchToBlock(body);
+        try b.writeVar(1, body, try b.add(acc, i));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(top);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const rot_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[rot_id];
+        try t.expect(try run(a, f, a));
+        try ssa.validateFunc(a, f, null);
+        if (case.expect_loop) {
+            // Pre-loop guard folded to an unconditional jump, leaving one branch (the back-edge) and no exit phi.
+            try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+            try t.expectEqual(ssa.Op.jump, f.terminator(0).op);
+            const exit_blk = f.blocks.items[f.blocks.items.len - 1];
+            try t.expect(f.insts.items(.op)[exit_blk.inst_start + 1] != .phi);
+        } else {
+            // Zero-trip guard folded directly to `exit`, eliminating the entire loop.
+            try t.expectEqual(@as(usize, 1), f.blocks.items.len);
+            try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+        }
+        var vm = ssa.Interp.init(a, &m, .{ .fuel = 10_000 });
+        const want = try (try vm.call(orig_id, &.{.{ .word = 7 }})).bits();
+        const got = try (try vm.call(rot_id, &.{.{ .word = 7 }})).bits();
+        try t.expectEqual(want, got);
+    }
+    // Narrow `.u16` select and trapping `udiv(1, 0)` must not be folded across widths or past division by zero.
+    {
+        var b = try ssa.SsaBuilder.init(a, "narrow_and_div0", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const top = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(top);
+        b.switchToBlock(top);
+        const i = try b.readVar(0, top);
+        const narrow = try b.select(
+            .u16,
+            try b.cmp(.cmp_eq, i, try b.constU64(0)),
+            try b.constU64(65536),
+            try b.constU64(1),
+        );
+        try b.branch(narrow, body, exit);
+        b.switchToBlock(body);
+        _ = try b.udiv(try b.constU64(1), i);
+        try b.writeVar(0, body, try b.add(i, n));
+        try b.jump(top);
+        b.switchToBlock(exit);
+        try b.ret(i);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try t.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .select) != null);
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .udiv) != null);
+    }
 }
