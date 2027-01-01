@@ -146,16 +146,14 @@ fn memoryOp(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
     } else if (off <= math.maxInt(i32) and isGpReg(c.loc[x.lhs])) {
         base = reg(c.loc[x.lhs]);
         disp = @intCast(off);
-    } else if (c.f.insts.items(.op)[x.lhs] == .stack_alloc and
-        c.loc[x.lhs].tag == .stack_obj and
-        width != 0 and
-        width <= 8 and
-        off <= c.f.insts.items(.lhs)[x.lhs] and
-        width <= c.f.insts.items(.lhs)[x.lhs] - off and
-        off <= @as(u32, math.maxInt(i32)) - c.loc[x.lhs].val)
-    {
-        base = .rsp;
-        disp = @intCast(c.loc[x.lhs].val + off);
+    } else if (off <= math.maxInt(i32) and width != 0 and width <= 8) {
+        if (c.stackSlotAddr(x.lhs, @intCast(off), width, true)) |sa| {
+            base = sa.base;
+            disp = sa.disp;
+        } else {
+            try c.read(x.lhs, base);
+            disp = @intCast(off);
+        }
     } else {
         try c.read(x.lhs, base);
         // x86 sign-extends disp32, while SSA offsets are unsigned.
@@ -210,15 +208,8 @@ fn resolveLoadAddr(c: *Lower, x: ssa.Inst) CodegenError!struct { base: Reg, disp
     if (off <= math.maxInt(i32) and isGpReg(c.loc[x.lhs])) {
         return .{ .base = reg(c.loc[x.lhs]), .disp = @intCast(off) };
     }
-    if (c.f.insts.items(.op)[x.lhs] == .stack_alloc and
-        c.loc[x.lhs].tag == .stack_obj and
-        width != 0 and
-        width <= 8 and
-        off <= c.f.insts.items(.lhs)[x.lhs] and
-        width <= c.f.insts.items(.lhs)[x.lhs] - off and
-        off <= @as(u32, math.maxInt(i32)) - c.loc[x.lhs].val)
-    {
-        return .{ .base = .rsp, .disp = @intCast(c.loc[x.lhs].val + off) };
+    if (off <= math.maxInt(i32) and width != 0 and width <= 8) {
+        if (c.stackSlotAddr(x.lhs, @intCast(off), width, true)) |sa| return .{ .base = sa.base, .disp = sa.disp };
     }
     const base: Reg = .r10;
     try c.read(x.lhs, base);
@@ -320,8 +311,9 @@ fn tryFoldMemFp(
     return true;
 }
 
-/// Resolves an indexed-memory base operand, folding a local `.stack_obj` directly into `.rsp`
-/// with checked `i32` displacement (and object-bounds checking when no SIB index is present).
+/// Resolves an indexed-memory base operand, folding a local `.stack_obj` or rematerialized
+/// `add(stack_alloc, imm)` directly into `[rsp/rbp + disp]` with checked `i32` displacement
+/// (and object-bounds checking when no SIB index is present).
 fn resolveIndexedBase(
     c: *Lower,
     base_id: u32,
@@ -329,14 +321,9 @@ fn resolveIndexedBase(
     has_index: bool,
     width: u32,
 ) CodegenError!struct { base: Reg, disp: i32 } {
-    const loc = c.loc[base_id];
-    if (!c.strict and loc.tag == .stack_obj and c.f.insts.items(.op)[base_id] == .stack_alloc) {
-        const bounds_ok = has_index or
-            (disp >= 0 and width != 0 and @as(u64, @intCast(disp)) + width <= c.f.insts.items(.lhs)[base_id]);
-        if (bounds_ok) {
-            if (math.cast(i32, @as(i64, loc.val) + disp)) |total| {
-                return .{ .base = .rsp, .disp = total };
-            }
+    if (has_index or width != 0) {
+        if (c.stackSlotAddr(base_id, disp, if (has_index) 0 else width, !has_index)) |sa| {
+            return .{ .base = sa.base, .disp = sa.disp };
         }
     }
     return .{ .base = try c.regOr(base_id, .r10), .disp = disp };
@@ -21386,6 +21373,72 @@ test "x86 vector stack slots use direct rsp/rbp addressing without lea" {
                 try t.expectEqual(expected_lane1, run256(&src32, &dst32));
                 try t.expectEqualSlices(u8, &src32, &dst32);
             }
+        }
+    }
+}
+
+test "x86 scalar loads and stores address remat stack offsets directly" {
+    const t = testing;
+    const a = t.allocator;
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. Over-aligned 64-byte stack buffer accessed via remat `add(buf, 16)` across scalar
+    //    `store64`, `store8`, `load64`, `load8`, folded memory-ALU `add`, and indexed `gep` -> zero `lea`.
+    const fn_scalar_remat = blk: {
+        var b = try ssa.SsaBuilder.init(a, "scalar_remat_stack", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const idx = try b.param(2);
+        const buf = try b.stackAlloc(64, 32);
+        try b.store64(try b.add(buf, try b.constU64(16)), x, 0);
+        try b.store64(try b.add(buf, try b.constU64(16)), y, 8);
+        try b.store64(try b.add(buf, try b.constU64(16)), try b.constU64(0x2a), 16);
+        try b.store8(try b.add(buf, try b.constU64(16)), try b.constU64(7), 24);
+        const v_alu = try b.bitXor(x, try b.load64(try b.add(buf, try b.constU64(16)), 8));
+        const v_byte = try b.load8(try b.add(buf, try b.constU64(16)), 24);
+        const elem_ptr = try b.gep(try b.add(buf, try b.constU64(16)), idx, 8);
+        const v_idx = try b.load64(elem_ptr, 0);
+        const direct_check = try b.load64(buf, 24);
+        try b.ret(try b.bitXor(try b.bitXor(v_alu, v_byte), try b.bitXor(v_idx, direct_check)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const countLea = struct {
+        fn scan(bytes: []const u8) usize {
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var lea: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos) orelse break;
+                var at: usize = pos;
+                if (at < s.next and (bytes[at] & 0xf0) == 0x40) at += 1;
+                if (at < s.next and bytes[at] == 0x8d) lea += 1;
+                pos = s.next;
+            }
+            return lea;
+        }
+    }.scan;
+
+    for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+        try t.expectEqual(@as(usize, 0), countLea(code.functionBytes(fn_scalar_remat)));
+
+        if (mode == .native and comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const run = try arena.getFn(
+                *const fn (u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                fn_scalar_remat,
+            );
+            // idx = 0 -> v_idx = x; v_alu = x ^ y; v_byte = 7; direct_check = buf[24] = y
+            try t.expectEqual(@as(u64, ((100 ^ 200) ^ 7) ^ (100 ^ 200)), run(100, 200, 0));
+            // idx = 2 -> v_idx = 0x2a
+            try t.expectEqual(@as(u64, ((100 ^ 200) ^ 7) ^ (0x2a ^ 200)), run(100, 200, 2));
         }
     }
 }
