@@ -3937,6 +3937,27 @@ fn emitShift(c: *Lower, i: usize, x: ssa.Inst, narrow32_src: ?u32) CodegenError!
     return .rax;
 }
 
+const TwoLeaScales = struct { first: enc.Scale, second: enc.Scale };
+
+fn twoLeaGepScales(stride: u64) ?TwoLeaScales {
+    return switch (stride) {
+        3 => .{ .first = .x2, .second = .x1 },
+        5 => .{ .first = .x4, .second = .x1 },
+        6 => .{ .first = .x2, .second = .x2 },
+        9 => .{ .first = .x8, .second = .x1 },
+        10 => .{ .first = .x4, .second = .x2 },
+        12 => .{ .first = .x2, .second = .x4 },
+        16 => .{ .first = .x1, .second = .x8 },
+        18 => .{ .first = .x8, .second = .x2 },
+        20 => .{ .first = .x4, .second = .x4 },
+        24 => .{ .first = .x2, .second = .x8 },
+        36 => .{ .first = .x8, .second = .x4 },
+        40 => .{ .first = .x4, .second = .x8 },
+        72 => .{ .first = .x8, .second = .x8 },
+        else => null,
+    };
+}
+
 fn emitMul(c: *Lower, dst: Loc, x: ssa.Inst, narrow32: bool) CodegenError!Reg {
     const a = c.a;
     const b = c.b;
@@ -3955,6 +3976,13 @@ fn emitMul(c: *Lower, dst: Loc, x: ssa.Inst, narrow32: bool) CodegenError!Reg {
     if (mul_imm) |v| {
         const src = try c.regOr(lhs, target);
         if (direct) {
+            if (v == -1 and target == src) {
+                if (narrow32)
+                    try enc.neg32(b, a, target)
+                else
+                    try enc.neg64(b, a, target);
+                return target;
+            }
             const lea_scale: ?enc.Scale = switch (v) {
                 3 => .x2,
                 5 => .x4,
@@ -4158,6 +4186,11 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
             return target;
         }
         const base = try c.regOr(x.lhs, .r10);
+        if (twoLeaGepScales(x.aux)) |pair| {
+            try enc.leaIndexed64(b, a, .r11, idx, idx, pair.first, 0);
+            try enc.leaIndexed64(b, a, target, base, .r11, pair.second, 0);
+            return target;
+        }
         if (math.cast(i32, x.aux)) |k| {
             try enc.imulImm64(b, a, .r11, idx, k);
             try enc.leaIndexed64(b, a, target, base, .r11, .x1, 0);
@@ -9092,7 +9125,11 @@ test "x86 validator rejects swapped cmov/gep operands and rsp destinations" {
                 var s = self.isa.decode(pos) orelse return null;
                 switch (self.kind) {
                     .swap_cmov => if (s.kind == .op and s.order == .choose) mem.swap(u8, &s.a, &s.b),
-                    .swap_gep_imul => if (s.kind == .op and s.order == .arith and s.a == regalloc_check.NO) {
+                    .swap_gep_imul => if (s.kind == .op and
+                        s.order == .arith and
+                        (s.a == regalloc_check.NO or s.a == s.b))
+                    {
+                        if (s.a == s.b) s.a = self.other_reg;
                         s.b = self.other_reg;
                     },
                     .bad_select_test => if (s.kind == .op and s.flags_out and s.rd == regalloc_check.NO) {
@@ -9146,9 +9183,9 @@ test "x86 validator rejects swapped cmov/gep operands and rsp destinations" {
         out.deinit(a);
         if (check.on) try t.expectEqual([2]u32{ 1, 0 }, .{ w.refused, w.passed });
     }
-    // Swapped base/index in non-power-of-two GEP (stride 12) and large strides (> maxInt(i32), even & odd),
-    // plus forced-spill live execution so `idx` lives in scratch r11.
-    for ([_]u32{ 12, 0x8000_0000, 0x8000_0001 }) |stride| {
+    // Swapped base/index in two-LEA GEP (stride 12), imul GEP (stride 14), and large strides (> maxInt(i32), even &
+    // odd), plus forced-spill live execution so `idx` lives in scratch r11.
+    for ([_]u32{ 12, 14, 0x8000_0000, 0x8000_0001 }) |stride| {
         var m = ssa.Module{};
         defer m.deinit(a);
         var b = try ssa.SsaBuilder.init(a, "gep", &.{ .ptr, .u64 }, .u64);
@@ -20911,6 +20948,106 @@ test "x86 multi-use shl folds into scaled SIB loads and stores" {
             try t.expectEqual(@as(u32, 33), dst_buf[2]);
             try t.expectEqual(@as(u64, 33 + 30), runStack(&a_buf, 2));
             try t.expectEqual(@as(u64, 33 ^ 8), runKept(&a_buf, &b_buf, 2));
+        }
+    }
+}
+
+test "x86 two-LEA gep strides and in-place neg for mul by -1" {
+    const t = testing;
+    const a = t.allocator;
+    const strides = [_]u32{ 3, 5, 6, 9, 10, 12, 16, 18, 20, 24, 36, 40, 72 };
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var gep_fns: [strides.len]ssa.FnId = undefined;
+    for (strides, 0..) |stride, k| {
+        var b = try ssa.SsaBuilder.init(a, "gep", &.{ .ptr, .u64 }, .ptr);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.gep(try b.param(0), try b.param(1), stride));
+        gep_fns[k] = try m.addFunction(a, try b.finish());
+    }
+    const fn_same = blk: {
+        var b = try ssa.SsaBuilder.init(a, "gep_same", &.{.u64}, .ptr);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        try b.ret(try b.gep(p, p, 24));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const fn_other = blk: {
+        var b = try ssa.SsaBuilder.init(a, "gep_48", &.{ .ptr, .u64 }, .ptr);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.gep(try b.param(0), try b.param(1), 48));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const fn_neg = blk: {
+        var b = try ssa.SsaBuilder.init(a, "mul_neg1", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.mul(try b.param(0), try b.constU64(@bitCast(@as(i64, -1)))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const countOps = struct {
+        fn scan(bytes: []const u8) struct { lea: usize, imul_imm: usize, neg: usize } {
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var lea: usize = 0;
+            var imul_imm: usize = 0;
+            var neg: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos) orelse break;
+                var at: usize = pos;
+                if (at < s.next and (bytes[at] & 0xf0) == 0x40) at += 1;
+                if (at < s.next) {
+                    const op = bytes[at];
+                    if (op == 0x8d) lea += 1;
+                    if (op == 0x69 or op == 0x6b) imul_imm += 1;
+                    if (op == 0xf7 and at + 1 < s.next and ((bytes[at + 1] >> 3) & 7) == 3) neg += 1;
+                }
+                pos = s.next;
+            }
+            return .{ .lea = lea, .imul_imm = imul_imm, .neg = neg };
+        }
+    }.scan;
+
+    for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+
+        for (gep_fns) |fid| {
+            const c = countOps(code.functionBytes(fid));
+            try t.expectEqual(@as(usize, 0), c.imul_imm);
+            try t.expect(c.lea >= 2);
+        }
+        const c_same = countOps(code.functionBytes(fn_same));
+        try t.expectEqual(@as(usize, 0), c_same.imul_imm);
+        try t.expect(c_same.lea >= 2);
+
+        const c_other = countOps(code.functionBytes(fn_other));
+        try t.expectEqual(@as(usize, 1), c_other.imul_imm);
+
+        const c_neg = countOps(code.functionBytes(fn_neg));
+        try t.expectEqual(@as(usize, 0), c_neg.imul_imm);
+        try t.expectEqual(@as(usize, 1), c_neg.neg);
+
+        if (mode == .native and comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            for (strides, gep_fns) |stride, fid| {
+                const run = try arena.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, fid);
+                try t.expectEqual(@as(u64, 1000 +% 7 *% @as(u64, stride)), run(1000, 7));
+                try t.expectEqual(@as(u64, 0x1234 +% 13 *% @as(u64, stride)), run(0x1234, 13));
+            }
+            const runSame = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, fn_same);
+            try t.expectEqual(@as(u64, 17 *% 25), runSame(17));
+            const runOther = try arena.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, fn_other);
+            try t.expectEqual(@as(u64, 500 +% 9 *% 48), runOther(500, 9));
+            const runNeg = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, fn_neg);
+            try t.expectEqual(@as(u64, @bitCast(@as(i64, -42))), runNeg(42));
+            try t.expectEqual(@as(u64, 0), runNeg(0));
         }
     }
 }

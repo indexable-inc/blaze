@@ -1716,7 +1716,13 @@ pub fn For(comptime Isa: type) type {
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
                 // The instruction changes its second register, so a value that it computes itself comes last.
                 .select => if (c.deferred[c.rhs[i]]) try c.pair(.choose, x, r) else try c.pair(.choose, r, x),
-                .gep => if (c.aux[i] != 1 or c.changedOperand(c.rhs[i])) try c.pair(.arith, l, r),
+                .gep => {
+                    if (c.aux[i] != 1 or c.changedOperand(c.rhs[i])) try c.pair(.arith, l, r);
+                    if (c.in.abi.x86) switch (c.aux[i]) {
+                        3, 5, 6, 9, 10, 12, 18, 20, 24, 36, 40, 72 => try c.pair(.arith, r, r),
+                        else => {},
+                    };
+                },
                 .add, .bit_and, .bit_or, .bit_xor => {
                     const ls = c.shiftOperand(c.lhs[i]);
                     const rs = c.shiftOperand(c.rhs[i]);
