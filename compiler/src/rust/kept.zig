@@ -31,6 +31,7 @@ const ArrayList = std.ArrayList;
 const heap = std.heap;
 const stored = @import("body/stored.zig");
 const meta = std.meta;
+const math = std.math;
 
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 const Wanted = union(enum) {
@@ -87,6 +88,8 @@ pub const Kept = struct {
     a: A,
     /// Mutex wrapper backing `Side.decode`: wraps `a` by default, or the shelf arena when `decode_in_shelf` is true.
     locked: LockedAllocator,
+    /// Mutex wrapper backing `Side.seed_decode`: wraps the shelf arena when `seed_decode_in_shelf` is true, else `a`.
+    seed_locked: LockedAllocator,
     backing: A,
     db: *DB,
     team: Team,
@@ -115,12 +118,22 @@ pub const Kept = struct {
     positions: bool = false,
     proof: ?reuse.Key = null,
     shared: ?*Shared = null,
+    /// Optional validated shared library-prefix seed layered underneath a thin per-target overlay.
+    seed: ?*const LoadedSeed = null,
+    /// True when this target opened from a thin per-target overlay file.
+    thin: bool = false,
+    /// Graph hash of the active opened `instances-1` file (used when `reuse.from_seed` emits a thin overlay).
+    graph_key: ?reuse.Key = null,
     /// True when `reuse.old` and `reuse.places` are borrowed from a shelf-owned `LoadedSeed` arena.
     borrowed_donor: bool = false,
     /// True when `Side.decode` allocates directly into the shelf arena so `.held` records promote zero-copy.
     decode_in_shelf: bool = false,
+    /// True when `Side.seed_decode` allocates directly into the shelf arena so `.seed` records promote zero-copy.
+    seed_decode_in_shelf: bool = false,
     /// Optional read-only file mapping backing `reuse.old` and `file`, released in `close`.
     mapped: ?[]align(heap.page_size_min) const u8 = null,
+    /// Optional read-only file mapping backing `seed` on single-target loads, released in `close`.
+    seed_mapped: ?[]align(heap.page_size_min) const u8 = null,
 
     /// Global terms belong to this database. Only the completed program
     /// publishes, so workers of the next one need no lock.
@@ -152,16 +165,40 @@ pub const Kept = struct {
         rows: IdMap(u128, u32),
         row_count: usize,
         lost: u32,
+        limit: usize,
+        graph_key: reuse.Key,
     };
 
     pub const SharedSaved = struct {
         parts: []const S,
         units: usize,
+        graph_key: reuse.Key,
+        names: IdMap(u128, void) = .empty,
+    };
+
+    /// How `saveThin` selects shared library rows to omit from a per-target thin overlay.
+    pub const Thin = union(enum) {
+        /// Omit rows already present in `k.seed` (or in `k.rows` when `k.reuse.from_seed`).
+        seed: void,
+        /// Omit rows in the exact name set just written to `lib-*` by `saveSharedWith`.
+        written: struct { graph_key: reuse.Key, names: IdMap(u128, void) },
+        /// Cold multi-target build: omit rows whose reads stay strictly below `limit` and will be written at `finish`.
+        scope: struct { world_key: portable.Key, limit: usize },
     };
 
     const From = record.From;
     const Used = struct { name: u128, key: T, record: *const Record, from: From };
-    const Head = extern struct { magic: u64 = 0x33736e69_6f625a42, graph: u64, lost: u32, program: u32 = 0 };
+    const thin_none: u32 = 0;
+    const thin_seed_graph: u32 = 1;
+    const thin_scope_facts: u32 = 2;
+    const Head = extern struct {
+        magic: u64 = 0x34736e69_6f625a42,
+        graph: u64,
+        lost: u32,
+        program: u32 = 0,
+        thin: u32 = 0,
+        omitted: u32 = 0,
+    };
 
     /// Fallback shared library-prefix instances-1 file used when the target's own file misses.
     pub const Seed = struct {
@@ -173,11 +210,17 @@ pub const Kept = struct {
     const Parsed = struct {
         head: Head,
         graph: []align(16) const u8,
+        receipt_key: ?reuse.Key = null,
+        omitted: []align(16) const u128 = &.{},
         body: []align(8) const u8,
     };
 
     pub const header_probe_size = start + reuse.head_size;
     pub const body_probe_size = @sizeOf(portable.Header);
+
+    comptime {
+        assert(@sizeOf(Head) == start);
+    }
 
     fn passKey(given: portable.Key) portable.Key {
         var key = given;
@@ -190,6 +233,11 @@ pub const Kept = struct {
         return reuse.Reuse.worldKey(db, facts, passKey(given), limit);
     }
 
+    pub fn isThinFile(bytes: []align(16) const u8) bool {
+        const f = parseFile(bytes) orelse return false;
+        return f.head.thin != 0;
+    }
+
     fn parseFile(bytes: []align(16) const u8) ?Parsed {
         if (bytes.len < @sizeOf(Head)) return null;
         const head = mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
@@ -200,9 +248,35 @@ pub const Kept = struct {
         {
             return null;
         }
+        if (head.thin > thin_scope_facts) return null;
+        if (head.thin == thin_none and head.omitted != 0) return null;
+        if (head.thin == thin_scope_facts and head.omitted == 0) return null;
         const graph: []align(16) const u8 = @alignCast(bytes[start..][0..@intCast(head.graph)]);
-        const body: []align(8) const u8 = @alignCast(bytes[start + graph.len + pad(graph.len) ..]);
-        return .{ .head = head, .graph = graph, .body = body };
+        const after_graph = start + graph.len + pad(graph.len);
+        var receipt_key: ?reuse.Key = null;
+        var omitted: []align(16) const u128 = &.{};
+        var body_offset = after_graph;
+        if (head.thin != thin_none and head.omitted != 0) {
+            const rem = bytes.len - after_graph;
+            if (rem < @sizeOf(reuse.Key)) return null;
+            const omitted_count: usize = head.omitted;
+            if (omitted_count > (rem - @sizeOf(reuse.Key)) / @sizeOf(u128)) return null;
+            const omitted_bytes = omitted_count * @sizeOf(u128);
+            receipt_key = bytes[after_graph..][0..@sizeOf(reuse.Key)].*;
+            const omitted_slice: []align(16) const u8 = @alignCast(
+                bytes[after_graph + @sizeOf(reuse.Key) ..][0..omitted_bytes],
+            );
+            omitted = mem.bytesAsSlice(u128, omitted_slice);
+            body_offset = after_graph + @sizeOf(reuse.Key) + omitted_bytes;
+        }
+        const body: []align(8) const u8 = @alignCast(bytes[body_offset..]);
+        return .{
+            .head = head,
+            .graph = graph,
+            .receipt_key = receipt_key,
+            .omitted = omitted,
+            .body = body,
+        };
     }
 
     /// Returns the offset of the portable record body if `front_prefix` begins a structurally valid header matching
@@ -217,8 +291,8 @@ pub const Kept = struct {
     ) ?struct { units: usize, body_offset: usize, world_key: portable.Key } {
         if (front_prefix.len < header_probe_size or file_size < header_probe_size + body_probe_size) return null;
         const head = mem.bytesToValue(Head, front_prefix[0..@sizeOf(Head)]);
-        if (head.magic != (Head{ .graph = 0, .lost = 0 }).magic) return null;
-        const graph_len = std.math.cast(usize, head.graph) orelse return null;
+        if (head.magic != (Head{ .graph = 0, .lost = 0 }).magic or head.thin != 0 or head.omitted != 0) return null;
+        const graph_len = math.cast(usize, head.graph) orelse return null;
         if (graph_len < reuse.head_size or graph_len > file_size - start) return null;
         const padding = pad(graph_len);
         if (padding > file_size - start - graph_len) return null;
@@ -263,6 +337,8 @@ pub const Kept = struct {
         /// parallel decoding never contends on the backing arena. Not deinited in `close`: slabs stay owned by that
         /// arena until it ends.
         decode: heap.ArenaAllocator,
+        /// Per-worker arena backed by `Kept.seed_locked` (`shelf_decode` when layered on a shelf seed, else `Kept.a`).
+        seed_decode: heap.ArenaAllocator,
         nodes: IdMap(Def, []const defs.Place) = .empty,
 
         fn name(s: *Side, key: T) A.Error!?u128 {
@@ -317,6 +393,7 @@ pub const Kept = struct {
                 .walk = undefined,
                 .arena = .init(backing),
                 .decode = undefined,
+                .seed_decode = undefined,
             };
             s.worker.reads = &s.reads;
             s.worker.query_scratch = backing;
@@ -341,6 +418,7 @@ pub const Kept = struct {
     ) !?LoadedSeed {
         assert(db.indexed);
         const sf = parseFile(bytes) orelse return null;
+        if (sf.head.thin != 0) return null;
         var tmp_arena: heap.ArenaAllocator = .init(backing);
         defer tmp_arena.deinit();
         const lane_state = try initSides(tmp_arena.allocator(), a, backing, db, team.size());
@@ -398,6 +476,8 @@ pub const Kept = struct {
             .rows = rows,
             .row_count = n,
             .lost = sf.head.lost,
+            .limit = limit,
+            .graph_key = graphKey(sf.graph),
         };
     }
 
@@ -424,6 +504,7 @@ pub const Kept = struct {
         k.* = .{
             .a = a,
             .locked = .{ .child = shelf_decode orelse a },
+            .seed_locked = .{ .child = a },
             .backing = backing,
             .db = db,
             .team = team,
@@ -437,6 +518,7 @@ pub const Kept = struct {
             .rows = loaded.rows,
             .row_count = loaded.row_count,
             .lost = loaded.lost,
+            .graph_key = loaded.graph_key,
             .borrowed_donor = true,
             .decode_in_shelf = shelf_decode != null,
         };
@@ -450,8 +532,13 @@ pub const Kept = struct {
 
     fn initSideWalks(k: *Kept) void {
         const decode_a = k.locked.allocator();
+        const seed_decode_a = if (k.seed_decode_in_shelf and k.seed_locked.child.ptr != k.locked.child.ptr)
+            k.seed_locked.allocator()
+        else
+            decode_a;
         for (k.sides) |*s| {
             s.decode = .init(decode_a);
+            s.seed_decode = .init(seed_decode_a);
             s.walk = .{
                 .a = s.arena.allocator(),
                 .ts = .{ .global = k.db.types.global },
@@ -475,10 +562,45 @@ pub const Kept = struct {
         bytes: []align(16) const u8,
         team: Team,
     ) !?*Kept {
+        return tryOpenWithSeed(a, backing, db, past, facts, lookup, given, scope, bytes, null, null, team);
+    }
+
+    /// Like `tryOpen`, attaching a pre-validated shared library-prefix `seed` underneath when `bytes` is a thin
+    /// per-target overlay.
+    pub fn tryOpenWithSeed(
+        a: A,
+        backing: A,
+        db: *DB,
+        past: ?*const reuse.Past,
+        facts: Facts,
+        lookup: ?*reuse.Lookup,
+        given: portable.Key,
+        scope: reuse.Scope,
+        bytes: []align(16) const u8,
+        seed: ?*const LoadedSeed,
+        shelf_decode: ?A,
+        team: Team,
+    ) !?*Kept {
         const f = parseFile(bytes) orelse return null;
         const key = passKey(given);
         const verified = reuse.Reuse.readMatchingScoped(db, &facts, key, f.graph, scope, team) orelse return null;
-        return try finishOpen(a, backing, db, past, facts, lookup, key, scope, verified, false, f, team);
+        const active_seed = if (f.head.thin != 0) seed else null;
+        return try finishOpen(
+            a,
+            backing,
+            db,
+            past,
+            facts,
+            lookup,
+            key,
+            scope,
+            verified,
+            false,
+            f,
+            active_seed,
+            if (active_seed != null) shelf_decode else null,
+            team,
+        );
     }
 
     /// Validates a shared library-prefix `seed` once and opens `Kept` on match, returning null on miss.
@@ -495,6 +617,7 @@ pub const Kept = struct {
         team: Team,
     ) !?*Kept {
         const sf = parseFile(seed.bytes) orelse return null;
+        if (sf.head.thin != 0) return null;
         const verified = reuse.Reuse.readMatching(
             db,
             &facts,
@@ -503,7 +626,22 @@ pub const Kept = struct {
             seed.limit,
             team,
         ) orelse return null;
-        return try finishOpen(a, backing, db, past, facts, lookup, passKey(given), scope, verified, true, sf, team);
+        return try finishOpen(
+            a,
+            backing,
+            db,
+            past,
+            facts,
+            lookup,
+            passKey(given),
+            scope,
+            verified,
+            true,
+            sf,
+            null,
+            null,
+            team,
+        );
     }
 
     /// Opens an empty `Kept` when neither the target's own file nor any shared seed matched.
@@ -518,7 +656,22 @@ pub const Kept = struct {
         scope: reuse.Scope,
         team: Team,
     ) !*Kept {
-        return try finishOpen(a, backing, db, past, facts, lookup, passKey(given), scope, null, false, null, team);
+        return try finishOpen(
+            a,
+            backing,
+            db,
+            past,
+            facts,
+            lookup,
+            passKey(given),
+            scope,
+            null,
+            false,
+            null,
+            null,
+            null,
+            team,
+        );
     }
 
     fn finishOpen(
@@ -533,6 +686,8 @@ pub const Kept = struct {
         verified: ?reuse.VerifiedGraph,
         from_seed: bool,
         active: ?Parsed,
+        seed: ?*const LoadedSeed,
+        seed_decode: ?A,
         team: Team,
     ) !*Kept {
         const k = try a.create(Kept);
@@ -572,6 +727,7 @@ pub const Kept = struct {
         k.* = .{
             .a = a,
             .locked = .{ .child = a },
+            .seed_locked = .{ .child = seed_decode orelse a },
             .backing = backing,
             .db = db,
             .team = team,
@@ -583,6 +739,9 @@ pub const Kept = struct {
             .main = main_reads,
             .file = null,
             .lost = if (active) |f| f.head.lost else 0,
+            .seed = seed,
+            .thin = if (active) |f| f.head.thin != 0 else false,
+            .seed_decode_in_shelf = seed_decode != null,
         };
         k.initSideWalks();
         if (active) |f| try k.loadActive(a, f, name_positions.?);
@@ -620,6 +779,7 @@ pub const Kept = struct {
     }
 
     fn loadActive(k: *Kept, a: A, f: Parsed, name_positions: *const IdMap(u128, u32)) !void {
+        k.graph_key = graphKey(f.graph);
         if (k.reuse.old.units.len == 0) return;
         const n = k.reuse.old.units.len - @as(usize, @intFromBool(f.head.program == 1));
         k.row_count = n;
@@ -636,7 +796,25 @@ pub const Kept = struct {
         {
             if (k.reuse.heldBeside(n)) |layout| {
                 if (layout == k.layoutKey(layout & 1 != 0)) {
-                    k.proof = graphKey(f.graph);
+                    if (f.head.thin == thin_none or f.omitted.len == 0) {
+                        k.proof = k.graph_key.?;
+                    } else if (k.seed) |sd| {
+                        const receipt_ok = sd.file != null and switch (f.head.thin) {
+                            thin_seed_graph => mem.eql(u8, &sd.graph_key, &f.receipt_key.?),
+                            thin_scope_facts => mem.eql(
+                                u8,
+                                &scopeFactsKey(k.db, &k.reuse.facts, sd.reuse.read_key, sd.limit),
+                                &f.receipt_key.?,
+                            ),
+                            else => false,
+                        };
+                        if (receipt_ok) {
+                            const all_held = for (f.omitted) |name| {
+                                if (!sd.rows.contains(name)) break false;
+                            } else true;
+                            if (all_held) k.proof = thinProof(f.head.thin, f.graph, f.receipt_key.?, f.omitted);
+                        }
+                    }
                 }
             }
         }
@@ -742,14 +920,40 @@ pub const Kept = struct {
         if (k.shared) |s| {
             if (s.entries.get(key)) |x| {
                 assert(x.from != .held);
+                assert(x.from != .seed);
                 return x;
             }
         }
         const side = &k.sides[lane];
-        const file = k.file orelse return null;
-        const i = k.rows.get(try side.name(key) orelse return null) orelse return null;
+        const name = try side.name(key) orelse return null;
+        if (k.file) |file| {
+            if (k.rows.get(name)) |i| {
+                if (try k.decodeRow(side, file, i, side.decode.allocator(), k.thin)) |rec| {
+                    return .{ .record = rec, .from = .{ .held = i } };
+                }
+            }
+        }
+        if (k.seed) |sd| {
+            if (sd.file) |file| {
+                if (sd.rows.get(name)) |i| {
+                    if (try k.decodeRow(side, file, i, side.seed_decode.allocator(), true)) |rec| {
+                        return .{ .record = rec, .from = .{ .seed = i } };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    fn decodeRow(
+        k: *const Kept,
+        side: *Side,
+        file: *portable.Record,
+        i: u32,
+        alloc: A,
+        clear_summary: bool,
+    ) A.Error!?*const Record {
         const row = file.find(i, .instance) orelse return null;
-        const alloc = side.decode.allocator();
         const x = file.one(alloc, Written, row.rest) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
         const needs = try alloc.alloc(Need, x.needs.len);
@@ -809,21 +1013,26 @@ pub const Kept = struct {
         out.* = .{
             .needs = needs,
             .deepest = @intCast(x.deepest),
-            .result = .{ .code = .{
-                .needs = needs,
-                .function = f,
-                .summary = x.summary,
-                .sites = x.sites,
-                .data = x.data,
-                .calls = x.calls,
-                .pure = x.pure,
-                .passes = x.passes,
-                .ways = x.ways,
-                .effects = x.effects,
-                .made = x.made,
-            } },
+            .result = .{
+                .code = .{
+                    .needs = needs,
+                    .function = f,
+                    // Thin overlays combine two independent cache graphs (`k.file` and `k.seed`); clear cached
+                    // summaries so effect checking never pairs a caller summary from one build with a callee from
+                    // another.
+                    .summary = if (clear_summary) null else x.summary,
+                    .sites = x.sites,
+                    .data = x.data,
+                    .calls = x.calls,
+                    .pure = x.pure,
+                    .passes = x.passes,
+                    .ways = x.ways,
+                    .effects = x.effects,
+                    .made = x.made,
+                },
+            },
         };
-        return .{ .record = out, .from = .{ .held = i } };
+        return out;
     }
 
     /// Who makes an instance reads the item that its caller locations are nodes of.
@@ -844,6 +1053,7 @@ pub const Kept = struct {
         try k.summaries.put(k.a, key, null);
         const name = switch (from) {
             .held => |idx| k.reuse.old.names[k.reuse.old.units[idx].what / 4],
+            .seed => |idx| k.seed.?.reuse.old.names[k.seed.?.reuse.old.units[idx].what / 4],
             .donor => |d| k.shared.?.donors.items[d.id].unitName(d.unit),
             .made => try k.sides[0].name(key) orelse return,
         };
@@ -855,9 +1065,10 @@ pub const Kept = struct {
         });
     }
 
-    fn besideFrom(from: From) @FieldType(reuse.Reuse.Beside, "from") {
+    fn besideFrom(from: From, seed_donor: ?u32) @FieldType(reuse.Reuse.Beside, "from") {
         return switch (from) {
             .held => |old| .{ .held = old },
+            .seed => |old| .{ .donor = .{ .id = seed_donor.?, .unit = old } },
             .made => |m| .{ .made = .{ .lane = m.lane, .ref = m.ref } },
             .donor => |d| .{ .donor = .{ .id = d.id, .unit = d.unit } },
         };
@@ -866,6 +1077,7 @@ pub const Kept = struct {
     const SourceRow = union(enum) {
         used: struct { key: T, record: *const Record, summary: ?record.Summary },
         carried: u32,
+        carried_seed: u32,
     };
 
     /// Constructs the serializable `Written` view of one instance using `buf` for small need lists.
@@ -1001,6 +1213,9 @@ pub const Kept = struct {
         graph: []const u8,
         lost: u32,
         program: bool,
+        thin_kind: u32,
+        receipt_key: ?reuse.Key,
+        omitted_names: []const u128,
     ) ![]const S {
         assert(sources.len == keep.len);
         var kept_indices: ArrayList(u32) = .empty;
@@ -1050,6 +1265,10 @@ pub const Kept = struct {
                             r.rest.len + 16
                         else
                             256,
+                        .carried_seed => |old_i| est += if (ctx.k.seed.?.file.?.find(old_i, .instance)) |r|
+                            r.rest.len + 16
+                        else
+                            256,
                     }
                 }
                 var b = ctx.lookup.bytes(ctx.out_locked.allocator());
@@ -1079,13 +1298,22 @@ pub const Kept = struct {
                             carried.summary = null;
                             break :blk carried;
                         },
+                        .carried_seed => |old_i| blk: {
+                            const old_row = ctx.k.seed.?.file.?.find(old_i, .instance).?;
+                            var carried = ctx.k.seed.?.file.?.one(row_a, Written, old_row.rest) catch {
+                                ctx.err_oom.store(true, .monotonic);
+                                return;
+                            };
+                            carried.summary = null;
+                            break :blk carried;
+                        },
                     };
                     const rel_at = b.bytes.items.len;
                     b.one(Written, &written) catch {
                         ctx.err_oom.store(true, .monotonic);
                         return;
                     };
-                    const len = std.math.cast(u32, b.bytes.items.len - rel_at) orelse {
+                    const len = math.cast(u32, b.bytes.items.len - rel_at) orelse {
                         ctx.err_body.store(true, .monotonic);
                         return;
                     };
@@ -1136,22 +1364,33 @@ pub const Kept = struct {
             .item = 0,
             .topic = .names,
             .at = total_bodies,
-            .len = std.math.cast(u32, own_names_bytes.len) orelse return error.GapBodySize,
+            .len = math.cast(u32, own_names_bytes.len) orelse return error.GapBodySize,
             .front = 0,
             .sum = portable.Sum.hash(total_bodies, own_names_bytes),
         };
         total_bodies += own_names_bytes.len;
         const head_bytes = try w.finishHead(a, out_key, try k.crates(), total_bodies);
-        const head: Head = .{ .graph = graph.len, .lost = lost, .program = @intFromBool(program) };
+        const omitted_u32 = math.cast(u32, omitted_names.len) orelse return error.GapBodySize;
+        const head: Head = .{
+            .graph = graph.len,
+            .lost = lost,
+            .program = @intFromBool(program),
+            .thin = thin_kind,
+            .omitted = if (thin_kind != thin_none) omitted_u32 else 0,
+        };
         const front = try a.alloc(u8, start);
         @memset(front, 0);
         @memcpy(front[0..@sizeOf(Head)], mem.asBytes(&head));
         const pad_len = pad(graph.len);
         var parts: ArrayList(S) = .empty;
-        try parts.ensureTotalCapacity(a, 5 + chunk_count);
+        try parts.ensureTotalCapacity(a, 7 + chunk_count);
         parts.appendAssumeCapacity(front);
         if (graph.len != 0) parts.appendAssumeCapacity(graph);
         if (pad_len != 0) parts.appendAssumeCapacity(zeros[0..pad_len]);
+        if (thin_kind != thin_none and omitted_names.len != 0) {
+            parts.appendAssumeCapacity(try a.dupe(u8, &receipt_key.?));
+            parts.appendAssumeCapacity(try a.dupe(u8, mem.sliceAsBytes(omitted_names)));
+        }
         parts.appendAssumeCapacity(head_bytes);
         for (chunks) |ch| if (ch.bytes.len != 0) parts.appendAssumeCapacity(ch.bytes);
         if (own_names_bytes.len != 0) parts.appendAssumeCapacity(own_names_bytes);
@@ -1161,6 +1400,41 @@ pub const Kept = struct {
     fn graphKey(graph: S) reuse.Key {
         var key: reuse.Key = undefined;
         crypto.hash.sha2.Sha256.hash(graph, &key, .{});
+        return key;
+    }
+
+    fn thinProof(kind: u32, graph: S, receipt_key: reuse.Key, omitted: []const u128) reuse.Key {
+        var h = crypto.hash.sha2.Sha256.init(.{});
+        h.update("thin proof 2");
+        h.update(mem.asBytes(&kind));
+        h.update(mem.asBytes(&@as(u64, graph.len)));
+        h.update(graph);
+        h.update(&receipt_key);
+        h.update(mem.asBytes(&@as(u64, omitted.len)));
+        h.update(mem.sliceAsBytes(omitted));
+        var key: reuse.Key = undefined;
+        h.final(&key);
+        return key;
+    }
+
+    /// Digests all definition facts strictly below `limit` together with `world_key`, binding cold `.scope` thin
+    /// proofs so any change in the shared library prefix invalidates the receipt even if `lib-*` is replaced.
+    fn scopeFactsKey(db: *const DB, f: *const Facts, world_key: portable.Key, limit: usize) reuse.Key {
+        assert(f.digests.len == f.names.len * 4);
+        var h = crypto.hash.sha2.Sha256.init(.{});
+        h.update("thin scope facts 1");
+        h.update(&world_key);
+        h.update(mem.asBytes(&@as(u64, limit)));
+        var count: u64 = 0;
+        for (db.definitions[f.below..], f.names, 0..) |d, name, i| {
+            if (d == Def.none or d.crate >= limit) continue;
+            h.update(mem.asBytes(&name));
+            h.update(mem.sliceAsBytes(f.digests[i * 4 ..][0..4]));
+            count += 1;
+        }
+        h.update(mem.asBytes(&count));
+        var key: reuse.Key = undefined;
+        h.final(&key);
         return key;
     }
 
@@ -1211,15 +1485,18 @@ pub const Kept = struct {
         const add = ssa.digest.add;
         var h = crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
-        if (k.scope.restricts(k.db.crates.unkept.len)) {
-            for (k.db.definitions[f.below..], f.names) |d, name| {
-                if (k.scope.allowsDef(d)) add(&h, name);
-            }
-            add(&h, positions);
+        const restricted = k.scope.restricts(k.db.crates.unkept.len);
+        var count: usize = 0;
+        for (k.db.definitions[f.below..], f.names) |d, name| {
+            if (restricted and !k.scope.allowsDef(d)) continue;
+            add(&h, name);
+            count += 1;
+        }
+        add(&h, .{ count, positions });
+        if (restricted) {
             for (k.db.crates.unkept[f.crates..k.scope.limit]) |c| hashLayoutCrate(&h, c, positions);
             if (k.scope.extra) |extra| hashLayoutCrate(&h, k.db.crates.unkept[extra], positions);
         } else {
-            add(&h, .{ f.names, positions });
             for (k.db.crates.unkept[f.crates..]) |c| hashLayoutCrate(&h, c, positions);
         }
         return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
@@ -1282,6 +1559,7 @@ pub const Kept = struct {
     pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
         if (k.shared) |s| {
             var donor_id: ?u32 = null;
+            var seed_donor_id: ?u32 = null;
             for (k.used.items) |x| {
                 if (x.key.isLocal()) continue;
                 const from: From = switch (x.from) {
@@ -1291,6 +1569,15 @@ pub const Kept = struct {
                             const next: u32 = @intCast(s.donors.items.len);
                             try s.donors.append(a, try k.reuse.cloneDonor(a));
                             donor_id = next;
+                            break :new_id next;
+                        };
+                        break :blk .{ .donor = .{ .id = id, .unit = old } };
+                    },
+                    .seed => |old| blk: {
+                        const id = seed_donor_id orelse new_id: {
+                            const next: u32 = @intCast(s.donors.items.len);
+                            try s.donors.append(a, try k.seed.?.reuse.cloneDonor(a));
+                            seed_donor_id = next;
                             break :new_id next;
                         };
                         break :blk .{ .donor = .{ .id = id, .unit = old } };
@@ -1339,6 +1626,7 @@ pub const Kept = struct {
         var extra_lanes: ArrayList(*const reads.Reads) = .empty;
         var staged: ArrayList(Staged) = .empty;
         var held: ArrayList(HeldEntry) = .empty;
+        var seed_held: ArrayList(HeldEntry) = .empty;
         var to_clone: ArrayList(usize) = .empty;
         for (k.used.items) |x| {
             if (x.key.isLocal()) continue;
@@ -1347,6 +1635,7 @@ pub const Kept = struct {
             }
             if (shared.entries.get(x.key)) |old| {
                 assert(old.from != .held);
+                assert(old.from != .seed);
                 continue;
             }
             switch (x.from) {
@@ -1376,6 +1665,30 @@ pub const Kept = struct {
                     });
                     if (!k.decode_in_shelf) try to_clone.append(k.a, staged_index);
                     try held.append(k.a, .{ .staged_index = staged_index, .old_unit = old });
+                },
+                .seed => |old| {
+                    const staged_index = staged.items.len;
+                    const has_settled = k.summaries.contains(x.key);
+                    const settled: ?record.Summary = if (has_settled) k.summaries.get(x.key).? else null;
+                    var rec = x.record;
+                    if (k.seed_decode_in_shelf and
+                        rec.result == .code and
+                        rec.result.code != null and
+                        rec.result.code.?.summary != null)
+                    {
+                        const shallow = try a.create(Record);
+                        shallow.* = rec.*;
+                        shallow.result.code.?.summary = null;
+                        rec = shallow;
+                    }
+                    try staged.append(k.a, .{
+                        .key = x.key,
+                        .found = .{ .record = rec, .from = .{ .donor = .{ .id = 0, .unit = old } } },
+                        .has_summary = has_settled,
+                        .summary = settled,
+                    });
+                    if (!k.seed_decode_in_shelf) try to_clone.append(k.a, staged_index);
+                    try seed_held.append(k.a, .{ .staged_index = staged_index, .old_unit = old });
                 },
                 .made => |m| {
                     const from: From = blk: {
@@ -1491,16 +1804,40 @@ pub const Kept = struct {
                 }
             }
         }
+        var new_seed_donor: ?reuse.Donor = null;
+        if (seed_held.items.len != 0) {
+            const sd = k.seed.?;
+            const existing_id: ?u32 = if (k.seed_mapped == null) blk: {
+                for (shared.donors.items, 0..) |d, i| {
+                    if (d.graph.units.ptr == sd.reuse.old.units.ptr) break :blk @intCast(i);
+                }
+                break :blk null;
+            } else null;
+            const id: u32 = existing_id orelse blk: {
+                const next: u32 = @intCast(shared.donors.items.len + @as(usize, @intFromBool(new_donor != null)));
+                new_seed_donor = if (k.seed_mapped == null)
+                    .{ .graph = sd.reuse.old, .places = sd.reuse.places }
+                else
+                    try sd.reuse.cloneDonor(a);
+                break :blk next;
+            };
+            for (seed_held.items) |h| {
+                staged.items[h.staged_index].found.from = .{ .donor = .{ .id = id, .unit = h.old_unit } };
+            }
+        }
         try shared.entries.ensureUnusedCapacity(a, @intCast(staged.items.len));
         try shared.summaries.ensureUnusedCapacity(a, @intCast(staged.items.len));
         try lanes.ensureUnusedCapacity(a, extra_lanes.items.len);
-        if (new_donor != null) try shared.donors.ensureUnusedCapacity(a, 1);
+        const extra_donors = @as(usize, @intFromBool(new_donor != null)) +
+            @as(usize, @intFromBool(new_seed_donor != null));
+        if (extra_donors != 0) try shared.donors.ensureUnusedCapacity(a, extra_donors);
         for (staged.items) |*entry| {
             if (entry.has_summary) entry.summary = try cloneSummary(a, entry.summary);
         }
         lanes.appendSliceAssumeCapacity(extra_lanes.items);
         past.lanes = lanes.items;
         if (new_donor) |d| shared.donors.appendAssumeCapacity(d);
+        if (new_seed_donor) |d| shared.donors.appendAssumeCapacity(d);
         for (staged.items) |entry| {
             shared.entries.putAssumeCapacity(entry.key, entry.found);
             if (entry.has_summary) shared.summaries.putAssumeCapacity(entry.key, entry.summary);
@@ -1510,27 +1847,108 @@ pub const Kept = struct {
     /// The parts of the next file, or null where the old one is as good: what it lacks costs less than to write it.
     /// After `finish`.
     pub fn save(k: *Kept, a: A) !?[]const S {
+        return k.saveThin(a, null);
+    }
+
+    /// Saves this target's `instances-1` file, optionally as a thin overlay omitting rows covered by `thin`
+    /// (backed by the shared `lib-*` seed).
+    pub fn saveThin(k: *Kept, a: A, thin: ?Thin) !?[]const S {
         const lanes = k.lanes.?;
+        var arena: heap.ArenaAllocator = .init(k.backing);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var row_arena: heap.ArenaAllocator = .init(k.backing);
+        defer row_arena.deinit();
+        const count = k.used.items.len;
+        const omit = try scratch.alloc(bool, count);
+        @memset(omit, false);
+        var receipt_kind: u32 = thin_none;
+        var receipt_key: ?reuse.Key = null;
+        var scope_cache: IdMap(T, bool) = .empty;
+        const base_donors: []const reuse.Donor = if (k.shared) |s| s.donors.items else &.{};
+        if (thin) |mode| switch (mode) {
+            .seed => {
+                if (k.seed) |sd| {
+                    receipt_kind = thin_seed_graph;
+                    receipt_key = sd.graph_key;
+                    for (k.used.items, omit) |x, *om| {
+                        om.* = x.from == .seed or (x.from != .made and sd.rows.contains(x.name));
+                    }
+                } else if (k.reuse.from_seed) {
+                    receipt_kind = thin_seed_graph;
+                    receipt_key = k.graph_key.?;
+                    for (k.used.items, omit) |x, *om| {
+                        om.* = x.from == .held or (x.from != .made and k.rows.contains(x.name));
+                    }
+                }
+            },
+            .written => |wr| {
+                receipt_kind = thin_seed_graph;
+                receipt_key = wr.graph_key;
+                for (k.used.items, omit) |x, *om| {
+                    om.* = wr.names.contains(x.name);
+                }
+            },
+            .scope => |sc| {
+                assert(k.seed == null);
+                receipt_kind = thin_scope_facts;
+                receipt_key = if (k.program != null)
+                    scopeFactsKey(k.db, &k.reuse.facts, sc.world_key, sc.limit)
+                else
+                    null;
+                const shared_scope: portable.CrateScope = .{ .limit = sc.limit };
+                const cand_list = try scratch.alloc(reuse.Reuse.Beside, count);
+                var any_cand = false;
+                var buf: [64]Wanted = undefined;
+                for (k.used.items, omit, cand_list) |*x, *om, *to| {
+                    if (x.key.isLocal()) continue;
+                    const def = k.db.types.get(x.key).fn_def.def;
+                    if (def.isMade() or def.crate >= sc.limit) continue;
+                    _ = row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
+                    const row_a = row_arena.allocator();
+                    const summary = k.summaries.get(x.key).?;
+                    if (!try k.canShareRow(scratch, row_a, x, summary, shared_scope, &scope_cache)) continue;
+                    if (try k.buildWritten(x.key, x.record, summary, &buf, row_a, true) == null) continue;
+                    om.* = true;
+                    any_cand = true;
+                    to.* = .{ .name = x.name, .from = besideFrom(x.from, null) };
+                }
+                if (any_cand) {
+                    _ = try k.reuse.filterSharedScope(cand_list, omit, lanes, base_donors, sc.limit);
+                }
+            },
+        };
+        const write_thin = receipt_kind != thin_none;
         var made_own: usize = 0;
         var shared_count: usize = 0;
         var missing_from_own: usize = 0;
-        for (k.used.items) |x| {
+        var kept_candidates: usize = 0;
+        var need_seed_donor = false;
+        for (k.used.items, omit) |x, is_omitted| {
             switch (x.from) {
                 .made => |m| {
                     if (m.lane < k.checked.len) {
                         shared_count += 1;
-                        if (!k.rows.contains(x.name)) missing_from_own += 1;
+                        if (!is_omitted and !k.rows.contains(x.name)) missing_from_own += 1;
                     } else {
                         made_own += 1;
-                        missing_from_own += 1;
+                        if (!is_omitted) missing_from_own += 1;
                     }
                 },
                 .donor => {
                     shared_count += 1;
-                    if (!k.rows.contains(x.name)) missing_from_own += 1;
+                    if (!is_omitted and !k.rows.contains(x.name)) missing_from_own += 1;
                 },
                 .held => {},
+                .seed => {
+                    shared_count += 1;
+                    if (!is_omitted) {
+                        need_seed_donor = true;
+                        if (!k.rows.contains(x.name)) missing_from_own += 1;
+                    }
+                },
             }
+            if (!is_omitted) kept_candidates += 1;
         }
         if (@import("../accel/platform.zig").timing()) {
             std.debug.print("instances {d} made {d} shared {d} lost {d}\n", .{
@@ -1541,6 +1959,7 @@ pub const Kept = struct {
             });
         }
         if (!k.reuse.from_seed and
+            k.thin == write_thin and
             missing_from_own <= k.lost + k.rows.count() / 8 and
             k.file != null and
             (k.program == null or k.proof != null or k.lost != 0))
@@ -1548,15 +1967,19 @@ pub const Kept = struct {
             return null;
         }
         k.proof = null;
-        var arena: heap.ArenaAllocator = .init(k.backing);
-        defer arena.deinit();
-        const scratch = arena.allocator();
-        var row_arena: heap.ArenaAllocator = .init(k.backing);
-        defer row_arena.deinit();
-        const count = k.used.items.len;
-        const keep = try scratch.alloc(bool, count + @as(usize, @intFromBool(k.program != null)));
+        var donors = base_donors;
+        var seed_donor_id: ?u32 = null;
+        if (need_seed_donor) {
+            const sd = k.seed.?;
+            const all_donors = try scratch.alloc(reuse.Donor, base_donors.len + 1);
+            @memcpy(all_donors[0..base_donors.len], base_donors);
+            all_donors[base_donors.len] = .{ .graph = sd.reuse.old, .places = sd.reuse.places };
+            seed_donor_id = @intCast(base_donors.len);
+            donors = all_donors;
+        }
+        const keep = try scratch.alloc(bool, kept_candidates + @as(usize, @intFromBool(k.program != null)));
         const list = try scratch.alloc(reuse.Reuse.Beside, keep.len);
-        const sources = try scratch.alloc(SourceRow, count);
+        const sources = try scratch.alloc(SourceRow, kept_candidates);
         const own_scope: ?portable.CrateScope = if (k.scope.restricts(k.db.crates.unkept.len)) k.scope else null;
         var w: portable.Writer = .{
             .a = scratch,
@@ -1569,35 +1992,76 @@ pub const Kept = struct {
                 .scope = own_scope,
             },
         };
-        if (k.file) |prev| try w.reserveFrom(prev);
-        var scope_cache: IdMap(T, bool) = .empty;
-        for (k.used.items, keep[0..count], list[0..count], sources) |*x, *yes, *to, *src| {
+        if (!k.reuse.from_seed) {
+            if (k.file) |prev| try w.reserveFrom(prev);
+        }
+        var own_scope_cache: IdMap(T, bool) = .empty;
+        var out_idx: usize = 0;
+        var omitted_names: ArrayList(u128) = .empty;
+        for (k.used.items, omit) |*x, is_omitted| {
+            if (is_omitted) {
+                if (k.program != null) try omitted_names.append(scratch, x.name);
+                continue;
+            }
             _ = row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
             const row_a = row_arena.allocator();
             const summary = k.summaries.get(x.key).?;
-            src.* = .{ .used = .{ .key = x.key, .record = x.record, .summary = summary } };
+            sources[out_idx] = .{ .used = .{ .key = x.key, .record = x.record, .summary = summary } };
             const in_scope = if (own_scope) |sc|
-                try k.canShareRow(scratch, row_a, x, summary, sc, &scope_cache)
+                try k.canShareRow(scratch, row_a, x, summary, sc, &own_scope_cache)
             else
                 true;
-            yes.* = in_scope and try k.internUsed(&w, row_a, x.key, x.record, summary);
-            to.* = .{ .name = x.name, .from = besideFrom(x.from) };
+            keep[out_idx] = in_scope and try k.internUsed(&w, row_a, x.key, x.record, summary);
+            list[out_idx] = .{ .name = x.name, .from = besideFrom(x.from, seed_donor_id) };
+            out_idx += 1;
+        }
+        assert(out_idx == kept_candidates);
+        if (omitted_names.items.len > 1) {
+            mem.sort(u128, omitted_names.items, {}, struct {
+                fn before(_: void, lhs: u128, rhs: u128) bool {
+                    return lhs < rhs;
+                }
+            }.before);
         }
         if (k.program) |ref| {
-            keep[count] = true;
-            list[count] = .{
+            keep[kept_candidates] = true;
+            list[kept_candidates] = .{
                 .name = k.layoutKey(k.positions),
                 .from = .{ .made = .{ .lane = lanes.len - 1, .ref = ref } },
             };
         }
-        const donors: []const reuse.Donor = if (k.shared) |s| s.donors.items else &.{};
         const graph = try k.reuse.saveBeside(a, list, keep, lanes, donors, k.workers, k.team, own_scope) orelse
             return null;
         var lost: u32 = 0;
-        for (keep[0..count]) |yes| lost += @intFromBool(!yes);
-        const program = k.program != null and keep[count];
-        if (program and lost == 0) k.proof = graphKey(graph);
-        return try k.encodeParts(a, scratch, &w, k.reuse.key, sources, keep[0..count], graph, lost, program);
+        for (keep[0..kept_candidates]) |yes| lost += @intFromBool(!yes);
+        const program = k.program != null and keep[kept_candidates];
+        const saved_omitted: []const u128 = if (write_thin and program and lost == 0) omitted_names.items else &.{};
+        const out_thin_kind: u32 = if (!write_thin)
+            thin_none
+        else if (saved_omitted.len == 0)
+            thin_seed_graph
+        else
+            receipt_kind;
+        if (program and lost == 0) {
+            k.proof = if (saved_omitted.len == 0)
+                graphKey(graph)
+            else
+                thinProof(out_thin_kind, graph, receipt_key.?, saved_omitted);
+        }
+        return try k.encodeParts(
+            a,
+            scratch,
+            &w,
+            k.reuse.key,
+            sources,
+            keep[0..kept_candidates],
+            graph,
+            lost,
+            program,
+            out_thin_kind,
+            receipt_key,
+            saved_omitted,
+        );
     }
 
     fn summaryAndDataInScope(
@@ -1728,6 +2192,8 @@ pub const Kept = struct {
         saved_lanes: usize,
         saved_donors: usize,
     ) A.Error!struct { total: usize, fresh: usize } {
+        const has_seed = k.reuse.from_seed or k.seed != null;
+        const seed_rows: *const IdMap(u128, u32) = if (k.seed) |sd| &sd.rows else &k.rows;
         var used_total: usize = 0;
         var fresh_count: usize = 0;
         var not_in_seed: usize = 0;
@@ -1736,17 +2202,17 @@ pub const Kept = struct {
             const def = k.db.types.get(x.key).fn_def.def;
             if (def.isMade() or def.crate >= limit) continue;
             used_total += 1;
-            const in_seed = k.reuse.from_seed and k.rows.contains(x.name);
+            const in_seed = has_seed and seed_rows.contains(x.name);
             if (!in_seed) {
                 not_in_seed += 1;
                 switch (x.from) {
                     .made => |m| if (m.lane >= saved_lanes) {
                         fresh_count += 1;
                     },
-                    .donor => |d| if (k.reuse.from_seed and d.id >= saved_donors) {
+                    .donor => |d| if (has_seed and d.id >= saved_donors) {
                         fresh_count += 1;
                     },
-                    .held => {},
+                    .held, .seed => {},
                 }
             }
         }
@@ -1761,13 +2227,13 @@ pub const Kept = struct {
                 const def = k.db.types.get(key).fn_def.def;
                 if (def.isMade() or def.crate >= limit) continue;
                 extra_total += 1;
-                const in_seed = k.reuse.from_seed and switch (found.from) {
-                    .donor => |d| k.rows.contains(s.donors.items[d.id].unitName(d.unit)),
+                const in_seed = has_seed and switch (found.from) {
+                    .donor => |d| seed_rows.contains(s.donors.items[d.id].unitName(d.unit)),
                     .made => blk: {
                         const name = try k.sides[0].name(key) orelse break :blk false;
-                        break :blk k.rows.contains(name);
+                        break :blk seed_rows.contains(name);
                     },
-                    .held => unreachable,
+                    .held, .seed => unreachable,
                 };
                 if (!in_seed) {
                     not_in_seed += 1;
@@ -1775,16 +2241,16 @@ pub const Kept = struct {
                         .made => |m| if (m.lane >= saved_lanes) {
                             fresh_count += 1;
                         },
-                        .donor => |d| if (k.reuse.from_seed and d.id >= saved_donors) {
+                        .donor => |d| if (has_seed and d.id >= saved_donors) {
                             fresh_count += 1;
                         },
-                        .held => unreachable,
+                        .held, .seed => unreachable,
                     }
                 }
             }
         }
-        const total = if (k.reuse.from_seed)
-            @max(used_total + extra_total, k.rows.count() + not_in_seed)
+        const total = if (has_seed)
+            @max(used_total + extra_total, seed_rows.count() + not_in_seed)
         else
             used_total + extra_total;
         return .{ .total = total, .fresh = fresh_count };
@@ -1803,7 +2269,7 @@ pub const Kept = struct {
         any_written: bool = false,
     };
 
-    fn emitSharedUsed(k: *Kept, emit: *SharedEmit, limit: usize) !void {
+    fn emitSharedUsed(k: *Kept, emit: *SharedEmit, limit: usize, seed_donor: ?u32) !void {
         const scope: portable.CrateScope = .{ .limit = limit };
         for (k.used.items) |*x| {
             if (x.key.isLocal()) continue;
@@ -1818,7 +2284,7 @@ pub const Kept = struct {
             if (ok) emit.any_written = true;
             try emit.keep.append(emit.scratch, ok);
             try emit.eligible.append(emit.scratch, true);
-            try emit.list.append(emit.scratch, .{ .name = x.name, .from = besideFrom(x.from) });
+            try emit.list.append(emit.scratch, .{ .name = x.name, .from = besideFrom(x.from, seed_donor) });
             try emit.sources.append(emit.scratch, .{ .used = .{
                 .key = x.key,
                 .record = x.record,
@@ -1849,11 +2315,12 @@ pub const Kept = struct {
         for (keys.items) |key| {
             const found = s.entries.get(key).?;
             assert(found.from != .held);
+            assert(found.from != .seed);
             if (found.from == .made) assert(found.from.made.lane < k.checked.len);
             const name = switch (found.from) {
                 .donor => |d| s.donors.items[d.id].unitName(d.unit),
                 .made => try k.sides[0].name(key) orelse continue,
-                .held => unreachable,
+                .held, .seed => unreachable,
             };
             if ((try emit.seen.getOrPut(emit.scratch, name)).found_existing) continue;
             _ = emit.row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
@@ -1865,7 +2332,7 @@ pub const Kept = struct {
             if (ok) emit.any_written = true;
             try emit.keep.append(emit.scratch, ok);
             try emit.eligible.append(emit.scratch, true);
-            try emit.list.append(emit.scratch, .{ .name = name, .from = besideFrom(found.from) });
+            try emit.list.append(emit.scratch, .{ .name = name, .from = besideFrom(found.from, null) });
             try emit.sources.append(emit.scratch, .{ .used = .{
                 .key = key,
                 .record = found.record,
@@ -1874,12 +2341,43 @@ pub const Kept = struct {
         }
     }
 
-    fn emitSharedSeedCarry(k: *Kept, emit: *SharedEmit, limit: usize) !void {
-        if (!k.reuse.from_seed) return;
-        const file = k.file orelse return;
+    fn emitSharedSeedCarry(k: *Kept, emit: *SharedEmit, limit: usize, seed_donor: ?u32) !void {
         const scope: portable.CrateScope = .{ .limit = limit };
-        for (0..k.row_count) |i| {
-            const row_name = k.reuse.heldBeside(i) orelse continue;
+        if (k.reuse.from_seed) {
+            const file = k.file orelse return;
+            for (0..k.row_count) |i| {
+                const row_name = k.reuse.heldBeside(i) orelse continue;
+                if ((try emit.seen.getOrPut(emit.scratch, row_name)).found_existing) continue;
+                const row = file.find(@intCast(i), .instance) orelse continue;
+                _ = emit.row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
+                const row_a = emit.row_arena.allocator();
+                const decoded = file.one(row_a, Written, row.rest) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                if (!try writtenInScope(emit.scratch, row_a, k.db.types, &decoded, scope, emit.scope_cache)) continue;
+                var carried = decoded;
+                carried.summary = null;
+                emit.w.intern(Written, &carried);
+                const ok = if (emit.w.failed) |err| blk: {
+                    emit.w.failed = null;
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    break :blk false;
+                } else true;
+                if (ok) emit.any_written = true;
+                try emit.keep.append(emit.scratch, ok);
+                try emit.eligible.append(emit.scratch, true);
+                try emit.list.append(emit.scratch, .{ .name = row_name, .from = .{ .held = @intCast(i) } });
+                try emit.sources.append(emit.scratch, .{ .carried = @intCast(i) });
+            }
+            return;
+        }
+        const sd = k.seed orelse return;
+        const file = sd.file orelse return;
+        const donor_id = seed_donor.?;
+        for (0..sd.row_count) |i| {
+            const row_name = sd.reuse.old.names[sd.reuse.old.units[i].what / 4];
+            if (sd.rows.get(row_name) != @as(?u32, @intCast(i))) continue;
             if ((try emit.seen.getOrPut(emit.scratch, row_name)).found_existing) continue;
             const row = file.find(@intCast(i), .instance) orelse continue;
             _ = emit.row_arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
@@ -1900,8 +2398,11 @@ pub const Kept = struct {
             if (ok) emit.any_written = true;
             try emit.keep.append(emit.scratch, ok);
             try emit.eligible.append(emit.scratch, true);
-            try emit.list.append(emit.scratch, .{ .name = row_name, .from = .{ .held = @intCast(i) } });
-            try emit.sources.append(emit.scratch, .{ .carried = @intCast(i) });
+            try emit.list.append(emit.scratch, .{
+                .name = row_name,
+                .from = .{ .donor = .{ .id = donor_id, .unit = @intCast(i) } },
+            });
+            try emit.sources.append(emit.scratch, .{ .carried_seed = @intCast(i) });
         }
     }
 
@@ -1915,7 +2416,7 @@ pub const Kept = struct {
         limit: usize,
         existing_units: ?usize,
     ) !?[]const S {
-        const saved = try k.saveSharedWith(a, given, limit, existing_units, 0, 0) orelse return null;
+        const saved = try k.saveSharedWith(a, given, limit, existing_units, 0, 0, false) orelse return null;
         return saved.parts;
     }
 
@@ -1927,19 +2428,22 @@ pub const Kept = struct {
         existing_units: ?usize,
         saved_lanes: usize,
         saved_donors: usize,
+        collect_names: bool,
     ) !?SharedSaved {
         assert(limit > k.reuse.facts.crates);
         assert(limit < k.db.crates.unkept.len);
         const lanes = k.lanes.?;
         const counts = try k.sharedCandidates(limit, saved_lanes, saved_donors);
         if (counts.total == 0) return null;
+        const has_seed = k.reuse.from_seed or k.seed != null;
+        const seed_lost = if (k.seed) |sd| sd.lost else k.lost;
         if (existing_units) |existing| {
-            const effective_fresh = if (!k.reuse.from_seed and counts.total > existing)
+            const effective_fresh = if (!has_seed and counts.total > existing)
                 @max(counts.fresh, counts.total - existing)
             else
                 counts.fresh;
             if (effective_fresh == 0 or counts.total < existing) return null;
-            const threshold = if (k.reuse.from_seed) k.lost + existing / 8 else existing / 8;
+            const threshold = if (has_seed) seed_lost + existing / 8 else existing / 8;
             if (effective_fresh <= threshold) return null;
         }
         const shared_key = passKey(given);
@@ -1970,7 +2474,21 @@ pub const Kept = struct {
                 .scope = .{ .limit = limit },
             },
         };
-        if (k.file) |prev| try w.reserveFrom(prev);
+        if (k.seed) |sd| {
+            if (sd.file) |prev| try w.reserveFrom(prev);
+        } else if (k.file) |prev| {
+            try w.reserveFrom(prev);
+        }
+        const base_donors: []const reuse.Donor = if (k.shared) |s| s.donors.items else &.{};
+        var donors = base_donors;
+        var seed_donor: ?u32 = null;
+        if (k.seed) |sd| {
+            const all_donors = try scratch.alloc(reuse.Donor, base_donors.len + 1);
+            @memcpy(all_donors[0..base_donors.len], base_donors);
+            all_donors[base_donors.len] = .{ .graph = sd.reuse.old, .places = sd.reuse.places };
+            seed_donor = @intCast(base_donors.len);
+            donors = all_donors;
+        }
         var scope_cache: IdMap(T, bool) = .empty;
         var emit: SharedEmit = .{
             .w = &w,
@@ -1983,11 +2501,10 @@ pub const Kept = struct {
             .list = &list,
             .sources = &sources,
         };
-        try k.emitSharedUsed(&emit, limit);
+        try k.emitSharedUsed(&emit, limit, seed_donor);
         try k.emitSharedShelf(&emit, limit);
-        try k.emitSharedSeedCarry(&emit, limit);
+        try k.emitSharedSeedCarry(&emit, limit, seed_donor);
         if (!emit.any_written) return null;
-        const donors: []const reuse.Donor = if (k.shared) |s| s.donors.items else &.{};
         const graph = try k.reuse.saveBesideShared(
             a,
             list.items,
@@ -2004,13 +2521,33 @@ pub const Kept = struct {
         if (n == 0) return null;
         if (existing_units) |existing| {
             if (n < existing) return null;
-            if (!k.reuse.from_seed and counts.fresh == 0 and n <= existing + existing / 8) return null;
+            if (!has_seed and counts.fresh == 0 and n <= existing + existing / 8) return null;
         }
         var lost: u32 = 0;
         for (eligible.items, keep.items) |elig, yes| lost += @intFromBool(elig and !yes);
         // Shared library caches never carry a target program receipt.
-        const parts = try k.encodeParts(a, scratch, &w, out_key, sources.items, keep.items, graph, lost, false);
-        return .{ .parts = parts, .units = n };
+        const parts = try k.encodeParts(
+            a,
+            scratch,
+            &w,
+            out_key,
+            sources.items,
+            keep.items,
+            graph,
+            lost,
+            false,
+            thin_none,
+            null,
+            &.{},
+        );
+        var out_names: IdMap(u128, void) = .empty;
+        if (collect_names) {
+            try out_names.ensureTotalCapacity(a, n);
+            for (list.items, keep.items) |item, yes| {
+                if (yes) out_names.putAssumeCapacity(item.name, {});
+            }
+        }
+        return .{ .parts = parts, .units = n, .graph_key = graphKey(graph), .names = out_names };
     }
 
     /// Saves a shared library-prefix instances-1 file directly from accumulated multi-target `Shelf` state once
@@ -2045,6 +2582,7 @@ pub const Kept = struct {
         var k: Kept = .{
             .a = scratch,
             .locked = .{ .child = scratch },
+            .seed_locked = .{ .child = scratch },
             .backing = backing,
             .db = db,
             .team = team,
@@ -2068,7 +2606,7 @@ pub const Kept = struct {
             }
         }
         k.initSideWalks();
-        return k.saveSharedWith(a, given, limit, existing_units, saved_lanes, saved_donors);
+        return k.saveSharedWith(a, given, limit, existing_units, saved_lanes, saved_donors, false);
     }
 
     fn pad(len: usize) usize {
@@ -2083,6 +2621,10 @@ pub const Kept = struct {
         if (k.mapped) |m| {
             os_fast.releaseMapping(m);
             k.mapped = null;
+        }
+        if (k.seed_mapped) |m| {
+            os_fast.releaseMapping(m);
+            k.seed_mapped = null;
         }
     }
 };

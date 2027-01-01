@@ -90,6 +90,13 @@ pub const LoadedSeed = struct {
     red: DynamicBitSetUnmanaged,
     buckets: IdMap(u128, u128),
     all_held: bool = false,
+
+    pub fn cloneDonor(l: *const LoadedSeed, a: A) A.Error!Donor {
+        return .{
+            .graph = try l.old.cloneDonorGraph(a),
+            .places = try a.dupe(u32, l.places),
+        };
+    }
 };
 
 /// Immutable lookup tables derived once from `Facts` and `db.index`, shared across targets on one shelf.
@@ -1524,6 +1531,86 @@ pub const Reuse = struct {
             r.worldUpTo(shared_key, limit),
             .{ .limit = limit },
         );
+    }
+
+    /// Evaluates which `keep` candidates have dependency subgraphs staying strictly inside `scope`, using the exact
+    /// same `Keep` reachability and forbidden-bucket checks as `saveBesideShared` without serializing a graph.
+    pub fn filterSharedScope(
+        r: *const Reuse,
+        list: []const Beside,
+        keep: []bool,
+        lanes: []const *const Reads,
+        donors: []const Donor,
+        limit: usize,
+    ) !bool {
+        assert(limit > r.facts.crates);
+        assert(limit < r.db.crates.unkept.len);
+        for (lanes) |l| {
+            if (l.broken) {
+                @memset(keep, false);
+                return false;
+            }
+        }
+        var arena: heap.ArenaAllocator = .init(r.backing);
+        defer arena.deinit();
+        var k: Keep = try .init(arena.allocator(), r, lanes, donors, .{ .limit = limit }, false);
+        for (list, keep) |x, yes| {
+            if (!yes) continue;
+            const from = switch (x.from) {
+                .made => |m| try k.now(m.lane, m.ref),
+                .held => |i| k.before(0, r.old.units[i].from) catch |err| switch (err) {
+                    error.StaleRead => {
+                        @memset(keep, false);
+                        return false;
+                    },
+                    else => return err,
+                },
+                .donor => |d| blk: {
+                    assert(d.id < donors.len);
+                    assert(d.unit < donors[d.id].graph.units.len);
+                    break :blk k.before(1 + d.id, donors[d.id].graph.units[d.unit].from) catch |err| switch (err) {
+                        error.StaleRead => {
+                            @memset(keep, false);
+                            return false;
+                        },
+                        else => return err,
+                    };
+                },
+            };
+            try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
+            try k.names.append(k.a, x.name);
+        }
+        k.drain() catch |err| switch (err) {
+            error.StaleRead => {
+                @memset(keep, false);
+                return false;
+            },
+            else => return err,
+        };
+        if (k.saw_faulty) {
+            const g: Graph = .{
+                .names = k.names.items,
+                .facts = k.facts.items,
+                .buckets = k.buckets.items,
+                .steps = k.steps.items,
+                .units = k.units.items,
+                .nodes = k.nodes.items,
+                .edges = k.edges.items,
+            };
+            const fast_bad = if (!k.old_saw_faulty)
+                try badNewVertices(k.a, &g, k.new_nodes.items, k.fresh.items)
+            else
+                null;
+            const bad = fast_bad orelse try badVertices(k.a, &g);
+            var i: usize = 0;
+            for (keep) |*yes| {
+                if (yes.*) {
+                    yes.* = !isFaulty(&g, &bad, k.units.items[i].from);
+                    i += 1;
+                }
+            }
+        }
+        return true;
     }
 
     fn saveBesideWith(
