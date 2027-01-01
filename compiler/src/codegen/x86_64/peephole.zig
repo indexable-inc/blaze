@@ -60,6 +60,12 @@ pub const Patches = struct {
     split_cold: ?*ColdSplit = null,
     align_loops: bool = true,
     win: bool = true,
+    /// Compiler-owned private spill-slot byte range `[spill_start, spill_end)` relative to body `rsp`.
+    /// Callers setting a non-empty range guarantee that all addressable stack objects lie strictly below
+    /// `spill_start`, so indexed accesses rooted below `spill_start` cannot alias private spill slots.
+    /// Empty (`spill_start >= spill_end`) disables whole-function dead spill-store elimination.
+    spill_start: u32 = 0,
+    spill_end: u32 = 0,
 };
 
 const DecodedTable = struct {
@@ -2248,6 +2254,190 @@ fn rspStoreForwardPass(
     }
 }
 
+/// Returns the exclusive index past a valid epilogue tail starting after `idx` (`add rsp, >= spill_end`
+/// or `mov rsp, rbp`), or `null` if any instruction before `ret`/tail-jump can read frame memory or
+/// branch back into the function.
+fn epilogueTailEnd(items: []const Inst, idx: usize) ?usize {
+    var k = nextLive(items, idx);
+    var steps: usize = 0;
+    while (k < items.len and steps < 20) : (k = nextLive(items, k)) {
+        steps += 1;
+        const it = &items[k];
+        if (it.kind == .jmp and it.ref_idx != NONE) return k + 1;
+        if (it.kind != .normal or isBreakpoint(it)) return null;
+        const s = it.step;
+        switch (s.kind) {
+            .ret, .jump_reg => return k + 1,
+            .jump => return if (it.ref_idx != NONE) k + 1 else null,
+            .vzeroupper => {},
+            .pop => if (s.base != NO or s.rd == SP or s.rd == 4) return null,
+            .move, .imm => if (s.base != NO or s.a == SP or s.a == 4 or s.rd == SP or s.rd == 4) return null,
+            else => return null,
+        }
+    }
+    return null;
+}
+
+const max_dead_spill_bytes: u32 = 1 << 20;
+
+fn isLea64(it: *const Inst) bool {
+    return it.kind == .normal and
+        it.ref_idx == NONE and
+        it.len >= 3 and
+        (it.bytes[0] & 0xf8) == 0x48 and
+        it.bytes[1] == 0x8d;
+}
+
+/// True when `lea dst, [rsp + spill_start]` at `idx` is only compared (e.g. a one-past-the-end
+/// `stack_alloc` pointer check `lea end, [rsp+start]; cmp base, end; mov end, ...`) and overwritten
+/// in the same basic block before `dst` can ever be dereferenced, copied, or passed to a call.
+fn isNonEscapingEndPtrCmp(items: []const Inst, incoming: []const u32, idx: usize, dst: u8) bool {
+    if (dst >= 16 or dst == 4) return false;
+    var k = nextLive(items, idx);
+    var steps: usize = 0;
+    while (k < items.len and steps < 8) : (k = nextLive(items, k)) {
+        steps += 1;
+        if (incoming[k] != 0) return false;
+        const it = &items[k];
+        if (it.kind != .normal) return false;
+        const s = it.step;
+        if (s.base == dst or s.index == dst) return false;
+        if (s.kind == .store and s.a == dst) return false;
+        if (s.kind == .call or s.kind == .call_reg or s.kind == .syscall or s.kind == .ret or s.kind == .trap) {
+            return false;
+        }
+        const reads_dst = s.a == dst or s.b == dst or s.c == dst;
+        if (s.rd == dst or s.rd2 == dst) {
+            // Clean overwrite without reading `dst` (e.g. `mov eax, 0` or `xor eax, eax` after `cmp`).
+            if (!reads_dst or (s.kind == .imm and s.imm == 0)) return true;
+            return false;
+        }
+        // Only allow pure comparison reads (`cmp` has `rd == NO`, `base == NO`, `flags_out`).
+        if (reads_dst and (s.kind != .op or s.rd != NO or s.base != NO or !s.flags_out)) return false;
+    }
+    return false;
+}
+
+/// Whole-function dead spill-store elimination over the compiler-owned private spill range
+/// `[spill_start, spill_end)`. After `rspStoreForwardPass` forwards loads into registers, a spill
+/// store whose 8-byte slot is never read anywhere in the function (including across loop back-edges)
+/// can be deleted, exposing dead register moves to `deadMovePass`.
+fn deadSpillStorePass(
+    scratch: Allocator,
+    items: []Inst,
+    landing_pads: []u32,
+    tables: []DecodedTable,
+    incoming: []u32,
+    spill_start: u32,
+    spill_end: u32,
+) Allocator.Error!void {
+    if (spill_start >= spill_end) return;
+    const range = spill_end - spill_start;
+    if (range > max_dead_spill_bytes or (spill_start & 7) != 0 or (spill_end & 7) != 0) return;
+    const slot_count: usize = @intCast(range / 8);
+    assert(slot_count > 0);
+    const slot_read = try scratch.alloc(bool, slot_count);
+    @memset(slot_read, false);
+    recomputeIncoming(items, landing_pads, tables, incoming);
+
+    const start_i64: i64 = spill_start;
+    const end_i64: i64 = spill_end;
+    var saw_spill = false;
+    var saw_rbp_from_sp = false;
+    var has_candidate = false;
+    var epilogue_until: usize = 0;
+
+    for (items, 0..) |*it, i| {
+        if (it.dead) continue;
+        if (it.kind == .opaque_run) return;
+        const s = it.step;
+
+        if (s.kind == .sp_set) {
+            if (s.a == SP and s.disp <= 0) {
+                if (saw_spill) return;
+                continue;
+            }
+            if (s.a == SP and s.disp < end_i64) return;
+            const tail_end = epilogueTailEnd(items, i) orelse return;
+            if (tail_end > epilogue_until) epilogue_until = tail_end;
+            continue;
+        }
+        if (s.kind == .sp_align or s.kind == .push) {
+            if (saw_spill) return;
+            continue;
+        }
+        if (s.kind == .pop) {
+            if (i >= epilogue_until) return;
+            continue;
+        }
+        if (s.rd == SP or s.rd == 4 or s.rd2 == SP or s.rd2 == 4) return;
+        if (s.kind == .move and s.rd == 5 and s.a == SP and s.base == NO and s.index == NO) {
+            saw_rbp_from_sp = true;
+            continue;
+        }
+        // Reject `[rbp + disp]` below incoming stack arguments when `rbp` was set from `rsp`,
+        // since negative/low RBP offsets can alias frame slots relative to `rsp`.
+        if (saw_rbp_from_sp and s.base == 5 and s.disp < 16) return;
+
+        if (isPlainRspStore64(it) or matchPlainRspStoreImm64(it) != null) {
+            const disp = s.disp;
+            if (disp >= start_i64 and disp + 8 <= end_i64 and ((disp - start_i64) & 7) == 0) {
+                saw_spill = true;
+                if (!it.pinned) has_candidate = true;
+                continue;
+            }
+            if (disp < end_i64 and disp + 8 > start_i64) return;
+            continue;
+        }
+
+        // `lea r64, [rsp + disp]` decodes to `.add` (`s.a == SP, s.b == NO`); indexed `lea` decodes to `.op` (`s.a ==
+        // SP, s.b != NO`).
+        if (isLea64(it) and s.a == SP and s.base == NO and s.index == NO) {
+            if (s.kind == .add and s.b == NO) {
+                if (s.disp == start_i64 and isNonEscapingEndPtrCmp(items, incoming, i, s.rd)) continue;
+                if (s.disp >= start_i64 and s.disp < end_i64) return;
+                continue;
+            }
+            if (s.kind == .op and s.b != NO) {
+                if (s.disp >= start_i64) return;
+                continue;
+            }
+            return;
+        }
+
+        if (s.base == SP) {
+            if (s.index != NO) {
+                if (s.disp >= start_i64) return;
+                continue;
+            }
+            const width: i64 = @max(@as(i64, 1), s.width);
+            const lo = s.disp;
+            const hi = lo + width;
+            if (lo < end_i64 and hi > start_i64) {
+                saw_spill = true;
+                const first: usize = @intCast(@divFloor(@max(lo, start_i64) - start_i64, 8));
+                const last: usize = @intCast(@divFloor(@min(hi, end_i64) - 1 - start_i64, 8));
+                for (first..last + 1) |slot| slot_read[slot] = true;
+            }
+            continue;
+        }
+
+        if (s.index == SP or s.a == SP or s.b == SP or s.c == SP) return;
+    }
+
+    if (!has_candidate) return;
+    for (items, 0..) |*it, i| {
+        if (it.dead or it.pinned) continue;
+        if (!isPlainRspStore64(it) and matchPlainRspStoreImm64(it) == null) continue;
+        const disp = it.step.disp;
+        if (disp < start_i64 or disp + 8 > end_i64 or ((disp - start_i64) & 7) != 0) continue;
+        const slot: usize = @intCast(@divExact(disp - start_i64, 8));
+        if (slot_read[slot]) continue;
+        const next = nextLive(items, i);
+        if (next < items.len) killAndRedirect(items, landing_pads, tables, incoming, i, next);
+    }
+}
+
 const FlagKind = enum { all_logic, zsf_pf, zsf_only, zf_only };
 
 const ActiveTest = struct {
@@ -3521,6 +3711,7 @@ pub fn optimize(
     controlFlow(items, landing_pads, tables, incoming);
     instructionPass(items, landing_pads, tables, incoming, cpu, rounding);
     try rspStoreForwardPass(scratch, items, landing_pads, tables, incoming);
+    try deadSpillStorePass(scratch, items, landing_pads, tables, incoming, patches.spill_start, patches.spill_end);
     redundantZeroAndCopyPass(items, landing_pads, tables, incoming);
     deadMovePass(items, landing_pads, tables, incoming, patches.win);
     foldLeaAndSpillLoadPass(items, landing_pads, tables, incoming, patches.win);
@@ -7053,5 +7244,188 @@ test "x86 peephole folds lea, spill-load alu/cmp, load/2-addr retargets, self-ze
         try x86.enc.ret(&code, a);
         try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
         try testing.expectEqual(@as(usize, 1), mem.count(u8, code.items, "\x48\x8b\x44\x24\x08"));
+    }
+}
+
+test "x86 peephole deadSpillStorePass removes forwarded loop spill stores while preserving live and unsafe slots" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: loop computes into `r8`, spills to `[rsp+0x10]` (within `[0x10, 0x20)`), `rspStoreForwardPass`
+    //    forwards its only load to `add rax, r8`, leaving `[rsp+0x10]` unread everywhere -> dead store deleted,
+    //    while `lea rcx, [rsp+0]` + `mov [rsp+0], rdi` (a stack_obj below `spill_start`) stays untouched.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x28);
+        try x86.enc.leaBase64(&code, a, .rcx, .rsp, 0); // stack_obj below spill_start (0x10)
+        try x86.enc.storeRsp64(&code, a, .rdi, 0); // stack_obj store: MUST survive
+        try x86.enc.xorReg32(&code, a, .rax, .rax);
+        const loop_off: u32 = @intCast(code.items.len);
+        try x86.enc.movReg64(&code, a, .r8, .rsi);
+        try x86.enc.addImm64(&code, a, .r8, 3);
+        try x86.enc.storeRsp64(&code, a, .r8, 0x10); // forwarded below -> dead everywhere!
+        try x86.enc.storeImmBase64(&code, a, .rsp, 0x18, 99); // unread imm spill -> dead everywhere!
+        try x86.enc.loadRsp64(&code, a, .r9, 0x10);
+        try x86.enc.addReg64(&code, a, .rax, .r9);
+        try x86.enc.subImm64(&code, a, .rsi, 1);
+        try x86.enc.jccRel32(&code, a, .ne, @as(i32, @intCast(loop_off)) - @as(i32, @intCast(code.items.len + 6)));
+        try x86.enc.addReg64(&code, a, .rax, .rcx);
+        try x86.enc.subReg64(&code, a, .rax, .rcx); // keep rcx live, return sum
+        try x86.enc.addImm64(&code, a, .rsp, 0x28);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .spill_start = 0x10,
+            .spill_end = 0x20,
+        });
+        // Both dead spill stores (`[rsp+0x10]` and `[rsp+0x18]`) must be gone; stack_obj store at `[rsp+0]` kept.
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x4c\x89\x44\x24\x10"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\xc7\x44\x24\x18"));
+        try testing.expect(mem.find(u8, code.items, "\x48\x89\x3c\x24") != null);
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0x28);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const f = try loaded.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            // rsi = 4 -> (4+3)+(3+3)+(2+3)+(1+3) = 7+6+5+4 = 22
+            try testing.expectEqual(@as(u64, 22), f(123, 4));
+        }
+    }
+
+    // 1a. Positive: non-escaping one-past-the-end `lea rax, [rsp + spill_start]; cmp rcx, rax; mov eax, 0`
+    //     from an abutting `stack_alloc` does not block deleting unread spill stores in `[spill_start, spill_end)`.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x18);
+        try x86.enc.leaBase64(&code, a, .rax, .rsp, 0x08);
+        try x86.enc.leaBase64(&code, a, .rcx, .rsp, 0);
+        try x86.enc.cmpReg64(&code, a, .rax, .rcx);
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        try x86.enc.loadRsp64(&code, a, .rax, 0x08);
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .spill_start = 0x08,
+            .spill_end = 0x10,
+        });
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x89\x7c\x24\x08"));
+    }
+
+    // 1b. Positive: direct relocated tail call (`jmp rel32` with `.call` relocation) after `add rsp` epilogue.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x18);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        try x86.enc.loadRsp64(&code, a, .rax, 0x08);
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        const tail_jmp_pos: u32 = @intCast(code.items.len);
+        try x86.enc.jmpRel32(&code, a, 0);
+        var refs = [_]image.Relocation{.{ .call = .{ .word_idx = tail_jmp_pos + 1, .callee = 0 } }};
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .refs = &refs,
+            .spill_start = 0x08,
+            .spill_end = 0x10,
+        });
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x89\x7c\x24\x08"));
+    }
+
+    // 2. Negative: spill slot read across a loop back-edge MUST be kept.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x18);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        const loop_off: u32 = @intCast(code.items.len);
+        try x86.enc.loadRsp64(&code, a, .rax, 0x08);
+        try x86.enc.addImm64(&code, a, .rax, 1);
+        try x86.enc.storeRsp64(&code, a, .rax, 0x08);
+        try x86.enc.subImm64(&code, a, .rsi, 1);
+        try x86.enc.jccRel32(&code, a, .ne, @as(i32, @intCast(loop_off)) - @as(i32, @intCast(code.items.len + 6)));
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .spill_start = 0x08,
+            .spill_end = 0x10,
+        });
+        try testing.expect(mem.find(u8, code.items, "\x48\x89\x44\x24\x08") != null);
+        try testing.expect(mem.find(u8, code.items, "\x48\x8b\x44\x24\x08") != null);
+    }
+
+    // 3. Negative: `lea` into `[spill_start, spill_end)` or mid-body `push`/`pop` must bail out cleanly.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x18);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        try x86.enc.leaBase64(&code, a, .rax, .rsp, 0x08);
+        try x86.enc.movReg64(&code, a, .rcx, .rax);
+        try x86.enc.loadBase64(&code, a, .rax, .rcx, 0);
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .spill_start = 0x08,
+            .spill_end = 0x10,
+        });
+        try testing.expect(mem.find(u8, code.items, "\x48\x89\x7c\x24\x08") != null);
+    }
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 0x18);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        try x86.enc.pushReg(&code, a, .rsi); // shifts RSP by -8 mid-body!
+        try x86.enc.loadRsp64(&code, a, .rax, 0x10); // reads the `[rsp+0x08]` stored before push!
+        try x86.enc.popReg(&code, a, .rsi);
+        try x86.enc.addImm64(&code, a, .rsp, 0x18);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .spill_start = 0x08,
+            .spill_end = 0x18,
+        });
+        try testing.expect(mem.find(u8, code.items, "\x48\x89\x7c\x24\x08") != null);
+    }
+    // 4. Negative: standalone `pop` reading `[rsp]` without prior `add rsp, >= spill_end` and `[rbp - 8]` aliasing
+    //    `[rsp + 8]` after `mov rbp, rsp; sub rsp, 16` MUST both bail out and preserve the store.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.subImm64(&code, a, .rsp, 8);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0);
+        try x86.enc.popReg(&code, a, .rax);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .spill_start = 0,
+            .spill_end = 8,
+        });
+        try testing.expect(mem.find(u8, code.items, "\x48\x89\x3c\x24") != null);
+    }
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.pushReg(&code, a, .rbp);
+        try x86.enc.movReg64(&code, a, .rbp, .rsp);
+        try x86.enc.subImm64(&code, a, .rsp, 0x10);
+        try x86.enc.storeRsp64(&code, a, .rdi, 0x08);
+        try x86.enc.loadBase64(&code, a, .rax, .rbp, -8); // aliases [rsp + 8]!
+        try x86.enc.addImm64(&code, a, .rsp, 0x10);
+        try x86.enc.popReg(&code, a, .rbp);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{
+            .spill_start = 0x08,
+            .spill_end = 0x10,
+        });
+        try testing.expect(mem.find(u8, code.items, "\x48\x89\x7c\x24\x08") != null);
     }
 }
