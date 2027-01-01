@@ -99,15 +99,11 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             );
             if (opts.included) |dest| dest.* = included;
             if (key == .include) {
-                return (try tt.lexInto(
-                    a,
-                    a,
-                    v.symbols,
-                    included.source,
-                    v.tokens.editionAt(start),
-                    .spelled,
-                    included.file,
-                )).tokens;
+                return (try tt.lexInto(a, a, v.symbols, .{
+                    .path = included.file,
+                    .bytes = included.source,
+                    .edition = v.tokens.editionAt(start),
+                })).tokens;
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },
@@ -145,7 +141,6 @@ pub fn generatedAt(a: A, v: tt.View, origin: Tokens.Origin, source: []const u8) 
         .text = out.tokens.text,
         .edition = origin.edition,
         .origin = .{ .loose = origins },
-        .blaze_file = false,
     };
 }
 
@@ -158,7 +153,6 @@ fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
         .text = .{ .all = try a.dupe(ids.Symbol, &.{ sym, .empty }) },
         .origin = .{ .loose = try a.dupe(Tokens.Origin, &.{ o, o }) },
         .edition = o.edition,
-        .blaze_file = false,
     };
 }
 
@@ -246,7 +240,6 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Need
         .text = .{ .all = text },
         .origin = .{ .loose = origins },
         .edition = v.tokens.edition,
-        .blaze_file = v.tokens.blaze_file,
     };
 }
 

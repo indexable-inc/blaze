@@ -349,7 +349,7 @@ const Run = struct {
         } else return error.UnknownMacro;
         var spans: Spans = .{ .a = r.a };
         const maker = r.c.home(call.macro);
-        var site = expansion.siteOf(maker.options.edition, maker.writerFile(call.macro), call.site);
+        var site = expansion.siteOf(maker.options.edition, try maker.writerFile(call.macro), call.site);
         for ([_]ids.Context{ unnamed, site.context, call.context }) |context| {
             site.context = context;
             _ = try spans.add(site);
@@ -813,7 +813,6 @@ const Run = struct {
             .text = .{ .all = try a.dupe(ids.Symbol, read.text.all) },
             .origin = .{ .loose = origins },
             .edition = read.edition,
-            .blaze_file = false,
         };
     }
 

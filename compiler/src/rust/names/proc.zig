@@ -494,7 +494,6 @@ const Writer = struct {
                 .text = .{ .all = s.items(.text) },
                 .origin = .{ .loose = s.items(.origin) },
                 .edition = w.v.tokens.edition,
-                .blaze_file = w.v.tokens.blaze_file,
             },
             w.buffer,
         );

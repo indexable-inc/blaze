@@ -29,12 +29,10 @@ pub const Tokens = struct {
     /// Identifiers, lifetimes and literals: their exact text. Others: `.empty`.
     /// A raw identifier drops `r#` and keeps the tag `raw_ident`.
     text: Words,
-    origin: Origins = .file,
+    origin: Origins,
     /// Only of a source file, which few buffers are: the byte offset of each token.
     starts: ?*const Near = null,
     edition: ids.Edition,
-    /// Of a source file, an included one too: its name ends in `.bl`. It can still be on a Rust edition.
-    blaze_file: bool,
     /// Rust macro matchers must leave extension syntax for later arms.
     extensions: bool = true,
 
@@ -134,8 +132,8 @@ pub const Tokens = struct {
     };
 
     pub const Origins = union(enum) {
-        /// A source file, whose tokens all have the root context.
-        file,
+        /// All its tokens have the root context. A .bl file can still use a Rust edition.
+        file: struct { blaze_file: bool },
         /// While a macro makes them, and where `Kept` has no room.
         loose: []const Origin,
         kept: Kept,
@@ -298,11 +296,11 @@ pub const Tokens = struct {
     }
 
     pub fn blazeFileAt(self: *const Tokens, token: u32) bool {
-        return if (self.origin == .file) self.blaze_file else self.origin.at(token).blaze_file;
+        return if (self.origin == .file) self.origin.file.blaze_file else self.origin.at(token).blaze_file;
     }
 
     pub fn matchesNamedFile(self: Tokens, file: []const u8) bool {
-        return self.blaze_file == paths.isBlazeFile(file);
+        return self.origin == .file and self.origin.file.blaze_file == paths.isBlazeFile(file);
     }
 };
 
@@ -339,7 +337,6 @@ test "rust.syntax kept origins are the ones that were made" {
             .tags = &.{},
             .text = .{ .all = &.{} },
             .edition = .rust2015,
-            .blaze_file = false,
             .origin = try (Tokens.Origins{ .loose = list }).keep(a),
         };
         try t.expectEqual(case.kept, tokens.origin == .kept);
@@ -355,8 +352,7 @@ test "rust.syntax kept origins are the ones that were made" {
         .tags = &.{},
         .text = .{ .all = &.{} },
         .edition = .rust2021,
-        .blaze_file = true,
-        .origin = .file,
+        .origin = .{ .file = .{ .blaze_file = true } },
     };
     try t.expectEqual(.rust2021, file.editionAt(0));
     try t.expect(file.blazeFileAt(0));

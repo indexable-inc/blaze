@@ -523,7 +523,6 @@ fn derive(
         .text = lexed.tokens.text,
         .origin = .{ .loose = origins },
         .edition = origin.edition,
-        .blaze_file = false,
     };
 }
 

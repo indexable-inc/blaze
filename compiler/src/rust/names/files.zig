@@ -37,15 +37,12 @@ pub fn parse(
     defer timer.report("parse");
     const top = scratch.mark();
     defer scratch.rewind(top);
-    var tokens = try @import("../syntax/source.zig").lexInto(
-        keep,
-        scratch.allocator(),
-        symbols,
-        src,
-        edition,
-        .unspelled,
-        file,
-    );
+    var tokens = try @import("../syntax/source.zig").lexInto(keep, scratch.allocator(), symbols, .{
+        .path = file,
+        .bytes = src,
+        .edition = edition,
+        .docs = .unspelled,
+    });
     var view = tt.index(texts, symbols, tokens, @fromBackingInt(0)) catch |err| switch (err) {
         error.MismatchedDelimiter, error.UnclosedDelimiter, error.InvalidToken => return lose(
             keep,

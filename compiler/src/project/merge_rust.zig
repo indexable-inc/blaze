@@ -15,15 +15,11 @@ pub fn read(a: A, path: S, text: S) !?Piece {
     try symbols.init(a);
     defer symbols.deinit();
     const edition: @import("../rust/edition.zig").Edition = if (paths.isBlazeFile(path)) .blaze2027 else .rust2024;
-    var tokens = @import("../rust/syntax/source.zig").lexInto(
-        a,
-        a,
-        symbols,
-        text,
-        edition,
-        .spelled,
-        path,
-    ) catch |err| switch (err) {
+    var tokens = @import("../rust/syntax/source.zig").lexInto(a, a, symbols, .{
+        .path = path,
+        .bytes = text,
+        .edition = edition,
+    }) catch |err| switch (err) {
         error.SourceTooLarge => return null,
         error.OutOfMemory => return err,
     };

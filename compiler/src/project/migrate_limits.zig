@@ -38,11 +38,11 @@ const File = struct {
         // Migration starts in the source dialect. Older packages can still
         // have reference receivers and unnamed unsafe blocks.
         const parser = @import("../rust/syntax/parse.zig");
-        var view = try tt.lexInto(a, a, syms, bytes, .blaze2027, .spelled, file);
+        var view = try tt.lexInto(a, a, syms, .{ .path = file, .bytes = bytes, .edition = .blaze2027 });
         var parsed = try parser.parseFull(a, &view.tokens);
         for ([_]@import("../rust/ids.zig").Edition{ .rust2024, .blaze }) |edition| {
             if (parsed.tree.faults().len == 0 and parsed.tree.tag(.none) == .root) break;
-            view = try tt.lexInto(a, a, syms, bytes, edition, .spelled, file);
+            view = try tt.lexInto(a, a, syms, .{ .path = file, .bytes = bytes, .edition = edition });
             parsed = try parser.parseFull(a, &view.tokens);
         }
         const t = &parsed.tree;
@@ -140,7 +140,7 @@ const File = struct {
 fn remaining(a: A, bytes: S, file: S) !S {
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
-    const view = try tt.lexInto(a, a, syms, bytes, .blaze2027, .spelled, file);
+    const view = try tt.lexInto(a, a, syms, .{ .path = file, .bytes = bytes, .edition = .blaze2027 });
     const tags = view.tokens.tags;
     const starts = view.tokens.starts.?;
     var edits: ArrayList(Edit) = .empty;

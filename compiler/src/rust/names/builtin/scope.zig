@@ -216,7 +216,7 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens
         const name = c.text(if (key == .empty) r.name else key);
         return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    return rules(c, d, c.view(p.buffer), raw_first, raw_last, null, try c.nextBuffer());
+    return rules(c, d, c.view(p.buffer), raw_first, raw_last, null, .next);
 }
 
 fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {
@@ -244,7 +244,7 @@ pub fn rules(
     raw_first: u32,
     raw_last: u32,
     attribute: ?Place,
-    target: ids.Buffer,
+    placement: union(enum) { next, paste: ids.Buffer },
 ) !tokens.Tokens {
     const h = c.home(d);
     const r = c.row(d);
@@ -331,7 +331,13 @@ pub fn rules(
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
                     .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
-                    .foreign = if (h == c) null else .{ .marks = h.contexts.items, .target = target },
+                    .foreign = if (h == c) null else .{
+                        .marks = h.contexts.items,
+                        .target = switch (placement) {
+                            .next => try c.nextBuffer(),
+                            .paste => |target| target,
+                        },
+                    },
                 },
             });
         }

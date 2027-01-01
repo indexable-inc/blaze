@@ -352,7 +352,12 @@ pub fn into(
         const text = c.texts.getPtr(file.buffer) orelse return error.NotSpliced;
         if (text.fixed) return error.NotSpliced;
         const old = c.view(file.buffer);
-        const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, .unspelled, text.file);
+        const tokens = try source.lexInto(a, a, c.symbols, .{
+            .path = text.file,
+            .bytes = file.src,
+            .edition = old.tokens.edition,
+            .docs = .unspelled,
+        });
         const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err|
             return if (err == error.OutOfMemory) err else error.NotSpliced;
         var now: ArrayList(Body) = .empty;

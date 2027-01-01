@@ -432,18 +432,6 @@ pub const Crate = struct {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
 
-    pub fn writerFile(c: *const Crate, d: Def) []const u8 {
-        var defined = c.row(d).place.buffer;
-        const n = c.sources().len;
-        for (0..n) |_| {
-            if (c.texts.getPtr(defined)) |written| return written.file;
-            const from = c.sources()[@backingInt(defined)].from;
-            if (from != .call) break;
-            defined = from.call.buffer;
-        }
-        return c.options.file;
-    }
-
     pub fn count(c: *const Crate) usize {
         return c.rows.len;
     }
@@ -556,6 +544,21 @@ pub const Crate = struct {
 
     pub fn diagnosticItems(c: *const Crate) []const Item {
         return c.diagnostics.items;
+    }
+
+    pub fn writerFile(c: *const Crate, d: Def) error{ExpansionTraceOrder}!Str {
+        const h = c.home(d);
+        var defined = h.column(d, .place).buffer;
+        var before = h.sources().len;
+        while (@backingInt(defined) < before) {
+            before = @backingInt(defined);
+            if (h.texts.getPtr(defined)) |written| return written.file;
+            switch (h.sources()[before].from) {
+                .file => |file| return file,
+                .call => |call| defined = call.buffer,
+            }
+        }
+        return error.ExpansionTraceOrder;
     }
 
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro

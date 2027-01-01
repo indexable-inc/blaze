@@ -97,7 +97,6 @@ pub fn marked(
         .text = .{ .all = try made.dupe(Symbol, state.rows.items(.text)) },
         .origin = .{ .loose = try made.dupe(Tokens.Origin, state.rows.items(.origin)) },
         .edition = template.tokens.edition,
-        .blaze_file = template.tokens.blaze_file,
     };
 }
 

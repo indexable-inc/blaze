@@ -419,7 +419,6 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
         .text = result.tokens.text,
         .origin = .{ .loose = origins },
         .edition = origin.edition,
-        .blaze_file = false,
     };
 }
 

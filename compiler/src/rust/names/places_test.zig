@@ -136,6 +136,27 @@ test "rust.names the writer of an expression or an item decides whether it can u
             return texts.get(std.fs.path.stem(file)) orelse error.FileNotFound;
         }
 
+        fn build(
+            a: mem.Allocator,
+            syms: *names.Symbols,
+            id: u32,
+            name: Str,
+            file: Str,
+            deps: []const names.Dependency,
+        ) !names.Crate {
+            const c = try names.build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(id),
+                .name = name,
+                .file = file,
+                .read = read,
+                .edition = .rust2024,
+                .deps = deps,
+            });
+            try t.expectEqual(0, c.faults().len);
+            return c;
+        }
+
         const dep =
             \\#[macro_export] macro_rules! pair {
             \\    ($left:expr, $right:expr $(,)?) => { pub struct Fragment; };
@@ -183,11 +204,6 @@ test "rust.names the writer of an expression or an item decides whether it can u
             .{ "clear", "dep::clear!();" },
         });
     };
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const syms = try a.create(names.Symbols);
-    try syms.init(a);
     // The writer of the expression or item decides: the caller, or the crate whose macro has it in its template.
     for ([_]struct { lib: Str, middle: Str, caller: Str, fragment: bool }{
         .{ .lib = "lib.rs", .middle = "middle.rs", .caller = "main.rs", .fragment = false },
@@ -216,35 +232,22 @@ test "rust.names the writer of an expression or an item decides whether it can u
         .{ .lib = "lib.bl", .middle = "middle.rs", .caller = "clear.rs", .fragment = true },
     }) |case| {
         errdefer debug.print("{s} and {s}, called in {s}\n", .{ case.lib, case.middle, case.caller });
-        const dep = try names.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "dep",
-            .file = case.lib,
-            .read = files.read,
-            .edition = .rust2024,
-        });
-        try t.expectEqual(0, dep.faults().len);
-        const middle = try names.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(1),
-            .name = "middle",
-            .file = case.middle,
-            .read = files.read,
-            .edition = .rust2024,
-            .deps = &.{.{ .name = "dep", .crate = &dep }},
-        });
-        try t.expectEqual(0, middle.faults().len);
-        const c = try names.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(2),
-            .name = "caller",
-            .file = case.caller,
-            .read = files.read,
-            .edition = .rust2024,
-            .deps = &.{ .{ .name = "dep", .crate = &dep }, .{ .name = "middle", .crate = &middle } },
-        });
-        try t.expectEqual(0, c.faults().len);
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(names.Symbols);
+        try syms.init(a);
+        const dep = try files.build(a, syms, 0, "dep", case.lib, &.{});
+        const lib: names.Dependency = .{ .name = "dep", .crate = &dep };
+        const middle = try files.build(a, syms, 1, "middle", case.middle, &.{lib});
+        const c = try files.build(
+            a,
+            syms,
+            2,
+            "caller",
+            case.caller,
+            &.{ lib, .{ .name = "middle", .crate = &middle } },
+        );
         const expected = if (case.fragment) "Fragment" else "Tokens";
         try t.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
     }

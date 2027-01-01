@@ -11,7 +11,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// `site`, of a call, for what a macro makes there. The maker crate decides the edition.
-/// `file` is the file that defines the macro, or the crate root when that file is unknown.
+/// `file` is the file that defines the macro.
 pub fn siteOf(edition: ids.Edition, file: S, site: Tokens.Origin) Tokens.Origin {
     var out = site;
     out.joint = false;
@@ -270,7 +270,6 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
         .text = .{ .all = text[0 .. written + 1] },
         .origin = .{ .loose = from[0 .. written + 1] },
         .edition = call.edition,
-        .blaze_file = false,
     };
 }
 
@@ -478,7 +477,6 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
             .text = .{ .all = &.{ word, word, .empty } },
             .origin = .{ .loose = &.{ root, made, root } },
             .edition = .rust2021,
-            .blaze_file = false,
         },
         @fromBackingInt(0),
     );

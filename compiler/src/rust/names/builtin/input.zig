@@ -51,10 +51,20 @@ const Builder = struct {
         try b.origins.append(b.c.work, o);
     }
 
-    fn copy(b: *Builder, from: tt.View, start: u32, end: u32) !void {
-        try b.tags.appendSlice(b.c.work, from.tokens.tags[start..end]);
-        from.tokens.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
-        for (start..end) |i| try b.origins.append(b.c.work, b.pasted(from.origin(@intCast(i))));
+    fn words(b: *Builder, from: Tokens, start: u32, end: u32) !void {
+        try b.tags.appendSlice(b.c.work, from.tags[start..end]);
+        from.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
+    }
+
+    fn copy(b: *Builder, start: u32, end: u32) !void {
+        try b.words(b.v.tokens, start, end);
+        for (start..end) |i| try b.origins.append(b.c.work, b.pasted(b.v.origin(@intCast(i))));
+    }
+
+    fn paste(b: *Builder, made: Tokens) !void {
+        const end: u32 = @intCast(made.tags.len - 1);
+        try b.words(made, 0, end);
+        for (0..end) |i| try b.origins.append(b.c.work, b.pasted(made.origin.at(i)));
     }
 
     /// What a macro added for `target` stands where it is now. An inner expansion that was pasted here
@@ -70,7 +80,7 @@ const Builder = struct {
     }
 
     fn operand(b: *Builder, r: anytype) !void {
-        try b.copy(b.v, r.start, r.end);
+        try b.copy(r.start, r.end);
         try b.one(.comma, .empty, r.start);
     }
 
@@ -96,7 +106,7 @@ const Builder = struct {
                 }
                 try b.one(.kw_const, try b.c.intern("const"), r.start);
                 try b.one(.l_brace, .empty, r.start);
-                try b.copy(b.v, r.start, r.end);
+                try b.copy(r.start, r.end);
                 try b.one(.r_brace, .empty, r.start);
                 try b.one(.comma, .empty, r.start);
             },
@@ -112,7 +122,6 @@ const Builder = struct {
             .text = .{ .all = b.text.items },
             .origin = .{ .loose = b.origins.items },
             .edition = b.origins.items[b.origins.items.len - 1].edition,
-            .blaze_file = false,
         };
     }
 };
@@ -134,7 +143,7 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end
         }
         return error.MissingEditionPanic;
     };
-    return @import("../collect.zig").rules(c, d, v, start, end, null, target);
+    return @import("scope.zig").rules(c, d, v, start, end, null, .{ .paste = target });
 }
 
 pub fn expand(
@@ -217,7 +226,7 @@ pub fn expand(
                 try b.one(.kw_if, try c.intern("if"), start);
                 try b.one(.bang, .empty, start);
                 try b.one(.l_paren, .empty, start);
-                try b.copy(b.v, start, parsed.end);
+                try b.copy(start, parsed.end);
                 try b.one(.r_paren, .empty, start);
                 try b.one(.l_brace, .empty, start);
                 // Before 2021 an assertion message may be an arbitrary payload.
@@ -225,9 +234,7 @@ pub fn expand(
                     const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
                     const made = try legacyPanic(c, provider, v, item, msg, end, target);
-                    // Without the token that ends it.
-                    const last: u32 = @intCast(made.tags.len - 1);
-                    try b.copy(.{ .tokens = made, .symbols = c.symbols, .buffer = target, .mates = .{} }, 0, last);
+                    try b.paste(made);
                     try b.one(.r_brace, .empty, start);
                     return b.finish(end);
                 }
@@ -258,7 +265,7 @@ pub fn expand(
             if (shown) |last| {
                 try b.one(.amp, .empty, msg);
                 try b.one(.l_paren, .empty, msg);
-                try b.copy(b.v, msg + 2, last);
+                try b.copy(msg + 2, last);
                 try b.one(.r_paren, .empty, msg);
             } else if (args) |f| {
                 try b.input(msg, .{ .format = f });
@@ -491,7 +498,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("../collect.zig").rules(c, d, v, begin, stop, null, v.buffer);
+            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .paste = v.buffer });
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));
@@ -550,7 +557,6 @@ pub fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
         .text = .{ .all = words },
         .origin = .{ .loose = origins },
         .edition = v.tokens.editionAt(start),
-        .blaze_file = v.tokens.blaze_file,
     };
 }
 

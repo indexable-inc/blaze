@@ -3,6 +3,7 @@
 const std = @import("std");
 const parse = @import("syntax/parse.zig").parse;
 const lex = @import("syntax/source.zig").lex;
+const lexInto = @import("syntax/source.zig").lexInto;
 const Symbols = @import("symbols.zig").Symbols;
 const Symbol = @import("ids.zig").Symbol;
 const A = std.mem.Allocator;
@@ -26,7 +27,7 @@ pub fn expectParsed(a: A, in: @import("ids.zig").Edition, path: S, text: S) !voi
     const symbols = try a.create(Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const tokens = try lex(a, symbols, text, in);
+    const tokens = try lexInto(a, a, symbols, .{ .path = path, .bytes = text, .edition = in });
     const tree = try @import("syntax/parse.zig").parseFull(a, &tokens);
     for (tree.tree.faults()) |fault| std.debug.print("{s}: {s}\n", .{ path, fault.message });
     // Whole files store their root at index zero. Only fragments return a node.
