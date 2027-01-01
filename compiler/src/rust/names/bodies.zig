@@ -6,11 +6,15 @@ const Def = @import("../ids.zig").Def;
 /// The definition around `d`. A block that has items is none: what it holds is inside the body, closure or constant
 /// around it.
 pub fn around(q: anytype, d: Def) ?Def {
+    q.read(d, .shell);
     var at = q.parent(d) orelse return null;
-    while (q.kind(at) == .module and q.name(at) == .empty) at = switch (q.column(at, .const_context)) {
-        .block => |body| body,
-        else => q.parent(at) orelse return at,
-    };
+    while (q.kind(at) == .module and q.name(at) == .empty) {
+        q.read(at, .shell);
+        at = switch (q.column(at, .const_context)) {
+            .block => |body| body,
+            else => q.parent(at) orelse return at,
+        };
+    }
     return at;
 }
 

@@ -7,6 +7,7 @@ const enums = @import("../code/enums.zig");
 const records = @import("../code/records.zig");
 const Slot = eval.Slot;
 const Frame = eval.Frame;
+const ids = @import("../ids.zig");
 
 fn field(frame: *Frame, dst: Slot, index: usize, count: usize) !Slot {
     const rec = try records.lookup(frame.table, dst.t);
@@ -220,8 +221,30 @@ fn string(frame: *Frame, dst: Slot, text: []const u8) !void {
 }
 
 pub fn diagnosticName(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
+    const Recorded = struct {
+        q: @TypeOf(queue.q),
+
+        pub fn text(s: @This(), sym: ids.Symbol) []const u8 {
+            return s.q.text(sym);
+        }
+
+        pub fn name(s: @This(), d: Def) ids.Symbol {
+            s.q.read(d, .shell);
+            return s.q.name(d);
+        }
+
+        pub fn parent(s: @This(), d: Def) ?Def {
+            s.q.read(d, .shell);
+            return s.q.parent(d);
+        }
+
+        pub fn kind(s: @This(), d: Def) @TypeOf(s.q.kind(d)) {
+            return s.q.kind(d);
+        }
+    };
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
-    @import("../types/show.zig").write(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
+    @import("../types/show.zig").write(&text.writer, queue.ts, Recorded{ .q = queue.q }, t) catch
+        return error.OutOfMemory;
     try string(frame, dst, text.written());
 }
 
@@ -260,6 +283,7 @@ pub fn member(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term, op: Reflecti
         const chosen = a.variants[v];
         if (op == .variant_name) {
             if (a.kind != .enum_) return error.ReflectionIndex;
+            q.read(chosen.def, .shell);
             return string(frame, dst, q.text(q.name(chosen.def)));
         }
         break :blk .{
@@ -278,7 +302,10 @@ pub fn member(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term, op: Reflecti
     if (i >= fields.count(ts)) return error.ReflectionIndex;
     switch (op) {
         .field_id => try identity(queue, frame, dst, try members.fieldKey(ts, q, base, v, i)),
-        .field_name => try string(frame, dst, q.text(try fields.name(q, i))),
+        .field_name => {
+            if (fields.kind == .fields) q.read(fields.kind.fields.defs[i], .shell);
+            try string(frame, dst, q.text(try fields.name(q, i)));
+        },
         .offset => try usizeResult(frame, dst, try @import("intrinsics.zig").fieldStart(ts, queue, base, v, i)),
         .actual => {
             const actual = switch (fields.kind) {
@@ -389,7 +416,7 @@ pub fn function(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
 }
 
 const DescError = @import("../types/query.zig").Error;
-const Def = @import("../ids.zig").Def;
+const Def = ids.Def;
 const lower = @import("../items/lower.zig");
 
 fn descriptionParts(ts: ty.Types, value: ty.Term) ?[]const ty.Arg {

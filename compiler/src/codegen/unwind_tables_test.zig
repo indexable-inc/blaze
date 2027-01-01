@@ -6,6 +6,7 @@ const elf64 = @import("elf64.zig");
 const t = std.testing;
 const mem = std.mem;
 const heap = std.heap;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
 
 const Reader = struct {
     b: []const u8,
@@ -168,7 +169,7 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
         }
         f.landings = list.items;
     }
-    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    var bytes: ArrayListUnmanaged(u8) = .empty;
     const made = try tables.write(a, &bytes, at, .arm, functions[1].start, functions);
     try t.expect(made.pads);
     try t.expectEqual(at + bytes.items.len, made.frames + made.len);
@@ -282,7 +283,7 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
         },
         .{ .start = 0, .end = 16, .frame = null, .landings = &.{.{ .returns = 1, .pad = 2, .catches = false }} },
     }) |bad| {
-        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var out: ArrayListUnmanaged(u8) = .empty;
         try t.expectError(error.InvalidLanding, tables.write(a, &out, 16, .arm, 0, &.{bad}));
     }
 }
@@ -508,7 +509,7 @@ test "rust.code unwind tables emit raw asm CFI FDEs alongside compiler frames wi
 
         // Expect 5 entries: bare [0,4), raw [4,20), bare [20,24), raw [24,40), bare [40,48), compiler [48,64) = 6.
         try t.expectEqual(6, list.items.len);
-        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        var bytes: ArrayListUnmanaged(u8) = .empty;
         const made = try tables.write(a, &bytes, 64, .x86_64, null, list.items);
         try t.expect(!made.pads);
         try t.expectEqual(6, made.entries.len);
@@ -780,5 +781,76 @@ test "rust.code unwind tables record DWARF r15 for high-pressure non-leaf x86-64
         const r15_actual = saved_below[15] orelse return error.MissingR15PrologueSave;
         try t.expectEqual(r15_actual, r15_dwarf);
         _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
+    }
+}
+
+test "unwind tables parallel write matches serial bit-for-bit across x86-64 and ARM" {
+    const common = @import("common.zig");
+    const work_pool = @import("../fast/work_pool.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const team = try work_pool.WorkPool.init(t.allocator, t.io, 4);
+    defer team.deinit();
+
+    for ([_]tables.Machine{ .x86_64, .arm }) |machine| {
+        const count: usize = 1100;
+        const fns = try a.alloc(tables.Function, count);
+        const frames = try a.alloc(tables.Frame, count);
+        const landings_buf = try a.alloc([2]common.Landing, count);
+        const raw_cfa = [_]u8{ 0x0e, 0x10, 0x86, 0x02 };
+
+        var pc: u32 = 16;
+        for (0..count) |i| {
+            const len: u32 = @intCast((16 + (i % 13) * 4) * machine.unit);
+            const start = pc;
+            const end = start + len;
+            pc = end + 4 * machine.unit;
+
+            frames[i] = .{ .base = if (machine.unit == 1) 7 else 31, .size = @intCast(16 + (i % 9) * 16) };
+            frames[i].keep(if (machine.unit == 1) 6 else 29, 16);
+            if (machine.unit == 4 and i % 4 == 0) frames[i].keep(tables.arm_vectors + 8, 24);
+
+            if (i % 7 == 0) {
+                fns[i] = .{ .start = start, .end = end, .frame = null };
+            } else if (i % 11 == 0) {
+                fns[i] = .{
+                    .start = start,
+                    .end = end,
+                    .frame = null,
+                    .raw = .{ .cfa = &raw_cfa, .simple = (i % 22 == 0) },
+                };
+            } else if (i % 3 == 0) {
+                landings_buf[i] = .{
+                    .{ .returns = 4, .pad = 8, .catches = (i % 6 == 0) },
+                    .{ .returns = 10, .pad = 12, .catches = false },
+                };
+                fns[i] = .{
+                    .start = start,
+                    .end = end,
+                    .frame = &frames[i],
+                    .landings = &landings_buf[i],
+                };
+            } else {
+                fns[i] = .{ .start = start, .end = end, .frame = &frames[i] };
+            }
+        }
+
+        var ser_bytes: ArrayListUnmanaged(u8) = .empty;
+        var par_bytes: ArrayListUnmanaged(u8) = .empty;
+        try ser_bytes.appendSlice(a, "hdr0");
+        try par_bytes.appendSlice(a, "hdr0");
+        const base: u32 = 4096;
+        const personality: u32 = 16;
+
+        const ser = try tables.writeWithTeam(a, &ser_bytes, base, machine, personality, fns, null);
+        const par = try tables.writeWithTeam(a, &par_bytes, base, machine, personality, fns, team);
+
+        try t.expectEqual(ser.frames, par.frames);
+        try t.expectEqual(ser.len, par.len);
+        try t.expectEqual(ser.pads, par.pads);
+        try t.expectEqualSlices(tables.Tables.Entry, ser.entries, par.entries);
+        try t.expectEqualSlices(u8, ser_bytes.items, par_bytes.items);
     }
 }

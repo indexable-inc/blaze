@@ -303,12 +303,28 @@ fn Session(comptime Q: type) type {
 
         const Self = @This();
 
+        fn recordAncestors(q: Q, d: Def) void {
+            if (comptime !@hasDecl(@typeInfo(Q).pointer.child, "read")) return;
+            var at = d;
+            while (true) {
+                q.read(at, .shell);
+                const parent = q.parent(at) orelse return;
+                q.read(parent, .children);
+                at = parent;
+            }
+        }
+
         pub fn definition(s: Self, d: Def) Error!u128 {
-            if (s.names.defs.get(d)) |known| return known;
+            if (s.names.defs.get(d)) |known| {
+                recordAncestors(s.q, d);
+                return known;
+            }
+            if (comptime @hasDecl(@typeInfo(Q).pointer.child, "read")) s.q.read(d, .shell);
             const parent = s.q.parent(d) orelse {
                 const c = s.names.crates[d.crate];
                 return if (c.shared) error.GapCrateIdentity else c.id;
             };
+            if (comptime @hasDecl(@typeInfo(Q).pointer.child, "read")) s.q.read(parent, .children);
             const above = try s.definition(parent);
             if (!s.names.counted.contains(parent)) try s.count(parent);
             var h: Strong = .{};

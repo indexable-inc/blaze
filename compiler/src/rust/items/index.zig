@@ -7,7 +7,8 @@ const query = @import("../types/query.zig");
 const Def = ids.Def;
 const SelfKey = query.SelfKey;
 const Shape = @import("../types/match.zig").Shape;
-const Reads = @import("../types/reads.zig").Reads;
+const reads = @import("../types/reads.zig");
+const Reads = reads.Reads;
 const ArrayList = std.ArrayList;
 const impl_topic = @backingInt(@import("../types/cache.zig").Topic.impl);
 const A = std.mem.Allocator;
@@ -46,8 +47,15 @@ pub const Key = extern struct {
         return key;
     }
 
+    pub const provider_tag: u32 = 259;
+    pub const ProviderKind = enum(u2) { hook, internal, exported };
+
     pub fn failed(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 258, .payload = 0, .name = sym };
+    }
+
+    pub fn provider(kind: ProviderKind, sym: ids.Symbol) reads.Bucket {
+        return .{ Def.none.raw(), provider_tag, @backingInt(kind), @backingInt(sym) };
     }
 };
 
