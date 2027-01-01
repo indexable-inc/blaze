@@ -255,15 +255,16 @@ fn isLanedVectorLoop(r: *const Reader, head: Block, target: Block) bool {
             }
         }
     }
-    // Single-tier `loop_lanes`: `top` exits to merge block `back`, which jumps to `orig_head` while an outer bypass
-    // block dominating `head` also enters `orig_head` directly (`turns < lanes`).
-    if (target_term.op == .jump and target_term.aux != NONE and target_term.aux != head and
-        r.nodes[target_term.aux].header)
-    {
-        const orig_head = target_term.aux;
-        for (f.predsOf(orig_head)) |p| {
-            if (p == target or r.tree.dominates(orig_head, p)) continue;
-            if (r.tree.dominates(p, head)) return true;
+    // Single-tier `loop_lanes`: `top` exits to merge block `back`, which jumps (or branches on a
+    // bottom-tested loop exit) to `orig_head` while an outer bypass block dominating `head` also
+    // enters `orig_head` directly (`turns < lanes`).
+    if (target_term.op == .jump or (target_term.op == .branch and target_term.rhs != target_term.aux)) {
+        for (target_term.edges()) |orig_head| {
+            if (orig_head == NONE or orig_head == head or !r.nodes[orig_head].header) continue;
+            for (f.predsOf(orig_head)) |p| {
+                if (p == target or r.tree.dominates(orig_head, p)) continue;
+                if (r.tree.dominates(p, head)) return true;
+            }
         }
     }
     return false;
