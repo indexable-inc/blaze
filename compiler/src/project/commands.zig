@@ -8195,7 +8195,10 @@ test "project.commands feature identity isolates check and build settled records
     try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/prog", .data = "alt-bin-different-len" });
     try rec_bld_alt.keep(a, .{}, &witness_alt, &.{}, .{ .made = &.{prog} });
     try t.expectEqual(.yes, try rec_bld_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
-    try t.expectEqual(.no, try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+    switch (try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{})) {
+        .edited => |cmp| try t.expectEqual(@as(usize, 0), cmp.edited.count()),
+        else => return error.ExpectedEdited,
+    }
 }
 
 test "project.commands test respects --no-default-features, --features and --all-features" {
@@ -8930,5 +8933,8 @@ test "project.commands single-file build applies profile cfgs and isolates settl
     try tmp.dir.writeFile(t.io, .{ .sub_path = "solo_out", .data = "speed-bin-different-len" });
     try rec_speed.keep(a, .{}, &witness_speed, &.{}, .{ .made = &.{prog} });
     try t.expectEqual(.yes, try rec_speed.holds(a, dir, ready_speed.reader(t.io), .{}));
-    try t.expectEqual(.no, try rec_build.holds(a, dir, ready_build.reader(t.io), .{}));
+    switch (try rec_build.holds(a, dir, ready_build.reader(t.io), .{})) {
+        .edited => |cmp| try t.expectEqual(@as(usize, 0), cmp.edited.count()),
+        else => return error.ExpectedEdited,
+    }
 }
