@@ -517,6 +517,54 @@ test "rust.mono native single operation inlining respects inline attributes and 
     }
 }
 
+test "rust.mono closure call_mut shim receives always-inline and collapses directly in inlineSingle" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @import("programs.zig").items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="tuple_trait"] trait Tuple {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A: Tuple> {
+        \\    #[lang="fn_once_output"] type Output;
+        \\    extern "rust-call" fn call_once(self, args: A) -> Self::Output;
+        \\}
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A: Tuple>: FnOnce<A> {
+        \\    extern "rust-call" fn call_mut(&mut self, args: A) -> Self::Output;
+        \\}
+        \\#[inline(never)] fn apply<F: FnMut(u64, u64) -> u64>(mut f: F, a: u64, b: u64) -> u64 {
+        \\    f(a, b)
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    let bias: u64 = 5;
+        \\    apply(|x: u64, y: u64| x * 3 + y + bias, 10, 7) as i32
+        \\}
+    ;
+    var out: Product = .{};
+    try single(a, src, null, &out);
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const main_insts = out.module.functions.items[out.entry].insts;
+    const apply_call = mem.indexOfScalar(Op, main_insts.items(.op), .call) orelse return error.MissingApply;
+    const apply_id = main_insts.items(.aux)[apply_call];
+    const apply_insts = out.module.functions.items[apply_id].insts;
+    const shim_call = mem.indexOfScalar(Op, apply_insts.items(.op), .call) orelse return error.MissingShim;
+    const shim_id = apply_insts.items(.aux)[shim_call];
+    try t.expectEqual(.always, out.module.functions.items[shim_id].attrs.inlining);
+    const shim_insts = out.module.functions.items[shim_id].insts;
+    const closure_call = mem.indexOfScalar(Op, shim_insts.items(.op), .call) orelse return error.MissingClosure;
+    const closure_id = shim_insts.items(.aux)[closure_call];
+
+    const view = try @import("../../ir/opt.zig").inlineSingle(a, &out.module);
+    const after_apply = view.functions.items[apply_id].insts;
+    const direct_call = mem.indexOfScalar(Op, after_apply.items(.op), .call) orelse return error.MissingDirectCall;
+    try t.expectEqual(closure_id, after_apply.items(.aux)[direct_call]);
+
+    var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
+    defer image.deinit();
+    const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+    try t.expectEqual(42, run());
+}
+
 test "rust.mono native pure expressions survive repeated arguments and branches" {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
