@@ -2899,9 +2899,20 @@ fn selectScalar(c: *const Lower) !Selected {
                             {
                                 if (addImmParts(f, i)) |parts| {
                                     const base = parts.base;
+                                    const vec_bytes: u64 = if (ssa.VectorOp.isWide512(aux[u]))
+                                        64
+                                    else if (ssa.VectorOp.isWide(aux[u]))
+                                        32
+                                    else
+                                        16;
+                                    const stack_ok = c.loc[base].tag != .stack_obj or
+                                        (!c.strict and
+                                            inst_ops[base] == .stack_alloc and
+                                            parts.disp >= 0 and
+                                            @as(u64, @intCast(parts.disp)) + vec_bytes <= f.insts.items(.lhs)[base]);
                                     if (sel.m.op(base) != .folded and
                                         c.loc[base].tag != .remat and
-                                        c.loc[base].tag != .stack_obj and
+                                        stack_ok and
                                         survive(c, &sel.m, .{ base, base }, i, u))
                                     {
                                         sel.m.set(i, .{ .op = .folded });
@@ -5358,6 +5369,42 @@ const Lower = struct {
             .base = if (caller) .rbp else .rsp,
             .disp = @as(i32, @intCast(offset)) - if (caller) c.frame else 0,
         };
+    }
+
+    /// Resolves a `.stack_obj` or rematerialized `add(stack_alloc, imm)` directly to a frame
+    /// `[rsp/rbp + disp]` operand when `extra_disp` and `width_bytes` fit within `i32` (and object
+    /// bounds when `check_bounds` is true).
+    pub fn stackSlotAddr(
+        c: *const Lower,
+        v: u32,
+        extra_disp: i32,
+        width_bytes: u32,
+        check_bounds: bool,
+    ) ?struct { base: Reg, disp: i32 } {
+        if (c.strict) return null;
+        const loc = c.loc[v];
+        var obj: u32 = v;
+        var off: i64 = extra_disp;
+        switch (loc.tag) {
+            .stack_obj => {},
+            .remat => {
+                const info = stackAddOffset(c.f, loc.val) orelse return null;
+                obj = info.base;
+                if (c.loc[obj].tag != .stack_obj) return null;
+                off += info.disp;
+            },
+            else => return null,
+        }
+        if (c.f.insts.items(.op)[obj] != .stack_alloc) return null;
+        const sa = c.spillAddr(c.loc[obj].val);
+        const total = math.cast(i32, @as(i64, sa.disp) + off) orelse return null;
+        if (width_bytes != 0 and math.cast(i32, @as(i64, total) + @as(i64, width_bytes)) == null) return null;
+        if (check_bounds) {
+            if (off < 0) return null;
+            const end = math.add(u64, @intCast(off), width_bytes) catch return null;
+            if (end > c.f.insts.items(.lhs)[obj]) return null;
+        }
+        return .{ .base = sa.base, .disp = total };
     }
 
     pub fn loadXmm(c: *Lower, v: u32, scratch: u4, single: bool) CodegenError!u4 {
@@ -21173,6 +21220,172 @@ test "x86 two-LEA gep strides and in-place neg for mul by -1" {
             const runNeg = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, fn_neg);
             try t.expectEqual(@as(u64, @bitCast(@as(i64, -42))), runNeg(42));
             try t.expectEqual(@as(u64, 0), runNeg(0));
+        }
+    }
+}
+
+test "x86 vector stack slots use direct rsp/rbp addressing without lea" {
+    const t = testing;
+    const a = t.allocator;
+
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. Stack-resident 16-byte vector slots (scalar stores prevent XMM promotion) across
+    //    `vwords`, `vxor128`, `vshli`, `vword1`, and `vsum_u64x2` -> zero `lea` instructions.
+    const fn_stack_128 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "vec_stack_128", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const lo = try b.param(0);
+        const hi = try b.param(1);
+        const c = try b.param(2);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        const s2 = try b.stackAlloc(16, 16);
+        // Scalar store to `s0` + `s1` + `s2` keeps all three as `.stack_obj` instead of XMM-promoted.
+        try b.store64(s0, lo, 0);
+        try b.store64(s0, hi, 8);
+        _ = try b.vector(.vwords, lo, c, s1);
+        _ = try b.vector(.vxor128, s0, s1, s2);
+        try b.store64(s1, try b.load64(s2, 0), 0);
+        const w1 = try b.vector(.vword1, s2, ssa.NONE, ssa.NONE);
+        const sum = try b.vector(.vsum_u64x2, s2, ssa.NONE, ssa.NONE);
+        try b.ret(try b.add(w1, sum));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. Over-aligned 64-byte stack buffer with remat `add(stack_alloc, 16)` for `vwords`/`vload128`/`vstore128`
+    //    (alignment 32 exercises `spillAddr` frame realignment, scalar reads at `buf+16`/`buf+32` verify exact
+    //    displacement so shifted accesses cannot mask each other) -> zero `lea` instructions.
+    const fn_stack_off = blk: {
+        var b = try ssa.SsaBuilder.init(a, "vec_stack_off", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const buf = try b.stackAlloc(64, 32);
+        const tmp = try b.stackAlloc(16, 16);
+        const buf16 = try b.add(buf, try b.constU64(16));
+        _ = try b.vector(.vload128, src, ssa.NONE, tmp);
+        _ = try b.vector(.vstore128, tmp, buf16, ssa.NONE);
+        const buf32 = try b.add(buf, try b.constU64(32));
+        _ = try b.vector(.vwords, try b.constU64(0x11223344), try b.constU64(0x55667788), buf32);
+        const buf16_r = try b.add(buf, try b.constU64(16));
+        const tmp2 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, buf16_r, ssa.NONE, tmp2);
+        _ = try b.vector(.vstore128, tmp2, dst, ssa.NONE);
+        const check_w0 = try b.load64(buf, 16);
+        const check_w1 = try b.load64(buf, 40);
+        try b.ret(try b.add(check_w0, check_w1));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 3. 256-bit wide stack-resident vector ops (`vload128`/`vstore128`) + remat `add(stack_alloc(64, 32), 32)`
+    //    with scalar verification at `buf+40` -> zero `lea` instructions on AVX2.
+    const fn_stack_256 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "vec_stack_256", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const buf = try b.stackAlloc(64, 32);
+        const slot = try b.stackAlloc(32, 32);
+        // Scalar touch keeps `slot` stack-resident so `readVec`/`storeVec`/`operandVec` use `[rsp+disp]`.
+        try b.store64(slot, try b.load64(src, 0), 0);
+        const buf32 = try b.add(buf, try b.constU64(32));
+        _ = try b.vector(.vload128, src, ssa.NONE, slot);
+        _ = try b.vector(.vstore128, slot, buf32, ssa.NONE);
+        const buf32_r = try b.add(buf, try b.constU64(32));
+        const out_slot = try b.stackAlloc(32, 32);
+        try b.store64(out_slot, try b.load64(src, 0), 0);
+        _ = try b.vector(.vload128, buf32_r, ssa.NONE, out_slot);
+        _ = try b.vector(.vstore128, out_slot, dst, ssa.NONE);
+        try b.ret(try b.load64(buf, 40));
+        var f = try b.finish();
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, *aux_ptr| {
+            if (op == .vector) aux_ptr.* = ssa.VectorOp.decode(aux_ptr.*).?.encodeWide();
+        }
+        break :blk try m.addFunction(a, f);
+    };
+
+    const countLea = struct {
+        fn scan(bytes: []const u8) usize {
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var lea: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos) orelse break;
+                var at: usize = pos;
+                if (at < s.next and (bytes[at] & 0xf0) == 0x40) at += 1;
+                if (at < s.next and bytes[at] == 0x8d) lea += 1;
+                pos = s.next;
+            }
+            return lea;
+        }
+    }.scan;
+
+    for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var m128: ssa.Module = .{};
+        defer m128.deinit(a);
+        const f0 = try m128.addFunction(a, try m.functions.items[fn_stack_128].clone(a));
+        const f1 = try m128.addFunction(a, try m.functions.items[fn_stack_off].clone(a));
+
+        for ([_]CpuFeatures{ .{}, .{ .avx = true, .avx2 = true } }) |cpu| {
+            var code = try compileModuleFor(a, &m128, mode, cpu);
+            defer code.deinit(a);
+
+            try t.expectEqual(@as(usize, 0), countLea(code.functionBytes(f0)));
+            try t.expectEqual(@as(usize, 0), countLea(code.functionBytes(f1)));
+
+            if (mode == .native and comptime @import("builtin").cpu.arch == .x86_64) {
+                const host = CpuFeatures.native();
+                if (!cpu.avx or host.avx) {
+                    var arena = try @import("jit.zig").JitArena.load(a, &code);
+                    defer arena.deinit();
+                    const run128 = try arena.getFn(
+                        *const fn (u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                        f0,
+                    );
+                    const lo: u64 = 0x1122334455667788;
+                    const hi: u64 = 0x99aabbccddeeff00;
+                    const c_val: u64 = 0x0f0f0f0f0f0f0f0f;
+                    const x_lo = lo ^ lo;
+                    const x_hi = hi ^ c_val;
+                    try t.expectEqual(x_hi +% (x_lo +% x_hi), run128(lo, hi, c_val));
+
+                    const runOff = try arena.getFn(
+                        *const fn (*const [16]u8, *[16]u8) callconv(.{ .x86_64_sysv = .{} }) u64,
+                        f1,
+                    );
+                    const src_bytes: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+                    var dst_bytes: [16]u8 = @splat(0);
+                    const expected_w0 = mem.readInt(u64, src_bytes[0..8], .little);
+                    try t.expectEqual(expected_w0 +% 0x55667788, runOff(&src_bytes, &dst_bytes));
+                    try t.expectEqualSlices(u8, &src_bytes, &dst_bytes);
+                }
+            }
+        }
+
+        // Wide 256-bit test on AVX2.
+        var code256 = try compileModuleFor(a, &m, mode, .{ .avx = true, .avx2 = true });
+        defer code256.deinit(a);
+        try t.expectEqual(@as(usize, 0), countLea(code256.functionBytes(fn_stack_256)));
+        if (mode == .native and comptime @import("builtin").cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2) {
+                var arena = try @import("jit.zig").JitArena.load(a, &code256);
+                defer arena.deinit();
+                const run256 = try arena.getFn(
+                    *const fn (*const [32]u8, *[32]u8) callconv(.{ .x86_64_sysv = .{} }) u64,
+                    fn_stack_256,
+                );
+                var src32: [32]u8 = undefined;
+                for (&src32, 0..) |*b_ptr, idx| b_ptr.* = @intCast(idx + 1);
+                var dst32: [32]u8 = @splat(0);
+                const expected_lane1 = mem.readInt(u64, src32[8..16], .little);
+                try t.expectEqual(expected_lane1, run256(&src32, &dst32));
+                try t.expectEqualSlices(u8, &src32, &dst32);
+            }
         }
     }
 }
