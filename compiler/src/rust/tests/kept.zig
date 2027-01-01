@@ -1150,7 +1150,7 @@ test "rust.kept saveShared unions disjoint library subsets instead of clobbering
                 }
             }
             const existing: ?usize = if (kept.reuse.from_seed) kept.rows.count() else null;
-            const saved = try kept.saveSharedWith(m, shared_key, 1, existing, 0, 0);
+            const saved = try kept.saveSharedWith(m, shared_key, 1, existing, 0, 0, false);
             const updated = if (saved) |x| try Built.aligned(out_a, x.parts) else null;
             return .{
                 .lib_held = lib_held,
