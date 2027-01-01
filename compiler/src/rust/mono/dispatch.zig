@@ -18,7 +18,8 @@ const intrinsics = @import("intrinsics.zig");
 const Interface = virtual.Interface;
 const callable = @import("callable.zig");
 const linked = @import("linked.zig");
-const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
+const IndexKey = @import("../items/index.zig").Key;
+const Symbol = struct { name: ids.Symbol, kind: IndexKey.ProviderKind };
 
 /// `def` is none when the program defines the symbol twice.
 const Provider = struct { def: Def, weak: bool };
@@ -160,11 +161,18 @@ pub const Dispatch = struct {
         })) .chosen else .other;
     }
 
+    fn noteProvider(queue: anytype, sym: Symbol) void {
+        if (queue.q.reads) |r| r.bucket(IndexKey.provider(sym.kind, sym.name));
+    }
+
     fn index(self: *Dispatch, queue: anytype) !void {
-        // Any item of any crate could be a provider.
-        if (queue.q.reads) |r| r.touch(.faulty);
         if (self.indexed) return;
         const q = queue.q;
+        // Lane-wide provider indexing scans every crate; individual lookups record their own symbol bucket
+        // (`noteProvider`), while foreign lang hooks and panic runtime selection are covered by `Reuse.worldKey`.
+        const saved_reads = q.reads;
+        q.reads = null;
+        defer q.reads = saved_reads;
         // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
         var n = q.db.offsets.len;
         while (n != 0) {
@@ -207,10 +215,12 @@ pub const Dispatch = struct {
     /// The function that defines a runtime routine for code that names it by symbol alone.
     pub fn routine(self: *Dispatch, queue: anytype, name: []const u8) !?Def {
         try self.index(queue);
-        const found = self.providers.get(.{
+        const wanted: Symbol = .{
             .name = try queue.q.symbol(normalize(queue.out.target, name)),
             .kind = .exported,
-        }) orelse return null;
+        };
+        noteProvider(queue, wanted);
+        const found = self.providers.get(wanted) orelse return null;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
         return if (queue.q.kind(found.def) == .fn_) found.def else error.GapInternalSymbolAbi;
     }
@@ -221,10 +231,12 @@ pub const Dispatch = struct {
         const q = queue.q;
         const internal_ = has(q, d, .rustc_std_internal_symbol);
         const raw = try linkName(q, d);
-        const found = self.providers.get(.{
+        const wanted: Symbol = .{
             .name = try q.symbol(if (internal_) raw else normalize(queue.out.target, raw)),
             .kind = if (internal_) .internal else .exported,
-        }) orelse return null;
+        };
+        noteProvider(queue, wanted);
+        const found = self.providers.get(wanted) orelse return null;
         // The crate can belong to another program.
         if (queue.root == null) queue.outside = true;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
@@ -261,6 +273,9 @@ pub const Dispatch = struct {
                 } else q.name(f.def);
                 break :blk .{ .name = name, .kind = if (internal_) .internal else .exported };
             };
+        noteProvider(queue, wanted);
+        const fb = try fallback(queue, wanted);
+        if (fb.name != wanted.name) noteProvider(queue, fb);
         errdefer queue.outside = true;
         if (queue.out.loads != null and
             wanted.kind != .exported and
@@ -285,7 +300,7 @@ pub const Dispatch = struct {
         }
         const direct = self.providers.get(wanted);
         const provider = direct orelse
-            self.providers.get(try fallback(queue, wanted)) orelse
+            self.providers.get(fb) orelse
             return switch (wanted.kind) {
                 .hook => open(queue, key) orelse error.GapRuntimeHook,
                 .internal => if (mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {

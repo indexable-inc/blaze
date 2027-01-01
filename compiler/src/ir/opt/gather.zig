@@ -16,6 +16,7 @@ const A = std.mem.Allocator;
 const F = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const assert = std.debug.assert;
 const mem = std.mem;
 const math = std.math;
 const heap = std.heap;
@@ -57,6 +58,10 @@ const Gather = struct {
     passed: usize = 0,
     /// The narrowest store to each slot of the stack.
     written: []const u8,
+    /// Joins already rewritten or absorbed into an outer word.
+    taken: []const bool,
+    /// Narrow loads already replaced by a wider load in the current plan.
+    retired: []const bool,
 
     fn uncopy(g: *const Gather, value: Id) Id {
         var v = value;
@@ -88,11 +93,17 @@ const Gather = struct {
             const at = open[count];
             var lane = at.lane;
             var x = f.insts.get(at.id);
-            var alone = at.id == word or g.uses[at.id] == 1;
+            var alone = at.id == word or (g.uses[at.id] == 1 and !g.taken[at.id]);
+            var shifted_from: Id = NONE;
             if (deep and alone and x.op == .shl and x.ty == root.ty) {
                 if (g.constant(x.rhs)) |by| {
                     const below = f.insts.get(x.lhs);
-                    if (by % 8 == 0 and by / 8 + lane < root.ty.byteWidth() and below.op == root.op) {
+                    if (by % 8 == 0 and
+                        by / 8 + lane < root.ty.byteWidth() and
+                        below.op == root.op and
+                        !g.taken[x.lhs])
+                    {
+                        shifted_from = x.lhs;
                         lane += @intCast(by / 8);
                         alone = g.uses[x.lhs] == 1;
                         x = below;
@@ -101,15 +112,16 @@ const Gather = struct {
             }
             if (alone and x.op == root.op and x.ty == root.ty) {
                 if (g.len + g.others + count + 2 > open.len) return false;
-                if (lane != at.lane) {
+                if (shifted_from != NONE) {
                     // Each of them adds an operand, of which there are eight.
-                    g.below[g.passed] = f.insts.items(.lhs)[at.id];
+                    g.below[g.passed] = shifted_from;
                     g.passed += 1;
                 }
                 open[count] = .{ .id = x.lhs, .lane = lane };
                 open[count + 1] = .{ .id = x.rhs, .lane = lane };
                 count += 2;
             } else if (g.part(at.id, root.ty, at.lane)) |p| {
+                assert(!g.retired[p.load]);
                 g.parts[g.len] = p;
                 g.len += 1;
             } else {
@@ -320,6 +332,11 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
     @memset(inner, false);
     const taken = try a.alloc(bool, ops.len);
     @memset(taken, false);
+    const retired = try a.alloc(bool, ops.len);
+    @memset(retired, false);
+    const rpo_order = try a.alloc(u32, f.blocks.items.len);
+    const rpo_num = try a.alloc(u32, f.blocks.items.len);
+    const rpo_len = try ssa.computeRpo(a, f, rpo_order, rpo_num);
     for (ops, 0..) |op, i| {
         var inputs = f.operands(i);
         while (inputs.next()) |input| {
@@ -338,7 +355,14 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
     }
     const written = try a.alloc(u8, ops.len);
     @memset(written, 16);
-    const whole: Gather = .{ .f = f, .uses = uses, .blocks = blocks, .written = written };
+    const whole: Gather = .{
+        .f = f,
+        .uses = uses,
+        .blocks = blocks,
+        .written = written,
+        .taken = taken,
+        .retired = retired,
+    };
     for (ops, 0..) |op, i| {
         if (op.isStore()) {
             const x = f.insts.get(i);
@@ -352,92 +376,105 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
         }
     }
     var plan: Plan = .{ .a = a, .base = ops.len };
-    // From the end, so that a word comes before what it is made of.
-    var i = ops.len;
-    while (i != 0) {
-        i -= 1;
-        const op = ops[i];
-        const ty = f.insts.items(.ty)[i];
-        if (!joins(op) or ty != .u64 and ty != .u32 or inner[i] and uses[i] == 1 or taken[i]) continue;
-        var g = whole;
-        if (!g.split(@intCast(i), true) and !g.split(@intCast(i), false) or g.len < 2) continue;
-        mem.sort(Part, g.parts[0..g.len], {}, Part.before);
-        var words: [4]struct { lane: u8, value: Id } = undefined;
-        var n: usize = 0;
-        for ([_]u8{ 8, 4, 2 }) |size| {
-            for (0..g.len) |first| {
-                if (g.parts[first].taken) continue;
-                var found: [8]u8 = undefined;
-                const turned, const parts = for ([_]bool{ false, true }) |turned| {
-                    const parts = g.run(first, size, turned, &found);
-                    if (parts.len != 0) break .{ turned, parts };
-                } else continue;
-                const low = g.parts[parts[if (turned) parts.len - 1 else 0]];
-                const low_inst = f.insts.get(low.load);
-                const lhs, const offset = if (low.other == NONE)
-                    .{ low.root, math.cast(u32, low.at) orelse continue }
-                else
-                    .{ low_inst.lhs, low_inst.rhs };
-                if (low.other != NONE and @as(u64, offset) + size > math.maxInt(u32)) continue;
-                const span = g.quiet(parts).?;
-                // Place at `first` when `lhs` already dominates it; otherwise at `last` (after `lhs`, before any later
-                // write). Only retire a narrow load if `stage_at` dominates all of its same-block uses, and require at
-                // least one narrow load to actually retire so we never add a redundant wide load.
-                const stage_at = if (lhs >= span.first and blocks[lhs] == blocks[span.first]) span.last else span.first;
-                const retires_any = for (parts) |k| {
-                    const load_id = g.parts[k].load;
-                    if (g.parts[k].own and (stage_at == span.first or stage_at <= min_same_block_use[load_id])) {
-                        break true;
+    // Visit reachable blocks in reverse RPO (dominated before dominating) and backwards within each block,
+    // so an outer join always runs before any inner join it can absorb through shifts.
+    var rpo_idx = rpo_len;
+    while (rpo_idx != 0) {
+        rpo_idx -= 1;
+        const blk = f.blocks.items[rpo_order[rpo_idx]];
+        var i: usize = blk.inst_end;
+        while (i > blk.inst_start) {
+            i -= 1;
+            const op = ops[i];
+            const ty = f.insts.items(.ty)[i];
+            if (!joins(op) or ty != .u64 and ty != .u32 or inner[i] and uses[i] == 1 or taken[i]) continue;
+            var g = whole;
+            if (!g.split(@intCast(i), true) and !g.split(@intCast(i), false) or g.len < 2) continue;
+            mem.sort(Part, g.parts[0..g.len], {}, Part.before);
+            var words: [4]struct { lane: u8, value: Id } = undefined;
+            var n: usize = 0;
+            for ([_]u8{ 8, 4, 2 }) |size| {
+                for (0..g.len) |first| {
+                    if (g.parts[first].taken) continue;
+                    var found: [8]u8 = undefined;
+                    const turned, const parts = for ([_]bool{ false, true }) |turned| {
+                        const parts = g.run(first, size, turned, &found);
+                        if (parts.len != 0) break .{ turned, parts };
+                    } else continue;
+                    const low = g.parts[parts[if (turned) parts.len - 1 else 0]];
+                    const low_inst = f.insts.get(low.load);
+                    const lhs, const offset = if (low.other == NONE)
+                        .{ low.root, math.cast(u32, low.at) orelse continue }
+                    else
+                        .{ low_inst.lhs, low_inst.rhs };
+                    if (low.other != NONE and @as(u64, offset) + size > math.maxInt(u32)) continue;
+                    const span = g.quiet(parts).?;
+                    // Place at `first` when `lhs` already dominates it; otherwise at `last` (after `lhs`, before any
+                    // later write). Only retire a narrow load if `stage_at` dominates all of its same-block uses, and
+                    // require at least one narrow load to actually retire so we never add a redundant wide load.
+                    const stage_at = if (lhs >= span.first and blocks[lhs] == blocks[span.first])
+                        span.last
+                    else
+                        span.first;
+                    const retires_any = for (parts) |k| {
+                        const load_id = g.parts[k].load;
+                        if (g.parts[k].own and (stage_at == span.first or stage_at <= min_same_block_use[load_id])) {
+                            break true;
+                        }
+                    } else false;
+                    if (!retires_any) continue;
+                    for (parts) |k| g.parts[k].taken = true;
+                    const wide = try plan.emit(.{ .op = switch (size) {
+                        8 => .load64,
+                        4 => .load32,
+                        else => .load16,
+                    }, .ty = ty, .lhs = lhs, .rhs = offset });
+                    const value = if (turned) try turn(&plan, wide, ty, size) else wide;
+                    try plan.stage(stage_at, .insert);
+                    // A load stays even if nobody reads it, because it could fail. The wide one fails for all of these.
+                    for (parts) |k| {
+                        const load_id = g.parts[k].load;
+                        if (g.parts[k].own and (stage_at == span.first or stage_at <= min_same_block_use[load_id])) {
+                            assert(!retired[load_id]);
+                            try plan.replace(load_id, wide);
+                            retired[load_id] = true;
+                            uses[load_id] = 0;
+                        } else if (g.parts[k].single_path and uses[load_id] > 1) {
+                            // Track released uses so adjacent sliding-window words can also retire shared byte loads.
+                            uses[load_id] -= 1;
+                        }
                     }
-                } else false;
-                if (!retires_any) continue;
-                for (parts) |k| g.parts[k].taken = true;
-                const wide = try plan.emit(.{ .op = switch (size) {
-                    8 => .load64,
-                    4 => .load32,
-                    else => .load16,
-                }, .ty = ty, .lhs = lhs, .rhs = offset });
-                const value = if (turned) try turn(&plan, wide, ty, size) else wide;
-                try plan.stage(stage_at, .insert);
-                // A load stays even if nobody reads it, because it could fail. The wide one fails for all of these.
-                for (parts) |k| {
-                    const load_id = g.parts[k].load;
-                    if (g.parts[k].own and (stage_at == span.first or stage_at <= min_same_block_use[load_id])) {
-                        try plan.replace(load_id, wide);
-                        uses[load_id] = 0;
-                    } else if (g.parts[k].single_path and uses[load_id] > 1) {
-                        // Track released uses so adjacent sliding-window words can also retire shared byte loads.
-                        uses[load_id] -= 1;
-                    }
+                    words[n] = .{ .lane = g.parts[first].lane, .value = value };
+                    n += 1;
                 }
-                words[n] = .{ .lane = g.parts[first].lane, .value = value };
-                n += 1;
             }
-        }
-        if (n == 0) continue;
-        for (g.below[0..g.passed]) |id| taken[id] = true;
-        var word: Id = NONE;
-        for (words[0..n]) |w| word = try join(&plan, op, word, if (w.lane == 0) w.value else try plan.emit(.{
-            .op = .shl,
-            .ty = ty,
-            .lhs = w.value,
-            .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, w.lane) * 8)),
-        }), ty);
-        for (g.parts[0..g.len]) |p| {
-            if (!p.taken) {
-                word = try join(&plan, op, word, if (p.lane == 0) p.load else try plan.emit(.{
-                    .op = .shl,
-                    .ty = ty,
-                    .lhs = p.load,
-                    .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, p.lane) * 8)),
-                }), ty);
+            if (n == 0) continue;
+            taken[i] = true;
+            for (g.below[0..g.passed]) |id| taken[id] = true;
+            var word: Id = NONE;
+            for (words[0..n]) |w| word = try join(&plan, op, word, if (w.lane == 0) w.value else try plan.emit(.{
+                .op = .shl,
+                .ty = ty,
+                .lhs = w.value,
+                .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, w.lane) * 8)),
+            }), ty);
+            for (g.parts[0..g.len]) |p| {
+                if (!p.taken) {
+                    assert(!retired[p.load]);
+                    word = try join(&plan, op, word, if (p.lane == 0) p.load else try plan.emit(.{
+                        .op = .shl,
+                        .ty = ty,
+                        .lhs = p.load,
+                        .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, p.lane) * 8)),
+                    }), ty);
+                }
             }
+            for (g.rest[0..g.others]) |id| word = try join(&plan, op, word, id, ty);
+            // Where the wide load is the whole word, nothing is written here.
+            if (plan.edits.getLast().end == plan.base + plan.code.items.len) {
+                try plan.replace(@intCast(i), word);
+            } else try plan.stage(@intCast(i), .replace);
         }
-        for (g.rest[0..g.others]) |id| word = try join(&plan, op, word, id, ty);
-        // Where the wide load is the whole word, nothing is written here.
-        if (plan.edits.getLast().end == plan.base + plan.code.items.len) {
-            try plan.replace(@intCast(i), word);
-        } else try plan.stage(@intCast(i), .replace);
     }
     if (plan.edits.items.len == 0) return false;
     _ = try plan.commit(gpa, f);
@@ -941,5 +978,95 @@ test "from_be_bytes and from_le_bytes coalesce to one wide load and reverseBytes
             const r1 = try (try interp1.run(f, &.{.{ .slot = s1 }})).bits();
             try t.expectEqual(r0, r1);
         }
+    }
+}
+
+test "gather visits outer joins before inner shifted joins in non-RPO block order" {
+    const t = std.testing;
+    const Case = enum {
+        disjoint_shl32,
+        adjacent_shl32,
+        zero_shift_non_rpo,
+        zero_shift_same_block,
+    };
+    const bytes = [_]u8{
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x03, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0xdd,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "non_rpo_deep", &.{.ptr}, .u64);
+        const entry = try b.createBlock();
+        const same_block = case == .zero_shift_same_block;
+        // Place the consumer block at lower block and instruction IDs than the producer block.
+        const pack_b = if (same_block) entry else try b.createBlock();
+        const load_b = if (same_block) entry else try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        if (!same_block) {
+            try b.jump(load_b);
+            b.switchToBlock(load_b);
+        }
+        const c8 = try b.constU64(8);
+        const c16 = try b.constU64(16);
+        const c24 = try b.constU64(24);
+        const zero_shift = case == .zero_shift_non_rpo or case == .zero_shift_same_block;
+        const c_shift = try b.constU64(if (zero_shift) 0 else 32);
+        const low_base: u32 = if (zero_shift) 8 else 0;
+        const hi_base: u32 = switch (case) {
+            .disjoint_shl32 => 8,
+            .adjacent_shl32 => 4,
+            .zero_shift_non_rpo, .zero_shift_same_block => 0,
+        };
+        const lo0 = try b.load8(p, low_base);
+        const lo1 = try b.load8(p, low_base + 1);
+        const lo2 = try b.load8(p, low_base + 2);
+        const lo3 = try b.load8(p, low_base + 3);
+        const lo = try b.bitOr(
+            try b.bitOr(try b.bitOr(lo0, try b.shl(lo1, c8)), try b.shl(lo2, c16)),
+            try b.shl(lo3, c24),
+        );
+        const hi0 = try b.load8(p, hi_base);
+        const hi1 = try b.load8(p, hi_base + 1);
+        const hi2 = try b.load8(p, hi_base + 2);
+        const hi3 = try b.load8(p, hi_base + 3);
+        const hi = try b.bitOr(
+            try b.bitOr(try b.bitOr(hi0, try b.shl(hi1, c8)), try b.shl(hi2, c16)),
+            try b.shl(hi3, c24),
+        );
+        const shifted = try b.shl(hi, c_shift);
+        const outer_lhs = if (zero_shift) try b.shl(lo, try b.constU64(32)) else lo;
+        if (!same_block) {
+            try b.jump(pack_b);
+            b.switchToBlock(pack_b);
+        }
+        try b.ret(try b.bitOr(outer_lhs, shifted));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        var orig = try f.clone(a);
+        try t.expect(try run(a, &f, a));
+        try ssa.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, ops, .load8));
+        if (case == .adjacent_shl32) {
+            try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, ops, .load64));
+        } else {
+            try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, ops, .load32));
+        }
+        var interp0 = ssa.Interp.init(a, &m, .{});
+        var interp1 = ssa.Interp.init(a, &m, .{});
+        const s0 = try interp0.allocate(16, 8);
+        const s1 = try interp1.allocate(16, 8);
+        for (bytes, 0..) |byte, k| {
+            try interp0.store(.{ .slot = s0 }, @intCast(k), 1, .{ .word = byte });
+            try interp1.store(.{ .slot = s1 }, @intCast(k), 1, .{ .word = byte });
+        }
+        const r0 = try (try interp0.run(&orig, &.{.{ .slot = s0 }})).bits();
+        const r1 = try (try interp1.run(&f, &.{.{ .slot = s1 }})).bits();
+        try t.expectEqual(r0, r1);
     }
 }

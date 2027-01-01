@@ -430,39 +430,114 @@ fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
 
 pub const Error = error{ WrongAllocation, OutOfMemory };
 
+const SignatureFault = struct {
+    caller: usize,
+    aux: u32,
+    inst: usize,
+    wrong: usize,
+    args_len: usize,
+    got: ssa.IrType,
+    want: ssa.IrType,
+};
+
+fn checkCallerSignatures(funcs: []const ssa.Function, caller: usize) ?SignatureFault {
+    const f = &funcs[caller];
+    const types = f.insts.items(.ty);
+    for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {
+        if (op != .call or aux >= funcs.len) continue;
+        const callee = &funcs[aux];
+        if (callee.machine != null and callee.param_count == 0 and callee.ret_type == .void) continue;
+        const args = f.callArgsOf(@intCast(i))[@intFromBool(ty.isPair())..];
+        const wrong: usize = for (args, 0..) |v, k| {
+            if (k >= callee.param_count or !types[v].sameRegister(callee.param_types[k])) break k;
+        } else if (args.len != callee.param_count or (ty != .void and !ty.sameRegister(callee.ret_type)))
+            args.len
+        else
+            continue;
+        return .{
+            .caller = caller,
+            .aux = aux,
+            .inst = i,
+            .wrong = wrong,
+            .args_len = args.len,
+            .got = if (wrong < args.len) types[args[wrong]] else ty,
+            .want = if (wrong < callee.param_count) callee.param_types[wrong] else callee.ret_type,
+        };
+    }
+    return null;
+}
+
+fn reportSignatureFault(fault: SignatureFault) Error {
+    debug.print(
+        "function {d} calls {d} at %{d}: argument {d} of {d} (the last is the result) is not in the register that the callee reads: {t} {t}\n",
+        .{
+            fault.caller,
+            fault.aux,
+            fault.inst,
+            fault.wrong,
+            fault.args_len,
+            fault.got,
+            fault.want,
+        },
+    );
+    return error.WrongAllocation;
+}
+
 /// The proof of one function takes both ends of a call from the types there. Here they are the same:
 /// a word that the caller leaves in a general register is not read from a vector one.
 /// Every build asks, as it costs one look at each argument and a program that fails it computes with other values.
 pub fn signatures(m: *const ssa.Module) Error!void {
     const timer = clock.Timer.start();
     defer timer.report("call signatures");
-    for (m.functions.items, 0..) |*f, caller| {
-        const types = f.insts.items(.ty);
-        for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {
-            if (op != .call or aux >= m.functions.items.len) continue;
-            const callee = &m.functions.items[aux];
-            if (callee.machine != null and callee.param_count == 0 and callee.ret_type == .void) continue;
-            const args = f.callArgsOf(@intCast(i))[@intFromBool(ty.isPair())..];
-            const wrong: usize = for (args, 0..) |v, k| {
-                if (k >= callee.param_count or !types[v].sameRegister(callee.param_types[k])) break k;
-            } else if (args.len != callee.param_count or (ty != .void and !ty.sameRegister(callee.ret_type)))
-                args.len
-            else
-                continue;
-            debug.print(
-                "function {d} calls {d} at %{d}: argument {d} of {d} (the last is the result) is not in the register that the callee reads: {t} {t}\n",
-                .{
-                    caller,
-                    aux,
-                    i,
-                    wrong,
-                    args.len,
-                    if (wrong < args.len) types[args[wrong]] else ty,
-                    if (wrong < callee.param_count) callee.param_types[wrong] else callee.ret_type,
-                },
-            );
-            return error.WrongAllocation;
+    const funcs = m.functions.items;
+    const chunk_fns: usize = 512;
+    const pool = @import("../fast/work_pool.zig");
+    const lease = if (funcs.len >= chunk_fns) pool.acquireSharedPool() catch null else null;
+    defer if (lease) |owned| owned.release();
+    if (lease) |owned| {
+        const workers = owned.pool;
+        const n_chunks = funcs.len / chunk_fns + @intFromBool(funcs.len % chunk_fns != 0);
+        var first_caller: std.atomic.Value(usize) = .init(math.maxInt(usize));
+        var lane_faults: [64]?SignatureFault = @splat(null);
+        const Scan = struct {
+            funcs: []const ssa.Function,
+            first_caller: *std.atomic.Value(usize),
+            lane_faults: *[64]?SignatureFault,
+
+            fn run(ctx: *const @This(), chunk: usize, wc: *pool.WorkerCtx) void {
+                const lo = chunk * chunk_fns;
+                if (lo >= ctx.first_caller.load(.monotonic)) return;
+                const hi = @min(lo + chunk_fns, ctx.funcs.len);
+                for (lo..hi) |caller| {
+                    if (checkCallerSignatures(ctx.funcs, caller)) |fault| {
+                        _ = ctx.first_caller.fetchMin(caller, .monotonic);
+                        const slot = &ctx.lane_faults[wc.worker_id];
+                        if (slot.* == null or caller < slot.*.?.caller) slot.* = fault;
+                        return;
+                    }
+                }
+            }
+        };
+        const sctx: Scan = .{
+            .funcs = funcs,
+            .first_caller = &first_caller,
+            .lane_faults = &lane_faults,
+        };
+        workers.parallelForSteal(n_chunks, &sctx, Scan.run);
+        const winner = first_caller.load(.monotonic);
+        if (winner < funcs.len) {
+            var best: ?SignatureFault = null;
+            for (lane_faults[0..workers.threadCount()]) |maybe| {
+                if (maybe) |fault| {
+                    if (best == null or fault.caller < best.?.caller) best = fault;
+                }
+            }
+            return reportSignatureFault(best.?);
         }
+        return;
+    }
+    for (0..funcs.len) |caller| {
+        if (checkCallerSignatures(funcs, caller)) |fault| return reportSignatureFault(fault);
     }
 }
 
