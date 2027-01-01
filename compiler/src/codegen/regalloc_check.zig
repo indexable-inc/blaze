@@ -77,8 +77,18 @@ pub const Step = struct {
     /// `.ordered` additionally enforces `c` (LHS) before memory (RHS) for `sub`/`fsub`/`fdiv` and ordered 256-bit
     /// vector ops, `.fma3_f32`/`.fma3_f64` checks 256-bit FMA3 accumulator (`a == rd`), multiplicand (`c`), lane
     /// element width (W=0/W=1), and memory, `.cmp_reg_mem` enforces `.compare` with `c` (LHS) vs memory (RHS),
-    /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS).
-    mem_arith: enum(u3) { none, any, ordered, cmp_reg_mem, cmp_mem_reg, fma3_f32, fma3_f64, widen_f32_f64 } = .none,
+    /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS), and `.cmp_mem_imm` memory (LHS) vs immediate `imm` (RHS).
+    mem_arith: enum(u4) {
+        none,
+        any,
+        ordered,
+        cmp_reg_mem,
+        cmp_mem_reg,
+        cmp_mem_imm,
+        fma3_f32,
+        fma3_f64,
+        widen_f32_f64,
+    } = .none,
     /// A direct immediate-to-memory store (`s.imm` holds the exact stored value for `s.width`).
     store_imm: bool = false,
     /// The low words of `a` and `b` become the two words of vector register `rd`.
@@ -2793,7 +2803,7 @@ pub fn For(comptime Isa: type) type {
             switch (s.mem_arith) {
                 .none, .any => {},
                 .ordered => try c.ordered(.arith, old, where, false),
-                .fma3_f32, .fma3_f64, .widen_f32_f64 => unreachable,
+                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm => unreachable,
                 .cmp_reg_mem, .cmp_mem_reg => {
                     switch (c.ops[user]) {
                         .cmp_eq, .cmp_ne => {},
@@ -2952,7 +2962,12 @@ pub fn For(comptime Isa: type) type {
         ) Error!void {
             switch (s.mem_arith) {
                 .none => unreachable,
-                .fma3_f32, .fma3_f64, .widen_f32_f64 => return c.fail(.unsupported, slot_loc, NONE, .junk),
+                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm => return c.fail(
+                    .unsupported,
+                    slot_loc,
+                    NONE,
+                    .junk,
+                ),
                 .cmp_reg_mem, .cmp_mem_reg => try c.checkSpillCmp(s, old, old_temp_val, mem_dep, slot_loc),
                 .any, .ordered => try c.checkSpillArith(s, old, old_temp_val, mem_dep, slot_loc),
             }
@@ -2991,6 +3006,7 @@ pub fn For(comptime Isa: type) type {
             else
                 false;
             if (s.signed and !jt_load and !c.signedLoadOk(s.width)) return c.fail(.unsupported, NONE, NONE, .junk);
+            if (s.mem_arith == .cmp_mem_imm) return c.fail(.unsupported, s.base, NONE, .junk);
             // Unclassified flag-setting compare-with-memory (`0x38` byte compare) belongs exclusively to `memchr`.
             if (s.rd == NO and s.flags_out and s.mem_arith == .none and c.ops[c.first] != .memchr) {
                 return c.fail(.unsupported, s.base, NONE, .junk);

@@ -964,7 +964,7 @@ fn clobbersAllStatusFlags(it: *const Inst) bool {
         0x3b,
         0x85,
         => true,
-        0x81, 0x83 => blk: {
+        0x80, 0x81, 0x83 => blk: {
             if (at + 1 >= it.len) break :blk false;
             const ext = (it.bytes[at + 1] >> 3) & 7;
             break :blk ext <= 7;
@@ -1057,7 +1057,7 @@ fn isFullWriteGpr(it: *const Inst, r: u4) bool {
     return switch (s.kind) {
         .move => s.width == 4 or s.width == 8,
         .mask => !hasOp16Prefix(it),
-        .load => s.width == 4 or s.width == 8,
+        .load => s.width == 4 or s.width == 8 or matchPlainByteLoad(it) != null,
         .imm, .pop => !hasOp16Prefix(it),
         .op => !hasOp16Prefix(it) and !isConditionalBitScan(it),
         .add => true,
@@ -1690,6 +1690,102 @@ fn matchPlainGprLoad(it: *const Inst) ?PlainGprLoad {
     };
 }
 
+/// Matches a plain zero-extending 8-bit load `movzbl r32, [mem]` (`[REX] 0F B6 /r`, non-RIP).
+fn matchPlainByteLoad(it: *const Inst) ?u4 {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 3) return null;
+    const s = it.step;
+    if (s.kind != .load or s.signed or s.width != 1 or s.rd >= 16 or s.rd == 4 or s.rd2 != NO or s.c != NO) {
+        return null;
+    }
+    if (s.flags_out or s.flags_in or s.flags_clobber) return null;
+    var at: usize = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        if ((it.bytes[0] & 0x08) != 0) return null;
+        at = 1;
+        if (at + 2 >= it.len) return null;
+    }
+    if (it.bytes[at] != 0x0f or it.bytes[at + 1] != 0xb6) return null;
+    const modrm = it.bytes[at + 2];
+    const mod = modrm >> 6;
+    const rm = modrm & 7;
+    if (mod == 3 or (mod == 0 and rm == 5)) return null;
+    return @intCast(s.rd);
+}
+
+const RegImmCmp = struct {
+    reg: u4,
+    wide: bool,
+    imm: i32,
+};
+
+/// Matches `test r, r` (as `imm = 0`) or `cmp r, imm8/imm32` on a non-RSP GPR.
+fn matchTestOrCmpImm(it: *const Inst) ?RegImmCmp {
+    if (matchTestSelf(it)) |t| return .{ .reg = t.reg, .wide = !t.width32, .imm = 0 };
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 3 or it.len > 7) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        if ((rex & 6) != 0) return null;
+        at = 1;
+        if (at + 2 >= it.len) return null;
+    }
+    const op = it.bytes[at];
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3 or ((modrm >> 3) & 7) != 7) return null;
+    const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+    if (rm == 4) return null;
+    const wide = (rex & 8) != 0;
+    if (op == 0x83 and at + 3 == it.len) {
+        return .{ .reg = rm, .wide = wide, .imm = @as(i8, @bitCast(it.bytes[at + 2])) };
+    }
+    if (op == 0x81 and at + 6 == it.len) {
+        return .{ .reg = rm, .wide = wide, .imm = mem.readInt(i32, it.bytes[at + 2 ..][0..4], .little) };
+    }
+    return null;
+}
+
+/// Rewrites `dst_it` into `cmp byte/dword/qword ptr [mem], imm`, reusing the memory operand bytes
+/// of `load_it` (either 1-byte `0x8b` `mov` or 2-byte `0x0f 0xb6` `movzbl`).
+fn writeMemCmpImm(dst_it: *Inst, load_it: *const Inst, width: u8, imm: i32) bool {
+    const has_rex = (load_it.bytes[0] & 0xf0) == 0x40;
+    const op_at: usize = @intFromBool(has_rex);
+    const modrm_at: usize = op_at + @as(usize, if (width == 1) 2 else 1);
+    assert(modrm_at < load_it.len);
+    const addr_len: usize = load_it.len - modrm_at;
+    const old_rex: u8 = if (has_rex) load_it.bytes[0] else 0x40;
+    const new_rex: u8 = 0x40 | (old_rex & 0x03) | (if (width == 8) @as(u8, 0x08) else 0);
+    const new_op: u8, const imm_len: usize = if (width == 1)
+        .{ 0x80, 1 }
+    else if (math.cast(i8, imm) != null)
+        .{ 0x83, 1 }
+    else
+        .{ 0x81, 4 };
+    const rex_len: usize = @intFromBool(new_rex != 0x40);
+    const total_len: usize = rex_len + 1 + addr_len + imm_len;
+    if (total_len > 15) return false;
+    var out: [15]u8 = undefined;
+    var p: usize = 0;
+    if (rex_len != 0) {
+        out[p] = new_rex;
+        p += 1;
+    }
+    out[p] = new_op;
+    p += 1;
+    @memcpy(out[p .. p + addr_len], load_it.bytes[modrm_at..load_it.len]);
+    out[p] = (out[p] & 0xc7) | (7 << 3);
+    p += addr_len;
+    if (width == 1) {
+        out[p] = @intCast(imm);
+    } else if (imm_len == 1) {
+        out[p] = @bitCast(@as(i8, @intCast(imm)));
+    } else {
+        mem.writeInt(i32, out[p..][0..4], imm, .little);
+    }
+    writeEncodedInst(dst_it, out[0..total_len]);
+    return true;
+}
+
 const RegRegAluCmp = struct {
     wide: bool,
     is_cmp: bool,
@@ -1787,11 +1883,11 @@ fn foldLeaAndSpillLoadPass(
         const n_it = &items[next];
         if (n_it.kind != .normal) continue;
 
-        // 1. Fold `mov tmp, [mem]; alu/cmp dst, tmp` into `alu/cmp dst, [mem]` when `tmp` dies.
+        // 1. Fold `mov tmp, [mem]; alu/cmp/test ...` into memory-operand ALU/CMP when `tmp` dies.
         if (matchPlainGprLoad(it)) |ld| {
+            const after = nextLive(items, next);
             if (matchRegRegAluOrCmp(n_it)) |alu| {
                 const width_ok = ld.wide == alu.wide or (ld.wide and !alu.wide and ld.is_rsp);
-                const after = nextLive(items, next);
                 if (width_ok and after < items.len and gprDeadCfg(items, after, ld.dst, win)) {
                     if (alu.rhs == ld.dst and alu.lhs != ld.dst) {
                         if (rewriteMemAluCmp(n_it, it, alu.r_rm_op, alu.lhs, alu.wide)) {
@@ -1803,6 +1899,30 @@ fn foldLeaAndSpillLoadPass(
                             killAndRedirect(items, landing_pads, tables, incoming, i, next);
                             continue;
                         }
+                    }
+                }
+            } else if (matchTestOrCmpImm(n_it)) |cmp| {
+                const width_ok = ld.wide == cmp.wide or (ld.wide and !cmp.wide and ld.is_rsp);
+                if (cmp.reg == ld.dst and width_ok and after < items.len and gprDeadCfg(items, after, ld.dst, win)) {
+                    if (writeMemCmpImm(n_it, it, if (cmp.wide) 8 else 4, cmp.imm)) {
+                        killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        // 1b. Fold `movzbl tmp, [mem]; test/cmp tmp, imm8` into `cmp byte ptr [mem], imm8` when
+        //     `tmp` dies and every reachable flag consumer is unsigned/equality (`b/ae/e/ne/be/a`).
+        if (matchPlainByteLoad(it)) |dst8| {
+            if (matchTestOrCmpImm(n_it)) |cmp| {
+                const after = nextLive(items, next);
+                if (cmp.reg == dst8 and cmp.imm >= 0 and cmp.imm <= 255 and after < items.len and
+                    gprDeadCfg(items, after, dst8, win) and flagConsumersSafe(items, after, .unsigned_eq))
+                {
+                    if (writeMemCmpImm(n_it, it, 1, cmp.imm)) {
+                        killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                        continue;
                     }
                 }
             }
@@ -2758,7 +2878,7 @@ fn deadSpillStorePass(
     }
 }
 
-const FlagKind = enum { all_logic, zsf_pf, zsf_only, zf_only };
+const FlagKind = enum { all_logic, zsf_pf, zsf_only, zf_only, unsigned_eq };
 
 const ActiveTest = struct {
     reg: u4,
@@ -2852,7 +2972,7 @@ fn matchFlagAlu(it: *const Inst) ?ActiveTest {
             .{ .reg = reg, .width32 = false, .zero_ext64 = false, .is_zero = false, .flags = .all_logic }
         else
             null,
-        0x81, 0x83 => blk: {
+        0x80, 0x81, 0x83 => blk: {
             const want_len: usize = if (op == 0x83) at + 3 else at + 6;
             if (mod != 3 or it.len != want_len or (rex & 6) != 0 or rm == 4) break :blk null;
             const fk: FlagKind = switch (ext) {
@@ -2899,6 +3019,7 @@ fn ccMatchesFlagKind(cc: u4, flags: FlagKind) bool {
             else => false,
         },
         .zf_only => cc == 0x4 or cc == 0x5, // e, ne (32-bit zero-extending write feeding 64-bit test)
+        .unsigned_eq => cc >= 0x2 and cc <= 0x7, // b, ae, e, ne, be, a (CF/ZF only; excludes SF/OF/PF)
     };
 }
 
@@ -8035,5 +8156,111 @@ test "x86 peephole folds general memory loads into alu/cmp across branches" {
 
         try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
         try testing.expect(mem.find(u8, code.items, "\x44\x8b\x4f\x10") != null);
+    }
+}
+
+test "x86 peephole folds dead-temp memory loads into cmp [mem], imm" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: 64-bit spill `mov rcx, [rsp+0x10]; test rcx, rcx; je`,
+    //    64-bit imm32 `mov r8, [rdi+8]; cmp r8, 0x12345678; jb`,
+    //    32-bit imm8 `mov ecx, [r9+4]; cmp ecx, 5; jl`,
+    //    and 8-bit `movzbl eax, [r8+4]; cmp eax, 200; jb` + `movzbl ecx, [rdi]; test rcx, rcx; je`.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase64(&code, a, .rcx, .rsp, 0x10);
+        try x86.enc.testReg64(&code, a, .rcx, .rcx);
+        const j1 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        try x86.enc.loadBase64(&code, a, .r10, .rdi, 8);
+        try x86.enc.cmpImm64(&code, a, .r10, 0x12345678);
+        const j2 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .b, 0);
+        try x86.enc.loadBase32(&code, a, .rcx, .r9, 4);
+        try x86.enc.cmpImm32(&code, a, .rcx, 5);
+        const j3 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .l, 0);
+        try x86.enc.loadBase8Z(&code, a, .rcx, .r8, 4);
+        try x86.enc.cmpImm32(&code, a, .rcx, 200);
+        const j4 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .b, 0);
+        try x86.enc.loadBase8Z(&code, a, .rcx, .rdi, 0);
+        try x86.enc.testReg64(&code, a, .rcx, .rcx);
+        const j5 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        try x86.enc.movImm32(&code, a, .rax, 1);
+        try x86.enc.ret(&code, a);
+        const done = code.items.len;
+        for ([_]usize{ j1, j2, j3, j4, j5 }) |jp| {
+            mem.writeInt(i32, code.items[jp + 2 ..][0..4], @intCast(done - (jp + 6)), .little);
+        }
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x48\x83\x7c\x24\x10\x00") != null);
+        try testing.expect(mem.find(u8, code.items, "\x48\x81\x7f\x08\x78\x56\x34\x12") != null);
+        try testing.expect(mem.find(u8, code.items, "\x41\x83\x79\x04\x05") != null);
+        try testing.expect(mem.find(u8, code.items, "\x41\x80\x78\x04\xc8") != null);
+        try testing.expect(mem.find(u8, code.items, "\x80\x3f\x00") != null);
+    }
+
+    // 2. Negative (independent fixtures so liveness never masks flag/immediate guards):
+    //    (a) signed flag consumer on `movzbl` (`jl`),
+    //    (b) negative immediate on `movzbl` (`-1`),
+    //    (c) live register on fallthrough (`mov rax, rcx`).
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase8Z(&code, a, .rcx, .rdi, 0);
+        try x86.enc.cmpImm32(&code, a, .rcx, 1);
+        const j1 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .l, 0);
+        try x86.enc.movImm32(&code, a, .rax, 1);
+        try x86.enc.ret(&code, a);
+        const done = code.items.len;
+        mem.writeInt(i32, code.items[j1 + 2 ..][0..4], @intCast(done - (j1 + 6)), .little);
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x0f\xb6\x0f") != null);
+    }
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase8Z(&code, a, .rcx, .rdi, 1);
+        try x86.enc.cmpImm32(&code, a, .rcx, -1);
+        const j1 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        try x86.enc.movImm32(&code, a, .rax, 1);
+        try x86.enc.ret(&code, a);
+        const done = code.items.len;
+        mem.writeInt(i32, code.items[j1 + 2 ..][0..4], @intCast(done - (j1 + 6)), .little);
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x0f\xb6\x4f\x01") != null);
+    }
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase64(&code, a, .rcx, .rsp, 0x10);
+        try x86.enc.testReg64(&code, a, .rcx, .rcx);
+        const j1 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        try x86.enc.movReg64(&code, a, .rax, .rcx);
+        try x86.enc.ret(&code, a);
+        const done = code.items.len;
+        mem.writeInt(i32, code.items[j1 + 2 ..][0..4], @intCast(done - (j1 + 6)), .little);
+        try x86.enc.movImm32(&code, a, .rax, 0);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x48\x8b\x4c\x24\x10") != null);
     }
 }
