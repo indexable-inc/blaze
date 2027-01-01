@@ -4783,6 +4783,8 @@ const Lower = struct {
     edges: ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
     sub_frame: i32 = 0,
+    spill_start: u32 = 0,
+    spill_end: u32 = 0,
     alignment: u32 = 16,
     saves: []const u5 = &.{},
     call_saves: []const regalloc.Save = &.{},
@@ -5009,6 +5011,8 @@ const Lower = struct {
         const push_saves = !c.strict and c.alignment <= 16;
         var frame: u32 = 0;
         var sub_frame: u32 = 0;
+        var spill_start: u32 = 0;
+        var spill_end: u32 = 0;
         if (push_saves) {
             const outgoing_aligned = mem.alignForward(u32, outgoing_total, 16);
             const vec_end = outgoing_aligned + @as(u32, @popCount(lost.fp)) * 16;
@@ -5028,8 +5032,8 @@ const Lower = struct {
                 sub_frame = frame - saves;
             }
             if (frame > Config.MAX_FRAME) return error.FrameTooLarge;
-            if (vec_end != allocation.locals_base) {
-                const delta: i64 = @as(i64, vec_end) - @as(i64, allocation.locals_base);
+            const delta: i64 = @as(i64, vec_end) - @as(i64, allocation.locals_base);
+            if (delta != 0) {
                 const inst_ops = c.f.insts.items(.op);
                 for (allocation.locs, 0..) |*loc, idx| {
                     if (inst_ops[idx] == .argument_area) continue;
@@ -5044,6 +5048,10 @@ const Lower = struct {
                         save.place.val = @intCast(@as(i64, save.place.val) + delta);
                     }
                 }
+            }
+            if (allocation.spills_base < allocation.frame_size) {
+                spill_start = @intCast(@as(i64, allocation.spills_base) + delta);
+                spill_end = @intCast(@as(i64, allocation.frame_size) + delta);
             }
             c.vector_base = outgoing_aligned;
             c.save_base = 0;
@@ -5067,6 +5075,10 @@ const Lower = struct {
                 for (allocation.saves) |*save| {
                     if (save.place.tag == .spill) save.place.val += extra;
                 }
+            }
+            if (allocation.spills_base < allocation.frame_size) {
+                spill_start = allocation.spills_base + extra;
+                spill_end = allocation.frame_size + extra;
             }
             c.save_base = @as(
                 i32,
@@ -5102,7 +5114,29 @@ const Lower = struct {
         c.call_saves = allocation.saves;
         c.frame = @intCast(frame);
         c.sub_frame = @intCast(sub_frame);
+        c.spill_start = spill_start;
+        c.spill_end = spill_end;
         c.push_saves = push_saves;
+        if (spill_start < spill_end) {
+            assert(spill_start % 8 == 0);
+            assert(spill_end % 8 == 0);
+            const inst_ops = c.f.insts.items(.op);
+            for (allocation.locs, 0..) |loc, idx| {
+                if (inst_ops[idx] == .argument_area) continue;
+                if (loc.tag == .spill) {
+                    assert(loc.val >= spill_start);
+                    assert(loc.val + 8 <= spill_end);
+                } else if (loc.tag == .stack_obj and inst_ops[idx] == .stack_alloc) {
+                    assert(loc.val + c.f.insts.items(.lhs)[idx] <= spill_start);
+                }
+            }
+            for (allocation.saves) |save| {
+                if (save.place.tag == .spill) {
+                    assert(save.place.val >= spill_start);
+                    assert(save.place.val + 8 <= spill_end);
+                }
+            }
+        }
         for (c.saves) |r| assert(r != @backingInt(Reg.rbp) or !c.has_fp);
     }
 
@@ -6461,6 +6495,8 @@ const Lower = struct {
                     .split_cold = split_arg,
                     .align_loops = !lowering.f.attrs.cold,
                     .win = lowering.target() == .win64,
+                    .spill_start = lowering.spill_start,
+                    .spill_end = lowering.spill_end,
                 },
             );
             lowering.cold_split_offset = if (split_arg != null) cold_split.offset else 0;
