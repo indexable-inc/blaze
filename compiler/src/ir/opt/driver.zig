@@ -521,7 +521,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             }
         }
         if (recorder) |rec| {
-            try rec.captureMid(module);
+            try rec.captureMid(module, team);
             const mid_facts = try effects_cache.refresh(module, effects_dirty, team);
             @memset(effects_dirty[0..@min(effects_dirty.len, module.functions.items.len)], false);
             try rec.capturePostMidEffects(mid_facts);
