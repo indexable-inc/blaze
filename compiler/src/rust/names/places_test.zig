@@ -180,7 +180,7 @@ fn expectEagerLocations(comptime source: Str, comptime call: Str) !void {
             try t.expectEqual(.root, input.view.origin(input.last - 1).context);
             for ([_]Str{ call, call, "argument" }, input.first..) |want, i| {
                 const origin = input.view.origin(@intCast(i));
-                const spot = try c.findOrigin(origin) orelse (try c.find(calls[0].at, null)).?;
+                const spot = try c.findOrigin(origin) orelse return error.MissingOrigin;
                 try t.expectEqual(mem.find(u8, caller, want).?, spot.offset);
             }
             answers[0] = .{ .tokens = (try @import("tt.zig").lex(c.work, c.symbols, "\"ok\"", .rust2021)).tokens };

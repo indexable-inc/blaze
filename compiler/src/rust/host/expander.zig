@@ -1208,6 +1208,11 @@ test "rust.host procedural spans in concat stand at the inner invocation" {
 test "rust.host procedural spans join a template and its variable at the invocation" {
     try expectJoinedAt("pub use provider::invoke; const S: &str = provider::emit!(argument);", "provider");
     try expectJoinedAt(
+        \\use provider::invoke;
+        \\macro_rules! emit { ($m:ident, $x:ident) => { $m!(marker $x) } }
+        \\const S: &str = emit!(invoke, argument);
+    , "emit");
+    try expectJoinedAt(
         \\pub use provider::invoke;
         \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
         \\macro_rules! wrap { ($m:ident, $x:ident) => { concat!($m!(marker $x)) } }
@@ -1231,21 +1236,27 @@ fn expectJoinedAt(source: S, invocation: S) !void {
     try t.expectEqual(mem.find(u8, source, "argument").?, argument.start);
     try t.expect(argument.variable != 0);
     var server: host.server.Server = .{ .a = a, .lists = a, .spans = sent.spans, .regions = sent.regions };
+    const start = mem.findLast(u8, source, invocation).?;
     for ([_][2]b.Span{ .{ marker, arg }, .{ arg, marker } }) |pair| {
-        var request: [9]u8 = undefined;
         var reply: [32]u8 = undefined;
-        var writer = b.Writer{ .rest = &request };
-        try writer.number(u8, @backingInt(host.server.Op.span_join));
-        for (pair) |id| try writer.handle(id);
-        const joined = try server.dispatch(&request, &reply);
-        try t.expectEqualSlices(u8, &.{ 0, 0 }, joined[0..2]);
-        request[0] = @backingInt(host.server.Op.span_byte_range);
-        @memcpy(request[1..5], joined[2..6]);
-        const range = try server.dispatch(request[0..5], &reply);
-        const start = mem.findLast(u8, source, invocation).?;
-        try t.expectEqual(start, mem.readInt(u64, range[1..9], .little));
-        try t.expectEqual(start + invocation.len, mem.readInt(u64, range[9..17], .little));
+        var joined = try spanReply(&server, .span_join, &pair, &reply);
+        if (try joined.flag()) return error.MissingJoinedSpan;
+        const span = try joined.handle(b.Span);
+        var range = try spanReply(&server, .span_byte_range, &.{span}, &reply);
+        try t.expectEqual(start, try range.number(u64));
+        try t.expectEqual(start + invocation.len, try range.number(u64));
     }
+}
+
+fn spanReply(server: *host.server.Server, op: host.server.Op, spans: []const b.Span, reply: []u8) !b.Reader {
+    var request: [1 + 2 * @sizeOf(b.Span)]u8 = undefined;
+    var writer = b.Writer{ .rest = &request };
+    try writer.number(u8, @backingInt(op));
+    for (spans) |span| try writer.handle(span);
+    const bytes = request[0 .. request.len - writer.rest.len];
+    var reader = b.Reader{ .rest = try server.dispatch(bytes, reply) };
+    if (try reader.flag()) return error.SpanRequestFailed;
+    return reader;
 }
 
 test "rust.host a macro call without a program is a gap with its reason" {
