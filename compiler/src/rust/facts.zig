@@ -731,7 +731,7 @@ fn Walk(comptime To: type) type {
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
-            if (c.body_levels.get(p)) |level| {
+            if (c.overflow_levels.get(p)) |level| {
                 w.out.word(marks.overflow);
                 w.out.word(@backingInt(level));
             }
