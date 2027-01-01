@@ -54,11 +54,7 @@ const Marks = struct {
     crate_keyword: ?ids.Context,
     dollar_crate: ids.Context,
     /// Where template tokens stand. Captures keep their input spans.
-    target: union(enum) {
-        definition,
-        expansion: struct { buffer: ids.Buffer, call: ids.Span },
-        invocation: ids.Span,
-    } = .definition,
+    target: union(enum) { definition, expansion: ids.Buffer, invocation: ids.Span } = .definition,
     /// Where a template with contexts of its own adds marks. Null: all its tokens get `context`.
     layers: ?struct {
         macro: ids.Def,
@@ -66,7 +62,7 @@ const Marks = struct {
         /// A transparent macro's names are the caller's.
         transparent: bool,
         /// Null when no procedural macro can ask.
-        variables: ?*Variables = null,
+        variables: ?struct { map: *Variables, call: ids.Span } = null,
         /// Contexts are numbered per crate.
         foreign_marks: ?[]const ids.Mark,
     } = null,
@@ -136,9 +132,9 @@ const State = struct {
         origin.context = try s.layer(origin.context);
         switch (s.marks.target) {
             .definition => origin.provenance = .definition,
-            .expansion => |target| {
+            .expansion => |buffer| {
                 origin.provenance = .expansion;
-                origin.span = .{ .buffer = target.buffer, .token = @intCast(s.rows.len) };
+                origin.span = .{ .buffer = buffer, .token = @intCast(s.rows.len) };
             },
             .invocation => |call| {
                 origin.provenance = .invocation;
@@ -288,10 +284,14 @@ const State = struct {
         }
     }
 
-    fn note(s: *State, own: Tokens.Origin, variable: Tokens.Origin) Error!void {
-        const known = (s.marks.layers orelse return).variables orelse return;
-        const slot = try known.getOrPut(s.keep, .{ .span = own.span, .context = own.context });
-        if (!slot.found_existing) slot.value_ptr.* = variable;
+    fn note(s: *State, own: Tokens.Origin, marker: Tokens.Origin) Error!void {
+        const variables = (s.marks.layers orelse return).variables orelse return;
+        const slot = try variables.map.getOrPut(s.keep, .{ .span = own.span, .context = own.context });
+        if (slot.found_existing) return;
+        var variable = marker;
+        variable.provenance = .invocation;
+        variable.span = variables.call;
+        slot.value_ptr.* = variable;
     }
 
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
@@ -322,13 +322,8 @@ const State = struct {
         if (grouped) try s.append(.open_none, .empty, marker);
         // Of a tree in delimiters, those and not what is inside.
         if (start < end and (f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare))) {
-            var variable = marker;
-            if (s.marks.target == .expansion) {
-                variable.provenance = .invocation;
-                variable.span = s.marks.target.expansion.call;
-            }
-            try s.note(s.input.origin(start), variable);
-            if (end - start > 1) try s.note(s.input.origin(end - 1), variable);
+            try s.note(s.input.origin(start), marker);
+            if (end - start > 1) try s.note(s.input.origin(end - 1), marker);
         }
         var k = start;
         var opaque_until: u32 = 0;

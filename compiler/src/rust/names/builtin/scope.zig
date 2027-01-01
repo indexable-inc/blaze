@@ -332,16 +332,20 @@ pub fn rules(
                 .dollar_crate = context,
                 .target = switch (placement) {
                     .eager => |call| .{ .invocation = call },
-                    else => if (h == c) .definition else .{ .expansion = .{
-                        .buffer = if (placement == .paste) placement.paste else try c.nextBuffer(),
-                        .call = .{ .buffer = at.buffer, .token = @backingInt(c.ast(at.buffer).token(at.node)) },
-                    } },
+                    .next, .attribute => if (h == c) .definition else .{ .expansion = try c.nextBuffer() },
+                    .paste => |target| if (h == c) .definition else .{ .expansion = target },
                 },
                 .layers = .{
                     .macro = d,
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
-                    .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
+                    .variables = if (c.unkeyed.expander != null) .{
+                        .map = &c.macros.variables,
+                        .call = if (placement == .eager)
+                            placement.eager
+                        else
+                            .{ .buffer = at.buffer, .token = @backingInt(c.ast(at.buffer).token(at.node)) },
+                    } else null,
                     .foreign_marks = if (h == c) null else h.contexts.items,
                 },
             });

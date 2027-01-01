@@ -1205,12 +1205,21 @@ test "rust.host procedural spans in concat stand at the inner invocation" {
     }
 }
 
-test "rust.host procedural spans join a foreign template and its variable at the invocation" {
+test "rust.host procedural spans join a template and its variable at the invocation" {
+    try expectJoinedAt("pub use provider::invoke; const S: &str = provider::emit!(argument);", "provider");
+    try expectJoinedAt(
+        \\pub use provider::invoke;
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\macro_rules! wrap { ($m:ident, $x:ident) => { concat!($m!(marker $x)) } }
+        \\const S: &str = wrap!(invoke, argument);
+    , "wrap");
+}
+
+fn expectJoinedAt(source: S, invocation: S) !void {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const source = "pub use provider::invoke; const S: &str = provider::emit!(argument);";
     var probe: SpanProbe = .{};
     _ = try probe.build(a, source);
     const sent = probe.request.?;
@@ -1233,9 +1242,9 @@ test "rust.host procedural spans join a foreign template and its variable at the
         request[0] = @backingInt(host.server.Op.span_byte_range);
         @memcpy(request[1..5], joined[2..6]);
         const range = try server.dispatch(request[0..5], &reply);
-        const start = mem.find(u8, source, "provider::emit!").?;
+        const start = mem.findLast(u8, source, invocation).?;
         try t.expectEqual(start, mem.readInt(u64, range[1..9], .little));
-        try t.expectEqual(start + "provider".len, mem.readInt(u64, range[9..17], .little));
+        try t.expectEqual(start + invocation.len, mem.readInt(u64, range[9..17], .little));
     }
 }
 
