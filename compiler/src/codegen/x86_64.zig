@@ -737,7 +737,8 @@ fn isNativeMem(op: ssa.Op) bool {
 fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32) bool {
     const inst_ops = c.f.insts.items(.op);
     const alive = c.alive.?;
-    for (values) |v| {
+    for (values, 0..) |v, vi| {
+        if (vi == 1 and v == values[0]) continue;
         const loc = c.loc[v];
         if (loc.tag == .remat or loc.tag == .stack_obj or alive_.holds(alive.of(v), alive_.reads(u))) continue;
         if (loc.tag != .reg and loc.tag != .spill) return false;
@@ -1361,6 +1362,111 @@ fn tryFoldAddr(c: *const Lower, sel: *Selected, i: u32, u: u32, block_end: u32) 
 
 /// Folds a 2-use address computation (`base + idx*scale [+ disp]` or `base + imm32`) directly into both
 /// same-block native load/store users (e.g. swap/partition `load(left); ...; store(left)`), eliminating `lea`.
+fn isMultiUseShlCandidate(c: *const Lower, sel: *const Selected, i: u32, max_users: u8) bool {
+    const f = c.f;
+    const inst_ops = f.insts.items(.op);
+    if (inst_ops[i] != .shl or f.insts.items(.ty)[i].byteWidth() != 8) return false;
+    if (sel.m.op(i) != .expand or c.loc[i].tag == .remat or sel.narrow32At(i) != null) return false;
+    if (c.counts.len != 0 and c.counts[i] != .ordinary) return false;
+    if (c.pair_kind.len != 0 and c.pair_kind[i] != .none) return false;
+    if (c.use_count[i] < 2 or c.use_count[i] > max_users) return false;
+    const r = f.insts.items(.rhs)[i];
+    if (inst_ops[r] != .const_u64) return false;
+    const k = f.constValueAt(r);
+    if (k < 1 or k > 3) return false;
+    const idx = f.insts.items(.lhs)[i];
+    if (inst_ops[idx] == .const_u64 or c.loc[idx].tag == .stack_obj or c.loc[idx].tag == .remat) return false;
+    if (c.loc[idx].tag == .spill and c.loc[i].tag != .spill) return false;
+    return true;
+}
+
+/// Folds a multi-use 64-bit `shl(idx, k)` (`k` in `1..3`) into all of its same-block `add(base, shl)`
+/// consumers as a scaled index (`shift = lsl k`) when every use in the function is such an `add`
+/// and `idx` survives through the last consumer. Runs before single-use selection so each rewritten
+/// `add` can subsequently fold into scaled SIB loads/stores (`[base + idx*2/4/8]`).
+fn foldMultiUseShlAdd(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
+    const start = block.inst_start + 1;
+    if (block.inst_end <= start) return;
+    const max_users = 8;
+    var has_candidate = false;
+    var scan = start;
+    while (scan < block.inst_end) : (scan += 1) {
+        if (isMultiUseShlCandidate(c, sel, scan, max_users)) {
+            has_candidate = true;
+            break;
+        }
+    }
+    if (!has_candidate) return;
+
+    const ShlUsers = struct {
+        users: [max_users]u32 = undefined,
+        count: u8 = 0,
+    };
+    const table = try c.tmp.alloc(ShlUsers, block.inst_end - start);
+    @memset(table, .{});
+
+    const f = c.f;
+    const m = &sel.m;
+    const inst_ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    const tys = f.insts.items(.ty);
+
+    var u = start;
+    while (u < block.inst_end) : (u += 1) {
+        if (inst_ops[u] != .add or tys[u].byteWidth() != 8 or m.op(u) != .add) continue;
+        if (c.counts.len != 0 and c.counts[u] != .ordinary) continue;
+        if (c.pair_kind.len != 0 and c.pair_kind[u] != .none) continue;
+        const u_row = m.get(u);
+        if (u_row.shift.amount != 0 or u_row.lhs == u_row.rhs) continue;
+        if (sel.dispAt(u) != null or
+            sel.narrow32At(u) != null or
+            sel.bmiAt(u) != .none or
+            sel.threeWayAt(u).kind != .none or
+            sel.flagCarryAt(u).op != .none) continue;
+        const operands = [2]u32{ u_row.lhs.id(), u_row.rhs.id() };
+        for (operands, 0..) |shl_id, side| {
+            if (shl_id < start or shl_id >= u) continue;
+            if (!isMultiUseShlCandidate(c, sel, shl_id, max_users)) continue;
+            if (inst_ops[operands[1 - side]] == .const_u64) continue;
+            const slot = &table[shl_id - start];
+            if (slot.count < max_users) {
+                slot.users[slot.count] = u;
+                slot.count += 1;
+            }
+        }
+    }
+
+    var i = start;
+    while (i < block.inst_end) : (i += 1) {
+        const slot = table[i - start];
+        if (slot.count < 2 or slot.count != c.use_count[i]) continue;
+        const k = f.constValueAt(rhs[i]);
+        const idx = lhs[i];
+        const users = slot.users[0..slot.count];
+        // Re-check each consumer in case an earlier folded `shl` already claimed the same `add`.
+        const all_ready = for (users) |uid| {
+            if (m.op(uid) != .add or m.get(uid).shift.amount != 0) break false;
+        } else true;
+        if (!all_ready) continue;
+        const last_user = users[users.len - 1];
+        if (!alive_.holds(c.alive.?.of(idx), alive_.reads(last_user)) and last_user - i > 256) continue;
+        if (!survive(c, m, .{ idx, idx }, i, last_user)) continue;
+        const vi = mir.VReg.of(i);
+        m.set(i, .{ .op = .folded });
+        for (users) |uid| {
+            const u_row = m.get(uid);
+            const base = if (u_row.lhs == vi) u_row.rhs.id() else u_row.lhs.id();
+            m.set(uid, .{
+                .op = .add,
+                .lhs = .of(base),
+                .rhs = .of(idx),
+                .shift = .{ .amount = @intCast(k), .how = .lsl },
+            });
+        }
+    }
+}
+
 fn foldDualMemAddr(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !void {
     const start = block.inst_start + 1;
     if (block.inst_end <= start) return;
@@ -2630,6 +2736,7 @@ fn selectScalar(c: *const Lower) !Selected {
         }
         selectCarryChains(c, &sel, block);
         try selectOverflow(c, &sel, block);
+        try foldMultiUseShlAdd(c, &sel, block);
         i = block.inst_start + 1;
         while (i < block.inst_end) : (i += 1) {
             switch (m.op(i)) {
@@ -2837,30 +2944,42 @@ fn selectScalar(c: *const Lower) !Selected {
         const rhss = m.rows.items(.rhs);
         var chain_homes: [6]Loc = undefined;
         var chain_len: u8 = 0;
+        var chain_pairs: u8 = 0;
         i = block.inst_start + 1;
         while (i + 1 < block.inst_end) : (i += 1) {
             if (m.op(i) != .fp or m.op(i + 1) != .fp) {
                 chain_len = 0;
+                chain_pairs = 0;
                 continue;
             }
             const next = i + 1;
             const prod = mir.VReg.of(i);
             const sole = (c.use_count[i] == 1 and c.single_user[i] == next) or
                 (c.use_count[i] == 2 and c.last_use[i] == next and lhss[next] == prod and rhss[next] == prod);
-            if (chain_len == 0) chain_homes[0] = c.loc[i];
+            if (chain_len == 0) {
+                chain_homes[0] = c.loc[i];
+                // Reserve up to 4 pairs when `tryFoldMemFp` can fuse a folded indexed load (`i - 2`) into `i`.
+                const mem_pairs: u8 = if (i >= block.inst_start + 3 and m.op(i - 2) == .ldr_index) 4 else 0;
+                chain_pairs = mem_pairs + @as(u8, @intFromBool(fps[i].op == .sub or fps[i].op == .div));
+            }
             const next_loc = c.loc[next];
             const collides = for (chain_homes[0 .. chain_len + 1]) |prev| {
                 if (prev.tag == .reg and next_loc.tag == .reg and prev.val == next_loc.val) break true;
             } else false;
+            const next_pairs: u8 = @intFromBool(fps[next].op == .sub or fps[next].op == .div);
             // Do not forward into .neg: regalloc_check only grants own_consts when the group starts with .fneg.
-            if (chain_len < 5 and sole and !collides and fps[i].bank == fps[next].bank and fps[next].op != .neg and
+            // Keep total ordered pairs within `regalloc_check`'s 8-pair group limit.
+            if (chain_len < 5 and chain_pairs + next_pairs <= 8 and sole and !collides and
+                fps[i].bank == fps[next].bank and fps[next].op != .neg and
                 (lhss[next] == prod or rhss[next] == prod))
             {
                 fps[i].forward = true;
                 chain_len += 1;
+                chain_pairs += next_pairs;
                 chain_homes[chain_len] = next_loc;
             } else {
                 chain_len = 0;
+                chain_pairs = 0;
             }
         }
     }
@@ -20634,6 +20753,177 @@ test "x86 SipHash rotate-xor rounds coalesce rorx into consuming xor with minima
                 v2 = math.rotr(u64, v2, 32);
             }
             try t.expectEqual((v0 ^ v1) ^ (v2 ^ v3), got);
+        }
+    }
+}
+
+test "x86 multi-use shl folds into scaled SIB loads and stores" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    // 1. Positive: `shl(idx, 2)` shared across three `add` users (two loads + one store) folds into scaled SIB.
+    const fn_triple = blk: {
+        var b = try ssa.SsaBuilder.init(a, "multi_shl_triple", &.{ .ptr, .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const dst = try b.param(2);
+        const idx = try b.param(3);
+        const off = try b.shl(idx, try b.constU64(2));
+        const v0 = try b.load32(try b.add(p0, off), 0);
+        const v1 = try b.load32(try b.add(p1, off), 0);
+        const sum = try b.add(v0, v1);
+        try b.store32(try b.add(dst, off), sum, 0);
+        try b.ret(sum);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. Positive: `shl(idx, 2)` shared between a `stack_alloc` buffer and an external pointer (`w[i] + k[i]`).
+    const fn_stack = blk: {
+        var b = try ssa.SsaBuilder.init(a, "multi_shl_stack", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const ext = try b.param(0);
+        const idx = try b.param(1);
+        const buf = try b.stackAlloc(16, 4);
+        try b.store32(buf, try b.constU64(11), 0);
+        try b.store32(buf, try b.constU64(22), 4);
+        try b.store32(buf, try b.constU64(33), 8);
+        try b.store32(buf, try b.constU64(44), 12);
+        const off = try b.shl(idx, try b.constU64(2));
+        const a0 = try b.load32(try b.add(buf, off), 0);
+        const a1 = try b.load32(try b.add(ext, off), 0);
+        try b.ret(try b.add(a0, a1));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 3. Negative: extra non-`add` user keeps the shift materialized; scale > 3 also stays materialized.
+    const fn_kept = blk: {
+        var b = try ssa.SsaBuilder.init(a, "multi_shl_kept", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const idx = try b.param(2);
+        const off = try b.shl(idx, try b.constU64(2));
+        const v0 = try b.load32(try b.add(p0, off), 0);
+        const v1 = try b.load32(try b.add(p1, off), 0);
+        try b.ret(try b.bitXor(try b.add(v0, v1), off));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const fn_scale4 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "multi_shl_scale4", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const idx = try b.param(2);
+        const off = try b.shl(idx, try b.constU64(4));
+        const v0 = try b.load32(try b.add(p0, off), 0);
+        const v1 = try b.load32(try b.add(p1, off), 0);
+        try b.ret(try b.add(v0, v1));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 4. Regression: `(base - imm) + (idx << 2)` feeding `load64` -> `reinterpret` -> 5 chained `fsub`s
+    //    must stay within `regalloc_check`'s 8-pair group budget.
+    const fn_fp_budget = blk: {
+        var b = try ssa.SsaBuilder.init(a, "multi_shl_fp_budget", &.{ .ptr, .ptr, .u64, .f64 }, .f64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const idx = try b.param(2);
+        const seed = try b.param(3);
+        const base0 = try b.sub(p0, try b.constU64(8));
+        const off = try b.shl(idx, try b.constU64(3));
+        const other = try b.load64(try b.add(p1, off), 0);
+        const raw = try b.load64(try b.add(base0, off), 0);
+        const fp = try b.reinterpret(raw, .f64);
+        const f0 = try b.fsub(seed, fp);
+        const f1 = try b.fsub(f0, seed);
+        const f2 = try b.fsub(f1, seed);
+        const f3 = try b.fsub(f2, seed);
+        const f4 = try b.fsub(f3, seed);
+        const other_f = try b.reinterpret(other, .f64);
+        try b.ret(try b.fsub(f4, other_f));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const scan = struct {
+        fn count(
+            bytes: []const u8,
+            want_scale: u2,
+        ) struct { scaled_loads: usize, scaled_stores: usize, shl_imm: usize } {
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var scaled_loads: usize = 0;
+            var scaled_stores: usize = 0;
+            var shl_imm: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                if (s.kind == .load and s.index != regalloc_check.NO and s.scale == want_scale) scaled_loads += 1;
+                if (s.kind == .store and s.index != regalloc_check.NO and s.scale == want_scale) scaled_stores += 1;
+                // REX.W + C1 /4 ib (`shl r64, imm8`).
+                if (pos + 4 == s.next and (bytes[pos] & 0xf8) == 0x48 and
+                    bytes[pos + 1] == 0xc1 and ((bytes[pos + 2] >> 3) & 7) == 4)
+                {
+                    shl_imm += 1;
+                }
+                pos = s.next;
+            }
+            return .{ .scaled_loads = scaled_loads, .scaled_stores = scaled_stores, .shl_imm = shl_imm };
+        }
+    };
+
+    for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+
+        const s_triple = scan.count(code.functionBytes(fn_triple), 2);
+        try t.expectEqual(@as(usize, 2), s_triple.scaled_loads);
+        try t.expectEqual(@as(usize, 1), s_triple.scaled_stores);
+        try t.expectEqual(@as(usize, 0), s_triple.shl_imm);
+
+        const s_stack = scan.count(code.functionBytes(fn_stack), 2);
+        try t.expectEqual(@as(usize, 2), s_stack.scaled_loads);
+        try t.expectEqual(@as(usize, 0), s_stack.shl_imm);
+
+        const s_kept = scan.count(code.functionBytes(fn_kept), 2);
+        try t.expectEqual(@as(usize, 1), s_kept.shl_imm);
+
+        const s_scale4 = scan.count(code.functionBytes(fn_scale4), 2);
+        try t.expectEqual(@as(usize, 1), s_scale4.shl_imm);
+
+        const s_fp = scan.count(code.functionBytes(fn_fp_budget), 3);
+        try t.expectEqual(@as(usize, 0), s_fp.shl_imm);
+
+        if (mode == .native and comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const runTriple = try arena.getFn(
+                *const fn ([*]const u32, [*]const u32, [*]u32, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                fn_triple,
+            );
+            const runStack = try arena.getFn(
+                *const fn ([*]const u32, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                fn_stack,
+            );
+            const runKept = try arena.getFn(
+                *const fn ([*]const u32, [*]const u32, u64) callconv(.{ .x86_64_sysv = .{} }) u64,
+                fn_kept,
+            );
+            const a_buf = [_]u32{ 10, 20, 30, 40 };
+            const b_buf = [_]u32{ 1, 2, 3, 4 };
+            var dst_buf = [_]u32{ 0, 0, 0, 0 };
+            try t.expectEqual(@as(u64, 33), runTriple(&a_buf, &b_buf, &dst_buf, 2));
+            try t.expectEqual(@as(u32, 33), dst_buf[2]);
+            try t.expectEqual(@as(u64, 33 + 30), runStack(&a_buf, 2));
+            try t.expectEqual(@as(u64, 33 ^ 8), runKept(&a_buf, &b_buf, 2));
         }
     }
 }
