@@ -1456,9 +1456,212 @@ fn writeLeaIndexed64(it: *Inst, dst: u4, base: u4, index: u4) void {
     writeEncodedInst(it, buf.items);
 }
 
+const AddrExpr = struct {
+    dst: u4,
+    base: u4,
+    index: ?u4,
+    scale: x86.enc.Scale,
+    disp: i64,
+    needs_dead_flags: bool,
+};
+
+fn matchAddrProducer(it: *const Inst) ?AddrExpr {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 3) return null;
+    const rex = it.bytes[0];
+    // 1. 64-bit `add base, idx` (`48/49/4c/4d 01 ModRM` with `mod == 3`, `rex.X == 0`).
+    if (it.len == 3 and (rex & 0xf8) == 0x48 and (rex & 2) == 0 and it.bytes[1] == 0x01 and (it.bytes[2] >> 6) == 3) {
+        const idx: u4 = @intCast(((it.bytes[2] >> 3) & 7) | ((rex >> 2 & 1) << 3));
+        const base: u4 = @intCast((it.bytes[2] & 7) | ((rex & 1) << 3));
+        if (base != 4 and idx != 4) {
+            return .{
+                .dst = base,
+                .base = base,
+                .index = idx,
+                .scale = .x1,
+                .disp = 0,
+                .needs_dead_flags = true,
+            };
+        }
+    }
+    // 2. 64-bit `add/sub base, imm8/imm32` (`48/49 83 /0|/5 imm8` or `48/49 81 /0|/5 imm32`).
+    if ((rex == 0x48 or rex == 0x49) and
+        ((it.bytes[1] == 0x83 and it.len == 4) or (it.bytes[1] == 0x81 and it.len == 7)) and
+        (it.bytes[2] >> 6) == 3)
+    {
+        const ext = (it.bytes[2] >> 3) & 7;
+        const base: u4 = @intCast((it.bytes[2] & 7) | ((rex & 1) << 3));
+        if (base != 4 and (ext == 0 or ext == 5)) {
+            const raw: i32 = if (it.bytes[1] == 0x83)
+                @as(i8, @bitCast(it.bytes[3]))
+            else
+                mem.readInt(i32, it.bytes[3..7], .little);
+            return .{
+                .dst = base,
+                .base = base,
+                .index = null,
+                .scale = .x1,
+                .disp = if (ext == 5) -@as(i64, raw) else @as(i64, raw),
+                .needs_dead_flags = true,
+            };
+        }
+    }
+    // 3. 64-bit non-RIP `lea dst, [base + disp]` or `lea dst, [base + idx*scale + disp]`.
+    if (isLea64(it)) {
+        const s = it.step;
+        if (s.rd < 16 and s.rd != 4 and s.base == NO and s.index == NO and (s.a < 16 or s.a == SP)) {
+            const base: u4 = if (s.a == SP) 4 else @intCast(s.a);
+            if (s.kind == .add and s.b == NO) {
+                return .{
+                    .dst = @intCast(s.rd),
+                    .base = base,
+                    .index = null,
+                    .scale = .x1,
+                    .disp = s.disp,
+                    .needs_dead_flags = false,
+                };
+            }
+            if (s.kind == .op and s.b < 16 and s.b != 4) {
+                return .{
+                    .dst = @intCast(s.rd),
+                    .base = base,
+                    .index = @intCast(s.b),
+                    .scale = @fromBackingInt(@intCast(s.scale)),
+                    .disp = s.disp,
+                    .needs_dead_flags = false,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+const PlainMem = struct {
+    is_store: bool,
+    width: u8,
+    signed: bool,
+    reg: u4,
+};
+
+fn matchPlainBaseMem(it: *const Inst, base_reg: u4) ?PlainMem {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2) return null;
+    const s = it.step;
+    if (s.base != base_reg or s.index != NO or s.rd2 != NO) return null;
+    if (s.flags_out or s.flags_in or s.flags_clobber) return null;
+
+    var at: usize = 0;
+    const has_66 = it.bytes[at] == 0x66;
+    if (has_66) {
+        at += 1;
+        if (at >= it.len) return null;
+    }
+    var rex: u8 = 0;
+    if ((it.bytes[at] & 0xf0) == 0x40) {
+        rex = it.bytes[at];
+        at += 1;
+        if (at >= it.len) return null;
+    }
+    const wide = (rex & 8) != 0;
+    const op = it.bytes[at];
+
+    if (s.kind == .load and s.rd < 16 and s.rd != 4 and s.c == NO) {
+        if (has_66) return null;
+        if (op == 0x8b and !s.signed and ((wide and s.width == 8) or (!wide and s.width == 4))) {
+            return .{ .is_store = false, .width = s.width, .signed = false, .reg = @intCast(s.rd) };
+        }
+        if (op == 0x63 and wide and s.signed and s.width == 4) {
+            return .{ .is_store = false, .width = 4, .signed = true, .reg = @intCast(s.rd) };
+        }
+        if (op == 0x0f and at + 1 < it.len) {
+            const op2 = it.bytes[at + 1];
+            if (!wide and !s.signed and ((op2 == 0xb6 and s.width == 1) or (op2 == 0xb7 and s.width == 2))) {
+                return .{ .is_store = false, .width = s.width, .signed = false, .reg = @intCast(s.rd) };
+            }
+            if (wide and s.signed and ((op2 == 0xbe and s.width == 1) or (op2 == 0xbf and s.width == 2))) {
+                return .{ .is_store = false, .width = s.width, .signed = true, .reg = @intCast(s.rd) };
+            }
+        }
+        return null;
+    }
+    if (s.kind == .store and !s.store_imm and s.a < 16 and s.a != 4 and s.rd == NO and s.c == NO) {
+        if (!has_66 and op == 0x89 and ((wide and s.width == 8) or (!wide and s.width == 4))) {
+            return .{ .is_store = true, .width = s.width, .signed = false, .reg = @intCast(s.a) };
+        }
+        if (has_66 and !wide and op == 0x89 and s.width == 2) {
+            return .{ .is_store = true, .width = 2, .signed = false, .reg = @intCast(s.a) };
+        }
+        if (!has_66 and !wide and op == 0x88 and s.width == 1) {
+            return .{ .is_store = true, .width = 1, .signed = false, .reg = @intCast(s.a) };
+        }
+    }
+    return null;
+}
+
+fn writeFoldedMem(it: *Inst, pm: PlainMem, addr: AddrExpr, total_disp: i32) void {
+    var stack: [16]u8 = undefined;
+    var fba = heap.FixedBufferAllocator.init(&.{});
+    var buf = ArrayListUnmanaged(u8).initBuffer(&stack);
+    const r: x86.Reg = @fromBackingInt(pm.reg);
+    const b: x86.Reg = @fromBackingInt(addr.base);
+    if (addr.index) |idx| {
+        const x: x86.Reg = @fromBackingInt(idx);
+        if (pm.is_store) {
+            switch (pm.width) {
+                8 => x86.enc.storeIndexed64(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                4 => x86.enc.storeIndexed32(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                2 => x86.enc.storeIndexed16(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                1 => x86.enc.storeIndexed8(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                else => unreachable,
+            }
+        } else if (pm.signed) {
+            switch (pm.width) {
+                4 => x86.enc.loadSextIndexed32(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch
+                    unreachable,
+                2 => x86.enc.loadSextIndexed16(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch
+                    unreachable,
+                1 => x86.enc.loadSextIndexed8(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                else => unreachable,
+            }
+        } else {
+            switch (pm.width) {
+                8 => x86.enc.loadIndexed64(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                4 => x86.enc.loadIndexed32(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                2 => x86.enc.loadIndexed16(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                1 => x86.enc.loadIndexed8Z(&buf, fba.allocator(), r, b, x, addr.scale, total_disp) catch unreachable,
+                else => unreachable,
+            }
+        }
+    } else if (pm.is_store) {
+        switch (pm.width) {
+            8 => x86.enc.storeBase64(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            4 => x86.enc.storeBase32(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            2 => x86.enc.storeBase16(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            1 => x86.enc.storeBase8(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            else => unreachable,
+        }
+    } else if (pm.signed) {
+        switch (pm.width) {
+            4 => x86.enc.loadSextBase32(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            2 => x86.enc.loadSextBase16(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            1 => x86.enc.loadSextBase8(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            else => unreachable,
+        }
+    } else {
+        switch (pm.width) {
+            8 => x86.enc.loadBase64(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            4 => x86.enc.loadBase32(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            2 => x86.enc.loadBase16(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            1 => x86.enc.loadBase8Z(&buf, fba.allocator(), r, b, total_disp) catch unreachable,
+            else => unreachable,
+        }
+    }
+
+    writeEncodedInst(it, buf.items);
+}
+
 /// Folds two-address `mov dst, src; add/sub dst, rhs/imm` into 3-operand `lea` whenever status flags
-/// are dead after `add`/`sub`, and folds dead-temporary `[rsp+disp]` loads directly into adjacent
-/// 64-bit `add`/`or`/`and`/`sub`/`xor`/`cmp` instructions.
+/// are dead after `add`/`sub`, folds dead-temporary `[rsp+disp]` loads directly into adjacent
+/// 64-bit `add`/`or`/`and`/`sub`/`xor`/`cmp` instructions, and folds dead-address `add`/`sub`/`lea`
+/// producers into an adjacent plain base-displacement GPR load or store.
 fn foldLeaAndSpillLoadPass(
     items: []Inst,
     landing_pads: []u32,
@@ -1508,7 +1711,26 @@ fn foldLeaAndSpillLoadPass(
             continue;
         }
 
-        // 2. Fold `mov dst, src; add dst, rhs/imm` and `mov dst, src; sub dst, imm` into 3-op `lea`.
+        // 2. Fold dead-address `add base, idx`, `add/sub base, imm`, or 64-bit non-RIP `lea` directly into
+        //    an adjacent plain base-displacement GPR load or store (`[base + idx*scale + disp]`).
+        if (matchAddrProducer(it)) |addr| {
+            if (matchPlainBaseMem(n_it, addr.dst)) |pm| {
+                const after = nextLive(items, next);
+                const flags_ok = !addr.needs_dead_flags or flagsDead(items, after);
+                const dst_dead = (!pm.is_store and pm.reg == addr.dst) or
+                    gprDead(items, incoming, after, addr.dst, win);
+                const store_val_ok = !pm.is_store or pm.reg != addr.dst;
+                if (flags_ok and dst_dead and store_val_ok) {
+                    if (math.cast(i32, addr.disp + n_it.step.disp)) |total_disp| {
+                        writeFoldedMem(n_it, pm, addr, total_disp);
+                        killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. Fold `mov dst, src; add dst, rhs/imm` and `mov dst, src; sub dst, imm` into 3-op `lea`.
         const m = matchRegMove(it) orelse continue;
         if (!flagsDead(items, nextLive(items, next))) continue;
         var at: usize = 0;
@@ -7427,5 +7649,134 @@ test "x86 peephole deadSpillStorePass removes forwarded loop spill stores while 
             .spill_end = 0x10,
         });
         try testing.expect(mem.find(u8, code.items, "\x48\x89\x7c\x24\x08") != null);
+    }
+}
+
+test "x86 peephole folds dead add/sub/lea address producers into indexed GPR loads and stores" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: `add rsi, rdi; mov r8d, [rsi]` -> `mov r8d, [rsi + rdi*1]`, `lea r9, [rdi + rdx*4 + 4];
+    //    mov [r9 + 4], ecx` -> `mov [rdi + rdx*4 + 8], ecx`, and `sub rdi, 8; mov eax, [rdi + 20]` ->
+    //    `mov eax, [rdi + 12]` with live JIT execution under SysV (`win = false`).
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        // fn(buf: [*]u32 (rdi), byte_off: u64 (rsi), idx: u64 (rdx), val: u32 (rcx)) -> u64
+        // a) `add rsi, rdi; mov r8d, [rsi]` (rsi dies, flags dead)
+        try x86.enc.addReg64(&code, a, .rsi, .rdi);
+        try x86.enc.loadBase32(&code, a, .r8, .rsi, 0);
+        // b) `lea r9, [rdi + rdx*4 + 4]; mov [r9 + 4], ecx` (r9 dies)
+        try x86.enc.leaIndexed64(&code, a, .r9, .rdi, .rdx, .x4, 4);
+        try x86.enc.storeBase32(&code, a, .rcx, .r9, 4);
+        // c) `sub rdi, 8; mov eax, [rdi + 20]` (rdi dies, flags dead)
+        try x86.enc.subImm64(&code, a, .rdi, 8);
+        try x86.enc.loadBase32(&code, a, .rax, .rdi, 20);
+        try x86.enc.addReg64(&code, a, .rax, .r8);
+        try x86.enc.ret(&code, a);
+
+        const before_len = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(code.items.len < before_len);
+        // `add rsi, rdi` (`48 01 fe`), `lea r9, ...` (`4c 8d 4c 97 04`), and `sub rdi, 8` (`48 83 ef 08`) all folded!
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x01\xfe"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x4c\x8d\x4c\x97\x04"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x83\xef\x08"));
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var m = image.CompiledModule{};
+            defer m.deinit(a);
+            try m.bytes.appendSlice(a, code.items);
+            m.code_len = @intCast(code.items.len);
+            try m.fn_byte_offsets.append(a, 0);
+            try m.fn_byte_lens.append(a, @intCast(code.items.len));
+            try m.fn_frame_sizes.append(a, 0);
+            var loaded = try jit.JitArena.load(a, &m);
+            defer loaded.deinit();
+            const f = try loaded.getFn(*const fn ([*]u32, u64, u64, u32) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            var arr = [_]u32{ 10, 20, 30, 40 };
+            // byte_off=4 -> arr[1]=20; idx=1 -> store 77 at byte 12 (arr[3]); load byte 12 (arr[3]=77) -> 20+77=97
+            try testing.expectEqual(@as(u64, 97), f(&arr, 4, 1, 77));
+            try testing.expectEqual(@as(u32, 77), arr[3]);
+        }
+    }
+
+    // 1b. Positive: `dst == addr.dst` overwrite, `rsp`/`r13` bases, signed 8-bit load, narrow 8-bit store of `sil`
+    //     (requiring REX `0x40`), and `sub rdi, minInt(i32)` with compensating negative displacement.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.leaIndexed64(&code, a, .rax, .r13, .rdx, .x2, 0);
+        try x86.enc.loadSextBase8(&code, a, .rax, .rax, 0); // dst == addr.dst, r13 base disp0
+        try x86.enc.leaBase64(&code, a, .r9, .rsp, 8);
+        try x86.enc.storeBase8(&code, a, .rsi, .r9, 0); // rsp base + sil REX store
+        try x86.enc.subImm64(&code, a, .rdi, math.minInt(i32));
+        try x86.enc.loadBase64(&code, a, .rdx, .rdi, -8); // +2147483648 - 8 = 2147483640 fits i32
+        try x86.enc.addReg64(&code, a, .rax, .rdx);
+        try x86.enc.ret(&code, a);
+        const before_len = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(code.items.len < before_len);
+        // None of the three address producers (`lea rax`, `lea r9`, `sub rdi, minInt`) remain.
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x49\x8d\x44\x55\x00"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x4c\x8d\x4c\x24\x08"));
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x81\xef\x00\x00\x00\x80"));
+    }
+
+    // 2. Negative: live address register, live flags after `add`, store writing address register itself,
+    //    partial 8-bit `mov al, [base]` (`0x8a`), or i32 displacement overflow must NOT fold.
+    {
+        // Live `rsi` returned in `rax` after `add rsi, rdi; mov r8d, [rsi]; mov rax, rsi; ret`.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.addReg64(&code, a, .rsi, .rdi);
+        try x86.enc.loadBase32(&code, a, .r8, .rsi, 0);
+        try x86.enc.movReg64(&code, a, .rax, .rsi);
+        try x86.enc.addReg64(&code, a, .rax, .r8);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x48\x01\xfe") != null);
+    }
+    {
+        // Live flags (`cmove`) after `add rsi, rdi; mov eax, [rsi]`.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.addReg64(&code, a, .rsi, .rdi);
+        try x86.enc.loadBase32(&code, a, .rax, .rsi, 0);
+        try x86.enc.cmovReg64(&code, a, .e, .rax, .rdx);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x48\x01\xfe") != null);
+    }
+    {
+        // Store writes `rsi` itself (`add rsi, rdi; mov [rsi], rsi; ret`) -> must NOT fold!
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.addReg64(&code, a, .rsi, .rdi);
+        try x86.enc.storeBase64(&code, a, .rsi, .rsi, 0);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x48\x01\xfe") != null);
+    }
+    {
+        // Partial 8-bit load `mov al, [rsi]` (`0x8a`) preserves upper bytes and must NOT fold into zero-extending `movzx`.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.addReg64(&code, a, .rsi, .rdi);
+        try x86.enc.loadBase8(&code, a, .rax, .rsi, 0);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x48\x01\xfe") != null);
+    }
+    {
+        // i32 displacement overflow (`lea r9, [rdi + 0x70000000]; mov eax, [r9 + 0x20000000]`) -> must NOT fold!
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.leaBase64(&code, a, .r9, .rdi, 0x7000_0000);
+        try x86.enc.loadBase32(&code, a, .rax, .r9, 0x2000_0000);
+        try x86.enc.ret(&code, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x4c\x8d\x8f") != null);
     }
 }
