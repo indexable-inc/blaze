@@ -3614,14 +3614,41 @@ fn writeXorZero32(it: *Inst, reg: u4) void {
     it.step = .{ .kind = .imm, .rd = reg, .imm = 0, .flags_out = true };
 }
 
-/// Compacts `mov r32/r64, 0` (5/6/10 bytes) to 2/3-byte `xor r32, r32` whenever status flags are dead.
-fn compactZeroMovPass(items: []Inst) void {
+/// Compacts `mov r32/r64, 0` (5/6/10 bytes) to 2/3-byte `xor r32, r32` whenever status flags are dead,
+/// or by hoisting it ahead of an immediately preceding pure flag-setting `cmp`/`test`/`ucomis*` that
+/// neither reads nor writes `r` (turning `cmp; mov r, 0; setcc` into `xor r32, r32; cmp; setcc`).
+fn compactZeroMovPass(
+    items: []Inst,
+    landing_pads: []u32,
+    tables: []DecodedTable,
+    incoming: []u32,
+) void {
+    recomputeIncoming(items, landing_pads, tables, incoming);
     for (items, 0..) |*it, i| {
-        if (it.dead or it.pinned) continue;
+        if (it.dead or it.pinned or it.jt_idx != NONE) continue;
         const reg = matchMovZero(it) orelse continue;
         if (flagsDead(items, nextLive(items, i))) {
             writeXorZero32(it, reg);
+            continue;
         }
+        if (incoming[i] != 0) continue;
+        const prev_idx = prevLive(items, i) orelse continue;
+        const prev = &items[prev_idx];
+        if (prev.pinned or prev.kind != .normal or prev.ref_idx != NONE or prev.jt_idx != NONE) continue;
+        if (prev.cold != it.cold or prev.step.flags_in) continue;
+        if (prev.step.kind != .op and prev.step.kind != .load) continue;
+        if (prev.step.rd != NO or prev.step.rd2 != NO) continue;
+        if (!clobbersAllStatusFlags(prev) or readsGpr(prev, reg)) continue;
+        writeXorZero32(it, reg);
+        const saved_bytes = prev.bytes;
+        const saved_len = prev.len;
+        const saved_step = prev.step;
+        prev.bytes = it.bytes;
+        prev.len = it.len;
+        prev.step = it.step;
+        it.bytes = saved_bytes;
+        it.len = saved_len;
+        it.step = saved_step;
     }
 }
 
@@ -4159,7 +4186,7 @@ pub fn optimize(
     setccFlagReusePass(items, landing_pads, tables, incoming, patches.win);
     try redundantTestPass(scratch, items, landing_pads, tables, incoming);
     try redundantCmpPass(scratch, items, landing_pads, tables, incoming);
-    compactZeroMovPass(items);
+    compactZeroMovPass(items, landing_pads, tables, incoming);
     var outlined = reordered_code;
     var live = try outlineColdBlocks(scratch, items, landing_calls, landing_pads, tables, incoming, &outlined);
     // Run a final control-flow cleanup in case instruction deletion or outlining exposed a fallthrough jump.
@@ -6038,6 +6065,34 @@ test "x86 peephole compacts mov r32/r64, 0 to xor r32, r32 only when status flag
             .input = &.{ 0xb8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x39, 0xf7, 0x0f, 0x94, 0xc0, 0xc3 },
             .expected = &.{ 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x0f, 0x94, 0xc0, 0xc3 },
         },
+        // Hoist `mov reg, 0` ahead of non-reading `cmp rdi, rsi` as `xor reg32, reg32`.
+        .{
+            .input = &.{ 0x48, 0x39, 0xf7, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x94, 0xc0, 0xc3 },
+            .expected = &.{ 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x0f, 0x94, 0xc0, 0xc3 },
+        },
+        .{
+            .input = &.{ 0x48, 0x39, 0xf7, 0x41, 0xba, 0x00, 0x00, 0x00, 0x00, 0x49, 0x0f, 0x44, 0xc2, 0xc3 },
+            .expected = &.{ 0x45, 0x31, 0xd2, 0x48, 0x39, 0xf7, 0x49, 0x0f, 0x44, 0xc2, 0xc3 },
+        },
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0xb8, 0x00, 0x00, 0x00, 0x00,
+                0x74, 0x05, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3,
+            },
+            .expected = &.{
+                0x31, 0xc0, 0x48, 0x39, 0xf7, 0x74, 0x05, 0xb8,
+                0x01, 0x00, 0x00, 0x00, 0xc3,
+            },
+        },
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xb9,
+                0x00, 0x00, 0x00, 0x00, 0x48, 0x0f, 0x44, 0xc1, 0xc3,
+            },
+            .expected = &.{
+                0x31, 0xc0, 0x31, 0xc9, 0x48, 0x39, 0xf7, 0x48, 0x0f, 0x44, 0xc1, 0xc3,
+            },
+        },
     };
     for (compact_cases) |case| {
         var buf: ArrayListUnmanaged(u8) = .empty;
@@ -6047,32 +6102,14 @@ test "x86 peephole compacts mov r32/r64, 0 to xor r32, r32 only when status flag
         try testing.expectEqualSlices(u8, case.expected, buf.items);
     }
 
-    // 2. Negative guards: flags live for `sete`, `cmove`, `je`, paired `mov $0` before `cmove`, `int3`, and non-zero.
+    // 2. Negative guards: flags live and `prev` reads the zeroed reg, writes a GPR (`add`), is `int3`, or non-zero.
     const preserve = [_][]const u8{
-        // cmp rdi, rsi; mov eax, 0; sete al; ret
-        &.{ 0x48, 0x39, 0xf7, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x94, 0xc0, 0xc3 },
-        // cmp rdi, rsi; mov r10d, 0; cmove rax, r10; ret
-        &.{ 0x48, 0x39, 0xf7, 0x41, 0xba, 0x00, 0x00, 0x00, 0x00, 0x49, 0x0f, 0x44, 0xc2, 0xc3 },
-        // cmp rdi, rsi; mov eax, 0; je done; mov eax, 1; done: ret
-        &.{
-            0x48, 0x39, 0xf7,
-            0xb8, 0x00, 0x00,
-            0x00, 0x00, 0x74,
-            0x05, 0xb8, 0x01,
-            0x00, 0x00, 0x00,
-            0xc3,
-        },
-        // cmp rdi, rsi; mov eax, 0; mov ecx, 0; cmove rax, rcx; ret
-        &.{
-            0x48, 0x39, 0xf7,
-            0xb8, 0x00, 0x00,
-            0x00, 0x00, 0xb9,
-            0x00, 0x00, 0x00,
-            0x00, 0x48, 0x0f,
-            0x44, 0xc1, 0xc3,
-        },
-        // cmp rdi, rsi; mov eax, 0; int3; sete al; ret
-        &.{ 0x48, 0x39, 0xf7, 0xb8, 0x00, 0x00, 0x00, 0x00, 0xcc, 0x0f, 0x94, 0xc0, 0xc3 },
+        // cmp rdi, rsi; mov edi, 0; sete dil; ret (`cmp` reads `rdi` -> cannot hoist)
+        &.{ 0x48, 0x39, 0xf7, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x40, 0x0f, 0x94, 0xc7, 0xc3 },
+        // add rdi, rsi; mov eax, 0; sete al; ret (`add` writes `rdi` -> cannot hoist)
+        &.{ 0x48, 0x01, 0xf7, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x94, 0xc0, 0xc3 },
+        // int3; mov eax, 0; sete al; ret (`int3` blocks hoisting; flags live for `sete`)
+        &.{ 0xcc, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x94, 0xc0, 0xc3 },
         // Non-zero immediate `mov eax, 1; ret`.
         &.{ 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3 },
     };
@@ -6115,12 +6152,12 @@ test "x86 peephole compacts mov r32/r64, 0 to xor r32, r32 only when status flag
             try testing.expectEqual(@as(u64, 0), run_w64(1, 2, math.maxInt(u64)));
         }
         {
-            // cmp rdi, rsi; mov eax, 0 (preserved!); sete al; ret
+            // cmp rdi, rsi; mov eax, 0; sete al; ret -> xor eax, eax; cmp rdi, rsi; sete al; ret
             var code: ArrayListUnmanaged(u8) = .empty;
             defer code.deinit(a);
-            try code.appendSlice(a, preserve[0]);
+            try code.appendSlice(a, compact_cases[5].input);
             try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
-            try testing.expectEqualSlices(u8, preserve[0], code.items);
+            try testing.expectEqualSlices(u8, compact_cases[5].expected, code.items);
             var m = image.CompiledModule{};
             defer m.deinit(a);
             try m.bytes.appendSlice(a, code.items);
@@ -6467,7 +6504,7 @@ test "x86 peephole redundantCmpPass eliminates identical/swapped cmp and control
         try x86.enc.ret(&code, a);
         const before = code.items.len;
         try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
-        try testing.expectEqual(before - 3, code.items.len);
+        try testing.expectEqual(before - 6, code.items.len);
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var m = image.CompiledModule{};
             defer m.deinit(a);
@@ -7019,47 +7056,52 @@ test "x86 peephole setccFlagReusePass folds setcc+test+jcc/cmov and cascades wit
 
     // 5. Negative controls: unzeroed upper bits before `setcc`, legacy high-byte `setb ah`, non-e/ne consumer (`jbe`),
     //    and intervening flag op.
-    const preserve = [_][]const u8{
+    const preserve = [_]struct { input: []const u8, expected: []const u8 }{
         // Unzeroed `rax` before `setb al` -> upper 56 bits could be non-zero; MUST keep `test rax, rax`!
-        &.{ 0x48, 0x39, 0xf7, 0x0f, 0x92, 0xc0, 0x48, 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3 },
+        .{
+            .input = &.{ 0x48, 0x39, 0xf7, 0x0f, 0x92, 0xc0, 0x48, 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3 },
+            .expected = &.{ 0x48, 0x39, 0xf7, 0x0f, 0x92, 0xc0, 0x48, 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3 },
+        },
         // Legacy high-byte `setb ah` (`0f 92 c4`, no REX) MUST NOT match `setccFlagReusePass`!
-        &.{
-            0x48,
-            0x39,
-            0xf7,
-            0xb8,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x0f,
-            0x92,
-            0xc4,
-            0x48,
-            0x85,
-            0xc0,
-            0x75,
-            0x01,
-            0xc3,
-            0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x0f,
+                0x92, 0xc4, 0x48, 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3,
+            },
+            .expected = &.{
+                0x31, 0xc0, 0x48, 0x39, 0xf7, 0x0f, 0x92, 0xc4, 0x48,
+                0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3,
+            },
         },
         // Consumer `jbe` (0x76) is not `je`/`jne`; MUST keep `test r8, r8`!
-        &.{
-            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x92, 0xc0, 0x4d, 0x85, 0xc0, 0x76, 0x01,
-            0xc3, 0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41,
+                0x0f, 0x92, 0xc0, 0x4d, 0x85, 0xc0, 0x76, 0x01, 0xc3, 0xc3,
+            },
+            .expected = &.{
+                0x45, 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x41, 0x0f, 0x92,
+                0xc0, 0x4d, 0x85, 0xc0, 0x76, 0x01, 0xc3, 0xc3,
+            },
         },
         // Intervening `add rdx, 1` clobbers flags between `setb` and `test`; MUST keep `test`!
-        &.{
-            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x92, 0xc0, 0x48, 0x83, 0xc2, 0x01, 0x4d,
-            0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x92,
+                0xc0, 0x48, 0x83, 0xc2, 0x01, 0x4d, 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3,
+            },
+            .expected = &.{
+                0x45, 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x41, 0x0f, 0x92, 0xc0, 0x48,
+                0x83, 0xc2, 0x01, 0x4d, 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3,
+            },
         },
     };
-    for (preserve) |seq| {
+    for (preserve) |case| {
         var buf: ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(a);
-        try buf.appendSlice(a, seq);
+        try buf.appendSlice(a, case.input);
         try optimize(arena.allocator(), a, &buf, .{}, .strict, .{});
-        try testing.expectEqualSlices(u8, seq, buf.items);
+        try testing.expectEqualSlices(u8, case.expected, buf.items);
     }
 
     // 6. Negative liveness guards:
@@ -7340,39 +7382,69 @@ test "x86 peephole rewriteFlagConsumers crosses partial-flag ops and dead-flag j
 
     // 4. Negative controls: partial-flag ops (`shl r, cl`, `shl r, 32`, `imul`) followed by flag readers
     //    (`jb`, `je`, `adc`), and a join point that reads flags (`cmove`), MUST NOT fold.
-    const preserve = [_][]const u8{
+    const preserve = [_]struct { input: []const u8, expected: []const u8 }{
         // Variable shift `shl rdx, cl` preserves CF when cl == 0 -> `jb` reads old CF; MUST keep `test r8, r8`!
-        &.{
-            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
-            0x74, 0x06, 0x48, 0xd3, 0xe2, 0x72, 0x01, 0xc3, 0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x06, 0x48, 0xd3, 0xe2, 0x72, 0x01, 0xc3, 0xc3,
+            },
+            .expected = &.{
+                0x45, 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x06, 0x48, 0xd3, 0xe2, 0x72, 0x01, 0xc3, 0xc3,
+            },
         },
         // Immediate shift `shl rdx, 32` followed by `jb` -> `flagsDead` false; MUST keep `test r8, r8`!
-        &.{
-            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
-            0x74, 0x07, 0x48, 0xc1, 0xe2, 0x20, 0x72, 0x01, 0xc3, 0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x07, 0x48, 0xc1, 0xe2, 0x20, 0x72, 0x01, 0xc3, 0xc3,
+            },
+            .expected = &.{
+                0x45, 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x07, 0x48, 0xc1, 0xe2, 0x20, 0x72, 0x01, 0xc3, 0xc3,
+            },
         },
         // `imul rax, rdx` followed by `je` -> `flagsDead` false; MUST keep `test r8, r8`!
-        &.{
-            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
-            0x74, 0x07, 0x48, 0x0f, 0xaf, 0xc2, 0x74, 0x01, 0xc3, 0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x07, 0x48, 0x0f, 0xaf, 0xc2, 0x74, 0x01, 0xc3, 0xc3,
+            },
+            .expected = &.{
+                0x45, 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x07, 0x48, 0x0f, 0xaf, 0xc2, 0x74, 0x01, 0xc3, 0xc3,
+            },
         },
         // `shl rdx, 32` followed by `adc rax, rdx` -> `flagsDead` false; MUST keep `test r8, r8`!
-        &.{
-            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
-            0x74, 0x08, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x11, 0xd0, 0xc3, 0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x08, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x11, 0xd0, 0xc3, 0xc3,
+            },
+            .expected = &.{
+                0x45, 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x08, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x11, 0xd0, 0xc3, 0xc3,
+            },
         },
         // Join point reads flags (`cmove rax, rdx`) -> MUST NOT fold across join!
-        &.{
-            0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
-            0x74, 0x03, 0x48, 0x89, 0xf0, 0x48, 0x0f, 0x44, 0xc2, 0xc3,
+        .{
+            .input = &.{
+                0x48, 0x39, 0xf7, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x03, 0x48, 0x89, 0xf0, 0x48, 0x0f, 0x44, 0xc2, 0xc3,
+            },
+            .expected = &.{
+                0x45, 0x31, 0xc0, 0x48, 0x39, 0xf7, 0x41, 0x0f, 0x94, 0xc0, 0x4d, 0x85, 0xc0,
+                0x74, 0x03, 0x48, 0x89, 0xf0, 0x48, 0x0f, 0x44, 0xc2, 0xc3,
+            },
         },
     };
-    for (preserve) |seq| {
+    for (preserve) |case| {
         var buf: ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(a);
-        try buf.appendSlice(a, seq);
+        try buf.appendSlice(a, case.input);
         try optimize(arena.allocator(), a, &buf, .{}, .strict, .{});
-        try testing.expectEqualSlices(u8, seq, buf.items);
+        try testing.expectEqualSlices(u8, case.expected, buf.items);
     }
 }
 
@@ -8262,5 +8334,79 @@ test "x86 peephole folds dead-temp memory loads into cmp [mem], imm" {
 
         try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
         try testing.expect(mem.find(u8, code.items, "\x48\x8b\x4c\x24\x10") != null);
+    }
+}
+
+test "x86 peephole hoists mov zero ahead of non-reading cmp/test as xor zero" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: `cmp rdx, rsi; mov edi, 0; setbe dil` -> `xor edi, edi; cmp rdx, rsi; setbe dil`,
+    //    and two consecutive zero-moves (`mov r8d, 0; mov r9d, 0`) both hoist ahead of `test rcx, rcx`.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.cmpReg64(&code, a, .rdx, .rsi);
+        try x86.enc.movImm32(&code, a, .rdi, 0);
+        try x86.enc.setccReg(&code, a, .be, .rdi);
+        try x86.enc.testReg64(&code, a, .rcx, .rcx);
+        try x86.enc.movImm32(&code, a, .r8, 0);
+        try x86.enc.movImm32(&code, a, .r9, 0);
+        try x86.enc.setccReg(&code, a, .ne, .r8);
+        try x86.enc.cmovReg64(&code, a, .ne, .r9, .rsi);
+        try x86.enc.addReg64(&code, a, .r8, .r9);
+        try x86.enc.addReg64(&code, a, .r8, .rdi);
+        try x86.enc.movReg64(&code, a, .rax, .r8);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        // `xor edi, edi; cmp rdx, rsi` (`31 ff 48 39 f2`)
+        try testing.expect(mem.find(u8, code.items, "\x31\xff\x48\x39\xf2") != null);
+        // `xor r8d, r8d; xor r9d, r9d; test rcx, rcx` (`45 31 c0 45 31 c9 48 85 c9`)
+        try testing.expect(mem.find(u8, code.items, "\x45\x31\xc0\x45\x31\xc9\x48\x85\xc9") != null);
+        // Zero remaining 5-byte `mov imm32=0` encodings (`bf 00..`, `41 b8 00..`, `41 b9 00..`).
+        try testing.expect(mem.find(u8, code.items, "\xbf\x00\x00\x00\x00") == null);
+        try testing.expect(mem.find(u8, code.items, "\x41\xb8\x00\x00\x00\x00") == null);
+        try testing.expect(mem.find(u8, code.items, "\x41\xb9\x00\x00\x00\x00") == null);
+    }
+
+    // 2. Negative: `cmp` reading the zeroed register (`test rdi, rdi; mov edi, 0; sete dil`),
+    //    `mov` at a branch target (`incoming != 0`), or a register-writing producer (`add rdx, rsi`)
+    //    must NOT hoist `mov reg, 0`.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.testReg64(&code, a, .rdi, .rdi);
+        try x86.enc.movImm32(&code, a, .rdi, 0);
+        try x86.enc.setccReg(&code, a, .e, .rdi);
+        try x86.enc.addReg64(&code, a, .rdx, .rsi);
+        try x86.enc.movImm32(&code, a, .r8, 0);
+        try x86.enc.setccReg(&code, a, .e, .r8);
+        try x86.enc.addReg64(&code, a, .rdi, .r8);
+        try x86.enc.movReg64(&code, a, .rax, .rdi);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\xbf\x00\x00\x00\x00") != null);
+        try testing.expect(mem.find(u8, code.items, "\x41\xb8\x00\x00\x00\x00") != null);
+    }
+    {
+        // Branch jumping directly to `mov esi, 0` between `cmp` and `setcc` blocks hoisting.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.testReg64(&code, a, .rdi, .rdi);
+        const j1 = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        try x86.enc.cmpReg64(&code, a, .rdx, .rcx);
+        const mid = code.items.len;
+        mem.writeInt(i32, code.items[j1 + 2 ..][0..4], @intCast(mid - (j1 + 6)), .little);
+        try x86.enc.movImm32(&code, a, .rsi, 0);
+        try x86.enc.setccReg(&code, a, .e, .rsi);
+        try x86.enc.movReg64(&code, a, .rax, .rsi);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\xbe\x00\x00\x00\x00") != null);
     }
 }
