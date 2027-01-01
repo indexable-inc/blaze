@@ -41,6 +41,8 @@ pub const Shelf = struct {
     shared: Kept.Shared = .{},
     /// Per-`(path, key, limit)` shared library-prefix seed cache kept for the lifetime of this shelf.
     seed_states: ArrayList(SeedState) = .empty,
+    /// Read-only mappings retained for loaded shelf seeds until `deinit`.
+    mappings: ArrayList([]align(heap.page_size_min) const u8) = .empty,
     /// Borrowed database pointer captured on `open`, used when `finish` flushes deferred shared caches.
     db: ?*session.Database = null,
 
@@ -56,6 +58,8 @@ pub const Shelf = struct {
         known_units: ?usize = null,
         probed: bool = false,
         dirty: bool = false,
+        /// True when any target on this shelf omitted rebuilt library rows via `.scope` expecting `finish` to flush.
+        scope_thin: bool = false,
         /// `s.lanes.items.len` watermark at the last successful `saveShared` write for this seed.
         saved_lanes: usize = 0,
         /// `s.shared.donors.items.len` watermark at the last successful `saveShared` write for this seed.
@@ -305,9 +309,8 @@ pub const Shelf = struct {
         const state = try s.seedState(sh);
         if (!state.read_disk) {
             state.read_disk = true;
-            const shared_bytes: []align(16) const u8 =
-                try publication.read(s.io, Io.Dir.cwd(), sh.path, s.a, .@"16") orelse &.{};
-            if (shared_bytes.len != 0) {
+            if (try mapFile(s.io, sh.path)) |m| {
+                errdefer os_fast.releaseMapping(m);
                 if (try Kept.loadSeed(
                     s.a,
                     backing,
@@ -316,14 +319,17 @@ pub const Shelf = struct {
                     lookup,
                     sh.key,
                     sh.limit,
-                    shared_bytes,
+                    m,
                     team,
                     &s.lanes,
                 )) |loaded| {
+                    try s.mappings.append(s.a, m);
                     s.past.?.lanes = s.lanes.items;
                     state.loaded = loaded;
                     state.known_units = loaded.rows.count();
                     state.probed = true;
+                } else {
+                    os_fast.releaseMapping(m);
                 }
             }
         }
@@ -523,6 +529,7 @@ pub const Shelf = struct {
             0,
             0,
             true,
+            false,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -556,6 +563,8 @@ pub const Shelf = struct {
         for (s.seed_states.items) |*st| {
             if (!st.dirty) continue;
             st.dirty = false;
+            const force_refresh = st.scope_thin;
+            st.scope_thin = false;
             if (!st.probed) {
                 st.known_units = if (st.loaded) |l|
                     l.rows.count()
@@ -580,6 +589,7 @@ pub const Shelf = struct {
                 st.known_units,
                 st.saved_lanes,
                 st.saved_donors,
+                force_refresh,
                 team,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -616,6 +626,12 @@ pub const Shelf = struct {
         try s.flushShared(backing, team);
     }
 
+    /// Releases read-only seed mappings owned by this shelf. Must run before `s.a` is freed.
+    pub fn deinit(s: *Shelf) void {
+        for (s.mappings.items) |m| os_fast.releaseMapping(m);
+        s.mappings = .empty;
+    }
+
     /// After the program is linked, or was refused.
     pub fn close(p: Place, scratch: A, whole: bool) !void {
         const s = p.shelf;
@@ -628,13 +644,15 @@ pub const Shelf = struct {
             if (p.shared) |sh| {
                 const state = try s.seedState(sh);
                 state.dirty = true;
-                thin = if (p.kept.seed != null or p.kept.reuse.from_seed)
-                    .{ .seed = {} }
-                else
-                    .{ .scope = .{
+                if (state.scope_thin or try p.kept.wantsScopeThin(scratch, sh.limit)) {
+                    state.scope_thin = true;
+                    thin = .{ .scope = .{
                         .world_key = Kept.sharedWorldKey(p.kept.db, &p.kept.reuse.facts, sh.key, sh.limit),
                         .limit = sh.limit,
                     } };
+                } else {
+                    thin = .{ .seed = {} };
+                }
             }
         } else if (p.shared) |sh| {
             if (try s.saveSharedCache(p, scratch, sh)) |saved| {
@@ -810,6 +828,7 @@ test "project.instances shared library prefix reuses instances-1 across binaries
             }
 
             var shelf: Shelf = .{ .a = m, .io = io, .home = home, .own = &own, .share = false };
+            defer shelf.deinit();
             const root = plan.built[1].?;
             var product: mono.Product = .{
                 .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
@@ -1078,6 +1097,7 @@ test "project.instances multi-bin shelf shares donor graphs across targets and u
                 .own = &own,
                 .share = bins.len > 1,
             };
+            defer shelf.deinit();
             const out = try out_a.alloc(TargetStats, bins.len);
             for (bins, 0..) |_, idx| {
                 var target_arena = heap.ArenaAllocator.init(t.allocator);
@@ -1364,6 +1384,7 @@ test "project.instances isolated targets hit own instances-1 across --bin list c
                 .own = &own,
                 .share = bins.len > 1,
             };
+            defer shelf.deinit();
             const out = try out_a.alloc(TargetOut, bins.len);
             for (bins, 0..) |_, idx| {
                 var target_arena = heap.ArenaAllocator.init(t.allocator);
@@ -1590,6 +1611,7 @@ test "project.instances shared library prefix isolates target-defined symbol pro
             try t.expectEqual(0, report.status());
 
             var shelf: Shelf = .{ .a = m, .io = io, .home = home, .own = &own, .share = false };
+            defer shelf.deinit();
             const root = plan.built[1].?;
             var product: mono.Product = .{
                 .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
@@ -1787,6 +1809,7 @@ test "project.instances defers shared lib-* write to Shelf.finish and isolates d
                 .own = &own,
                 .share = bins.len > 1,
             };
+            defer shelf.deinit();
             var shared_path: []const u8 = "";
             var from_seed = false;
             var made_lib: usize = 0;
@@ -2036,6 +2059,7 @@ test "project.instances thin per-target overlays omit shared lib rows and fall b
                 .own = &own,
                 .share = bins.len > 1,
             };
+            defer shelf.deinit();
             const out = try out_a.alloc(Stat, bins.len);
             for (bins, 0..) |_, idx| {
                 var target_arena = heap.ArenaAllocator.init(t.allocator);
@@ -2224,6 +2248,7 @@ test "project.instances thin overlay proof preserves early skip and invalidates 
         shared_path: []const u8,
         open_proof: ?reuse.Key,
         saved_proof: ?reuse.Key,
+        open_own_rows: usize,
     };
     const Runner = struct {
         fn run(
@@ -2314,6 +2339,7 @@ test "project.instances thin overlay proof preserves early skip and invalidates 
                 .own = &own,
                 .share = bins.len > 1,
             };
+            defer shelf.deinit();
             const out = try out_a.alloc(ProofStat, bins.len);
             for (bins, 0..) |_, idx| {
                 var target_arena = heap.ArenaAllocator.init(t.allocator);
@@ -2336,6 +2362,7 @@ test "project.instances thin overlay proof preserves early skip and invalidates 
                 defer if (open_place) |p| p.kept.close();
                 const place = open_place.?;
                 const open_proof = place.kept.proof;
+                const open_own_rows = place.kept.rows.count();
                 product.kept = try place.kept.keeper();
                 try mono.fromDatabase(target_a, &db, root, pool, &product, null);
                 place.kept.watch(if (watch_owners) product.owners else &.{});
@@ -2353,6 +2380,7 @@ test "project.instances thin overlay proof preserves early skip and invalidates 
                     .shared_path = shared_path,
                     .open_proof = open_proof,
                     .saved_proof = kept_ptr.proof,
+                    .open_own_rows = open_own_rows,
                 };
             }
             try shelf.finish(t.allocator, .{ .pool = pool });
@@ -2445,4 +2473,29 @@ test "project.instances thin overlay proof preserves early skip and invalidates 
         error.EffectViolation,
         Runner.run(a, t.io, lease.pool, io_target_home, lib_io_edit, &.{"bin_a"}, true),
     );
+
+    // 7. After a library edit invalidating shared rows, a multi-target rebuild omits all rebuilt library rows from
+    //    every sibling thin overlay (instead of duplicating them into each target) and refreshes lib-* at finish.
+    var lib_edit_tmp = t.tmpDir(.{});
+    defer lib_edit_tmp.cleanup();
+    const lib_edit_home = try lib_edit_tmp.dir.realPathFileAlloc(t.io, ".", a);
+    _ = try Runner.run(a, t.io, lease.pool, lib_edit_home, lib_v1, &.{ "bin_a", "bin_io" }, true);
+    const after_edit = try Runner.run(a, t.io, lease.pool, lib_edit_home, lib_a_edit, &.{ "bin_a", "bin_io" }, true);
+    try t.expectEqual(@as(?reuse.Key, null), after_edit[0].open_proof);
+    try t.expectEqual(@as(?reuse.Key, null), after_edit[1].open_proof);
+    try t.expect(after_edit[0].saved_proof != null);
+    try t.expect(after_edit[1].saved_proof != null);
+    const after_edit_reload = try Runner.run(
+        a,
+        t.io,
+        lease.pool,
+        lib_edit_home,
+        lib_a_edit,
+        &.{ "bin_a", "bin_io" },
+        true,
+    );
+    try t.expectEqual(after_edit[0].saved_proof, after_edit_reload[0].open_proof);
+    try t.expectEqual(after_edit[1].saved_proof, after_edit_reload[1].open_proof);
+    try t.expectEqual(@as(usize, 1), after_edit_reload[0].open_own_rows);
+    try t.expectEqual(@as(usize, 1), after_edit_reload[1].open_own_rows);
 }
