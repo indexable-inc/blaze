@@ -24,6 +24,7 @@ fn read(_: A, _: S) !S {
 const Left = struct { checked: []align(16) const u8 = &.{}, instances: []align(16) const u8 = &.{} };
 const Built = struct {
     code: S,
+    globals: S,
     /// The functions of which an instance was made, each once and in the order of their text.
     made: S,
     taken: usize,
@@ -108,6 +109,7 @@ const Built = struct {
         if (try kept.save(mem)) |parts| left.instances = try aligned(a, parts);
         return .{
             .code = try a.dupe(u8, code),
+            .globals = try a.dupe(u8, product.module.globals.items),
             .made = try std.mem.join(a, " ", names.keys()),
             .taken = taken,
             .left = left,
@@ -230,7 +232,12 @@ test "rust.kept a program with the places of its calls is made again when a macr
         const other = try std.mem.concat(a, u8, &.{ head, case[1] });
         const first: Built = try .of(a, lease.pool, source, .{}, .asked);
         try t.expect((try Built.of(a, lease.pool, source, first.left, .asked)).held);
-        try t.expect(!(try Built.of(a, lease.pool, other, first.left, .asked)).held);
+        const fresh: Built = try .of(a, lease.pool, other, .{}, .asked);
+        const edited: Built = try .of(a, lease.pool, other, first.left, .asked);
+        try t.expect(!edited.held);
+        try t.expect(!std.mem.eql(u8, first.globals, fresh.globals));
+        try t.expectEqualSlices(u8, fresh.globals, edited.globals);
+        try t.expectEqualSlices(u8, fresh.code, edited.code);
     }
 }
 

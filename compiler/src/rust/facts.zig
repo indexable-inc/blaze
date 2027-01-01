@@ -696,13 +696,9 @@ fn Walk(comptime To: type) type {
                 w.out.word(marks.edition);
                 w.out.word(@backingInt(edition));
             }
-            w.stableMacroFacts(p.buffer, t);
-        }
-
-        // Inserting an earlier call can renumber the macro contexts without changing either fact.
-        fn stableMacroFacts(w: *Self, buffer: ids.Buffer, token_index: u32) void {
-            if (w.c.fromOutside(buffer, token_index)) w.out.word(marks.outside);
-            if (w.c.sources()[@backingInt(buffer)].tokens.bareAt(token_index)) w.out.word(marks.bare);
+            // Inserting an earlier call can renumber the macro contexts without changing either fact.
+            if (w.c.fromOutside(p.buffer, t)) w.out.word(marks.outside);
+            if (tokens.bareAt(t)) w.out.word(marks.bare);
         }
 
         fn place(w: *Self, p: Place) A.Error!void {
