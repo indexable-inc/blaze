@@ -433,6 +433,8 @@ pub const Draft = struct {
     ways: ArrayList(struct { from: u32, values: []const Id }) = .empty,
     /// Vectors that are the same in every group.
     still: AutoHashMapUnmanaged(struct { u64, u64 }, Id) = .empty,
+    /// Bitmask of indices in `form.accesses` whose reads were emitted by `Group.load`.
+    emitted_reads: u64 = 0,
 
     pub fn init(a: A, r: *Reader, form: *const Form) !*Draft {
         const d = try a.create(Draft);
@@ -450,12 +452,26 @@ pub const Draft = struct {
     fn write(a: A, r: *Reader, form: *const Form) Error!*Draft {
         if (form.refused != null or form.vectors or form.forks != 0 or form.steady != 0) return keep(.shape);
         if (form.exits.len == 0 or form.accesses.len == 0) return keep(.no_memory_or_exit);
+        return writeMode(a, r, form, true);
+    }
+
+    fn writeMode(a: A, r: *Reader, form: *const Form, allow_bottom: bool) Error!*Draft {
         const d = try init(a, r, form);
         try d.gather();
         const enter = d.block();
         d.now = enter;
         try d.begin();
         var turns = try d.limit();
+        const bottom = if (allow_bottom) d.bottomExit() else null;
+        if (bottom != null) {
+            // A single-exit bottom-tested loop always executes its body before testing the
+            // exit condition, so `stays` turns that stay guarantee at least `stays + 1` body turns.
+            const plus1 = try d.binary(.add, turns, try d.word(1));
+            turns = if (d.maxTurns(turns) < full)
+                plus1
+            else
+                try d.select(try d.binary(.cmp_ult, turns, try d.word(full)), plus1, turns);
+        }
         // A loop of a few turns has nothing to win.
         if (d.constant(turns)) |n| if (n < 2 * d.lanes()) return keep(.few_turns);
         d.ready = d.block();
@@ -470,7 +486,16 @@ pub const Draft = struct {
                 }
             }
         }
-        try d.groups(turns);
+        try d.groups(turns, bottom);
+        if (bottom != null) {
+            // Every read access in the original loop must have been lowered by `Group.load`;
+            // otherwise an algebraically canceled load (e.g. `x - x`) would skip all scalar turns.
+            var want_reads: u64 = 0;
+            for (form.accesses, 0..) |*x, i| {
+                if (!x.write) want_reads |= @as(u64, 1) << @intCast(i);
+            }
+            if ((d.emitted_reads & want_reads) != want_reads) return writeMode(a, r, form, false);
+        }
         return d;
     }
 
@@ -484,6 +509,17 @@ pub const Draft = struct {
         const form = d.form;
         const f = d.f;
         const inner = d.latch() orelse return keep(.shape);
+        // Trapping integer divisions are not lowered into lanes; refuse them even when unused so vector
+        // writes cannot run ahead of a division trap.
+        for (form.blocks) |b| {
+            const info = f.blocks.items[b];
+            for (info.inst_start + 1..info.inst_end - 1) |ii| {
+                switch (f.insts.items(.op)[ii]) {
+                    .udiv, .sdiv, .urem => return keep(.operation),
+                    else => {},
+                }
+            }
+        }
         var growths: ArrayList(Growth) = .empty;
         for (form.carried) |c| {
             if (c.running or c.sometimes or d.f.insts.items(.ty)[c.phi] != .u64) {
@@ -1165,7 +1201,78 @@ pub const Draft = struct {
         return .{ .turn = turn, .sums = sums };
     }
 
-    fn groups(d: *Draft, turns: Id) Error!void {
+    /// Single bottom-tested count exit that the vector epilogue can jump to directly
+    /// once the final executed vector turn satisfies the loop's exit condition.
+    const BottomExit = struct {
+        to: Block,
+        /// Comparison `lhs <op> rhs` that holds when the loop continues to the next turn.
+        op: ssa.Op,
+        lhs: Sum,
+        rhs: Sum,
+    };
+
+    fn sumAvailableOutside(d: *const Draft, s: Sum) bool {
+        for (s.list()) |p| {
+            const v = d.start(p.value);
+            if (v < d.base and d.form.has(d.r.store.home[v])) return false;
+        }
+        return true;
+    }
+
+    fn bottomExit(d: *const Draft) ?BottomExit {
+        if (d.form.exits.len != 1 or d.checked()) return null;
+        const inner = d.latch() orelse return null;
+        const e = d.form.exits[0];
+        if (e.from != inner or !e.asks.onlyCount() or !d.form.has(d.r.store.home[e.cond])) return null;
+        if (d.r.nodes[e.to].header) return null;
+        const exit_info = d.f.blocks.items[e.to];
+        if (d.f.insts.items(.op)[exit_info.inst_start + 1] == .phi) return null;
+        const x = d.f.insts.get(e.cond);
+        switch (x.op) {
+            .cmp_ult, .cmp_lt, .cmp_ule, .cmp_le, .cmp_ne, .cmp_eq => {},
+            else => return null,
+        }
+        const l_ty = d.f.insts.items(.ty)[x.lhs];
+        const r_ty = d.f.insts.items(.ty)[x.rhs];
+        if ((l_ty != .u64 and l_ty != .ptr) or (r_ty != .u64 and r_ty != .ptr)) return null;
+        var l = d.sumOf(x.lhs);
+        var r = d.sumOf(x.rhs);
+        if (!d.form.regular(d.r, l) or !d.form.regular(d.r, r)) return null;
+        if (l.turn.by != null or r.turn.by != null) return null;
+        if (l.len == 0 and r.turn.none() and r.len > 1 and !d.form.has(d.r.store.home[x.rhs])) r = .of(x.rhs);
+        if (r.len == 0 and l.turn.none() and l.len > 1 and !d.form.has(d.r.store.home[x.lhs])) l = .of(x.lhs);
+        if (!d.sumAvailableOutside(l) or !d.sumAvailableOutside(r)) return null;
+        // Jumping directly to `e.to` bypasses `d.form.head`, so no instruction outside the loop may use a loop def.
+        for (d.f.blocks.items, 0..) |blk, bi| {
+            if (d.form.has(@intCast(bi))) continue;
+            for (blk.inst_start + 1..blk.inst_end) |ii| {
+                var it = d.f.operands(ii);
+                while (it.next()) |use| {
+                    if (use.value < d.f.insts.len and d.form.has(d.r.store.home[use.value])) return null;
+                }
+            }
+        }
+        const stay_op: ssa.Op, const lhs, const rhs = if (e.stays)
+            .{ x.op, l, r }
+        else switch (x.op) {
+            .cmp_ult => .{ .cmp_ule, r, l },
+            .cmp_ule => .{ .cmp_ult, r, l },
+            .cmp_lt => .{ .cmp_le, r, l },
+            .cmp_le => .{ .cmp_lt, r, l },
+            .cmp_eq => .{ .cmp_ne, l, r },
+            .cmp_ne => .{ .cmp_eq, l, r },
+            else => unreachable,
+        };
+        return .{ .to = e.to, .op = stay_op, .lhs = lhs, .rhs = rhs };
+    }
+
+    fn evalAt(d: *Draft, s: Sum, turn: Id) Error!Id {
+        const base = try d.sumAt(s);
+        if (s.turn.none()) return base;
+        return d.binary(.add, base, try d.binary(.mul, turn, try d.word(s.turn.at)));
+    }
+
+    fn groups(d: *Draft, turns: Id, bottom: ?BottomExit) Error!void {
         const two = d.most != d.lanes();
         const checks = d.checked();
         // From where the old loop goes on, each with what it goes on from.
@@ -1330,7 +1437,18 @@ pub const Draft = struct {
         // Without a group it is entered from the first block.
         try d.enters(0, try d.before());
         try d.enters(back, values);
-        try d.jump(d.form.head);
+        if (bottom) |be| {
+            const ran_none = try d.binary(.cmp_eq, done.turn, try d.word(0));
+            const last_turn = try d.binary(.sub, done.turn, try d.word(1));
+            const stays_last = try d.binary(
+                be.op,
+                try d.evalAt(be.lhs, last_turn),
+                try d.evalAt(be.rhs, last_turn),
+            );
+            try d.branch(try d.binary(.bit_or, ran_none, stays_last), d.form.head, be.to);
+        } else {
+            try d.jump(d.form.head);
+        }
     }
 
     /// The old loop is entered from the new block `from`.
@@ -1893,9 +2011,10 @@ const Group = struct {
     fn load(g: *Group, v: Id, x: ssa.Inst, width: u32) Error![]const Id {
         const d = g.d;
         const own = 8 * @as(u32, x.op.accessWidth());
-        const access = for (d.form.accesses) |*a| {
-            if (a.inst == v) break a;
+        const acc_idx, const access = for (d.form.accesses, 0..) |*a, idx| {
+            if (a.inst == v) break .{ idx, a };
         } else unreachable;
+        d.emitted_reads |= @as(u64, 1) << @intCast(acc_idx);
         if (access.how == .fixed) {
             // It is there, as each turn of the group reads it.
             const is_float_lane = (x.ty == .f32 and width == 32) or (x.ty == .f64 and width == 64);
@@ -2262,5 +2381,289 @@ test "loop_lanes vectorizes counted byte loop after diamond if-conversion and se
             for (data[0..n], 0..) |bv, k| try vm_mod.store(mod_ptr, @intCast(k), 1, .{ .word = bv });
             try t.expectEqual(want, try (try vm_mod.call(mod_fn_id, &.{ mod_ptr, .{ .word = n } })).bits());
         }
+    }
+}
+
+test "loop_lanes eliminates scalar and narrow tails on exact-multiple bottom-tested loops" {
+    const t = testing;
+    const a = t.allocator;
+    // Constant exact multiple (`256` bytes = `64` u32s, `4` groups of `16`): both narrow and scalar tails fold away.
+    {
+        var b = try ssa.SsaBuilder.init(a, "bottom_exact_const", &.{.ptr}, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const dst = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, try b.constU64(4));
+        try b.store32(try b.add(dst, i), try b.constU64(0x11223344), 0);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(256)), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(null);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        const ops = f.insts.items(.op);
+        try t.expect(mem.countScalar(ssa.Op, ops, .store128) >= 4);
+        try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, ops, .store32));
+        var vm = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+        const slot_a: ssa.Interp.Value = .{ .slot = try vm.allocate(260, 16) };
+        const slot_b: ssa.Interp.Value = .{ .slot = try vm.allocate(260, 16) };
+        try vm.store(slot_a, 256, 4, .{ .word = 0xdeadbeef });
+        try vm.store(slot_b, 256, 4, .{ .word = 0xdeadbeef });
+        _ = try vm.call(orig_id, &.{slot_a});
+        _ = try vm.call(opt_id, &.{slot_b});
+        for (0..65) |w| {
+            const off: u32 = @intCast(w * 4);
+            try t.expectEqual(
+                try (try vm.load(slot_a, off, 4)).bits(),
+                try (try vm.load(slot_b, off, 4)).bits(),
+            );
+        }
+    }
+    // Non-divisible constant (`bytes = 257`, step `4` => `65` turns, `stays = 63`): turn `64` must still execute.
+    {
+        var b = try ssa.SsaBuilder.init(a, "bottom_nondiv_const", &.{.ptr}, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const dst = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, try b.constU64(4));
+        try b.store32(try b.add(dst, i), try b.constU64(0x55667788), 0);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(257)), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(null);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .store128) != null);
+        var vm = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+        const slot_a: ssa.Interp.Value = .{ .slot = try vm.allocate(264, 16) };
+        const slot_b: ssa.Interp.Value = .{ .slot = try vm.allocate(264, 16) };
+        try vm.store(slot_a, 260, 4, .{ .word = 0xcafebabe });
+        try vm.store(slot_b, 260, 4, .{ .word = 0xcafebabe });
+        _ = try vm.call(orig_id, &.{slot_a});
+        _ = try vm.call(opt_id, &.{slot_b});
+        for (0..66) |w| {
+            const off: u32 = @intCast(w * 4);
+            try t.expectEqual(
+                try (try vm.load(slot_a, off, 4)).bits(),
+                try (try vm.load(slot_b, off, 4)).bits(),
+            );
+        }
+    }
+    // Dynamic length with inverted exit (`!stays`), plus live-out value guard (keeps SSA dominance intact).
+    for ([_]bool{ false, true }) |live_out| {
+        var b = try ssa.SsaBuilder.init(a, "bottom_dyn_inv", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const dst = try b.param(0);
+        const bytes = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, try b.constU64(4));
+        try b.store32(try b.add(dst, i), try b.constU64(0x99aabbcc), 0);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ule, bytes, next), exit, head);
+        b.switchToBlock(exit);
+        try b.ret(if (live_out) next else try b.constU64(0));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .store128) != null);
+        for ([_]u64{ 1, 4, 16, 64, 256, 257, 260, 300 }) |n| {
+            var vm = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+            const slot_a: ssa.Interp.Value = .{ .slot = try vm.allocate(320, 16) };
+            const slot_b: ssa.Interp.Value = .{ .slot = try vm.allocate(320, 16) };
+            for (0..80) |w| {
+                const off: u32 = @intCast(w * 4);
+                try vm.store(slot_a, off, 4, .{ .word = 0xdead0000 + w });
+                try vm.store(slot_b, off, 4, .{ .word = 0xdead0000 + w });
+            }
+            const r_a = try (try vm.call(orig_id, &.{ slot_a, .{ .word = n } })).bits();
+            const r_b = try (try vm.call(opt_id, &.{ slot_b, .{ .word = n } })).bits();
+            try t.expectEqual(r_a, r_b);
+            for (0..80) |w| {
+                const off: u32 = @intCast(w * 4);
+                try t.expectEqual(
+                    try (try vm.load(slot_a, off, 4)).bits(),
+                    try (try vm.load(slot_b, off, 4)).bits(),
+                );
+            }
+        }
+    }
+    // Descending bottom-tested copy on an exact multiple (`256` bytes = `64` u32s): scalar tail folds away.
+    {
+        var b = try ssa.SsaBuilder.init(a, "bottom_down_copy", &.{ .ptr, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const dst = try b.param(0);
+        const src = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, try b.constU64(4));
+        const off_v = try b.sub(try b.constU64(256), next);
+        const val = try b.load32(try b.add(src, off_v), 0);
+        try b.store32(try b.add(dst, off_v), val, 0);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(256)), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(null);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .store128) != null);
+        // Verify bit-exact results for both disjoint and overlapping (`src < dst`) buffers.
+        for ([_]u32{ 0, 12, 260 }) |delta| {
+            var vm = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+            const buf_a: ssa.Interp.Value = .{ .slot = try vm.allocate(540, 16) };
+            const buf_b: ssa.Interp.Value = .{ .slot = try vm.allocate(540, 16) };
+            for (0..135) |w| {
+                const off: u32 = @intCast(w * 4);
+                try vm.store(buf_a, off, 4, .{ .word = 0x10000000 + w * 17 });
+                try vm.store(buf_b, off, 4, .{ .word = 0x10000000 + w * 17 });
+            }
+            var dst_a = buf_a;
+            dst_a.slot.off += delta;
+            var dst_b = buf_b;
+            dst_b.slot.off += delta;
+            _ = try vm.call(orig_id, &.{ dst_a, buf_a });
+            _ = try vm.call(opt_id, &.{ dst_b, buf_b });
+            for (0..135) |w| {
+                const off: u32 = @intCast(w * 4);
+                try t.expectEqual(
+                    try (try vm.load(buf_a, off, 4)).bits(),
+                    try (try vm.load(buf_b, off, 4)).bits(),
+                );
+            }
+        }
+    }
+    // Unused trapping `udiv` in a bottom-tested loop must refuse vectorization so writes cannot run before `denom == 0`.
+    {
+        var b = try ssa.SsaBuilder.init(a, "bottom_dead_udiv", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const dst = try b.param(0);
+        const denom = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, try b.constU64(4));
+        _ = try b.udiv(try b.constU64(1), denom);
+        try b.store32(try b.add(dst, i), try b.constU64(0x22334455), 0);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(256)), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(null);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .udiv) != null);
+        var vm_a = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+        var vm_b = ssa.Interp.init(a, &m, .{ .fuel = 100_000 });
+        const slot_a: ssa.Interp.Value = .{ .slot = try vm_a.allocate(256, 16) };
+        const slot_b: ssa.Interp.Value = .{ .slot = try vm_b.allocate(256, 16) };
+        for (0..64) |w| {
+            const off: u32 = @intCast(w * 4);
+            try vm_a.store(slot_a, off, 4, .{ .word = 0xfeed0000 + w });
+            try vm_b.store(slot_b, off, 4, .{ .word = 0xfeed0000 + w });
+        }
+        try t.expectError(error.Unknown, vm_a.call(orig_id, &.{ slot_a, .{ .word = 0 } }));
+        try t.expectError(error.Unknown, vm_b.call(opt_id, &.{ slot_b, .{ .word = 0 } }));
+        try t.expectEqual(ssa.Op.udiv, vm_a.stopped.?);
+        try t.expectEqual(ssa.Op.udiv, vm_b.stopped.?);
+        for (0..64) |w| {
+            const off: u32 = @intCast(w * 4);
+            try t.expectEqual(
+                try (try vm_a.load(slot_a, off, 4)).bits(),
+                try (try vm_b.load(slot_b, off, 4)).bits(),
+            );
+        }
+    }
+    // Algebraically canceled load (`x - x`) must fall back to non-direct exit so the scalar tail preserves the load.
+    {
+        var b = try ssa.SsaBuilder.init(a, "bottom_canceled_load", &.{ .ptr, .ptr }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const dst = try b.param(0);
+        const src = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, try b.constU64(4));
+        const val = try b.load32(try b.add(src, i), 0);
+        const zero_val = try b.sub(val, val);
+        try b.store32(try b.add(dst, i), zero_val, 0);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(256)), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(null);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        _ = try @import("pipeline.zig").optimizeFunc(a, f);
+        try ssa.validateFunc(a, f, null);
+        // The load must remain in the scalar tail (`load32` still present).
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .load32) != null);
     }
 }
