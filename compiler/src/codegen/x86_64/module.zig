@@ -2253,3 +2253,89 @@ test "x86 FunctionCode.Saved zero-copy decodeRow borrows code bytes and rejects 
     var bad_body: squeeze.Reader = .{ .by = {}, .bytes = w.bytes.items[0..8] };
     try t.expectError(error.OutOfStep, FunctionCode.Saved.decodeRow(&bad_body, a));
 }
+
+test "x86 build_local_opt promotes stack loop slots and rebinds shifted module refs across native-1 cache hits" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const Build = struct {
+        fn makeModule(alloc: Allocator, shift: bool) !ssa.Module {
+            var m: ssa.Module = .{};
+            try m.rodata.appendSlice(alloc, if (shift) "PADDING_OFFSET__hello" else "hello");
+            const str_off: u32 = if (shift) 16 else 0;
+            const glob_off: u32 = if (shift) 32 else 8;
+            if (shift) {
+                var dummy = try ssa.SsaBuilder.init(alloc, "dummy", &.{}, .u64);
+                defer dummy.deinit();
+                dummy.switchToBlock(try dummy.createBlock());
+                try dummy.ret(try dummy.constU64(99));
+                _ = try m.addFunction(alloc, try dummy.finish());
+            }
+            var callee = try ssa.SsaBuilder.init(alloc, "callee", &.{ .ptr, .ptr, .u64 }, .u64);
+            defer callee.deinit();
+            callee.switchToBlock(try callee.createBlock());
+            try callee.ret(try callee.param(2));
+            const callee_id = try m.addFunction(alloc, try callee.finish());
+
+            var b = try ssa.SsaBuilder.init(alloc, "caller", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const head = try b.createBlock();
+            const body = try b.createBlock();
+            const exit = try b.createBlock();
+
+            b.switchToBlock(entry);
+            const n = try b.param(0);
+            const i_slot = try b.stackAlloc(8, 8);
+            const acc_slot = try b.stackAlloc(8, 8);
+            try b.store64(i_slot, try b.constU64(0), 0);
+            try b.store64(acc_slot, try b.constU64(0), 0);
+            try b.jump(head);
+
+            b.switchToBlock(head);
+            const cur_i = try b.load64(i_slot, 0);
+            try b.branch(try b.cmp(.cmp_ult, cur_i, n), body, exit);
+
+            b.switchToBlock(body);
+            const s_ptr = try b.strPtr(str_off, 5);
+            const g_ptr = try b.globalAddr(glob_off);
+            const cur_acc = try b.load64(acc_slot, 0);
+            const v = try b.call(callee_id, .u64, &.{ s_ptr, g_ptr, cur_acc });
+            try b.store64(acc_slot, try b.add(v, cur_i), 0);
+            try b.store64(i_slot, try b.add(cur_i, try b.constU64(1)), 0);
+            try b.jump(head);
+
+            b.switchToBlock(exit);
+            try b.ret(try b.load64(acc_slot, 0));
+            _ = try m.addFunction(alloc, try b.finish());
+            return m;
+        }
+    };
+
+    var m0 = try Build.makeModule(a, false);
+    var unopt = try x86.compileStoredWithOptions(a, &m0, .native, .{}, null, .{ .build_local_opt = false });
+    defer unopt.deinit(a);
+    var cache0 = try saved.Store.open(a, t.io, root, .{ .name = "build-local-opt" }, .x86_64_linux, .{}, &m0);
+    var opt0 = try x86.compileStoredWithOptions(a, &m0, .native, .{}, &cache0, .{ .build_local_opt = true });
+    defer opt0.deinit(a);
+    // Promoting both stack_alloc loop variables shrinks the emitted caller code vs unoptimized lowering.
+    try t.expect(opt0.fn_byte_lens.items[1] < unopt.fn_byte_lens.items[1]);
+    try t.expectEqual(@as(usize, 0), cache0.pack.hits);
+
+    // Shift function IDs, rodata offset, and global offset: warm native-1 hit must rebind identically to a fresh build.
+    var m1 = try Build.makeModule(a, true);
+    var fresh1 = try x86.compileStoredWithOptions(a, &m1, .native, .{}, null, .{ .build_local_opt = true });
+    defer fresh1.deinit(a);
+    var cache1 = try saved.Store.open(a, t.io, root, .{ .name = "build-local-opt" }, .x86_64_linux, .{}, &m1);
+    var cached1 = try x86.compileStoredWithOptions(a, &m1, .native, .{}, &cache1, .{ .build_local_opt = true });
+    defer cached1.deinit(a);
+    // Both `callee` and `caller` hit native-1 despite shifted IDs/offsets (only `dummy` misses).
+    try t.expectEqual(@as(usize, 2), cache1.pack.hits);
+    try t.expectEqualSlices(u8, fresh1.bytes.items, cached1.bytes.items);
+    try t.expectEqualSlices(common.GlobalPatch, fresh1.global_patches.items, cached1.global_patches.items);
+}

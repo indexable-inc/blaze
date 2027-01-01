@@ -555,7 +555,9 @@ fn optimizeCached(
             try opt.mapModule(a, temp, &view, vectors);
             const lease = try ssa.jobs.lease(view.functions.items.len, 0);
             defer if (lease) |owned| owned.release();
-            _ = try opt.stackColoring(a, &view, &.{}, true, if (lease) |owned| owned.pool else null);
+            const team = if (lease) |owned| owned.pool else null;
+            try opt.optimizeBuildModule(a, &view, team);
+            _ = try opt.stackColoring(a, &view, &.{}, true, team);
         } else if (vectors) {
             try opt.mapModuleNonDeferrable(a, temp, &view);
         }
@@ -627,7 +629,7 @@ test "rust.mono optimization goals keep the stored program intact" {
             try t.expectEqual(42, funcs[1].constValueAt(ret));
         } else {
             try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
-            try t.expectEqual(goal == .size, funcs[0].insts.len < m.functions.items[0].insts.len);
+            try t.expect(funcs[0].insts.len < m.functions.items[0].insts.len);
         }
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
@@ -640,6 +642,68 @@ test "rust.mono optimization goals keep the stored program intact" {
     const result = folded.terminator(0).lhs;
     try t.expectEqual(ssa.Op.const_u64, folded.insts.items(.op)[result]);
     try t.expectEqual(42, folded.constValueAt(result));
+}
+
+test "rust.mono build local opt promotes loop stack slots, simplifies cfg, and matches unoptimized semantics" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Sum 0..n using stack_alloc counter and accumulator plus a forwarding jump block.
+    var b = try ssa.SsaBuilder.init(a, "sum_loop", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const bridge = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const i_slot = try b.stackAlloc(8, 8);
+    const acc_slot = try b.stackAlloc(8, 8);
+    try b.store64(i_slot, try b.constU64(0), 0);
+    try b.store64(acc_slot, try b.constU64(0), 0);
+    try b.jump(bridge);
+
+    b.switchToBlock(bridge);
+    try b.jump(head);
+
+    b.switchToBlock(head);
+    const cur_i = try b.load64(i_slot, 0);
+    try b.branch(try b.cmp(.cmp_ult, cur_i, n), body, exit);
+
+    b.switchToBlock(body);
+    const cur_acc = try b.load64(acc_slot, 0);
+    const next_acc = try b.add(cur_acc, cur_i);
+    const step = try b.add(try b.constU64(0), try b.constU64(1));
+    const next_i = try b.add(cur_i, step);
+    try b.store64(acc_slot, next_acc, 0);
+    try b.store64(i_slot, next_i, 0);
+    try b.jump(head);
+
+    b.switchToBlock(exit);
+    try b.ret(try b.load64(acc_slot, 0));
+
+    var m: ssa.Module = .{};
+    const orig_id = try m.addFunction(a, try b.finish());
+    var opted = try m.functions.items[orig_id].clone(a);
+    try opt.optimizeBuildFunc(a, &opted, t.allocator, null);
+    try ssa.validateFunc(a, &opted, null);
+
+    // Both non-escaping loop slots must be promoted to SSA PHIs and removed, and the empty bridge block collapsed.
+    try t.expectEqual(@as(?usize, null), mem.findScalar(ssa.Op, opted.insts.items(.op), .stack_alloc));
+    try t.expect(opted.blocks.items.len < m.functions.items[orig_id].blocks.items.len);
+
+    // Semantics match across multiple inputs.
+    for ([_]u64{ 0, 1, 5, 25 }) |input_n| {
+        var vm0 = ssa.Interp.init(a, &m, .{});
+        var vm1 = ssa.Interp.init(a, &m, .{});
+        const want = try (try vm0.run(&m.functions.items[orig_id], &.{.{ .word = input_n }})).bits();
+        const got = try (try vm1.run(&opted, &.{.{ .word = input_n }})).bits();
+        try t.expectEqual(want, got);
+    }
 }
 
 test "rust.mono speed runs the module pipeline on ordinary native functions" {

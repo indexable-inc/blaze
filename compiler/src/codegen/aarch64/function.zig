@@ -1134,15 +1134,29 @@ pub fn compileFunctionWithOpts(
         if (mapped) |*m_fn| if (trace) |t| try t.record(m_fn, "vector");
     }
     const f_mapped = if (mapped) |*m_fn| m_fn else source;
+    var build_opt: ?Function = null;
+    defer if (build_opt) |*o_fn| o_fn.deinit(scratch);
+    if (mode == .native and
+        build_opts.build_local_opt and
+        f_mapped.insts.len != 0 and
+        f_mapped.blocks.items.len != 0)
+    {
+        var copy = if (ref_sites.has_refs) try ref_sites.tag(scratch, f_mapped) else try f_mapped.clone(scratch);
+        errdefer copy.deinit(scratch);
+        try opt.optimizeBuildFunc(scratch, &copy, scratch, trace);
+        if (ref_sites.has_refs) try ref_sites.extract(scratch, &copy);
+        build_opt = copy;
+    }
+    const f_opt = if (build_opt) |*o_fn| o_fn else f_mapped;
     var colored: ?Function = null;
     defer if (colored) |*c_fn| c_fn.deinit(scratch);
     if (mode == .native and
         build_opts.build_local_opt and
         opt.passes.runs(.stack_coloring) and
-        opt.stackColoringHasCandidates(f_mapped))
+        opt.stackColoringHasCandidates(f_opt))
     {
-        const seq = try ref_sites.snapshot(scratch, f_mapped);
-        var copy = try f_mapped.clone(scratch);
+        const seq = try ref_sites.snapshot(scratch, f_opt);
+        var copy = try f_opt.clone(scratch);
         errdefer copy.deinit(scratch);
         if (try opt.stackColoringFunc(scratch, &copy, build_opts.module, &.{}, scratch)) {
             try ref_sites.restoreOrder(scratch, seq, &copy);
@@ -1152,7 +1166,7 @@ pub fn compileFunctionWithOpts(
             copy.deinit(scratch);
         }
     }
-    const f_ready = if (colored) |*c_fn| c_fn else f_mapped;
+    const f_ready = if (colored) |*c_fn| c_fn else f_opt;
     var loops = if (mode == .native) try opt.lowerLoops(scratch, f_ready) else null;
     defer if (loops) |*f| f.deinit(scratch);
     if (loops != null and ref_sites.has_refs) {
