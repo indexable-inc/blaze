@@ -180,6 +180,7 @@ pub const Recorder = struct {
     short_copies_witness: u32 = NONE,
     /// Snapshotted post-`reach_mid` bodies (before `tail_cycle` / `comparisons` / `internal_abi`).
     mid_bodies: []?[]const u8 = &.{},
+    mid_refs: [][]const RawRef = &.{},
     mid_rodata_overlaps: []u64 = &.{},
     mid_global_overlaps: []u64 = &.{},
     post_mid_effects: []ssa.Attributes = &.{},
@@ -213,6 +214,7 @@ pub const Recorder = struct {
         self.short_copies_masks_rel_off = NONE;
         self.short_copies_witness = NONE;
         self.mid_bodies = &.{};
+        self.mid_refs = &.{};
         self.mid_rodata_overlaps = &.{};
         self.mid_global_overlaps = &.{};
         self.post_mid_effects = &.{};
@@ -229,27 +231,66 @@ pub const Recorder = struct {
     }
 
     /// Captures surviving post-`reach_mid` bodies right before `tail_cycle` / `comparisons` / `internal_abi`.
-    pub fn captureMid(self: *Recorder, module: *const Module) !void {
+    pub fn captureMid(self: *Recorder, module: *const Module, team: ?*ssa.jobs.Team) !void {
         const a = self.arena.allocator();
         const n = module.functions.items.len;
         self.mid_bodies = try a.alloc(?[]const u8, n);
         @memset(self.mid_bodies, null);
+        self.mid_refs = try a.alloc([]const RawRef, n);
+        @memset(self.mid_refs, &.{});
         self.mid_rodata_overlaps = try a.alloc(u64, n);
         @memset(self.mid_rodata_overlaps, 0);
         self.mid_global_overlaps = try a.alloc(u64, n);
         @memset(self.mid_global_overlaps, 0);
         const pieces = try collectGlobalPieces(a, module);
-        var tmp = heap.ArenaAllocator.init(heap.smp_allocator);
-        defer tmp.deinit();
+        var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer scratch_arena.deinit();
+        const sa = scratch_arena.allocator();
+        var active: ArrayListUnmanaged(usize) = .empty;
         for (module.functions.items, 0..) |*f, i| {
             if (f.absent() or f.machine != null) continue;
-            _ = tmp.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-            var w: squeeze.Writer = .{ .by = {}, .a = tmp.allocator() };
-            try encodeFunctionRaw(&w, f);
-            self.mid_bodies[i] = try a.dupe(u8, w.bytes.items);
-            self.mid_rodata_overlaps[i] = try rodataOverlapHash(tmp.allocator(), f);
-            self.mid_global_overlaps[i] = try globalOverlapHash(tmp.allocator(), module, pieces, f);
+            try active.append(sa, i);
         }
+        if (active.items.len == 0) return;
+        const workers = if (active.items.len < ssa.jobs.team_min) null else team;
+        const Batch = struct {
+            module: *const Module,
+            pieces: []const GlobalPiece,
+            output: ssa.jobs.Output,
+            mid_bodies: []?[]const u8,
+            mid_refs: [][]const RawRef,
+            mid_rodata_overlaps: []u64,
+            mid_global_overlaps: []u64,
+            failed: ssa.jobs.First(anyerror),
+
+            fn run(b: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
+                if (b.failed.skips(id)) return;
+                b.one(id, lane, core.allocator()) catch |err| b.failed.put(lane, id, err);
+            }
+
+            fn one(b: *@This(), id: usize, lane: usize, tmp: Allocator) !void {
+                const f = &b.module.functions.items[id];
+                const out_a = b.output.lane(lane);
+                var w: squeeze.Writer = .{ .by = {}, .a = tmp };
+                try encodeFunctionRaw(&w, f);
+                b.mid_bodies[id] = try out_a.dupe(u8, w.bytes.items);
+                b.mid_refs[id] = try collectRawRefs(out_a, tmp, f);
+                b.mid_rodata_overlaps[id] = try rodataOverlapHash(tmp, f);
+                b.mid_global_overlaps[id] = try globalOverlapHash(tmp, b.module, b.pieces, f);
+            }
+        };
+        var batch: Batch = .{
+            .module = module,
+            .pieces = pieces,
+            .output = .{ .child = a },
+            .mid_bodies = self.mid_bodies,
+            .mid_refs = self.mid_refs,
+            .mid_rodata_overlaps = self.mid_rodata_overlaps,
+            .mid_global_overlaps = self.mid_global_overlaps,
+            .failed = try .init(sa, workers),
+        };
+        try ssa.jobs.each(workers, module, active.items, &batch, Batch.run);
+        try batch.failed.check();
     }
 
     /// Tracks whether any function's `effects` changed across `rounds 0..K`.
@@ -297,8 +338,59 @@ pub const Recorder = struct {
         var used_threads: AutoHashMapUnmanaged(u32, void) = .empty;
         var used_externs: AutoHashMapUnmanaged(u32, void) = .empty;
 
-        var tmp = heap.ArenaAllocator.init(heap.smp_allocator);
-        defer tmp.deinit();
+        var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer scratch_arena.deinit();
+        const sa = scratch_arena.allocator();
+
+        const final_bodies = try sa.alloc([]const u8, n_post);
+        @memset(final_bodies, "");
+        const final_ro_overlaps = try sa.alloc(u64, n_post);
+        @memset(final_ro_overlaps, 0);
+        const final_gl_overlaps = try sa.alloc(u64, n_post);
+        @memset(final_gl_overlaps, 0);
+        var active: ArrayListUnmanaged(usize) = .empty;
+        for (module.functions.items, 0..) |*f, i| {
+            if (f.absent() or f.machine != null) continue;
+            try active.append(sa, i);
+        }
+        if (active.items.len != 0) {
+            const workers = if (active.items.len < ssa.jobs.team_min) null else team;
+            const Batch = struct {
+                module: *const Module,
+                pieces: []const GlobalPiece,
+                output: ssa.jobs.Output,
+                final_bodies: [][]const u8,
+                final_ro_overlaps: []u64,
+                final_gl_overlaps: []u64,
+                failed: ssa.jobs.First(anyerror),
+
+                fn run(b: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
+                    if (b.failed.skips(id)) return;
+                    b.one(id, lane, core.allocator()) catch |err| b.failed.put(lane, id, err);
+                }
+
+                fn one(b: *@This(), id: usize, lane: usize, tmp_a: Allocator) !void {
+                    const f = &b.module.functions.items[id];
+                    const out_a = b.output.lane(lane);
+                    var w: squeeze.Writer = .{ .by = {}, .a = tmp_a };
+                    try encodeFunctionRaw(&w, f);
+                    b.final_bodies[id] = try out_a.dupe(u8, w.bytes.items);
+                    b.final_ro_overlaps[id] = try rodataOverlapHash(tmp_a, f);
+                    b.final_gl_overlaps[id] = try globalOverlapHash(tmp_a, b.module, b.pieces, f);
+                }
+            };
+            var batch: Batch = .{
+                .module = module,
+                .pieces = pieces,
+                .output = .{ .child = a },
+                .final_bodies = final_bodies,
+                .final_ro_overlaps = final_ro_overlaps,
+                .final_gl_overlaps = final_gl_overlaps,
+                .failed = try .init(sa, workers),
+            };
+            try ssa.jobs.each(workers, module, active.items, &batch, Batch.run);
+            try batch.failed.check();
+        }
 
         const peval_end: u32 = if (self.peval_hook.recorded.items.len != 0) blk: {
             const last = self.peval_hook.recorded.items[self.peval_hook.recorded.items.len - 1];
@@ -336,10 +428,7 @@ pub const Recorder = struct {
                 });
                 continue;
             }
-            _ = tmp.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-            var w: squeeze.Writer = .{ .by = {}, .a = tmp.allocator() };
-            try encodeFunctionRaw(&w, f);
-            const final_bytes = try a.dupe(u8, w.bytes.items);
+            const final_bytes = final_bodies[i];
             const mid_raw: []const u8 = if (i < self.mid_bodies.len) (self.mid_bodies[i] orelse "") else "";
             const mid_bytes: []const u8 = if (mid_raw.len != 0 and !mem.eql(u8, mid_raw, final_bytes))
                 mid_raw
@@ -357,13 +446,10 @@ pub const Recorder = struct {
                 &used_threads,
                 &used_externs,
             );
-            if (mid_bytes.len != 0) {
-                var mr: squeeze.Reader = .{ .by = {}, .bytes = mid_bytes };
-                var mf: Function = .{ .name = "" };
-                try decodeFunctionRaw(&mr, tmp.allocator(), &mf);
-                try collectSurvivingRefs(
+            if (mid_bytes.len != 0 and i < self.mid_refs.len) {
+                try mergeRawRefs(
                     a,
-                    &mf,
+                    self.mid_refs[i],
                     self.old_tables_start,
                     peval_end,
                     masks_off,
@@ -384,8 +470,8 @@ pub const Recorder = struct {
                 self.post_final_effects[i]
             else
                 eff_pre;
-            const final_ro_ov = try rodataOverlapHash(tmp.allocator(), f);
-            const final_gl_ov = try globalOverlapHash(tmp.allocator(), module, pieces, f);
+            const final_ro_ov = final_ro_overlaps[i];
+            const final_gl_ov = final_gl_overlaps[i];
             try surv.append(a, .{
                 .fn_id = @intCast(i),
                 .mid_bytes = mid_bytes,
@@ -519,6 +605,53 @@ pub const Recorder = struct {
         try store.calls.save(store.context, module, out.bytes.items, team);
     }
 };
+
+const RawRef = struct {
+    kind: enum(u8) { rodata, global, thread, extern_ },
+    lhs: u32,
+};
+
+fn collectRawRefs(out_a: Allocator, tmp_a: Allocator, f: *const Function) Allocator.Error![]const RawRef {
+    var refs: ArrayListUnmanaged(RawRef) = .empty;
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    for (ops, lhss) |op, lhs| {
+        const kind: @FieldType(RawRef, "kind") = switch (op) {
+            .str_ptr => .rodata,
+            .global_addr => .global,
+            .thread_addr => .thread,
+            .extern_addr => .extern_,
+            else => continue,
+        };
+        try refs.append(tmp_a, .{ .kind = kind, .lhs = lhs });
+    }
+    return if (refs.items.len == 0) &.{} else try out_a.dupe(RawRef, refs.items);
+}
+
+fn mergeRawRefs(
+    a: Allocator,
+    refs: []const RawRef,
+    tables_start: u32,
+    peval_end: u32,
+    masks_off: u32,
+    used_rodata: *AutoHashMapUnmanaged(u32, void),
+    used_globals: *AutoHashMapUnmanaged(u32, void),
+    used_threads: *AutoHashMapUnmanaged(u32, void),
+    used_externs: *AutoHashMapUnmanaged(u32, void),
+) !void {
+    for (refs) |r| {
+        switch (r.kind) {
+            .rodata => {
+                if (r.lhs >= tables_start and r.lhs < peval_end) continue;
+                if (masks_off != NONE and r.lhs == masks_off) continue;
+                try used_rodata.put(a, r.lhs, {});
+            },
+            .global => try used_globals.put(a, r.lhs, {}),
+            .thread => try used_threads.put(a, r.lhs, {}),
+            .extern_ => try used_externs.put(a, r.lhs, {}),
+        }
+    }
+}
 
 fn collectSurvivingRefs(
     a: Allocator,
@@ -5432,4 +5565,104 @@ test "cross_round matchAndClose respects forced_1 duplicates, self-loops, and mo
     try t.expectEqual(@as(u32, 1), matched_shift.match_2_to_1[2]);
     try t.expectEqual(@as(u32, 2), matched_shift.match_2_to_1[3]);
     try t.expectEqual(@as(u32, 3), matched_shift.match_2_to_1[4]);
+}
+
+test "cross_round parallel captureMid and publish match sequential bytes and preserve mid refs" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const makeMod = struct {
+        fn build(alloc: Allocator) !Module {
+            var m: Module = .{};
+            const ro_off = try m.addRodata(alloc, "mid_only_rodata!");
+            const gl_off = try m.addGlobal(alloc, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, 8);
+            m.threads = .{ .offsets = &.{0}, .shapes = &.{.{ .len = 8, .alignment = 8 }}, .size = 8, .alignment = 8 };
+            try m.extern_syms.append(alloc, try alloc.dupe(u8, "mid_only_ext"));
+            // Function 0 holds all 4 ref kinds in `mid` and drops them before `final`.
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "mid_refs", &.{}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const s = try b.load64(try b.strPtr(ro_off, 16), 0);
+                const g = try b.load64(try b.globalAddr(gl_off), 0);
+                const th = try b.load64(try b.threadAddr(0), 0);
+                const ex = try b.externAddr(0);
+                const sum = try b.add(try b.add(s, g), try b.add(th, ex));
+                try b.ret(sum);
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // Exceed `ssa.jobs.team_min` (16) so the parallel worker path runs.
+            for (1..24) |k| {
+                var b = try ssa.SsaBuilder.init(alloc, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                try b.ret(try b.add(try b.param(0), try b.constU64(k * 3 + 1)));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            var entries: [24]ssa.FnId = undefined;
+            for (&entries, 0..) |*e, i| e.* = @intCast(i);
+            m.entries = try alloc.dupe(ssa.FnId, &entries);
+            return m;
+        }
+    }.build;
+
+    const Capture = struct {
+        alloc: Allocator,
+        bytes: []const u8 = &.{},
+
+        fn load(_: *anyopaque, _: Allocator, _: *const Module, _: ?*ssa.jobs.Team) anyerror!?[]const u8 {
+            return null;
+        }
+
+        fn save(ctx: *anyopaque, _: *const Module, data: []const u8, _: ?*ssa.jobs.Team) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.bytes = try self.alloc.dupe(u8, data);
+        }
+
+        fn report(_: *anyopaque, _: usize, _: usize) void {}
+    };
+
+    const runOnce = struct {
+        fn run(alloc: Allocator, team: ?*ssa.jobs.Team) ![]const u8 {
+            var m = try makeMod(alloc);
+            var rec: Recorder = undefined;
+            try rec.initInPlace(&m, true, true, team);
+            defer rec.deinit();
+            try rec.captureMid(&m, team);
+            // Mutate function 0 after `captureMid` so `mid_bytes` differs from `final_bytes` and drops all 4 refs.
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "mid_refs", &.{}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                try b.ret(try b.constU64(42));
+                const next_fn = try b.finish();
+                m.functions.items[0] = next_fn;
+            }
+            var cap: Capture = .{ .alloc = alloc };
+            try rec.publish(
+                &m,
+                .{
+                    .context = &cap,
+                    .calls = &.{ .load = Capture.load, .save = Capture.save, .report = Capture.report },
+                },
+                team,
+            );
+            return cap.bytes;
+        }
+    }.run;
+
+    const seq_bytes = try runOnce(a, null);
+    const lease = try ssa.jobs.lease(24, 4);
+    defer if (lease) |owned| owned.release();
+    const par_bytes = try runOnce(a, if (lease) |owned| owned.pool else null);
+    try t.expectEqualSlices(u8, seq_bytes, par_bytes);
+
+    const snap = try decodeSnapshot(a, par_bytes);
+    try t.expectEqual(@as(usize, 1), snap.rodata_witnesses.len);
+    try t.expectEqual(@as(usize, 1), snap.global_witnesses.len);
+    try t.expectEqual(@as(usize, 1), snap.thread_witnesses.len);
+    try t.expectEqual(@as(usize, 1), snap.extern_entries.len);
+    try t.expect(snap.surviving[0].mid_bytes.len != 0);
 }
