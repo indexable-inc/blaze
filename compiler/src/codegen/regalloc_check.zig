@@ -3098,6 +3098,20 @@ pub fn For(comptime Isa: type) type {
                         try c.checkVecMemArith(s, acc_dep, old, bit, o);
                     } else {
                         try c.checkMemArith(s, old, old_temp_val, bit);
+                        if (k == 0 and c.block != NONE and c.inlineCall(c.first)) {
+                            if (c.vectorOp(c.first)) |vop| {
+                                if (vop == .vload128 or vop == .load or vop == .vstore128) {
+                                    const args = c.in.f.callArgsOf(c.first);
+                                    if (args.len == 2) {
+                                        if (c.expectedVecFrameOffset(args[0], 0)) |want_off| {
+                                            if (o != want_off) {
+                                                return c.fail(.wrong_value, @intCast(@max(o, 0)), c.first, .junk);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     try c.addressed(s, bit);
                     var cell = c.temp(bit | old | acc_dep, @intCast(k));
@@ -3272,13 +3286,36 @@ pub fn For(comptime Isa: type) type {
                     if (want_store_width > 16 and s.width != want_store_width) {
                         return c.fail(.wrong_value, r, c.first, if (r < 64) c.s.regs[r] else .junk);
                     }
+                    if (k == 0) {
+                        if (offset) |base| {
+                            if (c.vectorOp(c.first)) |vop| {
+                                if (vop == .vload128 or vop == .load or vop == .vstore128) {
+                                    const args = c.in.f.callArgsOf(c.first);
+                                    if (args.len == 2) {
+                                        if (c.expectedVecFrameOffset(args[1], 0)) |want_off| {
+                                            if (base != want_off) {
+                                                return c.fail(.wrong_value, @intCast(@max(base, 0)), c.first, .junk);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 all |= where | data;
                 if (c.words) |w| {
                     if (s.width == 8) {
-                        if (k != 0 or s.disp != 0 and s.disp != 8) return c.fail(.unsupported, r, NONE, .junk);
-                        try c.expect(s.base, id(w.to), .wrong_value);
-                        if (data != w.data[@intCast(@divExact(s.disp, 8))]) {
+                        if (k != 0) return c.fail(.unsupported, r, NONE, .junk);
+                        const word_off: i64 = if (offset) |base| blk: {
+                            const obj = c.addrOfValue(w.to) orelse return c.fail(.wrong_value, s.base, w.to, .junk);
+                            break :blk base - obj;
+                        } else blk: {
+                            try c.expect(s.base, id(w.to), .wrong_value);
+                            break :blk s.disp;
+                        };
+                        if (word_off != 0 and word_off != 8) return c.fail(.unsupported, r, NONE, .junk);
+                        if (data != w.data[@intCast(@divExact(word_off, 8))]) {
                             return c.fail(.operands_swapped, r, NONE, c.s.regs[r]);
                         }
                     }
