@@ -920,6 +920,28 @@ fn instruction(r: *Reader) ?Step {
             s.flags_out = true;
             return s;
         },
+        0x80 => if (rm == NO) {
+            if (prefix != .none or r.wide or m.reg != 7) return null;
+            const val: u64 = r.int(u8);
+            var s = m.load(NO, 1) orelse return null;
+            s.imm = val;
+            s.mem_arith = .cmp_mem_imm;
+            s.flags_out = true;
+            return s;
+        },
+        0x81, 0x83 => if (rm == NO) {
+            if (prefix != .none or m.reg != 7) return null;
+            const load_w: u8 = if (r.wide) 8 else 4;
+            const val: u64 = if (op == 0x83)
+                (if (r.wide) @bitCast(@as(i64, r.int(i8))) else @as(u32, @bitCast(@as(i32, r.int(i8)))))
+            else
+                (if (r.wide) @bitCast(@as(i64, r.int(i32))) else r.int(u32));
+            var s = m.load(NO, load_w) orelse return null;
+            s.imm = val;
+            s.mem_arith = .cmp_mem_imm;
+            s.flags_out = true;
+            return s;
+        },
         0xc6, 0xc7 => {
             if (rm != NO or m.reg != 0) return null;
             if (op == 0xc6 and (r.wide or prefix != .none)) return null;
@@ -2464,6 +2486,31 @@ test "x86_64 decoder handles test imm, direct bit counts, bswap, immediate store
         try t.expectEqual(@as(i64, 8), cmp_mr.disp);
         try t.expectEqual(.cmp_mem_reg, cmp_mr.mem_arith);
         try t.expect(cmp_mr.flags_out);
+
+        const cmp_m8 = (Decoder{ .code = "\x80\x7f\x04\xff" }).decode(0).?; // cmp byte ptr [rdi+4], 0xff
+        try t.expectEqual(.load, cmp_m8.kind);
+        try t.expectEqual(NO, cmp_m8.rd);
+        try t.expectEqual(NO, cmp_m8.c);
+        try t.expectEqual(@as(u8, 1), cmp_m8.width);
+        try t.expectEqual(@as(u64, 0xff), cmp_m8.imm);
+        try t.expectEqual(.cmp_mem_imm, cmp_m8.mem_arith);
+        try t.expect(cmp_m8.flags_out);
+
+        const cmp_m64_i8 = (Decoder{ .code = "\x48\x83\x7c\x24\x10\x00" }).decode(0).?; // cmp qword ptr [rsp+0x10], 0
+        try t.expectEqual(.load, cmp_m64_i8.kind);
+        try t.expectEqual(@as(u8, 8), cmp_m64_i8.width);
+        try t.expectEqual(@as(u64, 0), cmp_m64_i8.imm);
+        try t.expectEqual(SP, cmp_m64_i8.base);
+        try t.expectEqual(@as(i64, 0x10), cmp_m64_i8.disp);
+        try t.expectEqual(.cmp_mem_imm, cmp_m64_i8.mem_arith);
+
+        // cmp dword ptr [r8+8], 0x12345678
+        const cmp_m32_i32 = (Decoder{ .code = "\x41\x81\x78\x08\x78\x56\x34\x12" }).decode(0).?;
+        try t.expectEqual(.load, cmp_m32_i32.kind);
+        try t.expectEqual(@as(u8, 4), cmp_m32_i32.width);
+        try t.expectEqual(@as(u64, 0x12345678), cmp_m32_i32.imm);
+        try t.expectEqual(@as(u8, 8), cmp_m32_i32.base);
+        try t.expectEqual(.cmp_mem_imm, cmp_m32_i32.mem_arith);
     }
     // Rejections: malformed testImm, rsp targets on bit counts / bswap, invalid storeImm / mem cmp encodings.
     for ([_][]const u8{
@@ -2498,6 +2545,11 @@ test "x86_64 decoder handles test imm, direct bit counts, bswap, immediate store
         "\x39\x07", // 32-bit cmp [mem], reg (missing REX.W)
         "\x48\x3b\x05\x00\x00\x00\x00", // RIP-relative cmp reg, [mem]
         "\x48\x39\x05\x00\x00\x00\x00", // RIP-relative cmp [mem], reg
+        "\x48\x80\x3f\x01", // REX.W cmp byte [rdi], 1
+        "\x4c\x83\x3f\x00", // spurious REX.R on cmp [rdi], 0
+        "\x66\x83\x3f\x00", // 16-bit cmp [rdi], 0
+        "\x48\x83\x3d\x00\x00\x00\x00\x00", // RIP-relative cmp [rip], 0
+        "\x48\x81\x3f\x01\x00", // truncated cmp [rdi], imm32
         "\x66\xf3\x0f\xb8\xc1", // 16-bit popcnt ax, cx (conflicting 66 + F3)
         "\xf3\x66\x0f\xbc\xc1", // 16-bit tzcnt ax, cx (conflicting F3 + 66)
         "\x66\xf3\x0f\xbd\xc1", // 16-bit lzcnt ax, cx (conflicting 66 + F3)
