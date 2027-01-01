@@ -77,7 +77,8 @@ pub const Step = struct {
     /// `.ordered` additionally enforces `c` (LHS) before memory (RHS) for `sub`/`fsub`/`fdiv` and ordered 256-bit
     /// vector ops, `.fma3_f32`/`.fma3_f64` checks 256-bit FMA3 accumulator (`a == rd`), multiplicand (`c`), lane
     /// element width (W=0/W=1), and memory, `.cmp_reg_mem` enforces `.compare` with `c` (LHS) vs memory (RHS),
-    /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS), and `.cmp_mem_imm` memory (LHS) vs immediate `imm` (RHS).
+    /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS), `.cmp_mem_imm` memory (LHS) vs immediate `imm` (RHS),
+    /// and `.bmi_mem` a post-peephole memory-operand BMI1/BMI2 GPR operation.
     mem_arith: enum(u4) {
         none,
         any,
@@ -85,6 +86,7 @@ pub const Step = struct {
         cmp_reg_mem,
         cmp_mem_reg,
         cmp_mem_imm,
+        bmi_mem,
         fma3_f32,
         fma3_f64,
         widen_f32_f64,
@@ -2803,7 +2805,7 @@ pub fn For(comptime Isa: type) type {
             switch (s.mem_arith) {
                 .none, .any => {},
                 .ordered => try c.ordered(.arith, old, where, false),
-                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm => unreachable,
+                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm, .bmi_mem => unreachable,
                 .cmp_reg_mem, .cmp_mem_reg => {
                     switch (c.ops[user]) {
                         .cmp_eq, .cmp_ne => {},
@@ -2962,7 +2964,7 @@ pub fn For(comptime Isa: type) type {
         ) Error!void {
             switch (s.mem_arith) {
                 .none => unreachable,
-                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm => return c.fail(
+                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm, .bmi_mem => return c.fail(
                     .unsupported,
                     slot_loc,
                     NONE,
@@ -3006,7 +3008,9 @@ pub fn For(comptime Isa: type) type {
             else
                 false;
             if (s.signed and !jt_load and !c.signedLoadOk(s.width)) return c.fail(.unsupported, NONE, NONE, .junk);
-            if (s.mem_arith == .cmp_mem_imm) return c.fail(.unsupported, s.base, NONE, .junk);
+            if (s.mem_arith == .cmp_mem_imm or s.mem_arith == .bmi_mem) {
+                return c.fail(.unsupported, s.base, NONE, .junk);
+            }
             // Unclassified flag-setting compare-with-memory (`0x38` byte compare) belongs exclusively to `memchr`.
             if (s.rd == NO and s.flags_out and s.mem_arith == .none and c.ops[c.first] != .memchr) {
                 return c.fail(.unsupported, s.base, NONE, .junk);

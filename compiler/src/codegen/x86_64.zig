@@ -16492,7 +16492,7 @@ test "x86 direct spill-operand folding handles GP ALU, both CMP orders, scalar f
                             },
                             .cmp_reg_mem => cmp_rm += 1,
                             .cmp_mem_reg => cmp_mr += 1,
-                            .none, .cmp_mem_imm, .fma3_f32, .fma3_f64, .widen_f32_f64 => {},
+                            .none, .cmp_mem_imm, .bmi_mem, .fma3_f32, .fma3_f64, .widen_f32_f64 => {},
                         }
                     }
                     pos = s.next;
