@@ -50,10 +50,11 @@ pub const Written = struct { span: ids.Span, context: ids.Context };
 
 const Marks = struct {
     context: ids.Context,
-    crate_keyword: ids.Context,
+    /// Null for a plain `crate` that keeps its place in a local macro_rules template.
+    crate_keyword: ?ids.Context,
     dollar_crate: ids.Context,
     /// Where template tokens stand. Captures keep their input spans.
-    target: union(enum) { definition, transparent, buffer: ids.Buffer, call: ids.Span } = .definition,
+    target: union(enum) { definition, expansion: ids.Buffer, invocation: ids.Span } = .definition,
     /// Where a template with contexts of its own adds marks. Null: all its tokens get `context`.
     layers: ?struct {
         macro: ids.Def,
@@ -129,12 +130,17 @@ const State = struct {
     fn mark(s: *State, i: u32) Error!Tokens.Origin {
         var origin = s.template.origin(i);
         origin.context = try s.layer(origin.context);
-        origin.transparent_definition = s.marks.target == .transparent;
-        origin.span = switch (s.marks.target) {
-            .definition, .transparent => origin.span,
-            .buffer => |buffer| .{ .buffer = buffer, .token = @intCast(s.rows.len) },
-            .call => |call| call,
-        };
+        switch (s.marks.target) {
+            .definition => origin.provenance = .definition,
+            .expansion => |buffer| {
+                origin.provenance = .expansion;
+                origin.span = .{ .buffer = buffer, .token = @intCast(s.rows.len) };
+            },
+            .invocation => |call| {
+                origin.provenance = .invocation;
+                origin.span = call;
+            },
+        }
         return origin;
     }
 
@@ -166,8 +172,12 @@ const State = struct {
     fn literal(s: *State, i: u32) Error!void {
         var origin = try s.mark(i);
         if (s.template.tokens.tags[i] == .kw_crate) {
-            const written = s.template.origin(i).context;
-            origin.context = if (written == .root) s.marks.crate_keyword else try s.bound(written);
+            const written = s.template.origin(i);
+            if (written.context != .root) {
+                origin.context = try s.bound(written.context);
+            } else if (s.marks.crate_keyword) |context| {
+                origin.context = context;
+            } else origin = written;
         }
         switch (s.template.tokens.tags[i]) {
             .l_paren, .r_paren, .l_brace, .r_brace, .l_bracket => {},

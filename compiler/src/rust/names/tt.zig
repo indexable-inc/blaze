@@ -92,8 +92,17 @@ pub const View = struct {
         return spelling(self.tokens.tags[i]);
     }
 
+    /// The origin a token carries into the next expansion. For a local template, link to
+    /// this buffer before the token moves. It holds both the invocation and the definition.
     pub fn origin(self: View, i: u32) Tokens.Origin {
-        if (self.tokens.origin != .file) return self.tokens.origin.at(i);
+        if (self.tokens.origin != .file) {
+            var o = self.tokens.origin.at(i);
+            if (o.provenance == .definition) {
+                o.span = .{ .buffer = self.buffer, .token = i };
+                o.provenance = .expansion;
+            }
+            return o;
+        }
         return .{
             .context = .root,
             .span = .{ .buffer = self.buffer, .token = i },

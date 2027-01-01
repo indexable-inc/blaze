@@ -47,7 +47,7 @@ pub fn allOrigins(
         const context = try originFor(sent, d.context);
         o.* = .{
             .span = place.span,
-            .transparent_definition = place.transparent_definition,
+            .provenance = place.provenance,
             .context = context.context,
             .edition = context.edition,
             .blaze_file = context.blaze_file,
@@ -525,7 +525,7 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     var made = root;
     made.context = @fromBackingInt(7);
     made.blaze_file = true;
-    made.transparent_definition = true;
+    made.provenance = .definition;
     made.span.token = 1;
     const word = try symbols.intern("crate");
     const view = try tt.index(
@@ -573,9 +573,11 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     try t.expectEqual(made.context, both[2].context);
     try t.expect(both[2].blaze_file);
     try t.expectEqual(root.span, both[2].span);
-    try t.expect(!both[2].transparent_definition);
+    try t.expectEqual(.source, both[2].provenance);
+    try t.expect(both[2].followsSpan());
     try t.expectEqual(ids.Context.root, both[3].context);
     try t.expectEqual(made.span, both[3].span);
+    try t.expectEqual(.definition, both[3].provenance);
     try t.expect(!both[3].followsSpan());
 }
 

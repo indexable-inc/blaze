@@ -349,11 +349,13 @@ pub const Uses = struct {
         const c = u.o.c;
         var at: ids.Span = .{ .buffer = b, .token = token };
         while (!u.o.isSource(at.buffer)) {
-            const o = c.view(at.buffer).origin(at.token);
-            if (!macros and !o.followsSpan()) return null;
-            if (o.context != .root and !o.transparent_definition) {
-                const writer = c.contexts.items[@backingInt(o.context) - 1].macro;
-                if (writer.owner() != c.options.id) return null;
+            const origins = c.sources()[@backingInt(at.buffer)].tokens.origin;
+            if (origins == .file) return null;
+            const o = origins.at(at.token);
+            switch (o.provenance) {
+                .source => {},
+                .definition, .expansion => if (!macros) return null,
+                .invocation => return null,
             }
             if (!o.span.olderThan(at.buffer)) return null;
             at = o.span;
@@ -398,6 +400,7 @@ test "rust.world a word is in the body of the local macro that wrote it" {
     const both = "#[macro_export] macro_rules! make { () => { macro_rules! made { () => { struct S(Word); } } } }" ++
         "#[macro_export] macro_rules! plain { () => { struct S(crate::Word); } }" ++
         "#[macro_export] macro_rules! relay { () => { crate::clear!(); } }" ++
+        "#[macro_export] macro_rules! give { () => { crate::take!(Word); } }" ++
         "#[rustc_macro_transparency = \"transparent\"] pub macro take($x:ident) { struct S($x); }" ++
         "#[rustc_macro_transparency = \"transparent\"] pub macro clear() { struct S(Word); } struct Word;";
     const clear_word = mem.findLast(u8, both, "Word);").?;
@@ -405,6 +408,8 @@ test "rust.world a word is in the body of the local macro that wrote it" {
         .{ .call = "make!(); made!();", .written = mem.find(u8, both, "Word);").? },
         .{ .call = "clear!();", .written = clear_word },
         .{ .call = "provider::relay!();", .written = clear_word },
+        .{ .call = "give!();", .written = mem.find(u8, both, "take!(Word)").? + "take!(".len },
+        .{ .call = "provider::give!();" },
         .{ .call = "take!(Word);", .written = both.len + "take!(".len, .captured = true },
         .{ .call = "provider::make!(); made!();" },
         .{ .call = "provider::plain!();", .word = "crate" },

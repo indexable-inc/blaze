@@ -48,7 +48,7 @@ const Builder = struct {
         o.joint = false;
         // Nobody wrote it, so its place is the call and not the argument.
         o.span = span;
-        o.transparent_definition = false;
+        o.provenance = .expansion;
         try b.origins.append(b.c.work, o);
     }
 
@@ -331,21 +331,10 @@ pub fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
 
 /// The text that a builtin reads. `p` is the builtin's own call.
 pub fn message(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32) !Str {
-    return part(c, scope, p, v, start, end, .{}, false);
+    return part(c, scope, p, v, start, end, 0, false);
 }
 
-const Nesting = struct {
-    depth: usize = 0,
-    enclosing_call: ?ids.Span = null,
-
-    fn site(n: Nesting, c: *const Crate, v: tt.View, first: u32) !ids.Span {
-        const call = n.enclosing_call orelse return (try c.whence(v.buffer, first)).at;
-        const origin = v.origin(first);
-        return if (origin.followsSpan()) origin.span else call;
-    }
-};
-
-pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, nested: Nesting) anyerror!Str {
+pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, nested: usize) anyerror!Str {
     var out: ArrayList(u8) = .empty;
     var i = start;
     while (i < end) {
@@ -363,7 +352,7 @@ fn part(
     v: tt.View,
     start: u32,
     end: u32,
-    nested: Nesting,
+    nested: usize,
     scalar: bool,
 ) anyerror!Str {
     const tags = v.tokens.tags;
@@ -446,7 +435,7 @@ pub fn variable(
     v: tt.View,
     start: u32,
     end: u32,
-    nested: Nesting,
+    nested: usize,
     optional: bool,
 ) !Variable {
     const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
@@ -473,21 +462,21 @@ fn eager(
     first: u32,
     begin: u32,
     stop: u32,
-    nested: Nesting,
+    nested: usize,
     scalar: bool,
 ) anyerror!Str {
     // The last path segment precedes the bang and opening delimiter.
     if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
-    const depth = if (nested.depth == 0) 1 + @as(usize, (try c.enclosingFile(v.buffer)).depth) else nested.depth;
+    const depth = if (nested == 0) 1 + @as(usize, (try c.enclosingFile(v.buffer)).depth) else nested;
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
+    const next = depth + 1;
     const name = if (c.home(d).metadata.items[d.index].builtin) |key|
         c.text(if (key == .empty) c.column(d, .name) else key)
     else
         "";
     if (name.len == 0 or mem.eql(u8, name, "cfg_select") or (scalar and mem.eql(u8, name, "cfg"))) {
-        const call = try nested.site(c, v, first);
         var needs: @import("../cfg.zig").Needs = .{};
         const out = if (name.len != 0)
             try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.unkeyed.cfg, .needs = &needs })
@@ -503,7 +492,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .eager = call });
+            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .eager = v.origin(first).span });
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));
@@ -512,10 +501,8 @@ fn eager(
         // An expression takes one `;` after what a macro wrote.
         const end = out.tags.len - 1;
         const semi = end > 1 and out.tags[end - 1] == .semi;
-        const next: Nesting = .{ .depth = depth + 1, .enclosing_call = call };
         return part(c, scope, p, expanded, 0, @intCast(end - @intFromBool(semi)), next, scalar);
     }
-    const next: Nesting = .{ .depth = depth + 1, .enclosing_call = nested.enclosing_call };
     if (mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
     if (mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, next);
     if (mem.eql(u8, name, "env")) {

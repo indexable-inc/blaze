@@ -93,6 +93,29 @@ test "rust.names an eager foreign macro gives a procedural macro the call and ar
     , "provider::emit!");
 }
 
+test "rust.names an eager foreign macro keeps its writer through a captured forwarding name" {
+    try expectEagerLocations(
+        \\macro_rules! pass { ($($t:tt)*) => { $($t)* } }
+        \\macro_rules! wrap { ($p:ident, $x:ident) => { concat!($p!(provider::emit!($x))) } }
+        \\const S: &str = wrap!(pass, argument);
+    , "wrap!");
+    try expectEagerLocations(
+        \\macro_rules! pass { ($($t:tt)*) => { $($t)* } }
+        \\macro_rules! wrap { ($p:ident, $x:ident) => { $p!(provider::emit!($x)) } }
+        \\const S: &str = concat!(wrap!(pass, argument));
+    , "wrap!");
+    try expectEagerLocations(
+        \\macro_rules! pass { ($($t:tt)*) => { $($t)* } }
+        \\macro_rules! wrap { ($p:ident, $x:ident) => { $p!(concat!(provider::emit!($x))) } }
+        \\const S: &str = wrap!(pass, argument);
+    , "wrap!");
+    try expectEagerLocations(
+        \\macro_rules! pass { ($($t:tt)*) => { $($t)* } }
+        \\macro_rules! wrap { ($p:ident, $($t:tt)*) => { concat!($p!($($t)*)) } }
+        \\const S: &str = wrap!(pass, provider::emit!(argument));
+    , "provider::emit!");
+}
+
 test "rust.names an eager foreign macro in a transparent template stands at the template call" {
     try expectEagerLocations(
         \\#[rustc_macro_transparency = "transparent"]

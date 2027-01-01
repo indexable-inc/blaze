@@ -324,12 +324,16 @@ pub fn rules(
             const caller = source.tokens.context(raw_first -| 1);
             return @import("../transcribe.zig").marked(c.a, c.work, scratch, v, rhs + 1, v.mate(rhs), input, caps, .{
                 .context = if (mode == .transparent) caller else context,
-                .crate_keyword = if (mode == .@"opaque") context else .root,
+                .crate_keyword = switch (mode) {
+                    .@"opaque" => context,
+                    .semiopaque => if (h == c) null else .root,
+                    .transparent => .root,
+                },
                 .dollar_crate = context,
-                .target = if (h == c and mode != .transparent) .definition else switch (placement) {
-                    .next => if (h == c) .transparent else .{ .buffer = try c.nextBuffer() },
-                    .paste => |target| .{ .buffer = target },
-                    .eager => |call| .{ .call = call },
+                .target = switch (placement) {
+                    .next => if (h == c) .definition else .{ .expansion = try c.nextBuffer() },
+                    .paste => |target| if (h == c and mode != .transparent) .definition else .{ .expansion = target },
+                    .eager => |call| .{ .invocation = call },
                 },
                 .layers = .{
                     .macro = d,
