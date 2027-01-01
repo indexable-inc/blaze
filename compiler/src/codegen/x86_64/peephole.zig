@@ -1658,10 +1658,120 @@ fn writeFoldedMem(it: *Inst, pm: PlainMem, addr: AddrExpr, total_disp: i32) void
     writeEncodedInst(it, buf.items);
 }
 
+const PlainGprLoad = struct {
+    dst: u4,
+    wide: bool,
+    is_rsp: bool,
+};
+
+fn matchPlainGprLoad(it: *const Inst) ?PlainGprLoad {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2) return null;
+    const s = it.step;
+    if (s.kind != .load or s.signed or s.rd >= 16 or s.rd == 4 or s.rd2 != NO or s.c != NO) return null;
+    if (s.flags_out or s.flags_in or s.flags_clobber) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        at = 1;
+        if (at + 1 >= it.len) return null;
+    }
+    if (it.bytes[at] != 0x8b) return null;
+    const wide = (rex & 8) != 0;
+    if (wide != (s.width == 8) or (!wide and s.width != 4)) return null;
+    const modrm = it.bytes[at + 1];
+    const mod = modrm >> 6;
+    const rm = modrm & 7;
+    if (mod == 3 or (mod == 0 and rm == 5)) return null;
+    return .{
+        .dst = @intCast(s.rd),
+        .wide = wide,
+        .is_rsp = isPlainRspLoad64(it),
+    };
+}
+
+const RegRegAluCmp = struct {
+    wide: bool,
+    is_cmp: bool,
+    /// Opcode for `op r, r/m` (`0x03`, `0x0b`, `0x23`, `0x2b`, `0x33`, `0x3b`).
+    r_rm_op: u8,
+    /// For ALU: destination (`lhs = lhs OP rhs`). For CMP: left operand (`lhs - rhs`).
+    lhs: u4,
+    /// For ALU: source operand. For CMP: right operand (`lhs - rhs`).
+    rhs: u4,
+};
+
+fn matchRegRegAluOrCmp(it: *const Inst) ?RegRegAluCmp {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2 or it.len > 3) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        if ((rex & 2) != 0) return null;
+        at = 1;
+    }
+    if (at + 2 != it.len) return null;
+    const op = it.bytes[at];
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3) return null;
+    const reg_op: u4 = @intCast(((modrm >> 3) & 7) | ((rex >> 2 & 1) << 3));
+    const rm_op: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+    if (reg_op == 4 or rm_op == 4) return null;
+    const wide = (rex & 8) != 0;
+    return switch (op) {
+        0x01, 0x09, 0x21, 0x29, 0x31 => .{
+            .wide = wide,
+            .is_cmp = false,
+            .r_rm_op = op + 2,
+            .lhs = rm_op,
+            .rhs = reg_op,
+        },
+        // `regalloc_decode.zig` only decodes 64-bit (`REX.W`) memory `cmp` (`0x39`/`0x3b`).
+        0x39 => if (wide) .{
+            .wide = true,
+            .is_cmp = true,
+            .r_rm_op = 0x3b,
+            .lhs = rm_op,
+            .rhs = reg_op,
+        } else null,
+        else => null,
+    };
+}
+
+fn rewriteMemAluCmp(dst_it: *Inst, load_it: *const Inst, new_op: u8, reg_op: u4, wide: bool) bool {
+    const has_rex = (load_it.bytes[0] & 0xf0) == 0x40;
+    const op_at: usize = @intFromBool(has_rex);
+    const tail: usize = load_it.len - op_at;
+    assert(tail >= 2);
+    const old_rex: u8 = if (has_rex) load_it.bytes[0] else 0x40;
+    const new_rex: u8 = 0x40 |
+        (old_rex & 0x03) |
+        (if (wide) @as(u8, 0x08) else 0) |
+        (if (reg_op >= 8) @as(u8, 0x04) else 0);
+    var out: [15]u8 = undefined;
+    var out_len: usize = 0;
+    if (new_rex != 0x40) {
+        if (1 + tail > out.len) return false;
+        out[0] = new_rex;
+        @memcpy(out[1 .. 1 + tail], load_it.bytes[op_at..load_it.len]);
+        out[1] = new_op;
+        out[2] = (out[2] & 0xc7) | (@as(u8, reg_op & 7) << 3);
+        out_len = 1 + tail;
+    } else {
+        @memcpy(out[0..tail], load_it.bytes[op_at..load_it.len]);
+        out[0] = new_op;
+        out[1] = (out[1] & 0xc7) | (@as(u8, reg_op & 7) << 3);
+        out_len = tail;
+    }
+    writeEncodedInst(dst_it, out[0..out_len]);
+    return true;
+}
+
 /// Folds two-address `mov dst, src; add/sub dst, rhs/imm` into 3-operand `lea` whenever status flags
-/// are dead after `add`/`sub`, folds dead-temporary `[rsp+disp]` loads directly into adjacent
-/// 64-bit `add`/`or`/`and`/`sub`/`xor`/`cmp` instructions, and folds dead-address `add`/`sub`/`lea`
-/// producers into an adjacent plain base-displacement GPR load or store.
+/// are dead after `add`/`sub`, folds dead-temporary plain GPR memory loads directly into adjacent
+/// 32/64-bit `add`/`or`/`and`/`sub`/`xor`/`cmp` instructions (across CFG branches via `gprDeadCfg`),
+/// and folds dead-address `add`/`sub`/`lea` producers into an adjacent plain base-displacement GPR
+/// load or store.
 fn foldLeaAndSpillLoadPass(
     items: []Inst,
     landing_pads: []u32,
@@ -1677,34 +1787,22 @@ fn foldLeaAndSpillLoadPass(
         const n_it = &items[next];
         if (n_it.kind != .normal) continue;
 
-        // 1. Fold `mov tmp, [rsp+disp]; alu/cmp dst, tmp` into `alu/cmp dst, [rsp+disp]` when `tmp` dies.
-        if (isPlainRspLoad64(it) and n_it.len == 3) {
-            const tmp: u4 = @intCast(it.step.rd);
-            const rex = n_it.bytes[0];
-            if ((rex & 0xf8) == 0x48 and (rex & 2) == 0 and (n_it.bytes[2] >> 6) == 3) {
-                const op = n_it.bytes[1];
-                const reg_op: u4 = @intCast(((n_it.bytes[2] >> 3) & 7) | ((rex >> 2 & 1) << 3));
-                const rm_op: u4 = @intCast((n_it.bytes[2] & 7) | ((rex & 1) << 3));
-                if (reg_op != 4 and rm_op != 4 and
-                    gprDead(items, incoming, nextLive(items, next), tmp, win))
-                {
-                    if ((op == 0x01 or op == 0x09 or op == 0x21 or op == 0x29 or op == 0x31) and
-                        reg_op == tmp and rm_op != tmp)
-                    {
-                        n_it.bytes = it.bytes;
-                        n_it.len = it.len;
-                        rewriteRspMemOpReg(n_it, op + 2, rm_op);
-                        killAndRedirect(items, landing_pads, tables, incoming, i, next);
-                        continue;
-                    }
-                    if (op == 0x39 and ((reg_op == tmp and rm_op != tmp) or (rm_op == tmp and reg_op != tmp))) {
-                        const new_op: u8 = if (reg_op == tmp) 0x3b else 0x39;
-                        const other: u4 = if (reg_op == tmp) rm_op else reg_op;
-                        n_it.bytes = it.bytes;
-                        n_it.len = it.len;
-                        rewriteRspMemOpReg(n_it, new_op, other);
-                        killAndRedirect(items, landing_pads, tables, incoming, i, next);
-                        continue;
+        // 1. Fold `mov tmp, [mem]; alu/cmp dst, tmp` into `alu/cmp dst, [mem]` when `tmp` dies.
+        if (matchPlainGprLoad(it)) |ld| {
+            if (matchRegRegAluOrCmp(n_it)) |alu| {
+                const width_ok = ld.wide == alu.wide or (ld.wide and !alu.wide and ld.is_rsp);
+                const after = nextLive(items, next);
+                if (width_ok and after < items.len and gprDeadCfg(items, after, ld.dst, win)) {
+                    if (alu.rhs == ld.dst and alu.lhs != ld.dst) {
+                        if (rewriteMemAluCmp(n_it, it, alu.r_rm_op, alu.lhs, alu.wide)) {
+                            killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                            continue;
+                        }
+                    } else if (alu.is_cmp and alu.lhs == ld.dst and alu.rhs != ld.dst) {
+                        if (rewriteMemAluCmp(n_it, it, 0x39, alu.rhs, alu.wide)) {
+                            killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                            continue;
+                        }
                     }
                 }
             }
@@ -1718,7 +1816,7 @@ fn foldLeaAndSpillLoadPass(
                 const after = nextLive(items, next);
                 const flags_ok = !addr.needs_dead_flags or flagsDead(items, after);
                 const dst_dead = (!pm.is_store and pm.reg == addr.dst) or
-                    gprDead(items, incoming, after, addr.dst, win);
+                    (after < items.len and gprDeadCfg(items, after, addr.dst, win));
                 const store_val_ok = !pm.is_store or pm.reg != addr.dst;
                 if (flags_ok and dst_dead and store_val_ok) {
                     if (math.cast(i32, addr.disp + n_it.step.disp)) |total_disp| {
@@ -7778,5 +7876,164 @@ test "x86 peephole folds dead add/sub/lea address producers into indexed GPR loa
         try x86.enc.ret(&code, a);
         try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
         try testing.expect(mem.find(u8, code.items, "\x4c\x8d\x8f") != null);
+    }
+}
+
+test "x86 peephole folds general memory loads into alu/cmp across branches" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: `mov r9, [rdi+0x10]; cmp rsi, r9; jb .trap` folds into `cmp rsi, [rdi+0x10]; jb .trap`
+    //    because `gprDeadCfg` proves `r9` is dead on both arms (`ret` and `ud2`).
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase64(&code, a, .r9, .rdi, 0x10);
+        try x86.enc.cmpReg64(&code, a, .rsi, .r9);
+        const jcc_pos = code.items.len;
+        try x86.enc.jccRel32(&code, a, .b, 0);
+        try x86.enc.movReg64(&code, a, .rax, .rsi);
+        try x86.enc.ret(&code, a);
+        const trap_pos = code.items.len;
+        try code.appendSlice(a, "\x0f\x0b");
+        mem.writeInt(i32, code.items[jcc_pos + 2 ..][0..4], @intCast(trap_pos - (jcc_pos + 6)), .little);
+
+        const before_len = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(code.items.len < before_len);
+        // `mov r9, [rdi+0x10]` (`4c 8b 4f 10`) becomes `cmp rsi, [rdi+0x10]` (`48 3b 77 10`).
+        try testing.expect(mem.find(u8, code.items, "\x4c\x8b\x4f\x10") == null);
+        try testing.expect(mem.find(u8, code.items, "\x48\x3b\x77\x10") != null);
+    }
+
+    // 2. Positive: `mov r8, [rdi+rsi*4+8]; cmp r8, rdx; jae .ok` folds into `cmp [rdi+rsi*4+8], rdx` (`0x39`),
+    //    and 32-bit `mov eax, [rdi+4]; add r9d, eax` adds REX.R cleanly (`44 03 4f 04`),
+    //    and 64-bit `[rsp+0x10]` narrows to 32-bit `add r14d, dword ptr [rsp+0x10]` (`44 03 74 24 10`).
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadIndexed64(&code, a, .r8, .rdi, .rsi, .x4, 8);
+        try x86.enc.cmpReg64(&code, a, .r8, .rdx);
+        const jcc_pos = code.items.len;
+        try x86.enc.jccRel32(&code, a, .ae, 0);
+        try code.appendSlice(a, "\x0f\x0b");
+        const ok_pos = code.items.len;
+        mem.writeInt(i32, code.items[jcc_pos + 2 ..][0..4], @intCast(ok_pos - (jcc_pos + 6)), .little);
+        try x86.enc.loadBase32(&code, a, .rax, .rdi, 4);
+        try x86.enc.addReg32(&code, a, .r9, .rax);
+        try x86.enc.loadBase64(&code, a, .r8, .rsp, 0x10);
+        try x86.enc.addReg32(&code, a, .r9, .r8);
+        try x86.enc.movReg64(&code, a, .rax, .r9);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        // `cmp [rdi+rsi*4+8], rdx` (`48 39 54 b7 08`)
+        try testing.expect(mem.find(u8, code.items, "\x48\x39\x54\xb7\x08") != null);
+        // `add r9d, dword ptr [rdi+4]` (`44 03 4f 04`)
+        try testing.expect(mem.find(u8, code.items, "\x44\x03\x4f\x04") != null);
+        // `add r9d, dword ptr [rsp+0x10]` (`44 03 4c 24 10`)
+        try testing.expect(mem.find(u8, code.items, "\x44\x03\x4c\x24\x10") != null);
+    }
+
+    // 2b. Positive: redundant REX stripping (`4c 8b 44 24 10; 44 01 c0` -> `03 44 24 10`),
+    //     address-register aliases (`mov r8, [r8+0x10]; add rax, r8` and `mov r9, [rax+0x10]; add rax, r9`),
+    //     and step 2 dead-address fold across a conditional branch.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase64(&code, a, .r8, .r8, 0x10);
+        try x86.enc.addReg64(&code, a, .rax, .r8);
+        try x86.enc.loadBase64(&code, a, .r8, .rsp, 0x10);
+        try x86.enc.addReg32(&code, a, .rax, .r8);
+        try x86.enc.loadBase64(&code, a, .r9, .rax, 0x10);
+        try x86.enc.addReg64(&code, a, .rax, .r9);
+        try x86.enc.addReg64(&code, a, .rsi, .rdi);
+        try x86.enc.loadBase32(&code, a, .rdx, .rsi, 0);
+        try x86.enc.cmpReg64(&code, a, .rdx, .rax);
+        const jcc_pos = code.items.len;
+        try x86.enc.jccRel32(&code, a, .e, 0);
+        try x86.enc.ret(&code, a);
+        const eq_pos = code.items.len;
+        mem.writeInt(i32, code.items[jcc_pos + 2 ..][0..4], @intCast(eq_pos - (jcc_pos + 6)), .little);
+        try x86.enc.movReg64(&code, a, .rax, .rdx);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        // Redundant REX stripped: `add eax, dword ptr [rsp+0x10]` (`03 44 24 10`).
+        try testing.expect(mem.find(u8, code.items, "\x03\x44\x24\x10") != null);
+        // `add rax, [r8+0x10]` (`49 03 40 10`) and `add rax, [rax+0x10]` (`48 03 40 10`).
+        try testing.expect(mem.find(u8, code.items, "\x49\x03\x40\x10") != null);
+        try testing.expect(mem.find(u8, code.items, "\x48\x03\x40\x10") != null);
+        // Step 2 folded `add rsi, rdi; mov edx, [rsi]` across `jcc` (`48 01 fe` gone).
+        try testing.expect(mem.find(u8, code.items, "\x48\x01\xfe") == null);
+    }
+
+    // 3. Negative: `tmp` live on the taken branch arm, 32-bit memory `cmp` (not decoded by `regalloc_decode`),
+    //    64->32 narrowing on non-RSP base, 32->64 widening, or Win64 callee-saved `rsi` must NOT fold.
+    {
+        // 32-bit `cmp` from both plain 32-bit load and narrowed 64-bit `[rsp+0x10]` must stay unfolded.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase32(&code, a, .r9, .rdi, 0);
+        try x86.enc.cmpReg32(&code, a, .rax, .r9);
+        try x86.enc.loadBase64(&code, a, .r8, .rsp, 0x10);
+        try x86.enc.cmpReg32(&code, a, .rax, .r8);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x44\x8b\x0f") != null);
+        try testing.expect(mem.find(u8, code.items, "\x4c\x8b\x44\x24\x10") != null);
+    }
+    {
+        // On Win64 (`win = true`), `rsi` is callee-saved so `mov rsi, [rdi+0x10]; add rax, rsi; ret` must NOT fold.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase64(&code, a, .rsi, .rdi, 0x10);
+        try x86.enc.addReg64(&code, a, .rax, .rsi);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = true });
+        try testing.expect(mem.find(u8, code.items, "\x48\x8b\x77\x10") != null);
+    }
+    {
+        // `r9` is read on the taken branch (`mov rax, r9; ret`).
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase64(&code, a, .r9, .rdi, 0x10);
+        try x86.enc.cmpReg64(&code, a, .rsi, .r9);
+        const jcc_pos = code.items.len;
+        try x86.enc.jccRel32(&code, a, .b, 0);
+        try x86.enc.movReg64(&code, a, .rax, .rsi);
+        try x86.enc.ret(&code, a);
+        const taken_pos = code.items.len;
+        mem.writeInt(i32, code.items[jcc_pos + 2 ..][0..4], @intCast(taken_pos - (jcc_pos + 6)), .little);
+        try x86.enc.movReg64(&code, a, .rax, .r9);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x4c\x8b\x4f\x10") != null);
+    }
+    {
+        // 64-bit load from arbitrary heap pointer `[rdi+0x10]` must NOT narrow to 32-bit `add eax, [rdi+0x10]`.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase64(&code, a, .r9, .rdi, 0x10);
+        try x86.enc.addReg32(&code, a, .rax, .r9);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x4c\x8b\x4f\x10") != null);
+    }
+    {
+        // 32-bit zero-extending load `mov r9d, [rdi+0x10]` must NOT widen into 64-bit `add rax, [rdi+0x10]`.
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadBase32(&code, a, .r9, .rdi, 0x10);
+        try x86.enc.addReg64(&code, a, .rax, .r9);
+        try x86.enc.ret(&code, a);
+
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.find(u8, code.items, "\x44\x8b\x4f\x10") != null);
     }
 }
