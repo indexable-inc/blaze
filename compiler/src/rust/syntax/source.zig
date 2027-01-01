@@ -201,7 +201,7 @@ fn lexBuffer(
     }
     const near = try keep.create(@import("../../store/near.zig").Near);
     near.* = try .of(keep, c.starts[0..c.n]);
-    const out: tokens.Tokens = .{
+    return .{
         .symbols = syms,
         .tags = c.tags[0..c.n],
         .text = .{ .all = c.text[0..c.n] },
@@ -209,7 +209,6 @@ fn lexBuffer(
         .edition = edition,
         .origin = .{ .file = .{ .blaze_file = blaze_file } },
     };
-    return out;
 }
 
 /// Two files with one digest give the same tokens, which touch each other in the same places. Only where the tokens

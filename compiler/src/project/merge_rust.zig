@@ -15,7 +15,7 @@ pub fn read(a: A, path: S, text: S) !?Piece {
     try symbols.init(a);
     defer symbols.deinit();
     const edition: @import("../rust/edition.zig").Edition = if (paths.isBlazeFile(path)) .blaze2027 else .rust2024;
-    var tokens = @import("../rust/syntax/source.zig").lexInto(a, a, symbols, .{
+    const tokens = @import("../rust/syntax/source.zig").lexInto(a, a, symbols, .{
         .path = path,
         .bytes = text,
         .edition = edition,

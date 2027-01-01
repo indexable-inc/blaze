@@ -14,7 +14,6 @@ const Record = @import("index.zig").Record;
 const A = std.mem.Allocator;
 const S = m.S;
 const path = std.fs.path;
-const paths = @import("../paths.zig");
 const cwd = std.Io.Dir.cwd;
 const ArrayList = std.ArrayList;
 const Io = std.Io;
@@ -99,8 +98,8 @@ fn locateBelow(a: A, c: *graph.Cache, dir: S, limit: ?S) !?Location {
 }
 
 /// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
-fn editionOf(older: ?m.Edition, source: S) m.Edition {
-    return older orelse if (paths.isBlazeFile(source)) .blaze2027 else .rust2024;
+pub fn editionOf(older: ?m.Edition, source: S) m.Edition {
+    return older orelse if (mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
 }
 
 pub const Written = struct {
@@ -111,6 +110,13 @@ pub const Written = struct {
         return editionOf(w.older, source);
     }
 };
+
+test "rust.package only a Rust source suffix defaults to the Rust edition" {
+    const member: Written = .{ .dir = "sample" };
+    try std.testing.expectEqual(.rust2024, member.edition("lib.rs"));
+    try std.testing.expectEqual(.blaze2027, member.edition("lib.bl"));
+    try std.testing.expectEqual(.blaze2027, member.edition("src/generated"));
+}
 
 /// The packages that lie in `dir` or below it, for a tool that reads their files. Null when `dir` is of no project.
 pub fn packagesIn(a: A, c: *graph.Cache, dir: S) !?[]const Written {

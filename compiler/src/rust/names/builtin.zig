@@ -495,9 +495,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
 
 fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
-    var at = p;
-    while (!c.texts.contains(at.buffer)) at = c.sources()[@backingInt(at.buffer)].from.call;
-    const loc = c.texts.getPtr(at.buffer).?;
+    const loc = try c.enclosingFile(p.buffer);
     const key = if (mem.eql(u8, name, "unreachable"))
         Key.unreachable_
     else

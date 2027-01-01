@@ -12,10 +12,13 @@ pub fn read(_: A, _: Str) !Str {
 
 /// The crate `caller`, which has the crate `provider` under that name.
 pub fn client(a: A, provider: Str, caller: Str) !*names.Crate {
-    return clientOf(a, provider, caller, .rust2021);
+    return clientOf(a, provider, caller, .{});
 }
 
-pub fn clientOf(a: A, provider: Str, caller: Str, edition: ids.Edition) !*names.Crate {
+pub fn clientOf(a: A, provider: Str, caller: Str, options: struct {
+    edition: ids.Edition = .rust2021,
+    expander: ?@import("proc.zig").Expander = null,
+}) !*names.Crate {
     const symbols = try a.create(names.Symbols);
     try symbols.init(a);
     const lib = try a.create(names.Crate);
@@ -37,8 +40,9 @@ pub fn clientOf(a: A, provider: Str, caller: Str, edition: ids.Edition) !*names.
         .file = "main.rs",
         .source = caller,
         .read = read,
-        .edition = edition,
-        .deps = &.{.{ .name = "provider", .crate = lib }},
+        .edition = options.edition,
+        .expander = options.expander,
+        .deps = try a.dupe(names.Dependency, &.{.{ .name = "provider", .crate = lib }}),
     });
     return c;
 }

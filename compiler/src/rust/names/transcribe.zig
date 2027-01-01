@@ -63,8 +63,8 @@ const Marks = struct {
         /// When the template is another crate's. Contexts and buffers are numbered per crate.
         foreign: ?struct {
             marks: []const ids.Mark,
-            /// The buffer that the answer becomes, including one that a builtin pastes into its own answer.
-            target: ids.Buffer,
+            /// The buffer that will hold the answer, or the call itself for a temporary eager expansion.
+            target: union(enum) { buffer: ids.Buffer, call: ids.Span },
         },
     } = null,
 };
@@ -131,10 +131,11 @@ const State = struct {
     fn mark(s: *State, i: u32) Error!Tokens.Origin {
         var origin = s.template.origin(i);
         origin.context = try s.layer(origin.context);
-        // The span of another crate says nothing here. The token stands where it is added, as one of a builtin does:
-        // whoever asks for its place gets the call.
         const foreign = if (s.marks.layers) |l| l.foreign else null;
-        if (foreign) |f| origin.span = .{ .buffer = f.target, .token = @intCast(s.rows.len) };
+        if (foreign) |f| origin.span = switch (f.target) {
+            .buffer => |buffer| .{ .buffer = buffer, .token = @intCast(s.rows.len) },
+            .call => |call| call,
+        };
         return origin;
     }
 

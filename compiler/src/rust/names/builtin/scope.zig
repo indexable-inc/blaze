@@ -244,7 +244,7 @@ pub fn rules(
     raw_first: u32,
     raw_last: u32,
     attribute: ?Place,
-    placement: union(enum) { next, paste: ids.Buffer },
+    placement: union(enum) { next, paste: ids.Buffer, eager: ids.Span },
 ) !tokens.Tokens {
     const h = c.home(d);
     const r = c.row(d);
@@ -334,8 +334,9 @@ pub fn rules(
                     .foreign = if (h == c) null else .{
                         .marks = h.contexts.items,
                         .target = switch (placement) {
-                            .next => try c.nextBuffer(),
-                            .paste => |target| target,
+                            .next => .{ .buffer = try c.nextBuffer() },
+                            .paste => |target| .{ .buffer = target },
+                            .eager => |call| .{ .call = call },
                         },
                     },
                 },

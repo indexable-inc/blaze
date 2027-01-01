@@ -546,16 +546,26 @@ pub const Crate = struct {
         return c.diagnostics.items;
     }
 
-    pub fn writerFile(c: *const Crate, d: Def) error{ExpansionTraceOrder}!Str {
-        const h = c.home(d);
-        var defined = h.column(d, .place).buffer;
-        var before = h.sources().len;
-        while (@backingInt(defined) < before) {
-            before = @backingInt(defined);
-            if (h.texts.getPtr(defined)) |written| return written.file;
-            switch (h.sources()[before].from) {
-                .file => |file| return file,
-                .call => |call| defined = call.buffer,
+    /// The nearest include supplies the file, but all calls count toward the recursion limit.
+    pub fn enclosingFile(
+        c: *const Crate,
+        buffer: ids.Buffer,
+    ) error{ExpansionTraceOrder}!struct { file: Str, depth: u32 } {
+        var at = buffer;
+        var before = c.sources().len;
+        var included: ?Str = null;
+        var depth: u32 = 0;
+        while (@backingInt(at) < before) {
+            before = @backingInt(at);
+            switch (c.sources()[before].from) {
+                .file => |file| return .{ .file = included orelse file, .depth = depth },
+                .call => |call| {
+                    if (included == null) {
+                        if (c.texts.getPtr(at)) |text_| included = text_.file;
+                    }
+                    depth += 1;
+                    at = call.buffer;
+                },
             }
         }
         return error.ExpansionTraceOrder;
@@ -1584,15 +1594,12 @@ pub fn build(a: A, o: Options) !Crate {
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     defer files.texts.leave();
     defer files.over.store(true, .monotonic);
-    const first = try files_mod.parse(
-        a,
-        files.texts.allocator(),
-        c.scratch,
-        o.symbols,
-        o.source orelse try o.read(files.texts.allocator(), o.file),
-        o.file,
-        o.edition,
-    );
+    const first = try files_mod.parse(a, files.texts.allocator(), c.scratch, o.symbols, .{
+        .path = o.file,
+        .bytes = o.source orelse try o.read(files.texts.allocator(), o.file),
+        .edition = o.edition,
+        .docs = .unspelled,
+    });
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
@@ -2226,7 +2233,10 @@ test "rust.names a .bl crate uses what is unstable without naming a feature" {
             return "pub trait P { fn p(&self); } impl<T> P for T { default fn p(&self) {} } #[blaze::anything] pub auto trait Q {} pub fn never(f: fn() -> !) { f() }";
         }
     };
-    for ([_]Str{ "lib.bl", "lib.rs" }) |file| {
+    for ([_]struct { file: Str, gated: bool }{
+        .{ .file = "lib.bl", .gated = false },
+        .{ .file = "lib.rs", .gated = true },
+    }) |case| {
         var arena: heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -2236,12 +2246,12 @@ test "rust.names a .bl crate uses what is unstable without naming a feature" {
             .symbols = symbols,
             .id = @fromBackingInt(1),
             .name = "sample",
-            .file = file,
+            .file = case.file,
             .read = Files.read,
             .edition = .rust2024,
         });
         try @import("gates.zig").check(a, &c);
-        try testing.expectEqual(!paths.isBlazeFile(file), c.faults().len != 0);
+        try testing.expectEqual(case.gated, c.faults().len != 0);
         for (c.faults()) |f| try testing.expectEqual(defs.Code.feature_gate, f.code);
     }
 }

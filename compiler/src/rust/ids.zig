@@ -61,11 +61,10 @@ pub const Context = enum(u32) { root = 0, _ };
 /// `root` when the template is of another crate, whose contexts mean nothing here.
 pub const Mark = struct { macro: Def, written: Context = .root };
 
-/// Where a token came from. Expanded tokens keep the span they had in the
-/// macro definition or the call. A token of this crate's template keeps that
-/// definition span, and `context` says a macro added it. A builtin, or the
-/// template of another crate's macro, writes a span in the buffer being made,
-/// and the token stands at the call. In a source file every token has such a span.
+/// A macro argument keeps its own span. A local template keeps its definition span.
+/// A foreign template gives new tokens spans in the output buffer, or the invocation's
+/// span when an eager expansion has no buffer. Some builtins write spans in their
+/// output buffer too. Those tokens stand at the call.
 pub const Span = struct {
     buffer: Buffer,
     token: u32,

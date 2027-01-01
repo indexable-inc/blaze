@@ -274,25 +274,6 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
     };
 }
 
-/// The file that a buffer's items are in, which `include!` can have read, and how many calls deep the buffer is.
-fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
-    var depth: u32 = 0;
-    var source = buf;
-    var included: ?[]const u8 = null;
-    while (true) switch (c.sources()[@backingInt(source)].from) {
-        .file => |file| return .{ .file = included orelse file, .depth = depth },
-        .call => |call| {
-            depth += 1;
-            if (included == null) {
-                if (c.texts.get(source)) |x| {
-                    included = x.file;
-                }
-            }
-            source = call.buffer;
-        },
-    };
-}
-
 /// The scope of a block that declares items, itself or through the macros it
 /// calls as statements. Those are expanded here, so that every item of the
 /// block sees what they declare. `around` knows the macros of the blocks around
@@ -301,7 +282,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const buf = at.buffer;
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
-    const from = written(c, buf);
+    const from = try c.enclosingFile(buf);
     if (from.depth > recursion.ofCrate(c)) {
         try c.fault(at, .recursion_limit, "block item expansion");
         return owner;
@@ -1009,17 +990,30 @@ const Walk = struct {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
     }
 
+    fn statementCall(w: *Walk, ctx: Context, p: Place) bool {
+        const tag = w.c.ast(p.buffer).tag(p.node);
+        return w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
+    }
+
+    fn refuseAtLimit(w: *Walk, ctx: Context, p: Place) !bool {
+        if (ctx.macro_depth < recursion.ofCrate(w.c)) return false;
+        if (w.statementCall(ctx, p)) return true;
+        try w.c.fault(p, .recursion_limit, "item macro call");
+        return true;
+    }
+
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
+        if (try w.refuseAtLimit(ctx, p)) return;
+        return w.parseOutput(ctx, p, tokens);
+    }
+
+    fn parseOutput(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
-        const tag = c.ast(p.buffer).tag(p.node);
-        const statement_call = w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
-        if (ctx.macro_depth >= recursion.ofCrate(c)) {
-            // The body walk counts the same calls and reports the limit.
-            return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
-        }
-        const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
+        const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| {
+            if (err == error.OutOfMemory) return err;
             return c.fault(p, .syntax, @errorName(err));
-        if (statement_call)
+        };
+        if (w.statementCall(ctx, p))
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
         const kind = c.column(ctx.parent, .kind);
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
@@ -1065,6 +1059,7 @@ const Walk = struct {
             });
             return true;
         }
+        if (try w.refuseAtLimit(call.ctx, p)) return true;
         const tokens = blk: {
             const previous = c.eager_discovery;
             c.eager_discovery = call.eager_discovery;
@@ -1078,7 +1073,7 @@ const Walk = struct {
         if (call.eager_discovery and w.boundary == Def.none) c.invalidateFound();
         var out_ctx = call.ctx;
         out_ctx.order = call.order;
-        try w.output(out_ctx, p, tokens);
+        try w.parseOutput(out_ctx, p, tokens);
         return true;
     }
 
@@ -1107,7 +1102,7 @@ const Walk = struct {
             );
         };
         const scope = c.scope(d);
-        const from = written(c, at.buffer);
+        const from = try c.enclosingFile(at.buffer);
         const parent = if (w.derive_order != 0) w.derive_order else w.item_orders.get(d) orelse 0;
         try w.calls.append(c.work, .{
             .snapshot = c.sites.items[d.index],
@@ -1245,7 +1240,9 @@ pub fn expandBody(
         if (try c.macroPathRefused(p, n, d, false)) return;
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
-    const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
+    const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| {
+        if (err == error.OutOfMemory) return err;
         return c.fault(p, .syntax, @errorName(err));
+    };
     _ = try c.parse(v, "", .{ .call = p }, kind);
 }

@@ -58,7 +58,7 @@ const Builder = struct {
 
     fn copy(b: *Builder, start: u32, end: u32) !void {
         try b.words(b.v.tokens, start, end);
-        for (start..end) |i| try b.origins.append(b.c.work, b.pasted(b.v.origin(@intCast(i))));
+        for (start..end) |i| try b.origins.append(b.c.work, b.v.origin(@intCast(i)));
     }
 
     fn paste(b: *Builder, made: Tokens) !void {
@@ -468,15 +468,7 @@ fn eager(
     if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
-    var depth = nested;
-    if (depth == 0) {
-        depth = 1;
-        var buffer = v.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
-            depth += 1;
-        }
-    }
+    const depth = if (nested == 0) 1 + @as(usize, (try c.enclosingFile(v.buffer)).depth) else nested;
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
     const name = if (c.home(d).metadata.items[d.index].builtin) |key|
         c.text(if (key == .empty) c.column(d, .name) else key)
@@ -498,7 +490,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .paste = v.buffer });
+            try @import("scope.zig").rules(c, d, v, begin, stop, null, .{ .eager = v.origin(first).span });
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));

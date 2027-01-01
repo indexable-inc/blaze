@@ -77,6 +77,78 @@ test "rust.names what a macro of another crate adds is at its call" {
     }
 }
 
+test "rust.names an eager foreign macro gives a procedural macro the call and argument locations" {
+    const provider =
+        \\#[proc_macro] pub fn inspect() {}
+        \\#[macro_export] macro_rules! emit { ($x:ident) => { crate::inspect!(crate $x) } }
+    ;
+    const caller =
+        \\pub use provider::inspect;
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\const S: &str = concat!(provider::emit!(argument));
+    ;
+    const Inspector = struct {
+        const proc = @import("proc.zig");
+
+        fn run(_: *anyopaque, c: *names.Crate, calls: []const proc.Call, answers: []proc.Answer) !void {
+            try t.expectEqual(1, calls.len);
+            const input = calls[0].input;
+            try t.expectEqual(2, input.last - input.first);
+            for ([_]Str{ "provider::emit!", "argument" }, input.first..) |want, i| {
+                const origin = input.view.origin(@intCast(i));
+                try t.expectEqual(.root, origin.context);
+                const spot = (try c.find(.{ .buffer = origin.span.buffer, .node = .none }, origin.span.token)).?;
+                try t.expectEqual(mem.find(u8, caller, want).?, spot.offset);
+            }
+            answers[0] = .{ .tokens = (try @import("tt.zig").lex(c.work, c.symbols, "\"ok\"", .rust2021)).tokens };
+        }
+    };
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const c = try clientOf(arena.allocator(), provider, caller, .{
+        .expander = .{ .context = &arena, .run = Inspector.run },
+    });
+    try t.expectEqual(0, c.faults().len);
+    try t.expectEqualStrings("\"ok\"", c.view(newest(c)).word(0));
+}
+
+test "rust.names a refused include leaves the next expansion at its own call" {
+    const files = struct {
+        fn read(_: mem.Allocator, file: Str) !Str {
+            if (mem.eql(u8, file, "x.rs")) return "struct Included;";
+            return error.FileNotFound;
+        }
+    };
+    const caller =
+        \\#![recursion_limit = "1"]
+        \\#[rustc_builtin_macro(include)] macro_rules! include { () => {} }
+        \\macro_rules! wrap { () => { include!("x.rs"); } }
+        \\macro_rules! fine { () => { pub struct Fresh; } }
+        \\wrap!();
+        \\fine!();
+    ;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(names.Symbols);
+    try syms.init(a);
+    const c = try names.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "caller",
+        .file = "main.rs",
+        .source = caller,
+        .read = files.read,
+        .edition = .rust2021,
+    });
+    try t.expectEqual(1, c.faults().len);
+    try t.expectEqual(.recursion_limit, c.faults()[0].code);
+    const fresh = c.lookup(c.table.root, .types, try c.intern("Fresh")).?.def;
+    const spot = (try c.find(c.row(fresh).place, null)).?;
+    try t.expectEqualStrings("main.rs", spot.file);
+    try t.expectEqual(mem.find(u8, caller, "fine!()").?, spot.offset);
+}
+
 test "rust.names what an old assertion takes from a macro of another crate has places of its own" {
     // Before 2021 the message is given to a macro of `core`, and what that adds goes into the answer of `assert!`.
     const provider =
@@ -84,19 +156,19 @@ test "rust.names what an old assertion takes from a macro of another crate has p
     const caller = "fn f(v: bool) { provider::check!(v, \"message\"); }";
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const c = try clientOf(arena.allocator(), provider, caller, .rust2018);
+    const c = try clientOf(arena.allocator(), provider, caller, .{ .edition = .rust2018 });
     errdefer for (c.faults()) |f| debug.print("{t}: {s}\n", .{ f.code, f.text });
     try t.expectEqual(0, c.faults().len);
     try everyMacroTokenHasPlace(c);
     const buffer = newest(c);
-    var added: usize = 0;
-    for (0..c.sources()[@backingInt(buffer)].tokens.tags.len) |i| {
-        const span = c.view(buffer).origin(@intCast(i)).span;
-        if (span.buffer != buffer) continue;
-        try t.expectEqual(i, span.token);
-        added += 1;
+    const view = c.view(buffer);
+    const binding = mem.findScalar(@TypeOf(view.tokens.tags[0]), view.tokens.tags, .kw_let) orelse
+        return error.MissingBinding;
+    try t.expectEqual(buffer, view.origin(@intCast(binding)).span.buffer);
+    for (0..view.tokens.tags.len) |i| {
+        const span = view.origin(@intCast(i)).span;
+        if (span.buffer == buffer) try t.expectEqual(i, span.token);
     }
-    try t.expect(added > 8);
 }
 
 // Every row was run through the pinned rustc.

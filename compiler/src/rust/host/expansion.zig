@@ -10,13 +10,14 @@ const paths = @import("../paths.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
-/// `site`, of a call, for what a macro makes there. The maker crate decides the edition.
-/// `file` is the file that defines the macro.
-pub fn siteOf(edition: ids.Edition, file: S, site: Tokens.Origin) Tokens.Origin {
+/// The defining crate supplies the edition and the file that defines the macro supplies its language.
+pub fn siteOf(c: *const names.Crate, macro: ids.Def, site: Tokens.Origin) !Tokens.Origin {
+    const maker = c.home(macro);
+    const from = try maker.enclosingFile(maker.column(macro, .place).buffer);
     var out = site;
     out.joint = false;
-    out.edition = edition;
-    out.blaze_file = paths.isBlazeFile(file);
+    out.edition = maker.options.edition;
+    out.blaze_file = paths.isBlazeFile(from.file);
     return out;
 }
 
@@ -424,12 +425,43 @@ test "rust.host a parser sees through the groups that a program made or handed b
 
 test "rust.host a macro crate is the writer of what its macros make" {
     const t = std.testing;
-    for ([_]struct { edition: ids.Edition, file: S, blaze: bool }{
-        .{ .edition = .rust2018, .file = "lib.rs", .blaze = false },
-        .{ .edition = .rust2021, .file = "lib.bl", .blaze = true },
+    const files = struct {
+        const definition = "#[proc_macro] pub fn inspect() {}";
+        const include =
+            \\#[rustc_builtin_macro(include)] macro_rules! include { () => {} }
+            \\include!("macros.bl");
+        ;
+
+        fn read(_: A, file: S) !S {
+            if (mem.eql(u8, file, "macros.bl")) {
+                return "macro_rules! declare { () => { " ++ definition ++ " } } declare!();";
+            }
+            return error.FileNotFound;
+        }
+    };
+    for ([_]struct { edition: ids.Edition, file: S, source: S, blaze: bool }{
+        .{ .edition = .rust2018, .file = "lib.rs", .source = files.definition, .blaze = false },
+        .{ .edition = .rust2021, .file = "lib.bl", .source = files.definition, .blaze = true },
+        .{ .edition = .rust2018, .file = "lib.rs", .source = files.include, .blaze = true },
     }) |maker| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(tt.Symbols);
+        try symbols.init(a);
+        const lib = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "lib",
+            .file = maker.file,
+            .source = maker.source,
+            .read = files.read,
+            .edition = maker.edition,
+        });
+        try t.expectEqual(0, lib.faults().len);
+        const macro = lib.lookup(lib.table.root, .macros, try lib.intern("inspect")).?.def;
         for ([_]bool{ false, true }) |caller| {
-            const got = siteOf(maker.edition, maker.file, .{
+            const got = try siteOf(&lib, macro, .{
                 .context = .root,
                 .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
                 .edition = .rust2024,
@@ -442,13 +474,6 @@ test "rust.host a macro crate is the writer of what its macros make" {
             try t.expect(!got.joint);
         }
     }
-    const bl_module = siteOf(.rust2018, "mod.bl", .{
-        .context = .root,
-        .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
-        .edition = .rust2024,
-        .blaze_file = false,
-    });
-    try t.expect(bl_module.blaze_file);
 }
 
 test "rust.host $crate keeps its macro, and a written crate has none" {
