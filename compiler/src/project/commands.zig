@@ -2949,6 +2949,7 @@ pub fn make(
         .own = loaded_package.judged,
         .share = multi_target,
     };
+    defer shelf.deinit();
     var pack_shelf: native.PackShelf = .{ .backing = scratchBacking(), .a = shelf_arena.allocator() };
     defer pack_shelf.deinit();
     // Build started child binaries before test harnesses so footprint reuse sees fresh child executables.
