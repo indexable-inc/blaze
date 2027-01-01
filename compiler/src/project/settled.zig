@@ -31,6 +31,8 @@ const Head = extern struct {
     /// Bytes of `Uses` in JSON, which come first.
     uses: u64,
     unchecked_lints: u64,
+    /// Whether built outputs are settled too (`0` for `check` and frontend-only build records).
+    outputs_settled: u64 = 0,
 };
 
 /// After the name of a file and a zero.
@@ -97,6 +99,8 @@ pub const Settled = struct {
     built: Programs = .{},
     /// A check with no errors can still owe the user a warning on every hit.
     unchecked_lints: bool = false,
+    /// Whether the loaded record also settled built output files.
+    outputs_settled: bool = false,
     /// Front-end plain sources snapshotted before lowering queries line numbers for panic locations.
     noted_plain: ?StringHashMapUnmanaged(Source) = null,
 
@@ -118,7 +122,7 @@ pub const Settled = struct {
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 7", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 8", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| {
@@ -159,8 +163,9 @@ pub const Settled = struct {
         if (bytes.len < @sizeOf(Head)) return .no;
         const head = mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
         if (!mem.eql(u8, &head.key, &s.key) or !mem.eql(u8, &head.sum, &sum(bytes[32..]))) return .no;
-        if (head.unchecked_lints > 1) return error.CorruptCheckRecord;
+        if (head.unchecked_lints > 1 or head.outputs_settled > 1) return error.CorruptCheckRecord;
         s.unchecked_lints = head.unchecked_lints == 1;
+        s.outputs_settled = head.outputs_settled == 1;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
         if (count > bytes.len / @sizeOf(Row)) return error.CorruptCheckRecord;
         const rows = try a.alloc(struct { file: S, at: usize, row: Row }, count);
@@ -186,10 +191,15 @@ pub const Settled = struct {
         try s.known.ensureTotalCapacity(a, @intCast(rows.len));
         for (rows) |row| s.known.putAssumeCapacity(row.file, row.row);
         var again = false;
+        var output_changed = false;
         for (rows, looks) |row, x| {
             if (x.changed) {
                 again = true;
-                if (!row.row.kind.editable()) return .no;
+                if (row.row.kind.isOutput()) {
+                    output_changed = true;
+                } else if (!row.row.kind.editable()) {
+                    return .no;
+                }
             }
         }
         if (!again) {
@@ -208,6 +218,7 @@ pub const Settled = struct {
         var edited: StringHashMapUnmanaged(void) = .empty;
         for (rows, looks) |*row, x| {
             if (x.changed) {
+                if (row.row.kind.isOutput()) continue;
                 var witness: files.Witness = .{ .a = a, .io = s.io };
                 var again_ = reader;
                 again_.witness = &witness;
@@ -226,7 +237,7 @@ pub const Settled = struct {
                 bytes[row.at..][0..@sizeOf(Row)].* = mem.toBytes(row.row);
             }
         }
-        if (edited.count() != 0) return .{ .edited = .{ .files = s.known, .edited = edited } };
+        if (edited.count() != 0 or output_changed) return .{ .edited = .{ .files = s.known, .edited = edited } };
         bytes[0..32].* = sum(bytes[32..]);
         try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{bytes}, .{ .kind = .private, .make_path = true });
         return .yes;
@@ -283,6 +294,31 @@ pub const Settled = struct {
         crates: []const *const Crate,
         built: ?Programs,
     ) !void {
+        try s.write(a, uses, w, crates, built, built != null);
+    }
+
+    /// Records the front-end file manifest of a build whose outputs could not be settled (e.g. external linking,
+    /// skipped unchanged test binaries, or a downstream codegen error), so the companion `ProgramImage` stays usable
+    /// without short-circuiting output rebuilds.
+    pub fn keepFrontend(
+        s: *const Settled,
+        a: A,
+        uses: Uses,
+        w: *const files.Witness,
+        crates: []const *const Crate,
+    ) !void {
+        try s.write(a, uses, w, crates, null, true);
+    }
+
+    fn write(
+        s: *const Settled,
+        a: A,
+        uses: Uses,
+        w: *const files.Witness,
+        crates: []const *const Crate,
+        built: ?Programs,
+        embed_lines: bool,
+    ) !void {
         if (w.unsure) return;
         const shapes = s.noted_plain orelse try plain(a, crates);
         var out: ArrayList(u8) = .empty;
@@ -292,6 +328,7 @@ pub const Settled = struct {
             .count = w.files.count() + if (built) |b| b.made.len + b.started.len + b.modules.len else 0,
             .uses = library.len,
             .unchecked_lints = @intFromBool(s.unchecked_lints),
+            .outputs_settled = @intFromBool(built != null),
         }));
         try out.appendSlice(a, library);
         for (w.files.keys(), w.files.values()) |file, is| {
@@ -302,7 +339,7 @@ pub const Settled = struct {
                 row.is = x;
                 row.kind = .file;
                 if (shapes.get(file)) |source| {
-                    if (built != null or source.lines) {
+                    if (embed_lines or source.lines) {
                         row.kind = .lines;
                     } else {
                         const old = s.known.get(file);
@@ -537,6 +574,7 @@ test "rust.reuse a built settled record marks plain sources as editable lines wi
     var witness: files.Witness = .{ .a = a, .io = t.io };
     var opened = try ready.open(a, null, t.io, o, &witness);
     opened.release();
+    try witness.note(try fs.path.join(a, &.{ root, "Cargo.toml" }));
     var record: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
     const made_crates = try opened.made(a);
     try record.noteSources(a, made_crates);
@@ -551,6 +589,17 @@ test "rust.reuse a built settled record marks plain sources as editable lines wi
     var same: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
     try t.expect(try same.holds(a, root, ready.reader(t.io), .{}) == .yes);
 
+    // Modifying only the built output binary must not return `.yes`, and yields zero-edit `.edited` for ProgramImage.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app", .data = "changed-program" });
+    var bin_only: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
+    switch (try bin_only.holds(a, root, ready.reader(t.io), .{})) {
+        .edited => |cmp| {
+            try t.expectEqual(0, cmp.edited.count());
+            try t.expect(cmp.files.get(program).?.kind.isOutput());
+        },
+        else => return error.ExpectedEdited,
+    }
+
     // Leading newline changes line numbers: must NOT hit `.yes`, and must yield `.edited` so ProgramImage can splice.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "\nfn main() {}" });
     var shifted: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
@@ -564,8 +613,11 @@ test "rust.reuse a built settled record marks plain sources as editable lines wi
         else => return error.ExpectedEdited,
     }
 
-    // Modifying the built output binary must reject splicing (`.no`).
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app", .data = "changed-program" });
-    var changed_bin: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
-    try t.expect(try changed_bin.holds(a, root, ready.reader(t.io), .{}) == .no);
+    // Modifying a non-editable manifest input still rejects splicing (`.no`).
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.1'\nedition='2021'\n",
+    });
+    var changed_manifest: Settled = .of(t.io, root, @splat(0), @splat(0), &ready, root, null, "test-build");
+    try t.expect(try changed_manifest.holds(a, root, ready.reader(t.io), .{}) == .no);
 }
