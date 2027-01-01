@@ -4313,21 +4313,29 @@ fn compileFunction(
         if (mapped) |*m_fn| if (trace) |t| try t.record(m_fn, "vector");
     }
     const f_mapped = if (mapped) |*m_fn| m_fn else f;
+    var build_opt: ?ssa.Function = null;
+    if (!mode.isSfi() and opts.build_local_opt and f_mapped.insts.len != 0 and f_mapped.blocks.items.len != 0) {
+        var copy = if (ref_sites.has_refs) try ref_sites.tag(tmp, f_mapped) else try f_mapped.clone(tmp);
+        try opt.optimizeBuildFunc(tmp, &copy, tmp, trace);
+        if (ref_sites.has_refs) try ref_sites.extract(tmp, &copy);
+        build_opt = copy;
+    }
+    const f_opt = if (build_opt) |*o_fn| o_fn else f_mapped;
     var colored: ?ssa.Function = null;
     if (!mode.isSfi() and
         opts.build_local_opt and
         opt.passes.runs(.stack_coloring) and
-        opt.stackColoringHasCandidates(f_mapped))
+        opt.stackColoringHasCandidates(f_opt))
     {
-        const seq = try ref_sites.snapshot(tmp, f_mapped);
-        var copy = try f_mapped.clone(tmp);
+        const seq = try ref_sites.snapshot(tmp, f_opt);
+        var copy = try f_opt.clone(tmp);
         if (try opt.stackColoringFunc(tmp, &copy, opts.module, &.{}, tmp)) {
             try ref_sites.restoreOrder(tmp, seq, &copy);
             if (trace) |t| try t.record(&copy, "stack_coloring");
             colored = copy;
         }
     }
-    const f_ready = if (colored) |*c_fn| c_fn else f_mapped;
+    const f_ready = if (colored) |*c_fn| c_fn else f_opt;
     var loops = if (!mode.isSfi()) try opt.lowerLoops(tmp, f_ready) else null;
     if (loops != null and ref_sites.has_refs) {
         const tagged = try ref_sites.tag(tmp, f_ready);

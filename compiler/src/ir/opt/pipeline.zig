@@ -46,6 +46,26 @@ pub fn optimizeFuncDev(allocator: Allocator, func: *Function) !OptStats {
     return alone(.dev, allocator, func);
 }
 
+/// Fast, purely function-local optimization for `--opt build` cache misses: drops borrow/known copy wrappers, runs
+/// one linear O(N) dev scalar/store-forward/DCE pass, promotes multi-block non-escaping stack fields via pruned
+/// `mem2reg` plus `cfg.simplify`, and runs one cleanup dev pass when promotion or CFG simplification changes the IR.
+pub fn optimizeBuildFunc(allocator: Allocator, func: *Function, backing: Allocator, trace: ?*Trace) !void {
+    if (func.insts.len == 0 or func.blocks.items.len == 0) return;
+    var pass_arena = std.heap.ArenaAllocator.init(backing);
+    defer pass_arena.deinit();
+    const pass_a = pass_arena.allocator();
+    const forgot = forget(func, .everything);
+    if (trace) |t| if (forgot) try t.record(func, "forget");
+    _ = try optimizePass(.dev, allocator, func, pass_a, &.{}, false, trace);
+    _ = pass_arena.reset(.retain_capacity);
+    const promoted = runs(.slots) and try sroa.runMem2Reg(allocator, func, pass_a, trace);
+    const simplified = try cfg.simplify(allocator, func, pass_a, trace);
+    if (promoted or simplified) {
+        _ = pass_arena.reset(.retain_capacity);
+        _ = try optimizePass(.dev, allocator, func, pass_a, &.{}, false, trace);
+    }
+}
+
 fn alone(comptime level: OptLevel, allocator: Allocator, func: *Function) !OptStats {
     var scratch: ssa.jobs.Scratch = undefined;
     scratch.init(allocator);
