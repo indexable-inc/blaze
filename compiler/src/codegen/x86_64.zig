@@ -1610,8 +1610,9 @@ fn selectMultiCmpSelect(c: *const Lower, sel: *Selected, block: ssa.BlockInfo) !
 }
 
 /// Ops safe to cross when sinking a `load8/16/32` into its single-use `shl`+`asr` consumer.
-/// Stricter than `ssa.Op.isPureValue()`: excludes loads, stores, divisions, atomics, fences, and calls
-/// so no load is ever reordered past a memory write, another load, or a trapping/synchronizing op.
+/// Stricter than `ssa.Op.isPureValue()`: excludes loads, stores, divisions, floating-point ops,
+/// atomics, fences, and calls so no load is ever reordered past a memory write, another load,
+/// FP status/rounding observation, or a trapping/synchronizing op.
 fn isPureNonTrapping(op: ssa.Op) bool {
     return switch (op) {
         .const_u64,
@@ -1639,20 +1640,6 @@ fn isPureNonTrapping(op: ssa.Op) bool {
         .cmp_ult,
         .cmp_ule,
         .select,
-        .fadd,
-        .fsub,
-        .fmul,
-        .fneg,
-        .fsqrt,
-        .fcmp_eq,
-        .fcmp_ne,
-        .fcmp_lt,
-        .fcmp_le,
-        .float_resize,
-        .u64_to_f64,
-        .i64_to_f64,
-        .f64_to_u64,
-        .f64_to_i64,
         => true,
         else => false,
     };
