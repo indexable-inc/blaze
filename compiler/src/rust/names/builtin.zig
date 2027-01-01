@@ -121,6 +121,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
 /// each copied operand alone: Tokens.editionAt reads its own origin.
 pub fn generatedOrigin(v: tt.View, at: u32) Tokens.Origin {
     var o = v.origin(at);
+    o.capture.variable = .none;
     if (@import("../edition.zig").enabled(.modes, o.edition)) o.edition = .blaze;
     return o;
 }
@@ -384,18 +385,19 @@ fn spaced(v: tt.View, p: u32, i: u32) bool {
     const prev = v.tokens.tags[p];
     const tag = v.tokens.tags[i];
     // Inside braces the opening one decides for both ends.
-    if (prev == .l_brace) return tag != .r_brace and v.origin(p).spacing != .joined;
-    if (tag == .r_brace) return v.origin(v.mate(i)).spacing != .joined;
+    if (prev == .l_brace) return tag != .r_brace and v.origin(p).capture.spacing != .joined;
+    if (tag == .r_brace) return v.origin(v.mate(i)).capture.spacing != .joined;
     if (prev == .l_paren or prev == .l_bracket or tag == .r_paren or tag == .r_bracket) return false;
     const origin = v.origin(p);
-    if (origin.spacing == .joined) return false;
+    if (origin.capture.spacing == .joined) return false;
     const name = tokens.isIdentLike(prev) and
         (prev != .kw_gen or @backingInt(origin.edition) < @backingInt(@TypeOf(origin.edition).rust2024));
     if (prev == .dot) return tt.punctuation(tag);
     return switch (tag) {
         .comma, .semi, .dot => tt.punctuation(prev),
         .bang => !name,
-        .l_paren => origin.spacing == .captured or !(name or prev == .kw_fn or prev == .kw_Self or prev == .kw_pub),
+        .l_paren => origin.capture.spacing == .captured or
+            !(name or prev == .kw_fn or prev == .kw_Self or prev == .kw_pub),
         .l_bracket => prev != .pound,
         else => prev != .dollar or !tt.ident(tag),
     };

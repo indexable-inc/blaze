@@ -109,7 +109,7 @@ pub const View = struct {
             .edition = self.tokens.edition,
             .blaze_file = self.tokens.origin.file.blaze_file,
             .joint = self.joint(i),
-            .spacing = if (self.adjacent(i)) .joined else .alone,
+            .capture = .{ .spacing = if (self.adjacent(i)) .joined else .alone },
         };
     }
 

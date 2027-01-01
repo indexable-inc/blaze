@@ -82,7 +82,7 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
 
 /// The `<` of a fragment `$p:path` or `$t:ty`, which starts arguments wherever the fragment is put.
 pub fn captured(p: *P, ahead: u32) bool {
-    return lt(p.peek(ahead)) and p.tokens.origin != .file and p.tokens.origin.at(p.pos + ahead).arguments;
+    return lt(p.peek(ahead)) and p.tokens.origin != .file and p.tokens.origin.at(p.pos + ahead).capture.arguments;
 }
 
 // After a where bound these parentheses introduce the product fields.

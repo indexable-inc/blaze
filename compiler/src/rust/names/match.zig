@@ -375,7 +375,7 @@ pub const Matcher = struct {
                             pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and
                             (rest != null or pattern.tokens.text.at(tok) == input.tokens.text.at(at)) and
                             (pattern.tokens.tags[tok] != .kw_crate or
-                                pattern.origin(tok).dollar == input.origin(at).dollar))
+                                pattern.origin(tok).capture.dollar == input.origin(at).capture.dollar))
                         {
                             try next.append(a, .{ .pc = pc + 1, .history = state.history });
                         }
@@ -383,7 +383,7 @@ pub const Matcher = struct {
                     .dollar_crate => if (at < last and
                         rest == null and
                         input.tokens.tags[at] == .kw_crate and
-                        input.origin(at).dollar)
+                        input.origin(at).capture.dollar)
                     {
                         try next.append(a, .{ .pc = pc + 1, .history = state.history });
                     },
@@ -643,7 +643,7 @@ const Projection = struct {
 
     fn wrapper(v: View, i: u32) bool {
         const tag = v.tokens.tags[i];
-        return (tag == .open_none or tag == .close_none) and v.origin(i).wrap != .syntax;
+        return (tag == .open_none or tag == .close_none) and v.origin(i).capture.wrap != .syntax;
     }
 
     fn init(a: A, v: View, first: u32, last: u32) !Projection {

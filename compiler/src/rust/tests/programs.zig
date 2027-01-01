@@ -171,6 +171,9 @@ fn expectTracked(reply: SpanProbe, source: []const u8, line: i32) !void {
     const spot = try c.find(.{ .buffer = buffer, .node = .none }, @intCast(open)) orelse return error.MissingLocation;
     try testing.expectEqual(@as(u32, @intCast(line)), spot.line());
     try testing.expectEqual(reply.answer == .parens, spot.expanded);
+    const origin = c.view(buffer).origin(@intCast(open));
+    const direct = try c.findOrigin(origin) orelse return error.MissingOrigin;
+    try testing.expectEqual(spot, direct);
 }
 
 test "rust.names an argument of a macro is read in the edition of the crate that wrote it" {

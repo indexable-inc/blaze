@@ -13,6 +13,7 @@ const S = []const u8;
 /// The defining crate supplies the edition and the file that defines the macro supplies its language.
 pub fn siteOf(c: *const names.Crate, macro: macros.Registered, site: Tokens.Origin) Tokens.Origin {
     var out = site;
+    out.capture.variable = .none;
     out.joint = false;
     out.provenance = .invocation;
     out.edition = c.home(macro.def).options.edition;
@@ -156,14 +157,14 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                     if (from[written].context == .root) return error.UnboundMacroCrate;
                     tags[written] = .kw_crate;
                     text[written] = try symbols.intern("crate");
-                    from[written].dollar = true;
+                    from[written].capture.dollar = true;
                     continue;
                 }
                 const tag = try identifier(v.symbol);
                 // Only `$crate` names the crate of its macro.
                 if (tag == .kw_crate) {
                     from[written].context = .root;
-                    from[written].dollar = false;
+                    from[written].capture.dollar = false;
                 }
                 tags[written] = switch (v.prefix) {
                     .normal => tag,
@@ -236,7 +237,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
             .group => |g| {
                 const origin = try originFor(spans, g.open);
                 var group = g;
-                if (g.delimiter == .fragment and origin.wrap == .forward and consumed > arguments) {
+                if (g.delimiter == .fragment and origin.capture.wrap == .forward and consumed > arguments) {
                     group.delimiter = .none;
                 }
                 try stack.push(group, consumed, count);
@@ -356,7 +357,7 @@ test "rust.host a parser sees through the groups that a program made or handed b
         .span = .{ .buffer = @fromBackingInt(0), .token = 0 },
     };
     var forward = root;
-    forward.wrap = .forward;
+    forward.capture.wrap = .forward;
     const Way = enum { untouched, rebuilt };
     // Braces of the source stand for `$e:expr`, or for `$v:vis` if `forward`.
     for ([_]struct { Way, bool, S, []const TokenTag }{
@@ -502,11 +503,13 @@ fn expectWriter(a: A, writer: *const names.Crate, blaze: bool, edition: ids.Edit
             .edition = caller.options.edition,
             .joint = true,
             .blaze_file = caller_blaze,
+            .capture = .{ .variable = @fromBackingInt(1) },
         });
         try t.expectEqual(blaze, got.blaze_file);
         try t.expectEqual(edition, got.edition);
         try t.expectEqual(4, got.span.token);
         try t.expect(!got.joint);
+        try t.expectEqual(.none, got.capture.variable);
     }
 }
 
@@ -758,6 +761,7 @@ test "rust.host compiler token ranges round trip groups, suffixes, lifetimes and
         const token: u32 = @intCast(i);
         span.* = .{ .token = @fromBackingInt(token + 1), .entire = @fromBackingInt(token + 1) };
         origin.* = view.origin(token);
+        origin.capture.variable = @fromBackingInt(@as(u26, @intCast(i + 1)));
     }
     var storage: [2048]u8 = undefined;
     try t.expectError(error.InvalidMacroRange, input(&storage, view, 0, spans[0 .. n - 1]));
@@ -768,6 +772,7 @@ test "rust.host compiler token ranges round trip groups, suffixes, lifetimes and
     for (origins, 0..) |want, i| {
         const got = out.origin.at(i);
         try t.expectEqualDeep(want.span, got.span);
+        try t.expectEqual(want.capture.variable, got.capture.variable);
         try t.expectEqualStrings(symbols.get(view.tokens.text.at(i)), symbols.get(out.text.at(i)));
     }
 }

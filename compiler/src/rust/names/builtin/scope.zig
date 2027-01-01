@@ -340,7 +340,7 @@ pub fn rules(
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
                     .variables = if (c.unkeyed.expander != null) .{
-                        .map = &c.macros.variables,
+                        .list = &c.variables,
                         .call = if (placement == .eager)
                             placement.eager
                         else

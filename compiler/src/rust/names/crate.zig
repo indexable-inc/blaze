@@ -256,6 +256,8 @@ pub const Crate = struct {
     sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
     contexts: List(ids.Mark) = .empty,
+    /// The invocation and context of each variable named by a token, also after a body edit.
+    variables: List(Tokens.Origin) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
     /// While the body of a function is replaced in a crate that is done.
@@ -612,7 +614,9 @@ pub const Crate = struct {
     /// The location of a macro input, or null when it stands at the call.
     pub fn findOrigin(c: *const Crate, o: Tokens.Origin) !?Spot {
         if (!o.followsSpan()) return null;
-        return c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token);
+        var spot = try c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token) orelse return null;
+        if (o.provenance == .invocation) spot.expanded = true;
+        return spot;
     }
 
     /// Where a person finds `place`, or its token `first`.

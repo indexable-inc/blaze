@@ -77,7 +77,6 @@ pub const State = struct {
     given: Map(Given, void) = .empty,
     /// Attributes nothing defines, until the derives of their item are known.
     candidates: std.ArrayList(Candidate) = .empty,
-    variables: @import("transcribe.zig").Variables = .empty,
 };
 
 pub fn of(c: *const Crate, d: Def, kind: Kind) bool {

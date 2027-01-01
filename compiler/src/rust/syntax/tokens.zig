@@ -8,6 +8,7 @@ const lexer = @import("lexer.zig");
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
+const math = std.math;
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
@@ -113,7 +114,7 @@ pub const Tokens = struct {
     };
 
     /// What a span names, independently of the context used to resolve names.
-    pub const Provenance = enum(u8) {
+    pub const Provenance = enum(u2) {
         /// A written token, including an argument forwarded through any number of macros.
         source,
         /// A local template. Navigation follows the definition, diagnostics use the call.
@@ -123,6 +124,9 @@ pub const Tokens = struct {
         /// A generated span that names the invocation directly.
         invocation,
     };
+
+    /// One plus the index of this token's first recorded capture in the crate.
+    pub const Variable = enum(u26) { none = 0, _ };
 
     pub const Origin = struct {
         context: ids.Context,
@@ -134,14 +138,17 @@ pub const Tokens = struct {
         provenance: Provenance = .source,
         /// No space before the next punctuation token.
         joint: bool = false,
-        /// What `stringify!` knows of the space before the next token, of any kind.
-        spacing: Spacing = .alone,
-        /// What an `open_none` or `close_none` is for. Other tokens are only `syntax` or `bare`.
-        wrap: Wrap = .syntax,
-        /// A `$crate`. A matcher does not take a written `crate` for it.
-        dollar: bool = false,
-        /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
-        arguments: bool = false,
+        capture: packed struct(u32) {
+            variable: Variable = .none,
+            /// What `stringify!` knows of the space before the next token, of any kind.
+            spacing: Spacing = .alone,
+            /// What an `open_none` or `close_none` is for. Other tokens are only `syntax` or `bare`.
+            wrap: Wrap = .syntax,
+            /// A `$crate`. A matcher does not take a written `crate` for it.
+            dollar: bool = false,
+            /// A `<` in a captured path or type starts arguments without a `::`, even in an expression.
+            arguments: bool = false,
+        } = .{},
 
         /// Whether to follow the span for a location or stand at the macro call.
         pub fn followsSpan(o: Origin) bool {
@@ -214,9 +221,7 @@ pub const Tokens = struct {
                             .context = x.context,
                             .buffer = x.span.buffer,
                             .first = x.span.token -| (1 << 12),
-                            .edition = x.edition,
-                            .blaze_file = x.blaze_file,
-                            .provenance = x.provenance,
+                            .info = Run.infoOf(x),
                         });
                     }
                 }
@@ -224,10 +229,10 @@ pub const Tokens = struct {
                     .run = @intCast(last),
                     .past = @intCast(x.span.token - runs.items[last].first),
                     .joint = x.joint,
-                    .spacing = x.spacing,
-                    .wrap = x.wrap,
-                    .dollar = x.dollar,
-                    .arguments = x.arguments,
+                    .spacing = x.capture.spacing,
+                    .wrap = x.capture.wrap,
+                    .dollar = x.capture.dollar,
+                    .arguments = x.capture.arguments,
                 };
             }
             return .{ .kept = .{ .words = words, .runs = try a.dupe(Run, runs.items) } };
@@ -239,19 +244,30 @@ pub const Tokens = struct {
         context: ids.Context,
         buffer: ids.Buffer,
         first: u32,
-        edition: ids.Edition,
-        blaze_file: bool,
-        provenance: Provenance,
-        zero: u8 = 0,
+        info: Info,
+
+        const Info = packed struct(u32) {
+            variable: Variable,
+            edition: u3,
+            blaze_file: bool,
+            provenance: Provenance,
+        };
+
+        fn infoOf(x: Origin) Info {
+            return .{
+                .variable = x.capture.variable,
+                .edition = @intCast(@backingInt(x.edition)),
+                .blaze_file = x.blaze_file,
+                .provenance = x.provenance,
+            };
+        }
 
         fn holds(r: Run, x: Origin) bool {
             return r.context == x.context and
                 r.buffer == x.span.buffer and
-                r.edition == x.edition and
-                r.blaze_file == x.blaze_file and
-                r.provenance == x.provenance and
+                r.info == infoOf(x) and
                 x.span.token >= r.first and
-                x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
+                x.span.token - r.first <= math.maxInt(@FieldType(Word, "past"));
         }
     };
     const Word = packed struct(u32) {
@@ -266,6 +282,9 @@ pub const Tokens = struct {
     comptime {
         std.debug.assert(@sizeOf(Origin) == 20);
         std.debug.assert(@sizeOf(Run) == 16);
+        for (std.enums.values(ids.Edition)) |edition| {
+            std.debug.assert(@backingInt(edition) <= math.maxInt(@FieldType(Run.Info, "edition")));
+        }
     }
 
     pub const Kept = struct {
@@ -279,14 +298,17 @@ pub const Tokens = struct {
             return .{
                 .context = run.context,
                 .span = .{ .buffer = run.buffer, .token = run.first + w.past },
-                .edition = run.edition,
-                .blaze_file = run.blaze_file,
-                .provenance = run.provenance,
+                .edition = @fromBackingInt(run.info.edition),
+                .blaze_file = run.info.blaze_file,
+                .provenance = run.info.provenance,
                 .joint = w.joint,
-                .spacing = w.spacing,
-                .wrap = w.wrap,
-                .dollar = w.dollar,
-                .arguments = w.arguments,
+                .capture = .{
+                    .variable = run.info.variable,
+                    .spacing = w.spacing,
+                    .wrap = w.wrap,
+                    .dollar = w.dollar,
+                    .arguments = w.arguments,
+                },
             };
         }
     };
@@ -304,7 +326,7 @@ pub const Tokens = struct {
     pub fn touchesNext(self: *const Tokens, pos: u32) bool {
         if (self.origin != .file) {
             const o = self.origin.at(pos);
-            return o.spacing == .joined or (self.tags[pos] == .question and o.joint);
+            return o.capture.spacing == .joined or (self.tags[pos] == .question and o.joint);
         }
         const offsets = self.starts orelse return false;
         return offsets.at(pos + 1) -% offsets.at(pos) == 1;
@@ -342,8 +364,8 @@ test "rust.syntax kept origins are the ones that were made" {
     for ([_]struct { n: u32, buffers: u32, tokens: u32, kept: bool }{
         .{ .n = 0, .buffers = 1, .tokens = 1, .kept = true },
         .{ .n = 900, .buffers = 2, .tokens = 1 << 14, .kept = true },
-        .{ .n = 1500, .buffers = 300, .tokens = std.math.maxInt(u32), .kept = true },
-        .{ .n = 1 << 13, .buffers = 9, .tokens = std.math.maxInt(u32), .kept = false },
+        .{ .n = 1500, .buffers = 300, .tokens = math.maxInt(u32), .kept = true },
+        .{ .n = 1 << 13, .buffers = 9, .tokens = math.maxInt(u32), .kept = false },
     }) |case| {
         const list = try a.alloc(Tokens.Origin, case.n);
         for (list) |*x| x.* = .{
@@ -354,13 +376,20 @@ test "rust.syntax kept origins are the ones that were made" {
             },
             .edition = r.enumValue(ids.Edition),
             .joint = r.boolean(),
-            .spacing = r.enumValue(Tokens.Spacing),
-            .wrap = r.enumValue(Tokens.Wrap),
-            .dollar = r.boolean(),
-            .arguments = r.boolean(),
+            .capture = .{
+                .spacing = r.enumValue(Tokens.Spacing),
+                .wrap = r.enumValue(Tokens.Wrap),
+                .dollar = r.boolean(),
+                .arguments = r.boolean(),
+            },
             .blaze_file = r.boolean(),
             .provenance = r.enumValue(Tokens.Provenance),
         };
+        // Equal spans and contexts can name distinct captures.
+        if (list.len > 1) {
+            list[1] = list[0];
+            list[1].capture.variable = @fromBackingInt(math.maxInt(u26));
+        }
         const tokens: Tokens = .{
             .tags = &.{},
             .text = .{ .all = &.{} },

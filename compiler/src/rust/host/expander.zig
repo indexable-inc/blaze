@@ -360,7 +360,7 @@ const Run = struct {
         const input = try spans.encode(call.input);
         const args = if (call.args) |x| try spans.encode(x) else null;
         const empty = if (call.kind == .attribute and args == null) try spans.nothing() else null;
-        const variables = try spans.through(&r.c.macros.variables);
+        const variables = try spans.through(r.c.variables.items);
         return .{
             .variables = variables,
             .call = at,
@@ -917,9 +917,6 @@ const Run = struct {
 
 /// Numbers the spans of one call from 1, in the order they are added.
 const Spans = struct {
-    const Variables = @import("../names/transcribe.zig").Variables;
-    const Written = @import("../names/transcribe.zig").Written;
-
     a: A,
     origins: ArrayList(Tokens.Origin) = .empty,
     until: ArrayList(u32) = .empty,
@@ -950,17 +947,17 @@ const Spans = struct {
     }
 
     /// Adds the variables that the tokens came through, each once.
-    fn through(s: *Spans, known: *const Variables) ![]const u32 {
-        if (known.count() == 0) return &.{};
+    fn through(s: *Spans, known: []const Tokens.Origin) ![]const u32 {
+        if (known.len == 0) return &.{};
         const written = s.origins.items.len;
         var out: ArrayList(u32) = .empty;
-        var added: std.AutoHashMapUnmanaged(Written, u32) = .empty;
+        var added: std.AutoHashMapUnmanaged(Tokens.Variable, u32) = .empty;
         for (3..written) |i| {
-            const o = s.origins.items[i];
-            const variable = known.get(.{ .span = o.span, .context = o.context }) orelse continue;
+            const variable = s.origins.items[i].capture.variable;
+            if (variable == .none) continue;
             if (out.items.len == 0) try out.appendNTimes(s.a, 0, written);
-            const slot = try added.getOrPut(s.a, .{ .span = variable.span, .context = variable.context });
-            if (!slot.found_existing) slot.value_ptr.* = @backingInt(try s.add(variable));
+            const slot = try added.getOrPut(s.a, variable);
+            if (!slot.found_existing) slot.value_ptr.* = @backingInt(try s.add(known[@backingInt(variable) - 1]));
             out.items[i] = slot.value_ptr.*;
         }
         if (out.items.len != 0) try out.appendNTimes(s.a, 0, s.origins.items.len - written);
@@ -1115,6 +1112,7 @@ pub const SpanProbe = struct {
     pub const sites = [_]b.Span{ mixed_site, call_site, def_site };
     answer: union(enum) { literal, forward, parens: b.Span } = .literal,
     request: ?batch.Request = null,
+    requests: usize = 0,
 
     pub fn build(p: *SpanProbe, a: A, source: S) !*const Crate {
         const provider =
@@ -1160,6 +1158,7 @@ pub const SpanProbe = struct {
         var w = try r.prepare(call, 0);
         try r.locate(&w);
         p.request = Run.request(&w);
+        p.requests += 1;
         var storage: [128]u8 = undefined;
         const frame = switch (p.answer) {
             .forward => w.input,
@@ -1206,34 +1205,61 @@ test "rust.host procedural spans in concat stand at the inner invocation" {
 }
 
 test "rust.host procedural spans join a template and its variable at the invocation" {
-    try expectJoinedAt("pub use provider::invoke; const S: &str = provider::emit!(argument);", "provider");
+    try expectJoinedAt("pub use provider::invoke; const S: &str = provider::emit!(argument);", "provider", .{});
     try expectJoinedAt(
         \\use provider::invoke;
         \\macro_rules! emit { ($m:ident, $x:ident) => { $m!(marker $x) } }
         \\const S: &str = emit!(invoke, argument);
-    , "emit");
+    , "emit", .{});
     try expectJoinedAt(
         \\pub use provider::invoke;
         \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
         \\macro_rules! wrap { ($m:ident, $x:ident) => { concat!($m!(marker $x)) } }
         \\const S: &str = wrap!(invoke, argument);
-    , "wrap");
+    , "wrap", .{});
 }
 
-fn expectJoinedAt(source: S, invocation: S) !void {
+test "rust.host procedural spans distinguish eager captures at the same location" {
+    try expectJoinedAt(
+        \\pub use provider::invoke;
+        \\use provider::emit;
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\macro_rules! wrap { ($m:ident) => { concat!($m!(left), $m!(right)) } }
+        \\const S: &str = concat!(wrap!(emit));
+    , "emit", .{ .requests = 2, .symbol = "right", .at = "wrap!" });
+}
+
+test "rust.host procedural spans keep the first eager capture when forwarding identical tokens" {
+    try expectJoinedAt(
+        \\use provider::invoke;
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\macro_rules! relay { ($m:ident $x:ident) => { invoke!($m $x) } }
+        \\macro_rules! send { ($p:ident, $x:ident) => { $p!(marker $x) } }
+        \\macro_rules! wrap { ($m:ident, $p:ident) => { concat!($m!($p, same), $m!($p, same)) } }
+        \\const S: &str = concat!(wrap!(send, relay));
+    , "send", .{ .requests = 2, .symbol = "same", .at = "wrap!" });
+}
+
+fn expectJoinedAt(source: S, invocation: S, want: struct {
+    requests: usize = 1,
+    symbol: S = "argument",
+    at: S = "argument",
+}) !void {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var probe: SpanProbe = .{};
     _ = try probe.build(a, source);
+    try t.expectEqual(want.requests, probe.requests);
     const sent = probe.request.?;
     var input: [2]b.Tree = undefined;
     const trees = try b.decode(sent.input, &input);
+    try t.expectEqualStrings(want.symbol, trees[1].ident.symbol);
     const marker = trees[0].ident.span;
     const arg = trees[1].ident.span;
     const argument = sent.spans[@backingInt(arg) - 1];
-    try t.expectEqual(mem.find(u8, source, "argument").?, argument.start);
+    try t.expectEqual(mem.find(u8, source, want.at).?, argument.start);
     try t.expect(argument.variable != 0);
     var server: host.server.Server = .{ .a = a, .lists = a, .spans = sent.spans, .regions = sent.regions };
     const start = mem.findLast(u8, source, invocation).?;
