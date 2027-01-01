@@ -3976,25 +3976,57 @@ fn emitMul(c: *Lower, dst: Loc, x: ssa.Inst, narrow32: bool) CodegenError!Reg {
     if (mul_imm) |v| {
         const src = try c.regOr(lhs, target);
         if (direct) {
-            if (v == -1 and target == src) {
+            if (v == -1) {
+                if (target != src) {
+                    if (narrow32)
+                        try enc.movReg32(b, a, target, src)
+                    else
+                        try enc.movReg64(b, a, target, src);
+                }
                 if (narrow32)
                     try enc.neg32(b, a, target)
                 else
                     try enc.neg64(b, a, target);
                 return target;
             }
-            const lea_scale: ?enc.Scale = switch (v) {
-                3 => .x2,
-                5 => .x4,
-                9 => .x8,
-                else => null,
-            };
-            if (lea_scale) |s| {
-                if (narrow32)
-                    try enc.leaIndexed32(b, a, target, src, src, s, 0)
-                else
-                    try enc.leaIndexed64(b, a, target, src, src, s, 0);
-                return target;
+            if (v > 0) {
+                const uv: u32 = @intCast(v);
+                const shift: u8 = @ctz(uv);
+                const odd = uv >> @intCast(shift);
+                const lea_scale: ?enc.Scale = switch (odd) {
+                    3 => .x2,
+                    5 => .x4,
+                    9 => .x8,
+                    else => null,
+                };
+                if (lea_scale) |s| {
+                    if (narrow32) {
+                        try enc.leaIndexed32(b, a, target, src, src, s, 0);
+                        if (shift != 0) try enc.shlImm32(b, a, target, shift);
+                    } else {
+                        try enc.leaIndexed64(b, a, target, src, src, s, 0);
+                        if (shift != 0) try enc.shlImm64(b, a, target, shift);
+                    }
+                    return target;
+                }
+                const two_lea: ?[2]enc.Scale = switch (uv) {
+                    15 => .{ .x2, .x4 },
+                    25 => .{ .x4, .x4 },
+                    27 => .{ .x2, .x8 },
+                    45 => .{ .x4, .x8 },
+                    81 => .{ .x8, .x8 },
+                    else => null,
+                };
+                if (two_lea) |scales| {
+                    if (narrow32) {
+                        try enc.leaIndexed32(b, a, target, src, src, scales[0], 0);
+                        try enc.leaIndexed32(b, a, target, target, target, scales[1], 0);
+                    } else {
+                        try enc.leaIndexed64(b, a, target, src, src, scales[0], 0);
+                        try enc.leaIndexed64(b, a, target, target, target, scales[1], 0);
+                    }
+                    return target;
+                }
             }
         }
         if (narrow32)
@@ -9014,9 +9046,9 @@ test "x86 scaled SIB loads/stores, imul imm8/imm32, and frameless leaf functions
         }
         try t.expectEqual(@as(usize, 4), scaled_loads);
         try t.expectEqual(@as(usize, 4), scaled_stores);
-        // Verify imul imm8 (0x6b) and imm32 (0x69) emitted; only +0x8000_0000 needs 0x0f 0xaf.
+        // Verify imul imm8 (0x6b: 0, 1, -128, 127; -1 lowers to neg) and imm32 (0x69); only +0x8000_0000 needs 0x0f 0xaf.
         const imul_bytes = code.functionBytes(imul_id);
-        try t.expectEqual(@as(usize, 5), mem.count(u8, imul_bytes, "\x6b"));
+        try t.expectEqual(@as(usize, 4), mem.count(u8, imul_bytes, "\x6b"));
         try t.expectEqual(@as(usize, 4), mem.count(u8, imul_bytes, "\x69"));
         try t.expectEqual(@as(usize, 1), mem.count(u8, imul_bytes, "\x0f\xaf"));
         // Verify frameless leaf has no push/pop, while caller and high-pressure leaf keep standard frames.
@@ -12534,6 +12566,99 @@ test "x86 LEA multiply strength-reduces 3, 5, and 9 while keeping imul for other
                     const xv, const yv, const zv = row;
                     const exp = (xv *% 3 +% yv *% 5 +% zv *% 9) ^ (xv +% yv +% zv);
                     try t.expectEqual(exp, runLeaMul(xv, yv, zv));
+                }
+            }
+        }
+    }
+}
+
+test "x86 constant mul strength-reduces shifted 3/5/9, two-LEA products, and -1 across 64/32-bit" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+
+    const mul64_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "mul64_sr", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const z = try b.param(2);
+        const a24 = try b.mul(x, try b.constU64(24));
+        const a48 = try b.mul(y, try b.constU64(48));
+        const a40 = try b.mul(z, try b.constU64(40));
+        const a10 = try b.mul(x, try b.constU64(10));
+        const a15 = try b.mul(y, try b.constU64(15));
+        const a81 = try b.mul(z, try b.constU64(81));
+        const neg_x = try b.mul(x, try b.constU64(@bitCast(@as(i64, -1))));
+        const s1 = try b.add(try b.add(a24, a48), try b.add(a40, a10));
+        const s2 = try b.add(try b.add(a15, a81), neg_x);
+        try b.ret(try b.bitXor(try b.add(s1, s2), try b.add(x, y)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const mul32_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "mul32_sr", &.{ .u32, .u32 }, .u32);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const a24 = try b.mul(x, try b.constTyped(.u32, 24));
+        const a45 = try b.mul(y, try b.constTyped(.u32, 45));
+        const neg_y = try b.mul(y, try b.constTyped(.u32, 0xffff_ffff));
+        try b.ret(try b.add(try b.add(a24, a45), try b.bitXor(neg_y, x)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        for ([_]u32{ 0, ~@as(u32, 0) }) |withheld| {
+            const prev = regalloc.withheld;
+            regalloc.withheld = withheld;
+            defer regalloc.withheld = prev;
+
+            var cm = try compileModule(a, &m, mode);
+            defer cm.deinit(a);
+            for ([_]ssa.FnId{ mul64_id, mul32_id }) |fid| {
+                const bytes = cm.functionBytes(fid);
+                const dec = check.Decoder{ .code = bytes };
+                var imuls: usize = 0;
+                var pos: u32 = 0;
+                while (pos < bytes.len) {
+                    const s = dec.decode(pos).?;
+                    const op = bytes[skipRex(bytes, pos)];
+                    if (op == 0x69 or op == 0x6b) imuls += 1;
+                    pos = s.next;
+                }
+                try t.expectEqual(@as(usize, 0), imuls);
+            }
+
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var arena = try @import("jit.zig").JitArena.load(a, &cm);
+                defer arena.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run64 = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, mul64_id);
+                const run32 = try arena.getFn(*const fn (u32, u32) callconv(abi) u32, mul32_id);
+                for ([_][3]u64{
+                    .{ 0, 0, 0 },
+                    .{ 1, 2, 3 },
+                    .{ 0x1234_5678_9abc_def0, math.maxInt(u64), @as(u64, 1) << 63 },
+                }) |row| {
+                    const xv, const yv, const zv = row;
+                    const s1 = (xv *% 24) +% (yv *% 48) +% (zv *% 40) +% (xv *% 10);
+                    const s2 = (yv *% 15) +% (zv *% 81) +% (0 -% xv);
+                    try t.expectEqual((s1 +% s2) ^ (xv +% yv), run64(xv, yv, zv));
+                }
+                for ([_][2]u32{
+                    .{ 0, 0 },
+                    .{ 7, 19 },
+                    .{ math.maxInt(u32), 0x8000_0001 },
+                }) |row| {
+                    const xv, const yv = row;
+                    const exp = (xv *% 24) +% (yv *% 45) +% ((0 -% yv) ^ xv);
+                    try t.expectEqual(exp, run32(xv, yv));
                 }
             }
         }
