@@ -293,6 +293,7 @@ pub const RodataHook = struct {
     expected: []const Expected = &.{},
     expected_pos: usize = 0,
     is_dirty: []const bool = &.{},
+    in_cone: ?[]const bool = null,
     aborted: bool = false,
 
     fn place(self: *RodataHook, a: Allocator, module: *Module, fn_idx: usize, bytes: []const u8) !u32 {
@@ -432,7 +433,7 @@ fn hasEligibleCall(module: *const Module, f: *const Function, fn_idx: usize) boo
 }
 
 /// Read-only probe returning true iff `partialEvalFunc` will fold at least one call in `fn_idx`.
-fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize) !bool {
+fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize, allowed_fns: ?[]const bool) !bool {
     const f = &module.functions.items[fn_idx];
     if (f.machine != null or
         f.attrs.cold or
@@ -479,6 +480,7 @@ fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize) !bool {
         var all_ok = true;
         for (0..dom.count) |k| {
             var interp = env.interp;
+            interp.allowed_fns = allowed_fns;
             var run_args: [ssa.MAX_PARAMS + 1]Val = undefined;
             if (is_pair) {
                 run_args[0] = .{ .slot = interp.allocate(16, 16) catch {
@@ -494,6 +496,7 @@ fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize) !bool {
             }
             if (!all_ok) break;
             const ret = interp.call(target, run_args[0..cargs.len]) catch {
+                if (interp.disallowed_call != null) return error.CrossRoundAborted;
                 all_ok = false;
                 break;
             };
@@ -572,8 +575,10 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
         var res0: [max_domain]u64 = undefined;
         var res1: [max_domain]u64 = undefined;
         var all_ok = true;
+        const allowed_fns: ?[]const bool = if (rodata_hook) |h| (if (h.mode == .replay) h.in_cone else null) else null;
         for (0..dom.count) |k| {
             var interp = env.interp;
+            interp.allowed_fns = allowed_fns;
             var run_args: [ssa.MAX_PARAMS + 1]Val = undefined;
             if (is_pair) {
                 run_args[0] = .{ .slot = interp.allocate(16, 16) catch {
@@ -589,6 +594,10 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
             }
             if (!all_ok) break;
             const ret = interp.call(target, run_args[0..cargs.len]) catch {
+                if (interp.disallowed_call != null) {
+                    if (rodata_hook) |h| h.aborted = true;
+                    return error.CrossRoundAborted;
+                }
                 all_ok = false;
                 break;
             };
@@ -722,14 +731,16 @@ pub fn runModuleTracked(
 
     const hits = try s.alloc(bool, n);
     @memset(hits, false);
+    const allowed_fns: ?[]const bool = if (rodata_hook) |h| (if (h.mode == .replay) h.in_cone else null) else null;
     const ProbeBatch = struct {
         module: *const Module,
+        allowed_fns: ?[]const bool,
         hits: []bool,
         failed: ssa.jobs.First(anyerror),
 
         fn run(self: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
             if (self.failed.skips(id)) return;
-            const ok = probeFunc(core.allocator(), self.module, id) catch |err| {
+            const ok = probeFunc(core.allocator(), self.module, id, self.allowed_fns) catch |err| {
                 self.failed.put(lane, id, err);
                 return;
             };
@@ -738,11 +749,18 @@ pub fn runModuleTracked(
     };
     var batch: ProbeBatch = .{
         .module = module,
+        .allowed_fns = allowed_fns,
         .hits = hits,
         .failed = try .init(s, team),
     };
     try ssa.jobs.each(team, module, active[0..active_n], &batch, ProbeBatch.run);
-    try batch.failed.check();
+    batch.failed.check() catch |err| switch (err) {
+        error.CrossRoundAborted => {
+            if (rodata_hook) |h| h.aborted = true;
+            return 0;
+        },
+        else => return err,
+    };
 
     const first_pos: usize = for (active[0..active_n], 0..) |i, pos| {
         if (hits[i]) break pos;

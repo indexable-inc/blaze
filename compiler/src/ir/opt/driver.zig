@@ -450,6 +450,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             else
                 0;
             if (peval_hits != 0) {
+                if (recorder) |rec| try rec.notePevalModified(peval_mod);
                 for (modified, peval_mod, 0..) |*m, p, i| {
                     m.* = m.* or p;
                     if (p) effects_dirty[i] = true;

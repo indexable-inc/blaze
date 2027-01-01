@@ -53,6 +53,10 @@ pointers: [memory_bytes / 8]Value = @splat(.unknown),
 /// Where `mem` lies in its page, a multiple of 64. Without it a program learns nothing of the bits of an address.
 place: ?u64 = null,
 watch: ?*Watch = null,
+/// Optional per-function allowlist used by cross-round replay to abort if partial evaluation
+/// would interpret a function outside `Cone(Dirty)`.
+allowed_fns: ?[]const bool = null,
+disallowed_call: ?ssa.FnId = null,
 
 /// Is told what a run does, for a test that compares it with what was claimed of the function.
 pub const Watch = struct {
@@ -289,6 +293,12 @@ pub fn unary(op: ssa.Op, from: ssa.IrType, to: ssa.IrType, v: Value) Error!Value
 
 pub fn call(m: *Interp, id: ssa.FnId, args: []const Value) Error!Value {
     if (id >= m.module.functions.items.len) return error.Unknown;
+    if (m.allowed_fns) |allow| {
+        if (id >= allow.len or !allow[id]) {
+            m.disallowed_call = id;
+            return error.Unknown;
+        }
+    }
     return m.run(&m.module.functions.items[id], args);
 }
 
