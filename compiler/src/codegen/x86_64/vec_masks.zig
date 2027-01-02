@@ -1001,8 +1001,10 @@ test "x86 vec_masks rewrites byte-mask shrn (forward, backward, branchless) and 
                 try testing.expectEqual(@as(usize, 0), countPackuswb(bytes));
                 try testing.expect(!hasBytes(bytes, &swar_33));
             }
-            try testing.expectEqual(@as(usize, 2), countPmovmskb(img.functionBytes(fwd_id)));
-            try testing.expectEqual(@as(usize, 2), countPmovmskb(img.functionBytes(bwd_id)));
+            // `hoistBranchPrefixPass` deduplicates the identical `movdqu + pcmpeqb + pmovmskb` prefix
+            // shared by `edge` and `first`, leaving 1 `pmovmskb` in both forward and backward search.
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(fwd_id)));
+            try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(bwd_id)));
             try testing.expectEqual(@as(usize, 1), countPmovmskb(img.functionBytes(branchless_id)));
             try testing.expectEqual(@as(usize, if (cpu.avx2) 2 else 4), countPmovmskb(img.functionBytes(mask64_id)));
             // Escaping `shrn` must keep `packuswb` and not emit `pmovmskb`.

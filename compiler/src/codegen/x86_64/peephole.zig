@@ -4786,6 +4786,199 @@ fn compactZeroMovPass(
     }
 }
 
+fn stepReadsLoc(s: check.Step, loc: u8) bool {
+    if (loc == NO or loc == check.ZERO) return false;
+    if (s.a == loc or s.b == loc or s.c == loc or s.base == loc or s.index == loc) return true;
+    if (s.kind == .store and s.rd2 == loc) return true;
+    return false;
+}
+
+fn stepTouchesFp(s: check.Step) bool {
+    inline for (.{ s.rd, s.rd2, s.a, s.b, s.c }) |loc| {
+        if (loc >= FP and loc < FP + 32) return true;
+    }
+    return false;
+}
+
+fn stepTouchesMem(s: check.Step) bool {
+    return s.kind == .load or s.kind == .store or s.mem_arith != .none;
+}
+
+fn sameInstBytes(a: *const Inst, b: *const Inst) bool {
+    return a.len == b.len and mem.eql(u8, a.bytes[0..a.len], b.bytes[0..b.len]);
+}
+
+fn isHoistableBranchPrefix(it: *const Inst) bool {
+    if (it.dead or it.pinned or it.kind != .normal) return false;
+    if (it.ref_idx != NONE or it.jt_idx != NONE or it.len == 0) return false;
+    if (isBlockBoundary(it) or isRipRelative(it.bytes[0..it.len])) return false;
+    var at: usize = 0;
+    while (at < it.len) : (at += 1) {
+        switch (it.bytes[at]) {
+            0xf0, 0x64, 0x65 => return false,
+            0x66, 0xf2, 0xf3 => {},
+            else => break,
+        }
+    }
+    if (at < it.len and (it.bytes[at] & 0xf0) == 0x40) at += 1;
+    if (at >= it.len or it.bytes[at] == 0x86 or it.bytes[at] == 0x87) return false;
+    const s = it.step;
+    if (s.flags_in or s.flags_clobber or s.flags_ovf_only) return false;
+    if (s.rd == 4 or s.rd == SP or s.rd2 == 4 or s.rd2 == SP) return false;
+    if (stepTouchesMem(s) and s.base == NO and s.index == NO) return false;
+    return switch (s.kind) {
+        .move, .imm, .insert, .add, .op, .mask, .vzeroupper, .load, .store => true,
+        else => false,
+    };
+}
+
+fn isFusibleFlagSetter(prev: *const Inst) bool {
+    if (prev.dead or prev.kind != .normal or !clobbersAllStatusFlags(prev)) return false;
+    return !stepTouchesFp(prev.step);
+}
+
+fn canHoistBeforePrev(prev: *const Inst, x: *const Inst) bool {
+    if (prev.dead or prev.pinned or prev.kind != .normal) return false;
+    if (prev.ref_idx != NONE or prev.jt_idx != NONE) return false;
+    if (prev.cold != x.cold or prev.step.flags_in) return false;
+    if (prev.step.kind != .op and prev.step.kind != .load) return false;
+    if (prev.step.rd2 != NO or prev.step.rd == 4 or prev.step.rd == SP) return false;
+    if (!clobbersAllStatusFlags(prev)) return false;
+    if (stepTouchesMem(prev.step) and stepTouchesMem(x.step)) return false;
+    if (stepTouchesFp(prev.step) and (x.step.kind == .vzeroupper or stepTouchesMem(x.step))) return false;
+    if (stepReadsLoc(prev.step, x.step.rd) or stepReadsLoc(prev.step, x.step.rd2)) return false;
+    if (prev.step.rd != NO) {
+        if (stepReadsLoc(x.step, prev.step.rd)) return false;
+        if (x.step.rd == prev.step.rd or x.step.rd2 == prev.step.rd) return false;
+    }
+    return true;
+}
+
+fn worthBreakingFusion(
+    items: []const Inst,
+    incoming: []const u32,
+    fall_i: usize,
+    taken_i: usize,
+    hoisted: usize,
+) bool {
+    const nf = nextLive(items, fall_i);
+    const nt = nextLive(items, taken_i);
+    if (nt < items.len and items[nt].kind == .jmp and items[nt].ref_idx == NONE) return true;
+    if (nf < items.len and items[nf].kind == .jmp and items[nf].ref_idx == NONE) {
+        const after_nf = nextLive(items, nf);
+        if (items[nf].target_idx == after_nf or nt == after_nf or after_nf == taken_i) return true;
+    }
+    if (hoisted + 1 < 8 and
+        nf < items.len and
+        nt < items.len and
+        nf != nt and
+        incoming[nf] == 0 and
+        incoming[nt] == 0 and
+        isHoistableBranchPrefix(&items[nf]) and
+        isHoistableBranchPrefix(&items[nt]) and
+        !items[nf].step.flags_out and
+        sameInstBytes(&items[nf], &items[nt]))
+    {
+        return true;
+    }
+    return false;
+}
+
+/// Hoists identical non-control prefix instructions shared by a conditional branch's fallthrough
+/// and sole-predecessor taken arm ahead of the preceding pure flag-setter (preserving `cmp+jcc`
+/// macro-fusion) or ahead of `jcc` when flag-preserving and fusion is unaffected or a trampoline
+/// jump is exposed for `controlFlow` to eliminate.
+fn hoistBranchPrefixPass(
+    items: []Inst,
+    landing_pads: []const u32,
+    tables: []const DecodedTable,
+    incoming: []u32,
+) void {
+    recomputeIncoming(items, landing_pads, tables, incoming);
+    const entry = firstLive(items);
+    var i: usize = 0;
+    while (i < items.len) : (i += 1) {
+        if (items[i].dead or items[i].kind != .jcc or items[i].pinned) continue;
+        if (items[i].ref_idx != NONE or items[i].jt_idx != NONE) continue;
+        var jcc_idx = i;
+        var prev_opt: ?usize = if (incoming[jcc_idx] == 0) prevLive(items, jcc_idx) else null;
+        var can_before_prev = prev_opt != null;
+        var hoisted: usize = 0;
+        while (hoisted < 8) {
+            const jcc = &items[jcc_idx];
+            const fall_i = nextLive(items, jcc_idx);
+            const taken_i: usize = jcc.target_idx;
+            if (fall_i >= items.len or taken_i >= items.len or fall_i == taken_i) break;
+            if (taken_i == entry or taken_i == jcc_idx) break;
+            if (prev_opt) |p| if (taken_i == p) break;
+            if (incoming[fall_i] != 0 or incoming[taken_i] != 1) break;
+            const prev_taken = prevLive(items, taken_i) orelse break;
+            if (!isUnconditionalTerm(&items[prev_taken])) break;
+            const fall = &items[fall_i];
+            const taken = &items[taken_i];
+            if (fall.cold != jcc.cold) break;
+            if (!isHoistableBranchPrefix(fall) or !isHoistableBranchPrefix(taken)) break;
+            if (!sameInstBytes(fall, taken)) break;
+            const next_taken = nextLive(items, taken_i);
+            if (next_taken >= items.len or next_taken == jcc_idx or next_taken == fall_i) break;
+            if (prev_opt) |p| if (next_taken == p) break;
+
+            const use_prev = if (can_before_prev) blk: {
+                const p = prev_opt.?;
+                if (!canHoistBeforePrev(&items[p], fall)) break :blk false;
+                if (fall.step.flags_out) {
+                    const next_fall = nextLive(items, fall_i);
+                    if (next_fall >= items.len) break :blk false;
+                    if (!flagsDead(items, next_fall) or !flagsDead(items, next_taken)) break :blk false;
+                }
+                break :blk true;
+            } else false;
+
+            if (use_prev) {
+                const p = prev_opt.?;
+                const saved_prev = items[p];
+                var saved_jcc = items[jcc_idx];
+                const saved_x = items[fall_i];
+                saved_jcc.target_idx = @intCast(next_taken);
+                items[p] = saved_x;
+                items[jcc_idx] = saved_prev;
+                items[fall_i] = saved_jcc;
+                items[taken_i].dead = true;
+                incoming[taken_i] -= 1;
+                incoming[next_taken] +|= 1;
+                prev_opt = jcc_idx;
+                jcc_idx = fall_i;
+                hoisted += 1;
+                continue;
+            }
+
+            if (fall.step.flags_out) break;
+            const fusible_prev = if (can_before_prev)
+                isFusibleFlagSetter(&items[prev_opt.?])
+            else if (hoisted == 0)
+                if (prevLive(items, jcc_idx)) |p| isFusibleFlagSetter(&items[p]) else false
+            else
+                false;
+            if (fusible_prev and !worthBreakingFusion(items, incoming, fall_i, taken_i, hoisted)) {
+                break;
+            }
+            var saved_jcc = items[jcc_idx];
+            const saved_x = items[fall_i];
+            saved_jcc.target_idx = @intCast(next_taken);
+            items[jcc_idx] = saved_x;
+            items[fall_i] = saved_jcc;
+            items[taken_i].dead = true;
+            incoming[taken_i] -= 1;
+            incoming[next_taken] +|= 1;
+            can_before_prev = false;
+            prev_opt = null;
+            jcc_idx = fall_i;
+            hoisted += 1;
+        }
+        i = jcc_idx;
+    }
+}
+
 const LayoutSizes = struct { code_total: u32, total: u32 };
 
 /// Partitions trailing cold chunks `[cold_start .. live.len)` when unwind landings are present:
@@ -5324,6 +5517,7 @@ pub fn optimize(
     rmwMemAluPass(items, landing_pads, tables, incoming, patches.win);
     try redundantCmpPass(scratch, items, landing_pads, tables, incoming);
     compactZeroMovPass(items, landing_pads, tables, incoming);
+    hoistBranchPrefixPass(items, landing_pads, tables, incoming);
     var outlined = reordered_code;
     var live = try outlineColdBlocks(scratch, items, landing_calls, landing_pads, tables, incoming, &outlined);
     // Run a final control-flow cleanup in case instruction deletion or outlining exposed a fallthrough jump.
@@ -11516,5 +11710,223 @@ test "foldTestAllOnes and compactTestImm8 shrink test-imm and unlock downstream 
             &.{ 0x41, 0xf6, 0xc0, 0x01, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x95, 0xc0, 0xc3 },
             c_no_hoist_r8.items,
         );
+    }
+}
+
+test "hoistBranchPrefixPass hoists identical arm prefixes and eliminates jump trampolines" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Flag-writing `xor edi, edi` duplicated on both arms of `cmp rdx, r9; jae` hoists ahead of `cmp`,
+    //    preserving `cmp+jae` macro-fusion and letting `controlFlow` collapse both trampolines.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.cmpReg64(&c, a, .rdx, .r9);
+        try x86.enc.jccRel32(&c, a, .ae, 0);
+        const j_taken = c.items.len;
+        try x86.enc.xorReg32(&c, a, .rdi, .rdi);
+        try x86.enc.jmpRel32(&c, a, 0);
+        const j_fall = c.items.len;
+        try image.patch(&c, j_taken, @intCast(c.items.len));
+        try x86.enc.xorReg32(&c, a, .rdi, .rdi);
+        try x86.enc.jmpRel32(&c, a, 0);
+        const j_exit = c.items.len;
+        try image.patch(&c, j_fall, @intCast(c.items.len));
+        try x86.enc.addImm64(&c, a, .rdi, 1);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, j_exit, @intCast(c.items.len));
+        try x86.enc.addImm64(&c, a, .rdi, 2);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+
+        var want: ArrayListUnmanaged(u8) = .empty;
+        defer want.deinit(a);
+        try x86.enc.xorReg32(&want, a, .rdi, .rdi);
+        try x86.enc.cmpReg64(&want, a, .rdx, .r9);
+        try x86.enc.jccRel8(&want, a, .ae, 8);
+        try x86.enc.addImm64(&want, a, .rdi, 1);
+        try x86.enc.movReg64(&want, a, .rax, .rdi);
+        try x86.enc.ret(&want, a);
+        try x86.enc.addImm64(&want, a, .rdi, 2);
+        try x86.enc.movReg64(&want, a, .rax, .rdi);
+        try x86.enc.ret(&want, a);
+        try testing.expectEqualSlices(u8, want.items, c.items);
+    }
+
+    // 2. Multi-instruction identical prefix (`mov r10, rcx; xor edi, edi`) hoists in order ahead of `cmp`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.cmpReg64(&c, a, .rdx, .r9);
+        try x86.enc.jccRel32(&c, a, .e, 0);
+        const j_taken = c.items.len;
+        try x86.enc.movReg64(&c, a, .r10, .rcx);
+        try x86.enc.xorReg32(&c, a, .rdi, .rdi);
+        try x86.enc.jmpRel32(&c, a, 0);
+        const j_fall = c.items.len;
+        try image.patch(&c, j_taken, @intCast(c.items.len));
+        try x86.enc.movReg64(&c, a, .r10, .rcx);
+        try x86.enc.xorReg32(&c, a, .rdi, .rdi);
+        try x86.enc.jmpRel32(&c, a, 0);
+        const j_exit = c.items.len;
+        try image.patch(&c, j_fall, @intCast(c.items.len));
+        try x86.enc.addReg64(&c, a, .rdi, .r10);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, j_exit, @intCast(c.items.len));
+        try x86.enc.subReg64(&c, a, .r10, .rdi);
+        try x86.enc.movReg64(&c, a, .rax, .r10);
+        try x86.enc.ret(&c, a);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+
+        var want: ArrayListUnmanaged(u8) = .empty;
+        defer want.deinit(a);
+        try x86.enc.movReg64(&want, a, .r10, .rcx);
+        try x86.enc.xorReg32(&want, a, .rdi, .rdi);
+        try x86.enc.cmpReg64(&want, a, .rdx, .r9);
+        try x86.enc.jccRel8(&want, a, .e, 7);
+        try x86.enc.addReg64(&want, a, .rdi, .r10);
+        try x86.enc.movReg64(&want, a, .rax, .rdi);
+        try x86.enc.ret(&want, a);
+        try x86.enc.subReg64(&want, a, .r10, .rdi);
+        try x86.enc.movReg64(&want, a, .rax, .r10);
+        try x86.enc.ret(&want, a);
+        try testing.expectEqualSlices(u8, want.items, c.items);
+    }
+
+    // 3. Flag-preserving trampoline copy writing a `cmp`-read register hoists between `cmp` and `jcc`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.cmpReg64(&c, a, .rdi, .rsi);
+        try x86.enc.jccRel32(&c, a, .e, 0);
+        const j_taken = c.items.len;
+        try x86.enc.movReg64(&c, a, .rdi, .rcx);
+        try x86.enc.jmpRel32(&c, a, 0);
+        const j_fall = c.items.len;
+        try image.patch(&c, j_taken, @intCast(c.items.len));
+        try x86.enc.movReg64(&c, a, .rdi, .rcx);
+        try x86.enc.jmpRel32(&c, a, 0);
+        const j_exit = c.items.len;
+        try image.patch(&c, j_fall, @intCast(c.items.len));
+        try x86.enc.addImm64(&c, a, .rdi, 1);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, j_exit, @intCast(c.items.len));
+        try x86.enc.addImm64(&c, a, .rdi, 2);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+
+        var want: ArrayListUnmanaged(u8) = .empty;
+        defer want.deinit(a);
+        try x86.enc.cmpReg64(&want, a, .rdi, .rsi);
+        try x86.enc.movReg64(&want, a, .rdi, .rcx);
+        try x86.enc.jccRel8(&want, a, .e, 8);
+        try x86.enc.addImm64(&want, a, .rdi, 1);
+        try x86.enc.movReg64(&want, a, .rax, .rdi);
+        try x86.enc.ret(&want, a);
+        try x86.enc.addImm64(&want, a, .rdi, 2);
+        try x86.enc.movReg64(&want, a, .rax, .rdi);
+        try x86.enc.ret(&want, a);
+        try testing.expectEqualSlices(u8, want.items, c.items);
+    }
+
+    // 4. Negative controls:
+    //    (a) `xor` whose flags are observed (`sete al`) must NOT hoist ahead of `cmp`.
+    //    (b) `xor` writing a register read by `cmp` must NOT hoist.
+    //    (c) Single non-trampoline copy writing a `cmp`-read register keeps `cmp+jcc` macro-fusion intact.
+    //    (d) Taken target reachable by fallthrough (not sole predecessor) must NOT hoist.
+    {
+        var c_flags: ArrayListUnmanaged(u8) = .empty;
+        defer c_flags.deinit(a);
+        try x86.enc.cmpReg64(&c_flags, a, .rdx, .r9);
+        try x86.enc.jccRel8(&c_flags, a, .ae, 6);
+        try x86.enc.xorReg32(&c_flags, a, .rdi, .rdi);
+        try x86.enc.setccReg(&c_flags, a, .e, .rax);
+        try x86.enc.ret(&c_flags, a);
+        try x86.enc.xorReg32(&c_flags, a, .rdi, .rdi);
+        try x86.enc.movReg64(&c_flags, a, .rax, .rdi);
+        try x86.enc.ret(&c_flags, a);
+        const orig_flags = try a.dupe(u8, c_flags.items);
+        defer a.free(orig_flags);
+        try optimize(arena.allocator(), a, &c_flags, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_flags, c_flags.items);
+
+        var c_war: ArrayListUnmanaged(u8) = .empty;
+        defer c_war.deinit(a);
+        try x86.enc.cmpReg64(&c_war, a, .rdi, .r9);
+        try x86.enc.jccRel8(&c_war, a, .ae, 6);
+        try x86.enc.xorReg32(&c_war, a, .rdi, .rdi);
+        try x86.enc.movReg64(&c_war, a, .rax, .rdi);
+        try x86.enc.ret(&c_war, a);
+        try x86.enc.xorReg32(&c_war, a, .rdi, .rdi);
+        try x86.enc.addReg64(&c_war, a, .rax, .rdi);
+        try x86.enc.ret(&c_war, a);
+        const orig_war = try a.dupe(u8, c_war.items);
+        defer a.free(orig_war);
+        try optimize(arena.allocator(), a, &c_war, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_war, c_war.items);
+
+        var c_fuse: ArrayListUnmanaged(u8) = .empty;
+        defer c_fuse.deinit(a);
+        try x86.enc.cmpReg64(&c_fuse, a, .rdi, .rsi);
+        try x86.enc.jccRel8(&c_fuse, a, .e, 7);
+        try x86.enc.movReg64(&c_fuse, a, .rdi, .rcx);
+        try x86.enc.xorReg64(&c_fuse, a, .rdi, .r8);
+        try x86.enc.ret(&c_fuse, a);
+        try x86.enc.movReg64(&c_fuse, a, .rdi, .rcx);
+        try x86.enc.orReg64(&c_fuse, a, .rdi, .r8);
+        try x86.enc.ret(&c_fuse, a);
+        const orig_fuse = try a.dupe(u8, c_fuse.items);
+        defer a.free(orig_fuse);
+        try optimize(arena.allocator(), a, &c_fuse, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_fuse, c_fuse.items);
+
+        var c_fall: ArrayListUnmanaged(u8) = .empty;
+        defer c_fall.deinit(a);
+        try x86.enc.cmpReg64(&c_fall, a, .rdx, .r9);
+        try x86.enc.jccRel8(&c_fall, a, .ae, 5);
+        try x86.enc.xorReg32(&c_fall, a, .rdi, .rdi);
+        try x86.enc.movReg64(&c_fall, a, .rax, .rdi);
+        // Falls through into taken target!
+        try x86.enc.xorReg32(&c_fall, a, .rdi, .rdi);
+        try x86.enc.addImm64(&c_fall, a, .rax, 1);
+        try x86.enc.ret(&c_fall, a);
+        const orig_fall = try a.dupe(u8, c_fall.items);
+        defer a.free(orig_fall);
+        try optimize(arena.allocator(), a, &c_fall, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_fall, c_fall.items);
+
+        // (e) Shared store after `ucomisd` must NOT hoist ahead of `ucomisd` (hoists between `ucomisd` and `jcc`).
+        var c_fp_store: ArrayListUnmanaged(u8) = .empty;
+        defer c_fp_store.deinit(a);
+        // `ucomisd xmm0, xmm1` (`66 0f 2e c1`)
+        try c_fp_store.appendSlice(a, &.{ 0x66, 0x0f, 0x2e, 0xc1 });
+        try x86.enc.jccRel8(&c_fp_store, a, .e, 8);
+        try x86.enc.storeBase64(&c_fp_store, a, .rax, .rdi, 0);
+        try x86.enc.addImm64(&c_fp_store, a, .rax, 1);
+        try x86.enc.ret(&c_fp_store, a);
+        try x86.enc.storeBase64(&c_fp_store, a, .rax, .rdi, 0);
+        try x86.enc.addImm64(&c_fp_store, a, .rax, 2);
+        try x86.enc.ret(&c_fp_store, a);
+        try optimize(arena.allocator(), a, &c_fp_store, .{}, .strict, .{ .win = false });
+        var w_fp_store: ArrayListUnmanaged(u8) = .empty;
+        defer w_fp_store.deinit(a);
+        try w_fp_store.appendSlice(a, &.{ 0x66, 0x0f, 0x2e, 0xc1 });
+        try x86.enc.storeBase64(&w_fp_store, a, .rax, .rdi, 0);
+        try x86.enc.jccRel8(&w_fp_store, a, .e, 5);
+        try x86.enc.addImm64(&w_fp_store, a, .rax, 1);
+        try x86.enc.ret(&w_fp_store, a);
+        try x86.enc.addImm64(&w_fp_store, a, .rax, 2);
+        try x86.enc.ret(&w_fp_store, a);
+        try testing.expectEqualSlices(u8, w_fp_store.items, c_fp_store.items);
     }
 }
