@@ -20,6 +20,45 @@ pub fn xmmHome(loc: common.Loc) ?u4 {
     return if (loc.tag == .reg and loc.val >= FP) @intCast(loc.val - FP) else null;
 }
 
+/// Emits a zero-dependency 1-instruction vector idiom (`pxor`/`vpxor`/`vpxord` for 0,
+/// `pcmpeqd`/`vpcmpeqd`/`vpternlogd 0xff` for all-ones) when `val_id` is a matching constant.
+fn emitConstVecSplat(c: anytype, vl: evex.VL, op: ssa.VectorOp, val_id: u32, out: u5) !bool {
+    if (c.f.insts.items(.op)[val_id] != .const_u64) return false;
+    const lane_mask: u64 = switch (op) {
+        .splat => 0xff,
+        .vsplat32 => 0xffff_ffff,
+        .vsplat64 => math.maxInt(u64),
+        else => return false,
+    };
+    const masked = c.f.constValueAt(val_id) & lane_mask;
+    if (masked == 0) {
+        if (vl == .v512 or out >= 16) {
+            assert(c.cpu.avx512f);
+            if (vl != .v512) assert(c.cpu.avx512vl);
+            try evex.rr(c.b, c.a, 1, 1, false, vl, 0xef, out, out, out);
+        } else if (vl == .v256) {
+            try vexRRW(c, 1, 1, false, true, 0xef, @intCast(out), @intCast(out), @intCast(out));
+        } else {
+            try xmmRR(c, 0x66, 0xef, @intCast(out), @intCast(out));
+        }
+        return true;
+    }
+    if (masked == lane_mask) {
+        if (vl == .v512 or out >= 16) {
+            assert(c.cpu.avx512f);
+            if (vl != .v512) assert(c.cpu.avx512vl);
+            try evex.vpternlogd(c.b, c.a, vl, out, out, out, 0xff);
+        } else if (vl == .v256) {
+            if (!c.cpu.avx2) return false;
+            try vexRRW(c, 1, 1, false, true, 0x76, @intCast(out), @intCast(out), @intCast(out));
+        } else {
+            try xmmRR(c, 0x66, 0x76, @intCast(out), @intCast(out));
+        }
+        return true;
+    }
+    return false;
+}
+
 fn sseRex(b: anytype, a: Allocator, w: bool, r: u4, m: u4) !void {
     const p: u8 = 0x40 | (if (w) @as(u8, 8) else 0) | (@as(u8, r >> 3) << 2) | (m >> 3);
     if (p != 0x40) try b.append(a, p);
@@ -1245,8 +1284,8 @@ fn emitTwoOp(c: anytype, op: ssa.VectorOp, sse: BinarySse, args: []const u32) !v
     if (c.cpu.avx) {
         const lhs = try operandXmm(c, args[0], 0);
         var rhs = try operandXmm(c, args[1], 1);
-        // Self-VPXOR decodes as a zero immediate without reading its operand; stage rhs in xmm1.
-        if (op == .vxor128 and lhs == rhs) {
+        // Self-VPXOR / self-VPCMPEQD decode as immediate idioms without reading their operand; stage rhs in xmm1.
+        if ((op == .vxor128 or op == .veq_u32x4) and lhs == rhs) {
             const tmp: u5 = if (lhs == 1) 2 else 1;
             try xmmMov(c, tmp, rhs);
             rhs = tmp;
@@ -1259,15 +1298,15 @@ fn emitTwoOp(c: anytype, op: ssa.VectorOp, sse: BinarySse, args: []const u32) !v
     const lx: ?u4 = if (c.vecReg(args[0])) |r| @intCast(r) else null;
     const ry: ?u4 = if (c.vecReg(args[1])) |r| @intCast(r) else null;
     const rd: ?u4 = if (c.vecReg(args[2])) |r| @intCast(r) else null;
-    // Self-PXOR decodes as a zero immediate without reading its operand; stage rhs in xmm1 instead.
-    const self_xor = op == .vxor128 and rd != null and lx == rd and ry == rd;
+    // Self-PXOR / self-PCMPEQD decode as immediate idioms without reading their operand; stage rhs in xmm1 instead.
+    const self_const_idiom = (op == .vxor128 or op == .veq_u32x4) and rd != null and lx == rd and ry == rd;
     if (rd) |out| {
-        if (lx == out and !self_xor) {
+        if (lx == out and !self_const_idiom) {
             const rhs: u4 = @intCast(try operandXmm(c, args[1], 1));
             return xmmRR(c, sse.prefix, sse.opcode, out, rhs);
         }
         const fp_nan_ordered = op == .vadd_f32x4 or op == .vadd_f64x2 or op == .vmul_f32x4 or op == .vmul_f64x2;
-        if (ry == out and !op.ordered() and !fp_nan_ordered and !self_xor) {
+        if (ry == out and !op.ordered() and !fp_nan_ordered and !self_const_idiom) {
             const lhs: u4 = @intCast(try operandXmm(c, args[0], 1));
             return xmmRR(c, sse.prefix, sse.opcode, out, lhs);
         }
@@ -1905,7 +1944,7 @@ fn vectorWide(
         }
         const lhs = try operandVec(c, vl, args[0], 0);
         var rhs = try operandVec(c, vl, args[1], 1);
-        if (op == .vxor128 and lhs == rhs) {
+        if ((op == .vxor128 or op == .veq_u32x4) and lhs == rhs) {
             const tmp: u5 = if (lhs == 1) 2 else 1;
             try vecMov(c, vl, tmp, rhs);
             rhs = tmp;
@@ -1963,26 +2002,36 @@ fn vectorWide(
         },
         .vsplat64, .vsplat32, .splat => {
             const out: u5 = c.vecReg(args[1]) orelse 0;
-            try c.read(args[0], .rax);
-            if (vl == .v512) {
-                switch (op) {
-                    .vsplat64 => try evex.vpbroadcastqGpr(b, a, .v512, out, .rax),
-                    .vsplat32 => try evex.vpbroadcastdGpr(b, a, .v512, out, .rax),
-                    .splat => {
-                        if (!c.cpu.avx512bw) return error.UnsupportedOp;
-                        try evex.vpbroadcastbGpr(b, a, .v512, out, .rax);
-                    },
-                    else => unreachable,
-                }
-            } else {
-                try xmmFromGpr(c, op == .vsplat64, out, .rax);
-                const bc_op: u8 = switch (op) {
-                    .vsplat64 => 0x59,
-                    .vsplat32 => 0x58,
-                    .splat => 0x78,
-                    else => unreachable,
+            if (!try emitConstVecSplat(c, vl, op, args[0], out)) {
+                const src_gpr: enc.Reg = if (!c.strict)
+                    gpHome(c.loc[args[0]]) orelse blk: {
+                        try c.read(args[0], .rax);
+                        break :blk .rax;
+                    }
+                else blk: {
+                    try c.read(args[0], .rax);
+                    break :blk .rax;
                 };
-                try vpbroadcast(c, bc_op, out, out);
+                if (vl == .v512) {
+                    switch (op) {
+                        .vsplat64 => try evex.vpbroadcastqGpr(b, a, .v512, out, src_gpr),
+                        .vsplat32 => try evex.vpbroadcastdGpr(b, a, .v512, out, src_gpr),
+                        .splat => {
+                            if (!c.cpu.avx512bw) return error.UnsupportedOp;
+                            try evex.vpbroadcastbGpr(b, a, .v512, out, src_gpr);
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    try xmmFromGpr(c, op == .vsplat64, out, src_gpr);
+                    const bc_op: u8 = switch (op) {
+                        .vsplat64 => 0x59,
+                        .vsplat32 => 0x58,
+                        .splat => 0x78,
+                        else => unreachable,
+                    };
+                    try vpbroadcast(c, bc_op, out, out);
+                }
             }
             if (c.vecReg(args[1]) == null) try storeVec(c, vl, args[1], 0);
             return;
@@ -2535,47 +2584,57 @@ pub fn vector(
         },
         .vsplat64, .vsplat32, .splat, .viota64 => {
             const out: u5 = c.vecReg(args[1]) orelse 0;
-            try c.read(args[0], .rax);
-            switch (op) {
-                .vsplat64 => {
-                    try xmmFromGpr(c, true, out, .rax);
-                    if (out >= 16)
-                        try evex.rr(b, a, 1, 1, true, .v128, 0x6c, out, out, out)
-                    else
-                        try xmmRR(c, 0x66, 0x6c, @intCast(out), @intCast(out));
-                },
-                .vsplat32 => {
-                    try xmmFromGpr(c, false, out, .rax);
-                    if (out >= 16)
-                        try evex.rri(b, a, 1, 1, false, .v128, 0x70, out, 0, out, 0x00)
-                    else
-                        try xmmRRI(c, 0x66, 0x70, @intCast(out), @intCast(out), 0x00);
-                },
-                .splat => {
-                    if (out >= 16 and c.cpu.avx512bw) {
-                        try xmmFromGpr(c, false, out, .rax);
-                        try evex.rr(b, a, 1, 1, false, .v128, 0x60, out, out, out);
-                        try evex.rr(b, a, 1, 1, false, .v128, 0x61, out, out, out);
-                        try evex.rri(b, a, 1, 1, false, .v128, 0x70, out, 0, out, 0x00);
-                    } else {
-                        const work: u4 = if (out >= 16) 0 else @intCast(out);
-                        try xmmFromGpr(c, false, work, .rax);
-                        try xmmRR(c, 0x66, 0x60, work, work);
-                        try xmmRR(c, 0x66, 0x61, work, work);
-                        try xmmRRI(c, 0x66, 0x70, work, work, 0x00);
-                        if (out >= 16) try xmmMov(c, out, 0);
+            if (op == .viota64 or !try emitConstVecSplat(c, .v128, op, args[0], out)) {
+                const src_gpr: enc.Reg = if (op != .viota64 and !c.strict)
+                    gpHome(c.loc[args[0]]) orelse blk: {
+                        try c.read(args[0], .rax);
+                        break :blk .rax;
                     }
-                },
-                .viota64 => {
-                    try xmmFromGpr(c, true, out, .rax);
-                    try enc.addImm64(b, a, .rax, 1);
-                    try xmmFromGpr(c, true, 1, .rax);
-                    if (out >= 16)
-                        try evex.rr(b, a, 1, 1, true, .v128, 0x6c, out, out, 1)
-                    else
-                        try xmmRR(c, 0x66, 0x6c, @intCast(out), 1);
-                },
-                else => unreachable,
+                else blk: {
+                    try c.read(args[0], .rax);
+                    break :blk .rax;
+                };
+                switch (op) {
+                    .vsplat64 => {
+                        try xmmFromGpr(c, true, out, src_gpr);
+                        if (out >= 16)
+                            try evex.rr(b, a, 1, 1, true, .v128, 0x6c, out, out, out)
+                        else
+                            try xmmRR(c, 0x66, 0x6c, @intCast(out), @intCast(out));
+                    },
+                    .vsplat32 => {
+                        try xmmFromGpr(c, false, out, src_gpr);
+                        if (out >= 16)
+                            try evex.rri(b, a, 1, 1, false, .v128, 0x70, out, 0, out, 0x00)
+                        else
+                            try xmmRRI(c, 0x66, 0x70, @intCast(out), @intCast(out), 0x00);
+                    },
+                    .splat => {
+                        if (out >= 16 and c.cpu.avx512bw) {
+                            try xmmFromGpr(c, false, out, src_gpr);
+                            try evex.rr(b, a, 1, 1, false, .v128, 0x60, out, out, out);
+                            try evex.rr(b, a, 1, 1, false, .v128, 0x61, out, out, out);
+                            try evex.rri(b, a, 1, 1, false, .v128, 0x70, out, 0, out, 0x00);
+                        } else {
+                            const work: u4 = if (out >= 16) 0 else @intCast(out);
+                            try xmmFromGpr(c, false, work, src_gpr);
+                            try xmmRR(c, 0x66, 0x60, work, work);
+                            try xmmRR(c, 0x66, 0x61, work, work);
+                            try xmmRRI(c, 0x66, 0x70, work, work, 0x00);
+                            if (out >= 16) try xmmMov(c, out, 0);
+                        }
+                    },
+                    .viota64 => {
+                        try xmmFromGpr(c, true, out, .rax);
+                        try enc.addImm64(b, a, .rax, 1);
+                        try xmmFromGpr(c, true, 1, .rax);
+                        if (out >= 16)
+                            try evex.rr(b, a, 1, 1, true, .v128, 0x6c, out, out, 1)
+                        else
+                            try xmmRR(c, 0x66, 0x6c, @intCast(out), 1);
+                    },
+                    else => unreachable,
+                }
             }
             if (c.vecReg(args[1]) == null) try storeXmm(c, args[1], 0);
             return;

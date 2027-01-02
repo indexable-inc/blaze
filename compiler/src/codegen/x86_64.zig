@@ -21442,3 +21442,181 @@ test "x86 scalar loads and stores address remat stack offsets directly" {
         }
     }
 }
+
+test "x86 movImmAuto encodes negative i32 constants with 7-byte sign-extended mov and vsplat uses zero/all-ones idioms" {
+    const t = testing;
+    const a = t.allocator;
+
+    // 1. Direct encoding + regalloc_decode verification of `enc.movImmAuto` across i32/u32/i64 boundaries.
+    const ImmCase = struct { reg: enc.Reg, val: u64, want_len: usize };
+    const cases = [_]ImmCase{
+        .{ .reg = .rax, .val = 0, .want_len = 5 },
+        .{ .reg = .r10, .val = 0xffff_ffff, .want_len = 6 },
+        .{ .reg = .rax, .val = @bitCast(@as(i64, -1)), .want_len = 7 },
+        .{ .reg = .r10, .val = @bitCast(@as(i64, -65)), .want_len = 7 },
+        .{ .reg = .rax, .val = @bitCast(@as(i64, math.minInt(i32))), .want_len = 7 },
+        .{ .reg = .rax, .val = @bitCast(@as(i64, math.minInt(i32)) - 1), .want_len = 10 },
+        .{ .reg = .r10, .val = 0x1_0000_0000, .want_len = 10 },
+    };
+    for (cases) |tc| {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try enc.movImmAuto(&code, a, tc.reg, tc.val);
+        try t.expectEqual(tc.want_len, code.items.len);
+        const dec = check.Decoder{ .code = code.items };
+        const step = dec.decode(0).?;
+        try t.expectEqual(@as(u32, @intCast(tc.want_len)), step.next);
+        try t.expectEqual(.imm, step.kind);
+        try t.expectEqual(tc.val, step.imm);
+    }
+
+    // 2. End-to-end SSA compilation + regalloc_check + live JIT execution for negative i32 constants,
+    //    128-bit & 256-bit zero/all-ones vector splats (including masked sub-word constants), and direct GP splat.
+    var m128: ssa.Module = .{};
+    defer m128.deinit(a);
+
+    const fn_neg_consts = blk: {
+        var b = try ssa.SsaBuilder.init(a, "neg_consts", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const sel = try b.param(0);
+        const c_m1 = try b.constU64(@bitCast(@as(i64, -1)));
+        const c_min = try b.constU64(@bitCast(@as(i64, math.minInt(i32))));
+        const c_lo = try b.constU64(@bitCast(@as(i64, math.minInt(i32)) - 1));
+        const r0 = try b.select(.u64, try b.cmp(.cmp_eq, sel, try b.constU64(0)), c_m1, c_min);
+        try b.ret(try b.select(.u64, try b.cmp(.cmp_eq, sel, try b.constU64(2)), c_lo, r0));
+        break :blk try m128.addFunction(a, try b.finish());
+    };
+
+    const fn_splat_128 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "splat_128", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const out = try b.param(0);
+        const dyn = try b.param(1);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        const s2 = try b.stackAlloc(16, 16);
+        const s3 = try b.stackAlloc(16, 16);
+        const s4 = try b.stackAlloc(16, 16);
+        const s5 = try b.stackAlloc(16, 16);
+        const s6 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vsplat64, try b.constU64(0), ssa.NONE, s0);
+        _ = try b.vector(.vsplat64, try b.constU64(math.maxInt(u64)), ssa.NONE, s1);
+        _ = try b.vector(.vsplat32, try b.constU64(0x1234_ffff_ffff), ssa.NONE, s2);
+        _ = try b.vector(.splat, try b.constU64(0xabff), ssa.NONE, s3);
+        _ = try b.vector(.splat, try b.constU64(0xab00), ssa.NONE, s4);
+        _ = try b.vector(.vsplat64, dyn, ssa.NONE, s5);
+        _ = try b.vector(.veq_u32x4, s5, s5, s6);
+        _ = try b.vector(.vstore128, s0, out, ssa.NONE);
+        _ = try b.vector(.vstore128, s1, try b.add(out, try b.constU64(16)), ssa.NONE);
+        _ = try b.vector(.vstore128, s2, try b.add(out, try b.constU64(32)), ssa.NONE);
+        _ = try b.vector(.vstore128, s3, try b.add(out, try b.constU64(48)), ssa.NONE);
+        _ = try b.vector(.vstore128, s4, try b.add(out, try b.constU64(64)), ssa.NONE);
+        _ = try b.vector(.vstore128, s5, try b.add(out, try b.constU64(80)), ssa.NONE);
+        _ = try b.vector(.vstore128, s6, try b.add(out, try b.constU64(96)), ssa.NONE);
+        try b.ret(ssa.NONE);
+        break :blk try m128.addFunction(a, try b.finish());
+    };
+
+    var m256: ssa.Module = .{};
+    defer m256.deinit(a);
+    const fn_splat_256 = blk: {
+        var b = try ssa.SsaBuilder.init(a, "splat_256", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const out = try b.param(0);
+        const dyn = try b.param(1);
+        const s0 = try b.stackAlloc(32, 32);
+        const s1 = try b.stackAlloc(32, 32);
+        const s2 = try b.stackAlloc(32, 32);
+        _ = try b.vector(.vsplat64, try b.constU64(0), ssa.NONE, s0);
+        _ = try b.vector(.vsplat64, try b.constU64(math.maxInt(u64)), ssa.NONE, s1);
+        _ = try b.vector(.vsplat64, dyn, ssa.NONE, s2);
+        _ = try b.vector(.vstore128, s0, out, ssa.NONE);
+        _ = try b.vector(.vstore128, s1, try b.add(out, try b.constU64(32)), ssa.NONE);
+        _ = try b.vector(.vstore128, s2, try b.add(out, try b.constU64(64)), ssa.NONE);
+        try b.ret(ssa.NONE);
+        var f = try b.finish();
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, *aux_ptr| {
+            if (op == .vector) aux_ptr.* = ssa.VectorOp.decode(aux_ptr.*).?.encodeWide();
+        }
+        break :blk try m256.addFunction(a, f);
+    };
+
+    const hasMovAbs = struct {
+        fn scan(bytes: []const u8) usize {
+            const dec = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var cnt: usize = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos) orelse break;
+                if (s.next - pos == 10 and (bytes[pos] == 0x48 or bytes[pos] == 0x49) and
+                    bytes[pos + 1] >= 0xb8 and bytes[pos + 1] <= 0xbf)
+                {
+                    cnt += 1;
+                }
+                pos = s.next;
+            }
+            return cnt;
+        }
+    }.scan;
+
+    const zeros16: [16]u8 = @splat(0);
+    const ones48: [48]u8 = @splat(0xff);
+    const zeros32: [32]u8 = @splat(0);
+    const ones32: [32]u8 = @splat(0xff);
+
+    for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code_sse = try compileModuleFor(a, &m128, mode, .{});
+        defer code_sse.deinit(a);
+        // Only `c_lo` (`minInt(i32) - 1`) should emit a 10-byte `movabs` in `fn_neg_consts`; `c_m1` and `c_min` use 7-byte `c7`.
+        try t.expectEqual(@as(usize, 1), hasMovAbs(code_sse.functionBytes(fn_neg_consts)));
+        try t.expectEqual(@as(usize, 0), hasMovAbs(code_sse.functionBytes(fn_splat_128)));
+
+        var code_avx2 = try compileModuleFor(a, &m256, mode, .{ .avx = true, .avx2 = true });
+        defer code_avx2.deinit(a);
+        try t.expectEqual(@as(usize, 0), hasMovAbs(code_avx2.functionBytes(fn_splat_256)));
+
+        if (mode == .native and comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code_sse);
+            defer arena.deinit();
+            const runNeg = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, fn_neg_consts);
+            try t.expectEqual(@as(u64, @bitCast(@as(i64, -1))), runNeg(0));
+            try t.expectEqual(@as(u64, @bitCast(@as(i64, math.minInt(i32)))), runNeg(1));
+            try t.expectEqual(@as(u64, @bitCast(@as(i64, math.minInt(i32)) - 1)), runNeg(2));
+
+            const runSplat128 = try arena.getFn(
+                *const fn (*[112]u8, u64) callconv(.{ .x86_64_sysv = .{} }) void,
+                fn_splat_128,
+            );
+            var buf128: [112]u8 = @splat(0x55);
+            runSplat128(&buf128, 0x0123_4567_89ab_cdef);
+            try t.expectEqualSlices(u8, &zeros16, buf128[0..16]);
+            try t.expectEqualSlices(u8, &ones48, buf128[16..64]);
+            try t.expectEqualSlices(u8, &zeros16, buf128[64..80]);
+            try t.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), mem.readInt(u64, buf128[80..88], .little));
+            try t.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), mem.readInt(u64, buf128[88..96], .little));
+            try t.expectEqualSlices(u8, ones48[0..16], buf128[96..112]);
+
+            if (CpuFeatures.native().avx2) {
+                var arena2 = try @import("jit.zig").JitArena.load(a, &code_avx2);
+                defer arena2.deinit();
+                const runSplat256 = try arena2.getFn(
+                    *const fn (*[96]u8, u64) callconv(.{ .x86_64_sysv = .{} }) void,
+                    fn_splat_256,
+                );
+                var buf256: [96]u8 = @splat(0x55);
+                runSplat256(&buf256, 0xfedc_ba98_7654_3210);
+                try t.expectEqualSlices(u8, &zeros32, buf256[0..32]);
+                try t.expectEqualSlices(u8, &ones32, buf256[32..64]);
+                for (0..4) |lane| {
+                    try t.expectEqual(
+                        @as(u64, 0xfedc_ba98_7654_3210),
+                        mem.readInt(u64, buf256[64 + lane * 8 ..][0..8], .little),
+                    );
+                }
+            }
+        }
+    }
+}

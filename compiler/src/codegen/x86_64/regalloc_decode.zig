@@ -943,7 +943,12 @@ fn instruction(r: *Reader) ?Step {
             return s;
         },
         0xc6, 0xc7 => {
-            if (rm != NO or m.reg != 0) return null;
+            if (m.reg != 0) return null;
+            if (op == 0xc7 and rm != NO) {
+                if (!r.wide or prefix != .none or rm == SP) return null;
+                return .{ .kind = .imm, .rd = rm, .imm = @bitCast(@as(i64, r.int(i32))) };
+            }
+            if (rm != NO) return null;
             if (op == 0xc6 and (r.wide or prefix != .none)) return null;
             if (op == 0xc7 and r.wide and prefix != .none) return null;
             const store_width: u8 = if (op == 0xc6) 1 else width;
@@ -1365,8 +1370,9 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             return .{ .kind = .op, .rd = n, .a = n, .upper = op == 0x73 and ext == 3 and count == 8 };
         },
         0xd7 => return if (gpr(m.reg) == SP) null else .{ .kind = .op, .rd = gpr(m.reg), .a = n },
-        0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0 } else two,
-        0x74...0x76, 0xd4, 0xd5, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => return two,
+        0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0, .width = 16 } else two,
+        0x76 => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = math.maxInt(u64), .width = 16 } else two,
+        0x74, 0x75, 0xd4, 0xd5, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => return two,
         0x60...0x62, 0x64...0x6b, 0x6c, 0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => {
             var s = two;
             s.order = .arith;
@@ -1861,7 +1867,20 @@ fn decodeVexBody(
             .b = rm_x,
             .width = vec_width,
         },
-        0x74...0x76,
+        0x76 => if (vvvv == m.rm) .{
+            .kind = .imm,
+            .rd = reg_x,
+            .imm = math.maxInt(u64),
+            .width = vec_width,
+        } else .{
+            .kind = .op,
+            .rd = reg_x,
+            .a = vvvv_x,
+            .b = rm_x,
+            .width = vec_width,
+        },
+        0x74,
+        0x75,
         0xd4,
         0xd5,
         0xda,
@@ -2033,6 +2052,8 @@ fn decodeEvex(r: *Reader) ?Step {
         }
         if (op == 0x25) {
             const imm = r.byte();
+            if (imm == 0x00) return .{ .kind = .imm, .rd = reg_x, .imm = 0, .width = vec_width };
+            if (imm == 0xff) return .{ .kind = .imm, .rd = reg_x, .imm = math.maxInt(u64), .width = vec_width };
             // Bitwise select `0xca`: `(reg & vvvv) | (~reg & rm)` where `reg` is mask, `vvvv` is yes, `rm` is no.
             if (imm == 0xca) {
                 return .{

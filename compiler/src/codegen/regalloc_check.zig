@@ -638,6 +638,8 @@ const State = struct {
     wide_fp: u32 = 0,
     /// FP registers (`0..31`) whose last write in this block wrote a 512-bit (`width >= 64`) value.
     wide512_fp: u32 = 0,
+    /// Proven constant-fill width in bytes (`0`, `16`, `32`, `64`) for each FP register (`0..31`).
+    const_fp_width: [32]u8 = @splat(0),
     /// FP registers (`0..31`) whose upper 128 bits were cleared (`vzeroupper` or a `<32B` write) since block entry.
     upper_lost: u32 = 0,
     /// FP registers (`0..31`) whose upper 256 bits were cleared (`vzeroupper` or a `<64B` write) since block entry.
@@ -1433,6 +1435,10 @@ pub fn For(comptime Isa: type) type {
                 .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
+                    if (r >= FP and r < FLAGS and c.s.const_fp_width[r - FP] >= 16) {
+                        const bits = c.constBits(cell) orelse return c.fail(.wrong_constant, r, NONE, cell);
+                        if (c.constSplatMatches(r, bits, null)) |dep| break :blk dep;
+                    }
                     for (c.ids[0..c.n], 0..) |v, k| {
                         if (c.holds(cell, id(v)) == true) {
                             // A repeated floating input can stay in a spare register.
@@ -1470,6 +1476,39 @@ pub fn For(comptime Isa: type) type {
             const op = c.ops[c.first];
             const offset = if (op.isLoad()) c.rhs[c.first] else if (op.isStore()) c.aux[c.first] else return null;
             return if (offset >> 24 != 0) offset else null;
+        }
+
+        /// Exact zero / all-ones constant vector splat (`pxor`/`vpxor`/`pcmpeqd`/`vpcmpeqd`/`vpternlogd 0xff`).
+        fn constSplatMatches(c: *const Self, r: u8, bits: u64, want_dst: ?u32) ?u28 {
+            if (!c.in.abi.x86 or r < FP or r >= FLAGS or c.last != c.first + 1 or
+                !c.inlineCall(c.first) or c.ops[c.first] != .vector)
+            {
+                return null;
+            }
+            const vop = c.vectorOp(c.first) orelse return null;
+            const lane_mask: u64 = switch (vop) {
+                .splat => 0xff,
+                .vsplat32 => 0xffff_ffff,
+                .vsplat64 => math.maxInt(u64),
+                else => return null,
+            };
+            const args = c.in.f.callArgsOf(c.first);
+            if (args.len != 2 or c.ops[args[0]] != .const_u64 or args[1] >= c.ops.len) return null;
+            if (want_dst) |dst_slot| if (args[1] != dst_slot) return null;
+            const want_bytes: u8 = if (c.ops[args[1]] == .stack_alloc)
+                @intCast(@min(64, c.lhs[args[1]]))
+            else if (ssa.VectorOp.isWide512(c.aux[c.first]))
+                64
+            else if (ssa.VectorOp.isWide(c.aux[c.first]))
+                32
+            else
+                16;
+            if (c.s.const_fp_width[r - FP] < want_bytes) return null;
+            const masked = c.in.f.constValueAt(args[0]) & lane_mask;
+            if ((bits == 0 and masked == 0) or (bits == math.maxInt(u64) and masked == lane_mask)) {
+                return c.leaf(args[0]);
+            }
+            return null;
         }
 
         /// SSE2 widens with a zero vector and counts bits or masks byte shifts with broadcast masks.
@@ -2100,6 +2139,7 @@ pub fn For(comptime Isa: type) type {
                 const ok = switch (cell.tag) {
                     .temp => (c.s.wide512_fp & bit) != 0,
                     .in, .object => (c.s.upper256_lost & bit) == 0,
+                    .constant => c.s.const_fp_width[r - FP] >= want,
                     else => true,
                 };
                 if (!ok) return c.fail(.wrong_value, r, c.first, cell);
@@ -2107,6 +2147,7 @@ pub fn For(comptime Isa: type) type {
                 const ok = switch (cell.tag) {
                     .temp => (c.s.wide_fp & bit) != 0,
                     .in, .object => (c.s.upper_lost & bit) == 0,
+                    .constant => c.s.const_fp_width[r - FP] >= want,
                     else => true,
                 };
                 if (!ok) return c.fail(.wrong_value, r, c.first, cell);
@@ -2123,6 +2164,13 @@ pub fn For(comptime Isa: type) type {
                 c.s.kmask_width[s.rd - K0] = s.width;
             } else if (s.kind != .vzeroupper and s.rd >= FP and s.rd < FLAGS) {
                 const bit: u32 = @as(u32, 1) << @intCast(s.rd - FP);
+                const rd_fp = s.rd - FP;
+                c.s.const_fp_width[rd_fp] = if (s.kind == .imm)
+                    s.width
+                else if (s.kind == .move and s.a >= FP and s.a < FLAGS)
+                    @min(s.width, c.s.const_fp_width[s.a - FP])
+                else
+                    0;
                 if (s.width >= 64) {
                     c.s.wide_fp |= bit;
                     c.s.wide512_fp |= bit;
@@ -2150,6 +2198,7 @@ pub fn For(comptime Isa: type) type {
                         const wide_obj = cell.tag == .object and c.lhs[cell.val] > 16;
                         const wide_tmp = cell.tag == .temp and (c.s.wide_fp & bit) != 0;
                         if (wide_obj or wide_tmp) c.write(r, .junk);
+                        if (c.s.const_fp_width[k] > 16) c.s.const_fp_width[k] = 16;
                     }
                     c.s.wide_fp &= ~@as(u32, 0xffff);
                     c.s.wide512_fp &= ~@as(u32, 0xffff);
@@ -3275,6 +3324,17 @@ pub fn For(comptime Isa: type) type {
                 }
                 try c.addressed(s, where);
                 if (s.width >= 32 and r >= FP and r < FLAGS) try c.checkVecWidth(r, s.width);
+                if (c.block != NONE and c.inlineCall(c.first) and r >= FP and r < FLAGS and
+                    c.s.regs[r].tag == .constant)
+                {
+                    if (c.vectorOp(c.first)) |vop| {
+                        if (vop == .splat or vop == .vsplat32 or vop == .vsplat64) {
+                            if (c.s.const_fp_width[r - FP] < s.width) {
+                                return c.fail(.wrong_constant, r, c.first, c.s.regs[r]);
+                            }
+                        }
+                    }
+                }
                 const data = try c.read(r);
                 if (c.block != NONE and c.inlineCall(c.first)) {
                     const want_store_width: u8 = if (c.vectorOp(c.first)) |vop| blk: {
@@ -3283,7 +3343,12 @@ pub fn For(comptime Isa: type) type {
                         if (vop.vectorResult()) break :blk @intCast(vop.slotBytes(aux, vop.arity() - 1));
                         break :blk 0;
                     } else 0;
-                    if (want_store_width > 16 and s.width != want_store_width) {
+                    const check_exact_width = want_store_width > 16 or
+                        if (c.vectorOp(c.first)) |vop|
+                            (vop == .splat or vop == .vsplat32 or vop == .vsplat64)
+                        else
+                            false;
+                    if (check_exact_width and want_store_width != 0 and s.width != want_store_width) {
                         return c.fail(.wrong_value, r, c.first, if (r < 64) c.s.regs[r] else .junk);
                     }
                     if (k == 0) {
@@ -3467,6 +3532,7 @@ pub fn For(comptime Isa: type) type {
             }
             c.s.wide_fp = 0;
             c.s.wide512_fp = 0;
+            @memset(&c.s.const_fp_width, 0);
             c.s.upper_lost = 0xffff_ffff;
             c.s.upper256_lost = 0xffff_ffff;
             c.s.regs[FLAGS] = .junk;
@@ -3678,6 +3744,9 @@ pub fn For(comptime Isa: type) type {
             }
             c.s.wide_fp &= other.wide_fp;
             c.s.wide512_fp &= other.wide512_fp;
+            for (&c.s.const_fp_width, other.const_fp_width, 0..) |*w, ow, k| {
+                w.* = if (c.s.regs[FP + k].tag == .constant) @min(w.*, ow) else 0;
+            }
             c.s.upper_lost |= other.upper_lost;
             c.s.upper256_lost |= other.upper256_lost;
             c.s.res_upper_ok &= other.res_upper_ok;
@@ -3771,6 +3840,16 @@ pub fn For(comptime Isa: type) type {
                     c.s.upper_lost |= l.narrow_fp;
                     c.s.wide512_fp &= ~l.narrow256_fp;
                     c.s.upper256_lost |= l.narrow256_fp;
+                    for (&c.s.const_fp_width, 0..) |*w, fi| {
+                        const bit: u32 = @as(u32, 1) << @intCast(fi);
+                        if (c.s.regs[FP + fi].tag != .constant) {
+                            w.* = 0;
+                        } else if ((l.narrow_fp & bit) != 0 and w.* > 16) {
+                            w.* = 16;
+                        } else if ((l.narrow256_fp & bit) != 0 and w.* > 32) {
+                            w.* = 32;
+                        }
+                    }
                     if (l.flags) {
                         c.s.regs[FLAGS] = .junk;
                         c.s.flags_ovf_only = false;
@@ -4525,7 +4604,15 @@ pub fn For(comptime Isa: type) type {
                     const required = c.filledDeps(v, bit) orelse continue;
                     const r = FP + @as(u8, c.in.vectors[v]);
                     const cell = c.s.regs[r];
-                    if (cell.tag != .temp or cell.val < c.begin * 2 or cell.deps & required != required) {
+                    const const_splat_ok = cell.tag == .constant and
+                        cell.val >= c.const_begin and
+                        if (c.constBits(cell)) |bits|
+                            if (c.constSplatMatches(r, bits, v)) |dep| (dep & required == required) else false
+                        else
+                            false;
+                    if (!const_splat_ok and
+                        (cell.tag != .temp or cell.val < c.begin * 2 or cell.deps & required != required))
+                    {
                         return c.fail(.result_not_in_home, r, v, cell);
                     }
                     if (r < FLAGS) {
