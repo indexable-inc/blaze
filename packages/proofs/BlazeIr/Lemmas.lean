@@ -95,6 +95,38 @@ theorem mod_pow2 (x : BitVec w) {a : BitVec w} (h : IsPow2 a) : x % a = x &&& (a
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.toNat_umod, BitVec.toNat_and, BitVec.toNat_sub_of_le one, small, toNat_pow2 h, Nat.and_two_pow_sub_one_eq_mod]
 
+theorem umulh_pow2 (x : BitVec w) {a : BitVec w} (W : Word w) (h : IsPow2 a) (ne1 : ¬ a = 1#w) :
+    ((x.setWidth (2 * w) * a.setWidth (2 * w)) >>> w).setWidth w =
+      x >>> ((BitVec.ofNat w w - a.ctz).toNat % w) := by
+  have least := W.least
+  have fits := @width_fits w
+  have k_lt : a.ctz.toNat < w := ctz_lt h
+  have k_pos : 0 < a.ctz.toNat := by
+    apply Decidable.byContradiction; intro z
+    have hz : a.ctz.toNat = 0 := by omega
+    exact ne1 (BitVec.eq_of_toNat_eq (by rw [toNat_pow2 h, hz]; simp [Nat.mod_eq_of_lt (Nat.one_lt_two_pow (by omega : w ≠ 0))]))
+  have sub_toNat : (BitVec.ofNat w w - a.ctz).toNat = w - a.ctz.toNat := by
+    have le_w : a.ctz ≤ BitVec.ofNat w w := by rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt fits]; omega
+    rw [BitVec.toNat_sub_of_le le_w, BitVec.toNat_ofNat, Nat.mod_eq_of_lt fits]
+  have fits_x : x.toNat < 2 ^ (2 * w) := Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by omega) (by omega))
+  have fits_a : a.toNat < 2 ^ (2 * w) := Nat.lt_of_lt_of_le a.isLt (Nat.pow_le_pow_right (by omega) (by omega))
+  have prod_lt : x.toNat * 2 ^ a.ctz.toNat < 2 ^ (2 * w) := by
+    have le_pw : 2 ^ a.ctz.toNat ≤ 2 ^ w := Nat.pow_le_pow_right (by omega) (by omega)
+    calc x.toNat * 2 ^ a.ctz.toNat < 2 ^ w * 2 ^ w :=
+          Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_right x.isLt (Nat.two_pow_pos _)) (Nat.mul_le_mul_left _ le_pw)
+      _ = 2 ^ (2 * w) := by rw [← Nat.pow_add, Nat.two_mul]
+  have div_lt : x.toNat / 2 ^ (w - a.ctz.toNat) < 2 ^ w :=
+    Nat.lt_of_le_of_lt (Nat.div_le_self _ _) x.isLt
+  have split : 2 ^ w = 2 ^ (w - a.ctz.toNat) * 2 ^ a.ctz.toNat := by
+    rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+  have inner : x.toNat * 2 ^ a.ctz.toNat / 2 ^ w = x.toNat / 2 ^ (w - a.ctz.toNat) := by
+    rw [split, Nat.mul_div_mul_right _ _ (Nat.two_pow_pos _)]
+  apply BitVec.eq_of_toNat_eq
+  rw [sub_toNat, Nat.mod_eq_of_lt (by omega : w - a.ctz.toNat < w), BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  simp only [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, BitVec.toNat_mul, Nat.shiftRight_eq_div_pow,
+    Nat.mod_eq_of_lt fits_x, Nat.mod_eq_of_lt fits_a]
+  rw [toNat_pow2 h, Nat.mod_eq_of_lt prod_lt, inner, Nat.mod_eq_of_lt div_lt]
+
 /-- How a condition says it. -/
 theorem pow2_said (a : BitVec w) : (¬ a = 0#w ∧ a &&& a - 1#w = 0#w) = IsPow2 a := by
   have pos (h : ¬ a = 0#w) : a.toNat ≠ 0 := fun z => h (BitVec.eq_of_toNat_eq (by simp [z]))
@@ -138,6 +170,19 @@ theorem asr_all (x : BitVec w) (W : Word w) {n : Nat} (h : w - 1 ≤ n) :
     cases x.msb <;> simp
   · simp only [top, dite_false]
     cases x.msb <;> simp
+
+/-- Only the top bit is left, in bit 0. -/
+theorem lsr_top (x : BitVec w) (W : Word w) :
+    x >>> (w - 1) = if x.msb then 1#w else 0#w := by
+  have := W.least
+  ext i hi
+  rw [BitVec.getElem_ushiftRight]
+  by_cases z : i = 0
+  · subst z
+    rw [Nat.add_zero, ← BitVec.msb_eq_getLsbD_last]
+    cases x.msb <;> simp
+  · rw [BitVec.getLsbD_of_ge x (w - 1 + i) (by omega)]
+    cases x.msb <;> simp [BitVec.getElem_one, z]
 
 theorem and_sign (x : BitVec w) (W : Word w) : (x &&& BitVec.intMin w = 0#w) = (x.msb = false) := by
   have := W.least
@@ -639,13 +684,13 @@ macro "rule" : tactic => `(tactic| (
   all_goals try simp only [field_from _ _ g]
   -- A question about both ends of a range.
   all_goals try (simp only [within (a := A) (b := B) _ g, beyond (a := A) (b := B) _ g, flag_and, flag_or]; done)
-  all_goals try simp_all [and_count W, asr_all _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
+  all_goals try simp_all [and_count W, asr_all _ W, lsr_top _ W, asr_twice, sum_fits, last_fits W, and_sign, lt_sign, smax_lt, slt_zero, sle_not, Nat.mod_eq_of_lt, Nat.pos_iff_ne_zero, Nat.mod_lt _ (Nat.zero_lt_of_lt two), shl_twice, lsr_twice, lsr_drops, shl_drops, sub_and, put_back,
     toNat_last _ W, count_cut W, counts_fit W, sum_count, lt_width, width_le, last_le W, asr_over _ W,
     add_lt, add_lt', le_add, not_lt, le_not, lt_add, add_le, ones_sub, lt_sub, sub_le,
     div_zero, umulh_eq_zero, le_ones_div, ones_div_lt, lsr_lt, lsr_zero _ W, asr_lt,
     lsr_and_shl, asr_shl_and, shl_asr_shl, shl_asr, neg_one, zero_sub_one, and_and_not, lsr_keeps, shl_keeps, shl_clears,
     or_and_apart, xor_and_apart, and_or_whole,
-    self_add, smulh_zero, umulh_one, mul_pow2, div_pow2, mod_pow2, high_zero, and_lt, and_lt_word, and_le, not_lt_and,
+    self_add, smulh_zero, umulh_one, umulh_pow2 _ W, mul_pow2, div_pow2, mod_pow2, high_zero, and_lt, and_lt_word, and_le, not_lt_and,
     low8_mask, low16_mask, low32_mask,
     half_fits, field_cut, BitVec.add_assoc, or_and_right, and_assoc]
   all_goals try grind))
