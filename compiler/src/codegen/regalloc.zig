@@ -541,7 +541,12 @@ pub fn For(comptime Config: type) type {
                 const often = profile.often;
                 const edge_often = profile.edge_often;
                 const alive = try scratch.create(Alive);
-                alive.* = if (two_address) try Alive.initTwoAddress(scratch, func) else try Alive.init(scratch, func);
+                alive.* = if (!two_address)
+                    try Alive.init(scratch, func)
+                else if (!mode.isSfi())
+                    try Alive.initNativeTwoAddress(scratch, func)
+                else
+                    try Alive.initTwoAddress(scratch, func);
                 const folded = try computeFolded(scratch, func, mode, alive);
                 const loose = try scratch.alloc(bool, func.insts.len);
                 const worth = try worths(scratch, func, mode, alive, often, edge_often, folded, loose);
