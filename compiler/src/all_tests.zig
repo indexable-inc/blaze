@@ -246,6 +246,7 @@ comptime {
     _ = @import("rust/items/lower.zig");
     _ = @import("rust/items/processor.zig");
     _ = @import("rust/items/tests.zig");
+    _ = @import("rust/kept.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
     _ = @import("rust/layout/shapes.zig");

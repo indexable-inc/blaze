@@ -32,13 +32,65 @@ const stored = @import("body/stored.zig");
 const meta = std.meta;
 const math = std.math;
 
+const WantedOne = struct {
+    code: u32,
+    words: bool,
+    swapped: bool,
+    in: [ssa.Encoded.most]ssa.Machine.One.Part,
+    count: u8,
+    out: ssa.Machine.One.Part,
+
+    fn from(one: ssa.Machine.One) WantedOne {
+        assert(one.count > 0);
+        assert(one.count <= ssa.Encoded.most);
+        var in: [ssa.Encoded.most]ssa.Machine.One.Part = @splat(.{ .offset = 0, .size = 0 });
+        for (0..one.count) |i| in[i] = one.in[i];
+        return .{
+            .code = @bitCast(one.code),
+            .words = one.words,
+            .swapped = one.swapped,
+            .in = in,
+            .count = one.count,
+            .out = one.out,
+        };
+    }
+
+    fn to(self: WantedOne) ?ssa.Machine.One {
+        if (self.count == 0 or self.count > ssa.Encoded.most) return null;
+        return .{
+            .code = @bitCast(self.code),
+            .words = self.words,
+            .swapped = self.swapped,
+            .in = self.in,
+            .count = self.count,
+            .out = self.out,
+        };
+    }
+};
+
+comptime {
+    // Keep `Wanted.machine`, `buildWritten`, `decodeRow`, and `canShareRow` in lockstep with `ssa.Machine`.
+    assert(meta.fieldNames(ssa.Machine).len == 10);
+    assert(meta.fieldNames(ssa.Machine.One).len == 6);
+}
+
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 const Wanted = union(enum) {
     function: Need.Callee,
     demanded: @FieldType(Need, "demanded"),
     address: @FieldType(Need, "address"),
     bounds,
-    machine: struct { code: S, alignment: u32, frame: u32, text: [2]u32, signature: ty.FnShape },
+    machine: struct {
+        code: S,
+        alignment: u32,
+        frame: u32,
+        text: [2]u32,
+        cfi: []const ssa.Machine.Cfi,
+        vendor: bool,
+        touches: @FieldType(ssa.Machine, "touches"),
+        one: ?WantedOne,
+        signature: ty.FnShape,
+    },
     table: @FieldType(Need, "table"),
     recast: @FieldType(Need, "recast"),
     virtual_site: @FieldType(Need, "virtual_site"),
@@ -191,7 +243,7 @@ pub const Kept = struct {
     const thin_seed_graph: u32 = 1;
     const thin_scope_facts: u32 = 2;
     const Head = extern struct {
-        magic: u64 = 0x34736e69_6f625a42,
+        magic: u64 = 0x35736e69_6f625a42,
         graph: u64,
         lost: u32,
         program: u32 = 0,
@@ -958,7 +1010,18 @@ pub const Kept = struct {
         const needs = try alloc.alloc(Need, x.needs.len);
         for (x.needs, needs) |from, *to| to.* = switch (from) {
             .machine => |m| .{ .machine = .{
-                .code = .{ .code = m.code, .alignment = m.alignment, .frame = m.frame, .text = m.text, .refs = &.{} },
+                .code = .{
+                    .code = m.code,
+                    .alignment = m.alignment,
+                    .refs = &.{},
+                    .fields = &.{},
+                    .cfi = m.cfi,
+                    .frame = m.frame,
+                    .text = m.text,
+                    .vendor = m.vendor,
+                    .touches = m.touches,
+                    .one = if (m.one) |one| (one.to() orelse return null) else null,
+                },
                 .signature = m.signature,
             } },
             .site => |s| .{ .site = .{ .site = s.site, .called = s.called } },
@@ -1097,12 +1160,16 @@ pub const Kept = struct {
         const needs = if (rec.needs.len <= buf.len) buf[0..rec.needs.len] else try row_a.alloc(Wanted, rec.needs.len);
         for (rec.needs, needs) |from, *to| to.* = switch (from) {
             .machine => |m| blk: {
-                if (m.code.refs.len != 0) return null;
+                if (m.code.refs.len != 0 or m.code.fields.len != 0) return null;
                 break :blk .{ .machine = .{
                     .code = m.code.code,
                     .alignment = m.code.alignment,
                     .frame = m.code.frame,
                     .text = m.code.text,
+                    .cfi = m.code.cfi,
+                    .vendor = m.code.vendor,
+                    .touches = m.code.touches,
+                    .one = if (m.code.one) |one| WantedOne.from(one) else null,
                     .signature = m.signature,
                 } };
             },
@@ -2126,7 +2193,7 @@ pub const Kept = struct {
                 return false,
             .address => |addr| if (!try portable.termInScopeCached(cache_a, work_a, ts, addr.key, scope, cache))
                 return false,
-            .machine => |m| if (m.code.refs.len != 0 or
+            .machine => |m| if (m.code.refs.len != 0 or m.code.fields.len != 0 or
                 !try portable.termInScopeCached(cache_a, work_a, ts, m.signature.term, scope, cache)) return false,
             .table, .recast => |tbl| if (!try portable.termInScopeCached(
                 cache_a,
@@ -2642,3 +2709,35 @@ pub const Kept = struct {
         }
     }
 };
+
+test "rust.kept WantedOne zeroes unused operand slots and rejects out-of-range counts" {
+    const t = std.testing;
+    var raw: ssa.Machine.One = .{
+        .code = @bitCast(@as(u32, 0x1234_5679)),
+        .words = true,
+        .swapped = true,
+        .in = undefined,
+        .count = 1,
+        .out = .{ .offset = 16, .size = 16 },
+    };
+    raw.in[0] = .{ .offset = 0, .size = 16 };
+    const w = WantedOne.from(raw);
+    try t.expectEqual(@as(u32, 0), w.in[1].offset);
+    try t.expectEqual(@as(u8, 0), w.in[1].size);
+    try t.expectEqual(@as(u32, 0), w.in[2].offset);
+    try t.expectEqual(@as(u8, 0), w.in[2].size);
+    const back = w.to().?;
+    try t.expectEqual(raw.code, back.code);
+    try t.expectEqual(raw.words, back.words);
+    try t.expectEqual(raw.swapped, back.swapped);
+    try t.expectEqual(raw.count, back.count);
+    try t.expectEqual(raw.in[0], back.in[0]);
+    try t.expectEqual(raw.out, back.out);
+
+    var bad_zero = w;
+    bad_zero.count = 0;
+    try t.expect(bad_zero.to() == null);
+    var bad_hi = w;
+    bad_hi.count = ssa.Encoded.most + 1;
+    try t.expect(bad_hi.to() == null);
+}

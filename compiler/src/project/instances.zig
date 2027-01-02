@@ -48,7 +48,7 @@ pub const Shelf = struct {
     /// Borrowed database pointer captured on `open`, used when `finish` flushes deferred shared caches.
     db: ?*session.Database = null,
 
-    const slots = 1 << 8;
+    const slots: u16 = 1 << 10;
     const lib_slots: u16 = 1 << 10;
 
     const SeedState = struct {
@@ -242,8 +242,9 @@ pub const Shelf = struct {
             .{ .limit = iso.sp.end, .extra = @backingInt(root.options.id) }
         else
             .{ .limit = db.crates.unkept.len };
-        const path = try fmt.allocPrint(scratch, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, key[0] });
-        comptime debug.assert(slots == 1 << 8);
+        const slot = mem.readInt(u16, key[0..2], .little) % slots;
+        const path = try fmt.allocPrint(scratch, "{s}/.blaze/store/instances-1/{x:0>3}", .{ s.home, slot });
+        comptime debug.assert(slots == 1 << 10);
         if (s.past == null) {
             s.past = s.own.past orelse .{ .key = from.key };
             if (s.past.?.lanes.len != 0) {
@@ -1451,22 +1452,25 @@ test "project.instances isolated targets hit own instances-1 across --bin list c
 
     // 2. Adding `--bin bin_c` must HIT bin_a and bin_b's own instances-1 files (0 bin-specific re-mono!).
     const run2 = try Runner.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b", "bin_c" });
-    try t.expect(!run2[0].from_seed);
+    try t.expectEqual(false, run2[0].from_seed);
     try t.expectEqual(@as(usize, 0), run2[0].made_own);
     try t.expectEqual(@as(usize, 0), run2[0].made_lib);
-    try t.expect(!run2[1].from_seed);
+    try t.expectEqual(false, run2[1].from_seed);
     try t.expectEqual(@as(usize, 0), run2[1].made_own);
     try t.expectEqual(@as(usize, 0), run2[1].made_lib);
     try t.expect(run2[1].held_own >= 3);
-    try t.expect(run2[2].from_seed);
+    try t.expectEqual(true, run2[2].from_seed);
     try t.expectEqual(@as(usize, 0), run2[2].made_lib);
 
     // 3. Editing ONLY bin_c keeps bin_a and bin_b at 0 re-made instances.
     State.c_src = bin_c_v2;
     const run3 = try Runner.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b", "bin_c" });
-    try t.expect(!run3[0].from_seed and run3[0].made_own == 0);
-    try t.expect(!run3[1].from_seed and run3[1].made_own == 0);
-    try t.expect(!run3[2].from_seed and run3[2].made_own == 1);
+    try t.expectEqual(false, run3[0].from_seed);
+    try t.expectEqual(@as(usize, 0), run3[0].made_own);
+    try t.expectEqual(false, run3[1].from_seed);
+    try t.expectEqual(@as(usize, 0), run3[1].made_own);
+    try t.expectEqual(false, run3[2].from_seed);
+    try t.expectEqual(@as(usize, 1), run3[2].made_own);
 
     // 4. Soundness: editing a sibling crate (adding a trait impl in bin_a) + editing one function in bin_b
     //    matches a fresh build bit-for-bit while reusing bin_b's untouched functions.
@@ -1474,7 +1478,7 @@ test "project.instances isolated targets hit own instances-1 across --bin list c
     State.b_src = bin_b_v2;
     const run4 = try Runner.run(a, t.io, lease.pool, home, &.{ "bin_a", "bin_b" });
     const fresh4 = try Runner.run(a, t.io, lease.pool, fresh_home, &.{ "bin_a", "bin_b" });
-    try t.expect(!run4[1].from_seed);
+    try t.expectEqual(false, run4[1].from_seed);
     try t.expectEqual(@as(usize, 1), run4[1].made_own);
     try t.expect(run4[1].held_own >= 2);
     try t.expectEqualSlices(u8, fresh4[0].code, run4[0].code);
@@ -1484,7 +1488,7 @@ test "project.instances isolated targets hit own instances-1 across --bin list c
     //    with 0 library re-mono and matches a fresh build bit-for-bit.
     const run5 = try Runner.run(a, t.io, lease.pool, home, &.{"bin_b"});
     const fresh5 = try Runner.run(a, t.io, lease.pool, fresh_home, &.{"bin_b"});
-    try t.expect(run5[0].from_seed);
+    try t.expectEqual(true, run5[0].from_seed);
     try t.expectEqual(@as(usize, 0), run5[0].made_lib);
     try t.expectEqualSlices(u8, fresh5[0].code, run5[0].code);
 }

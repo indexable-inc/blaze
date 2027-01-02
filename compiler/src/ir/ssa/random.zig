@@ -129,6 +129,7 @@ const again = [_]u64{
     1358, // A copy that says something of its value got another one that agrees only in the bits that are read.
     51561428248115312, // An unrolled body read what its second counter is next, which its copies left out.
     241220262108024, // A carry comparison looked for a new addend before its instruction was inserted.
+    53282993748118513, // A combined zero test on a pointer emitted `cmp_ult(x, 1)` instead of `cmp_eq(x, 0)`.
 };
 
 /// Gives the programs from 0 to `least`, and those of `again`, to `one` with their number and what they do with each

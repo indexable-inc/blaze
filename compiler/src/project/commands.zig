@@ -3175,6 +3175,7 @@ pub fn make(
             continue;
         };
         try appendStopped(a, &stopped, target_stopped.items);
+        linked = linked or checked_program.linked;
         times.lower += checked_program.lower_ns;
         times.native += checked_program.native_ns;
         const start = now();
@@ -3573,7 +3574,7 @@ fn checkedProgram(
         for (linked.raw_dylibs) |lib| try dylibs.append(a, lib);
         product.linked_dylibs = dylibs.items;
     }
-    const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
+    var external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
     var open_place = if (shelf) |s|
         try s.open(a, scratchBacking(), db, root, &product, .{ .pool = workers }, private_crate)
     else
@@ -3658,6 +3659,7 @@ fn checkedProgram(
         });
         return null;
     }
+    external = external or linked.needed.items.len != 0;
     const footprint = now();
     const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none)
         &.{}
@@ -3700,7 +3702,7 @@ fn checkedProgram(
             .product = product,
             .lower_ns = now() - start,
             .native_ns = 0,
-            .linked = false,
+            .linked = external,
             .kept = kept_count,
         };
     }
@@ -3710,27 +3712,31 @@ fn checkedProgram(
     else
         try sampleProgram(a, &queries, &product, target);
     const symbols = measured.symbols;
-    if (early_proof) |proof| {
-        try dest.?.remember(a, io, home, target, proof, tests, &product.module);
-    } else if (dest) |d| {
-        if (!external and
-            optimization.inventory == null and
-            try d.holds(a, io, home, &product.module, symbols, target, product.entry))
-        {
-            if (builtin.os.tag != .macos or target != .aarch64_macos or
-                try TestOutput.available(a, &product.module, &.{}))
+    if (!external) {
+        if (early_proof) |proof| {
+            try dest.?.remember(a, io, home, target, proof, tests, &product.module);
+        } else if (dest) |d| {
+            if (optimization.inventory == null and
+                try d.holds(a, io, home, &product.module, symbols, target, product.entry))
             {
-                if (timing()) {
-                    debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
+                if (builtin.os.tag != .macos or target != .aarch64_macos or
+                    try TestOutput.available(a, &product.module, &.{}))
+                {
+                    if (timing()) {
+                        debug.print("native hits {0d}/{0d} kept {1s}\n", .{
+                            product.module.functions.items.len,
+                            d.name,
+                        });
+                    }
+                    return .{
+                        .tests = tests,
+                        .image = null,
+                        .product = product,
+                        .lower_ns = lowered - start,
+                        .native_ns = now() - lowered,
+                        .linked = false,
+                    };
                 }
-                return .{
-                    .tests = tests,
-                    .image = null,
-                    .product = product,
-                    .lower_ns = lowered - start,
-                    .native_ns = now() - lowered,
-                    .linked = false,
-                };
             }
         }
     }
@@ -8198,7 +8204,10 @@ test "project.commands feature identity isolates check and build settled records
     try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/prog", .data = "alt-bin-different-len" });
     try rec_bld_alt.keep(a, .{}, &witness_alt, &.{}, .{ .made = &.{prog} });
     try t.expectEqual(.yes, try rec_bld_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
-    try t.expectEqual(.no, try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+    switch (try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{})) {
+        .edited => |cmp| try t.expectEqual(@as(usize, 0), cmp.edited.count()),
+        else => return error.ExpectedEdited,
+    }
 }
 
 test "project.commands test respects --no-default-features, --features and --all-features" {
@@ -8933,5 +8942,82 @@ test "project.commands single-file build applies profile cfgs and isolates settl
     try tmp.dir.writeFile(t.io, .{ .sub_path = "solo_out", .data = "speed-bin-different-len" });
     try rec_speed.keep(a, .{}, &witness_speed, &.{}, .{ .made = &.{prog} });
     try t.expectEqual(.yes, try rec_speed.holds(a, dir, ready_speed.reader(t.io), .{}));
-    try t.expectEqual(.no, try rec_build.holds(a, dir, ready_build.reader(t.io), .{}));
+    switch (try rec_build.holds(a, dir, ready_build.reader(t.io), .{})) {
+        .edited => |cmp| try t.expectEqual(@as(usize, 0), cmp.edited.count()),
+        else => return error.ExpectedEdited,
+    }
+}
+
+test "project.commands checkedProgram reports linked after resolving bare #[link]" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const host = Target.host orelse return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if ((try @import("sonames.zig").find(a, t.io, "z", false, &.{})) == null) return error.SkipZigTest;
+    const lease = try pool.acquirePool(t.io, try threads());
+    defer lease.release();
+    var lib = try Library.load(a, general, t.io, .to(host.triple()), lease.pool);
+    defer lib.close();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "linked.rs",
+        .data =
+        \\#[link(name = "z")]
+        \\unsafe extern "C" {
+        \\    fn zlibVersion() -> *const u8;
+        \\}
+        \\fn main() {
+        \\    let _ = unsafe { zlibVersion() };
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pure.rs", .data = "fn main() {}\n" });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]struct { name: S, want_linked: bool }{
+        .{ .name = "linked.rs", .want_linked = true },
+        .{ .name = "pure.rs", .want_linked = false },
+    }) |case| {
+        const file = try fs.path.join(a, &.{ dir, case.name });
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        var loaded = try load(
+            a,
+            t.io,
+            &lib,
+            file,
+            host,
+            lease.pool,
+            &out.writer,
+            .{ .from = .fresh, .depth = .graph },
+        );
+        defer loaded.package.release();
+        try t.expectEqual(@as(u8, 0), loaded.report.status());
+        const root = loaded.package.plan.built[loaded.package.plan.built.len - 1].?;
+        const built = try checkedProgram(
+            a,
+            t.io,
+            dir,
+            host,
+            loaded.db,
+            root,
+            lease.pool,
+            &out.writer,
+            null,
+            null,
+            null,
+            false,
+            .{ .goal = .build },
+            null,
+            null,
+            null,
+            null,
+            null,
+        );
+        try t.expect(built != null);
+        try t.expectEqual(case.want_linked, built.?.linked);
+    }
 }

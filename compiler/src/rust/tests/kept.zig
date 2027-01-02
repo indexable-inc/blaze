@@ -2073,3 +2073,187 @@ test "rust.kept type_name, type_id, reflection, providers, and addressed methods
     try t.expectEqualSlices(u8, fresh_hook.code, inc_hook.code);
     try t.expect(!std.mem.eql(u8, cold.code, fresh_hook.code));
 }
+
+test "rust.kept preserves Machine metadata (vendor, touches, one, cfi) across instances-1 reload" {
+    const ssa = @import("../../ir/ssa/mod.zig");
+    const opt = @import("../../ir/opt.zig");
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro] macro_rules! asm { () => {} }
+        \\#[repr(simd)] struct V([i32; 4]);
+        \\#[repr(simd)] struct F([f32; 4]);
+        \\impl Copy for V {}
+        \\impl Copy for F {}
+        \\unsafe extern "llvm-intrinsic" {
+        \\    #[link_name = "llvm.x86.ssse3.pshuf.b.128"] fn pshufb(_: V, _: V) -> V;
+        \\    #[link_name = "llvm.x86.sse2.cvtps2dq"] fn cvt(_: F) -> V;
+        \\}
+        \\#[inline(never)] #[unsafe(no_mangle)] #[target_feature(enable = "ssse3")]
+        \\pub unsafe fn shuffle(x: V, m: V) -> V { unsafe { pshufb(x, m) } }
+        \\#[inline(never)]
+        \\unsafe fn convert(x: F) -> V { unsafe { cvt(x) } }
+        \\#[inline(never)]
+        \\fn pure_add(x: i32) -> i32 {
+        \\    let mut out = x;
+        \\    unsafe { asm!("add {0:e}, 1", inout(reg) out, options(pure, nomem, nostack)); }
+        \\    out
+        \\}
+        \\fn start(x: i32) -> i32 {
+        \\    let s = unsafe { shuffle(V([x, 1, 2, 3]), V([0, 1, 2, 3])) };
+        \\    let c = unsafe { convert(F([1.5, 2.5, 3.5, 4.5])) };
+        \\    s.0[0] + c.0[0] + pure_add(x)
+        \\}
+    ;
+
+    const Run = struct {
+        fn one(
+            out_a: A,
+            p: *work.WorkPool,
+            src: S,
+            last: Left,
+        ) !struct {
+            left: Left,
+            held: bool,
+            made: usize,
+            taken: usize,
+            needs_machines: []const ssa.Machine,
+            shuffle_encoded: usize,
+        } {
+            var run_arena: heap.ArenaAllocator = .init(t.allocator);
+            defer run_arena.deinit();
+            const mem = run_arena.allocator();
+            text = src;
+            var s: Session = try .init(mem, &.{});
+            const c = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "small",
+                .file = "small.rs",
+                .read = read,
+                .edition = .rust2024,
+            });
+            var db = try s.queries(@intCast(p.threadCount()));
+            var past: reuse.Past = .{ .key = @splat(11), .bytes = last.checked };
+            const found = try check.program(
+                mem,
+                t.allocator,
+                &db,
+                &.{.{ .crate = c, .known = false }},
+                .{ .pool = p },
+                &past,
+                .graph,
+                null,
+            );
+            try t.expectEqual(0, found.status());
+            const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(13), last.instances, .{ .pool = p });
+            defer kept.close();
+            const held = kept.proof != null;
+            var product: mono.Product = .{
+                .target = .sysv,
+                .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+                .kept = try kept.keeper(),
+            };
+            try mono.fromDatabase(mem, &db, c, p, &product, null);
+            kept.watch(product.owners);
+            _ = try kept.finish(mem);
+            var made: usize = 0;
+            var taken: usize = 0;
+            var needs_machines: ArrayList(ssa.Machine) = .empty;
+            for (kept.used.items) |x| {
+                if (x.from == .made) made += 1 else taken += 1;
+                for (x.record.needs) |need| switch (need) {
+                    .machine => |m| {
+                        var copy_m = m.code;
+                        copy_m.code = try out_a.dupe(u8, m.code.code);
+                        copy_m.refs = &.{};
+                        copy_m.fields = &.{};
+                        const cfi_copy = try out_a.alloc(ssa.Machine.Cfi, m.code.cfi.len);
+                        for (m.code.cfi, cfi_copy) |entry, *dst| {
+                            dst.* = entry;
+                            dst.cfa = try out_a.dupe(u8, entry.cfa);
+                        }
+                        copy_m.cfi = cfi_copy;
+                        try needs_machines.append(out_a, copy_m);
+                    },
+                    else => {},
+                };
+            }
+            _ = try opt.optimizeModule(mem, &product.module);
+            var shuffle_encoded: usize = 0;
+            for (product.owners, 0..) |d, i| {
+                if (d.isMade()) continue;
+                const cr = db.crates.unkept[d.crate];
+                if (!std.mem.eql(u8, cr.symbols.get(cr.column(d, .name)), "shuffle")) continue;
+                const f = &product.module.functions.items[i];
+                if (f.machine == null) {
+                    shuffle_encoded += std.mem.countScalar(ssa.Op, f.insts.items(.op), .encoded);
+                }
+            }
+            var left = last;
+            if (past.left) |x| left.checked = try Built.aligned(out_a, &.{x});
+            if (try kept.save(mem)) |parts| left.instances = try Built.aligned(out_a, parts);
+            return .{
+                .left = left,
+                .held = held,
+                .made = made,
+                .taken = taken,
+                .needs_machines = try needs_machines.toOwnedSlice(out_a),
+                .shuffle_encoded = shuffle_encoded,
+            };
+        }
+    };
+
+    const cold = try Run.one(a, pool, source, .{});
+    try t.expect(cold.left.instances.len != 0);
+    try t.expectEqual(@as(usize, 3), cold.needs_machines.len);
+    try t.expectEqual(@as(usize, 1), cold.shuffle_encoded);
+
+    const warm = try Run.one(a, pool, source, cold.left);
+    try t.expect(warm.held);
+    try t.expectEqual(@as(usize, 0), warm.made);
+    try t.expect(warm.taken >= 4);
+    try t.expectEqual(cold.needs_machines.len, warm.needs_machines.len);
+    try t.expectEqual(@as(usize, 1), warm.shuffle_encoded);
+
+    var saw_vendor_one = false;
+    var saw_vendor_fallback = false;
+    var saw_declared_pure = false;
+    for (cold.needs_machines, warm.needs_machines) |cm, wm| {
+        try t.expectEqualSlices(u8, cm.code, wm.code);
+        try t.expectEqual(cm.alignment, wm.alignment);
+        try t.expectEqual(cm.frame, wm.frame);
+        try t.expectEqual(cm.text, wm.text);
+        try t.expectEqual(cm.vendor, wm.vendor);
+        try t.expectEqual(cm.touches, wm.touches);
+        try t.expectEqual(cm.one != null, wm.one != null);
+        if (cm.one) |co| {
+            const wo = wm.one.?;
+            try t.expectEqual(co.code, wo.code);
+            try t.expectEqual(co.words, wo.words);
+            try t.expectEqual(co.swapped, wo.swapped);
+            try t.expectEqual(co.count, wo.count);
+            try t.expectEqualSlices(ssa.Machine.One.Part, co.in[0..co.count], wo.in[0..wo.count]);
+            try t.expectEqual(co.out, wo.out);
+        }
+        try t.expectEqual(cm.cfi.len, wm.cfi.len);
+        for (cm.cfi, wm.cfi) |cc, wc| {
+            try t.expectEqual(cc.start, wc.start);
+            try t.expectEqual(cc.end, wc.end);
+            try t.expectEqual(cc.simple, wc.simple);
+            try t.expectEqualSlices(u8, cc.cfa, wc.cfa);
+        }
+        if (cm.vendor and cm.touches == .registers and cm.one != null) saw_vendor_one = true;
+        if (cm.vendor and cm.touches == .unknown and cm.one == null) saw_vendor_fallback = true;
+        if (!cm.vendor and cm.touches == .declared_pure) saw_declared_pure = true;
+    }
+    try t.expect(saw_vendor_one);
+    try t.expect(saw_vendor_fallback);
+    try t.expect(saw_declared_pure);
+}

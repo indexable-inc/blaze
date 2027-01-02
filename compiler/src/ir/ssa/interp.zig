@@ -53,6 +53,12 @@ pointers: [memory_bytes / 8]Value = @splat(.unknown),
 /// Where `mem` lies in its page, a multiple of 64. Without it a program learns nothing of the bits of an address.
 place: ?u64 = null,
 watch: ?*Watch = null,
+/// Optional per-function allowlist used by cross-round replay to abort if partial evaluation
+/// would interpret a function outside `Cone(Dirty)`.
+allowed_fns: ?[]const bool = null,
+/// Optional per-function atomic marker populated in record mode whenever `call` enters a function.
+touched_fns: ?[]u8 = null,
+disallowed_call: ?ssa.FnId = null,
 
 /// Is told what a run does, for a test that compares it with what was claimed of the function.
 pub const Watch = struct {
@@ -244,6 +250,15 @@ fn find(m: *const Interp, ptr: Value, needle: Value, len: Value) Error!Value {
     return .{ .word = n };
 }
 
+/// A `.rodata` address or in-bounds / one-past-end `.slot` pointer cannot wrap to address zero.
+fn isNonNull(v: Value) bool {
+    return switch (v) {
+        .rodata => true,
+        .slot => |object| object.off <= object.size,
+        else => false,
+    };
+}
+
 pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) Error!Value {
     var words: [2]u64 = undefined;
     if (l == .word and r == .word) {
@@ -264,13 +279,15 @@ pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) 
     } else {
         // Two pointers into one object differ by their offsets, wherever it is.
         if (op != .sub and op != .cmp_eq and op != .cmp_ne and op != .cmp_ult and op != .cmp_ule) return error.Unknown;
-        // Nothing lies at address zero.
+        // Nothing lies at address zero, so proven non-null pointers are >= 1.
         if (op != .sub and
-            (l == .word and l.word == 0 or r == .word and r.word == 0) and
-            l != .unknown and
-            r != .unknown)
+            ((l == .word and l.word == 0 and isNonNull(r)) or (r == .word and r.word == 0 and isNonNull(l))))
         {
             words = .{ @intFromBool(l != .word), @intFromBool(r != .word) };
+        } else if ((op == .cmp_ult and isNonNull(l) and r == .word and r.word == 1) or
+            (op == .cmp_ule and isNonNull(r) and l == .word and l.word == 1))
+        {
+            words = .{ 1, 1 };
         } else if (l == .rodata and r == .rodata) {
             words = .{ l.rodata, r.rodata };
         } else if (l == .slot and r == .slot and l.slot.base == r.slot.base) {
@@ -289,6 +306,15 @@ pub fn unary(op: ssa.Op, from: ssa.IrType, to: ssa.IrType, v: Value) Error!Value
 
 pub fn call(m: *Interp, id: ssa.FnId, args: []const Value) Error!Value {
     if (id >= m.module.functions.items.len) return error.Unknown;
+    if (m.touched_fns) |t| {
+        if (id < t.len) @atomicStore(u8, &t[id], 1, .monotonic);
+    }
+    if (m.allowed_fns) |allow| {
+        if (id >= allow.len or !allow[id]) {
+            m.disallowed_call = id;
+            return error.Unknown;
+        }
+    }
     return m.run(&m.module.functions.items[id], args);
 }
 
@@ -526,4 +552,33 @@ test "the interpreter divides f64x2 by signed zero in just one lane" {
     var m = init(a, &module, .{});
     const value = try m.run(&f, &.{ .{ .word = @bitCast(@as(f64, 1)) }, .{ .word = @bitCast(@as(f64, -0.0)) } });
     try t.expectEqual(@as(u64, @bitCast(-std.math.inf(f64))), try value.bits());
+}
+
+test "non-null pointers satisfy unsigned threshold checks equivalent to non-zero" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const module: ssa.Module = .{};
+    var m = init(a, &module, .{});
+    const slot = try m.allocate(8, 8);
+    const end_slot = try m.offset(.{ .slot = slot }, .{ .word = 8 }, 1);
+    const wrapped_slot = try m.offset(.{ .slot = slot }, .{ .word = 0 -% @as(u64, 1) }, 1);
+    const oob_slot = try m.offset(.{ .slot = slot }, .{ .word = 9 }, 1);
+    const zero: Value = .{ .word = 0 };
+    const one: Value = .{ .word = 1 };
+    const two: Value = .{ .word = 2 };
+    for ([_]Value{ .{ .slot = slot }, end_slot, .{ .rodata = 0 } }) |ptr| {
+        try t.expectEqual(@as(u64, 0), try (try m.binary(.cmp_ult, .u64, ptr, one)).bits());
+        try t.expectEqual(@as(u64, 1), try (try m.binary(.cmp_ule, .u64, one, ptr)).bits());
+        try t.expectError(error.Unknown, m.binary(.cmp_ult, .u64, one, ptr));
+        try t.expectError(error.Unknown, m.binary(.cmp_ule, .u64, ptr, one));
+        try t.expectError(error.Unknown, m.binary(.cmp_ult, .u64, ptr, two));
+        try t.expectError(error.Unknown, m.binary(.cmp_eq, .u64, ptr, one));
+    }
+    for ([_]Value{ wrapped_slot, oob_slot }) |ptr| {
+        try t.expectError(error.Unknown, m.binary(.cmp_eq, .u64, ptr, zero));
+        try t.expectError(error.Unknown, m.binary(.cmp_ult, .u64, ptr, one));
+        try t.expectError(error.Unknown, m.binary(.cmp_ule, .u64, one, ptr));
+    }
 }

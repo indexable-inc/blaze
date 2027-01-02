@@ -330,12 +330,20 @@ fn copy(a: A, w: *const Way, f: *F, check: Bypass, copies: *std.ArrayList(repair
     const before = ask + 1;
     const fast = ask + 2;
     try open(a, f, ask, &.{b});
-    const left = if (check.part == NONE)
-        check.whole
-    else
-        try add(a, f, .{ .op = .sub, .ty = .u64, .lhs = check.whole, .rhs = check.part });
-    const need = try add(a, f, .makeConst(.u64, check.bound));
-    const less = try add(a, f, .{ .op = .cmp_ult, .ty = .i1, .lhs = left, .rhs = need });
+    const less = if (check.bound == 1) blk: {
+        if (check.part != NONE) {
+            break :blk try add(a, f, .{ .op = .cmp_eq, .ty = .i1, .lhs = check.whole, .rhs = check.part });
+        }
+        const zero = try add(a, f, .makeConst(.u64, 0));
+        break :blk try add(a, f, .{ .op = .cmp_eq, .ty = .i1, .lhs = check.whole, .rhs = zero });
+    } else blk: {
+        const left = if (check.part == NONE)
+            check.whole
+        else
+            try add(a, f, .{ .op = .sub, .ty = .u64, .lhs = check.whole, .rhs = check.part });
+        const need = try add(a, f, .makeConst(.u64, check.bound));
+        break :blk try add(a, f, .{ .op = .cmp_ult, .ty = .i1, .lhs = left, .rhs = need });
+    };
     const below = check.below;
     _ = try add(a, f, .{
         .op = .branch,
@@ -412,7 +420,7 @@ test "one unsigned bound skips both corrections in a loop" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Case = enum { signed, unsigned, signed_less, unsigned_less, other, negative_limit, zero_limit };
+    const Case = enum { signed, unsigned, signed_less, unsigned_less, bound_one, other, negative_limit, zero_limit };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         var m: ssa.Module = .{};
@@ -430,6 +438,7 @@ test "one unsigned bound skips both corrections in a loop" {
         const bound = try b.constU64(switch (case) {
             .negative_limit => 1 << 63,
             .zero_limit => 0,
+            .bound_one => 1,
             else => 17,
         });
         try b.writeVar(0, entry, try b.param(0));
@@ -471,11 +480,12 @@ test "one unsigned bound skips both corrections in a loop" {
         var interp = ssa.Interp.init(a, &m, .{});
         for (inputs, &expected) |input, *out| out.* = try (try interp.call(0, &.{.{ .word = input }})).bits();
         const joins = switch (case) {
-            .signed, .unsigned, .signed_less, .unsigned_less => true,
+            .signed, .unsigned, .signed_less, .unsigned_less, .bound_one => true,
             .other, .negative_limit, .zero_limit => false,
         };
         try t.expectEqual(joins, try run(a, f, &.{}, a));
         try ssa.validateFunc(a, f, null);
+        if (case == .bound_one) try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, f.insts.items(.op), .cmp_eq));
         for (inputs, expected) |input, out| {
             try t.expectEqual(out, try (try interp.call(0, &.{.{ .word = input }})).bits());
         }
@@ -599,6 +609,76 @@ test "tests of what is left are one test, and whoever finds too little asks them
         for (before, 0..) |old, i| try t.expectEqual(old, try Run.one(&module, a, i));
         if (!joins) continue;
         try t.expectEqual(4, mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+        try t.expect(!try run(a, f, &facts, a));
+    }
+}
+
+test "combined bound-1 tests emit cmp_eq without sub or cmp_ult" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = enum { ptr_zero, pair_equal };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var module: ssa.Module = .{};
+        var cold = try ssa.SsaBuilder.init(a, "cold", &.{.u64}, .u64);
+        cold.switchToBlock(try cold.createBlock());
+        try cold.sealBlock(0);
+        try cold.ret(try cold.add(try cold.param(0), try cold.constU64(1)));
+        try module.functions.append(a, try cold.finish());
+
+        var b = try ssa.SsaBuilder.init(a, "check", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const flag = try b.param(0);
+        const other = try b.param(1);
+        const zero = try b.constU64(0);
+        const slot = try b.stackAlloc(8, 8);
+        try b.store64(slot, other, 0);
+        const null_ptr = try b.reinterpret(zero, .ptr);
+        const cond = try b.cmp(.cmp_ne, flag, zero);
+        const chosen = try b.select(.ptr, cond, slot, null_ptr);
+        const word = try b.reinterpret(chosen, .u64);
+        try b.writeVar(0, 0, zero);
+        for (0..2) |_| {
+            const enough = try b.createBlock();
+            const short = try b.createBlock();
+            const cmp = if (case == .ptr_zero)
+                try b.cmp(.cmp_ne, word, zero)
+            else
+                try b.cmp(.cmp_ne, flag, other);
+            try b.branch(cmp, enough, short);
+            try b.sealBlock(short);
+            b.switchToBlock(short);
+            const fallback = try b.call(0, .u64, &.{other});
+            try b.writeVar(0, short, fallback);
+            try b.jump(enough);
+            try b.sealBlock(enough);
+            b.switchToBlock(enough);
+            const acc = try b.readVar(0, enough);
+            try b.writeVar(0, enough, try b.add(acc, try b.constU64(7)));
+        }
+        try b.ret(try b.readVar(0, b.current_block));
+        try module.functions.append(a, try b.finish());
+        const f = &module.functions.items[1];
+
+        const pairs = [_][2]u64{ .{ 0, 0 }, .{ 0, 5 }, .{ 1, 0 }, .{ 5, 5 }, .{ 5, 9 } };
+        var before: [pairs.len]u64 = undefined;
+        for (pairs, &before) |pair, *out| {
+            var m = ssa.Interp.init(a, &module, .{});
+            out.* = try (try m.call(1, &.{ .{ .word = pair[0] }, .{ .word = pair[1] } })).bits();
+        }
+        const facts = [_]ssa.Attributes{.{ .cold = true }};
+        try t.expect(try run(a, f, &facts, a));
+        try ssa.validateFunc(a, f, null);
+        try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, f.insts.items(.op), .cmp_ult));
+        try t.expectEqual(@as(usize, 0), mem.countScalar(ssa.Op, f.insts.items(.op), .sub));
+        try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, f.insts.items(.op), .cmp_eq));
+        for (pairs, before) |pair, want| {
+            var m = ssa.Interp.init(a, &module, .{});
+            try t.expectEqual(want, try (try m.call(1, &.{ .{ .word = pair[0] }, .{ .word = pair[1] } })).bits());
+        }
         try t.expect(!try run(a, f, &facts, a));
     }
 }

@@ -689,16 +689,15 @@ test "rust.code C small records enter through registers and stack" {
                     if (target == .win64) .native_windows else .native,
                 );
                 const code = image.functionBytes(id);
-                const lea = "\x4c\x8d\x54\x24"; // lea r10, [rsp + disp8]
-                const args = mem.findLast(u8, code, lea) orelse return error.MissingStackArguments;
-                // Walk prologue stack adjustments (`push` and `sub rsp, imm`) before `lea r10, [rsp + disp8]`:
-                // incoming stack arguments start at `entry_rsp + 8 + shadow`.
+                // Walk prologue stack adjustments (`push` and `sub rsp, imm`): incoming stack arguments start at `entry_rsp + 8 +
+                // shadow`, and the 9th argument loads directly from `[rsp + sp_below_entry + 8 + shadow + 8*word]`.
                 const decode = @import("../../codegen/x86_64/regalloc_decode.zig");
                 const check = @import("../../codegen/regalloc_check.zig");
                 const dec = decode.Decoder{ .code = code };
                 var sp_below_entry: i64 = 0;
                 var pos: u32 = 0;
-                while (pos < args) {
+                var found_load = false;
+                while (pos < code.len) {
                     const step = dec.decode(pos) orelse return error.MissingFrame;
                     switch (step.kind) {
                         .push => sp_below_entry += 8,
@@ -706,21 +705,21 @@ test "rust.code C small records enter through registers and stack" {
                         .sp_set => if (step.a == check.SP) {
                             sp_below_entry -= step.disp;
                         },
+                        .load => if (sp_below_entry > 0 and
+                            step.width == 8 and
+                            step.rd < 16 and
+                            step.base == check.SP and
+                            step.index == check.NO and
+                            step.disp == sp_below_entry + 8 + shadow + 8 * word)
+                        {
+                            found_load = true;
+                            break;
+                        },
                         else => {},
                     }
                     pos = step.next;
                 }
-                try testing.expect(sp_below_entry > 0);
-                try testing.expectEqual(@as(i64, @intCast(code[args + lea.len])), sp_below_entry + 8 + shadow);
-                // Direct-register lowering loads [r10 + 8*word] straight into the allocated GP register.
-                const maybe_load = dec.decode(@intCast(args + lea.len + 1));
-                try testing.expect(maybe_load != null);
-                const load = maybe_load.?;
-                try testing.expectEqual(.load, load.kind);
-                try testing.expectEqual(@as(u8, 8), load.width);
-                try testing.expectEqual(@as(u8, 10), load.base);
-                try testing.expectEqual(@as(i64, 8 * word), load.disp);
-                try testing.expect(load.rd < 16);
+                try testing.expect(found_load);
             }
         }
         inline for (comptime calling.callable) |target| {

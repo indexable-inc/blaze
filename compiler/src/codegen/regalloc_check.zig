@@ -77,8 +77,22 @@ pub const Step = struct {
     /// `.ordered` additionally enforces `c` (LHS) before memory (RHS) for `sub`/`fsub`/`fdiv` and ordered 256-bit
     /// vector ops, `.fma3_f32`/`.fma3_f64` checks 256-bit FMA3 accumulator (`a == rd`), multiplicand (`c`), lane
     /// element width (W=0/W=1), and memory, `.cmp_reg_mem` enforces `.compare` with `c` (LHS) vs memory (RHS),
-    /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS).
-    mem_arith: enum(u3) { none, any, ordered, cmp_reg_mem, cmp_mem_reg, fma3_f32, fma3_f64, widen_f32_f64 } = .none,
+    /// and `.cmp_mem_reg` memory (LHS) vs `c` (RHS), `.cmp_mem_imm` memory (LHS) vs immediate `imm` (RHS),
+    /// and `.bmi_mem` a post-peephole memory-operand BMI1/BMI2 GPR operation,
+    /// and `.rmw_mem` a post-peephole memory-destination read-modify-write ALU operation.
+    mem_arith: enum(u4) {
+        none,
+        any,
+        ordered,
+        cmp_reg_mem,
+        cmp_mem_reg,
+        cmp_mem_imm,
+        bmi_mem,
+        rmw_mem,
+        fma3_f32,
+        fma3_f64,
+        widen_f32_f64,
+    } = .none,
     /// A direct immediate-to-memory store (`s.imm` holds the exact stored value for `s.width`).
     store_imm: bool = false,
     /// The low words of `a` and `b` become the two words of vector register `rd`.
@@ -202,6 +216,227 @@ pub const Input = struct {
         targets: []const u32,
         default_target: u32,
     };
+
+    /// Parsed pure single-block branch predicate on a switch scrutinee (`cmp_eq`/`cmp_ne`/`cmp_ult`/
+    /// `cmp_ule` on `scrutinee` or a constant `sub`/`add` offset, or a 64-bit bitmask `(mask >> (x -% off)) & 1`).
+    pub const SwitchNode = struct {
+        scrutinee: u32,
+        offset_inst: u32 = NONE,
+        lsr_inst: u32 = NONE,
+        and_inst: u32 = NONE,
+        true_blk: u32,
+        false_blk: u32,
+        kind: Kind,
+
+        pub const Kind = union(enum) {
+            cmp: struct { op: ssa.Op, offset: u64, k: u64, swapped: bool },
+            mask: struct { offset: u64, mask: u64, invert: bool },
+        };
+
+        /// Evaluates the predicate on unsigned value `v`, returning the next block or `null` if a
+        /// bitmask shift count would be `>= 64`.
+        pub fn step(self: SwitchNode, v: u64) ?u32 {
+            switch (self.kind) {
+                .cmp => |cm| {
+                    const adj = v -% cm.offset;
+                    const lhs_v = if (cm.swapped) cm.k else adj;
+                    const rhs_v = if (cm.swapped) adj else cm.k;
+                    const taken = switch (cm.op) {
+                        .cmp_eq => lhs_v == rhs_v,
+                        .cmp_ne => lhs_v != rhs_v,
+                        .cmp_ult => lhs_v < rhs_v,
+                        .cmp_ule => lhs_v <= rhs_v,
+                        else => unreachable,
+                    };
+                    return if (taken) self.true_blk else self.false_blk;
+                },
+                .mask => |m| {
+                    const shift = v -% m.offset;
+                    if (shift >= 64) return null;
+                    const bit = ((m.mask >> @intCast(shift)) & 1) != 0;
+                    const taken = if (m.invert) !bit else bit;
+                    return if (taken) self.true_blk else self.false_blk;
+                },
+            }
+        }
+    };
+
+    fn peelSwitchExpr(f: *const ssa.Function, expr: u32, want_scrut: ?u32) ?struct {
+        scrut: u32,
+        offset: u64,
+        offset_inst: u32,
+    } {
+        const ops = f.insts.items(.op);
+        const tys = f.insts.items(.ty);
+        if (expr >= ops.len) return null;
+        if (want_scrut == null or expr == want_scrut.?) {
+            const ty = tys[expr];
+            if (!ty.isFloat() and ty != .u16 and !ty.isPair() and !ty.isVector() and ops[expr] != .const_u64) {
+                if (want_scrut != null) return .{ .scrut = expr, .offset = 0, .offset_inst = NONE };
+            }
+        }
+        const inst = f.insts.get(expr);
+        if ((inst.op == .sub or inst.op == .add) and inst.ty == .u64) {
+            if (inst.rhs < ops.len and
+                ops[inst.rhs] == .const_u64 and
+                inst.lhs < ops.len and
+                ops[inst.lhs] != .const_u64)
+            {
+                const scrut = inst.lhs;
+                if (want_scrut == null or scrut == want_scrut.?) {
+                    const st = tys[scrut];
+                    if (!st.isFloat() and st != .u16 and !st.isPair() and !st.isVector()) {
+                        const c = f.constValueAt(inst.rhs);
+                        return .{
+                            .scrut = scrut,
+                            .offset = if (inst.op == .sub) c else 0 -% c,
+                            .offset_inst = expr,
+                        };
+                    }
+                }
+            } else if (inst.op == .add and inst.lhs < ops.len and ops[inst.lhs] == .const_u64 and
+                inst.rhs < ops.len and ops[inst.rhs] != .const_u64)
+            {
+                const scrut = inst.rhs;
+                if (want_scrut == null or scrut == want_scrut.?) {
+                    const st = tys[scrut];
+                    if (!st.isFloat() and st != .u16 and !st.isPair() and !st.isVector()) {
+                        return .{
+                            .scrut = scrut,
+                            .offset = 0 -% f.constValueAt(inst.lhs),
+                            .offset_inst = expr,
+                        };
+                    }
+                }
+            }
+        }
+        if (want_scrut == null) {
+            const ty = tys[expr];
+            if (!ty.isFloat() and ty != .u16 and !ty.isPair() and !ty.isVector() and ops[expr] != .const_u64) {
+                return .{ .scrut = expr, .offset = 0, .offset_inst = NONE };
+            }
+        }
+        return null;
+    }
+
+    /// Matches a pure switch-DAG branch block `b` on `want_scrut` (or discovers the scrutinee when `null`).
+    pub fn matchSwitchNode(f: *const ssa.Function, b: u32, want_scrut: ?u32, allow_mask: bool) ?SwitchNode {
+        const blk = f.blocks.items[b];
+        if (blk.inst_end < blk.inst_start + 3) return null;
+        const br_idx = blk.inst_end - 1;
+        const cond_idx = blk.inst_end - 2;
+        const ops = f.insts.items(.op);
+        const tys = f.insts.items(.ty);
+        const br = f.insts.get(br_idx);
+        if (br.op != .branch or br.lhs != cond_idx or br.rhs == br.aux) return null;
+        const cond = f.insts.get(cond_idx);
+
+        // 1. Comparison predicate: `cmp_eq`, `cmp_ne`, `cmp_ult`, `cmp_ule` against a constant.
+        if (cond.op == .cmp_eq or cond.op == .cmp_ne or cond.op == .cmp_ult or cond.op == .cmp_ule) {
+            var expr: u32 = NONE;
+            var key_id: u32 = NONE;
+            var swapped = false;
+            if (cond.rhs < ops.len and
+                ops[cond.rhs] == .const_u64 and
+                cond.lhs < ops.len and
+                ops[cond.lhs] != .const_u64)
+            {
+                expr = cond.lhs;
+                key_id = cond.rhs;
+            } else if (cond.lhs < ops.len and
+                ops[cond.lhs] == .const_u64 and
+                cond.rhs < ops.len and
+                ops[cond.rhs] != .const_u64)
+            {
+                expr = cond.rhs;
+                key_id = cond.lhs;
+                swapped = true;
+            } else {
+                return null;
+            }
+            const k = f.constValueAt(key_id);
+            // Check bitmask wrapped in `cmp_eq/cmp_ne(bit_and(lsr(mask, from), 1), 0)` when `allow_mask`.
+            if (allow_mask and (cond.op == .cmp_eq or cond.op == .cmp_ne) and k == 0 and
+                expr < ops.len and ops[expr] == .bit_and)
+            {
+                if (matchBitmaskAnd(f, expr, want_scrut)) |bm| {
+                    return .{
+                        .scrutinee = bm.scrut,
+                        .offset_inst = bm.offset_inst,
+                        .lsr_inst = bm.lsr_inst,
+                        .and_inst = expr,
+                        .true_blk = br.rhs,
+                        .false_blk = br.aux,
+                        .kind = .{ .mask = .{
+                            .offset = bm.offset,
+                            .mask = bm.mask,
+                            .invert = cond.op == .cmp_eq,
+                        } },
+                    };
+                }
+            }
+            const peeled = peelSwitchExpr(f, expr, want_scrut) orelse return null;
+            const expr_ty = tys[expr];
+            if (expr_ty == .u32) {
+                if (k > math.maxInt(u32)) return null;
+            } else if (expr_ty == .u8) {
+                if (k > 255) return null;
+            }
+            return .{
+                .scrutinee = peeled.scrut,
+                .offset_inst = peeled.offset_inst,
+                .true_blk = br.rhs,
+                .false_blk = br.aux,
+                .kind = .{ .cmp = .{ .op = cond.op, .offset = peeled.offset, .k = k, .swapped = swapped } },
+            };
+        }
+
+        // 2. Direct bitmask branch: `bit_and(lsr(const(mask), expr), const(1))` (from `sets.zig`).
+        if (allow_mask and cond.op == .bit_and) {
+            const bm = matchBitmaskAnd(f, cond_idx, want_scrut) orelse return null;
+            return .{
+                .scrutinee = bm.scrut,
+                .offset_inst = bm.offset_inst,
+                .lsr_inst = bm.lsr_inst,
+                .and_inst = cond_idx,
+                .true_blk = br.rhs,
+                .false_blk = br.aux,
+                .kind = .{ .mask = .{ .offset = bm.offset, .mask = bm.mask, .invert = false } },
+            };
+        }
+        return null;
+    }
+
+    fn matchBitmaskAnd(f: *const ssa.Function, and_idx: u32, want_scrut: ?u32) ?struct {
+        scrut: u32,
+        offset: u64,
+        offset_inst: u32,
+        lsr_inst: u32,
+        mask: u64,
+    } {
+        const ops = f.insts.items(.op);
+        const and_inst = f.insts.get(and_idx);
+        if (and_inst.op != .bit_and) return null;
+        var lsr_id: u32 = NONE;
+        if (and_inst.rhs < ops.len and ops[and_inst.rhs] == .const_u64 and f.constValueAt(and_inst.rhs) == 1) {
+            lsr_id = and_inst.lhs;
+        } else if (and_inst.lhs < ops.len and ops[and_inst.lhs] == .const_u64 and f.constValueAt(and_inst.lhs) == 1) {
+            lsr_id = and_inst.rhs;
+        } else {
+            return null;
+        }
+        if (lsr_id >= ops.len or ops[lsr_id] != .lsr) return null;
+        const lsr_inst = f.insts.get(lsr_id);
+        if (lsr_inst.ty != .u64 or lsr_inst.lhs >= ops.len or ops[lsr_inst.lhs] != .const_u64) return null;
+        const peeled = peelSwitchExpr(f, lsr_inst.rhs, want_scrut) orelse return null;
+        return .{
+            .scrut = peeled.scrut,
+            .offset = peeled.offset,
+            .offset_inst = peeled.offset_inst,
+            .lsr_inst = lsr_id,
+            .mask = f.constValueAt(lsr_inst.lhs),
+        };
+    }
 
     /// Sound unsigned upper bound for a 64-bit SSA integer value derived strictly from its local
     /// defining instructions. Does not follow `.copy` because x86-64 lowering rewrites bit-count
@@ -626,6 +861,8 @@ const State = struct {
     wide_fp: u32 = 0,
     /// FP registers (`0..31`) whose last write in this block wrote a 512-bit (`width >= 64`) value.
     wide512_fp: u32 = 0,
+    /// Proven constant-fill width in bytes (`0`, `16`, `32`, `64`) for each FP register (`0..31`).
+    const_fp_width: [32]u8 = @splat(0),
     /// FP registers (`0..31`) whose upper 128 bits were cleared (`vzeroupper` or a `<32B` write) since block entry.
     upper_lost: u32 = 0,
     /// FP registers (`0..31`) whose upper 256 bits were cleared (`vzeroupper` or a `<64B` write) since block entry.
@@ -883,13 +1120,20 @@ pub fn For(comptime Isa: type) type {
 
         fn validateJumpTables(c: *Self) Error!void {
             const blocks = c.in.f.blocks.items;
+            var in_dag: []bool = &.{};
+            var dag_nodes: []Input.SwitchNode = &.{};
+            var dfs_state: []u2 = &.{};
+            var def_jt: []u32 = &.{};
+            var ab_jt: []u32 = &.{};
+            var has_exhaustive_dag = false;
             for (c.in.jump_tables, 0..) |jt, jt_idx| {
+                const min_ab: usize = if (jt.exhaustive) 3 else 5;
                 if (jt.head >= blocks.len or
                     jt.default_target >= blocks.len or
                     jt.scrutinee >= c.ops.len or
                     jt.targets.len < 6 or
                     jt.targets.len > 256 or
-                    jt.absorbed.len < 5 or
+                    jt.absorbed.len < min_ab or
                     c.jt_by_head[jt.head] != NONE or
                     c.absorbed[jt.head])
                 {
@@ -911,6 +1155,136 @@ pub fn For(comptime Isa: type) type {
                     if (max_bound >= jt.targets.len) {
                         return c.fail(.wrong_edge, NONE, jt.scrutinee, .junk);
                     }
+                    if (!has_exhaustive_dag) {
+                        in_dag = try c.a.alloc(bool, blocks.len);
+                        @memset(in_dag, false);
+                        dag_nodes = try c.a.alloc(Input.SwitchNode, blocks.len);
+                        dfs_state = try c.a.alloc(u2, blocks.len);
+                        @memset(dfs_state, 0);
+                        def_jt = try c.a.alloc(u32, c.ops.len);
+                        @memset(def_jt, NONE);
+                        ab_jt = try c.a.alloc(u32, blocks.len);
+                        @memset(ab_jt, NONE);
+                        has_exhaustive_dag = true;
+                    }
+                    defer {
+                        in_dag[jt.head] = false;
+                        dfs_state[jt.head] = 0;
+                        for (jt.absorbed) |ab| {
+                            if (ab < blocks.len) {
+                                in_dag[ab] = false;
+                                dfs_state[ab] = 0;
+                            }
+                        }
+                    }
+                    in_dag[jt.head] = true;
+                    for (jt.absorbed) |ab| {
+                        if (ab >= blocks.len or
+                            ab == jt.head or
+                            in_dag[ab] or
+                            c.absorbed[ab] or
+                            c.jt_by_head[ab] != NONE)
+                        {
+                            return c.fail(.wrong_edge, NONE, ab, .junk);
+                        }
+                        in_dag[ab] = true;
+                    }
+                    const head_node = Input.matchSwitchNode(c.in.f, jt.head, jt.scrutinee, false) orelse
+                        return c.fail(.unsupported, NONE, jt.head, .junk);
+                    if (head_node.offset_inst != NONE) return c.fail(.unsupported, NONE, jt.head, .junk);
+                    dag_nodes[jt.head] = head_node;
+                    for (jt.absorbed) |ab| {
+                        const preds = c.in.f.predsOf(ab);
+                        if (preds.len == 0) return c.fail(.wrong_edge, NONE, ab, .junk);
+                        for (preds) |p| {
+                            if (p >= blocks.len or !in_dag[p]) return c.fail(.wrong_edge, NONE, ab, .junk);
+                        }
+                        const ab_blk = blocks[ab];
+                        if (ab_blk.inst_start + 1 < ab_blk.inst_end and
+                            c.ops[ab_blk.inst_start + 1] == .phi)
+                        {
+                            return c.fail(.unsupported, NONE, ab, .junk);
+                        }
+                        const node = Input.matchSwitchNode(c.in.f, ab, jt.scrutinee, true) orelse
+                            return c.fail(.unsupported, NONE, ab, .junk);
+                        dag_nodes[ab] = node;
+                        const cond_idx = ab_blk.inst_end - 2;
+                        for (ab_blk.inst_start..ab_blk.inst_end - 1) |k| {
+                            if (k == cond_idx or k == node.offset_inst or k == node.lsr_inst or k == node.and_inst) {
+                                def_jt[k] = @intCast(jt_idx);
+                                continue;
+                            }
+                            switch (c.ops[k]) {
+                                .block, .nop => {},
+                                .const_u64 => {
+                                    const loc = c.in.locs[k];
+                                    if (loc.tag != .remat and loc.tag != .none) {
+                                        return c.fail(.unsupported, NONE, @intCast(k), .junk);
+                                    }
+                                },
+                                else => return c.fail(.unsupported, NONE, @intCast(k), .junk),
+                            }
+                        }
+                    }
+                    // Structural 3-color DFS from `jt.head`: prove acyclicity, full reachability of every
+                    // absorbed block, phi-free validity of all outgoing edges, and that `default_target`
+                    // is an actual outgoing destination of the DAG.
+                    var stack = try c.a.alloc(struct { blk: u32, child: u8 }, jt.absorbed.len + 2);
+                    var sp: usize = 0;
+                    dfs_state[jt.head] = 1;
+                    stack[0] = .{ .blk = jt.head, .child = 0 };
+                    sp = 1;
+                    var saw_default = false;
+                    while (sp > 0) {
+                        const top = &stack[sp - 1];
+                        if (top.child >= 2) {
+                            dfs_state[top.blk] = 2;
+                            sp -= 1;
+                            continue;
+                        }
+                        const node = dag_nodes[top.blk];
+                        const succ = if (top.child == 0) node.true_blk else node.false_blk;
+                        top.child += 1;
+                        if (succ >= blocks.len) return c.fail(.wrong_edge, NONE, succ, .junk);
+                        if (in_dag[succ]) {
+                            if (dfs_state[succ] == 1) return c.fail(.wrong_edge, NONE, succ, .junk);
+                            if (dfs_state[succ] == 0) {
+                                dfs_state[succ] = 1;
+                                debug.assert(sp < stack.len);
+                                stack[sp] = .{ .blk = succ, .child = 0 };
+                                sp += 1;
+                            }
+                        } else {
+                            if (c.absorbed[succ]) return c.fail(.wrong_edge, NONE, succ, .junk);
+                            if (blocks[succ].inst_start + 1 < blocks[succ].inst_end and
+                                c.ops[blocks[succ].inst_start + 1] == .phi)
+                            {
+                                return c.fail(.unsupported, NONE, succ, .junk);
+                            }
+                            if (succ == jt.default_target) saw_default = true;
+                        }
+                    }
+                    for (jt.absorbed) |ab| {
+                        if (dfs_state[ab] != 2) return c.fail(.wrong_edge, NONE, ab, .junk);
+                    }
+                    if (!saw_default) return c.fail(.wrong_edge, NONE, jt.default_target, .junk);
+                    for (0..jt.targets.len) |v| {
+                        var cur: u32 = jt.head;
+                        var steps: usize = 0;
+                        while (in_dag[cur]) {
+                            if (steps > jt.absorbed.len) return c.fail(.wrong_edge, NONE, cur, .junk);
+                            cur = dag_nodes[cur].step(v) orelse return c.fail(.wrong_edge, NONE, cur, .junk);
+                            if (cur >= blocks.len) return c.fail(.wrong_edge, NONE, cur, .junk);
+                            steps += 1;
+                        }
+                        if (cur != jt.targets[v]) return c.fail(.wrong_edge, NONE, jt.head, .junk);
+                    }
+                    for (jt.absorbed) |ab| {
+                        c.absorbed[ab] = true;
+                        ab_jt[ab] = @intCast(jt_idx);
+                    }
+                    c.jt_by_head[jt.head] = @intCast(jt_idx);
+                    continue;
                 }
                 var expected: [256]u32 = undefined;
                 var assigned: [256]bool = @splat(false);
@@ -998,6 +1372,21 @@ pub fn For(comptime Isa: type) type {
                     return c.fail(.wrong_edge, NONE, jt.head, .junk);
                 }
                 c.jt_by_head[jt.head] = @intCast(jt_idx);
+            }
+            if (has_exhaustive_dag) {
+                // Reject any definition inside an exhaustive DAG's absorbed blocks that is used by any
+                // block outside that same DAG's absorbed set (including other DAGs' absorbed blocks).
+                for (blocks, 0..) |blk, b_idx| {
+                    const owner = ab_jt[b_idx];
+                    for (blk.inst_start..blk.inst_end) |k| {
+                        var ops_it = c.in.f.operands(@intCast(k));
+                        while (ops_it.next()) |op| {
+                            if (op.value < def_jt.len and def_jt[op.value] != NONE and def_jt[op.value] != owner) {
+                                return c.fail(.unsupported, NONE, op.value, .junk);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1421,6 +1810,10 @@ pub fn For(comptime Isa: type) type {
                 .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
+                    if (r >= FP and r < FLAGS and c.s.const_fp_width[r - FP] >= 16) {
+                        const bits = c.constBits(cell) orelse return c.fail(.wrong_constant, r, NONE, cell);
+                        if (c.constSplatMatches(r, bits, null)) |dep| break :blk dep;
+                    }
                     for (c.ids[0..c.n], 0..) |v, k| {
                         if (c.holds(cell, id(v)) == true) {
                             // A repeated floating input can stay in a spare register.
@@ -1458,6 +1851,39 @@ pub fn For(comptime Isa: type) type {
             const op = c.ops[c.first];
             const offset = if (op.isLoad()) c.rhs[c.first] else if (op.isStore()) c.aux[c.first] else return null;
             return if (offset >> 24 != 0) offset else null;
+        }
+
+        /// Exact zero / all-ones constant vector splat (`pxor`/`vpxor`/`pcmpeqd`/`vpcmpeqd`/`vpternlogd 0xff`).
+        fn constSplatMatches(c: *const Self, r: u8, bits: u64, want_dst: ?u32) ?u28 {
+            if (!c.in.abi.x86 or r < FP or r >= FLAGS or c.last != c.first + 1 or
+                !c.inlineCall(c.first) or c.ops[c.first] != .vector)
+            {
+                return null;
+            }
+            const vop = c.vectorOp(c.first) orelse return null;
+            const lane_mask: u64 = switch (vop) {
+                .splat => 0xff,
+                .vsplat32 => 0xffff_ffff,
+                .vsplat64 => math.maxInt(u64),
+                else => return null,
+            };
+            const args = c.in.f.callArgsOf(c.first);
+            if (args.len != 2 or c.ops[args[0]] != .const_u64 or args[1] >= c.ops.len) return null;
+            if (want_dst) |dst_slot| if (args[1] != dst_slot) return null;
+            const want_bytes: u8 = if (c.ops[args[1]] == .stack_alloc)
+                @intCast(@min(64, c.lhs[args[1]]))
+            else if (ssa.VectorOp.isWide512(c.aux[c.first]))
+                64
+            else if (ssa.VectorOp.isWide(c.aux[c.first]))
+                32
+            else
+                16;
+            if (c.s.const_fp_width[r - FP] < want_bytes) return null;
+            const masked = c.in.f.constValueAt(args[0]) & lane_mask;
+            if ((bits == 0 and masked == 0) or (bits == math.maxInt(u64) and masked == lane_mask)) {
+                return c.leaf(args[0]);
+            }
+            return null;
         }
 
         /// SSE2 widens with a zero vector and counts bits or masks byte shifts with broadcast masks.
@@ -1706,7 +2132,13 @@ pub fn For(comptime Isa: type) type {
                 .fcmp_lt, .fcmp_le => if (c.in.abi.x86) try c.pair(.compare, r, l) else try c.pair(.compare, l, r),
                 // The instruction changes its second register, so a value that it computes itself comes last.
                 .select => if (c.deferred[c.rhs[i]]) try c.pair(.choose, x, r) else try c.pair(.choose, r, x),
-                .gep => if (c.aux[i] != 1 or c.changedOperand(c.rhs[i])) try c.pair(.arith, l, r),
+                .gep => {
+                    if (c.aux[i] != 1 or c.changedOperand(c.rhs[i])) try c.pair(.arith, l, r);
+                    if (c.in.abi.x86) switch (c.aux[i]) {
+                        3, 5, 6, 9, 10, 12, 18, 20, 24, 36, 40, 72 => try c.pair(.arith, r, r),
+                        else => {},
+                    };
+                },
                 .add, .bit_and, .bit_or, .bit_xor => {
                     const ls = c.shiftOperand(c.lhs[i]);
                     const rs = c.shiftOperand(c.rhs[i]);
@@ -2082,6 +2514,7 @@ pub fn For(comptime Isa: type) type {
                 const ok = switch (cell.tag) {
                     .temp => (c.s.wide512_fp & bit) != 0,
                     .in, .object => (c.s.upper256_lost & bit) == 0,
+                    .constant => c.s.const_fp_width[r - FP] >= want,
                     else => true,
                 };
                 if (!ok) return c.fail(.wrong_value, r, c.first, cell);
@@ -2089,6 +2522,7 @@ pub fn For(comptime Isa: type) type {
                 const ok = switch (cell.tag) {
                     .temp => (c.s.wide_fp & bit) != 0,
                     .in, .object => (c.s.upper_lost & bit) == 0,
+                    .constant => c.s.const_fp_width[r - FP] >= want,
                     else => true,
                 };
                 if (!ok) return c.fail(.wrong_value, r, c.first, cell);
@@ -2105,6 +2539,13 @@ pub fn For(comptime Isa: type) type {
                 c.s.kmask_width[s.rd - K0] = s.width;
             } else if (s.kind != .vzeroupper and s.rd >= FP and s.rd < FLAGS) {
                 const bit: u32 = @as(u32, 1) << @intCast(s.rd - FP);
+                const rd_fp = s.rd - FP;
+                c.s.const_fp_width[rd_fp] = if (s.kind == .imm)
+                    s.width
+                else if (s.kind == .move and s.a >= FP and s.a < FLAGS)
+                    @min(s.width, c.s.const_fp_width[s.a - FP])
+                else
+                    0;
                 if (s.width >= 64) {
                     c.s.wide_fp |= bit;
                     c.s.wide512_fp |= bit;
@@ -2132,6 +2573,7 @@ pub fn For(comptime Isa: type) type {
                         const wide_obj = cell.tag == .object and c.lhs[cell.val] > 16;
                         const wide_tmp = cell.tag == .temp and (c.s.wide_fp & bit) != 0;
                         if (wide_obj or wide_tmp) c.write(r, .junk);
+                        if (c.s.const_fp_width[k] > 16) c.s.const_fp_width[k] = 16;
                     }
                     c.s.wide_fp &= ~@as(u32, 0xffff);
                     c.s.wide512_fp &= ~@as(u32, 0xffff);
@@ -2793,7 +3235,7 @@ pub fn For(comptime Isa: type) type {
             switch (s.mem_arith) {
                 .none, .any => {},
                 .ordered => try c.ordered(.arith, old, where, false),
-                .fma3_f32, .fma3_f64, .widen_f32_f64 => unreachable,
+                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm, .bmi_mem, .rmw_mem => unreachable,
                 .cmp_reg_mem, .cmp_mem_reg => {
                     switch (c.ops[user]) {
                         .cmp_eq, .cmp_ne => {},
@@ -2952,7 +3394,12 @@ pub fn For(comptime Isa: type) type {
         ) Error!void {
             switch (s.mem_arith) {
                 .none => unreachable,
-                .fma3_f32, .fma3_f64, .widen_f32_f64 => return c.fail(.unsupported, slot_loc, NONE, .junk),
+                .fma3_f32, .fma3_f64, .widen_f32_f64, .cmp_mem_imm, .bmi_mem, .rmw_mem => return c.fail(
+                    .unsupported,
+                    slot_loc,
+                    NONE,
+                    .junk,
+                ),
                 .cmp_reg_mem, .cmp_mem_reg => try c.checkSpillCmp(s, old, old_temp_val, mem_dep, slot_loc),
                 .any, .ordered => try c.checkSpillArith(s, old, old_temp_val, mem_dep, slot_loc),
             }
@@ -2991,6 +3438,9 @@ pub fn For(comptime Isa: type) type {
             else
                 false;
             if (s.signed and !jt_load and !c.signedLoadOk(s.width)) return c.fail(.unsupported, NONE, NONE, .junk);
+            if (s.mem_arith == .cmp_mem_imm or s.mem_arith == .bmi_mem or s.mem_arith == .rmw_mem) {
+                return c.fail(.unsupported, s.base, NONE, .junk);
+            }
             // Unclassified flag-setting compare-with-memory (`0x38` byte compare) belongs exclusively to `memchr`.
             if (s.rd == NO and s.flags_out and s.mem_arith == .none and c.ops[c.first] != .memchr) {
                 return c.fail(.unsupported, s.base, NONE, .junk);
@@ -3072,6 +3522,20 @@ pub fn For(comptime Isa: type) type {
                         try c.checkVecMemArith(s, acc_dep, old, bit, o);
                     } else {
                         try c.checkMemArith(s, old, old_temp_val, bit);
+                        if (k == 0 and c.block != NONE and c.inlineCall(c.first)) {
+                            if (c.vectorOp(c.first)) |vop| {
+                                if (vop == .vload128 or vop == .load or vop == .vstore128) {
+                                    const args = c.in.f.callArgsOf(c.first);
+                                    if (args.len == 2) {
+                                        if (c.expectedVecFrameOffset(args[0], 0)) |want_off| {
+                                            if (o != want_off) {
+                                                return c.fail(.wrong_value, @intCast(@max(o, 0)), c.first, .junk);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     try c.addressed(s, bit);
                     var cell = c.temp(bit | old | acc_dep, @intCast(k));
@@ -3126,6 +3590,7 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn store(c: *Self, s: Step) Error!void {
+            if (s.mem_arith != .none) return c.fail(.unsupported, NONE, NONE, .junk);
             const offset = try c.frameAddress(s);
             if (s.store_imm) {
                 if (s.a != NO or s.b != NO or s.c != NO or s.rd != NO or s.rd2 != NO or s.flags_out) {
@@ -3235,6 +3700,17 @@ pub fn For(comptime Isa: type) type {
                 }
                 try c.addressed(s, where);
                 if (s.width >= 32 and r >= FP and r < FLAGS) try c.checkVecWidth(r, s.width);
+                if (c.block != NONE and c.inlineCall(c.first) and r >= FP and r < FLAGS and
+                    c.s.regs[r].tag == .constant)
+                {
+                    if (c.vectorOp(c.first)) |vop| {
+                        if (vop == .splat or vop == .vsplat32 or vop == .vsplat64) {
+                            if (c.s.const_fp_width[r - FP] < s.width) {
+                                return c.fail(.wrong_constant, r, c.first, c.s.regs[r]);
+                            }
+                        }
+                    }
+                }
                 const data = try c.read(r);
                 if (c.block != NONE and c.inlineCall(c.first)) {
                     const want_store_width: u8 = if (c.vectorOp(c.first)) |vop| blk: {
@@ -3243,16 +3719,44 @@ pub fn For(comptime Isa: type) type {
                         if (vop.vectorResult()) break :blk @intCast(vop.slotBytes(aux, vop.arity() - 1));
                         break :blk 0;
                     } else 0;
-                    if (want_store_width > 16 and s.width != want_store_width) {
+                    const check_exact_width = want_store_width > 16 or
+                        if (c.vectorOp(c.first)) |vop|
+                            (vop == .splat or vop == .vsplat32 or vop == .vsplat64)
+                        else
+                            false;
+                    if (check_exact_width and want_store_width != 0 and s.width != want_store_width) {
                         return c.fail(.wrong_value, r, c.first, if (r < 64) c.s.regs[r] else .junk);
+                    }
+                    if (k == 0) {
+                        if (offset) |base| {
+                            if (c.vectorOp(c.first)) |vop| {
+                                if (vop == .vload128 or vop == .load or vop == .vstore128) {
+                                    const args = c.in.f.callArgsOf(c.first);
+                                    if (args.len == 2) {
+                                        if (c.expectedVecFrameOffset(args[1], 0)) |want_off| {
+                                            if (base != want_off) {
+                                                return c.fail(.wrong_value, @intCast(@max(base, 0)), c.first, .junk);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 all |= where | data;
                 if (c.words) |w| {
                     if (s.width == 8) {
-                        if (k != 0 or s.disp != 0 and s.disp != 8) return c.fail(.unsupported, r, NONE, .junk);
-                        try c.expect(s.base, id(w.to), .wrong_value);
-                        if (data != w.data[@intCast(@divExact(s.disp, 8))]) {
+                        if (k != 0) return c.fail(.unsupported, r, NONE, .junk);
+                        const word_off: i64 = if (offset) |base| blk: {
+                            const obj = c.addrOfValue(w.to) orelse return c.fail(.wrong_value, s.base, w.to, .junk);
+                            break :blk base - obj;
+                        } else blk: {
+                            try c.expect(s.base, id(w.to), .wrong_value);
+                            break :blk s.disp;
+                        };
+                        if (word_off != 0 and word_off != 8) return c.fail(.unsupported, r, NONE, .junk);
+                        if (data != w.data[@intCast(@divExact(word_off, 8))]) {
                             return c.fail(.operands_swapped, r, NONE, c.s.regs[r]);
                         }
                     }
@@ -3404,6 +3908,7 @@ pub fn For(comptime Isa: type) type {
             }
             c.s.wide_fp = 0;
             c.s.wide512_fp = 0;
+            @memset(&c.s.const_fp_width, 0);
             c.s.upper_lost = 0xffff_ffff;
             c.s.upper256_lost = 0xffff_ffff;
             c.s.regs[FLAGS] = .junk;
@@ -3615,6 +4120,9 @@ pub fn For(comptime Isa: type) type {
             }
             c.s.wide_fp &= other.wide_fp;
             c.s.wide512_fp &= other.wide512_fp;
+            for (&c.s.const_fp_width, other.const_fp_width, 0..) |*w, ow, k| {
+                w.* = if (c.s.regs[FP + k].tag == .constant) @min(w.*, ow) else 0;
+            }
             c.s.upper_lost |= other.upper_lost;
             c.s.upper256_lost |= other.upper256_lost;
             c.s.res_upper_ok &= other.res_upper_ok;
@@ -3708,6 +4216,16 @@ pub fn For(comptime Isa: type) type {
                     c.s.upper_lost |= l.narrow_fp;
                     c.s.wide512_fp &= ~l.narrow256_fp;
                     c.s.upper256_lost |= l.narrow256_fp;
+                    for (&c.s.const_fp_width, 0..) |*w, fi| {
+                        const bit: u32 = @as(u32, 1) << @intCast(fi);
+                        if (c.s.regs[FP + fi].tag != .constant) {
+                            w.* = 0;
+                        } else if ((l.narrow_fp & bit) != 0 and w.* > 16) {
+                            w.* = 16;
+                        } else if ((l.narrow256_fp & bit) != 0 and w.* > 32) {
+                            w.* = 32;
+                        }
+                    }
                     if (l.flags) {
                         c.s.regs[FLAGS] = .junk;
                         c.s.flags_ovf_only = false;
@@ -4462,7 +4980,15 @@ pub fn For(comptime Isa: type) type {
                     const required = c.filledDeps(v, bit) orelse continue;
                     const r = FP + @as(u8, c.in.vectors[v]);
                     const cell = c.s.regs[r];
-                    if (cell.tag != .temp or cell.val < c.begin * 2 or cell.deps & required != required) {
+                    const const_splat_ok = cell.tag == .constant and
+                        cell.val >= c.const_begin and
+                        if (c.constBits(cell)) |bits|
+                            if (c.constSplatMatches(r, bits, v)) |dep| (dep & required == required) else false
+                        else
+                            false;
+                    if (!const_splat_ok and
+                        (cell.tag != .temp or cell.val < c.begin * 2 or cell.deps & required != required))
+                    {
                         return c.fail(.result_not_in_home, r, v, cell);
                     }
                     if (r < FLAGS) {

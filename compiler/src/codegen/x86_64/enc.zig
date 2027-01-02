@@ -501,6 +501,12 @@ pub fn movImm32(b: Buf, a: Allocator, dst: Reg, v: u32) !void {
     try imm(b, a, v);
 }
 
+pub fn movImmSignExt32(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+    try rex(b, a, true, 0, 0, num(dst), false);
+    try b.appendSlice(a, &.{ 0xc7, 0xc0 | low(dst) });
+    try imm(b, a, v);
+}
+
 pub fn movImm64(b: Buf, a: Allocator, dst: Reg, v: u64) !void {
     try rex(b, a, true, 0, 0, num(dst), false);
     try b.append(a, 0xb8 | low(dst));
@@ -508,7 +514,13 @@ pub fn movImm64(b: Buf, a: Allocator, dst: Reg, v: u64) !void {
 }
 
 pub fn movImmAuto(b: Buf, a: Allocator, dst: Reg, v: u64) !void {
-    if (v <= 0xffff_ffff) try movImm32(b, a, dst, @intCast(v)) else try movImm64(b, a, dst, v);
+    if (v <= 0xffff_ffff) {
+        try movImm32(b, a, dst, @intCast(v));
+    } else if (v >= 0xffff_ffff_8000_0000) {
+        try movImmSignExt32(b, a, dst, @truncate(@as(i64, @bitCast(v))));
+    } else {
+        try movImm64(b, a, dst, v);
+    }
 }
 
 pub fn addImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
