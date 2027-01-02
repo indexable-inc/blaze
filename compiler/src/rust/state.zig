@@ -370,7 +370,6 @@ pub const Gap = error{
     GapStructuralReference,
     GapStructuralUnion,
     GapSubslice,
-    GapSubsliceMove,
     GapSuperLet,
     GapSupertraitCount,
     GapSymbolicArrayPart,

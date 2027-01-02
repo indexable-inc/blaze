@@ -5,10 +5,13 @@ const std = @import("std");
 const dense = @import("../../../store/dense.zig");
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
-const Key = @import("../paths.zig").Key;
-const count = @import("../paths.zig").count;
+const paths = @import("../paths.zig");
+const Key = paths.Key;
+const Run = paths.Run;
+const count = paths.count;
 const IdMap = @import("../../map.zig").Map;
 const A = std.mem.Allocator;
+const assert = std.debug.assert;
 const mem = std.mem;
 const none = std.math.maxInt(u32);
 
@@ -23,6 +26,8 @@ const Node = struct {
 };
 /// The words of `Audit.ruled` that have a bit for each variant of an enum.
 const Bits = struct { start: u32 = 0, len: u32 = 0 };
+/// The node of a place, or the elements of it that the place is a run of.
+const Found = struct { id: u32, run: ?Run = null };
 /// What a path knows of one node. `known` is the variant that an enum is in.
 const Part = extern struct { live: u32 = 0, known: u32 = none };
 /// A flag's value, or the enum whose discriminant a local holds.
@@ -130,7 +135,7 @@ fn Audit(comptime Pass: type) type {
                 .constant_index => {
                     const len = count(s.ts, n.t).?;
                     for (0..len) |i| {
-                        if (!s.ids.contains(.{ .parent = id, .index = @intCast(i), .kind = .element })) return true;
+                        if (!s.ids.contains(.element(id, i))) return true;
                     }
                     return false;
                 },
@@ -166,27 +171,42 @@ fn Audit(comptime Pass: type) type {
             }
         }
 
-        fn find(s: *S, p: g.Place, create: bool) !?u32 {
+        fn find(s: *S, p: g.Place, create: bool) !?Found {
             var id = s.roots[@backingInt(p.local)];
             if (id == none) return null;
             for (s.b.projection(p)) |step| {
-                const n = s.nodes.items[id];
-                const key = Key.of(s.ts, n.t, id, step) orelse return null;
-                const known = s.ids.get(key) orelse {
-                    if (!create) return null;
-                    const t = try g.stepType(s.ts, n.t, step);
-                    // A reference on the way to what it points at owes nothing.
-                    if (!s.pass.droppable(t)) return null;
-                    const new: u32 = @intCast(s.nodes.items.len);
-                    try s.ids.put(s.a, key, new);
-                    try s.nodes.append(s.a, .{ .t = t, .parent = id, .step = step, .next = n.first });
-                    s.nodes.items[id].first = new;
-                    id = new;
-                    continue;
-                };
-                id = known;
+                const t = s.nodes.items[id].t;
+                if (Run.of(s.ts, t, step)) |reach| {
+                    if (create) {
+                        for (reach.from..reach.to) |i| _ = try s.down(id, paths.element(s.ts, t, i), true);
+                    }
+                    return .{ .id = id, .run = reach };
+                }
+                id = try s.down(id, step, create) orelse return null;
             }
-            return id;
+            return .{ .id = id };
+        }
+
+        /// `find`, for what ends or is written as one value. No run does: the graph validator refuses it.
+        fn findValue(s: *S, p: g.Place) !?u32 {
+            const found = try s.find(p, false) orelse return null;
+            assert(found.run == null);
+            return found.id;
+        }
+
+        fn down(s: *S, id: u32, step: g.Projection, create: bool) !?u32 {
+            const n = s.nodes.items[id];
+            const key = Key.of(s.ts, n.t, id, step) orelse return null;
+            if (s.ids.get(key)) |known| return known;
+            if (!create) return null;
+            const t = try g.stepType(s.ts, n.t, step);
+            // A reference on the way to what it points at owes nothing.
+            if (!s.pass.droppable(t)) return null;
+            const new: u32 = @intCast(s.nodes.items.len);
+            try s.ids.put(s.a, key, new);
+            try s.nodes.append(s.a, .{ .t = t, .parent = id, .step = step, .next = n.first });
+            s.nodes.items[id].first = new;
+            return new;
         }
 
         fn opened(s: *const S, id: u32) bool {
@@ -232,13 +252,19 @@ fn Audit(comptime Pass: type) type {
 
         fn write(s: *S, p: g.Place) !void {
             if (p.path.len == 0) s.values[@backingInt(p.local)] = .{};
-            const id = try s.find(p, false) orelse return;
+            const id = try s.findValue(p) orelse return;
             if (try s.owed(id)) return error.DropLeak;
             s.set(id, true);
         }
 
         fn take(s: *S, p: g.Place) !void {
-            var id = try s.find(p, false) orelse return;
+            const found = try s.find(p, false) orelse return;
+            const reach = found.run orelse return s.takePart(found.id);
+            for (reach.from..reach.to) |i| try s.takePart(s.ids.get(.element(found.id, i)).?);
+        }
+
+        fn takePart(s: *S, part: u32) !void {
+            var id = part;
             if (!s.whole(id)) return error.DropTwice;
             s.set(id, false);
             // Only the variant that a value is in can lose a part.
@@ -275,7 +301,7 @@ fn Audit(comptime Pass: type) type {
                     if (x.place.path.len != 0) return;
                     const l = @backingInt(x.place.local);
                     if (x.value == .discriminant) {
-                        if (try s.find(x.value.discriminant, false)) |id| {
+                        if (try s.findValue(x.value.discriminant)) |id| {
                             s.values[l] = .{ .tag = .enumeration, .v = id };
                         }
                     }
@@ -363,7 +389,7 @@ fn Audit(comptime Pass: type) type {
                     },
                     .drop => |x| {
                         if (x.shell) {
-                            const id = (try s.find(x.place, false)).?;
+                            const id = (try s.findValue(x.place)).?;
                             if (s.parts[id].live == 0) return error.DropTwice;
                             s.parts[id].live = 0;
                             if (try s.owed(id)) return error.DropLeak;
@@ -429,7 +455,13 @@ fn Audit(comptime Pass: type) type {
 
         /// Who borrows a place to change it can put it in any variant.
         fn lend(s: *S, p: g.Place) !void {
-            s.forget(try s.find(p, false) orelse return);
+            const found = try s.find(p, false) orelse return;
+            const reach = found.run orelse return s.forget(found.id);
+            const array = s.nodes.items[found.id];
+            var part = array.first;
+            while (part != none) : (part = s.nodes.items[part].next) {
+                if (reach.has(Key.of(s.ts, array.t, found.id, s.nodes.items[part].step).?.index)) s.forget(part);
+            }
         }
 
         fn forget(s: *S, id: u32) void {

@@ -21,7 +21,9 @@ const States = @import("../states.zig").States;
 const Masks = @import("../states.zig").Masks;
 const A = std.mem.Allocator;
 const Key = paths.Key;
+const Run = paths.Run;
 const ArrayList = std.ArrayList;
+const assert = std.debug.assert;
 const math = std.math;
 
 const live_state = "live";
@@ -127,7 +129,8 @@ pub fn forLoans(a: A, ts: ty.Types, b: *const g.Body, facts: Facts) !g.Body {
             try s.operands.appendSlice(a, b.operands);
         }
         s.origin = b.locals[@backingInt(d.place.local)].origin;
-        const call = try s.contextCall(d.place, with.call, d.target, d.unwind, block.cleanup);
+        const t = try g.placeType(ts, b.locals, b.projections, d.place);
+        const call = try s.contextCall(d.place, t, with.call, d.target, d.unwind, block.cleanup);
         s.blocks.items[i].terminator = .{ .goto = call };
     }
     if (s.blocks.items.len == 0) return b.*;
@@ -142,9 +145,12 @@ pub fn forLoans(a: A, ts: ty.Types, b: *const g.Body, facts: Facts) !g.Body {
 }
 
 const Node = struct {
+    /// An element taken by a run has the run's place here. `placeOf` gives its own.
     place: g.Place,
     t: ty.Ty,
     parent: u32,
+    /// Which part of its parent it is, as in its key.
+    index: u32 = 0,
     first: u32 = none,
     next: u32 = none,
     /// How the parts below it divide it, once one of them is a node. All divide it the same way.
@@ -179,7 +185,8 @@ const Was = struct { word: usize, state: Word };
 const Edit = struct { word: u32, effect: Effect };
 
 const Kind = enum { move, write };
-const Found = struct { node: u32 = none, below: bool = false };
+/// With a `run`, the elements of `node` that it holds and that have a node.
+const Found = struct { node: u32 = none, below: bool = false, run: ?Run = null };
 /// Where a drop continues. The panic edge is that of the last part.
 const Exit = struct { target: g.Block, unwind: g.Unwind };
 
@@ -257,7 +264,7 @@ fn Pass(comptime Q: type) type {
             for ([_]bool{ true, false }) |contextual| {
                 for (s.b.blocks) |block| {
                     if (block.terminator != .drop or (block.terminator.drop.with != null) != contextual) continue;
-                    const found = try s.find(block.terminator.drop.place, true);
+                    const found = try s.findValue(block.terminator.drop.place, true);
                     if (contextual and found.node != none) s.nodes.items[found.node].whole = true;
                 }
             }
@@ -298,27 +305,59 @@ fn Pass(comptime Q: type) type {
             for (s.b.projection(p), 1..) |step, len| {
                 const node = s.nodes.items[id];
                 if (node.whole) return .{ .node = id, .below = true };
-                const key = Key.of(s.ts, node.t, id, step) orelse
-                    return if (step == .subslice) error.GapSubsliceMove else .{};
-                if (s.ids.get(key)) |known| {
-                    id = known;
-                    continue;
+                if (Run.of(s.ts, node.t, step)) |reach| {
+                    if (create) {
+                        for (reach.from..reach.to) |i| {
+                            const key: Key = .element(id, i);
+                            if (!s.ids.contains(key)) _ = try s.add(key, p, s.ts.get(node.t).array.elem);
+                        }
+                    }
+                    return .{ .node = id, .run = reach };
                 }
-                if (!create) return .{};
-                if (node.division) |kind| if (kind != key.kind) return error.MixedDropParts;
-                const new = math.cast(u32, s.nodes.items.len) orelse return error.TooManyDropPaths;
-                try s.ids.put(s.a, key, new);
-                try s.nodes.append(s.a, .{
-                    .place = .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(len) } },
-                    .t = try g.stepType(s.ts, node.t, step),
-                    .parent = id,
-                    .next = node.first,
-                });
-                s.nodes.items[id].first = new;
-                s.nodes.items[id].division = key.kind;
-                id = new;
+                const key = Key.of(s.ts, node.t, id, step) orelse return .{};
+                const part: g.Place = .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(len) } };
+                id = s.ids.get(key) orelse
+                    if (create) try s.add(key, part, try g.stepType(s.ts, node.t, step)) else return .{};
             }
             return .{ .node = id };
+        }
+
+        /// `find`, for what ends or is written as one value. No run does: the graph validator refuses it.
+        fn findValue(s: *S, p: g.Place, create: bool) !Found {
+            const found = try s.find(p, create);
+            assert(found.run == null);
+            return found;
+        }
+
+        fn add(s: *S, key: Key, place: g.Place, t: ty.Ty) !u32 {
+            const up = &s.nodes.items[key.parent];
+            if (up.division) |kind| if (kind != key.kind) return error.MixedDropParts;
+            const new = math.cast(u32, s.nodes.items.len) orelse return error.TooManyDropPaths;
+            const node: Node = .{
+                .place = place,
+                .t = t,
+                .parent = key.parent,
+                .index = key.index,
+                .next = up.first,
+            };
+            up.first = new;
+            up.division = key.kind;
+            try s.ids.put(s.a, key, new);
+            try s.nodes.append(s.a, node);
+            return new;
+        }
+
+        /// Few elements of a run need a place of their own, so each gets it when it is first asked for.
+        fn placeOf(s: *S, id: u32) !g.Place {
+            const node = &s.nodes.items[id];
+            var base = node.place;
+            if (base.path.len == 0) return base;
+            base.path.len -= 1;
+            if (s.projections.items[base.path.start + base.path.len] == .subslice) {
+                const array = s.nodes.items[node.parent].t;
+                node.place = try s.project(base, paths.element(s.ts, array, node.index));
+            }
+            return node.place;
         }
 
         pub fn droppable(s: *const S, t: ty.Ty) bool {
@@ -369,7 +408,7 @@ fn Pass(comptime Q: type) type {
                     var child = node.first;
                     while (child != none) : (child = s.nodes.items[child].next) {
                         if (s.bitOf(live_state, s.nodes.items[child].bit) and
-                            try s.owesField(child, id, s.variantOf(child)))
+                            try s.owesField(child, id, s.nodes.items[child].index))
                         {
                             break :blk true;
                         }
@@ -432,7 +471,7 @@ fn Pass(comptime Q: type) type {
             was.clearRetainingCapacity();
             var child = s.nodes.items[id].first;
             while (child != none) : (child = s.nodes.items[child].next) {
-                const variant = s.variantOf(child);
+                const variant = s.nodes.items[child].index;
                 const here = if (value) |v| v == variant else for (targets) |x| {
                     if (x.value == variant) break false;
                 } else true;
@@ -485,6 +524,15 @@ fn Pass(comptime Q: type) type {
             }
         }
 
+        /// `turn`, for each part that a place stands for.
+        fn turnFound(s: *S, found: Found, live: bool, o: Origin) !void {
+            const reach = found.run orelse return s.turn(found.node, live, o);
+            var child = s.nodes.items[found.node].first;
+            while (child != none) : (child = s.nodes.items[child].next) {
+                if (reach.has(s.nodes.items[child].index)) try s.turn(child, live, o);
+            }
+        }
+
         fn touch(s: *S, word: usize) !*Effect {
             const e = &s.effect[word];
             if (e.touched | e.split == 0) try s.touched.append(s.a, @intCast(word));
@@ -500,7 +548,7 @@ fn Pass(comptime Q: type) type {
             defer s.flags = flags;
             // A flag below is set already.
             s.flags = 0;
-            try s.turn(found.node, true, undefined);
+            try s.turnFound(found, true, undefined);
         }
 
         fn event(s: *S, kind: Kind, p: g.Place, o: Origin) !void {
@@ -516,12 +564,15 @@ fn Pass(comptime Q: type) type {
             if (found.below) {
                 // Initialization proved that a contextual value moved in part is owed nowhere.
                 const last = s.b.projection(p)[p.path.len - 1];
+                // An empty run takes nothing.
+                if (last == .subslice and
+                    paths.count(s.ts, try g.placeType(s.ts, s.b.locals, s.b.projections, p)) == 0) return;
                 const held = last != .field or s.facts.linear.holds(last.field.ty);
                 if ((kind == .write) == held) return error.GapTeardownPart;
                 if (kind == .move and s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;
                 if (kind == .write) return;
             }
-            try s.turn(found.node, kind == .write, o);
+            try s.turnFound(found, kind == .write, o);
         }
 
         fn run(s: *S, block_index: usize) !void {
@@ -609,7 +660,7 @@ fn Pass(comptime Q: type) type {
                         try queue.unwind(s, x.unwind);
                     },
                     .drop => |x| {
-                        const found = try s.find(x.place, false);
+                        const found = try s.findValue(x.place, false);
                         // `end` leaves nothing that could unwind of a value that is gone on every path.
                         const runs = found.node == none or try s.owes(found.node);
                         if (found.node != none) try s.turn(found.node, false, undefined);
@@ -656,7 +707,7 @@ fn Pass(comptime Q: type) type {
                 if (id == none) continue;
                 const root = s.nodes.items[id];
                 for (s.order[root.bit..root.end]) |part| {
-                    try result.append(s.a, .{ .local = try s.flag(part), .flag_of = s.nodes.items[part].place });
+                    try result.append(s.a, .{ .local = try s.flag(part), .flag_of = try s.placeOf(part) });
                 }
             }
             return result.items;
@@ -665,7 +716,7 @@ fn Pass(comptime Q: type) type {
         fn assignFlags(s: *S) !void {
             for (s.b.blocks, 0..) |block_info, i| {
                 if (block_info.terminator != .drop) continue;
-                const found = try s.find(block_info.terminator.drop.place, false);
+                const found = try s.findValue(block_info.terminator.drop.place, false);
                 if (found.node == none) continue;
                 s.before(i);
                 try s.ask(found.node);
@@ -899,7 +950,7 @@ fn Pass(comptime Q: type) type {
         }
 
         fn drop(s: *S, d: @FieldType(g.Terminator, "drop")) !g.Terminator {
-            const found = try s.find(d.place, false);
+            const found = try s.findValue(d.place, false);
             // Behind a reference, a pointer or a computed index the value is always whole.
             if (found.node == none) return .{ .drop = .{ .place = d.place, .target = d.target, .unwind = d.unwind } };
             if (found.below) return error.GapTeardownPart;
@@ -928,12 +979,12 @@ fn Pass(comptime Q: type) type {
         /// Ends one part. Both continuations are built together: `earlier` says
         /// that something before it can unwind, and then needs an entry here.
         fn end(s: *S, id: u32, with: ?g.Teardown, exit: Exit, earlier: bool) anyerror!Exit {
-            const n = s.nodes.items[id];
             if (!try s.owes(id)) return exit;
+            const n = s.nodes.items[id];
             const inside = if (s.divided(id))
                 try s.parts(id, exit, earlier)
             else
-                try s.leaf(n.place, with, false, exit, earlier);
+                try s.leaf(try s.placeOf(id), with, false, exit, earlier);
             const f = if (s.dynamic(id)) n.flag.? else return inside;
             var out = inside;
             out.target = try s.guard(f, inside.target, exit.target, s.cleanup);
@@ -1010,7 +1061,7 @@ fn Pass(comptime Q: type) type {
             // Keep the selected provider until the exit decides between end and abandon.
             if (with) |w| {
                 const t = try g.placeType(s.ts, s.locals.items, s.projections.items, place);
-                if (!s.facts.contexts.contains(t)) return s.contextCall(place, w.call, target, unwind, cleanup);
+                if (!s.facts.contexts.contains(t)) return s.contextCall(place, t, w.call, target, unwind, cleanup);
             }
             return s.append(
                 .{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell, .with = with } },
@@ -1022,13 +1073,13 @@ fn Pass(comptime Q: type) type {
         fn contextCall(
             s: *S,
             place: g.Place,
+            t: ty.Ty,
             c: @FieldType(g.Teardown, "call"),
             target: g.Block,
             unwind: g.Unwind,
             cleanup: bool,
         ) !g.Block {
             const start = s.cursor();
-            const t = try g.placeType(s.ts, s.locals.items, s.b.projections, place);
             const item = s.facts.endings.get(t);
             const abandoning = cleanup or s.facts.end_mode == .abandon;
             const callee = if (item != null and abandoning) item.?.abandon else c.callee;
@@ -1050,6 +1101,7 @@ fn Pass(comptime Q: type) type {
         }
 
         fn parts(s: *S, id: u32, exit: Exit, earlier: bool) anyerror!Exit {
+            const place = try s.placeOf(id);
             const n = s.nodes.items[id];
             switch (n.division.?) {
                 .variant => {},
@@ -1057,10 +1109,10 @@ fn Pass(comptime Q: type) type {
                 .box => {
                     // The contents end first. The allocation goes even without them.
                     const held = s.bitOf(live_state, s.nodes.items[n.first].bit);
-                    return s.end(n.first, null, try s.leaf(n.place, null, true, exit, earlier or held), earlier);
+                    return s.end(n.first, null, try s.leaf(place, null, true, exit, earlier or held), earlier);
                 },
                 .element => {
-                    return s.elements(id, n.place, n.t, exit, earlier);
+                    return s.elements(id, place, n.t, exit, earlier);
                 },
             }
 
@@ -1071,7 +1123,7 @@ fn Pass(comptime Q: type) type {
             while (child != none) : (child = s.nodes.items[child].next) {
                 count += @intFromBool(s.bitOf(live_state, s.nodes.items[child].bit) and s.divided(child));
             }
-            if (count == 0) return s.leaf(n.place, null, false, exit, earlier);
+            if (count == 0) return s.leaf(place, null, false, exit, earlier);
             const both = earlier and !s.cleanup;
             const panic = if (both) try s.tail(exit.unwind) else null;
             const copies: u32 = if (panic != null) 2 else 1;
@@ -1080,7 +1132,7 @@ fn Pass(comptime Q: type) type {
             var i: u32 = 0;
             while (child != none) : (child = s.nodes.items[child].next) {
                 if (!s.bitOf(live_state, s.nodes.items[child].bit) or !s.divided(child)) continue;
-                const variant = s.variantOf(child);
+                const variant = s.nodes.items[child].index;
                 const entry = try s.ladder(child, id, variant, exit, earlier);
                 s.targets.items[start + i] = .{ .value = variant, .block = entry.target };
                 if (panic) |to| {
@@ -1091,15 +1143,15 @@ fn Pass(comptime Q: type) type {
                 }
                 i += 1;
             }
-            const rest = try s.leaf(n.place, null, false, exit, earlier);
+            const rest = try s.leaf(place, null, false, exit, earlier);
             const tag = s.facts.tags.get(n.t) orelse return error.GapVariantDropFields;
             var out: Exit = .{
-                .target = try s.dispatch(n.place, tag, .{ .start = start, .len = count }, rest.target, s.cleanup),
+                .target = try s.dispatch(place, tag, .{ .start = start, .len = count }, rest.target, s.cleanup),
                 .unwind = rest.unwind,
             };
             if (panic != null) {
                 out.unwind = .{ .cleanup = try s.dispatch(
-                    n.place,
+                    place,
                     tag,
                     .{ .start = start + count, .len = count },
                     rest.unwind.cleanup,
@@ -1107,11 +1159,6 @@ fn Pass(comptime Q: type) type {
                 ) };
             }
             return out;
-        }
-
-        fn variantOf(s: *const S, id: u32) u32 {
-            const p = s.nodes.items[id].place;
-            return s.b.projection(p)[p.path.len - 1].downcast;
         }
 
         pub fn dispatch(s: *S, p: g.Place, t: ty.Ty, targets: g.Range, otherwise: g.Block, cleanup: bool) !g.Block {
@@ -1134,7 +1181,7 @@ fn Pass(comptime Q: type) type {
         /// The fields below `id`, which is `owner` or one of its variants.
         fn ladder(s: *S, id: u32, owner: u32, variant: u32, exit: Exit, earlier: bool) anyerror!Exit {
             const list = try s.fields(s.nodes.items[owner].t, variant);
-            return s.sequence(id, s.nodes.items[id].place, list, exit, earlier);
+            return s.sequence(id, try s.placeOf(id), list, exit, earlier);
         }
 
         fn elements(s: *S, id: u32, base: g.Place, t: ty.Ty, exit: Exit, earlier: bool) anyerror!Exit {
@@ -1144,12 +1191,11 @@ fn Pass(comptime Q: type) type {
             var i = len;
             while (i > 0) {
                 i -= 1;
-                const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
                 out = try s.field(
                     base,
-                    step,
+                    paths.element(s.ts, t, i),
                     s.ts.get(t).array.elem,
-                    .{ .parent = id, .index = i, .kind = .element },
+                    .element(id, i),
                     out,
                     earlier or i != 0,
                 );

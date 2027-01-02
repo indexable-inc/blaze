@@ -200,6 +200,7 @@ comptime {
     _ = @import("rust/flow/contracts.zig");
     _ = @import("rust/flow/drops/failure.zig");
     _ = @import("rust/flow/order.zig");
+    _ = @import("rust/flow/paths.zig");
     _ = @import("rust/flow/states.zig");
     _ = @import("rust/flow/teardown.zig");
     _ = @import("rust/flow/validate.zig");

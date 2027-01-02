@@ -226,3 +226,155 @@ test "rust.flow a head borrowing a guard names the guard, a vector of integers c
         try std.testing.expect(found);
     }
 }
+
+// Also where an earlier iteration moved it.
+test "rust.flow a value that may never have been set is unset, not moved" {
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(){let a:T; loop {let _v=a;}}", 381 },
+        .{ "fn f<T>(){let a:(T,T); loop {let _v=a.1;}}", 381 },
+        .{ "fn f<T>(c:bool){let a:[T;2]; while c {let [_v,_]=a;}}", 381 },
+        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b;} while c {let _v=a.1;} let _w=a.1;}", 381 },
+        .{ "fn f<T>(c:bool,b:(T,T)){let a:(T,T); if c {a=b; let _v=a.1;} loop {let _w=a.1;}}", 382 },
+        .{ "fn f<T>(c:bool,b:((T,T),T)){let a:((T,T),T); if c {a=b; let _v=a.0.0;} loop {let _w=a.0;}}", 381 },
+        // A write into a part of what was never set puts that part back.
+        .{
+            "fn f<T>(c:bool,t:fn()->T,g:fn(T)){let mut a:(T,T); loop {g(a.0); a.0=t(); if c {break;}} g(a.0);}",
+            381,
+        },
+        .{ "fn f<T>(c:bool,t:fn()->T,g:fn(T)){let mut a:(T,T); if c {g(a.0); a.0=t();} g(a.0);}", 381 },
+        // It asks about all that is around it.
+        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T); if c {a=b; let _v=a.0;} a.0.0=t;}", 381 },
+        .{ "fn f<T>(c:bool,b:([T;2],T),t:T){let mut a:([T;2],T); if c {a=b; let _v=a.0;} a.0[1]=t;}", 381 },
+        .{ "fn f<T>(c:bool,b:((T,T),T),t:T){let mut a:((T,T),T)=b; if c {let _v=a.0;} a.0.0=t;}", 382 },
+    });
+}
+
+// The length is known, so an element has one number, from whichever end a pattern counts it.
+test "rust.flow a run of an array's elements moves and is borrowed apart from the others" {
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(a:[T;3])->[T;2]{let [_x,y@..]=a; y}", 0 },
+        .{ "fn f<T>(a:[T;3])->[T;2]{let [y@..,_]=a; y}", 0 },
+        .{ "fn f<T>(a:[T;3])->([T;1],[T;2]){let [x@..,_,_]=a; let [_,y@..]=a; (x,y)}", 0 },
+        .{ "fn f<T>(a:[T;3]){let [_x@..,_]=a; let [_,_y@..]=a;}", 382 },
+        .{ "fn f<T>(a:[T;3])->[T;3]{let [_x,_y@..]=a; a}", 382 },
+        .{ "fn f<T>(a:[T;3])->T{let [_,_y@..]=a; let [x,..]=a; x}", 0 },
+        .{ "fn f<T>(a:[T;3])->T{let [_,_y@..]=a; let [..,x]=a; x}", 382 },
+        .{ "fn f<T>(a:[T;3])->[T;3]{let [_,_y@..,_,_]=a; a}", 0 },
+        // A run is borrowed where an element outside it has moved.
+        .{ "fn f<T>(a:[T;3]){let [_x,_,_]=a; let [_,ref _y@..]=a;}", 0 },
+        .{ "fn f<T>(a:[T;3]){let [_,_,_x]=a; let [_,ref _y@..]=a;}", 382 },
+        .{ "fn f<T>(a:[(T,T);3]){let [(_x,_),_,_]=a; let [_,ref _y@..]=a;}", 0 },
+        .{ "fn f<T>(a:[(T,T);3]){let [_,(_x,_),_]=a; let [_,ref _y@..]=a;}", 382 },
+        .{ "fn f<T>(a:[T;514]){let [x,..]=a; let [_,ref y@..]=a;}", 0 },
+        .{ "fn f<T>(a:[T;514]){let [..,x]=a; let [_,ref y@..]=a;}", 382 },
+        .{ "fn f<'a>(a:[&'a u8;514]){let [_,ref xs@..]:[&'a u8;514]=a; let p=xs;}", 0 },
+        .{ "fn f<'a>(mut a:[&'a mut u8;514]){let [_,ref mut xs@..]:[&'a mut u8;514]=a; let p=xs;}", 0 },
+        .{ "fn f<'a>(a:[&'a u8;514]){let [_,xs@..]:[&'a u8;514]=a; let p=(xs,a);}", 0 },
+        .{ "fn f<T>(a:[T;3])->[T;2]{let [ref _x,..]=a; let [_,y@..]=a; let _z=_x; y}", 0 },
+        .{ "fn f<T>(a:[T;3])->[T;2]{let [_,ref _x,_]=a; let [_,y@..]=a; let _z=_x; y}", 505 },
+        // Also a run of no elements reads the array around it, and moves out of it. It takes nothing.
+        .{ "fn f<T>(a:[T;2])->[T;0]{let _b=a; let [y@..,_,_]=a; y}", 382 },
+        .{ "fn f<T>(){let a:[T;2]; let [_y@..,_,_]=a;}", 381 },
+        .{ "fn f<T>(a:[T;2])->(T,T,[T;0]){let [x,z]=a; let [_,y@..,_]=a; (x,z,y)}", 0 },
+        .{ "fn f<T>(a:[T;2])->[T;2]{let [_y@..,_,_]=a; let [_,_,_z@..]=a; a}", 0 },
+        .{ "fn f<T>(mut a:[T;2],t:T){let r=&mut a; let [_y@..,_,_]=a; r[0]=t;}", 505 },
+        .{ "fn f<T>(a:&([T;2],i32))->[T;0]{let [y@..,_,_]=a.0; y}", 507 },
+        .{ "fn f<T>(a:&([T;2],i32))->[T;1]{let [y@..,_]=a.0; y}", 507 },
+        .{ "fn f<T>(a:&[[T;2];2],i:usize)->[T;0]{let [y@..,_,_]=a[i]; y}", 508 },
+        .{
+            "fn f(s:L){let L([_y@..,_,_])=s;} struct L([R;2]); struct R(i32); impl D for L{fn release(&mut self){}}",
+            509,
+        },
+        .{ "fn f(){let [_,_,_y@..]=A;} struct R(i32); static A:[R;2]=[R(1),R(2)];", 507 },
+        .{ "fn f<T>(a:[(T,T);2]){let [(_x,_),_]=a; let [_y@..,_]=a;}", 382 },
+        .{ "fn f<T>(a:[(T,T);2]){let [(_x,_),_]=a; let [_,_y@..]=a;}", 0 },
+        .{ "fn f<T>(a:[T;3]){let [_x,_,_]=a; let [_,ref _y@..,_]=a; let [_y@..,_]=a;}", 382 },
+        .{ "fn f<T>(a:[[T;2];2]){let [[_x,_],_]=a; let [_,_y@..]=a; let [[_,_z@..],_]=a;}", 0 },
+        .{ "fn f<T>(mut a:[T;3],t:T){let [_x,_y@..]=a; a[1]=t;}", 382 },
+        .{ "fn f<T>(mut a:[T;3],b:[T;3])->[T;3]{let [_x,_y@..]=a; a=b; a}", 0 },
+        .{ "fn f<T>(a:[T;3],c:bool)->[T;3]{if c {let [_,_y@..]=a;} a}", 382 },
+        .{ "fn f<T>(a:[T;3],c:bool){let k:[T;3]; if c {k=a; let [_,z@..]=k;} let [x,..]=k;}", 381 },
+        .{ "fn f<T>(a:[T;3],c:bool){let k:[T;3]; if c {k=a; let [_,z@..]=k;} let x=k;}", 381 },
+        .{ "fn f<T>(mut a:[T;3],c:bool,f:fn()->[T;3]){while c {let [_,ref y@..]=a; let [_,z@..]=a; a=f();}}", 0 },
+        // Both ends of one array.
+        .{ "fn f(a:&mut [i32;4]){let [ref x,..]=*a; let [..,ref mut y]=*a; *y=*x;}", 0 },
+        .{ "fn f(a:&mut [i32;4]){let [ref x,..]=*a; let [..,ref mut y,_,_,_]=*a; *y=*x;}", 502 },
+        .{ "fn f(a:&mut [i32;4]){let [_,_,ref x@..]=*a; let [ref mut y@..,_,_]=*a; y[0]=x[0];}", 0 },
+        .{ "fn f(a:&mut [i32;4]){let [_,_,ref x@..]=*a; let [ref mut y@..,_]=*a; y[0]=x[0];}", 502 },
+        // Without a known length the two ends can be one element, but not in a pattern that has room for both.
+        .{ "fn f(a:&mut [i32]){if let [ref x,..,ref mut y]=*a{*y=*x;}}", 0 },
+        .{ "fn f(a:&mut [i32]){if let [ref x,..]=*a{if let [..,ref mut y]=*a{*y=*x;}}}", 502 },
+    });
+}
+
+// `z` is the move that rustc names. Of parts beside each other it is the latest one, and it is a part before what lies
+// within another.
+test "rust.flow a value moved in part reports the move that rustc names" {
+    const std = @import("std");
+    const flow = @import("../flow.zig");
+    for ([_][]const u8{
+        "fn f<T>(a:(T,T)){let (x,_)=a; let (_,z)=a; let y=a;}",
+        "fn f<T>(a:(T,T)){let (_,x)=a; let (z,_)=a; let y=&a;}",
+        "fn f<T>(a:P<T>){let P{a:x,..}=a; let P{b:z,..}=a; let y=a;} struct P<T>{a:T,b:T}",
+        "fn f<T>(a:(T,(T,T))){let (z,_)=a; let (_,(x,_))=a; let y=a;}",
+        "fn f<T>(a:((T,T),(T,T))){let ((z,_),_)=a; let (_,(x,_))=a; let y=a;}",
+        // An assignment gives a part its place in that order too, and its drop moves nothing.
+        "fn f<T>(mut a:(T,T),t:T){a.0=t; let (_,z)=a; let (x,_)=a; let y=a;}",
+        "fn f<T>(mut a:((T,T),T),t:T){let (z,_)=a; a.0.0=t;}",
+        "fn f<T>(mut a:((T,T),T),t:T,c:bool){if c {let ((_,x),_)=a;} else {let (z,_)=a;} a.0.1=t;}",
+        // A move of what is around the part counts, and one of an earlier iteration only if none comes before the loop.
+        "fn f<T>(a:((T,T),T),c:bool){let ((z,_),_)=a; while c {let (x,_)=a;} let ((y,_),_)=a;}",
+        "fn f<T>(a:((T,T),T),c:bool){if c {let (z,_)=a;} loop {let ((x,_),_)=a;}}",
+        "fn f<T>(a:[T;3]){let [_,_,z]=a; let [x,_,_]=a; let [_,y@..]=a;}",
+        "fn f<T>(a:[T;3]){let [_,_,x]=a; let [_,z,_]=a; let [_,ref y@..]=a;}",
+        "fn f<T>(a:[T;4]){let [_,_,x,_]=a; let [_,z,_,_]=a; let [_,ref y@..]=a;}",
+        "fn f<T>(a:[T;4]){let [_,_,x,_]=a; let [_,z,_,_]=a; let y=a;}",
+        "fn f<T,U>(a:[(T,U);3]){let [_,_,(z,_)]=a; let [(_,x),_,_]=a; let [_,ref y@..]=a;}",
+        "fn f<T>(a:[T;3]){let [_,z@..]=a; let y=a;}",
+        "fn f<T>(a:[T;3]){let [_,z@..]=a; let [y@..,_]=a;}",
+        "fn f<T>(a:[(T,T);514]){let [..,(z,_)]=a; let [_,ref y@..]=a;}",
+        "fn f<T>(a:[T;3]){loop {let [_,ref y@..]=a; let [_,z@..]=a;}}",
+        "fn f<T>(a:[T;3],c:bool){loop {let [_,_,ref r]=a; let [_,z@..]=a; if c {break;}}}",
+        "fn f<T>(a:[T;3],c:bool){while c {let [_,z@..]=a;}}",
+        "fn f<T>(a:[T;3],c:bool){loop {let [_,ref r@..]=a; if c {break;} let [_,_,z]=a;}}",
+        "fn f<T>(a:[T;3],c:bool){let k:[T;3]; if c {k=a; let [_,z@..]=k;} let [..,x]=k;}",
+        "fn f<T>(a:[(T,T);3],c:bool){let k:[(T,T);3]; if c {k=a; let [_,z@..]=k;} let [..,(x,_)]=k;}",
+    }) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text = try std.mem.concat(a, u8, &.{ source, flow.markers });
+        const out = try (try flow.single(a, text)).out;
+        try std.testing.expect(out == .fault and out.fault.code == .moved);
+        const related = out.fault.related orelse return error.MissingLocation;
+        const tokens = try @import("../../syntax/lexer.zig").lex(a, text);
+        try std.testing.expectEqualStrings("z", tokens.slice(text, @backingInt(related.token)));
+    }
+}
+
+// Element by element, moving most of a long array would cost as much code as naming each.
+test "rust.flow a run of an array's elements moves as one value" {
+    const std = @import("std");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flow = @import("../flow.zig");
+    const lengths = [_][]const u8{ "3", "513" };
+    var sizes: [lengths.len]struct { statements: usize, projections: usize } = undefined;
+    for (lengths, &sizes) |len, *size| {
+        const text = try std.mem.concat(a, u8, &.{ "fn f<T>(a:[T;", len, "]){let [_x,_y@..]=a;}", flow.markers });
+        const out = try (try flow.single(a, text)).out;
+        var runs: usize = 0;
+        for (out.body.statements) |stmt| {
+            if (stmt != .assign or stmt.assign.value != .use or stmt.assign.value.use != .move) continue;
+            const path = out.body.projection(stmt.assign.value.use.move);
+            runs += @intFromBool(path.len == 1 and path[0] == .subslice);
+        }
+        try std.testing.expectEqual(1, runs);
+        size.* = .{ .statements = out.body.statements.len, .projections = out.body.projections.len };
+    }
+    try std.testing.expectEqual(sizes[0], sizes[1]);
+    // More elements than a run may move are named as what stops them.
+    const long = "fn f<T>(a:[T;514]){let [_x,_y@..]=a;}" ++ flow.markers;
+    try std.testing.expectError(error.GapArrayDropLadder, (try flow.single(a, long)).out);
+}

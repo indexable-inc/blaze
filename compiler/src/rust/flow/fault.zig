@@ -6,13 +6,14 @@ pub const Provider = struct { name: Symbol, origin: Origin };
 pub const Fault = struct {
     providers: []const Provider = &.{},
     moved_name: Symbol = .empty,
-    taken: ?Origin = null,
-    taken_type: ?@import("../types/ty.zig").Ty = null,
+    second_provider: ?Origin = null,
     copy: ?Copy = null,
     code: Code,
     origin: Origin,
     /// The move or loan that made this access invalid.
     related: ?Origin = null,
+    /// What the move at `related` took.
+    moved_type: ?@import("../types/ty.zig").Ty = null,
     /// What was refused because its value moves and is not copied.
     of: ?@import("../types/ty.zig").Ty = null,
     binding: ?Origin = null,

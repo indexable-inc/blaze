@@ -627,7 +627,7 @@ const Lane = struct {
                 else if (f.code == .index_may_be_outside)
                     try indexGuard(l.keep, c, f.origin)
                 else if (providerFault(f))
-                    try l.provider(c, f.taken, f.moved_name)
+                    try l.provider(c, f.second_provider, f.moved_name)
                 else
                     "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
