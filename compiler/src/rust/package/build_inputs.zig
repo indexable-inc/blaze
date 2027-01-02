@@ -8,6 +8,8 @@ const Table = toml.Table;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 const testing = std.testing;
+const heap = std.heap;
+const debug = std.debug;
 
 const workspace_key = "workspace";
 const package_key = "package";
@@ -18,7 +20,7 @@ fn eq(x: S, y: S) bool {
 }
 
 fn boolean(t: Table, key: S) !?bool {
-    const field = t.field(key) orelse return null;
+    const field = (t.unique(key) catch return error.ManifestBoolean) orelse return null;
     if (!field.quoted and field.array == null) {
         if (eq(field.value, "true")) return true;
         if (eq(field.value, "false")) return false;
@@ -201,32 +203,110 @@ pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
 }
 
 /// Whether the package has the lints of its workspace.
-fn inherits(tables: []const Table) bool {
-    for (tables) |t| if (t.is("lints")) if (t.get(workspace_key)) |x| return eq(x, "true");
-    return false;
-}
-
-/// `[lints.rust]`, or `[workspace.lints.rust]`. A lint has a level or a table with one.
-fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
+fn inherits(tables: []const Table) !bool {
+    var shared = false;
     for (tables) |t| {
-        const path = if (of_workspace)
-            (if (t.path.len != 0 and eq(t.path[0], workspace_key)) t.path[1..] else continue)
-        else
-            t.path;
-        if (path.len < 2 or !eq(path[0], "lints") or !eq(path[1], "rust")) continue;
-        for (t.fields) |field| {
-            const name = switch (path.len) {
-                2 => field.key,
-                3 => if (eq(field.key, "level")) path[2] else continue,
-                else => continue,
-            };
-            if (eq(name, m.overflowing_lint)) {
-                p.overflowing = if (eq(field.value, "allow") or eq(field.value, "warn"))
-                    .allowed
-                else if (eq(field.value, "forbid")) .forbidden else .wrong;
-            } else if (m.uncheckedLint(name, field.value)) p.unchecked_lints = true;
+        if (t.below(&.{ "lints", workspace_key }) != null) return error.ManifestBoolean;
+        if (t.is("lints")) {
+            if (t.multiple) return error.LintLevel;
+            shared = try boolean(t, workspace_key) orelse false;
         }
     }
+    // Cargo refuses any other lint beside `workspace = true`.
+    if (shared) {
+        for (tables) |t| {
+            const rest = t.below(&.{"lints"}) orelse continue;
+            if (rest.len != 0) return error.LintLevel;
+            for (t.fields) |f| {
+                if (!eq(f.key, workspace_key)) return error.LintLevel;
+            }
+        }
+    }
+    return shared;
+}
+
+/// `name = "allow"`, or a table with a level, below the header of rustc's lints.
+const Line = struct {
+    name: S,
+    level: m.Level,
+    priority: i8 = 0,
+
+    /// Cargo gives rustc the lines by priority and then from z to a.
+    fn before(_: void, x: Line, y: Line) bool {
+        return if (x.priority != y.priority) x.priority < y.priority else mem.lessThan(u8, y.name, x.name);
+    }
+
+    fn levelOf(written: ?toml.Field) error{LintLevel}!m.Level {
+        const field = written orelse return error.LintLevel;
+        if (!field.quoted or field.array != null) return error.LintLevel;
+        const level = std.meta.stringToEnum(m.Level, field.value) orelse return error.LintLevel;
+        // Only an attribute can expect a lint.
+        return if (level == .expect) error.LintLevel else level;
+    }
+
+    fn priorityOf(written: ?toml.Field) error{LintPriority}!i8 {
+        const field = written orelse return 0;
+        if (field.quoted or field.array != null) return error.LintPriority;
+        const text = field.value;
+        if (mem.find(u8, text, "__") != null) return error.LintPriority;
+        const signed = text.len != 0 and (text[0] == '+' or text[0] == '-');
+        const digits = text[@intFromBool(signed)..];
+        if (digits.len > 1 and digits[0] == '0') {
+            switch (digits[1]) {
+                'b', 'o', 'x' => if (signed) return error.LintPriority,
+                else => return error.LintPriority,
+            }
+        }
+        return std.fmt.parseInt(i8, text, 0) catch return error.LintPriority;
+    }
+};
+
+/// In the order in which rustc gets them.
+fn linesBelow(a: A, tables: []const Table, header: []const S) ![]const Line {
+    var out: ArrayList(Line) = .empty;
+    for (tables) |t| {
+        const prefix = header[0..@min(t.path.len, header.len)];
+        const rest = t.below(prefix) orelse continue;
+        if (rest.len >= 2 and eq(rest[1], "priority")) return error.LintPriority;
+        if (t.multiple) return error.LintLevel;
+        if (t.path.len < header.len) continue;
+        switch (rest.len) {
+            0 => for (t.fields) |f| try out.append(a, .{ .name = f.key, .level = try Line.levelOf(f) }),
+            1 => try out.append(a, .{
+                .name = rest[0],
+                .level = try Line.levelOf(t.unique("level") catch return error.LintLevel),
+                .priority = try Line.priorityOf(t.unique("priority") catch return error.LintPriority),
+            }),
+            else => if (eq(rest[1], "level")) return error.LintLevel,
+        }
+    }
+    // A shorthand level and a table for the same lint occupy different rows.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (out.items) |line| {
+        if ((try seen.getOrPut(a, line.name)).found_existing) return error.LintLevel;
+    }
+    mem.sort(Line, out.items, {}, Line.before);
+    return out.items;
+}
+
+fn lintsOf(lines: []const Line) m.Lints {
+    var out: m.Lints = .unsaid;
+    for (std.enums.values(m.Lint)) |lint| {
+        var ruling: ?m.Ruling = null;
+        for (lines) |line| {
+            if (lint.answers(line.name)) {
+                ruling = m.Ruling.within(line.level.ruling(), ruling);
+            }
+        }
+        out.ruled.set(lint, ruling orelse continue);
+    }
+    return out;
+}
+
+/// Whether a line makes an error of a lint that Blaze does not have.
+fn unchecked(lines: []const Line) bool {
+    for (lines) |line| if (m.uncheckedLint(line.name, line.level)) return true;
+    return false;
 }
 
 pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Table, workspace_dir: S) !m.Package {
@@ -296,8 +376,11 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     }
     p.deps = deps.items;
     p.features = features.items;
-    const inherited_lints = inherits(tables);
-    lints(&p, if (inherited_lints) ws else tables, inherited_lints);
+    const shared = try inherits(tables);
+    const header: []const S = if (shared) &.{ "workspace", "lints", "rust" } else &.{ "lints", "rust" };
+    const lines = try linesBelow(a, if (shared) ws else tables, header);
+    p.lints = lintsOf(lines);
+    p.unchecked_lints = unchecked(lines);
     p.env = try environment(a, p, pkg);
     return p;
 }
@@ -306,39 +389,231 @@ pub fn parse(a: A, src: S, dir: S, workspace: ?S) !m.Package {
     return parseTables(a, try toml.parse(a, src), dir, if (workspace) |s| try toml.parse(a, s) else null, dir);
 }
 
-test "rust.package a manifest lets numbers wrap that their type cannot hold" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+test "rust.package a manifest allows what rustc's lints name" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const package = "[package]\nname='a'\n";
-    const ws = "[workspace.lints.rust]\noverflowing_literals = 'allow'\nunsafe_code = 'forbid'\n";
-    for ([_]struct { S, ?S, m.Overflowing }{
-        .{ "", null, .wrong },
-        .{ "", ws, .wrong },
-        .{ "[lints.rust]\noverflowing_literals = 'allow'", null, .allowed },
-        .{ "[lints.rust]\noverflowing_literals = 'deny'", null, .wrong },
-        .{ "[lints.rust]\noverflowing_literals = 'forbid'", null, .forbidden },
-        .{ "[lints.rust]\noverflowing_literals = { level = 'forbid', priority = 1 }", null, .forbidden },
-        .{ "[lints.rust.overflowing_literals]\nlevel = 'forbid'", null, .forbidden },
-        .{ "[lints.rust]\noverflowing_literals = { level = 'warn', priority = 1 }", null, .allowed },
-        .{ "[lints.rust]\nunused = 'allow'", null, .wrong },
-        .{ "[lints.clippy]\noverflowing_literals = 'allow'", null, .wrong },
-        .{ "[lints]\nworkspace = true", ws, .allowed },
+    const ws = "[workspace.lints.rust]\noverflowing_literals = 'allow'\n";
+    const own = "[lints.rust]\npatterns_in_fns_without_body = ";
+    for ([_]struct { m.Lint, S, ?S, m.Ruling }{
+        .{ .overflowing_literals, "", null, .wrong },
+        .{ .overflowing_literals, "", ws, .wrong },
+        .{ .overflowing_literals, "[lints.rust]\noverflowing_literals = 'allow'", null, .allowed },
+        .{ .overflowing_literals, "[lints.rust]\noverflowing_literals = 'deny'", null, .wrong },
+        .{ .overflowing_literals, "[lints.rust]\noverflowing_literals = 'forbid'", null, .forbidden },
         .{
-            "[lints]\nworkspace = true",
-            "[workspace.lints.rust]\noverflowing_literals = 'forbid'\nunsafe_code = 'forbid'\n",
+            .overflowing_literals,
+            "[lints.rust]\noverflowing_literals = { level = 'forbid', priority = 1 }",
+            null,
             .forbidden,
         },
+        .{ .overflowing_literals, "[lints.rust.overflowing_literals]\nlevel = 'forbid'", null, .forbidden },
+        .{
+            .overflowing_literals,
+            "[lints]\nworkspace = true",
+            "[workspace.lints.rust]\noverflowing_literals = 'forbid'",
+            .forbidden,
+        },
+        .{
+            .overflowing_literals,
+            "[lints.rust]\noverflowing_literals = { level = 'warn', priority = 1 }",
+            null,
+            .allowed,
+        },
+        .{ .overflowing_literals, "[lints.rust]\nunused = 'allow'", null, .wrong },
+        .{ .overflowing_literals, "[lints.rust]\nfuture_incompatible = 'allow'", null, .wrong },
+        .{ .overflowing_literals, "[lints.clippy]\noverflowing_literals = 'allow'", null, .wrong },
+        .{ .overflowing_literals, "[lints]\nworkspace = true", ws, .allowed },
+        .{ .patterns_in_fns_without_body, "[lints]\nworkspace = true", ws, .wrong },
+        .{ .patterns_in_fns_without_body, own ++ "'allow'", null, .allowed },
+        .{ .patterns_in_fns_without_body, "[lints.rust]\nfuture_incompatible = 'allow'", null, .allowed },
+        .{ .patterns_in_fns_without_body, "[lints.rust]\npatterns-in-fns-without-body = 'allow'", null, .allowed },
+        .{
+            .patterns_in_fns_without_body,
+            "[lints.rust]\nfuture-incompatible = { level = 'allow', priority = -1 }",
+            null,
+            .allowed,
+        },
+        // At equal priority, reverse name order puts future_incompatible after patterns_in_fns_without_body.
+        .{ .patterns_in_fns_without_body, own ++ "'deny'\nfuture_incompatible = 'allow'", null, .allowed },
+        .{ .patterns_in_fns_without_body, own ++ "'allow'\nfuture_incompatible = 'deny'", null, .wrong },
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "'deny'\nfuture_incompatible = { level = 'allow', priority = -1 }",
+            null,
+            .wrong,
+        },
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "{ level = 'allow', priority = 1 }\nfuture_incompatible = 'deny'",
+            null,
+            .allowed,
+        },
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "'deny'\nfuture_incompatible = { level = 'allow', priority = 0x1 }",
+            null,
+            .allowed,
+        },
+        // Nothing after a `forbid` takes it back.
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "'allow'\nfuture_incompatible = { level = 'forbid', priority = -1 }",
+            null,
+            .forbidden,
+        },
+        .{ .patterns_in_fns_without_body, own ++ "'forbid'\nfuture_incompatible = 'allow'", null, .forbidden },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        const parsed = try parse(a, try mem.concat(a, u8, &.{ package, case[0] }), "a", case[1]);
-        try testing.expectEqual(case[2], parsed.overflowing);
-        try testing.expectEqual(eq(case[0], "[lints]\nworkspace = true"), parsed.unchecked_lints);
+        errdefer debug.print("{t}: {s}\n", .{ case[0], case[1] });
+        try testing.expectEqual(
+            case[3],
+            (try parse(a, try mem.concat(a, u8, &.{ package, case[1] }), "a", case[2])).lints.ruled.get(case[0]),
+        );
+    }
+    // An error that a check cannot promise is one of a lint that Blaze does not have. A group has such lints too.
+    for ([_]struct { S, ?S, bool }{
+        .{ "[lints.rust]\nunsafe_code = 'forbid'", null, true },
+        .{ "[lints.rust]\nunsafe_code = 'warn'", null, false },
+        .{ "[lints.rust.unsafe_code]\nlevel = 'deny'", null, true },
+        .{ "[lints]\nworkspace = true", "[workspace.lints.rust]\nunsafe_code = 'deny'", true },
+        .{ "", "[workspace.lints.rust]\nunsafe_code = 'deny'", false },
+        .{ own ++ "'deny'\noverflowing-literals = 'forbid'", null, false },
+        .{ "[lints.rust]\nfuture_incompatible = 'deny'", null, true },
+        .{ "[lints.clippy]\nall = 'deny'", null, false },
+    }) |case| {
+        errdefer debug.print("{s}\n", .{case[0]});
+        try testing.expectEqual(
+            case[2],
+            (try parse(a, try mem.concat(a, u8, &.{ package, case[0] }), "a", case[1])).unchecked_lints,
+        );
+    }
+    for ([_]S{ "'high'", "'1'", "1000", "{}", "{ value = 1 }" }) |priority| {
+        try testing.expectError(
+            error.LintPriority,
+            parse(
+                a,
+                try mem.concat(a, u8, &.{ package, own, "{ level = 'allow', priority = ", priority, " }" }),
+                "a",
+                null,
+            ),
+        );
+    }
+    for ([_]S{ "'alow'", "'expect'", "{ priority = 1 }", "['allow']" }) |level| {
+        try testing.expectError(error.LintLevel, parse(a, try mem.concat(a, u8, &.{ package, own, level }), "a", null));
+    }
+    // So it is for a lint that Blaze does not have.
+    try testing.expectError(error.LintLevel, parse(a, package ++ "[lints.rust]\nunsafe_code = 'alow'", "a", null));
+}
+
+test "rust.package a lint table cannot repeat its level" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "[package]\nname='a'\n[lints.rust";
+    for ([_]S{
+        ".overflowing_literals]\nlevel='allow'\nlevel='deny'",
+        "]\noverflowing_literals='allow'\noverflowing_literals='deny'",
+        "]\noverflowing_literals='allow'\noverflowing_literals.level='deny'",
+    }) |fields| {
+        try testing.expectError(error.LintLevel, parse(a, try mem.concat(a, u8, &.{ prefix, fields }), "a", null));
     }
 }
 
+test "rust.package a lint table cannot repeat its priority" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const prefix = "[package]\nname='a'\n[lints.rust]\noverflowing_literals=";
+    try testing.expectError(error.LintPriority, parse(arena.allocator(), prefix ++
+        "{level='allow',priority=1,priority=-1}", "a", null));
+}
+
+test "rust.package workspace lint inheritance requires a boolean" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "[package]\nname='a'\n[lints]\nworkspace=";
+    const ws = "[workspace.lints.rust]\npatterns_in_fns_without_body='allow'";
+    for ([_]S{ "\"true\"", "['true']", "{}", "true\nworkspace=false" }) |value| {
+        errdefer debug.print("workspace={s}\n", .{value});
+        try testing.expectError(error.ManifestBoolean, parse(a, try mem.concat(a, u8, &.{ prefix, value }), "a", ws));
+    }
+}
+
+test "rust.package workspace lint inheritance cannot discard local settings" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = "[workspace.lints.rust]\npatterns_in_fns_without_body='allow'";
+    const local = "[lints.rust]\npatterns_in_fns_without_body='forbid'";
+    const package = "[package]\nname='a'\n";
+    const shared = "[lints]\nworkspace=true\n";
+    for ([_]S{
+        shared ++ local,
+        local ++ "\n" ++ shared,
+        shared ++ "[lints.rust.patterns_in_fns_without_body]\nlevel='allow'\nlevel='deny'",
+        shared ++ "rust.patterns_in_fns_without_body = {level='forbid'}",
+        shared ++ "[lints.clippy]\nall='deny'",
+    }) |fields| {
+        errdefer debug.print("{s}\n", .{fields});
+        try testing.expectError(error.LintLevel, parse(a, try mem.concat(a, u8, &.{ package, fields }), "a", ws));
+    }
+    const own = try parse(a, package ++ "[lints]\nworkspace=false\n" ++ local, "a", ws);
+    try testing.expectEqual(.forbidden, own.lints.ruled.get(.patterns_in_fns_without_body));
+}
+
+test "rust.package lint priorities must be TOML integers" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "[package]\nname='a'\n[lints.rust.overflowing_literals]\nlevel='allow'\npriority=";
+    for ([_]S{ "0", "+0", "-0", "+1_2_7", "-128", "0x7_F", "0o1_77", "0b111_1111" }) |value| {
+        errdefer debug.print("priority={s}\n", .{value});
+        _ = try parse(a, try mem.concat(a, u8, &.{ prefix, value }), "a", null);
+    }
+    for ([_]S{
+        "01",   "-01", "+00",  "0_1", "1__0", "_1", "1_", "0x_1", "0x1__0", "0X1", "+0b1",
+        "-0o1", "128", "-129",
+    }) |value| {
+        errdefer debug.print("priority={s}\n", .{value});
+        try testing.expectError(error.LintPriority, parse(a, try mem.concat(a, u8, &.{ prefix, value }), "a", null));
+    }
+}
+
+test "rust.package a dotted lint level must be a string" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const prefix = "[package]\nname='a'\n[lints.rust]\npatterns_in_fns_without_body.level = ";
+    const a = arena.allocator();
+    const pkg = try parse(a, prefix ++ "'allow'", "a", null);
+    try testing.expectEqual(.allowed, pkg.lints.ruled.get(.patterns_in_fns_without_body));
+    try testing.expectError(error.LintLevel, parse(a, prefix ++ "{}", "a", null));
+}
+
+test "rust.package an array of lint tables cannot grant permission" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const package = "[package]\nname='a'\n";
+    try testing.expectError(error.LintLevel, parse(a, package ++
+        "[[lints.rust.patterns_in_fns_without_body]]\nlevel = 'allow'", "a", null));
+    try testing.expectError(error.LintLevel, parse(a, package ++
+        "[[lints.rust]]\noverflowing_literals = 'allow'", "a", null));
+    try testing.expectError(error.LintLevel, parse(a, package ++
+        "[[lints]]\nrust.overflowing_literals = 'allow'", "a", null));
+    try testing.expectError(
+        error.LintLevel,
+        parse(
+            a,
+            package ++ "[lints]\nworkspace = true",
+            "a",
+            "[[workspace.lints.rust.overflowing_literals]]\nlevel = 'allow'",
+        ),
+    );
+}
+
 test "rust.package inherited and targeted manifest forms" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ws = try toml.parse(a,
@@ -376,7 +651,7 @@ test "rust.package inherited and targeted manifest forms" {
 }
 
 test "rust.ext_types inherited edition and invalid versions" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const pkg = "[package]\nname='sample'\n";
     const p = try parse(

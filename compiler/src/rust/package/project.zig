@@ -352,6 +352,7 @@ pub const Provider = struct {
                     try p.recordGitSpec(dir, use.version);
                     dep.package = (try p.c.local(dir)).name;
                     dep.path = dir;
+                    dep.fetched = true;
                 } else if (mem.cutPrefix(u8, use.version, "path:")) |dir| {
                     if (p.limit) |base| {
                         const resolved = try path.resolveAlloc(p.a, &.{dir});
@@ -977,6 +978,8 @@ test "rust.package only a project's own packages may name its files, and none th
         try t.expectEqual(2, planned.len);
         try t.expectEqualStrings("rusty", planned[0].package.name);
         try t.expectEqual(null, planned[0].package.workspace);
+        try t.expectEqual(.capped, std.meta.activeTag(planned[0].package.lints));
+        try t.expectEqual(.ruled, std.meta.activeTag(planned[1].package.lints));
         try t.expectEqualStrings(root, planned[1].package.workspace.?);
     }
 }

@@ -32,6 +32,7 @@ const fmt = std.fmt;
 const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
+const meta = std.meta;
 const process = std.process;
 
 test {
@@ -145,13 +146,12 @@ pub const Cache = struct {
     pub fn local(c: *Cache, dir: S) !m.Package {
         if (c.checkoutRoot(dir)) |root| {
             if (c.git_sources.get(dir)) |p| return p;
-            var p = ws.singleBelow(c.a, c.io, dir, root) catch |err| blk: {
+            const p = ws.singleBelow(c.a, c.io, dir, root) catch |err| blk: {
                 if (err == error.FileNotFound or err == error.MissingPackage) {
                     if (try project.fromOutsideBelow(c, dir, root)) |found| break :blk found;
                 }
                 return err;
             };
-            p.overflowing = .capped;
             try no_script.check(c, p.dir, p.edition, p.targets);
             try c.git_sources.put(c.a, p.dir, p);
             return p;
@@ -630,6 +630,10 @@ test "rust.package a published crate ignores its author's paths" {
     );
     const units = try plan(a, &c, try fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .own);
     try t.expectEqual(3, units.len);
+    // Its author, who checks it, hears of its own lints.
+    for (units, [_]meta.Tag(m.Lints){ .capped, .capped, .ruled }) |unit, lints| {
+        try t.expectEqual(lints, meta.activeTag(unit.package.lints));
+    }
     var scratch = heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
     const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .own);
@@ -747,6 +751,9 @@ test "rust.package locked git plans a nested proc macro from the pinned tree" {
     // Its sources name files of its own repository and none of ours.
     const checkout = try tmp.dir.realPathFileAlloc(t.io, root, a);
     for (units, [_]S{ checkout, checkout, app }) |unit, dir| try t.expectEqualStrings(dir, unit.package.workspace.?);
+    for (units, [_]meta.Tag(m.Lints){ .capped, .capped, .ruled }) |unit, lints| {
+        try t.expectEqual(lints, meta.activeTag(unit.package.lints));
+    }
 }
 
 test "rust.package locked git rejects checkout escapes before probing targets and workspaces" {
@@ -1210,7 +1217,6 @@ test "rust.package local file git project.bl workspace resolves sibling deps, ed
         if (mem.eql(u8, u.package.name, "kit-crypto")) {
             saw_crypto = true;
             try t.expectEqual(m.Edition.rust2024, u.edition);
-            try t.expectEqual(m.Overflowing.capped, u.package.overflowing);
         } else if (mem.eql(u8, u.package.name, "kit-hash")) {
             saw_hash = true;
             try t.expectEqual(m.Edition.rust2024, u.edition);
@@ -1240,6 +1246,11 @@ test "rust.package local file git project.bl workspace resolves sibling deps, ed
     var cargo_cache: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
     const cargo_units = try plan(a, &cargo_cache, cargo_app, .own);
     try t.expectEqual(5, cargo_units.len);
+    // No lint speaks of a package of the checkout, however it was reached, and each does of the user's own.
+    for ([_][]const Unit{ units, cargo_units }) |planned| {
+        for (planned[0 .. planned.len - 1]) |u| try t.expectEqual(.capped, meta.activeTag(u.package.lints));
+        try t.expectEqual(.ruled, meta.activeTag(planned[planned.len - 1].package.lints));
+    }
     for (cargo_units) |u| {
         if (mem.eql(u8, u.package.name, "kit-hash")) {
             try t.expectEqualDeep(@as([]const S, &.{"fast"}), u.features);

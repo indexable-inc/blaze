@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const attributes = @import("../rust/names/attrs.zig");
 const modules = @import("../rust/names/modules.zig");
 const cfg = @import("../rust/names/cfg.zig");
 const tt = @import("../rust/names/tt.zig");
@@ -50,11 +51,9 @@ fn replacement(a: A, word: S) !?S {
 
 fn active(a: A, t: *const tree.Tree, v: tt.View, attrs: tree.List, set: cfg.Set, path: *?S) !bool {
     for (t.list(attrs)) |n| {
-        if (t.tag(n) != .attr) continue;
+        if (attributes.wordOf(t, &v.tokens, n) == null) continue;
         const attr = t.as(.attr, n);
-        const segments = t.list(t.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
-        const start = @backingInt(t.token(segments[0]));
+        const start = @backingInt(t.token(attr.path));
         var needs: cfg.Needs = .{};
         const ranges = try cfg.expand(a, v, start, @backingInt(attr.args.end), set, &needs) orelse return false;
         for (ranges) |r| {

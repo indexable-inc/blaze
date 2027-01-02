@@ -10,6 +10,7 @@ const paths = @import("paths.zig");
 const query = @import("../types/query.zig");
 const Error = query.Error;
 const Adt = query.Adt;
+const attrs = @import("../names/attrs.zig");
 const mem = std.mem;
 
 const feature_word = "feature";
@@ -158,17 +159,13 @@ const Attribute = struct {
 
     fn get(q: anytype, d: Def, p: defs.Place) ?Attribute {
         const src = q.src(d, p);
-        const t = &src.tree;
-        if (t.tag(p.node) != .attr) return null;
-        const a = t.as(.attr, p.node);
-        const path = t.as(.path, a.path);
-        if (path.segments.len != 1 or path.global != .no) return null;
-        const token = t.token(t.list(path.segments)[0]);
+        const name = attrs.wordOf(&src.tree, &src.tokens, p.node) orelse return null;
+        const args = src.tree.as(.attr, p.node).args;
         return .{
-            .name = src.tokens.text.at(@backingInt(token)),
+            .name = name,
             .tokens = &src.tokens,
-            .at = @backingInt(a.args.start),
-            .end = @backingInt(a.args.end),
+            .at = @backingInt(args.start),
+            .end = @backingInt(args.end),
         };
     }
 
@@ -327,7 +324,7 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
     return out;
 }
 
-pub fn hasAttribute(q: anytype, d: Def, name: @import("../names/attrs.zig").Asked) bool {
+pub fn hasAttribute(q: anytype, d: Def, name: attrs.Asked) bool {
     return q.asked(d).contains(name);
 }
 
@@ -411,7 +408,7 @@ pub fn constFeature(q: anytype, d: Def) ?[]const u8 {
 }
 
 /// The feature in `#[<name>(feature = "...")]`.
-pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").Asked) ?[]const u8 {
+pub fn feature(q: anytype, d: Def, comptime name: attrs.Asked) ?[]const u8 {
     if (!hasAttribute(q, d, name)) return null;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const tt = @import("tt.zig");
 const Range = @import("cfg.zig").Range;
+const model = @import("../package/model.zig");
 const Str = []const u8;
 const Code = @import("defs.zig").Code;
 const eq = std.mem.eql;
@@ -176,7 +177,7 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
     for (.{ "rustc_align", "rustc_align_static" }) |n| {
         out = out ++ .{.{ n, Shape{ .one = .{ .number = true, .extra = .attribute_alignment } } }};
     }
-    for (.{ "allow", "warn", "deny", "forbid", "expect" }) |n| out = out ++ .{.{ n, Shape.lints }};
+    for (std.meta.fieldNames(model.Level)) |n| out = out ++ .{.{ n, Shape.lints }};
     for (.{
         "cfi_encoding",             "link_name",  "link_section",          "export_name",
         "crate_type",               "crate_name", "recursion_limit",       "type_length_limit",
@@ -208,6 +209,16 @@ pub fn hostLink(v: tt.View, start: u32, end: u32) bool {
         tags[0] == .l_paren and tags[tags.len - 1] == .r_paren and
         eq(u8, v.word(start + 1), "kind") and tags[2] == .eq and
         (tags[3] == .str_lit or tags[3] == .raw_str_lit) and eq(u8, inside(v.word(start + 3)), "host");
+}
+
+pub fn namesLint(v: tt.View, start: u32, end: u32, lint: model.Lint) bool {
+    const r: Reader = .{ .v = v, .all = .{ .start = start, .end = end } };
+    var items = r.list(r.all) orelse return false;
+    while (items.next()) |item| {
+        const name = r.lintName(item) orelse continue;
+        if (lint.answers(name)) return true;
+    }
+    return false;
 }
 
 pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool) ?Code {
@@ -284,11 +295,10 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool
         },
         .lints => {
             var items = r.list(r.all) orelse return .malformed_attribute;
+            const level = std.meta.stringToEnum(model.Level, name).?;
             while (items.next()) |item| {
-                if (r.single(item)) |tag| {
-                    if (tt.ident(tag) and @import("../package/model.zig").uncheckedLint(v.word(item.start), name)) {
-                        unchecked_lints.* = true;
-                    }
+                if (r.lintName(item)) |lint| {
+                    if (model.uncheckedLint(lint, level)) unchecked_lints.* = true;
                     continue;
                 }
                 const value = r.value(.{ .start = item.start + 1, .end = item.end }) orelse continue;
@@ -351,6 +361,11 @@ const Reader = struct {
 
     fn single(r: Reader, at: Range) ?@import("../syntax/tokens.zig").Tag {
         return if (at.end == at.start + 1) r.v.tokens.tags[at.start] else null;
+    }
+
+    fn lintName(r: Reader, at: Range) ?Str {
+        if (!tt.ident(r.single(at) orelse return null)) return null;
+        return r.v.word(at.start);
     }
 
     /// A macro may still give the text: `= concat!(..)`.

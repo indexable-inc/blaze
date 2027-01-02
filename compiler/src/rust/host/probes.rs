@@ -320,3 +320,5 @@ pub trait T {} impl T for u8 { type B = u8; }
 pub trait T {} impl T for u8 { const B: u8 = 1; }
 //# feature_of_another_target
 #![allow(stable_features)] #![feature(windows_by_handle)] pub fn f() {}
+//# capped_lint
+#![deny(overflowing_literals)] pub fn wide() -> u8 { 256 }
