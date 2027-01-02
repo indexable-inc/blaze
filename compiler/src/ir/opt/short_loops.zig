@@ -362,7 +362,7 @@ const HeaderBounds = struct {
         while (idx > 0) {
             idx -= 1;
             const blk = chain.items[idx];
-            hb.store.block = blk;
+            hb.store.setBlock(blk);
             const preds = f.predsOf(blk);
             if (blk != 0 and preds.len == 1) try assumeEdge(hb.store, f, preds[0], blk);
             if (blk != h) {
@@ -373,7 +373,7 @@ const HeaderBounds = struct {
                 }
             }
         }
-        hb.store.block = h;
+        hb.store.setBlock(h);
         try assumeEdge(hb.store, f, pre, h);
         const r = hb.store.estimate(v, 3).meet(hb.store.settled[v]);
         try hb.ranges.put(s, v, r);
@@ -391,13 +391,14 @@ fn assumeEdge(st: *facts.Store, f: *const F, from: Block, to: Block) !void {
 fn ensureFacts(s: A, f: *const F, tree: *const ssa.DomInfo, slot: *?facts.Store) !*facts.Store {
     if (slot.*) |*st| return st;
     var st = try facts.init(s, f, tree);
+    st.scoped = true;
     const order = try s.alloc(Block, tree.rpo_order.len);
     for (tree.rpo_order) |b| order[tree.tin[b]] = b;
     var open: ArrayList(struct { last: u32, before: facts.Mark }) = .empty;
     for (order, 0..) |b, at| {
         while (open.items.len != 0 and open.getLast().last < at) st.leave(open.pop().?.before);
         try open.append(s, .{ .last = tree.tout[b], .before = st.mark() });
-        st.block = b;
+        st.setBlock(b);
         const preds = f.predsOf(b);
         if (b != 0 and preds.len == 1) try assumeEdge(&st, f, preds[0], b);
         try induction.prove(&st, b);
@@ -418,6 +419,7 @@ fn ensureFacts(s: A, f: *const F, tree: *const ssa.DomInfo, slot: *?facts.Store)
         }
     }
     while (open.items.len != 0) st.leave(open.pop().?.before);
+    st.scoped = false;
     slot.* = st;
     return &slot.*.?;
 }

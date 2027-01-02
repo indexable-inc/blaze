@@ -154,6 +154,8 @@ pub const Order = struct {
     because: Because,
     next: u32,
     before: u32,
+    active_next: u32,
+    active_before: u32,
 };
 
 pub const Store = @This();
@@ -172,6 +174,17 @@ orders: ArrayList(Order) = .empty,
 /// The newest order that starts at each value, and the newest that ends there.
 first: []u32,
 last: []u32,
+/// Dominator-stack-scoped subsets of `first`/`last` unwound on `leave`/`forget` while `scoped` is true.
+active_first: []u32,
+active_last: []u32,
+active_orders: ArrayList(u32) = .empty,
+/// Bitmask over `0..8` idom steps marking single-predecessor conditional branch edges.
+dom_branch_mask: []u8,
+/// Monotonic fact/IR state epoch; comparisons stamped with `state_epoch` remain undecided until state changes.
+state_epoch: u32 = 1,
+undecided_epoch: []u32,
+/// True during dominator-tree DFS walks so active-stack order lists are exact for `at == null` and non-left-sibling `at`.
+scoped: bool = false,
 /// The newest difference that takes each value away, and for each difference the one before it.
 taken: []Id,
 sooner: std.AutoHashMapUnmanaged(Id, Id) = .empty,
@@ -193,13 +206,23 @@ block: Block = 0,
 supposing: bool = false,
 
 const Undo = struct { id: Id, range: Range, because: Because };
-pub const Mark = struct { undo: usize, bars: usize, ne_pairs: usize, narrow: usize, mul_safe: usize, block: Block };
+pub const Mark = struct {
+    undo: usize,
+    bars: usize,
+    ne_pairs: usize,
+    narrow: usize,
+    mul_safe: usize,
+    active_orders: usize,
+    block: Block,
+};
 
 pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
     const n = f.insts.len;
     const home = try a.alloc(Block, n);
+    errdefer a.free(home);
     for (f.blocks.items, 0..) |b, i| @memset(home[b.inst_start..b.inst_end], @intCast(i));
     const params = try a.alloc(Id, f.param_count);
+    errdefer a.free(params);
     @memset(params, NONE);
     if (f.blocks.items.len != 0) {
         const start = f.blocks.items[0];
@@ -210,15 +233,63 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
         }
     }
     const ranges = try a.alloc(Range, n);
+    errdefer a.free(ranges);
     const settled = try a.alloc(Range, n);
+    errdefer a.free(settled);
     const why = try a.alloc(Because, n);
+    errdefer a.free(why);
     const first = try a.alloc(u32, n);
+    errdefer a.free(first);
     const last = try a.alloc(u32, n);
+    errdefer a.free(last);
+    const active_first = try a.alloc(u32, n);
+    errdefer a.free(active_first);
+    const active_last = try a.alloc(u32, n);
+    errdefer a.free(active_last);
+    const undecided_epoch = try a.alloc(u32, n);
+    errdefer a.free(undecided_epoch);
+    const nb = f.blocks.items.len;
+    const dom_branch_mask = try a.alloc(u8, nb);
+    errdefer a.free(dom_branch_mask);
+    const single_branch = try a.alloc(bool, nb);
+    defer a.free(single_branch);
+    for (0..nb) |bi| {
+        const b: Block = @intCast(bi);
+        if (b == 0 or tree.idom[b] == NONE) {
+            single_branch[bi] = false;
+            continue;
+        }
+        const parent = tree.idom[b];
+        const preds = f.predsOf(b);
+        if (preds.len == 1 and preds[0] == parent) {
+            const term = f.terminator(parent);
+            single_branch[bi] = term.op == .branch and term.rhs != term.aux and term.lhs < n;
+        } else {
+            single_branch[bi] = false;
+        }
+    }
+    for (0..nb) |bi| {
+        var mask: u8 = 0;
+        var cur: Block = @intCast(bi);
+        for (0..8) |step_i| {
+            if (cur == 0 or cur == NONE) break;
+            if (single_branch[cur]) mask |= @as(u8, 1) << @intCast(step_i);
+            const parent = tree.idom[cur];
+            if (parent == NONE or parent == cur) break;
+            cur = parent;
+        }
+        dom_branch_mask[bi] = mask;
+    }
     const taken = try a.alloc(Id, n);
+    errdefer a.free(taken);
     const incoming = try a.alloc(?Range, f.phi_incomings.items.len);
+    errdefer a.free(incoming);
     @memset(incoming, null);
     @memset(first, NONE);
     @memset(last, NONE);
+    @memset(active_first, NONE);
+    @memset(active_last, NONE);
+    @memset(undecided_epoch, 0);
     @memset(taken, NONE);
     @memset(why, .operation);
     for (ranges, settled, 0..) |*r, *s, i| {
@@ -236,6 +307,10 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
         .why = why,
         .first = first,
         .last = last,
+        .active_first = active_first,
+        .active_last = active_last,
+        .dom_branch_mask = dom_branch_mask,
+        .undecided_epoch = undecided_epoch,
         .taken = taken,
         .incoming = incoming,
     };
@@ -243,6 +318,7 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
 
 pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
+    s.active_orders.deinit(s.a);
     s.arms.deinit(s.a);
     s.bars.deinit(s.a);
     s.ne_pairs.deinit(s.a);
@@ -256,9 +332,37 @@ pub fn deinit(s: *Store) void {
     s.a.free(s.why);
     s.a.free(s.first);
     s.a.free(s.last);
+    s.a.free(s.active_first);
+    s.a.free(s.active_last);
+    s.a.free(s.dom_branch_mask);
+    s.a.free(s.undecided_epoch);
     s.a.free(s.taken);
     s.sooner.deinit(s.a);
     s.a.free(s.incoming);
+}
+
+pub fn bumpEpoch(s: *Store) void {
+    s.state_epoch +%= 1;
+    if (s.state_epoch == 0) {
+        @memset(s.undecided_epoch, 0);
+        s.state_epoch = 1;
+    }
+}
+
+pub fn setBlock(s: *Store, b: Block) void {
+    if (s.block != b) {
+        s.block = b;
+        s.bumpEpoch();
+    }
+}
+
+/// While walking the dominator tree in Euler-tour DFS order (`scoped`), any order already unwound by `leave`
+/// belongs to a finished subtree with `tout[o.block] < tin[s.block]`, so it cannot dominate `s.block` or any
+/// block `blk` with `tout[blk] >= tin[s.block]` (ancestors, descendants, loop latches, and unvisited siblings).
+inline fn useActive(s: *const Store, at: ?Block) bool {
+    if (!s.scoped) return false;
+    const blk = at orelse return true;
+    return s.tree.tout[blk] >= s.tree.tin[s.block];
 }
 
 pub fn mark(s: *const Store) Mark {
@@ -268,21 +372,38 @@ pub fn mark(s: *const Store) Mark {
         .ne_pairs = s.ne_pairs.items.len,
         .narrow = s.narrow.items.len,
         .mul_safe = s.mul_safe.items.len,
+        .active_orders = s.active_orders.items.len,
         .block = s.block,
     };
 }
 
 pub fn leave(s: *Store, m: Mark) void {
+    const changed = s.undo.items.len > m.undo or
+        s.bars.items.len > m.bars or
+        s.ne_pairs.items.len > m.ne_pairs or
+        s.narrow.items.len > m.narrow or
+        s.mul_safe.items.len > m.mul_safe or
+        s.active_orders.items.len > m.active_orders or
+        s.block != m.block;
     while (s.undo.items.len > m.undo) {
         const u = s.undo.pop().?;
         s.ranges[u.id] = u.range;
         s.why[u.id] = u.because;
+    }
+    while (s.active_orders.items.len > m.active_orders) {
+        const idx = s.active_orders.pop().?;
+        const o = s.orders.items[idx];
+        assert(s.active_first[o.a] == idx);
+        assert(s.active_last[o.b] == idx);
+        s.active_first[o.a] = o.active_next;
+        s.active_last[o.b] = o.active_before;
     }
     s.bars.shrinkRetainingCapacity(m.bars);
     s.ne_pairs.shrinkRetainingCapacity(m.ne_pairs);
     s.narrow.shrinkRetainingCapacity(m.narrow);
     s.mul_safe.shrinkRetainingCapacity(m.mul_safe);
     s.block = m.block;
+    if (changed) s.bumpEpoch();
 }
 
 /// What would hold on one edge, or behind it on the next. Ends with `forget`, the inner one first.
@@ -291,19 +412,31 @@ pub const Case = struct { mark: Mark, orders: usize, inside: bool };
 pub fn suppose(s: *Store) Case {
     const inside = s.supposing;
     s.supposing = true;
+    // `Walk.room` admits same-block differences only while `supposing`, so transitioning changes `decide`.
+    if (!inside) s.bumpEpoch();
     return .{ .mark = s.mark(), .orders = s.orders.items.len, .inside = inside };
 }
 
 pub fn forget(s: *Store, c: Case) void {
     assert(s.supposing);
     s.supposing = c.inside;
+    const popped_orders = s.orders.items.len > c.orders;
     while (s.orders.items.len > c.orders) {
+        const idx: u32 = @intCast(s.orders.items.len - 1);
         const o = s.orders.pop().?;
         assert(o.block == null);
         s.first[o.a] = o.next;
         s.last[o.b] = o.before;
+        if (s.active_orders.items.len > c.mark.active_orders and s.active_orders.getLast() == idx) {
+            _ = s.active_orders.pop();
+            assert(s.active_first[o.a] == idx);
+            assert(s.active_last[o.b] == idx);
+            s.active_first[o.a] = o.active_next;
+            s.active_last[o.b] = o.active_before;
+        }
     }
     s.leave(c.mark);
+    if (popped_orders or !c.inside) s.bumpEpoch();
 }
 
 pub fn of(s: *const Store, id: Id) Range {
@@ -318,10 +451,21 @@ fn settledOf(s: *const Store, id: Id) Range {
 pub fn known(s: *const Store, id: Id) ?u64 {
     if (s.of(id).single()) |c| return c;
     if (id >= s.f.insts.len) return null;
+    if (s.undecided_epoch[id] == s.state_epoch) return null;
     const x = s.f.insts.get(id);
     if (!x.op.isCompare()) return null;
     if (s.decide(x.op, x.lhs, x.rhs)) |v| return @intFromBool(v);
     if (s.overflowTest(x)) |test_| if (s.overflows(test_)) |v| return @intFromBool(v == test_.truth);
+    return null;
+}
+
+/// Like `known`, stamping undecided comparisons with `state_epoch` so repeated queries in the same fact state
+/// avoid re-running `decide`.
+pub fn knownCached(s: *Store, id: Id) ?u64 {
+    if (s.known(id)) |c| return c;
+    if (id < s.undecided_epoch.len and s.f.insts.items(.op)[id].isCompare()) {
+        s.undecided_epoch[id] = s.state_epoch;
+    }
     return null;
 }
 
@@ -372,6 +516,7 @@ pub fn learn(s: *Store, id: Id, r: Range, because: Because) !void {
             try s.undo.append(s.a, .{ .id = at, .range = old, .because = s.why[at] });
             s.ranges[at] = new;
             s.why[at] = because;
+            s.bumpEpoch();
             try s.recordNarrowSigned(at, new);
         }
         const op = s.f.insts.items(.op)[at];
@@ -411,15 +556,36 @@ fn recordNarrowSigned(s: *Store, at: Id, r: Range) !void {
 /// The definition of `id` runs now. What an earlier walk settled stays true.
 pub fn define(s: *Store, id: Id) !void {
     if (!s.word(id)) return;
-    try s.learn(id, s.transfer(id), .operation);
     const x = s.f.insts.get(id);
+    if (x.op.isCompare()) {
+        // Every comparison produces 0 or 1; settling `[0, 1]` before `transfer` ensures `decide` evaluates
+        // against the post-definition state so self-feeding loop phis see `[0, 1]` and epoch stamping stays exact.
+        try s.learn(id, .upTo(1), .operation);
+        if (!s.supposing) {
+            const base_settled = s.settled[id].meet(s.ranges[id]);
+            if (!base_settled.eql(s.settled[id])) {
+                s.settled[id] = base_settled;
+                s.bumpEpoch();
+            }
+        }
+    }
+    const eval_epoch = s.state_epoch;
+    try s.learn(id, s.transfer(id), .operation);
     if (x.op == .select and !s.supposing) {
         try s.learn(id, try s.chosen(id, x), .operation);
         try s.rememberSelect(id, x);
     }
-    s.settled[id] = s.settled[id].meet(s.ranges[id]);
+    const next_settled = s.settled[id].meet(s.ranges[id]);
+    if (!next_settled.eql(s.settled[id])) {
+        s.settled[id] = next_settled;
+        s.bumpEpoch();
+    }
     if (x.op.isCompare() and !s.supposing) {
-        if (s.of(id).single()) |c| try s.assume(id, c != 0, .operation);
+        if (s.of(id).single()) |c| {
+            try s.assume(id, c != 0, .operation);
+        } else if (s.state_epoch == eval_epoch) {
+            s.undecided_epoch[id] = eval_epoch;
+        }
     }
     try s.remember(id, x);
     if (x.op == .add and !s.supposing and x.ty == .u64 and s.word(x.lhs) and s.word(x.rhs)) {
@@ -435,6 +601,7 @@ pub fn define(s: *Store, id: Id) !void {
             if (entry.found_existing) return;
             entry.value_ptr.* = s.taken[rhs_base];
             s.taken[rhs_base] = id;
+            s.bumpEpoch();
         }
     }
 }
@@ -483,7 +650,11 @@ fn remember(s: *Store, id: Id, x: ssa.Inst) !void {
 pub fn settle(s: *Store, id: Id, r: Range, because: Because) !void {
     if (!s.word(id)) return;
     try s.learn(id, r, because);
-    s.settled[id] = s.settled[id].meet(r);
+    const next_settled = s.settled[id].meet(r);
+    if (!next_settled.eql(s.settled[id])) {
+        s.settled[id] = next_settled;
+        s.bumpEpoch();
+    }
 }
 
 pub fn precede(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
@@ -510,7 +681,12 @@ fn orderAt(s: *Store, x: Id, y: Id, gap: i128, signed: bool, at: Block, because:
         next = o.next;
         if (o.b == y and o.gap <= gap and o.signed == signed and s.holds(o, place)) return;
     }
-    try s.orders.append(s.a, .{
+    try s.orders.ensureUnusedCapacity(s.a, 1);
+    if (s.scoped) try s.active_orders.ensureUnusedCapacity(s.a, 1);
+    const idx: u32 = @intCast(s.orders.items.len);
+    const active_next = if (s.scoped) s.active_first[x] else NONE;
+    const active_before = if (s.scoped) s.active_last[y] else NONE;
+    s.orders.appendAssumeCapacity(.{
         .a = x,
         .b = y,
         .gap = gap,
@@ -519,9 +695,17 @@ fn orderAt(s: *Store, x: Id, y: Id, gap: i128, signed: bool, at: Block, because:
         .because = because,
         .next = s.first[x],
         .before = s.last[y],
+        .active_next = active_next,
+        .active_before = active_before,
     });
-    s.first[x] = @intCast(s.orders.items.len - 1);
-    s.last[y] = s.first[x];
+    s.first[x] = idx;
+    s.last[y] = idx;
+    if (s.scoped) {
+        s.active_orders.appendAssumeCapacity(idx);
+        s.active_first[x] = idx;
+        s.active_last[y] = idx;
+    }
+    s.bumpEpoch();
 }
 
 /// Control passes a branch on `id`, so this is what it was. Follows the
@@ -683,7 +867,10 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
         for (before -| barred_most..before) |i| {
             const one = s.bars.items[i];
             for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
-                if (one.id == s.plain(p[0])) try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
+                if (one.id == s.plain(p[0])) {
+                    try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
+                    s.bumpEpoch();
+                }
             }
         }
         const before_ne = s.ne_pairs.items.len;
@@ -693,13 +880,20 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
                 const src = s.plain(p[0]);
                 const dst = s.plain(p[1]);
                 if (src == dst) continue;
-                if (one.a == src and one.b != dst) try s.ne_pairs.append(s.a, .{ .a = dst, .b = one.b });
-                if (one.b == src and one.a != dst) try s.ne_pairs.append(s.a, .{ .a = one.a, .b = dst });
+                if (one.a == src and one.b != dst) {
+                    try s.ne_pairs.append(s.a, .{ .a = dst, .b = one.b });
+                    s.bumpEpoch();
+                }
+                if (one.b == src and one.a != dst) {
+                    try s.ne_pairs.append(s.a, .{ .a = one.a, .b = dst });
+                    s.bumpEpoch();
+                }
             }
         }
         for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
             if (s.threeWayExcluded(p[0])) |not_val| {
                 try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = not_val });
+                s.bumpEpoch();
             }
         }
     }
@@ -754,6 +948,7 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
                 }
             }
             try s.mul_safe.append(s.a, .{ .a = s.plain(v.lhs), .b = s.plain(v.rhs), .prod = prod });
+            s.bumpEpoch();
         }
     }
 }
@@ -765,6 +960,7 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         if (r.umin == r.umax) continue;
         if (r.umin < c and c < r.umax and s.word(pair[0])) {
             try s.bars.append(s.a, .{ .id = s.plain(pair[0]), .not = c });
+            s.bumpEpoch();
         }
         if (r.umin == c) r.umin += 1;
         if (r.umax == c) r.umax -= 1;
@@ -800,7 +996,10 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
     if (s.word(x) and s.word(y) and s.of(x).single() == null and s.of(y).single() == null) {
         const px = s.plain(x);
         const py = s.plain(y);
-        if (px != py) try s.ne_pairs.append(s.a, .{ .a = px, .b = py });
+        if (px != py) {
+            try s.ne_pairs.append(s.a, .{ .a = px, .b = py });
+            s.bumpEpoch();
+        }
     }
 }
 
@@ -1341,16 +1540,17 @@ fn signedWalk(s: *const Store, x: Id, y: Id, gap: i128, left: u8, fuel: *u8) boo
     if (@as(i128, s.of(x).smax) - s.of(y).smin <= gap) return true;
     if (left == 0 or fuel.* == 0) return false;
     fuel.* -= 1;
-    var next = s.first[x];
+    const use_active = s.scoped;
+    var next = if (use_active) s.active_first[x] else s.first[x];
     while (next != NONE) {
         const o = s.orders.items[next];
-        next = o.next;
+        next = if (use_active) o.active_next else o.next;
         if (o.signed and s.holds(o, null) and s.signedWalk(o.b, y, gap - o.gap, left - 1, fuel)) return true;
     }
-    next = s.last[y];
+    next = if (use_active) s.active_last[y] else s.last[y];
     while (next != NONE) {
         const o = s.orders.items[next];
-        next = o.before;
+        next = if (use_active) o.active_before else o.before;
         if (o.signed and s.holds(o, null) and s.signedWalk(x, o.a, gap - o.gap, left - 1, fuel)) return true;
     }
     return false;
@@ -1374,21 +1574,26 @@ const Walk = struct {
         }
         const l = if (at == null) s.of(x) else s.settled[x];
         const r = if (at == null) s.of(y) else s.settled[y];
-        if (@as(i128, l.umax) - r.umin <= gap or @as(i128, l.umax) - s.least(y, at) <= gap) return true;
-        if (at) |blk| if (s.domEdgeHolds(x, y, gap, blk)) return true;
+        if (@as(i128, l.umax) - r.umin <= gap) return true;
+        const use_active = s.useActive(at);
+        const y_last = if (use_active) s.active_last[y] else s.last[y];
+        if (y_last != NONE or (at != null and s.dom_branch_mask[at.?] != 0)) {
+            if (@as(i128, l.umax) - s.least(y, at) <= gap) return true;
+        }
+        if (at) |blk| if (s.dom_branch_mask[blk] != 0 and s.domEdgeHolds(x, y, gap, blk)) return true;
         if (left == 0 or w.fuel == 0) return false;
         w.fuel -= 1;
         if (w.cancel(x, y, gap, at, left)) return true;
-        var next = s.first[x];
+        var next = if (use_active) s.active_first[x] else s.first[x];
         while (next != NONE) {
             const o = s.orders.items[next];
-            next = o.next;
+            next = if (use_active) o.active_next else o.next;
             if (!o.signed and s.holds(o, at) and w.show(o.b, y, gap - o.gap, at, left - 1)) return true;
         }
-        next = s.last[y];
+        next = y_last;
         while (next != NONE) {
             const o = s.orders.items[next];
-            next = o.before;
+            next = if (use_active) o.active_before else o.before;
             if (!o.signed and s.holds(o, at) and w.show(x, o.a, gap - o.gap, at, left - 1)) return true;
         }
         return w.above(x, y, gap, at, left) or w.below(x, y, gap, at, left);
@@ -1771,11 +1976,12 @@ fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8, fuel: *u8) u64 {
             }
         }
     }
-    var next = s.first[id];
+    const use_active = s.useActive(at);
+    var next = if (use_active) s.active_first[id] else s.first[id];
     var steps: u8 = 0;
     while (next != NONE and steps < 16 and fuel.* != 0) : (steps += 1) {
         const o = s.orders.items[next];
-        next = o.next;
+        next = if (use_active) o.active_next else o.next;
         if (!o.signed and s.holds(o, at)) {
             all = @min(all, @as(i128, s.mostDepth(o.b, at, depth - 1, fuel)) + o.gap);
         }
@@ -1786,27 +1992,28 @@ fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8, fuel: *u8) u64 {
 /// The least that `id` can be there by what it is known to be above.
 fn least(s: *const Store, id: Id, at: ?Block) i128 {
     var all: i128 = 0;
-    var next = if (id < s.last.len) s.last[id] else NONE;
+    const use_active = s.useActive(at);
+    var next = if (id < s.last.len) (if (use_active) s.active_last[id] else s.last[id]) else NONE;
     while (next != NONE) {
         const o = s.orders.items[next];
-        next = o.before;
+        next = if (use_active) o.active_before else o.before;
         if (!o.signed and s.holds(o, at)) all = @max(all, @as(i128, s.rangeAt(o.a, at).umin) - o.gap);
     }
     if (at) |blk| {
-        const pid = s.plain(id);
-        var cur = blk;
-        for (0..8) |_| {
-            if (cur == 0 or cur == NONE) break;
-            const parent = s.tree.idom[cur];
-            if (parent == NONE) break;
-            const preds = s.f.predsOf(cur);
-            if (preds.len == 1 and preds[0] == parent) {
-                var edges: [4]EdgeOrder = undefined;
-                for (edges[0..s.edgeOrders(parent, cur, &edges)]) |e| {
-                    if (e.b == pid) all = @max(all, @as(i128, s.settledOf(e.a).umin) - e.gap);
+        var mask = s.dom_branch_mask[blk];
+        if (mask != 0) {
+            const pid = s.plain(id);
+            var cur = blk;
+            while (mask != 0) : (mask >>= 1) {
+                const parent = s.tree.idom[cur];
+                if ((mask & 1) != 0) {
+                    var edges: [4]EdgeOrder = undefined;
+                    for (edges[0..s.edgeOrders(parent, cur, &edges)]) |e| {
+                        if (e.b == pid) all = @max(all, @as(i128, s.settledOf(e.a).umin) - e.gap);
+                    }
                 }
+                cur = parent;
             }
-            cur = parent;
         }
     }
     return all;
@@ -1815,15 +2022,14 @@ fn least(s: *const Store, id: Id, at: ?Block) i128 {
 /// True when a single-predecessor branch dominating `at` directly implies `x - y <= gap`,
 /// even if the dominator-tree walk has not yet visited that branch's target block.
 fn domEdgeHolds(s: *const Store, x: Id, y: Id, gap: i128, at: Block) bool {
+    var mask = s.dom_branch_mask[at];
+    if (mask == 0) return false;
     const px = s.plain(x);
     const py = s.plain(y);
     var cur = at;
-    for (0..8) |_| {
-        if (cur == 0 or cur == NONE) break;
+    while (mask != 0) : (mask >>= 1) {
         const parent = s.tree.idom[cur];
-        if (parent == NONE) break;
-        const preds = s.f.predsOf(cur);
-        if (preds.len == 1 and preds[0] == parent) {
+        if ((mask & 1) != 0) {
             var edges: [4]EdgeOrder = undefined;
             for (edges[0..s.edgeOrders(parent, cur, &edges)]) |e| {
                 if (e.a == px and e.b == py and e.gap <= gap) return true;
@@ -1836,10 +2042,11 @@ fn domEdgeHolds(s: *const Store, x: Id, y: Id, gap: i128, at: Block) bool {
 
 /// Whether a branch said just this, on every way to the end of `at` or to where the pass stands.
 fn ordered(s: *const Store, x: Id, y: Id, gap: i128, signed: bool, at: ?Block) bool {
-    var next = s.first[x];
+    const use_active = s.useActive(at);
+    var next = if (use_active) s.active_first[x] else s.first[x];
     while (next != NONE) {
         const o = s.orders.items[next];
-        next = o.next;
+        next = if (use_active) o.active_next else o.next;
         if (o.b == y and o.gap <= gap and o.signed == signed and s.holds(o, at)) return true;
     }
     return false;
@@ -2257,6 +2464,7 @@ fn chosen(s: *Store, id: Id, x: ssa.Inst) !Range {
         r.* = s.estimate(taken, 3);
     }
     try s.arms.put(s.a, id, .{ .of = x, .ranges = arms });
+    s.bumpEpoch();
     return arms[0].join(arms[1]);
 }
 
@@ -3039,4 +3247,156 @@ test "facts.opRange respects 128-, 256-, and 512-bit vmask_u8x16 widths" {
     });
     try t.expectEqual(@as(u64, 0xffff_ffff), opRange(&f, m32).umax);
     try t.expectEqual(math.maxInt(u64), opRange(&f, m64).umax);
+}
+
+test "facts scoped active orders unwind sibling branches while preserving left-sibling queries" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "scoped_orders", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const cond = try b.param(0);
+    const px = try b.param(1);
+    const py = try b.param(2);
+    const cmp_raw = try b.cmp(.cmp_ult, px, py);
+    try b.branch(cond, left, right);
+    b.switchToBlock(left);
+    try b.jump(join);
+    b.switchToBlock(right);
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.ret(cmp_raw);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+
+    // Recover finalized IDs after `finish()` block compaction.
+    const c_lt = f.insts.items(.lhs)[f.insts.len - 1];
+    const cmp_inst = f.insts.get(c_lt);
+    try t.expectEqual(Op.cmp_ult, cmp_inst.op);
+    const x = cmp_inst.lhs;
+    const y = cmp_inst.rhs;
+
+    var st = try init(a, &f, &tree);
+    defer st.deinit();
+    st.scoped = true;
+
+    const m_entry = st.mark();
+    st.setBlock(entry);
+    // Undecided comparison caches at current epoch and invalidates on nested suppositions and orders.
+    try t.expectEqual(@as(?u64, null), st.knownCached(c_lt));
+    try t.expectEqual(st.state_epoch, st.undecided_epoch[c_lt]);
+    {
+        const outer = st.suppose();
+        try st.precede(x, y, 0, .operation);
+        {
+            const inner = st.suppose();
+            try st.precede(x, y, -1, .operation);
+            try t.expectEqual(@as(?u64, 1), st.knownCached(c_lt));
+            st.forget(inner);
+        }
+        try t.expectEqual(@as(?u64, null), st.knownCached(c_lt));
+        try t.expect(st.bounded(x, y, 0));
+        st.forget(outer);
+    }
+    try t.expectEqual(@as(?u64, null), st.knownCached(c_lt));
+    try t.expectEqual(NONE, st.active_first[x]);
+    try t.expectEqual(NONE, st.active_last[y]);
+
+    // Visit the two children of `entry` in dominator Euler-tour DFS order (`tin[first_arm] < tin[second_arm]`).
+    const first_arm = if (tree.tin[left] < tree.tin[right]) left else right;
+    const second_arm = if (first_arm == left) right else left;
+    // `precedeAt` targeting `first_arm` is inactive at `entry`, active inside `first_arm`, and unwound on `leave`.
+    const m_first_scope = st.mark();
+    try st.precedeAt(x, y, -1, first_arm, .operation);
+    try t.expect(!st.bounded(x, y, -1));
+    st.setBlock(first_arm);
+    try t.expect(st.bounded(x, y, -1));
+    try t.expectEqual(@as(?u64, 1), st.knownCached(c_lt));
+    st.leave(m_first_scope);
+
+    st.setBlock(second_arm);
+    try t.expectEqual(NONE, st.active_first[x]);
+    try t.expectEqual(NONE, st.active_last[y]);
+    try t.expect(!st.bounded(x, y, -1));
+    try t.expectEqual(@as(?u64, null), st.knownCached(c_lt));
+    // Finished left-sibling query (`tout[first_arm] < tin[second_arm]`) falls back to `first`/`last`.
+    try t.expect(st.ordered(x, y, -1, false, first_arm));
+
+    // Epoch wraparound clears `undecided_epoch` and resumes cleanly at epoch 1.
+    st.state_epoch = math.maxInt(u32);
+    st.undecided_epoch[c_lt] = math.maxInt(u32);
+    st.bumpEpoch();
+    try t.expectEqual(@as(u32, 1), st.state_epoch);
+    try t.expectEqual(@as(u32, 0), st.undecided_epoch[c_lt]);
+
+    // `dom_branch_mask` marks single-predecessor branch edges and `domEdgeHolds` stays sound after collapse.
+    try t.expectEqual(@as(u8, 1), st.dom_branch_mask[left]);
+    try t.expectEqual(@as(u8, 1), st.dom_branch_mask[right]);
+    try t.expectEqual(@as(u8, 0), st.dom_branch_mask[join]);
+    // Switch entry's branch condition to `c_lt` (`x < y`), verify `domEdgeHolds` on `left`, then collapse it.
+    const term_idx = f.blocks.items[entry].inst_end - 1;
+    var term = f.insts.get(term_idx);
+    term.lhs = c_lt;
+    f.insts.set(term_idx, term);
+    st.bumpEpoch();
+    try t.expect(st.domEdgeHolds(x, y, -1, left));
+    term.aux = term.rhs;
+    f.insts.set(term_idx, term);
+    st.bumpEpoch();
+    try t.expect(!st.domEdgeHolds(x, y, -1, left));
+
+    st.leave(m_entry);
+}
+
+test "facts suppose transition invalidates cached comparison for same-block room proof" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "suppose_room", &.{ .u64, .u64 }, .i1);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    const x_raw = try b.param(0);
+    const p_raw = try b.param(1);
+    const r = try b.sub(p_raw, x_raw);
+    const half = try b.lsr(r, try b.constU64(1));
+    const mid = try b.add(x_raw, half);
+    const cmp_raw = try b.cmp(.cmp_ule, mid, p_raw);
+    try b.ret(cmp_raw);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+
+    const cmp_id = f.insts.items(.lhs)[f.insts.len - 1];
+    const p_id = f.insts.get(cmp_id).rhs;
+    const mid_id = f.insts.get(cmp_id).lhs;
+    const x_id = f.insts.get(mid_id).lhs;
+
+    var st = try init(a, &f, &tree);
+    defer st.deinit();
+    st.scoped = true;
+    st.setBlock(entry);
+    try st.precede(x_id, p_id, 0, .operation);
+    const info = f.blocks.items[entry];
+    for (info.inst_start + 1..info.inst_end - 1) |i| try st.define(@intCast(i));
+
+    // Outside `suppose`, `define` already stamped `cmp_id` as undecided in the current epoch.
+    try t.expectEqual(st.state_epoch, st.undecided_epoch[cmp_id]);
+    try t.expectEqual(@as(?u64, null), st.knownCached(cmp_id));
+    // Entering `suppose` must bump `state_epoch` so `Walk.room` can now prove `mid <= p`.
+    const case = st.suppose();
+    const epoch_in_suppose = st.state_epoch;
+    try t.expectEqual(@as(?u64, 1), st.knownCached(cmp_id));
+    st.forget(case);
+    // Exiting `suppose` must also bump `state_epoch` so `cmp_id` returns to undecided.
+    try t.expect(st.state_epoch != epoch_in_suppose);
+    try t.expectEqual(@as(?u64, null), st.knownCached(cmp_id));
 }
