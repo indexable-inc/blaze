@@ -32,6 +32,7 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
         .plan = .{ .a = scratch, .base = f.insts.len },
         .last = last,
     };
+    w.s.scoped = true;
     defer w.deinit(scratch);
     const order = try scratch.alloc(Block, tree.rpo_order.len);
     defer scratch.free(order);
@@ -87,7 +88,7 @@ const Walk = struct {
     fn block(w: *Walk, b: Block) !void {
         const f = w.f;
         const s = &w.s;
-        s.block = b;
+        s.setBlock(b);
         const preds = f.predsOf(b);
         if (b != 0 and preds.len == 1) try w.passed(preds[0], b);
         try induction.prove(s, b);
@@ -146,7 +147,7 @@ const Walk = struct {
         const left = try w.through(from, to);
         if (left > @import("choices.zig").limits.thread) return;
         const end_ = f.terminator(to);
-        const r: facts.Range = if (s.known(end_.lhs)) |c| .exact(c) else s.of(end_.lhs);
+        const r: facts.Range = if (s.knownCached(end_.lhs)) |c| .exact(c) else s.of(end_.lhs);
         if (!r.has(0) or r.umax == 0) {
             try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = if (r.umax == 0) end_.aux else end_.rhs });
             return;
@@ -160,7 +161,7 @@ const Walk = struct {
             try w.passed(to, next);
             if (left + try w.through(to, next) > @import("choices.zig").limits.thread) continue;
             const next_cond = f.terminator(next).lhs;
-            const answer: facts.Range = if (s.known(next_cond)) |c| .exact(c) else s.of(next_cond);
+            const answer: facts.Range = if (s.knownCached(next_cond)) |c| .exact(c) else s.of(next_cond);
             if (answer.has(0) and answer.umax != 0) continue;
             try w.ways.append(w.plan.a, .{ .from = from, .over = to, .to = ssa.NONE });
             return;
@@ -187,8 +188,13 @@ const Walk = struct {
                     try s.equal(id, same, .operation);
                 }
             }
+            if (x.op.isCompare()) try s.learn(id, .upTo(1), .operation);
+            const eval_epoch = s.state_epoch;
             try s.learn(id, s.transfer(id), .operation);
-            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.known(x.lhs) != null));
+            if (x.op.isCompare() and s.of(id).single() == null and s.state_epoch == eval_epoch) {
+                s.undecided_epoch[id] = eval_epoch;
+            }
+            left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.knownCached(x.lhs) != null));
         }
         return left;
     }
@@ -319,12 +325,13 @@ const Walk = struct {
         const v = w.arm(input.value);
         if (v != input.value) {
             input.set(f, user, v);
+            w.s.bumpEpoch();
             w.changed = true;
         }
         if (v >= f.insts.len or f.insts.items(.op)[v] == .const_u64) return;
         const ty = f.insts.items(.ty)[v];
         if (ty != .u64 and ty != .i1) return;
-        const c = w.s.known(v) orelse return;
+        const c = w.s.knownCached(v) orelse return;
         if (!cost.immediate(c)) return;
         const const_id = try w.constWord(c);
         try w.decided.append(w.plan.a, .{ .user = user, .input = input, .constant = const_id });
@@ -363,6 +370,7 @@ const Walk = struct {
             w.decided.items.len -= 1;
         }
         w.f.insts.set(id, new);
+        w.s.bumpEpoch();
         w.changed = true;
     }
 
@@ -672,7 +680,7 @@ const Walk = struct {
             if (!truth) std.mem.swap(Block, &x.rhs, &x.aux);
             w.set(id, x);
         }
-        const r: facts.Range = if (w.s.known(x.lhs)) |c| .exact(c) else w.s.of(x.lhs);
+        const r: facts.Range = if (w.s.knownCached(x.lhs)) |c| .exact(c) else w.s.of(x.lhs);
         if (r.has(0) and r.umax != 0) return;
         const to = if (r.umax == 0) x.aux else x.rhs;
         w.set(id, .{ .op = .branch, .ty = .void, .lhs = x.lhs, .rhs = to, .aux = to });

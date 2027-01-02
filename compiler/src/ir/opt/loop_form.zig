@@ -434,13 +434,15 @@ pub const Reader = struct {
 /// What holds at each place, as `flow.zig` learns it, without a change.
 fn learn(s: *facts.Store) !void {
     const f = s.f;
+    s.scoped = true;
+    defer s.scoped = false;
     const order = try s.a.alloc(Block, s.tree.rpo_order.len);
     for (s.tree.rpo_order) |b| order[s.tree.tin[b]] = b;
     var open: ArrayList(struct { last: u32, before: facts.Mark }) = .empty;
     for (order, 0..) |b, at| {
         while (open.items.len != 0 and open.getLast().last < at) s.leave(open.pop().?.before);
         try open.append(s.a, .{ .last = s.tree.tout[b], .before = s.mark() });
-        s.block = b;
+        s.setBlock(b);
         const preds = f.predsOf(b);
         if (b != 0 and preds.len == 1) try passed(s, preds[0], b);
         try induction.prove(s, b);
