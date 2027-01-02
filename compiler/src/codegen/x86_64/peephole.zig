@@ -1063,7 +1063,7 @@ fn isFullWriteGpr(it: *const Inst, r: u4) bool {
     return switch (s.kind) {
         .move => s.width == 4 or s.width == 8,
         .mask => !hasOp16Prefix(it),
-        .load => s.width == 4 or s.width == 8 or matchPlainByteLoad(it) != null,
+        .load => s.width == 4 or s.width == 8 or matchPlainRetargetLoad(it) != null,
         .imm, .pop => !hasOp16Prefix(it),
         .op => !hasOp16Prefix(it) and !isConditionalBitScan(it),
         .add => true,
@@ -1478,7 +1478,113 @@ fn retargetTwoAddrOp64(it: *Inst, old_dst: u4, new_dst: u4) bool {
     return true;
 }
 
-/// Backward pass eliminating dead 32/64-bit GPR moves, retargeting `[rsp+disp]` loads and
+const RetargetLoadKind = enum {
+    mov64,
+    mov32,
+    movzx8,
+    movzx16,
+    movsx8,
+    movsx16,
+    movsxd,
+};
+
+const PlainRetargetLoad = struct {
+    kind: RetargetLoadKind,
+    dst: u4,
+    op_len: u8,
+};
+
+/// Matches any plain non-RIP GPR memory load whose destination register is encoded in `REX.R` + `ModRM.reg`.
+fn matchPlainRetargetLoad(it: *const Inst) ?PlainRetargetLoad {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2) return null;
+    const s = it.step;
+    if (s.kind != .load or s.rd >= 16 or s.rd == 4 or s.rd2 != NO or s.c != NO) return null;
+    if (s.flags_out or s.flags_in or s.flags_clobber) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        at = 1;
+        if (at >= it.len) return null;
+    }
+    const wide = (rex & 8) != 0;
+    const op = it.bytes[at];
+    const kind: RetargetLoadKind, const op_len: u8 = switch (op) {
+        0x8b => blk: {
+            if (s.signed) return null;
+            if (wide and s.width == 8) break :blk .{ .mov64, 1 };
+            if (!wide and s.width == 4) break :blk .{ .mov32, 1 };
+            return null;
+        },
+        0x63 => blk: {
+            if (!wide or !s.signed or s.width != 4) return null;
+            break :blk .{ .movsxd, 1 };
+        },
+        0x0f => blk: {
+            if (at + 2 >= it.len) return null;
+            const op2 = it.bytes[at + 1];
+            if (!wide and !s.signed and op2 == 0xb6 and s.width == 1) break :blk .{ .movzx8, 2 };
+            if (!wide and !s.signed and op2 == 0xb7 and s.width == 2) break :blk .{ .movzx16, 2 };
+            if (wide and s.signed and op2 == 0xbe and s.width == 1) break :blk .{ .movsx8, 2 };
+            if (wide and s.signed and op2 == 0xbf and s.width == 2) break :blk .{ .movsx16, 2 };
+            return null;
+        },
+        else => return null,
+    };
+    if (at + op_len >= it.len) return null;
+    const modrm = it.bytes[at + op_len];
+    const mod = modrm >> 6;
+    const rm = modrm & 7;
+    if (mod == 3 or (mod == 0 and rm == 5)) return null;
+    const reg: u4 = @intCast(((modrm >> 3) & 7) | (((rex >> 2) & 1) << 3));
+    if (reg != s.rd) return null;
+    return .{ .kind = kind, .dst = reg, .op_len = op_len };
+}
+
+fn loadZeroExt32(kind: RetargetLoadKind) bool {
+    return switch (kind) {
+        .mov32, .movzx8, .movzx16 => true,
+        .mov64, .movsx8, .movsx16, .movsxd => false,
+    };
+}
+
+fn loadExtIsIdentity(load_kind: RetargetLoadKind, ext_kind: RegExtendKind) bool {
+    return switch (load_kind) {
+        .movzx8 => ext_kind == .movzx8 or ext_kind == .movzx16 or ext_kind == .movsx16 or ext_kind == .movsxd,
+        .movzx16 => ext_kind == .movzx16 or ext_kind == .movsxd,
+        .movsx8 => ext_kind == .movsx8 or ext_kind == .movsx16 or ext_kind == .movsxd,
+        .movsx16 => ext_kind == .movsx16 or ext_kind == .movsxd,
+        .movsxd => ext_kind == .movsxd,
+        .mov64, .mov32 => false,
+    };
+}
+
+/// Retargets a matched plain non-RIP load's destination register to `new_dst` (`new_dst != RSP`),
+/// preserving all addressing-mode bytes (`REX.W/X/B`, ModRM, SIB, displacement).
+fn retargetPlainLoad(it: *Inst, op_len: u8, new_dst: u4) bool {
+    assert(new_dst != 4);
+    const has_rex = (it.bytes[0] & 0xf0) == 0x40;
+    const op_at: usize = @intFromBool(has_rex);
+    const tail: usize = it.len - op_at;
+    assert(tail > op_len);
+    const old_rex: u8 = if (has_rex) it.bytes[0] else 0x40;
+    const new_rex: u8 = (old_rex & 0xfb) | (@as(u8, new_dst >> 3) << 2);
+    var out: [15]u8 = undefined;
+    if (new_rex != 0x40) {
+        if (1 + tail > out.len) return false;
+        out[0] = new_rex;
+        @memcpy(out[1 .. 1 + tail], it.bytes[op_at..it.len]);
+        out[1 + op_len] = (out[1 + op_len] & 0xc7) | (@as(u8, new_dst & 7) << 3);
+        writeEncodedInst(it, out[0 .. 1 + tail]);
+    } else {
+        @memcpy(out[0..tail], it.bytes[op_at..it.len]);
+        out[op_len] = (out[op_len] & 0xc7) | (@as(u8, new_dst & 7) << 3);
+        writeEncodedInst(it, out[0..tail]);
+    }
+    return true;
+}
+
+/// Backward pass eliminating dead 32/64-bit GPR moves, retargeting plain GPR memory loads and
 /// 2-address `mov; op; mov` chains directly into the final destination when the temporary dies,
 /// folding `mov r1, r2; mov r3, r1`, and forwarding dead-destination `mov r32/r64, src` into `test r, r`.
 fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, incoming: []u32, win: bool) void {
@@ -1488,19 +1594,34 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
         i -= 1;
         const it = &items[i];
         if (it.dead or it.pinned) continue;
-        if (isPlainRspLoad64(it)) {
-            const r1: u4 = @intCast(it.step.rd);
-            const next = nextLive(items, i);
-            if (next < items.len and incoming[next] == 0 and !items[next].pinned) {
-                if (matchMov64(&items[next])) |m2| {
-                    if (m2.src == r1 and m2.dst != r1 and
-                        gprDead(items, incoming, nextLive(items, next), r1, win))
-                    {
-                        rewriteRspMemOpReg(it, 0x8b, m2.dst);
-                        items[next].dead = true;
-                        continue;
+        if (matchPlainRetargetLoad(it)) |init_ld| {
+            var ld = init_ld;
+            var next = nextLive(items, i);
+            // Terminates because every iteration advances `next` strictly forward to `after`.
+            while (next < items.len and incoming[next] == 0 and !items[next].pinned) {
+                const after = nextLive(items, next);
+                const new_dst: u4 = blk: {
+                    if (matchRegMove(&items[next])) |m2| {
+                        if (m2.src == ld.dst and (!m2.width32 or loadZeroExt32(ld.kind))) {
+                            break :blk m2.dst;
+                        }
+                    } else if (matchRegExtend(&items[next])) |ext| {
+                        if (ext.src == ld.dst and loadExtIsIdentity(ld.kind, ext.kind)) {
+                            break :blk ext.dst;
+                        }
                     }
+                    break;
+                };
+                if (new_dst == ld.dst) {
+                    items[next].dead = true;
+                    next = after;
+                    continue;
                 }
+                if (after >= items.len or !gprDeadCfg(items, after, ld.dst, win)) break;
+                if (!retargetPlainLoad(it, ld.op_len, new_dst)) break;
+                items[next].dead = true;
+                ld.dst = new_dst;
+                next = after;
             }
             continue;
         }
@@ -9877,5 +9998,323 @@ test "x86 peephole redundantZeroAndCopyPass propagates across single-pred forwar
 
         try optimize(arena.allocator(), a, &z32, .{}, .strict, .{ .win = false });
         try testing.expectEqual(@as(usize, 0), mem.count(u8, z32.items, "\x31\xd2"));
+    }
+}
+
+test "x86 peephole deadMovePass retargets general plain GPR loads and identity extensions" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Positive: 64-bit pointer-chase load (`mov r8, [rcx+16]; mov rcx, r8; mov rax, rcx; ret`), 32-bit load with REX
+    //    insert (`mov ecx, [rdi+4]; mov r8, rcx; mov rax, r8; ret`), chained `movzbl` with REX removal + identity `movzx8` + `mov64`
+    //    (`movzbl r8d, [rdi]; movzbl r9d, r8b; mov rax, r9; ret`), `movzwl + movsxd`, `movsbl + movsxd`, `movswl +
+    //    movsxd`, `movsxd + mov64`, and CFG-dead across branch.
+    {
+        // Pointer chase: `mov r8, [rdi+16]; mov rdi, r8; mov rax, rdi; ret` -> `mov rdi, [rdi+16]; mov rax, rdi; ret`
+        // (and deadMovePass keeps `rdi` live via `mov rax, rdi`, then folds into `mov rax, [rdi+16]; ret`!).
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .r8, .rdi, 16);
+        try x86.enc.movReg64(&c, a, .rdi, .r8);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadBase64(&w, a, .rax, .rdi, 16);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+    {
+        // Pointer chase where `rdi` itself is preserved for return in `rdx`: `mov r8, [rdi]; mov rdi, r8; mov rdx, rdi;
+        // add rax, rdi; ret` -> `mov rdi, [rdi]; mov rdx, rdi; add rax, rdi; ret` (verifies `new_dst == base`
+        // retarget).
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .r8, .rdi, 0);
+        try x86.enc.movReg64(&c, a, .rdi, .r8);
+        try x86.enc.movReg64(&c, a, .rdx, .rdi);
+        try x86.enc.addReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadBase64(&w, a, .rdi, .rdi, 0);
+        try x86.enc.movReg64(&w, a, .rdx, .rdi);
+        try x86.enc.addReg64(&w, a, .rax, .rdi);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+    {
+        // 32-bit load REX insert (`mov ecx, [rdi+4]; mov r8, rcx; mov rdx, r8; add rax, r8; ret` -> `mov r8d, [rdi+4];
+        // ...`).
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase32(&c, a, .rcx, .rdi, 4);
+        try x86.enc.movReg64(&c, a, .r8, .rcx);
+        try x86.enc.movReg64(&c, a, .rdx, .r8);
+        try x86.enc.addReg64(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadBase32(&w, a, .r8, .rdi, 4);
+        try x86.enc.movReg64(&w, a, .rdx, .r8);
+        try x86.enc.addReg64(&w, a, .rax, .r8);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+    {
+        // Chained `movzbl` with REX removal: `movzbl r8d, [rdi]; movzbl r9d, r8b; mov rax, r9; ret` -> `movzbl eax,
+        // [rdi]; ret`.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase8Z(&c, a, .r8, .rdi, 0);
+        try x86.enc.movzx8(&c, a, .r9, .r8);
+        try x86.enc.movReg64(&c, a, .rax, .r9);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadBase8Z(&w, a, .rax, .rdi, 0);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+    {
+        // Extending loads + identity extensions: `movzbl + movsx16`, `movzwl`, `movsbl`, `movswl`, `movsxd`.
+        const ext_cases = [_]struct { load: RetargetLoadKind, ext: RegExtendKind }{
+            .{ .load = .movzx8, .ext = .movsx16 },
+            .{ .load = .movzx16, .ext = .movsxd },
+            .{ .load = .movsx8, .ext = .movsxd },
+            .{ .load = .movsx16, .ext = .movsxd },
+            .{ .load = .movsxd, .ext = .movsxd },
+        };
+        for (ext_cases) |tc| {
+            var c: ArrayListUnmanaged(u8) = .empty;
+            defer c.deinit(a);
+            var w: ArrayListUnmanaged(u8) = .empty;
+            defer w.deinit(a);
+            switch (tc.load) {
+                .movzx8 => {
+                    try x86.enc.loadBase8Z(&c, a, .r8, .rdi, 8);
+                    try x86.enc.loadBase8Z(&w, a, .rax, .rdi, 8);
+                },
+                .movzx16 => {
+                    try x86.enc.loadBase16(&c, a, .r8, .rdi, 8);
+                    try x86.enc.loadBase16(&w, a, .rax, .rdi, 8);
+                },
+                .movsx8 => {
+                    try x86.enc.loadSextBase8(&c, a, .r8, .rdi, 8);
+                    try x86.enc.loadSextBase8(&w, a, .rax, .rdi, 8);
+                },
+                .movsx16 => {
+                    try x86.enc.loadSextBase16(&c, a, .r8, .rdi, 8);
+                    try x86.enc.loadSextBase16(&w, a, .rax, .rdi, 8);
+                },
+                .movsxd => {
+                    try x86.enc.loadSextBase32(&c, a, .r8, .rdi, 8);
+                    try x86.enc.loadSextBase32(&w, a, .rax, .rdi, 8);
+                },
+                else => unreachable,
+            }
+            switch (tc.ext) {
+                .movsx16 => try x86.enc.movsx16(&c, a, .rax, .r8),
+                .movsxd => try x86.enc.movsxd(&c, a, .rax, .r8),
+                else => unreachable,
+            }
+            try x86.enc.ret(&c, a);
+            try x86.enc.ret(&w, a);
+            try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+            try testing.expectEqualSlices(u8, w.items, c.items);
+        }
+    }
+    {
+        // Index aliasing (`new_dst == index`): `mov r8, [rdi + rsi*4]; mov rsi, r8; mov rdx, rsi; add rax, rsi; ret`
+        // -> `mov rsi, [rdi + rsi*4]; ...` (address computation precedes write to `rsi`).
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadIndexed64(&c, a, .r8, .rdi, .rsi, .x4, 0);
+        try x86.enc.movReg64(&c, a, .rsi, .r8);
+        try x86.enc.movReg64(&c, a, .rdx, .rsi);
+        try x86.enc.addReg64(&c, a, .rax, .rsi);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadIndexed64(&w, a, .rsi, .rdi, .rsi, .x4, 0);
+        try x86.enc.movReg64(&w, a, .rdx, .rsi);
+        try x86.enc.addReg64(&w, a, .rax, .rsi);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+    {
+        // `isFullWriteGpr` recognizes extending loads (`movsx8`/`movzwl`) as full 64-bit kills of `r8`.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.movReg64(&c, a, .r8, .rsi);
+        try x86.enc.loadSextBase8(&c, a, .r8, .rdi, 0);
+        try x86.enc.movReg64(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadSextBase8(&w, a, .rax, .rdi, 0);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+
+    {
+        // Indexed SIB + disp32 addressing + CFG-dead across branch: `mov r8, [r12 + r13*8 + 0x120]; mov r9, r8; test
+        // rsi, rsi; je L1; mov r8, 1; mov rax, r9; ret; L1: mov r8, 2; mov rax, r9; ret` -> `mov r9, [r12 + r13*8 + 0x120];
+        // ...` (REX.X/B, SIB, disp32 preserved).
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadIndexed64(&c, a, .r8, .r12, .r13, .x8, 0x120);
+        try x86.enc.movReg64(&c, a, .r9, .r8);
+        try x86.enc.testReg64(&c, a, .rsi, .rsi);
+        try x86.enc.jccRel32(&c, a, .e, 0);
+        const je_l1 = c.items.len;
+        try x86.enc.movImm64(&c, a, .r8, 1);
+        try x86.enc.movReg64(&c, a, .rax, .r9);
+        try x86.enc.addReg64(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, je_l1, @intCast(c.items.len));
+        try x86.enc.movImm64(&c, a, .r8, 2);
+        try x86.enc.movReg64(&c, a, .rax, .r9);
+        try x86.enc.addReg64(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+
+        var want_load: ArrayListUnmanaged(u8) = .empty;
+        defer want_load.deinit(a);
+        try x86.enc.loadIndexed64(&want_load, a, .r9, .r12, .r13, .x8, 0x120);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want_load.items, c.items[0..want_load.items.len]);
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, c.items, "\x4d\x89\xc1")); // mov r9, r8 eliminated
+    }
+    {
+        // Redundant self-move / self-extend after zero-extending byte load.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase8Z(&c, a, .rax, .rdi, 0);
+        try x86.enc.movzx8(&c, a, .rax, .rax);
+        try x86.enc.movReg32(&c, a, .rax, .rax);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadBase8Z(&w, a, .rax, .rdi, 0);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+
+    // 2. Negative controls: live temp, 64-bit load + 32-bit truncating move, 64-bit load + `movzx8`,
+    //    `movzx8` + `movsx8` (sign bit differs), Win64 callee-saved `rdi`, and branch target on move.
+    {
+        // Live temp `r8` used after `mov rax, r8` -> must NOT fold (`mov r8, [rdi]` stays).
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .r8, .rdi, 0);
+        try x86.enc.movReg64(&c, a, .rax, .r8);
+        try x86.enc.movReg64(&c, a, .rdx, .r8);
+        try x86.enc.ret(&c, a);
+        const orig = try a.dupe(u8, c.items);
+        defer a.free(orig);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig, c.items);
+    }
+    {
+        // 64-bit load + 32-bit move (`mov r8, [rdi]; mov eax, r8d; ret`) truncates upper 32 bits -> must NOT fold.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .r8, .rdi, 0);
+        try x86.enc.movReg32(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        const orig = try a.dupe(u8, c.items);
+        defer a.free(orig);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig, c.items);
+    }
+    {
+        // `movzbl r8d, [rdi]; movsx rax, r8b; ret` changes sign of values >= 128 -> must NOT fold.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase8Z(&c, a, .r8, .rdi, 0);
+        try x86.enc.movsx8(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        const orig = try a.dupe(u8, c.items);
+        defer a.free(orig);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig, c.items);
+    }
+    {
+        // Win64 callee-saved `rdi` live at `ret` -> must NOT fold when `.win = true`.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .rdi, .rcx, 0);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        const orig = try a.dupe(u8, c.items);
+        defer a.free(orig);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = true });
+        try testing.expectEqualSlices(u8, orig, c.items);
+    }
+    {
+        // Branch target landing on `mov rax, r8` -> must NOT fold.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.cmpReg64(&c, a, .rsi, .rdx);
+        try x86.enc.jccRel32(&c, a, .e, 0);
+        const je_mov = c.items.len;
+        try x86.enc.loadBase64(&c, a, .r8, .rdi, 0);
+        try image.patch(&c, je_mov, @intCast(c.items.len));
+        try x86.enc.movReg64(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, c.items, "\x4c\x89\xc0")); // mov rax, r8 preserved
+    }
+    {
+        // 64-bit load + `movzx8` truncates upper 56 bits -> must NOT fold.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .r8, .rdi, 0);
+        try x86.enc.movzx8(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        const orig = try a.dupe(u8, c.items);
+        defer a.free(orig);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig, c.items);
+    }
+    {
+        // Signed load (`movsx8` / `movsxd`) + 32-bit truncating move clears upper 32 bits -> must NOT fold.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadSextBase8(&c, a, .r8, .rdi, 0);
+        try x86.enc.movReg32(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        const orig = try a.dupe(u8, c.items);
+        defer a.free(orig);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig, c.items);
+    }
+    {
+        // Temp `r8` live on only one CFG successor -> must NOT fold.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .r8, .rdi, 0);
+        try x86.enc.movReg64(&c, a, .r9, .r8);
+        try x86.enc.testReg64(&c, a, .rsi, .rsi);
+        try x86.enc.jccRel32(&c, a, .e, 0);
+        const je_l1 = c.items.len;
+        try x86.enc.movImm64(&c, a, .r8, 1);
+        try x86.enc.movReg64(&c, a, .rax, .r9);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, je_l1, @intCast(c.items.len));
+        try x86.enc.movReg64(&c, a, .rax, .r9);
+        try x86.enc.addReg64(&c, a, .rax, .r8);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, c.items, "\x4d\x89\xc1")); // mov r9, r8 preserved
     }
 }
