@@ -674,11 +674,10 @@ fn writeMovImm32(it: *Inst, dst: u4, imm: i32) void {
         }
     } else {
         const rex: u8 = if (dst >= 8) 0x49 else 0x48;
-        const val64: u64 = @bitCast(@as(i64, imm));
-        it.bytes[0] = rex;
-        it.bytes[1] = 0xb8 | low;
-        mem.writeInt(u64, it.bytes[2..10], val64, .little);
-        it.len = 10;
+        var raw: [4]u8 = undefined;
+        mem.writeInt(i32, &raw, imm, .little);
+        it.bytes[0..7].* = .{ rex, 0xc7, 0xc0 | low, raw[0], raw[1], raw[2], raw[3] };
+        it.len = 7;
     }
     it.step = .{ .kind = .imm, .rd = dst, .imm = @bitCast(@as(i64, imm)) };
 }
