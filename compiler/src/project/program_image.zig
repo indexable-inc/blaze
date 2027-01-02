@@ -52,8 +52,7 @@ fn most(bodies: usize) usize {
 const methods_ahead = 32;
 
 pub const Program = struct {
-    /// The key of the record of this check.
-    key: [32]u8,
+    record: *const Settled,
     /// What was edited since the last check without a fault. Null where nobody knows all of it: no image is used then.
     compared: ?Settled.Compared,
     witness: *files.Witness,
@@ -76,7 +75,7 @@ pub const Program = struct {
         var h = std.crypto.hash.Blake3.init(.{});
         h.update("program 1");
         h.update(&sources.library);
-        h.update(&p.key);
+        h.update(&p.record.key);
         h.update(dense.one(&lower.identity()));
         const above: [2]u64 = if (l.dependencies) |d|
             .{ (d.names orelse return null).identity(), (d.image orelse return null).identity() }
@@ -85,7 +84,7 @@ pub const Program = struct {
         h.update(dense.one(&above));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
-        place.kind = .program;
+        place.kind = .{ .program = p.record.slot };
         return place;
     }
 
@@ -103,6 +102,8 @@ pub const Program = struct {
         const compared = p.compared orelse return false;
         const place = p.placeOf(l, lanes) orelse return false;
         const image = place.map(Image, a) catch |err| {
+            // A different plan can occupy this slot until the next successful check writes its image.
+            if (err == error.OtherImage) return false;
             p.refused = err;
             return false;
         } orelse return false;
@@ -476,7 +477,7 @@ const Rig = struct {
             }
         else
             null;
-        var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
+        var program: Program = .{ .record = &record, .compared = compared, .witness = &witness };
         defer program.close();
         if (keeping) options.program = &program;
         var p = ready.open(mem, &l, t.io, options, &witness) catch |err|
@@ -609,6 +610,58 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
     var steps: [rows.len]Step = undefined;
     for (&steps, rows) |*to, x| to.* = .{ .lib = x.lib, .part = x.part, .main = x.main, .edited = x.edited };
     try compareSteps(4, &steps);
+}
+
+test "rust.reuse a changed plan replaces the previous image of the same program" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }",
+    });
+    const manifest = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
+    const dep = "[dependencies]\ndep={path='../src/dep-1.0.0'}\n";
+    const Revision = struct { plan: ?S = null, body: S, edited: ?usize = null };
+    for (0.., [_]Revision{
+        // A check that writes the library or its dependencies cannot save the program on top of them yet.
+        .{ .plan = manifest ++ dep, .body = "dep::two()" },
+        .{ .body = "dep::one()" },
+        .{ .body = "dep::two()", .edited = 1 },
+        .{ .plan = manifest, .body = "x" },
+        .{ .body = "3", .edited = 1 },
+        // The old verdict covers this body, leaving the other plan's image in the slot until the next edit.
+        .{ .plan = manifest ++ dep, .body = "dep::two()" },
+        .{ .body = "let y=dep::two(); y" },
+        .{ .body = "dep::one()", .edited = 1 },
+    }) |i, step| {
+        errdefer debug.print("revision {d}\n", .{i});
+        if (step.plan) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = data });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "pub fn f(x:i32)->i32 {{{s}}}", .{step.body}),
+        });
+        const whole = try rig.check(a, false);
+        const saved = try rig.check(a, true);
+        try t.expect(!whole.faults);
+        try t.expectEqual(null, saved.refused);
+        try t.expectEqualStrings(whole.text, saved.text);
+        try t.expectEqual(step.edited, saved.edited);
+        const images = try tmp.dir.openDir(t.io, "home/" ++ @import("image_room.zig").place, .{ .iterate = true });
+        defer images.close(t.io);
+        var it = images.iterate();
+        var count: usize = 0;
+        while (try it.next(t.io)) |e| {
+            if (std.mem.endsWith(u8, e.name, ".program")) count += 1;
+        }
+        try t.expectEqual(@as(usize, @intFromBool(i != 0)), count);
+    }
 }
 
 test "rust.reuse a check says the same when the names of the dependencies cannot be written" {

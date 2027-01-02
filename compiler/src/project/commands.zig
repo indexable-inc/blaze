@@ -712,7 +712,7 @@ fn openQueries(
         if ((how.from == .kept or how.from == .built) and !mixed) {
             if (settling) |s| {
                 const image = try a.create(ProgramImage);
-                image.* = .{ .key = s.record.key, .compared = s.compared, .witness = witness };
+                image.* = .{ .record = s.record, .compared = s.compared, .witness = witness };
                 above.program = image;
             }
         }
