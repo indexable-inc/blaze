@@ -1979,6 +1979,12 @@ test "rust.body a call may write const arguments among the values where the call
     table.row("fn f()->u8{dep::one::<0>(1u8)}", null);
     table.row("fn f()->u8{dep::two(4,1u8,true)}", null);
     table.row("fn f()->u8{dep::two(true,1u8,4)}", error.Reported);
+    // `_` is no value. With these features it can stand for a const argument, which the items refuse as yet.
+    table.row("fn f()->u8{dep::one(1u8,_)}", error.NameFault);
+    table.row(
+        "#![feature(gca_min_const_items,gca_macroless_args)] fn f()->u8{dep::one(1u8,_)}",
+        error.Reported,
+    );
     table.row("fn f()->u8{dep::one::<0>(1u8,0)}", .argument_count);
     table.row("fn f()->u8{dep::none(1u8,0)}", .argument_count);
     table.row(

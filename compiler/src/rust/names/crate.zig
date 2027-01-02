@@ -614,18 +614,24 @@ pub const Crate = struct {
         while (true) {
             if (c.inactive.contains(at)) return false;
             if (at.node == .none) return true;
-            const written = c.ast(at.buffer);
-            switch (written.tag(at.node)) {
-                .expr_macro, .expr_text => at = c.output(at) orelse return true,
-                inline .expr_attrs, .stmt_expr => |tag| at.node = written.as(tag, at.node).value,
-                // What a macro was given as `$e:expr` keeps its `#[cfg]`. Written parentheses hide it.
-                .expr_paren => {
-                    if (c.view(at.buffer).tokens.tags[@backingInt(written.token(at.node))] != .open_none) return true;
-                    at.node = written.as(.expr_paren, at.node).value;
-                },
-                else => return true,
-            }
+            at = c.within(at) orelse return true;
         }
+    }
+
+    /// What stands for this node when a macro call, an attribute or a statement is looked through.
+    /// So is the group around what a macro was given as `$e:expr`. Written parentheses stay: they hide a `#[cfg]`, and
+    /// `(S)(_) = s` is no pattern.
+    pub fn within(c: *const Crate, p: Place) ?Place {
+        const t = c.ast(p.buffer);
+        return switch (t.get(p.node)) {
+            .expr_macro, .expr_text => c.output(p),
+            inline .expr_attrs, .stmt_expr => |x| .{ .buffer = p.buffer, .node = x.value },
+            .expr_paren => |x| if (c.view(p.buffer).tokens.tags[@backingInt(t.token(p.node))] == .open_none)
+                .{ .buffer = p.buffer, .node = x.value }
+            else
+                null,
+            else => null,
+        };
     }
 
     pub fn output(c: *const Crate, p: Place) ?Place {

@@ -16,6 +16,8 @@ const Res = d.Res;
 const ArrayList = std.ArrayList;
 const meta = std.meta;
 const testing = std.testing;
+const debug = std.debug;
+const heap = std.heap;
 
 pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const row = c.row(owner);
@@ -78,6 +80,20 @@ const Region = struct {
 };
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
+/// What the surrounding syntax lets an expression be. Only `_` and the bindings of `is` depend on it.
+const Position = enum {
+    value,
+    condition,
+    assignee,
+    /// A length or a const argument, which `_` leaves to inference.
+    inferable,
+
+    /// Only an assignment reaches into the elements of a tuple, an array, a record or a call.
+    fn element(p: Position) Position {
+        return if (p == .assignee) p else .value;
+    }
+};
+
 /// Lowering must enter the same children that resolution creates.
 pub fn functionTarget(c: *const Crate, callee: Place) ?ids.Def {
     const t = c.ast(callee.buffer);
@@ -102,6 +118,22 @@ pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
 
 pub fn quotes(c: *const Crate, target: ids.Def, i: usize) bool {
     return @import("modes.zig").codeParam(c.home(target), c.column(target, .place), i);
+}
+
+/// Whether a call of this value in an assignee takes a value apart, as `S(a, _) = s` does.
+fn patternCallee(c: *const Crate, callee: Place) bool {
+    var at = callee;
+    // `walk` has bounded this depth.
+    while (c.within(at)) |inner| at = inner;
+    const t = c.ast(at.buffer);
+    if (t.tag(at.node) != .expr_path) return false;
+    // `.V` has no answer: only the check of the body knows its type.
+    const r = c.path(.{ .buffer = at.buffer, .node = t.as(.expr_path, at.node).path }) orelse return true;
+    // A refused path has its own error.
+    if (r.res == .err) return true;
+    // A unit constructor takes no arguments.
+    const unit = r.unresolved == 0 and r.res == .def and c.unit(r.res.def);
+    return r.constructs(c) and !unit;
 }
 
 pub const Walk = struct {
@@ -216,7 +248,7 @@ pub const Walk = struct {
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
             const e = w.stack.pop().?;
-            if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else std.debug.assert(w.heads.remove(e.key));
+            if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else debug.assert(w.heads.remove(e.key));
         }
     }
 
@@ -420,7 +452,7 @@ pub const Walk = struct {
     }
 
     fn promise(w: *Walk, at: Place) !void {
-        std.debug.assert(at.buffer == w.at.buffer);
+        debug.assert(at.buffer == w.at.buffer);
         const x = w.ast().as(.condition, at.node);
         const unnamed_answer = w.ast().tag(x.value) == .expr_closure and
             w.ast().tag(w.ast().as(.expr_closure, x.value).body) == .expr_within;
@@ -707,7 +739,7 @@ pub const Walk = struct {
         w: *Walk,
         n: Index,
         args: tree.Range,
-        in_condition: bool,
+        position: Position,
         kind: @import("../syntax/entry.zig").Entry,
     ) anyerror!void {
         if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) {
@@ -725,9 +757,9 @@ pub const Walk = struct {
             if (stmt and w.ast().tag(out.node) == .block) {
                 const list = w.ast().as(.block, out.node).stmts;
                 // What a macro expanded earlier declares is in the block already.
-                return if (walked) w.sequence(list) else w.statements(list);
+                return if (walked) w.sequence(list, position) else w.statements(list, position);
             }
-            return w.walk(out.node, in_condition);
+            return w.walk(out.node, position);
         }
     }
 
@@ -793,7 +825,7 @@ pub const Walk = struct {
         return false;
     }
 
-    fn statements(w: *Walk, list: tree.List) anyerror!void {
+    fn statements(w: *Walk, list: tree.List, position: Position) anyerror!void {
         if (try w.declares(list)) {
             const outer = w.owner;
             w.owner = try collect.block(w.c, outer, w.at, list, w);
@@ -801,14 +833,14 @@ pub const Walk = struct {
                 w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
             }
         }
-        try w.sequence(list);
+        try w.sequence(list, position);
     }
 
-    fn sequence(w: *Walk, list: tree.List) anyerror!void {
+    fn sequence(w: *Walk, list: tree.List, position: Position) anyerror!void {
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
-            const tag = w.ast().tag(n);
-            if (!collect.declaration(tag)) try w.visit(n) else try w.declared(.{ .buffer = w.at.buffer, .node = n });
+            const at: Place = .{ .buffer = w.at.buffer, .node = n };
+            if (collect.declaration(w.ast().tag(n))) try w.declared(at) else try w.walk(n, position);
         }
     }
 
@@ -856,7 +888,7 @@ pub const Walk = struct {
         );
     }
 
-    fn constant(w: *Walk, n: Index, context: d.ConstContext) anyerror!void {
+    fn constant(w: *Walk, n: Index, context: d.ConstContext, position: Position) anyerror!void {
         if (n == .none) return;
         const outer = w.enclosing;
         defer w.enclosing = outer;
@@ -864,7 +896,15 @@ pub const Walk = struct {
         w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
         w.constants += 1;
         defer w.constants -= 1;
-        try w.visit(n);
+        try w.walk(n, position);
+    }
+
+    /// With this feature `{ _ }`, `gca!(_)` and a const argument among the values can stand for `_`. Any `_` that is a
+    /// statement of such a block passes here. No later phase supports these yet: lowering stops at the first two, and
+    /// the check of the items refuses the third.
+    fn gatedInferable(w: *Walk, position: Position) !Position {
+        if (position != .inferable) return .value;
+        return if (w.c.enables(try w.c.intern("gca_min_const_items"))) .inferable else .value;
     }
 
     /// A constant in a parameter's default belongs to the parameter: it sees only the parameters before it.
@@ -877,7 +917,7 @@ pub const Walk = struct {
         try w.visit(n);
     }
 
-    fn binary(w: *Walk, n: Index, in_condition: bool) anyerror!void {
+    fn binary(w: *Walk, n: Index, position: Position) anyerror!void {
         const t = w.ast();
         // The left side of a long chain is as deep as the chain is long.
         const mark = w.c.scratch.mark();
@@ -889,25 +929,29 @@ pub const Walk = struct {
         var left = n;
         while (true) switch (t.get(left)) {
             .expr_binary => |p| {
-                if (in_condition and chain == right.items.len and p.op == .and_) chain += 1;
+                if (position == .condition and chain == right.items.len and p.op == .and_) chain += 1;
                 try right.append(a, p.rhs);
                 left = p.lhs;
             },
             .expr_paren => |p| left = p.value,
             else => break,
         };
-        try w.walk(left, chain == right.items.len);
-        while (right.pop()) |x| try w.walk(x, right.items.len < chain);
+        try w.walk(left, if (chain == right.items.len) .condition else .value);
+        while (right.pop()) |x| try w.walk(x, if (right.items.len < chain) .condition else .value);
     }
 
     fn condition(w: *Walk, n: Index) anyerror!void {
         if (n != .none and w.ast().tag(n) == .block and w.ast().as(.block, n).kind == .const_)
-            return w.constant(n, .condition);
-        try w.walk(n, true);
+            return w.constant(n, .condition, .value);
+        try w.walk(n, .condition);
     }
 
     fn many(w: *Walk, list: tree.List) anyerror!void {
-        for (0..list.len) |i| try w.visit(w.ast().list(list)[i]);
+        try w.parts(list, .value);
+    }
+
+    fn parts(w: *Walk, list: tree.List, position: Position) anyerror!void {
+        for (0..list.len) |i| try w.walk(w.ast().list(list)[i], position.element());
     }
 
     fn codeArgument(w: *Walk, arg: Index) anyerror!void {
@@ -923,10 +967,10 @@ pub const Walk = struct {
     }
 
     fn visit(w: *Walk, n: Index) anyerror!void {
-        try w.walk(n, false);
+        try w.walk(n, .value);
     }
 
-    fn walk(walker: *Walk, node_index: Index, in_condition: bool) anyerror!void {
+    fn walk(walker: *Walk, node_index: Index, position: Position) anyerror!void {
         if (node_index == .none) return;
         const prev = walker.at;
         defer walker.at = prev;
@@ -1078,9 +1122,9 @@ pub const Walk = struct {
             },
             .field => |p| {
                 try walker.visit(p.ty);
-                try walker.constant(p.default, .argument);
+                try walker.constant(p.default, .argument, .value);
             },
-            .variant => |p| try walker.constant(p.discriminant, .argument),
+            .variant => |p| try walker.constant(p.discriminant, .argument, .value),
             .generics => |p| {
                 const outer_impls = walker.impls;
                 defer walker.impls = outer_impls;
@@ -1142,7 +1186,7 @@ pub const Walk = struct {
                 }
                 try walker.many(p.bounds);
             },
-            .where_const => |p| try walker.constant(p.value, .condition),
+            .where_const => |p| try walker.constant(p.value, .condition, .value),
             .where_outlives => |p| {
                 try walker.lifetime(p.lifetime);
                 try walker.many(p.bounds);
@@ -1157,7 +1201,7 @@ pub const Walk = struct {
             .lifetime => try walker.lifetime(t.token(node_index)),
             .param => |p| {
                 try walker.visit(p.ty);
-                try walker.constant(p.default, .record_default);
+                try walker.constant(p.default, .record_default, .value);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (walker.pattern != null) try walker.visit(p.pat);
             },
@@ -1208,7 +1252,7 @@ pub const Walk = struct {
             },
             inline .ty_ptr, .ty_paren, .ty_maybe => |p| try walker.visit(p.ty),
             .ty_slice => |p| try walker.visit(p.elem),
-            .ty_const => |p| try walker.constant(p.value, .argument),
+            .ty_const => |p| try walker.constant(p.value, .argument, .value),
             .ty_array => |p| {
                 try walker.visit(p.elem);
                 if (t.lengthPath(node_index)) |path_| {
@@ -1217,17 +1261,16 @@ pub const Walk = struct {
                     }
                 }
                 // `[T; _]` has no expression that could be a body.
-                if (t.tag(p.len) != .expr_infer) try walker.constant(p.len, .array_length);
+                if (t.tag(p.len) != .expr_infer) try walker.constant(p.len, .array_length, .inferable);
             },
             .ty_record => |p| for (0..p.elems.len) |i| {
                 const field = walker.ast().as(.field, walker.ast().list(p.elems)[i]);
                 try walker.visit(field.ty);
-                try walker.constant(field.default, .record_default);
+                try walker.constant(field.default, .record_default, .value);
             },
+            inline .expr_tuple, .expr_array => |p| try walker.parts(p.elems, position),
             inline .ty_tuple,
             .ty_union,
-            .expr_tuple,
-            .expr_array,
             .pat_tuple,
             .pat_slice,
             => |p| try walker.many(p.elems),
@@ -1272,7 +1315,7 @@ pub const Walk = struct {
             inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try walker.expansion(
                 p.path,
                 p.args,
-                in_condition,
+                position,
                 switch (tag) {
                     .ty_macro => .whole_ty,
                     .pat_macro => .whole_pat,
@@ -1317,12 +1360,12 @@ pub const Walk = struct {
                 const owner = walker.owner;
                 defer walker.owner = owner;
                 if (walker.enclosing == null) walker.enclosing = owner;
-                try walker.statements(p.stmts);
+                const plain = p.kind == .plain or p.kind == .unsafe_;
+                try walker.statements(p.stmts, if (plain) try walker.gatedInferable(position) else .value);
             },
-            .arg_const => |p| try walker.constant(p.value, .argument),
+            .arg_const => |p| try walker.constant(p.value, .argument, .inferable),
             inline .ty_typeof,
             .pat_lit,
-            .stmt_expr,
             .expr_unary,
             .expr_borrow,
             .expr_mode,
@@ -1334,12 +1377,11 @@ pub const Walk = struct {
             .expr_return,
             .expr_yeet,
             .expr_fail,
-            .expr_struct_field,
             => |p| try walker.visit(p.value),
-            inline .expr_paren, .expr_attrs => |p| try walker.walk(p.value, in_condition),
-            .expr_binary => try walker.binary(node_index, in_condition),
-            inline .expr_assign, .expr_assign_op => |p| {
-                try walker.visit(p.lhs);
+            inline .stmt_expr, .expr_struct_field, .expr_paren, .expr_attrs => |p| try walker.walk(p.value, position),
+            .expr_binary => try walker.binary(node_index, position),
+            inline .expr_assign, .expr_assign_op => |p, tag| {
+                try walker.walk(p.lhs, if (tag == .expr_assign) .assignee else .value);
                 try walker.visit(p.rhs);
             },
             // The type of the parameter resolved the ends, and the binding needs no name.
@@ -1361,16 +1403,17 @@ pub const Walk = struct {
                 try walker.visit(p.ty);
             },
             .expr_call => |p| {
-                // Braced structs only have a type binding. Prefer a value
+                // Braced types only have a type binding. Prefer a value
                 // binding when both namespaces contain the name.
-                if (p.args.len != 0 and
+                const braced = p.args.len != 0 and
                     t.tag(t.list(p.args)[0]) == .expr_struct_field and
                     t.tag(p.callee) == .expr_path and
-                    try walker.constructorPath(t.as(.expr_path, p.callee).path))
-                    try walker.path(t.as(.expr_path, p.callee).path, .types)
-                else
-                    try walker.visit(p.callee);
-                if (codeTarget(walker.c, .{ .buffer = walker.at.buffer, .node = p.callee })) |target| {
+                    try walker.constructorPath(t.as(.expr_path, p.callee).path);
+                if (braced) try walker.path(t.as(.expr_path, p.callee).path, .types) else try walker.visit(p.callee);
+                const callee: Place = .{ .buffer = walker.at.buffer, .node = p.callee };
+                if (position == .assignee and (braced or patternCallee(walker.c, callee)))
+                    return walker.parts(p.args, .assignee);
+                if (codeTarget(walker.c, callee)) |target| {
                     var pos: usize = 0;
                     for (0..p.args.len) |i| {
                         const arg = walker.ast().list(p.args)[i];
@@ -1380,17 +1423,18 @@ pub const Walk = struct {
                     return;
                 }
                 var buf: [16]u8 = undefined;
-                const legacy = try @import("legacy.zig").of(
-                    walker.c,
-                    .{ .buffer = walker.at.buffer, .node = p.callee },
-                    &buf,
-                ) orelse return walker.many(p.args);
+                const legacy = try @import("legacy.zig").of(walker.c, callee, &buf) orelse return walker.many(p.args);
                 for (0..p.args.len) |i| {
                     const arg = walker.ast().list(p.args)[i];
                     if (!legacy.has(i)) {
                         try walker.visit(arg);
                     } else {
-                        try walker.constant(arg, if (legacy.param(walker.c, i)) |x| .{ .parameter = x } else .argument);
+                        // rustc asks for `gca_macroless_args` here too. The items refuse the `_` either way.
+                        try walker.constant(
+                            arg,
+                            if (legacy.param(walker.c, i)) |x| .{ .parameter = x } else .argument,
+                            try walker.gatedInferable(.inferable),
+                        );
                     }
                 }
             },
@@ -1419,7 +1463,7 @@ pub const Walk = struct {
                 try walker.visit(p.body);
             },
             inline .expr_let, .expr_is => |p, tag| {
-                defer if (tag == .expr_is and !in_condition) walker.restore(checkpoint);
+                defer if (tag == .expr_is and position != .condition) walker.restore(checkpoint);
                 try walker.visit(p.value);
                 try walker.whole(p.pat);
             },
@@ -1458,11 +1502,11 @@ pub const Walk = struct {
             .expr_continue => |p| try walker.label(p.label, false),
             .expr_repeat => |p| {
                 try walker.visit(p.value);
-                try walker.constant(p.len, .repeat_count);
+                try walker.constant(p.len, .repeat_count, .inferable);
             },
             .expr_struct => |p| {
                 try walker.visit(p.path);
-                try walker.many(p.fields);
+                try walker.parts(p.fields, position);
                 try walker.visit(p.base);
             },
             .rtn_args,
@@ -1474,11 +1518,18 @@ pub const Walk = struct {
             .pat_never,
             .stmt_empty,
             .lit,
-            .expr_infer,
             .expr_row,
             .from_source,
             .invalid,
             => {},
+            .expr_infer => switch (position) {
+                .assignee, .inferable => {},
+                .value, .condition => try walker.c.fault(
+                    walker.at,
+                    .syntax,
+                    "`_` is no value: write one here. It stands in a pattern, on the left of `=`, or for a whole length or const argument",
+                ),
+            },
             .expr_text => {
                 try @import("interpolation.zig").expand(walker.c, walker.owner, walker.at);
                 walker.at = walker.c.output(walker.at) orelse return;
@@ -1486,7 +1537,7 @@ pub const Walk = struct {
             },
             .expr_builtin => |x| if (try @import("builtin.zig").expression(walker.c, walker.at, x)) |operand| {
                 walker.at = operand;
-                try walker.visit(operand.node);
+                try walker.walk(operand.node, try walker.gatedInferable(position));
             },
             .root,
             .attr,
@@ -1512,14 +1563,27 @@ pub const Walk = struct {
     }
 };
 
-test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+fn sample(a: A, source: []const u8, edition: ids.Edition) !Crate {
     const front = @import("crate.zig");
-    const Str = []const u8;
     const fixture = struct {
-        fn read(_: A, source: Str) anyerror!Str {
-            return source;
+        fn read(_: A, path: []const u8) anyerror![]const u8 {
+            return path;
         }
     };
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    return front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = source,
+        .read = fixture.read,
+        .edition = edition,
+    });
+}
+
+test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+    const Str = []const u8;
     inline for ([_]struct { Str, d.Code }{
         .{ "fn f<T>() { fn g(x: T) {} }", .outer_parameter },
         .{ "fn f<const N: usize>() { static X: usize = N; }", .outer_parameter },
@@ -1602,34 +1666,113 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
         .{ "pub(in crate::none) struct S;", .unresolved_path },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        errdefer debug.print("{s}\n", .{case[0]});
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(front.Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const c = try front.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "sample",
-            .file = case[0],
-            .read = fixture.read,
-            .edition = .rust2021,
-        });
+        const c = try sample(arena.allocator(), case[0], .rust2021);
         try testing.expectEqual(1, c.faults().len);
         try testing.expectEqual(case[1], c.faults()[0].code);
     }
 }
 
+const Fault = struct { d.Code, []const u8 };
+
+/// Each fault and the token that it points at.
+fn expectFaults(source: []const u8, edition: ids.Edition, expected: []const Fault) !void {
+    errdefer debug.print("{s}\n", .{source});
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const c = try sample(arena.allocator(), source, edition);
+    errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
+    try testing.expectEqual(expected.len, c.faults().len);
+    for (expected, c.faults()) |want, fault| {
+        try testing.expectEqual(want[0], fault.code);
+        try testing.expectEqualStrings(want[1], c.text(c.symbol(fault.place, fault.token)));
+    }
+}
+
+test "rust.names `_` is refused where a value is needed, and stands in patterns, assignees and inferred lengths" {
+    const records = "struct S(u8); struct R { a: u8 } ";
+    const identity = "macro_rules! m { ($t:tt) => { $t } } ";
+    const length = "const fn n(_: usize) -> usize { 1 } ";
+    const infers = "#![feature(gca_min_const_items, gca_macroless_args)] ";
+    const direct =
+        "#![feature(rustc_attrs, gca_min_const_items)] #[rustc_builtin_macro] macro_rules! gca { () => {} } ";
+    const generic = "struct T<const N: usize>; ";
+    for ([_][]const u8{
+        "fn f() { let _ = 1; let (_, a) = (1, 2); match a { _ => {} } }",
+        "fn f() { _ = 1; (_) = 1; (_, [_, ..]) = (1, [2, 3]); }",
+        records ++ "use S as A; fn f() { (A(_), R { a: _ }) = (S(1), R { a: 1 }); }",
+        records ++ "impl S { fn f(self) { Self(_) = self; } }",
+        "enum E { V(u8) } type A = E; fn f() { A::V(_) = E::V(1); }",
+        records ++ identity ++ "fn f() { m!(S)(_) = S(1); m!(_) = 1; }",
+        records ++ "macro_rules! put { ($e:expr) => { $e(_) = S(1) } } fn f() { put!(S); }",
+        "macro_rules! put { ($t:tt) => { $t = 1 } } fn f() { put!(_); }",
+        "fn f() { let a: [u8; 2] = [1; _]; let b: [u8; _] = a; }",
+        identity ++ "fn f() { let a: [u8; 2] = [1; (m!(_))]; let b: [u8; (_)] = a; }",
+        generic ++ "fn f() { let a: T<_> = T::<1>; }",
+        infers ++ generic ++ "fn f() { let a: T<{ (_) }> = T::<1>; let b: [u8; { _ }] = [1]; }",
+        infers ++ "macro_rules! m { () => { _ } } fn f() { let a: [u8; { m!{} #[cfg(any())] let x = 1; }] = [1]; }",
+        infers ++ "macro_rules! m { () => {} } fn f() { let a: [u8; { m!{} _ }] = [1]; }",
+        infers ++ "fn f() { let a: [u8; unsafe { _ }] = [1]; }",
+        direct ++ "fn f() { let a: [u8; gca!(_)] = [1]; }",
+        "#[cfg(any())] fn f() { _ } fn g() { #[cfg(any())] _; }",
+    }) |source| try expectFaults(source, .rust2021, &.{});
+
+    const invalid: []const Fault = &.{.{ .syntax, "_" }};
+    const block = "fn f() { let a: [u8; { _ }] = [1]; }";
+    for ([_][]const u8{
+        "fn f() { let a = _; }",
+        "fn f() { let a = (_); }",
+        "fn f() { let a = { _ }; }",
+        "fn f() { _ = _; }",
+        "fn f(mut a: u8) { a += _; }",
+        "fn f(a: u8) { _ += a; }",
+        records ++ "fn f() { S(_); }",
+        records ++ "fn f() { (S)(_) = S(1); }",
+        records ++ "fn f() { R { a: _ }; }",
+        "struct Unit; fn f() { Unit(_) = Unit; }",
+        length ++ "fn f() { (n(_), _) = (1, 1); }",
+        identity ++ length ++ "fn f() { m!(n)(_) = 1; }",
+        "fn f() { let g = |x: u8| x; g(_) = 1; }",
+        "fn f() { [_; 2]; }",
+        length ++ "fn f() { let a = [0; n(_)]; }",
+        length ++ "fn f() { let a: [u8; n(_)] = [0]; }",
+        "fn f() { let a: [u8; (_,)] = [0]; }",
+        "fn f() { let a = [0; [_]]; }",
+        "fn f(mut x: [u8; 2]) { x[_] = 1; }",
+        "fn f() { *_ = 1; }",
+        "fn f() { _.a = 1; }",
+        "fn f() { match _ { _ => {} } }",
+        "fn f() { |x: u8| _; }",
+        identity ++ "fn f() { m!(_); }",
+        "const A: u8 = _;",
+        "static B: [u8; 1 + _] = [1];",
+        "enum E { A = _ }",
+        infers ++ "enum E { A = _ }",
+        infers ++ "fn f() { let a = _; }",
+        infers ++ "fn f() { let a: [u8; const { _ }] = [1]; }",
+        infers ++ "fn f() { let a: [u8; { 1 + _ }] = [1]; }",
+        infers ++ generic ++ length ++ "fn f() { let a: T<{ n(_) }> = T::<1>; }",
+        block,
+    }) |source| try expectFaults(source, .rust2021, invalid);
+    // Every Blaze edition has the feature.
+    try expectFaults(block, .blaze, &.{});
+    try expectFaults(records ++ "fn f() { R(a: _) = R(a: 1); }", .blaze, &.{});
+    try expectFaults(records ++ "type Q = R; fn f() { Q(a: _) = R(a: 1); }", .blaze, &.{});
+    try expectFaults("union U { a: u8 } fn f() { U(a: _) = U(a: 1); }", .blaze, &.{});
+    const omitted = "type E { V(u8) } fn g(e: E) {} ";
+    try expectFaults(omitted ++ "fn f(e: E) { (.V(_), _) = (e, 1); }", .blaze2027, &.{});
+    try expectFaults(omitted ++ "fn f() { g(.V(_)); }", .blaze2027, invalid);
+    try expectFaults(records ++ "fn f() { R(a: _); }", .blaze, invalid);
+    const missing = "fn f() { missing!() = _; }";
+    try expectFaults(missing, .rust2021, &.{ .{ .unresolved_macro, "missing" }, .{ .syntax, "_" } });
+    const private = "mod m { pub struct P(u8); } fn f() { m::P(_) = 1; }";
+    try expectFaults(private, .rust2021, &.{.{ .private, "m" }});
+}
+
 test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {
-    const front = @import("crate.zig");
     const Str = []const u8;
-    const fixture = struct {
-        fn read(_: A, source: Str) anyerror!Str {
-            return source;
-        }
-    };
     const sum = comptime blk: {
         var text: [700][4]u8 = undefined;
         @memset(&text, " + 1".*);
@@ -1796,34 +1939,17 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "struct S; impl S { #[cfg(any())] const _: u8 = 1; } const _: u8 = 1; fn f() { const _: u8 = 1; }", 0 },
         .{ "macro_rules! m { ($i:item) => {} } struct S; m!(impl S { const _: u8 = 1; });", 0 },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        errdefer debug.print("{s}\n", .{case[0]});
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(front.Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const c = try front.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "sample",
-            .file = case[0],
-            .read = fixture.read,
-            .edition = .rust2021,
-        });
-        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        const c = try sample(arena.allocator(), case[0], .rust2021);
+        errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
         try testing.expectEqual(case[1], c.faults().len);
     }
 }
 
 test "rust.names 2027 condition bindings, trait modes and result sources" {
-    const front = @import("crate.zig");
     const Str = []const u8;
-    const fixture = struct {
-        fn read(_: A, source: Str) anyerror!Str {
-            return source;
-        }
-    };
     const Case = struct { source: Str, edition: ids.Edition = .blaze2027, fault: ?d.Code = null, missing: ?Str = null };
     const run = "fn run(code test: fn() -> bool) -> bool { test() } ";
     for ([_]Case{
@@ -1861,20 +1987,9 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
         .{ .source = "fn f(is: u8, from: u8) { if let n = is { n + from; } }", .edition = .rust2024 },
         .{ .source = "fn f(is: u8, from: u8) { if let n = is { n + from; } }", .edition = .blaze },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(front.Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const c = try front.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "sample",
-            .file = case.source,
-            .read = fixture.read,
-            .edition = case.edition,
-        });
+        const c = try sample(arena.allocator(), case.source, case.edition);
         try testing.expectEqual(@as(usize, @intFromBool(case.fault != null)), c.faults().len);
         if (case.fault) |code| try testing.expectEqual(code, c.faults()[0].code);
         if (case.missing) |name| {

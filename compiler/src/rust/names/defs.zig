@@ -159,7 +159,20 @@ pub const Res = union(enum) {
 
 /// A path resolves as far as modules, enums and traits reach. Bodies resolve the
 /// remaining segments, such as `T::Item` and `Vec::new`, from types.
-pub const Partial = struct { res: Res, unresolved: u32 = 0 };
+pub const Partial = struct {
+    res: Res,
+    unresolved: u32 = 0,
+
+    /// Whether the path means a constructor on the left side of `=`. So does a member of a type, such as `Self::None`
+    /// or `Alias::V`, which is found only when the type is known: no place is a member of a type.
+    pub fn constructs(p: Partial, names: anytype) bool {
+        return p.unresolved != 0 or switch (p.res) {
+            .def => |def| names.column(def, .kind) == .constructor,
+            .self_constructor => true,
+            else => false,
+        };
+    }
+};
 
 /// The ones of `nodes` that no `cfg` removes.
 pub fn active(
