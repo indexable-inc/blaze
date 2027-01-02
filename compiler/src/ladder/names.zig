@@ -797,6 +797,7 @@ fn missesName(f: defs.Fault) bool {
         .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
         .syntax,
         .outer_parameter,
+        .unresolved_label,
         .outer_label,
         .outer_local,
         .constant_local,

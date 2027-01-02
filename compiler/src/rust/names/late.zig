@@ -1,10 +1,12 @@
-//! Lexical names are temporary. Only the places that introduce and use them survive.
+//! Lexical names are temporary. Only the places that introduce and use them survive, and the labels of a crate that is
+//! read `again`: an item in a body can be edited without the body around it.
 const std = @import("std");
 const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
+const labels = @import("labels.zig");
 const collect = @import("collect.zig");
 const Crate = @import("crate.zig").Crate;
 const known = @import("../symbols.zig").known;
@@ -16,6 +18,7 @@ const Res = d.Res;
 const ArrayList = std.ArrayList;
 const meta = std.meta;
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const row = c.row(owner);
@@ -53,7 +56,13 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         .param_impl,
         => return,
     }
-    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place };
+    var w: Walk = .{
+        .a = a,
+        .c = c,
+        .owner = owner,
+        .here = .{ .innermost = labels.around(c, owner), .reach = c.labels.count() },
+        .at = row.place,
+    };
     defer {
         w.heads.deinit(a);
         w.stack.deinit(a);
@@ -66,9 +75,24 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     try w.visit(row.place.node);
 }
 
-const Space = enum { local, label, lifetime, macro };
+const Space = enum { local, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
-const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, constants: u32, region: usize = 0 };
+/// What holds at a place of a body, until the walk leaves what changed it.
+const Here = struct {
+    /// What a definition made here belongs to: the closure, constant, `impl Trait` or parameter around, or else the
+    /// function, item or block that the walk was in when the body began. Null: `Walk.owner`.
+    enclosing: ?ids.Def = null,
+    /// The index in `Crate.labels` of the innermost label.
+    innermost: ?u32,
+    /// How many labels there were when the closure, async block, constant or item here began. No jump leaves it to
+    /// one of them.
+    reach: u32,
+    /// Directly in the argument of a code parameter.
+    in_code: bool = false,
+    /// How many constants inside the body are around this place.
+    constants: u32 = 0,
+};
+const Entry = struct { key: Key, res: Res, prev: ?usize, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
     constrained: bool = false,
@@ -108,7 +132,7 @@ pub const Walk = struct {
     a: A,
     c: *Crate,
     owner: ids.Def,
-    enclosing: ?ids.Def = null,
+    here: Here,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
     at: Place,
@@ -119,10 +143,6 @@ pub const Walk = struct {
     phase: enum { bounds, input, projection, output, body } = .body,
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
-    barrier: u32 = 0,
-    code_barrier: ?u32 = null,
-    /// How many constants inside the body are around this place.
-    constants: u32 = 0,
     /// In the type of a constant parameter, which names no other parameter.
     fixed: bool = false,
     depth: u32 = 0,
@@ -141,11 +161,15 @@ pub const Walk = struct {
     }
 
     fn key(w: *Walk, tok: Token, space: Space) Key {
-        const ctx = w.c.view(w.at.buffer).tokens.context(@backingInt(tok));
+        const ctx = w.contextOf(tok);
         return .{ .name = w.c.symbol(w.at, tok), .context = switch (space) {
             .macro, .lifetime => w.macroContext(ctx),
-            .local, .label => ctx,
+            .local => ctx,
         }, .space = space };
+    }
+
+    fn contextOf(w: *const Walk, tok: Token) ids.Context {
+        return w.c.view(w.at.buffer).tokens.context(@backingInt(tok));
     }
 
     // Mixed-site hygiene resolves nested macro calls at the invocation,
@@ -208,15 +232,14 @@ pub const Walk = struct {
             .key = k,
             .prev = prev,
             .res = res,
-            .label_scope = w.barrier,
-            .constants = w.constants,
+            .constants = w.here.constants,
         });
     }
 
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
             const e = w.stack.pop().?;
-            if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else std.debug.assert(w.heads.remove(e.key));
+            if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else assert(w.heads.remove(e.key));
         }
     }
 
@@ -420,7 +443,7 @@ pub const Walk = struct {
     }
 
     fn promise(w: *Walk, at: Place) !void {
-        std.debug.assert(at.buffer == w.at.buffer);
+        assert(at.buffer == w.at.buffer);
         const x = w.ast().as(.condition, at.node);
         const unnamed_answer = w.ast().tag(x.value) == .expr_closure and
             w.ast().tag(w.ast().as(.expr_closure, x.value).body) == .expr_within;
@@ -436,8 +459,7 @@ pub const Walk = struct {
 
     /// The name that the condition of an `ensures` has for what the function gives.
     fn answer(w: *Walk, n: Index) Key {
-        const token = @backingInt(w.ast().token(n));
-        return .{ .name = known("result"), .context = w.c.view(w.at.buffer).tokens.context(token), .space = .local };
+        return .{ .name = known("result"), .context = w.contextOf(w.ast().token(n)), .space = .local };
     }
 
     // Only a parameter can be a source, even in a declaration where names never enter the local scope.
@@ -458,12 +480,7 @@ pub const Walk = struct {
             if (w.c.symbol(at, param) == name)
                 return w.c.record(at, .{ .res = .{ .local = .{ .buffer = at.buffer, .node = binding } } });
         }
-        try w.c.issues.append(w.c.a, .{
-            .place = at,
-            .token = token,
-            .code = .unresolved_path,
-            .text = w.c.text(name),
-        });
+        try w.c.faultAt(at, token, .unresolved_path, w.c.text(name));
         try w.c.record(at, .{ .res = .err });
     }
 
@@ -531,7 +548,7 @@ pub const Walk = struct {
                         return w.set(.err);
                     }
                 }
-                if (e.constants != w.constants) {
+                if (e.constants != w.here.constants) {
                     try w.c.fault(w.at, .constant_local, w.c.symbols.get(k.name));
                     return w.set(.err);
                 }
@@ -687,20 +704,25 @@ pub const Walk = struct {
         }
     }
 
-    fn label(w: *Walk, t: tree.OptToken, introduce: bool) !void {
+    fn label(w: *Walk, t: tree.OptToken) !void {
         const tok = t.unwrap() orelse return;
-        const k = w.key(tok, .label);
-        if (introduce) {
-            const r: Res = .{ .label = w.at };
-            try w.push(k, r);
-            return w.set(r);
-        }
-        if (w.lexical(k)) |e| {
-            if (e.label_scope == w.barrier) return w.set(e.res);
-            try w.c.fault(w.at, .outer_label, w.c.symbols.get(k.name));
-            return w.set(.err);
-        }
-        return w.missing(k.name);
+        w.here.innermost = try w.c.labels.add(w.c.work, .{
+            .name = w.c.symbol(w.at, tok),
+            .context = w.contextOf(tok),
+            .place = w.at,
+            .around = w.here.innermost,
+        });
+        try w.set(.{ .label = w.at });
+    }
+
+    fn jump(w: *Walk, t: tree.OptToken) !void {
+        const tok = t.unwrap() orelse return;
+        const name = w.c.symbol(w.at, tok);
+        const found = labels.named(w, name, w.contextOf(tok));
+        if (found) |i| if (i >= w.here.reach) return w.set(.{ .label = w.c.labels.all.items[i].place });
+        const code: d.Code = if (found == null) .unresolved_label else .outer_label;
+        try w.c.faultAt(w.at, tok, code, w.c.text(name));
+        try w.set(.err);
     }
 
     fn expansion(
@@ -739,7 +761,7 @@ pub const Walk = struct {
         const segments = w.ast().list(w.ast().as(.path, n).segments);
         if (segments.len != 1) return null;
         const tok = w.ast().token(segments[0]);
-        return w.macroNamed(w.c.symbol(w.at, tok), w.c.view(w.at.buffer).tokens.context(@backingInt(tok)));
+        return w.macroNamed(w.c.symbol(w.at, tok), w.contextOf(tok));
     }
 
     pub fn macroNamed(w: *Walk, name: ids.Symbol, ctx: ids.Context) ?ids.Def {
@@ -798,7 +820,8 @@ pub const Walk = struct {
             const outer = w.owner;
             w.owner = try collect.block(w.c, outer, w.at, list, w);
             if (w.owner != outer) {
-                w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
+                w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.here.enclosing orelse outer };
+                if (w.here.innermost) |i| try w.c.labels.blocks.put(w.c.work, w.owner, i);
             }
         }
         try w.sequence(list);
@@ -849,7 +872,7 @@ pub const Walk = struct {
                 .kind = kind,
                 .name = .empty,
                 .vis = .{ .restricted = w.c.scope(w.owner) },
-                .parent = w.enclosing orelse w.owner,
+                .parent = w.here.enclosing orelse w.owner,
                 .place = .{ .buffer = w.at.buffer, .node = n },
             },
             attrs,
@@ -858,21 +881,18 @@ pub const Walk = struct {
 
     fn constant(w: *Walk, n: Index, context: d.ConstContext) anyerror!void {
         if (n == .none) return;
-        const outer = w.enclosing;
-        defer w.enclosing = outer;
-        w.enclosing = try w.nested(n, .anon_const);
-        w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
-        w.constants += 1;
-        defer w.constants -= 1;
+        const outer = w.here;
+        defer w.here = outer;
+        try w.enterConstant(n, context);
         try w.visit(n);
     }
 
     /// A constant in a parameter's default belongs to the parameter: it sees only the parameters before it.
     fn default(w: *Walk, param: Index, n: Index) anyerror!void {
         if (n == .none) return;
-        const outer = w.enclosing;
-        defer w.enclosing = outer;
-        w.enclosing = w.c.owners.get(.{ .buffer = w.at.buffer, .node = param }) orelse
+        const outer = w.here;
+        defer w.here = outer;
+        w.here.enclosing = w.c.owners.get(.{ .buffer = w.at.buffer, .node = param }) orelse
             return error.UncollectedParameter;
         try w.visit(n);
     }
@@ -911,15 +931,27 @@ pub const Walk = struct {
     }
 
     fn codeArgument(w: *Walk, arg: Index) anyerror!void {
-        const outer = w.enclosing;
-        defer w.enclosing = outer;
-        w.enclosing = try w.nested(arg, .closure);
-        const saved = w.code_barrier;
-        defer w.code_barrier = saved;
-        w.barrier += 1;
-        defer w.barrier -= 1;
-        w.code_barrier = w.barrier;
+        const outer = w.here;
+        defer w.here = outer;
+        w.enterBody(try w.nested(arg, .closure));
+        w.here.in_code = true;
         try w.visit(arg);
+    }
+
+    /// Starts a body that no jump leaves. The definitions in it belong to `def`, or to the owner of the walk if it is
+    /// null. The caller restores `here`.
+    fn enterBody(w: *Walk, def: ?ids.Def) void {
+        w.here.enclosing = def;
+        w.here.reach = w.c.labels.count();
+        w.here.in_code = false;
+    }
+
+    /// Starts the body of a constant, with a definition of its own. The caller restores `here`.
+    fn enterConstant(w: *Walk, n: Index, context: d.ConstContext) !void {
+        const def = try w.nested(n, .anon_const);
+        w.c.rows.items(.const_context)[def.index] = context;
+        w.here.constants += 1;
+        w.enterBody(def);
     }
 
     fn visit(w: *Walk, n: Index) anyerror!void {
@@ -941,7 +973,7 @@ pub const Walk = struct {
         const depth = walker.depth;
         defer walker.depth = depth;
         const node = t.get(node_index);
-        if (walker.code_barrier == walker.barrier and
+        if (walker.here.in_code and
             (node == .expr_try or
                 (node == .expr_handle and node.expr_handle.rest == .yes) or
                 node == .expr_return or
@@ -953,12 +985,8 @@ pub const Walk = struct {
                 .syntax,
                 "move ?, return, break or continue before the call and pass the resulting value to the code parameter",
             );
-        const outer = walker.enclosing;
-        defer walker.enclosing = outer;
-        const barrier = walker.barrier;
-        defer walker.barrier = barrier;
-        const constants = walker.constants;
-        defer walker.constants = constants;
+        const outer = walker.here;
+        defer walker.here = outer;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -979,12 +1007,12 @@ pub const Walk = struct {
                     !walker.c.enables(feature) and
                     !@import("stability.zig").allowed(walker.c, walker.at, token, feature))
                     try walker.c.fault(walker.at, .feature_gate, "const_closures");
-                walker.enclosing = try walker.attributed(node_index, .closure, .{ .places = walker.attrs });
+                walker.enterBody(try walker.attributed(node_index, .closure, .{ .places = walker.attrs }));
                 walker.attrs = &.{};
                 if (x.flags.is_async) {
                     // `call_once` can need a future of its own. The place still finds the closure.
                     _ = try walker.nested(node_index, .closure);
-                    try walker.c.owners.put(walker.c.work, walker.at, t.len(), walker.enclosing.?);
+                    try walker.c.owners.put(walker.c.work, walker.at, t.len(), walker.here.enclosing.?);
                 }
             },
             .ty_impl => {
@@ -992,26 +1020,25 @@ pub const Walk = struct {
                 // other.
                 const parameter = walker.phase == .input or walker.impls == .parameter;
                 if (parameter) {
-                    while (walker.enclosing) |e| {
+                    while (walker.here.enclosing) |e| {
                         if (walker.c.column(e, .kind) != .param_impl) break;
-                        walker.enclosing = walker.c.column(e, .parent);
+                        walker.here.enclosing = walker.c.column(e, .parent);
                     }
                 }
                 // Without a row, lowering the type refuses it.
                 if (walker.impls != .refused) {
-                    walker.enclosing = try walker.nested(node_index, if (parameter) .param_impl else .opaque_type);
+                    walker.here.enclosing = try walker.nested(node_index, if (parameter) .param_impl else .opaque_type);
                 }
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
-                .const_ => if (outer == null or !meta.eql(walker.c.column(outer.?, .place), walker.at)) {
-                    walker.enclosing = try walker.nested(node_index, .anon_const);
-                    walker.c.rows.items(.const_context)[walker.enclosing.?.index] = .inline_body;
-                    walker.constants += 1;
+                .const_ => if (outer.enclosing == null or
+                    !meta.eql(walker.c.column(outer.enclosing.?, .place), walker.at))
+                {
+                    try walker.enterConstant(node_index, .inline_body);
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
-                    walker.enclosing = try walker.nested(node_index, .closure);
-                    walker.barrier += 1;
+                    walker.enterBody(try walker.nested(node_index, .closure));
                 },
             },
             else => {},
@@ -1238,8 +1265,6 @@ pub const Walk = struct {
             inline .ty_impl, .ty_dyn => |p| try walker.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
                 defer walker.restore(checkpoint);
-                walker.barrier += 1;
-                defer walker.barrier -= 1;
                 try walker.binder(p.binder);
                 try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {
@@ -1313,10 +1338,10 @@ pub const Walk = struct {
             },
             .block => |p| {
                 defer walker.restore(checkpoint);
-                try walker.label(p.label, true);
+                try walker.label(p.label);
                 const owner = walker.owner;
                 defer walker.owner = owner;
-                if (walker.enclosing == null) walker.enclosing = owner;
+                if (walker.here.enclosing == null) walker.here.enclosing = owner;
                 try walker.statements(p.stmts);
             },
             .arg_const => |p| try walker.constant(p.value, .argument),
@@ -1346,8 +1371,7 @@ pub const Walk = struct {
             .expr_within => {},
             .expr_before => |p| {
                 // A closure in it belongs to the function and not to a closure of the condition.
-                walker.enclosing = null;
-                walker.barrier += 1;
+                walker.enterBody(null);
                 walker.later = .{ .start = walker.promised, .end = walker.stack.items.len };
                 defer walker.later = null;
                 try walker.visit(p.value);
@@ -1445,17 +1469,17 @@ pub const Walk = struct {
                     else
                         null;
                     try walker.visit(if (domain) |r| r.args else p.iter);
+                    try walker.whole(p.pat);
                 }
-                try walker.label(p.label, true);
+                try walker.label(p.label);
                 if (tag == .expr_while) try walker.condition(p.cond);
-                if (tag == .expr_for) try walker.whole(p.pat);
                 try walker.visit(p.body);
             },
             .expr_break => |p| {
-                try walker.label(p.label, false);
+                try walker.jump(p.label);
                 try walker.visit(p.value);
             },
-            .expr_continue => |p| try walker.label(p.label, false),
+            .expr_continue => |p| try walker.jump(p.label),
             .expr_repeat => |p| {
                 try walker.visit(p.value);
                 try walker.constant(p.len, .repeat_count);
@@ -1512,7 +1536,7 @@ pub const Walk = struct {
     }
 };
 
-test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+test "rust.names a name of the item around is refused as such" {
     const front = @import("crate.zig");
     const Str = []const u8;
     const fixture = struct {
@@ -1528,8 +1552,6 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "trait R<T> { fn f() { struct Q(T); } }", .outer_parameter },
         .{ "fn f<T>() { fn g() { T } }", .unresolved_path },
         .{ "fn f() { fn g(x: T) {} }", .unresolved_path },
-        .{ "fn f() { 'a: loop { || { break 'a }; } }", .outer_label },
-        .{ "fn f() { 'a: loop {} break 'a; }", .unresolved_path },
         .{ "fn f(x: u8) { fn g() { x; } }", .outer_local },
         .{ "fn f() { let x = 1; { struct S; impl S { fn g() { || x; } } } }", .outer_local },
         .{ "fn f() { { let x = 1; } fn g() { x; } }", .unresolved_path },
@@ -1622,7 +1644,7 @@ test "rust.names a name of the item around, and a label outside a closure, are r
     }
 }
 
-test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {
+test "rust.names given blocks end statements, and an import does not see itself" {
     const front = @import("crate.zig");
     const Str = []const u8;
     const fixture = struct {
@@ -1666,8 +1688,6 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         },
         .{ "fn f(v: u8) { match v { x if { let x = 1; true } => {} x => { let x = x; } } }", 0 },
         .{ "mod a { pub fn f() {} pub mod f {} } use a::f; use a::f as g; use a::*;", 0 },
-        .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
-        .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         .{ "fn f() { macro_rules! t { () => { u8 } } { type T = t!(); { struct S(t!()); } } }", 0 },
         .{ "fn f() { { type T = t!(); } macro_rules! t { () => { u8 } } }", 1 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
@@ -1692,9 +1712,6 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "fn f<'a,T:for<'a> N<&'a u8>>(x:&'a T){}" ++ lives, 1 },
         .{ "fn f<'b,T:for<'a> N<&'a u8>,U:for<'a> N<&'a u8>>(x:&'b T){}" ++ lives, 0 },
         .{ "impl<'a> S<'a>{fn f(){fn g<'a>(x:&'a u8){} struct Z<'a>(&'a u8); impl<'a> Z<'a>{}}}" ++ lives, 0 },
-        // Not a label from the call, and not through a closure.
-        .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
-        .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
         .{
             "trait A { type E; fn a() -> Self::E; } macro_rules! e { ($t:ty, $r:ty) => { fn f() -> <$t as $r>::E { <$t as $r>::a() } } } struct R; e!(R, crate::A);",
             0,
@@ -1835,6 +1852,19 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
         .{ .source = run ++ "fn f() { loop { run(break); } }", .fault = .syntax },
         .{ .source = run ++ "fn f(v: bool) { run(v?); }", .fault = .syntax },
         .{ .source = run ++ "fn f() { run((|| return true)()); }" },
+        .{ .source = run ++ "fn f() { 'a: loop { run((|| loop { break true })()); break 'a; } }" },
+        .{ .source = run ++ "fn f() { 'a: loop { run(true && const { loop { break true } }); break 'a; } }" },
+        .{ .source = run ++ "fn f() { 'a: loop { run(run(true) && loop { break 'a }); } }", .fault = .syntax },
+        .{
+            .source = run ++ "fn f() { 'a: loop { run((|| break 'a)()); } }",
+            .fault = .outer_label,
+            .missing = "'a",
+        },
+        .{
+            .source = run ++ "fn f() { 'a: loop { run(true && const { loop { break 'a } }); } }",
+            .fault = .outer_label,
+            .missing = "'a",
+        },
         .{
             .source = "type S(u8) fn f(x: S) { if x is S(n) && n > 0 && n < 9 { n; } while x is S(m) && m > 0 { m; } match x { _ if x is S(k) && k > 0 => k, _ => 0 }; }",
         },

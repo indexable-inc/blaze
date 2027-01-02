@@ -387,6 +387,7 @@ comptime {
     _ = @import("rust/tests/items/wf.zig");
     _ = @import("rust/tests/items/written.zig");
     _ = @import("rust/tests/kept.zig");
+    _ = @import("rust/tests/labels.zig");
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/linear_library.zig");
     _ = @import("rust/tests/linux.zig");

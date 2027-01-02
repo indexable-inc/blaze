@@ -252,6 +252,8 @@ pub const Crate = struct {
     ends: Map(Def, Snapshot) = .empty,
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
+    /// After the build only for a crate that `options.again` keeps.
+    labels: @import("labels.zig").Labels = .{},
     history: Map(Key, List(Change)) = .empty,
     contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
@@ -716,12 +718,17 @@ pub const Crate = struct {
             @fromBackingInt(token)
         else
             c.ast(p.buffer).token(p.node);
-        try c.issues.append(c.a, .{ .place = p, .token = site, .code = .compile_error, .text = message });
+        try c.faultAt(p, site, .compile_error, message);
         return true;
     }
 
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
-        try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
+        try c.faultAt(p, c.ast(p.buffer).token(p.node), code, msg);
+    }
+
+    /// A fault at another token than the first of `p`.
+    pub fn faultAt(c: *Crate, p: Place, token: tree.Token, code: defs.Code, msg: Str) !void {
+        try c.issues.append(c.a, .{ .place = p, .token = token, .code = code, .text = msg });
     }
 
     /// Refuse the predicates that a `cfg` at `p` asked without the feature for them.
@@ -735,7 +742,7 @@ pub const Crate = struct {
             // An item's attributes can be read more than once.
             for (c.issues.items) |f| {
                 if (f.code == .feature_gate and std.meta.eql(f.place, p) and f.token == token) break;
-            } else try c.issues.append(c.a, .{ .place = p, .token = token, .code = .feature_gate, .text = name });
+            } else try c.faultAt(p, token, .feature_gate, name);
         }
     }
 
@@ -1191,7 +1198,7 @@ pub const Crate = struct {
         const in_constant = c.row(owner).kind == .const_ or
             c.row(owner).kind == .static or
             c.row(owner).kind == .enum_ or
-            c.reader == .body and c.reader.body.constants != 0;
+            c.reader == .body and c.reader.body.here.constants != 0;
         const code: defs.Code = problem orelse if (outer)
             .outer_parameter
         else if (!global and seg.len == 1 and ns == .values and try c.outerLocal(owner, seg[0]))
@@ -1332,9 +1339,7 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         c.lost = c.lost or parsed.lost;
-        for (kept.faults()) |e| {
-            try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
-        }
+        for (kept.faults()) |e| try c.faultAt(p, e.token, .syntax, e.message);
         if (from == .call) {
             try c.outputs.put(c.work, from.call, p);
             try c.called.put(c.a, from.call, {});
@@ -1386,12 +1391,14 @@ pub const Crate = struct {
         if (c.options.again) {
             c.sites = .fromOwnedSlice(try c.a.dupe(Snapshot, c.sites.items));
             c.frames = .fromOwnedSlice(try c.a.dupe(Frame, c.frames.items));
+            c.labels = try c.labels.clone(c.a);
             c.history = try c.history.clone(c.a);
             var changes = c.history.valueIterator();
             while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
         } else {
             c.sites = .empty;
             c.frames = .empty;
+            c.labels = .{};
             c.history = .empty;
         }
         if (c.files.texts == .own) {
