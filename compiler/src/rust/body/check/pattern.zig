@@ -137,17 +137,15 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             _ = try c.expr(e, t);
         },
         .range => |r| {
-            const value = c.table.shallow(t);
-            switch (@import("ops.zig").class(c.ts, value)) {
-                .signed, .unsigned, .float, .char => {},
-                .bool => return report(c, p, .unordered_range, value, .err),
-                .other => switch (c.ts.tag(value)) {
-                    .infer, .arbitrary_int, .alias, .pattern, .err => {},
-                    else => return report(c, p, .unordered_range, value, .err),
-                },
+            if (!ordered(c, t)) return report(c, p, .unordered_range, t, .err);
+            for ([_]h.Opt(h.Expr){ r.start, r.end }) |end| {
+                const e = end.unwrap() orelse continue;
+                // An end of another type is refused already.
+                if (try c.expr(e, t) == T.err) continue;
+                // Before the first end, the type can be open.
+                if (!ordered(c, t)) return c.fault(e, .unordered_range, t, .err);
+                if (try unknown(c, e)) |code| return c.fault(e, code, t, .err);
             }
-            if (r.start.unwrap()) |e| _ = try c.expr(e, t);
-            if (r.end.unwrap()) |e| _ = try c.expr(e, t);
         },
         .guard => |g| {
             try visit(c, g.pat, t, mode, depth + 1);
@@ -278,6 +276,40 @@ fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
     return (try c.q.adt(owner)).kind != .enum_ or try variantIndex(c, owner, path.rest[path.rest.len - 1]) == null;
 }
 
+/// Whether a range can have values of this type, as far as it is known.
+fn ordered(c: anytype, t: T) bool {
+    const value = c.table.shallow(t);
+    return switch (@import("ops.zig").class(c.ts, value)) {
+        .signed, .unsigned, .float, .char => true,
+        .bool => false,
+        .other => switch (c.ts.tag(value)) {
+            .infer, .arbitrary_int, .alias, .pattern, .err => true,
+            else => false,
+        },
+    };
+}
+
+/// Why a pattern cannot have the value of `e`, if `e` is a name. Only that of a constant is known when it is compiled.
+fn unknown(c: anytype, e: h.Expr) !?typed.Code {
+    switch (c.b.exprs[@backingInt(e)]) {
+        .lit => return null,
+        // What is no `-` in front of a number is a local whose name stands for what it points to.
+        .unary => |x| return if (x.op == .neg) null else .runtime_pattern,
+        else => {},
+    }
+    return switch (c.resolution[@backingInt(e)]) {
+        .item => |x| switch (c.q.kind(x.def)) {
+            .const_, .assoc_const => null,
+            .fn_, .assoc_fn => .function_pattern,
+            .static => .runtime_pattern,
+            else => error.PatternKind,
+        },
+        .const_param => .open_constant,
+        .local => .runtime_pattern,
+        .builtin, .field, .variant, .offset => error.PatternResolution,
+    };
+}
+
 /// No implicit dereference applies: a constant can itself be a reference.
 fn constant(c: anytype, p: h.Pat, input: T, e: h.Expr) !void {
     const i = @backingInt(p);
@@ -285,14 +317,17 @@ fn constant(c: anytype, p: h.Pat, input: T, e: h.Expr) !void {
     c.pat_ty[i] = t;
     c.pat_mode[i] = .move;
     const found = try c.hinted(e, t);
-    try expect(c, p, t, found);
-    c.pat_resolution[i] = c.resolution[@backingInt(e)];
-    switch (c.pat_resolution[i]) {
-        .item => |x| if (c.q.kind(x.def) != .const_ and c.q.kind(x.def) != .assoc_const) return error.PatternKind,
-        .const_param => return report(c, p, .open_constant, t, .err),
-        .offset => unreachable,
-        else => return error.PatternResolution,
+    if (try unknown(c, e)) |code| {
+        // As in rustc, a parameter of another type is refused for that, and references do not count.
+        if (code == .open_constant) {
+            var inner = t;
+            while (c.ts.tag(inner) == .ref) inner = c.table.shallow(c.ts.field(inner, .ref, .ty));
+            if (!try eq(&c.table, inner, found)) return report(c, p, .mismatched_types, found, inner);
+        }
+        return c.fault(e, code, t, .err);
     }
+    try expect(c, p, found, t);
+    c.pat_resolution[i] = c.resolution[@backingInt(e)];
     // Matching compares structure, so the type has to promise that `==` does too.
     if (c.ts.tag(c.table.shallow(found)) != .adt) return;
     const marker = c.q.lang(.structural_peq) orelse return error.MissingLangItem;

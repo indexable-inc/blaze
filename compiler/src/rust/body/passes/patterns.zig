@@ -15,6 +15,7 @@ const integer = numbers.integer;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const math = std.math;
+const assert = std.debug.assert;
 const Error = A.Error || error{
     PatternDepth,
     PatternConstructor,
@@ -81,15 +82,8 @@ pub const Constants = struct {
 
     /// Null when the value depends on a parameter.
     pub fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
-        const item = switch (t.resolution[@backingInt(e)]) {
-            .item => |r| r,
-            else => return null,
-        };
-        // No value depends on a lifetime.
-        const constant = try fold.erase(
-            ts,
-            try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }),
-        );
+        const item = named(b, t, e) orelse return null;
+        const constant = try unevaluated(ts, item);
         const constants = @import("../../types/solve/constant.zig");
         if (item.left and ts.flags(constant).has_param) {
             if (comptime !@hasDecl(@TypeOf(q.*), "typeOf") or !@hasField(@TypeOf(q.*), "db")) return null;
@@ -120,17 +114,24 @@ pub const Constants = struct {
     }
 
     fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {
-        if (b.exprs[@backingInt(e)] != .path) return false;
-        const r = t.resolution[@backingInt(e)];
-        if (r != .item or
-            !ts.flags(try fold.erase(
-                ts,
-                try ts.make(.{ .ct_unevaluated = .{ .def = r.item.def, .args = r.item.args } }),
-            )).has_param)
-        {
-            return false;
-        }
-        return try value(ts, b, t, q, e) == null;
+        const item = named(b, t, e) orelse return false;
+        return ts.flags(try unevaluated(ts, item)).has_param and try value(ts, b, t, q, e) == null;
+    }
+
+    const Item = @FieldType(typed.Resolution, "item");
+
+    /// The constant that `e` names. Null for a literal.
+    fn named(b: *const hir.Body, t: *const typed.Typed, e: hir.Expr) ?Item {
+        if (b.exprs[@backingInt(e)] != .path) return null;
+        return switch (t.resolution[@backingInt(e)]) {
+            .item => |r| r,
+            else => null,
+        };
+    }
+
+    /// Without its lifetimes, on which no value depends.
+    fn unevaluated(ts: ty.Types, item: Item) !ty.Term {
+        return fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
     }
 };
 
@@ -203,6 +204,45 @@ pub fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
     }
 }
 
+const Range = @FieldType(hir.PatNode, "range");
+
+/// The number behind a `-`, or `e` itself.
+fn unsigned(b: *const hir.Body, e: hir.Expr) hir.Expr {
+    const n = b.exprs[@backingInt(e)];
+    return if (n == .unary and n.unary.op == .neg) n.unary.value else e;
+}
+
+/// The first number of a range that its type does not hold, if nothing is left of the range after it wraps. As in
+/// rustc, such a number is wrong whatever the lint says.
+fn emptied(
+    a: A,
+    ts: ty.Types,
+    b: *const hir.Body,
+    t: *const typed.Typed,
+    q: anytype,
+    x: Range,
+    of: ty.Ty,
+) !?hir.Expr {
+    const kind = integer(ts, of) orelse return null;
+    const wide = for ([_]hir.Opt(hir.Expr){ x.start, x.end }) |end| {
+        const e = unsigned(b, end.unwrap() orelse continue);
+        const n = b.exprs[@backingInt(e)];
+        if (n == .lit and n.lit == .int and !kind.fits(n.lit.int.value, n.lit.int.negated)) break e;
+    } else return null;
+    var constants: Constants = .{};
+    defer constants.deinit(a);
+    // Not `domain`, which has a cell before the first `isize` that would fill `..isize::MIN`.
+    const all = integers(kind.bits, kind.signed);
+    var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = all, .constants = &constants };
+    defer m.deinit();
+    const span = try m.between(x) orelse known: {
+        try constants.evaluate(a, ts, b, t, q);
+        // `evaluate` leaves no end of a range of integers unknown.
+        break :known (try m.between(x)).?;
+    };
+    return if (span.lo < span.end) null else wide;
+}
+
 pub const Matrix = struct {
     a: A,
     ts: ty.Types,
@@ -222,23 +262,28 @@ pub const Matrix = struct {
 
     /// Null when the value is not one of the listed ones, or not yet known.
     fn endpoint(m: *Matrix, e: hir.Expr) A.Error!?i130 {
-        const n = m.b.exprs[@backingInt(e)];
-        const negative = n == .unary and n.unary.op == .neg;
-        const x = if (negative) m.b.exprs[@backingInt(n.unary.value)] else n;
+        const x = m.b.exprs[@backingInt(unsigned(m.b, e))];
         if (x != .lit) {
             if (m.constants.values.get(e)) |v| return position(m.ts, v);
             try m.constants.missing.append(m.a, e);
             return null;
         }
-        const v: i130 = switch (x.lit) {
-            .int => |l| l.value,
+        return switch (x.lit) {
+            .int => |l| m.bounds.wrap(numbers.written(l.value, l.negated)),
             .bool => |l| @intFromBool(l),
             .char => |l| scalar(l),
             .byte => |l| l,
-            .float, .str, .byte_str, .c_str => return null,
+            .float, .str, .byte_str, .c_str => null,
         };
-        const written = if (negative) -v else v;
-        return if (x.lit == .int and !m.bounds.has(written)) m.bounds.wrap(written) else written;
+    }
+
+    /// Null as for `endpoint`. An empty one can end before it starts.
+    fn between(m: *Matrix, x: Range) A.Error!?Span {
+        const lo = if (x.start.unwrap()) |e| try m.endpoint(e) else m.bounds.lo;
+        const end = if (x.end.unwrap()) |e| try m.endpoint(e) else m.bounds.end;
+        assert(!x.closed or x.end != .none);
+        const past = @intFromBool(x.closed);
+        return .{ .lo = lo orelse return null, .end = (end orelse return null) + past };
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {
@@ -264,17 +309,7 @@ pub const Matrix = struct {
                 const v = try m.endpoint(x) orelse return m.opaque_.append(m.a, arm);
                 break :blk .{ .lo = v, .end = v + 1 };
             },
-            .range => |x| blk: {
-                const lo = if (x.start.unwrap()) |s| try m.endpoint(s) else all.lo;
-                const end = if (x.end.unwrap()) |e|
-                    if (try m.endpoint(e)) |v| v + @intFromBool(x.closed) else null
-                else
-                    all.end;
-                break :blk .{
-                    .lo = lo orelse return m.opaque_.append(m.a, arm),
-                    .end = end orelse return m.opaque_.append(m.a, arm),
-                };
-            },
+            .range => |x| try m.between(x) orelse return m.opaque_.append(m.a, arm),
             .path => |x| blk: {
                 const v = try m.endpoint(x.value.unwrap() orelse return error.PatternConstructor) orelse
                     return m.opaque_.append(m.a, arm);
@@ -385,10 +420,11 @@ fn binding(
     return .{ .code = .refutable, .origin = b.pat_origins[@backingInt(p)] };
 }
 
-pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
+/// What is wrong with a constant or an end of a range that a pattern names, by itself.
+fn operands(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
     for (b.pats, 0..) |node, i| {
         const ends: [2]hir.Opt(hir.Expr) = switch (node) {
-            .path => |x| if (t.pat_resolution[i] == .variant) continue else .{ x.value, .none },
+            .path => .{ .of(compared(b, t, i) orelse continue), .none },
             .range => |x| .{ x.start, x.end },
             // The type of a C string has no parts that a pattern can name.
             .value => |e| if (b.exprs[@backingInt(e)] == .lit and b.exprs[@backingInt(e)].lit == .c_str)
@@ -399,7 +435,10 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
         };
         for (ends) |end| {
             if (end.unwrap()) |e| {
-                if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
+                const origin = b.expr_origins[@backingInt(e)];
+                if (try Constants.open(ts, b, t, q, e)) {
+                    return .{ .code = .open_constant, .origin = origin, .a = t.pat_ty[i] };
+                }
                 if (b.exprs[@backingInt(e)] != .path or
                     textual(ts, t.pat_ty[i]) or
                     (ts.tag(t.pat_ty[i]) == .prim and domain(ts, t.pat_ty[i]) != null))
@@ -407,10 +446,24 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
                     continue;
                 }
                 const v = try Constants.value(ts, b, t, q, e) orelse continue;
-                if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = b.pat_origins[i] };
+                if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = origin };
+            }
+        }
+        if (node == .range) {
+            if (try emptied(a, ts, b, t, q, node.range, t.pat_ty[i])) |e| {
+                return .{
+                    .code = .integer_out_of_range,
+                    .origin = b.expr_origins[@backingInt(e)],
+                    .a = t.pat_ty[i],
+                };
             }
         }
     }
+    return null;
+}
+
+pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
+    if (try operands(a, ts, b, t, q)) |fault| return fault;
     for (b.params) |p| if (try binding(a, ts, b, t, p, q, true)) |fault| return fault;
     for (b.stmts) |stmt| {
         if (stmt == .let and stmt.let.else_ == .none) {

@@ -75,6 +75,17 @@ pub fn check(source: []const u8) !?typed.Code {
     return (try told(run(.body, .{}, source))).code;
 }
 
+/// The same, where the only fault points at `word` and names the type `of`.
+pub fn checkAt(word: []const u8, of: []const u8, source: []const u8) !?typed.Code {
+    return (try told(run(.body, .{ .at = .{ .word = word, .of = of } }, source))).code;
+}
+
+/// Expects one fault: `word` has the type `found` where `expected` stands.
+pub fn expectMismatch(word: []const u8, found: []const u8, expected: []const u8, source: []const u8) !void {
+    const at: @FieldType(In, "at") = .{ .word = word, .of = found, .expected = expected };
+    try testing.expectEqual(.mismatched_types, (try told(run(.body, .{ .at = at }, source))).code);
+}
+
 test "rust.body signature privacy follows the user of a function value" {
     const source =
         \\#[lang="sized"] trait Sized {}
@@ -219,6 +230,8 @@ const In = struct {
     library: bool = false,
     program: bool = false,
     implied_by: ?[]const u8 = null,
+    /// The word that the only fault points at, the type that it names, and the one that it expects there.
+    at: ?struct { word: []const u8, of: []const u8, expected: ?[]const u8 = null } = null,
 };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
@@ -373,6 +386,18 @@ else
         const source_def = out.faults[0].implied_by;
         try testing.expect(source_def != rust.ids.Def.none);
         try testing.expectEqualStrings(name, q.text(q.name(source_def)));
+    }
+    if (in.at) |want| {
+        try testing.expectEqual(1, out.faults.len);
+        const f = out.faults[0];
+        const spot = try home.find(f.origin.place, @backingInt(f.origin.token)) orelse return error.MissingLocation;
+        try testing.expectEqualStrings(want.word, source[spot.offset..][0..spot.len]);
+        try testing.expect(ts.tag(f.a) == .prim);
+        try testing.expectEqualStrings(want.of, @tagName(ts.get(f.a).prim));
+        if (want.expected) |name| {
+            try testing.expect(ts.tag(f.b) == .prim);
+            try testing.expectEqualStrings(name, @tagName(ts.get(f.b).prim));
+        }
     }
     // An answer that another body left in the cache owes what it owed there.
     if (what == .flow) {

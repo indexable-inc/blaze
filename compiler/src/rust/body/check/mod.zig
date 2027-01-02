@@ -672,7 +672,6 @@ pub fn Context(comptime Q: type) type {
                         try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
                 }
             }
-            try @import("integers.zig").checkRanges(c);
             try @import("passing.zig").checkKeeps(c);
             for (c.aliased.items) |*x| {
                 const said = try c.table.resolve(x.ty);
