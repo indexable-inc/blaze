@@ -2,6 +2,7 @@
 const std = @import("std");
 const g = @import("graph.zig");
 const A = std.mem.Allocator;
+const Set = std.DynamicBitSetUnmanaged;
 
 /// How a statement or a terminator touches a place. `borrow` makes a reference, which nobody uses once the place moves
 /// away or ends. `raw` takes the address, and nothing says how long that is used.
@@ -138,4 +139,76 @@ pub fn successors(
         .return_, .tail_call, .unwind_resume, .unwind_terminate, .unreachable_ => {},
         .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
     }
+}
+
+/// The blocks that control comes to, each once: `each` takes what `successors` finds, and `next` gives it back.
+pub const Reach = struct {
+    a: A,
+    seen: Set,
+    work: std.ArrayList(g.Block) = .empty,
+
+    pub fn of(a: A, blocks: usize) !Reach {
+        return .{ .a = a, .seen = try .initEmpty(a, blocks) };
+    }
+
+    pub fn each(r: *Reach, to: g.Block) A.Error!void {
+        if (r.seen.isSet(@backingInt(to))) return;
+        r.seen.set(@backingInt(to));
+        try r.work.append(r.a, to);
+    }
+
+    pub fn next(r: *Reach) ?g.Block {
+        return r.work.pop();
+    }
+};
+
+/// A statement of a graph, or the terminator behind the last one.
+pub const Site = struct { block: u32, statement: u32 };
+
+/// Whether what is visited is of `set`.
+const Touch = struct {
+    set: *const Set,
+    hit: bool = false,
+
+    pub fn at(s: *@This(), p: g.Place, _: How) !void {
+        if (s.set.isSet(@backingInt(p.local))) s.hit = true;
+    }
+};
+
+pub fn involves(b: *const g.Body, node: anytype, set: *const Set) !bool {
+    var touch: Touch = .{ .set = set };
+    try visit(b, node, &touch);
+    return touch.hit;
+}
+
+/// The same for all of `block`.
+pub fn blockInvolves(b: *const g.Body, block: g.BlockInfo, set: *const Set) !bool {
+    for (b.statementsOf(block)) |st| if (try involves(b, st, set)) return true;
+    return involves(b, block.terminator, set);
+}
+
+/// Whether what `value` is made of is of `set`.
+pub fn readsOneOf(b: *const g.Body, value: g.Rvalue, set: *const Set) !bool {
+    var touch: Touch = .{ .set = set };
+    try reads(b, value, &touch);
+    return touch.hit;
+}
+
+/// Whether `t` ends one of `locals`, all of it.
+pub fn endsOneOf(t: g.Terminator, locals: *const Set) bool {
+    return t == .drop and t.drop.place.path.len == 0 and locals.isSet(@backingInt(t.drop.place.local));
+}
+
+/// `x` where the statement is `to = move x`, with all of `to`.
+pub fn taken(st: g.Statement) ?struct { to: g.Local, from: g.Place } {
+    if (st != .assign or st.assign.place.path.len != 0 or st.assign.value != .use or st.assign.value.use != .move) {
+        return null;
+    }
+    return .{ .to = st.assign.place.local, .from = st.assign.value.use.move };
+}
+
+/// The same with all of `x` too.
+pub fn moved(st: g.Statement) ?struct { to: g.Local, from: g.Local } {
+    const x = taken(st) orelse return null;
+    return if (x.from.path.len == 0) .{ .to = x.to, .from = x.from.local } else null;
 }

@@ -198,12 +198,24 @@ const Builder = struct {
 };
 
 pub fn needsDrop(s: anytype, t: Term) !bool {
-    var seen: IdMap(Term, bool) = .empty;
-    defer seen.deinit(s.table.a);
-    return dropInner(s, t, &seen, 0);
+    return needsDropWith(s, t, EachOwes{});
 }
 
-fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerror!bool {
+/// Each coroutine needs a drop, as its glue decides by the state that it is in.
+pub const EachOwes = struct {
+    pub fn owes(_: EachOwes, _: Term) !bool {
+        return true;
+    }
+};
+
+/// `coroutines.owes(t)` says whether a value of the coroutine `t` needs it.
+pub fn needsDropWith(s: anytype, t: Term, coroutines: anytype) !bool {
+    var seen: IdMap(Term, bool) = .empty;
+    defer seen.deinit(s.table.a);
+    return dropInner(s, t, coroutines, &seen, 0);
+}
+
+fn dropInner(s: anytype, t: Term, coroutines: anytype, seen: *IdMap(Term, bool), depth: usize) anyerror!bool {
     if (depth >= 128) return error.DropOverflow;
     const ts = s.ts;
     switch (ts.get(t)) {
@@ -216,19 +228,18 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
                 return false;
             }
             // One of unknown length may have elements.
-            return dropInner(s, arr.elem, seen, depth + 1);
+            return dropInner(s, arr.elem, coroutines, seen, depth + 1);
         },
-        .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
-        .pattern => |p| return dropInner(s, p.ty, seen, depth + 1),
-        // Its glue decides by the state that it is in.
-        .coroutine => return true,
+        .slice => |slice| return dropInner(s, slice.elem, coroutines, seen, depth + 1),
+        .pattern => |p| return dropInner(s, p.ty, coroutines, seen, depth + 1),
+        .coroutine => return coroutines.owes(t),
         .tuple, .closure, .coroutine_closure, .adt => {},
         .alias => {
             if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
             var concrete = t;
             if ((try s.normalize(&concrete)).status != .yes) return error.UnnormalizedDropType;
             if (concrete == t) return if (ts.field(t, .alias, .kind) == .opaque_) true else error.UnnormalizedDropType;
-            return dropInner(s, concrete, seen, depth + 1);
+            return dropInner(s, concrete, coroutines, seen, depth + 1);
         },
         else => return error.NonConcreteDropType,
     }
@@ -252,19 +263,19 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
                 for (info.variants) |variant| {
                     for (variant.fields) |field| {
                         const ft = try fold.subst(ts, try s.q.typeOf(field), adt.args);
-                        if (try dropInner(s, ft, seen, depth + 1)) return true;
+                        if (try dropInner(s, ft, coroutines, seen, depth + 1)) return true;
                     }
                 }
             }
         },
         .tuple => |tuple| {
             for (ts.items(tuple.elems)) |elem| {
-                if (try dropInner(s, elem.term(), seen, depth + 1)) return true;
+                if (try dropInner(s, elem.term(), coroutines, seen, depth + 1)) return true;
             }
         },
         inline .closure, .coroutine_closure => |c| {
             for (ts.items(try fold.subst(ts, (try s.q.callable(c.def)).captures, c.args))) |field| {
-                if (try dropInner(s, field.term(), seen, depth + 1)) return true;
+                if (try dropInner(s, field.term(), coroutines, seen, depth + 1)) return true;
             }
         },
         else => unreachable,

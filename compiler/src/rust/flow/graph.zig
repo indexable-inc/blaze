@@ -352,6 +352,10 @@ pub const Body = struct {
         return self.projections[p.path.start..][0..p.path.len];
     }
 
+    pub fn statementsOf(self: *const Body, block: BlockInfo) []const Statement {
+        return self.statements[block.statements.start..][0..block.statements.len];
+    }
+
     /// The crate whose source the origin of `block` is in.
     pub fn crateOf(self: *const Body, block: BlockInfo) u32 {
         return block.crate orelse self.owner.crate;

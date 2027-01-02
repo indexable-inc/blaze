@@ -940,12 +940,7 @@ pub const Rewrite = struct {
     }
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
-        if (kind == .drops) {
-            var table = types.infer.Table.codegen(r.a, r.ts);
-            defer table.deinit();
-            var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
-            return number(r.ts, dest, @intFromBool(try types.select.needsDrop(&solver, t)));
-        }
+        if (kind == .drops) return number(r.ts, dest, @intFromBool(try queue.needsDrop(t, types.select.EachOwes{})));
         if (kind == .variants) {
             return number(
                 r.ts,

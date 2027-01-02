@@ -55,6 +55,27 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     return out;
 }
 
+/// The instance that `key` names, null if it has no source body or must stay a function of its own.
+pub fn open(q: *Queue, key: tys.Ty, depth: u32) !?Body {
+    const target = try q.dispatch.resolve(q, key);
+    if (q.ts.tag(target) != .fn_def) return null;
+    const f = q.ts.get(target).fn_def;
+    if (q.madeOf(target) == null) {
+        if (f.def.isMade() or q.dispatch.forwards.contains(target)) return null;
+        const kind = q.q.kind(f.def);
+        if (kind != .fn_ and kind != .assoc_fn) return null;
+        if (q.q.node(f.def) != .item_fn or q.q.node(f.def).item_fn.body == .none) return null;
+        const marks = try q.dispatch.marksOf(q, f.def);
+        if (marks.naked or marks.linkage != .external or try q.dispatch.tracks(q, f.def)) return null;
+        // A panic in it ends the program, where one in the loop does not.
+        if (q.edges != .none and try q.quiet(target)) return null;
+    }
+    const stored = try q.named(target);
+    // Its only instance frees such a graph. See `Stored.leave`.
+    if (stored.passed) return null;
+    return try raw(q, stored, f.args, depth);
+}
+
 /// The instance as its own function says it. What a loop may put in place is called and not demanded: see `walk.asks`.
 pub fn raw(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!Body {
     const a = queue.scratch;

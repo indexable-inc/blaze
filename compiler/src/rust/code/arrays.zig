@@ -216,8 +216,8 @@ pub fn copyBytes(c: *C, dest: V, src: V, size: u64) !void {
     }
     while (at < size) {
         const unit: u8 = if (size - at >= 8) 8 else if (size - at >= 4) 4 else if (size - at >= 2) 2 else 1;
-        const home: places.Home = .{ .base = src, .offset = @intCast(at), .size = unit };
-        try (places.Home{ .base = dest, .offset = @intCast(at), .size = unit }).store(b, try home.load(b));
+        const from = try places.Home.far(b, src, at, unit);
+        try (try places.Home.far(b, dest, at, unit)).store(b, try from.load(b));
         at += unit;
     }
 }

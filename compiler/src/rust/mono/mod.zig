@@ -1307,15 +1307,29 @@ pub const Queue = struct {
     }
 
     fn hasAuto(self: *Queue, lang: Def, t: T) !bool {
+        return try self.implements(lang, t) orelse error.GapFreezeTrait;
+    }
+
+    /// Null if that cannot be decided.
+    pub fn implements(self: *Queue, trait: Def, t: T) !?bool {
         var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-        const goal = try self.ts.traitGoal(lang, try self.ts.list(&.{.of(.ty, t)}));
+        const goal = try self.ts.traitGoal(trait, try self.ts.list(&.{.of(.ty, t)}));
         return switch ((try solver.prove(goal)).status) {
             .yes => true,
             .no => false,
-            else => error.GapFreezeTrait,
+            else => null,
         };
+    }
+
+    /// Whether a value of the closed type `t` has something to drop. `coroutines` answers it for those in it: see
+    /// `needsDropWith`.
+    pub fn needsDrop(self: *Queue, t: T, coroutines: anytype) !bool {
+        var table = types.infer.Table.codegen(self.scratch, self.ts);
+        defer table.deinit();
+        var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
+        return types.select.needsDropWith(&solver, t, coroutines);
     }
 
     fn normal(context: *anyopaque, t: T) anyerror!T {
@@ -1906,12 +1920,7 @@ pub const Queue = struct {
         }
         if (r) |x| x.open();
         defer self.origins.drops.close(r, key);
-        const owes = end == .shell or owes: {
-            var table = types.infer.Table.codegen(self.scratch, self.ts);
-            defer table.deinit();
-            var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-            break :owes try types.select.needsDrop(&solver, t);
-        };
+        const owes = end == .shell or try self.needsDrop(t, types.select.EachOwes{});
         const made: ends.Glue = if (owes) .{ .item = try glue.item(self.ts, self.q, t, end) } else .trivial;
         try self.drops.put(self.a, key, made);
         return made;

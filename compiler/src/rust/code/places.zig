@@ -65,9 +65,16 @@ pub const Home = struct {
     }
 
     pub fn displaced(c: *C, t: ty.Ty, base: V, offset: u64) !Home {
+        var home = try far(c.b, base, offset, try width(c.ts, t, c.records));
+        home.float = floats.kind(t);
+        return home;
+    }
+
+    /// `size` bytes at any offset.
+    pub fn far(b: *B, base: V, offset: u64, size: u8) !Home {
         // Keep larger offsets in pointer arithmetic outside the signed disp32 range.
-        if (offset <= math.maxInt(i32)) return init(c, t, base, @intCast(offset));
-        return init(c, t, try c.b.add(base, try c.b.constU64(offset)), 0);
+        if (offset <= math.maxInt(i32)) return .{ .base = base, .offset = @intCast(offset), .size = size };
+        return .{ .base = try b.add(base, try b.constU64(offset)), .size = size };
     }
 
     fn address(h: Home, b: *B) !V {

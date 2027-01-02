@@ -75,7 +75,8 @@ compiled, so the compiler chooses between a compare, a table and a vector.
   end the body's values first and then the walk's, once each.
 - An iterator that is a type of its own takes part with `impl Walk for It { fn run(self) yields T { .. } }` beside `next`. Slices, windows, chunks, characters, bytes, lines
   and the adapters `map`, `filter`, `filter_map`, `enumerate`, `take`, `skip`, their `_while` forms, `chain`, `flatten`, `cloned`, `copied` and `inspect` have one.
-  Whatever has none is asked with `next`, as before.
+  Whatever has none is asked with `next`, as before. So are the innermost walks of a chain that would make its loop too large: `limits` in
+  [walk.zig](/compiler/src/rust/mono/walk.zig) says how large a loop may become.
 - Which to write: a function that yields, unless callers need the length before the walk, the back end, or a copy of where it stands. Only a type has those.
 
 A walk holds no borrow of its own values across a `yield`: that is refused (E0626) with what to do instead. Four things wait for that:

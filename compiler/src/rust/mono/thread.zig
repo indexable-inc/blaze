@@ -6,12 +6,14 @@
 //! on a way on which its value is known. Where too many copies would be made, nothing is known and the test stays.
 const std = @import("std");
 const g = @import("../flow/graph.zig");
+const ty = @import("../types/ty.zig");
 const graft = @import("graft.zig");
+const flow = @import("../flow/visit.zig");
+const Reach = flow.Reach;
 const A = std.mem.Allocator;
 const Host = graft.Host;
 const index = graft.index;
 const ArrayList = std.ArrayList;
-const DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged;
 
 /// Where a loop goes on when its walk yields.
 pub const Turn = struct {
@@ -23,44 +25,56 @@ pub const Turn = struct {
     yields: u32,
     /// The states from here on are those of a walk that yielded.
     fixed: u32,
+    /// Holds what the `next` of the walk gave.
+    answer: g.Local,
 };
 
 pub const limits = struct {
-    /// The locals that are followed at once. Each is one bit.
-    pub const followed = 64;
+    /// The walks of one function that are put in place, as all of them are followed. Without that the tests of a walk
+    /// stay, and each copy of a block has them again.
+    pub const walks = 96;
+    /// The locals that are followed at once. Each is one bit. A walk has its state, its answer and the tags of that,
+    /// one for each place that tests it. The states and the answers come first.
+    pub const followed = walks * 4;
     /// The copies of one block.
     pub const copies = 16;
     /// The statements that copies of a loop's body may add. A larger body stays one, and the walk keeps its state.
     pub const body = 96;
 };
 
+/// One for each followed local.
+const Bits = @Int(.unsigned, limits.followed);
+
 /// What is known of one local.
-const Fact = packed struct(u64) {
+const Fact = packed struct(u48) {
     value: u32 = 0,
-    kind: enum(u32) { nothing, number, variant, tag_of_variant } = .nothing,
+    kind: enum(u16) { nothing, number, variant, tag_of_variant } = .nothing,
 
     const none: Fact = .{};
 };
 
 const Slots = struct {
-    of: []u8,
+    of: []u16,
     locals: []const g.Local,
-    const no: u8 = 255;
+    const no: u16 = std.math.maxInt(u16);
+    comptime {
+        std.debug.assert(limits.followed < no);
+    }
 
-    fn get(s: Slots, l: g.Local) ?u8 {
+    fn get(s: Slots, l: g.Local) ?u16 {
         const i = @backingInt(l);
         if (i >= s.of.len or s.of[i] == no) return null;
         return s.of[i];
     }
 
-    fn whole(s: Slots, p: g.Place) ?u8 {
+    fn whole(s: Slots, p: g.Place) ?u16 {
         return if (p.path.len == 0) s.get(p.local) else null;
     }
 };
 
-/// `answers` are the locals that hold what a `next` gave.
-pub fn run(h: *Host, turns: []const Turn, answers: []const g.Local) !void {
-    const slots = try choose(h, turns, answers);
+pub fn run(h: *Host, turns: []const Turn) !void {
+    std.debug.assert(turns.len <= limits.walks);
+    const slots = try choose(h, turns);
     if (slots.locals.len == 0) return;
     var t: Threads = .{
         .h = h,
@@ -70,7 +84,7 @@ pub fn run(h: *Host, turns: []const Turn, answers: []const g.Local) !void {
         .most = 4 * h.blocks.items.len + 1024,
     };
     @memset(t.made, 0);
-    t.forget = try h.a.alloc(u64, h.blocks.items.len);
+    t.forget = try h.a.alloc(Bits, h.blocks.items.len);
     @memset(t.forget, 0);
     t.fixed = try h.a.alloc(u32, slots.locals.len);
     @memset(t.fixed, 0);
@@ -78,25 +92,25 @@ pub fn run(h: *Host, turns: []const Turn, answers: []const g.Local) !void {
         const after = turn.after orelse continue;
         if (turn.yields < 2 or (turn.yields - 1) *| try size(h, after, turn.entry) <= limits.body) continue;
         const slot = slots.get(turn.state) orelse continue;
-        t.forget[@backingInt(after)] |= @as(u64, 1) << @intCast(slot);
+        t.forget[@backingInt(after)] |= bit(slot);
         t.fixed[slot] = turn.fixed;
     }
     try t.all();
     try sweep(h, slots);
-    try unwrap(h, answers);
+    try unwrap(h, turns);
 }
 
 /// A state is only ever read and written whole. An answer can be followed if nothing borrows it whole, and so can each
 /// local that takes the tag of one.
-fn choose(h: *Host, turns: []const Turn, answers: []const g.Local) !Slots {
+fn choose(h: *Host, turns: []const Turn) !Slots {
     const a = h.a;
-    const of = try a.alloc(u8, h.locals.items.len);
+    const of = try a.alloc(u16, h.locals.items.len);
     @memset(of, Slots.no);
     const Lent = struct {
-        lent: DynamicBitSetUnmanaged,
+        lent: std.DynamicBitSetUnmanaged,
         b: *const g.Body,
 
-        pub fn at(s: *@This(), p: g.Place, how: graft.How) !void {
+        pub fn at(s: *@This(), p: g.Place, how: flow.How) !void {
             if (how != .borrow) return;
             const steps = s.b.projection(p);
             // Who borrows what is in a variant cannot change which variant it is.
@@ -106,12 +120,12 @@ fn choose(h: *Host, turns: []const Turn, answers: []const g.Local) !Slots {
     const b = h.view();
     var lent: Lent = .{ .b = &b, .lent = try .initEmpty(a, h.locals.items.len) };
     for (h.blocks.items) |block| {
-        for (h.list(block.statements)) |st| try graft.visit(&b, st, &lent);
-        try graft.visit(&b, block.terminator, &lent);
+        for (h.list(block.statements)) |st| try flow.visit(&b, st, &lent);
+        try flow.visit(&b, block.terminator, &lent);
     }
     var found: ArrayList(g.Local) = .empty;
     const Add = struct {
-        fn one(to: *ArrayList(g.Local), all: []u8, bad: *const DynamicBitSetUnmanaged, gpa: A, l: g.Local) !void {
+        fn one(to: *ArrayList(g.Local), all: []u16, bad: *const std.DynamicBitSetUnmanaged, gpa: A, l: g.Local) !void {
             const i = @backingInt(l);
             // The return place is read by whoever called, which no statement shows.
             if (l == .ret or all[i] != Slots.no or bad.isSet(i) or to.items.len == limits.followed) return;
@@ -120,7 +134,7 @@ fn choose(h: *Host, turns: []const Turn, answers: []const g.Local) !Slots {
         }
     };
     for (turns) |x| try Add.one(&found, of, &lent.lent, a, x.state);
-    for (answers) |l| try Add.one(&found, of, &lent.lent, a, l);
+    for (turns) |x| try Add.one(&found, of, &lent.lent, a, x.answer);
     for (h.blocks.items) |block| {
         for (h.list(block.statements)) |st| {
             if (st != .assign or st.assign.value != .discriminant or st.assign.place.path.len != 0) continue;
@@ -135,16 +149,16 @@ fn choose(h: *Host, turns: []const Turn, answers: []const g.Local) !Slots {
 
 /// For each block, the followed locals whose value something may still test when control enters it. Copies differ only
 /// in these.
-fn wanted(h: *Host, slots: Slots) ![]const u64 {
+fn wanted(h: *Host, slots: Slots) ![]const Bits {
     const n = h.blocks.items.len;
-    const asks = try h.a.alloc(u64, n);
-    const ends = try h.a.alloc(u64, n);
+    const asks = try h.a.alloc(Bits, n);
+    const ends = try h.a.alloc(Bits, n);
     for (h.blocks.items, asks, ends) |block, *ask, *end| {
         ask.* = 0;
         end.* = 0;
         for (h.list(block.statements)) |st| switch (st) {
             .assign => |x| {
-                const from: ?u8 = switch (x.value) {
+                const from: ?u16 = switch (x.value) {
                     .discriminant => |p| slots.whole(p),
                     .use => |op| if (op == .constant) null else slots.whole(if (op == .copy) op.copy else op.move),
                     else => null,
@@ -164,10 +178,10 @@ fn wanted(h: *Host, slots: Slots) ![]const u64 {
             .constant => {},
         };
     }
-    const live = try h.a.dupe(u64, asks);
+    const live = try h.a.dupe(Bits, asks);
     const Join = struct {
-        live: []const u64,
-        sum: u64 = 0,
+        live: []const Bits,
+        sum: Bits = 0,
 
         fn each(j: *@This(), to: g.Block) A.Error!void {
             j.sum |= j.live[@backingInt(to)];
@@ -180,7 +194,7 @@ fn wanted(h: *Host, slots: Slots) ![]const u64 {
         while (i != 0) {
             i -= 1;
             var join: Join = .{ .live = live };
-            try graft.successors(h.targets.items, h.blocks.items[i].terminator, &join, Join.each);
+            try flow.successors(h.targets.items, h.blocks.items[i].terminator, &join, Join.each);
             const next = asks[i] | (join.sum & ~ends[i]);
             if (next == live[i]) continue;
             live[i] = next;
@@ -190,52 +204,59 @@ fn wanted(h: *Host, slots: Slots) ![]const u64 {
     return live;
 }
 
-fn bit(slot: u8) u64 {
-    return @as(u64, 1) << @intCast(slot);
+fn bit(slot: u16) Bits {
+    return @as(Bits, 1) << @intCast(slot);
 }
 
 /// The statements that run from `from` until control comes to `end`.
 fn size(h: *Host, from: g.Block, end: g.Block) !u32 {
-    var seen: DynamicBitSetUnmanaged = try .initEmpty(h.a, h.blocks.items.len);
-    const Walk = struct {
-        a: A,
-        seen: *DynamicBitSetUnmanaged,
-        work: ArrayList(g.Block) = .empty,
-
-        fn each(w: *@This(), to: g.Block) A.Error!void {
-            if (w.seen.isSet(@backingInt(to))) return;
-            w.seen.set(@backingInt(to));
-            try w.work.append(w.a, to);
-        }
-    };
-    var walk: Walk = .{ .a = h.a, .seen = &seen };
-    seen.set(@backingInt(end));
     if (from == end) return 0;
-    seen.set(@backingInt(from));
-    try walk.work.append(h.a, from);
+    var reach: Reach = try .of(h.a, h.blocks.items.len);
+    reach.seen.set(@backingInt(end));
+    try reach.each(from);
     var n: u32 = 0;
-    while (walk.work.pop()) |b| {
+    while (reach.next()) |b| {
         const block = h.blocks.items[@backingInt(b)];
         if (!block.cleanup) n +|= block.statements.len + 1;
-        try graft.successors(h.targets.items, block.terminator, &walk, Walk.each);
+        try flow.successors(h.targets.items, block.terminator, &reach, Reach.each);
     }
     return n;
 }
 
+/// A copy of a block, for one set of what is known of the followed locals.
+const Node = struct {
+    block: g.Block,
+    /// Of which something is known, by slot.
+    known: []const Known,
+
+    /// It has no padding, so that a list can be hashed and compared as bytes.
+    const Known = packed struct(u64) { slot: u16, fact: Fact };
+    const Context = struct {
+        pub fn hash(_: Context, node: Node) u64 {
+            return std.hash.Wyhash.hash(@backingInt(node.block), std.mem.sliceAsBytes(node.known));
+        }
+
+        pub fn eql(_: Context, x: Node, y: Node) bool {
+            return x.block == y.block and std.mem.eql(Known, x.known, y.known);
+        }
+    };
+};
+
 const Threads = struct {
     h: *Host,
     slots: Slots,
-    wanted: []const u64,
+    wanted: []const Bits,
     /// The copies made of each block.
     made: []u8,
     /// The blocks that may be made before nothing is known any more.
     most: usize,
-    forget: []u64 = &.{},
+    forget: []Bits = &.{},
     fixed: []u32 = &.{},
-    ids: std.StringHashMapUnmanaged(u32) = .empty,
+    ids: std.HashMapUnmanaged(Node, u32, Node.Context, std.hash_map.default_max_load_percentage) = .empty,
+    /// By copy. They are the keys of `ids`.
     nodes: ArrayList(Node) = .empty,
-
-    const Node = struct { block: g.Block, facts: []const Fact };
+    /// What is known in the copy at hand.
+    here: ArrayList(Node.Known) = .empty,
 
     fn all(t: *Threads) !void {
         const h = t.h;
@@ -247,7 +268,8 @@ const Threads = struct {
         var i: usize = 0;
         while (i < t.nodes.items.len) : (i += 1) {
             const node = t.nodes.items[i];
-            @memcpy(facts, node.facts);
+            @memset(facts, Fact.none);
+            for (node.known) |x| facts[x.slot] = x.fact;
             var block = h.blocks.items[@backingInt(node.block)];
             for (h.list(block.statements)) |st| t.learn(st, facts);
             block.terminator = try t.leave(block.terminator, facts);
@@ -259,21 +281,23 @@ const Threads = struct {
     fn enter(t: *Threads, to: g.Block, facts: []const Fact) !g.Block {
         const a = t.h.a;
         const i = @backingInt(to);
-        const mine = try a.dupe(Fact, facts);
-        for (mine, 0..) |*fact, s| {
-            const of = bit(@intCast(s));
-            if (t.wanted[i] & of == 0 or t.forget[i] & of != 0 and fact.kind == .number and fact.value >= t.fixed[s]) {
-                fact.* = .none;
+        t.here.clearRetainingCapacity();
+        var ask = if (t.made[i] >= limits.copies or t.nodes.items.len >= t.most) 0 else t.wanted[i];
+        while (ask != 0) : (ask &= ask - 1) {
+            const s = @ctz(ask);
+            const fact = facts[s];
+            if (fact.kind == .nothing or
+                t.forget[i] & bit(s) != 0 and fact.kind == .number and fact.value >= t.fixed[s])
+            {
+                continue;
             }
+            try t.here.append(a, .{ .slot = s, .fact = fact });
         }
-        if (t.made[i] >= limits.copies or t.nodes.items.len >= t.most) @memset(mine, Fact.none);
-        const name = try a.alloc(u8, 4 + 8 * mine.len);
-        std.mem.writeInt(u32, name[0..4], i, .little);
-        @memcpy(name[4..], std.mem.sliceAsBytes(mine));
-        const slot = try t.ids.getOrPut(a, name);
+        const slot = try t.ids.getOrPut(a, .{ .block = to, .known = t.here.items });
         if (!slot.found_existing) {
+            slot.key_ptr.known = try a.dupe(Node.Known, t.here.items);
             slot.value_ptr.* = try index(t.nodes.items.len);
-            try t.nodes.append(a, .{ .block = to, .facts = mine });
+            try t.nodes.append(a, slot.key_ptr.*);
             t.made[i] +|= 1;
         }
         return @fromBackingInt(slot.value_ptr.*);
@@ -376,10 +400,10 @@ const Threads = struct {
 /// Leaves out each write of a followed local that nothing reads any more. What such a write computes has no effect.
 fn sweep(h: *Host, slots: Slots) !void {
     const Used = struct {
-        bits: DynamicBitSetUnmanaged,
+        bits: std.DynamicBitSetUnmanaged,
         more: bool = false,
 
-        pub fn at(s: *@This(), p: g.Place, how: graft.How) !void {
+        pub fn at(s: *@This(), p: g.Place, how: flow.How) !void {
             if (how == .live or how == .dead or s.bits.isSet(@backingInt(p.local))) return;
             s.bits.set(@backingInt(p.local));
             s.more = true;
@@ -392,10 +416,10 @@ fn sweep(h: *Host, slots: Slots) !void {
         for (h.blocks.items) |block| {
             for (h.list(block.statements)) |st| {
                 if (own(slots, st)) |l| {
-                    if (used.bits.isSet(@backingInt(l))) try graft.reads(&b, st.assign.value, &used);
-                } else try graft.visit(&b, st, &used);
+                    if (used.bits.isSet(@backingInt(l))) try flow.reads(&b, st.assign.value, &used);
+                } else try flow.visit(&b, st, &used);
             }
-            try graft.visit(&b, block.terminator, &used);
+            try flow.visit(&b, block.terminator, &used);
         }
         if (!used.more) break;
     }
@@ -421,67 +445,93 @@ fn own(slots: Slots, st: g.Statement) ?g.Local {
 }
 
 /// An answer that nobody asks for its tag any more is only its value. So a loop has no `Option` in it.
-fn unwrap(h: *Host, answers: []const g.Local) !void {
-    for (answers, 0..) |l, n| {
-        if (std.mem.findScalar(g.Local, answers[0..n], l) != null) continue;
-        try unwrapOne(h, l);
-    }
-}
-
-fn unwrapOne(h: *Host, answer: g.Local) !void {
-    if (@backingInt(answer) <= h.b.args) return;
+fn unwrap(h: *Host, turns: []const Turn) !void {
     const b = h.view();
-    var value: ?@import("../types/ty.zig").Ty = null;
-    const Check = struct {
-        b: *const g.Body,
-        answer: g.Local,
-        ok: bool = true,
-
-        pub fn at(s: *@This(), p: g.Place, how: graft.How) !void {
-            if (p.local != s.answer or how == .live or how == .dead) return;
-            const steps = s.b.projection(p);
-            if (steps.len < 2 or steps[0] != .downcast or steps[1] != .field or steps[1].field.index != 0) s.ok = false;
-        }
-    };
-    var check: Check = .{ .b = &b, .answer = answer };
+    const answers: Answers = .{ .b = &b, .ts = h.ts, .of = try h.a.alloc(Answers.Answer, h.locals.items.len) };
+    @memset(answers.of, .other);
+    for (turns) |turn| {
+        if (@backingInt(turn.answer) > h.b.args) answers.of[@backingInt(turn.answer)] = .unmade;
+    }
     for (h.blocks.items) |block| {
         for (h.list(block.statements)) |st| {
-            if (st == .assign and st.assign.place.local == answer and st.assign.place.path.len == 0) {
-                if (st.assign.value != .aggregate or st.assign.value.aggregate.fields.len > 1) return;
-                const fields = st.assign.value.aggregate.fields;
-                if (fields.len == 0) continue;
-                const t = try g.operandType(h.ts, b.locals, b.projections, b.operands[fields.start]);
-                if (value != null and value.? != t) return;
-                value = t;
-                try graft.reads(&b, st.assign.value, &check);
-            } else try graft.visit(&b, st, &check);
+            if (madeWhole(st)) |l| try answers.made(l, st.assign.value) else try flow.visit(&b, st, &answers);
         }
-        try graft.visit(&b, block.terminator, &check);
-        if (!check.ok) return;
+        try flow.visit(&b, block.terminator, &answers);
     }
-    const t = value orelse return;
+    const values = try h.a.alloc(?g.Local, answers.of.len);
+    var any = false;
+    for (answers.of, values, 0..) |answer, *value, l| {
+        value.* = if (answer == .holds) try h.local(answer.holds, h.locals.items[l].origin) else null;
+        any = any or answer == .holds;
+    }
+    if (any) try replace(h, values);
+}
+
+/// The local that `st` gives a value to, all of it.
+fn madeWhole(st: g.Statement) ?g.Local {
+    return if (st == .assign and st.assign.place.path.len == 0) st.assign.place.local else null;
+}
+
+/// Which answers are only asked for their value.
+const Answers = struct {
+    b: *const g.Body,
+    ts: ty.Types,
+    /// One for each local.
+    of: []Answer,
+
+    /// No answer, or one that stays as it is. One that nothing has made yet. One that is made with a value of this
+    /// type.
+    const Answer = union(enum) { other, unmade, holds: ty.Ty };
+
+    pub fn at(s: *const Answers, p: g.Place, how: flow.How) !void {
+        if (how == .live or how == .dead) return;
+        const steps = s.b.projection(p);
+        if (steps.len < 2 or steps[0] != .downcast or steps[1] != .field or steps[1].field.index != 0) {
+            s.of[@backingInt(p.local)] = .other;
+        }
+    }
+
+    /// `value` is all of the local `l`.
+    fn made(s: *const Answers, l: g.Local, value: g.Rvalue) !void {
+        const answer = &s.of[@backingInt(l)];
+        if (answer.* != .other) answer.* = switch (value) {
+            .aggregate => |x| switch (x.fields.len) {
+                0 => answer.*,
+                1 => one: {
+                    const t = try g.operandType(s.ts, s.b.locals, s.b.projections, s.b.operands[x.fields.start]);
+                    break :one if (answer.* == .unmade or answer.holds == t) .{ .holds = t } else .other;
+                },
+                else => .other,
+            },
+            else => .other,
+        };
+        try flow.reads(s.b, value, s);
+    }
+};
+
+/// Puts the local that `values` has for an answer in its place.
+fn replace(h: *Host, values: []const ?g.Local) !void {
     const Alone = struct {
-        answer: g.Local,
-        value: g.Local,
+        values: []const ?g.Local,
 
         pub fn at(m: @This(), p: g.Place) !g.Place {
-            if (p.local != m.answer) return p;
+            const value = m.values[@backingInt(p.local)] orelse return p;
             // Storage of the whole. Its value has the same.
-            if (p.path.len == 0) return .of(m.value);
-            return .{ .local = m.value, .path = .{ .start = p.path.start + 2, .len = p.path.len - 2 } };
+            if (p.path.len == 0) return .of(value);
+            return .{ .local = value, .path = .{ .start = p.path.start + 2, .len = p.path.len - 2 } };
         }
     };
-    const payload = try h.local(t, h.locals.items[@backingInt(answer)].origin);
-    var m: graft.Change(Alone) = .{ .h = h, .of = .{ .answer = answer, .value = payload } };
+    var m: graft.Change(Alone) = .{ .h = h, .of = .{ .values = values } };
     var kept: ArrayList(g.Statement) = .empty;
     for (h.blocks.items) |*block| {
         const start = try index(kept.items.len);
         for (h.list(block.statements)) |st| {
-            if (st == .assign and st.assign.place.local == answer and st.assign.place.path.len == 0) {
+            const value = if (madeWhole(st)) |l| values[@backingInt(l)] else null;
+            if (value) |to| {
                 const fields = st.assign.value.aggregate.fields;
                 if (fields.len == 0) continue;
                 const op = try h.operands.items[fields.start].at(&m);
-                try kept.append(h.a, .{ .assign = .{ .place = .of(payload), .value = .{ .use = op } } });
+                try kept.append(h.a, .{ .assign = .{ .place = .of(to), .value = .{ .use = op } } });
             } else try kept.append(h.a, try graft.mapStatement(&m, st));
         }
         block.statements = .{ .start = start, .len = (try index(kept.items.len)) - start };
