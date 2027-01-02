@@ -244,7 +244,7 @@ pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
 }
 
 pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node {
-    if (x.kind == .await) return error.ForAwait;
+    if (x.kind == .await) return b.unsupported(i, error.ForAwait);
     const input = try call(b, i, .into_iter, try b.push(i, .{ .use_temp = try b.iterable(i, x.iter) }));
     const iter = try temp(b, i, true);
     const id = try b.push(i, .err);
@@ -308,8 +308,8 @@ pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
 }
 
 pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.Node {
-    if (x.binder.len != 0) return error.ClosureBinder;
-    if (x.flags.is_static or x.flags.is_gen) return error.ClosureFlags;
+    if (x.binder.len != 0) return b.unsupported(i, error.ClosureBinder);
+    if (x.flags.is_static or x.flags.is_gen) return b.unsupported(i, error.ClosureFlags);
     const def = try b.child(i);
     const saved = b.enter(def);
     defer b.scope = saved;
@@ -686,7 +686,12 @@ pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
 // binding is consumed once, in source order, even when the places overlap.
 pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node {
     var lhs = x.lhs;
-    while (b.tree().tag(lhs) == .expr_paren) lhs = b.tree().as(.expr_paren, lhs).value;
+    // Each is inside of the one before.
+    while (true) lhs = switch (b.tree().get(lhs)) {
+        .expr_paren => |p| p.value,
+        .expr_attrs => try b.attributed(lhs),
+        else => break,
+    };
     switch (b.tree().tag(lhs)) {
         .expr_tuple, .expr_array, .expr_infer, .expr_struct, .expr_call => {},
         .expr_path => if (!try constructor(b, b.tree().as(.expr_path, lhs).path))
@@ -736,6 +741,7 @@ fn assignee(b: anytype, i: I) Error!P {
     switch (tr.get(i)) {
         .expr_infer => return b.pushPat(i, .wild),
         .expr_paren => |x| return assignee(b, x.value),
+        .expr_attrs => return assignee(b, try b.attributed(i)),
         .expr_path => |x| if (try constructor(b, x.path)) return b.pushPat(i, try b.unit(i, try b.named(x.path))),
         .expr_range => |x| if (x.start == .none and x.end == .none and x.kind != .closed) return b.pushPat(i, .rest),
         .expr_struct => |x| {

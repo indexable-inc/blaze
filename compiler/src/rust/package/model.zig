@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 pub const S = []const u8;
 pub const Edition = @import("../ids.zig").Edition;
+const enums = std.enums;
 pub const Patch = struct {
     package: S,
     source: union(enum) { path: S, git },
@@ -16,6 +17,8 @@ pub const Dep = struct {
     path: ?S = null,
     /// Cargo source identity, including the selector but excluding the resolved commit.
     git: ?S = null,
+    /// What is at `path` was fetched by its commit, so somebody else maintains it.
+    fetched: bool = false,
     features: []const S = &.{},
     optional: bool = false,
     default_features: bool = true,
@@ -33,31 +36,93 @@ pub const Target = struct {
 };
 /// Who runs the tests of a target: the library's harness, no one, or the target's own `main`.
 pub const Tests = enum { harness, none, own };
-pub const overflowing_lint = "overflowing_literals";
+/// Those of rustc's lints that are errors until something allows them and that Blaze has, by rustc's names.
+pub const Lint = enum {
+    /// A number that its type cannot hold.
+    overflowing_literals,
+    /// `mut` before a parameter of a trait's function that has no body.
+    patterns_in_fns_without_body,
 
-/// A Rust error level that a successful check cannot currently promise to enforce.
-pub fn uncheckedLint(name: S, level: S) bool {
-    return (std.mem.eql(u8, level, "deny") or std.mem.eql(u8, level, "forbid")) and
-        !std.mem.eql(u8, name, overflowing_lint);
-}
+    /// The name with which it is allowed or denied beside others.
+    fn group(lint: Lint) ?S {
+        return switch (lint) {
+            .overflowing_literals => null,
+            .patterns_in_fns_without_body => "future_incompatible",
+        };
+    }
 
-/// What is said of a number that its type cannot hold by Rust's lint `overflowing_literals`.
-pub const Overflowing = enum {
-    wrong,
-    allowed,
-    /// Somebody else maintains the package, so no lint speaks of it, whatever its code says.
-    capped,
-    forbidden,
+    /// Whether `name` is its own or that of its group. A manifest can write it with hyphens.
+    pub fn answers(lint: Lint, name: S) bool {
+        return same(name, @tagName(lint)) or same(name, lint.group() orelse return false);
+    }
 
-    /// The nearest level wins unless an enclosing scope forbids a change.
-    pub fn scoped(outer: ?Overflowing, inner: ?Overflowing) ?Overflowing {
-        if (outer == .forbidden or outer == .capped or inner == null) return outer;
-        return inner;
+    fn same(written: S, name: S) bool {
+        if (written.len != name.len) return false;
+        for (written, name) |x, y| if (x != y and (x != '-' or y != '_')) return false;
+        return true;
     }
 };
+/// What an attribute or a line of a manifest writes for a lint, by rustc's names.
+pub const Level = enum {
+    allow,
+    warn,
+    expect,
+    deny,
+    forbid,
+
+    pub fn ruling(level: Level) Ruling {
+        return switch (level) {
+            .allow, .warn, .expect => .allowed,
+            .deny => .wrong,
+            .forbid => .forbidden,
+        };
+    }
+};
+/// What becomes of code that a lint names.
+pub const Ruling = enum(u2) {
+    wrong,
+    allowed,
+    /// Wrong, and nothing inside can allow it.
+    forbidden,
+
+    /// What counts where `inner` is said inside of `outer`, or after it. Null says nothing.
+    pub fn within(inner: ?Ruling, outer: ?Ruling) ?Ruling {
+        return if (outer == .forbidden) outer else inner orelse outer;
+    }
+};
+/// What is said of the lints of a package, before the attributes in its code.
+pub const Lints = union(enum) {
+    /// Somebody else maintains the package, so no lint speaks of it, whatever its code says.
+    capped,
+    ruled: std.EnumArray(Lint, Ruling),
+
+    /// Where nothing speaks of them.
+    pub const unsaid: Lints = .{ .ruled = .initFill(.wrong) };
+
+    /// Another number for each value, for the keys of what is kept.
+    pub fn code(lints: Lints) u8 {
+        comptime std.debug.assert(enums.values(Lint).len < 4);
+        var out: u8 = 0;
+        switch (lints) {
+            .capped => out = std.math.maxInt(u8),
+            .ruled => |ruled| for (ruled.values) |ruling| {
+                out = out << 2 | @backingInt(ruling);
+            },
+        }
+        return out;
+    }
+};
+
+/// Whether an attribute or a manifest asks for `name` as an error, and a successful check cannot promise it. A group
+/// has other lints too.
+pub fn uncheckedLint(name: S, level: Level) bool {
+    if (level.ruling() == .allowed) return false;
+    for (enums.values(Lint)) |lint| if (Lint.same(name, @tagName(lint))) return false;
+    return true;
+}
+
 pub const Package = struct {
-    /// Of a package that is not of git or a registry.
-    overflowing: Overflowing = .wrong,
+    lints: Lints = .unsaid,
     unchecked_lints: bool = false,
     limit: @import("../effect.zig").PackageLimit = .{},
     name: S,
@@ -87,10 +152,6 @@ pub const Package = struct {
     wanted_test_writes: []const S = &.{},
     /// Only `test_writes.zig` writes them.
     test_writes: TestWrites = .{},
-
-    pub fn overflowLevel(p: *const Package) Overflowing {
-        return if (p.checksum != null) .capped else p.overflowing;
-    }
 };
 /// Absolute paths of the workspace, whose manifest is project.bl or a Cargo.toml, and of where a package's tests write
 /// in it beside their own folders.
@@ -150,3 +211,15 @@ pub const Options = struct {
         return x;
     }
 };
+
+test "rust.package each ruling of the lints has a number of its own" {
+    var seen: std.StaticBitSet(256) = .empty;
+    seen.set((Lints{ .capped = {} }).code());
+    for (enums.values(Ruling)) |x| {
+        for (enums.values(Ruling)) |y| {
+            const lints: Lints = .{ .ruled = .init(.{ .overflowing_literals = x, .patterns_in_fns_without_body = y }) };
+            try std.testing.expect(!seen.isSet(lints.code()));
+            seen.set(lints.code());
+        }
+    }
+}

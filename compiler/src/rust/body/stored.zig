@@ -216,6 +216,7 @@ pub const Checked = union(enum) {
     };
     pub const Refused = struct {
         err: anyerror,
+        unsupported: ?hir.Origin = null,
         /// The first fault that a query reported during the check.
         cause: ?memo.Fault,
         /// What the failure comes from, reported during the check or before.
@@ -382,7 +383,8 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     const cycles = q.cycles;
     const out = try q.a.create(Checked);
     var final = true;
-    if (run(room.arena.allocator(), ts, q, d, &room.solved)) |b| {
+    var choices: lowering.Choices = .{};
+    if (analyze(.body, room.arena.allocator(), ts, q, d, &room.solved, &choices)) |b| {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
@@ -406,7 +408,12 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (try unsaid(room.arena.allocator(), ts, q, d, &room.solved, err)) |faults| {
             q.forget(mark);
             out.* = .{ .faults = try spelled(q, ts, d, faults) };
-        } else out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
+        } else out.* = .{ .refused = .{
+            .err = err,
+            .unsupported = choices.unsupported,
+            .cause = q.since(mark),
+            .why = q.behind(err),
+        } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
@@ -556,7 +563,8 @@ fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Erro
 }
 
 fn leave(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Left {
-    return analyze(.errors, a, ts, q, d, solved);
+    var choices: lowering.Choices = .{};
+    return analyze(.errors, a, ts, q, d, solved, &choices);
 }
 
 /// The errors that the body of `d` returns, as one type: what `_` in its `Result<T, _>` stands for.
@@ -644,7 +652,8 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
 }
 
 pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
-    return analyze(.body, a, ts, q, d, solved);
+    var choices: lowering.Choices = .{};
+    return analyze(.body, a, ts, q, d, solved, &choices);
 }
 
 const Purpose = enum { body, errors };
@@ -656,21 +665,21 @@ fn analyze(
     q: *Worker,
     d: Def,
     solved: *Solved,
+    choices: *lowering.Choices,
 ) anyerror!(if (purpose == .body) Checked.Body else Left) {
     const home = q.bodySource(d);
 
     const h = try a.create(hir.Body);
     // Each retry fixes at least one source site. Check the expansion from scratch
     // so only the chosen calls leave obligations.
-    var choices: lowering.Choices = .{};
     while (true) {
         choices.pending.clearRetainingCapacity();
-        h.* = try lowering.lowerWithChoices(a, home, d, home.symbols, &choices);
-        if (purpose == .errors) return checking.leaving(a, ts, q, h, solved, &choices) catch |err| {
+        h.* = try lowering.lowerWithChoices(a, home, d, home.symbols, choices);
+        if (purpose == .errors) return checking.leaving(a, ts, q, h, solved, choices) catch |err| {
             if (err == error.RelowerBody) continue;
             return err;
         };
-        const result = checking.checkWithChoices(a, ts, q, h, solved, &choices) catch |err| {
+        const result = checking.checkWithChoices(a, ts, q, h, solved, choices) catch |err| {
             if (err == error.RelowerBody) continue;
             return err;
         };

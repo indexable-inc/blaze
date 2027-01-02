@@ -6,6 +6,8 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
 const collect = @import("collect.zig");
+const lints = @import("lints.zig");
+const Lint = @import("../package/model.zig").Lint;
 const Crate = @import("crate.zig").Crate;
 const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
@@ -111,6 +113,7 @@ pub const Walk = struct {
     enclosing: ?ids.Def = null,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
+    heard: lints.Heard = .{},
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
@@ -357,6 +360,7 @@ pub const Walk = struct {
     }
 
     fn function(w: *Walk, f: @FieldType(tree.Node, "item_fn")) !void {
+        try w.hearBody(f.body);
         // A lifetime used only in the output, or in a predicate, is early-bound.
         // Delay recording signature uses until the last constraint has been seen.
         if (f.generics != .none and w.ast().tag(f.generics) == .generics) {
@@ -393,7 +397,12 @@ pub const Walk = struct {
         }
         for (w.pending.items) |p| try w.c.record(p.place, .{ .res = regionRes(w.regions.items[p.region], p.depth) });
         w.phase = .body;
-        if (f.body == .none) try w.unnamed(f.params);
+        if (f.body == .none) {
+            try w.unnamed(
+                f.params,
+                if (w.c.column(w.c.column(w.owner, .parent), .kind) == .trait) .patterns_in_fns_without_body else null,
+            );
+        }
         if (w.c.builtins.attributes.contracts.count() != 0) {
             for (w.c.attrs(w.owner)) |at| {
                 const clause = w.c.builtins.attributes.contracts.get(at) orelse continue;
@@ -467,23 +476,33 @@ pub const Walk = struct {
         try w.c.record(at, .{ .res = .err });
     }
 
-    /// Modes precede the pattern. Only `mut` inside the pattern, as in `move mut x`, is refused.
-    fn unnamed(w: *Walk, params: tree.List) !void {
+    /// Each is a name or `_`. Modes precede the pattern, so `move x` is such a name and `move mut x` is not. `mut` can
+    /// stay where `lint` lets it, and without one it cannot.
+    fn unnamed(w: *Walk, params: tree.List, lint: ?Lint) !void {
         const t = w.ast();
         for (t.list(params)) |n| {
             const at: Place = .{ .buffer = w.at.buffer, .node = n };
             if (!w.c.active(at)) continue;
-            switch (t.get(n)) {
-                .param => |p| if (p.pat != .none) switch (t.get(p.pat)) {
-                    .pat_wild => {},
-                    .pat_bind => |b| if (b.flags.by_ref or b.flags.is_mut or b.sub != .none)
-                        try w.c.fault(at, .parameter_pattern, ""),
-                    else => try w.c.fault(at, .parameter_pattern, ""),
+            const mut = switch (t.get(n)) {
+                .param => |p| if (p.pat == .none) continue else switch (t.get(p.pat)) {
+                    .pat_wild => continue,
+                    .pat_bind => |b| if (b.flags.by_ref or b.sub != .none)
+                        null
+                    else if (b.flags.is_mut)
+                        p.pat
+                    else
+                        continue,
+                    else => null,
                 },
-                .param_self => |p| if (p.by_ref == .no and p.mutability == .mut)
-                    try w.c.fault(at, .parameter_pattern, ""),
-                else => {},
+                .param_self => |p| if (p.by_ref == .no and p.mutability == .mut) n else continue,
+                else => continue,
+            };
+            if (mut) |node| {
+                if (lint) |x| {
+                    if (lints.allowed(x, w.c, w.c, w.owner, .{ .buffer = at.buffer, .node = node }, null)) continue;
+                }
             }
+            try w.c.fault(at, .parameter_pattern, "");
         }
     }
 
@@ -770,7 +789,7 @@ pub const Walk = struct {
             w.at.node = w.ast().list(list)[i];
             switch (w.ast().get(w.at.node)) {
                 inline .stmt_macro, .item_macro_call => |x| {
-                    if (!try w.enabled(w.at, x.attrs)) continue;
+                    if (try w.attributesOf(x.attrs) == null) continue;
                     try w.expand(x.path, x.args, .stmts);
                 },
                 else => continue,
@@ -786,11 +805,56 @@ pub const Walk = struct {
         try w.visit(n);
     }
 
-    fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
-        if (l.len == 0) return true;
-        if (try @import("attrs.zig").read(w.c, p, l) != null) return true;
-        try w.c.inactive.put(w.c.work, p, {});
-        return false;
+    /// The attributes `l` of what is here, or null if they leave it out.
+    fn attributesOf(w: *Walk, l: tree.List) !?[]const Place {
+        if (l.len == 0) return &.{};
+        if (try @import("attrs.zig").read(w.c, w.at, l)) |x| return x.places;
+        try w.c.inactive.put(w.c.work, w.at, {});
+        return null;
+    }
+
+    /// As in rustc, `#![allow(..)]` in the body is of the whole function or loop.
+    fn hearBody(w: *Walk, body: tree.Index) !void {
+        if (body == .none or w.ast().tag(body) != .block) return;
+        const around = w.at;
+        defer w.at = around;
+        w.at.node = body;
+        w.heard.body = w.at;
+        w.heard.hear(w.c, try w.attributesOf(w.ast().as(.block, body).attrs) orelse return);
+    }
+
+    /// Hears what the attributes of the present node say of lints. False if they leave it out.
+    fn listen(w: *Walk, node: tree.Node) !bool {
+        switch (node) {
+            inline .param_self, .pat_field => |x| w.heard.hearItems(lints.rulings(
+                w.c,
+                try w.attributesOf(x.attrs) orelse return false,
+            )),
+            .param_type, .param_const => if (w.c.owners.get(w.at)) |parameter| {
+                const here = w.c.lintRulings(parameter);
+                w.heard.hearItems(here);
+                if (lints.hears(.overflowing_literals, w.c.column(parameter, .kind))) w.heard.hearNumbers(here);
+            },
+            .block => |x| {
+                // The function or loop around it has heard this one.
+                if (meta.eql(w.heard.body, w.at)) return true;
+                w.heard.hear(w.c, try w.attributesOf(x.attrs) orelse return false);
+            },
+            inline .stmt_let, .arm, .expr_struct_field => |x| w.heard.hear(
+                w.c,
+                try w.attributesOf(x.attrs) orelse return false,
+            ),
+            inline .stmt_expr, .expr_attrs => |x| {
+                const attrs = try w.attributesOf(x.attrs) orelse return false;
+                const value = w.ast().tag(w.ast().bare(w.c.view(w.at.buffer).tokens.tags, x.value));
+                if (node == .expr_attrs and value == .expr_closure) w.attrs = attrs;
+                // As in rustc, what a macro call gives does not hear the attributes of the call.
+                if (value != .expr_macro) w.heard.hear(w.c, attrs);
+            },
+            .stmt_macro => |x| return try w.attributesOf(x.attrs) != null,
+            else => {},
+        }
+        return true;
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
@@ -959,6 +1023,8 @@ pub const Walk = struct {
         defer walker.barrier = barrier;
         const constants = walker.constants;
         defer walker.constants = constants;
+        const heard = walker.heard;
+        defer walker.heard = heard;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1016,24 +1082,7 @@ pub const Walk = struct {
             },
             else => {},
         }
-        switch (node) {
-            inline .param,
-            .param_self,
-            .stmt_let,
-            .stmt_expr,
-            .stmt_macro,
-            .arm,
-            .pat_field,
-            .expr_struct_field,
-            .block,
-            => |x| if (!try walker.enabled(walker.at, x.attrs)) return,
-            .expr_attrs => |x| {
-                const attrs = try @import("attrs.zig").read(walker.c, walker.at, x.attrs) orelse
-                    return walker.c.inactive.put(walker.c.work, walker.at, {});
-                if (t.tag(x.value) == .expr_closure) walker.attrs = attrs.places;
-            },
-            else => {},
-        }
+        if (!try walker.listen(node)) return;
         switch (node) {
             .item_fn,
             .item_struct,
@@ -1156,10 +1205,14 @@ pub const Walk = struct {
             .bound_outlives => |p| try walker.lifetime(p.lifetime),
             .lifetime => try walker.lifetime(t.token(node_index)),
             .param => |p| {
+                const here = lints.rulings(walker.c, try walker.attributesOf(p.attrs) orelse return);
+                walker.heard.hearItems(here);
                 try walker.visit(p.ty);
                 try walker.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
-                if (walker.pattern != null) try walker.visit(p.pat);
+                if (walker.pattern == null) return;
+                walker.heard.hearNumbers(here);
+                try walker.visit(p.pat);
             },
             .param_self => |p| {
                 if (p.by_ref == .yes) try walker.lifetime(p.lifetime.unwrap());
@@ -1249,7 +1302,7 @@ pub const Walk = struct {
                     } });
                 }
                 try walker.visit(p.ret);
-                if (tag == .expr_closure) try walker.visit(p.body) else try walker.unnamed(p.params);
+                if (tag == .expr_closure) try walker.visit(p.body) else try walker.unnamed(p.params, null);
             },
             .ty_unsafe_binder => |p| {
                 defer walker.restore(checkpoint);
@@ -1435,6 +1488,7 @@ pub const Walk = struct {
             },
             inline .expr_while, .expr_for, .expr_loop => |p, tag| {
                 defer walker.restore(checkpoint);
+                try walker.hearBody(p.body);
                 if (tag == .expr_for) {
                     const domain = if (p.kind == .@"inline")
                         d.Reflection.domain(
@@ -1473,12 +1527,16 @@ pub const Walk = struct {
             .pat_rest,
             .pat_never,
             .stmt_empty,
-            .lit,
             .expr_infer,
             .expr_row,
             .from_source,
             .invalid,
             => {},
+            // An edit of a body keeps the places of the signature before it. What the old body's `#![allow(..)]` said
+            // of a number there has to go.
+            .lit => if (walker.heard.numbers) |x| try walker.c.numbers.put(walker.c.work, walker.at, x) else {
+                _ = walker.c.numbers.remove(walker.at);
+            },
             .expr_text => {
                 try @import("interpolation.zig").expand(walker.c, walker.owner, walker.at);
                 walker.at = walker.c.output(walker.at) orelse return;
@@ -1592,10 +1650,7 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "trait T { const _: u8; }", .syntax },
         .{ "macro_rules! m { ($i:item) => { $i } } struct S; m!(impl S { const _: u8 = 1; });", .syntax },
         .{ "extern \"C\" { fn f((a, b): (u8, u8)); }", .parameter_pattern },
-        .{ "extern \"C\" { fn f(mut a: u8); }", .parameter_pattern },
         .{ "trait T { fn f((a, b): (u8, u8)); }", .parameter_pattern },
-        .{ "trait T { fn f(ref a: u8); }", .parameter_pattern },
-        .{ "trait T { fn f(mut self); }", .parameter_pattern },
         .{ "type F = fn(&a: &u8);", .parameter_pattern },
         .{ "fn f(x: u8) { match x { 0...3 => {} _ => {} } }", .dotted_range },
         .{ "enum E {} pub(in crate::E) struct S;", .no_module },
@@ -1856,8 +1911,6 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
             .fault = .unresolved_path,
             .missing = "BAD",
         },
-        .{ .source = "trait T { fn f(mut x: u8); }", .edition = .rust2024, .fault = .parameter_pattern },
-        .{ .source = "trait T { fn f(mut x: u8); }", .edition = .blaze, .fault = .parameter_pattern },
         .{ .source = "fn f(is: u8, from: u8) { if let n = is { n + from; } }", .edition = .rust2024 },
         .{ .source = "fn f(is: u8, from: u8) { if let n = is { n + from; } }", .edition = .blaze },
     }) |case| {

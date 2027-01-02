@@ -371,9 +371,8 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     if (r.res != .def or r.res.def != sized) return error.PointeeBounds;
     var transparent = false;
     for (c.attrs(d)) |at| {
-        if (t.tag(at.node) != .attr) continue;
+        if (@import("../attrs.zig").wordAt(c, at) != @import("../../symbols.zig").known("repr")) continue;
         const a = t.as(.attr, at.node);
-        if (!mem.eql(u8, v.word(@backingInt(t.token(a.path))), "repr")) continue;
         const i = @backingInt(a.args.start);
         if (@backingInt(a.args.end) == i + 3 and mem.eql(u8, v.word(i + 1), "transparent")) transparent = true;
     }
