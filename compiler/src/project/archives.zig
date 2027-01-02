@@ -9,6 +9,9 @@ const Io = std.Io;
 const S = []const u8;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+const StringArrayHashMapUnmanaged = std.StringArrayHashMapUnmanaged;
+const fmt = std.fmt;
+const heap = std.heap;
 
 /// `[KIND[:MODIFIERS]=]NAME[:RENAME]`, as rustc reads it.
 const Wanted = struct {
@@ -55,7 +58,7 @@ const Wanted = struct {
 pub const Missing = struct { crate: S, library: S, static: bool };
 pub const Found = struct {
     archives: []const Archive,
-    libraries: *std.StringArrayHashMapUnmanaged(void),
+    libraries: *StringArrayHashMapUnmanaged(void),
     crates: []const *const names.Crate,
     /// Of an ELF image: the shared libraries by the name that a script or `#[link]` gives, in the order found.
     needed: *ArrayList(Needed),
@@ -73,7 +76,7 @@ pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missin
         .a = a,
         .io = io,
         .target = target,
-        .libraries = try a.create(std.StringArrayHashMapUnmanaged(void)),
+        .libraries = try a.create(StringArrayHashMapUnmanaged(void)),
         .needed = try a.create(ArrayList(Needed)),
     };
     walk.libraries.* = .empty;
@@ -89,15 +92,16 @@ pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missin
     };
 }
 
-/// The first import whose library is found nowhere. Where the program is for this Linux, a bare `#[link]` name is
-/// looked for as a script's is, and joins `found.needed`.
+/// The first import that is found nowhere. On Linux, bare `#[link]` names are searched like script libraries and
+/// join `found.needed`. On Windows, COFF short import libraries (`*.lib`) are resolved into `DLL!symbol` imports.
 pub fn unresolved(
     a: A,
     io: Io,
-    module: *const @import("../ir/ssa/mod.zig").Module,
+    module: *@import("../ir/ssa/mod.zig").Module,
     found: Found,
     target: links.Target,
 ) !?Import {
+    var import_libs: std.StringHashMapUnmanaged(?S) = .empty;
     each: for (module.extern_syms.items, 0..) |symbol, i| {
         const import = try Import.parse(symbol);
         if (import.found()) continue;
@@ -105,6 +109,23 @@ pub fn unresolved(
         for (module.definitions.items) |d| if (d.sym == i) continue :each;
         const name = import.library.?;
         for (found.needed.items) |n| if (mem.eql(u8, n.name, name)) continue :each;
+        if (target == .win64) {
+            const bytes = try loadImportLib(a, io, &import_libs, found.dirs, name);
+            if (bytes) |lib_bytes| {
+                const clean = mem.cutPrefix(u8, import.name, "\x01") orelse import.name;
+                if (lookupImportLib(lib_bytes, clean)) |hit| {
+                    const rewritten = try fmt.allocPrint(a, "{s}!{s}{s}", .{
+                        hit.dll,
+                        hit.name,
+                        if (import.weak) "?" else "",
+                    });
+                    _ = module.extern_sym_map.remove(symbol);
+                    module.extern_syms.items[i] = rewritten;
+                    try module.extern_sym_map.put(a, rewritten, @intCast(i));
+                    continue :each;
+                }
+            }
+        }
         if (sonames.here(target)) {
             if (try sonames.find(a, io, name, false, found.dirs)) |soname| {
                 try found.needed.append(a, .{ .name = name, .soname = soname });
@@ -116,6 +137,99 @@ pub fn unresolved(
     return null;
 }
 
+const ar_magic = "!<arch>\n";
+const ar_hdr_len = 60;
+const coff_import_hdr_len = 20;
+const coff_machine_amd64 = 0x8664;
+const max_dll_len = 260;
+
+fn loadImportLib(
+    a: A,
+    io: Io,
+    cache: *std.StringHashMapUnmanaged(?S),
+    dirs: []const S,
+    name: S,
+) !?S {
+    if (cache.get(name)) |hit| return hit;
+    const filename = try mem.concat(a, u8, &.{ name, ".lib" });
+    var found_bytes: ?S = null;
+    for (dirs) |dir| {
+        const path = try std.fs.path.join(a, &.{ dir, filename });
+        found_bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 30)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return err,
+        };
+        break;
+    }
+    try cache.put(a, name, found_bytes);
+    return found_bytes;
+}
+
+const ShortImport = struct { dll: S, name: S };
+
+fn parseShortImport(bytes: S, moff: usize) ?ShortImport {
+    if (moff > bytes.len or bytes.len - moff < ar_hdr_len) return null;
+    const mhdr = bytes[moff..][0..ar_hdr_len];
+    if (mhdr[58] != 0x60 or mhdr[59] != 0x0A) return null;
+    const msize = fmt.parseUnsigned(usize, mem.trim(u8, mhdr[48..58], " "), 10) catch return null;
+    if (msize < coff_import_hdr_len or msize > bytes.len - moff - ar_hdr_len) return null;
+    const mbody = bytes[moff + ar_hdr_len ..][0..msize];
+    const sig1 = mem.readInt(u16, mbody[0..2], .little);
+    const sig2 = mem.readInt(u16, mbody[2..4], .little);
+    const ver = mem.readInt(u16, mbody[4..6], .little);
+    const machine = mem.readInt(u16, mbody[6..8], .little);
+    if (sig1 != 0x0000 or sig2 != 0xFFFF or ver != 0 or machine != coff_machine_amd64) return null;
+    const type_flags = mem.readInt(u16, mbody[18..20], .little);
+    const import_type = type_flags & 0x3;
+    const name_type = (type_flags >> 2) & 0x7;
+    if (import_type != 0) return null;
+    const sym_end = mem.findScalarPos(u8, mbody, coff_import_hdr_len, 0) orelse return null;
+    const raw_sym = mbody[coff_import_hdr_len..sym_end];
+    const dll_start = sym_end + 1;
+    const dll_end = mem.findScalarPos(u8, mbody, dll_start, 0) orelse return null;
+    const dll = mbody[dll_start..dll_end];
+    if (dll.len == 0 or dll.len > max_dll_len or mem.findAny(u8, dll, "/\\!\x00") != null) return null;
+    if (!std.ascii.endsWithIgnoreCase(dll, ".dll") and !std.ascii.endsWithIgnoreCase(dll, ".drv")) return null;
+    const stripped = if (raw_sym.len != 0 and (raw_sym[0] == '?' or raw_sym[0] == '@' or raw_sym[0] == '_'))
+        raw_sym[1..]
+    else
+        raw_sym;
+    const final_name = switch (name_type) {
+        1 => raw_sym,
+        2 => stripped,
+        3 => if (mem.findScalar(u8, stripped, '@')) |at| stripped[0..at] else stripped,
+        else => return null,
+    };
+    if (final_name.len == 0 or mem.findAny(u8, final_name, "!?\x00") != null) return null;
+    return .{ .dll = dll, .name = final_name };
+}
+
+fn lookupImportLib(bytes: S, symbol: S) ?ShortImport {
+    if (bytes.len < ar_magic.len + ar_hdr_len or !mem.eql(u8, bytes[0..ar_magic.len], ar_magic)) return null;
+    const first_hdr = bytes[ar_magic.len..][0..ar_hdr_len];
+    if (first_hdr[58] != 0x60 or first_hdr[59] != 0x0A) return null;
+    if (!mem.eql(u8, mem.trimEnd(u8, first_hdr[0..16], " "), "/")) return null;
+    const first_size = fmt.parseUnsigned(usize, mem.trim(u8, first_hdr[48..58], " "), 10) catch return null;
+    const body_start = ar_magic.len + ar_hdr_len;
+    if (first_size < 4 or first_size > bytes.len - body_start) return null;
+    const body = bytes[body_start..][0..first_size];
+    const count = mem.readInt(u32, body[0..4], .big);
+    if (count > (body.len - 4) / 4) return null;
+    var spos: usize = 4 + 4 * @as(usize, count);
+    for (0..count) |k| {
+        const end = mem.findScalarPos(u8, body, spos, 0) orelse return null;
+        const sym = body[spos..end];
+        spos = end + 1;
+        if (mem.eql(u8, sym, symbol) or
+            (mem.startsWith(u8, sym, "__imp_") and mem.eql(u8, sym["__imp_".len..], symbol)))
+        {
+            const moff = mem.readInt(u32, body[4 + 4 * k ..][0..4], .big);
+            if (parseShortImport(bytes, moff)) |hit| return hit;
+        }
+    }
+    return null;
+}
+
 const sonames = @import("sonames.zig");
 
 test {
@@ -123,7 +237,7 @@ test {
 }
 
 fn archiveNames(a: A, target: links.Target, name: S) ![]const S {
-    const gnu = try std.fmt.allocPrint(a, "lib{s}.a", .{name});
+    const gnu = try fmt.allocPrint(a, "lib{s}.a", .{name});
     const files = try a.alloc(S, if (target == .win64) 2 else 1);
     files[files.len - 1] = gnu;
     if (target == .win64) files[0] = try mem.concat(a, u8, &.{ name, ".lib" });
@@ -137,7 +251,7 @@ const Walk = struct {
     paths: std.StringHashMapUnmanaged(void) = .empty,
     found: ArrayList(Archive) = .empty,
     target: links.Target,
-    libraries: *std.StringArrayHashMapUnmanaged(void),
+    libraries: *StringArrayHashMapUnmanaged(void),
     needed: *ArrayList(Needed),
     dirs: ArrayList(S) = .empty,
     raw_dylibs: ArrayList(S) = .empty,
@@ -245,7 +359,7 @@ test "project.archives lines that ask for a library" {
         .{ "raw-dylib=x", null },
         .{ "static=", null },
     }) |case| try t.expectEqualDeep(case[1], Wanted.parse(case[0]));
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     try t.expectEqualDeep(
         @as([]const S, &.{ "answer.lib", "libanswer.a" }),
@@ -282,7 +396,7 @@ test "project.archives a bare name is found in the libraries that a program load
         .{ &.{objc}, "CFAbsoluteTimeGetCurrent" },
         .{ &.{}, "sel_registerName" },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
@@ -321,7 +435,7 @@ test "project.archives only the declared host symbol can link without a definiti
         \\unsafe extern "C" { #[link_name = "provided_by_loader"] fn callback() -> i32; }
         \\unsafe extern "C" { fn unrelated_missing_symbol(); }
     ;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var unsupported: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "windows" }} };
@@ -352,4 +466,105 @@ test "project.archives only the declared host symbol can link without a definiti
             );
         }
     }
+}
+
+fn appendArHeader(out: *ArrayList(u8), a: A, name: S, size: usize) !void {
+    var hdr: [ar_hdr_len]u8 = @splat(' ');
+    @memcpy(hdr[0..name.len], name);
+    const size_text = try fmt.allocPrint(a, "{d}", .{size});
+    @memcpy(hdr[48 .. 48 + size_text.len], size_text);
+    hdr[58] = 0x60;
+    hdr[59] = 0x0A;
+    try out.appendSlice(a, &hdr);
+}
+
+fn shortImportMember(a: A, sym: S, dll: S, type_flags: u16) !S {
+    var out: ArrayList(u8) = .empty;
+    var hdr: [coff_import_hdr_len]u8 = @splat(0);
+    mem.writeInt(u16, hdr[2..4], 0xFFFF, .little);
+    mem.writeInt(u16, hdr[6..8], coff_machine_amd64, .little);
+    mem.writeInt(u16, hdr[18..20], type_flags, .little);
+    try out.appendSlice(a, &hdr);
+    try out.appendSlice(a, sym);
+    try out.append(a, 0);
+    try out.appendSlice(a, dll);
+    try out.append(a, 0);
+    return out.items;
+}
+
+test "project.archives resolves Windows COFF short import libraries to DLL imports" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = [_]struct { sym: S, body: S }{
+        .{ .sym = "GetFileInformationByHandle", .body = "not-short-import-member" },
+        .{
+            .sym = "GetFileInformationByHandle",
+            .body = try shortImportMember(a, "GetFileInformationByHandle", "kernel32.dll", 0x4),
+        },
+        .{ .sym = "_Foo", .body = try shortImportMember(a, "_Foo", "user32.dll", 0x8) },
+        .{ .sym = "ByOrd", .body = try shortImportMember(a, "ByOrd", "kernel32.dll", 0x0) },
+        .{ .sym = "Bad!Name", .body = try shortImportMember(a, "Bad!Name", "kernel32.dll", 0x4) },
+        .{ .sym = "Bad?Name", .body = try shortImportMember(a, "Bad?Name", "kernel32.dll", 0x4) },
+    };
+    var sym_table_len: usize = 4 + 4 * entries.len;
+    for (entries) |e| sym_table_len += e.sym.len + 1;
+    var member_offsets: [entries.len]u32 = undefined;
+    var cur: usize = ar_magic.len + ar_hdr_len + sym_table_len + (sym_table_len & 1);
+    for (entries, &member_offsets) |e, *off| {
+        off.* = @intCast(cur);
+        cur += ar_hdr_len + e.body.len + (e.body.len & 1);
+    }
+    var lib: ArrayList(u8) = .empty;
+    try lib.appendSlice(a, ar_magic);
+    try appendArHeader(&lib, a, "/", sym_table_len);
+    var count_buf: [4]u8 = undefined;
+    mem.writeInt(u32, &count_buf, entries.len, .big);
+    try lib.appendSlice(a, &count_buf);
+    for (member_offsets) |off| {
+        mem.writeInt(u32, &count_buf, off, .big);
+        try lib.appendSlice(a, &count_buf);
+    }
+    for (entries) |e| {
+        try lib.appendSlice(a, e.sym);
+        try lib.append(a, 0);
+    }
+    if ((sym_table_len & 1) != 0) try lib.append(a, '\n');
+    for (entries) |e| {
+        try appendArHeader(&lib, a, "imp/", e.body.len);
+        try lib.appendSlice(a, e.body);
+        if ((e.body.len & 1) != 0) try lib.append(a, '\n');
+    }
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.0.52.0.lib", .data = lib.items });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    var module: @import("../ir/ssa/mod.zig").Module = .{};
+    _ = try module.internExternSym(a, "windows.0.52.0!GetFileInformationByHandle");
+    _ = try module.internExternSym(a, "windows.0.52.0!_Foo");
+    _ = try module.internExternSym(a, "windows.0.52.0!ByOrd");
+    var libs: StringArrayHashMapUnmanaged(void) = .empty;
+    var needed: ArrayList(Needed) = .empty;
+    const found: Found = .{
+        .archives = &.{},
+        .libraries = &libs,
+        .crates = &.{},
+        .needed = &needed,
+        .dirs = &.{dir},
+    };
+    const miss = (try unresolved(a, t.io, &module, found, .win64)).?;
+    try t.expectEqualStrings("ByOrd", miss.name);
+    try t.expectEqualStrings("kernel32.dll!GetFileInformationByHandle", module.extern_syms.items[0]);
+    try t.expectEqual(@as(?u32, 0), module.extern_sym_map.get("kernel32.dll!GetFileInformationByHandle"));
+    try t.expectEqualStrings("user32.dll!Foo", module.extern_syms.items[1]);
+    try t.expectEqual(@as(?u32, 1), module.extern_sym_map.get("user32.dll!Foo"));
+    try t.expectEqualStrings("windows.0.52.0!ByOrd", module.extern_syms.items[2]);
+    try t.expect(lookupImportLib(lib.items, "GetFileInformationByHandle") != null);
+    try t.expectEqual(null, lookupImportLib(lib.items, "Bad!Name"));
+    try t.expectEqual(null, lookupImportLib(lib.items, "Bad?Name"));
+    const bad_hdr = try a.dupe(u8, lib.items);
+    bad_hdr[ar_magic.len + 58] = 'X';
+    try t.expectEqual(null, lookupImportLib(bad_hdr, "GetFileInformationByHandle"));
 }
