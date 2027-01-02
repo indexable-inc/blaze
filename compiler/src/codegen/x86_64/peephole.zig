@@ -2659,11 +2659,34 @@ fn rspStoreForwardPass(
             continue;
         }
         if (isPlainRspStore64(it)) {
+            const src: u4 = @intCast(it.step.a);
+            if (!it.pinned) {
+                if (table.lookup(it.step.disp, live_step)) |val| {
+                    if (val == .reg and val.reg == src) {
+                        const next = nextLive(items, i);
+                        if (next < items.len) {
+                            killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                            continue;
+                        }
+                    }
+                }
+            }
             table.recordPendingStore(items, landing_pads, tables, incoming, it.step.disp, @intCast(i));
-            table.record(it.step.disp, .{ .reg = @intCast(it.step.a) }, live_step);
+            table.record(it.step.disp, .{ .reg = src }, live_step);
             continue;
         }
         if (matchPlainRspStoreImm64(it)) |imm| {
+            if (!it.pinned) {
+                if (table.lookup(it.step.disp, live_step)) |val| {
+                    if (val == .imm32 and val.imm32 == imm) {
+                        const next = nextLive(items, i);
+                        if (next < items.len) {
+                            killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                            continue;
+                        }
+                    }
+                }
+            }
             table.recordPendingStore(items, landing_pads, tables, incoming, it.step.disp, @intCast(i));
             table.record(it.step.disp, .{ .imm32 = imm }, live_step);
             continue;
@@ -8693,5 +8716,69 @@ test "x86 peephole folds plain GPR loads into BMI1/BMI2 memory ops and mov+shl 1
         const before_m = try arena.allocator().dupe(u8, mismatch.items);
         try optimize(arena.allocator(), a, &mismatch, .{}, .strict, .{ .win = false });
         try testing.expectEqualSlices(u8, before_m, mismatch.items);
+    }
+}
+
+test "x86 peephole eliminates redundant same-value rsp stack-slot stores" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Load-then-store-back (`mov r8, [rsp+8]; mov [rsp+8], r8; mov rax, r8; ret`) kills the redundant store.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.loadRsp64(&code, a, .r8, 8);
+        try x86.enc.storeRsp64(&code, a, .r8, 8);
+        try x86.enc.movReg64(&code, a, .rax, .r8);
+        try x86.enc.ret(&code, a);
+        var want: ArrayListUnmanaged(u8) = .empty;
+        defer want.deinit(a);
+        try x86.enc.loadRsp64(&want, a, .rax, 8);
+        try x86.enc.ret(&want, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want.items, code.items);
+    }
+
+    // 2. Duplicate immediate store (`movq [rsp+8], 7; mov rax, [rsp+16]; movq [rsp+8], 7; ret`) kills the second store.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.storeImmBase64(&code, a, .rsp, 8, 7);
+        try x86.enc.loadRsp64(&code, a, .rax, 16);
+        try x86.enc.storeImmBase64(&code, a, .rsp, 8, 7);
+        try x86.enc.ret(&code, a);
+        var want: ArrayListUnmanaged(u8) = .empty;
+        defer want.deinit(a);
+        try x86.enc.storeImmBase64(&want, a, .rsp, 8, 7);
+        try x86.enc.loadRsp64(&want, a, .rax, 16);
+        try x86.enc.ret(&want, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want.items, code.items);
+    }
+
+    // 3. Negative controls: modifying the register (`add r8, 1`) or storing through an aliased pointer (`mov [rdi],
+    //    r9`) between the load and store-back MUST preserve the store.
+    {
+        var clobbered: ArrayListUnmanaged(u8) = .empty;
+        defer clobbered.deinit(a);
+        try x86.enc.loadRsp64(&clobbered, a, .r8, 8);
+        try x86.enc.addImm64(&clobbered, a, .r8, 1);
+        try x86.enc.storeRsp64(&clobbered, a, .r8, 8);
+        try x86.enc.movReg64(&clobbered, a, .rax, .r8);
+        try x86.enc.ret(&clobbered, a);
+        try optimize(arena.allocator(), a, &clobbered, .{}, .strict, .{ .win = false });
+        // Store must remain (`4c 89 44 24 08`).
+        try testing.expect(mem.indexOf(u8, clobbered.items, &.{ 0x4c, 0x89, 0x44, 0x24, 0x08 }) != null);
+
+        var aliased: ArrayListUnmanaged(u8) = .empty;
+        defer aliased.deinit(a);
+        try x86.enc.loadRsp64(&aliased, a, .r8, 8);
+        try x86.enc.storeBase64(&aliased, a, .r9, .rdi, 0);
+        try x86.enc.storeRsp64(&aliased, a, .r8, 8);
+        try x86.enc.movReg64(&aliased, a, .rax, .r8);
+        try x86.enc.ret(&aliased, a);
+        try optimize(arena.allocator(), a, &aliased, .{}, .strict, .{ .win = false });
+        try testing.expect(mem.indexOf(u8, aliased.items, &.{ 0x4c, 0x89, 0x44, 0x24, 0x08 }) != null);
     }
 }
