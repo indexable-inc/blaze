@@ -3,6 +3,7 @@
 const std = @import("std");
 const ty = @import("ty.zig");
 const ids = @import("../ids.zig");
+const numbers = @import("numbers.zig");
 const Def = ids.Def;
 const Term = ty.Term;
 const Io = std.Io;
@@ -210,12 +211,8 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) Io.Writer.Error!voi
         .re_bound => |x| try w.print("'b{d}.{d}", .{ x.depth, x.index }),
         .re_placeholder => |x| try w.print("'!{d}", .{x.index}),
         .ct_int => |x| {
-            const low = @as(u64, x.w1) << 32 | x.w0;
-            if (x.w2 | x.w3 == 0) {
-                try w.print("{d}", .{low});
-            } else {
-                try w.print("0x{x}", .{@as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | low});
-            }
+            const bits = numbers.bitsOf(x);
+            if (x.w2 | x.w3 == 0) try w.print("{d}", .{bits}) else try w.print("0x{x}", .{bits});
         },
         .ct_tree => |x| {
             try term(w, ts, q, x.ty, n);

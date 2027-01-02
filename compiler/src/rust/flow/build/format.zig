@@ -7,6 +7,7 @@ const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const fold = @import("../../types/fold.zig");
 const g = @import("../graph.zig");
 const A = std.mem.Allocator;
@@ -72,13 +73,7 @@ fn shared(ts: ty.Types, t: T) !T {
 }
 
 fn size(ts: ty.Types, n: usize) !T {
-    return ts.make(.{ .ct_int = .{
-        .ty = .usize,
-        .w1 = 0,
-        .w2 = 0,
-        .w3 = 0,
-        .w0 = math.cast(u32, n) orelse return error.GapFormatLength,
-    } });
+    return numbers.integerTerm(ts, .usize, math.cast(u32, n) orelse return error.GapFormatLength);
 }
 
 /// `derefs` references stand between the argument and what the function borrows.

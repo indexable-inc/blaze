@@ -148,7 +148,11 @@ fn columns(c: anytype) anyerror!t.Typed {
         .member_goals = c.member_goals.items,
         .faults = &.{},
     };
-    if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(try a.dupe(t.Fault, &.{f}));
+    if (try @import("../passes/mod.zig").checked(c, &result)) |f| {
+        var found = f;
+        found.body = b.owner;
+        return rejected(try a.dupe(t.Fault, &.{found}));
+    }
     // The passes prove goals of their own, which may owe too.
     result.outlives = try calls.owed(c);
     return result;
@@ -320,6 +324,7 @@ pub fn Context(comptime Q: type) type {
         pub fn add(c: *C, said: t.Fault) Refused {
             const code = said.code;
             var found = comptime_check.blamed(c, said);
+            found.body = c.b.owner;
             found.output = c.output;
             found.closure = c.lambda.scope != null;
             if (c.failures.items.len != 0) {

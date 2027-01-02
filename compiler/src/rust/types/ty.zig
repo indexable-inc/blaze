@@ -499,6 +499,13 @@ pub const Types = struct {
         return at;
     }
 
+    /// The type behind any references.
+    pub fn peeled(self: Types, t: Term) Term {
+        var at = t;
+        while (self.tag(at) == .ref) at = self.field(at, .ref, .ty);
+        return at;
+    }
+
     pub fn tag(self: Types, t: Term) Tag {
         return tagOf(self.words(t)[0]);
     }

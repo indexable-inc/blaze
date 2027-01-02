@@ -2,6 +2,7 @@
 const A = @import("std").mem.Allocator;
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const hir = @import("../body/hir.zig");
 const g = @import("graph.zig");
 const T = ty.Term;
@@ -10,7 +11,7 @@ const Literal = @import("../types/query.zig").Literal;
 pub fn scalar(ts: ty.Types, input: T, value: Literal) !g.Operand {
     return .{ .constant = .{ .ty = input, .value = switch (value) {
         .text => |text| .{ .bytes = .{ .text = text, .kind = .str } },
-        .number => |bits| .{ .term = try g.integerTerm(ts, input, bits) },
+        .number => |bits| .{ .term = try numbers.integerTerm(ts, input, bits) },
     } } };
 }
 

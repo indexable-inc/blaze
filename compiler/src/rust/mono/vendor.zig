@@ -3,6 +3,7 @@
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const code = @import("../code/lower.zig");
 const assembly = @import("assembly.zig");
 const asmr = @import("../../codegen/assembler.zig");
@@ -171,7 +172,7 @@ fn piece(slot: anyerror!maker.Slot) !ssa.Machine.One.Part {
 }
 
 fn refuse(queue: anytype, link: []const u8, why: []const u8) anyerror {
-    queue.out.fault = try std.fmt.allocPrint(queue.a, "GapVendorIntrinsic {s}{s}", .{ link, why });
+    queue.out.said.fault = try std.fmt.allocPrint(queue.a, "GapVendorIntrinsic {s}{s}", .{ link, why });
     return error.GapVendorIntrinsic;
 }
 
@@ -268,9 +269,9 @@ fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
 
 /// These bits as a number of the type `t`.
 fn signed(queue: anytype, t: T, bits: u128) !?i128 {
-    const x = code.Integer.of(queue.ts, t) catch return null;
-    const unused: u7 = @intCast(128 - @as(u32, x.bits));
-    return if (x.signed) @as(i128, @bitCast(bits << unused)) >> unused else @bitCast(bits << unused >> unused);
+    // `code.Integer.of` refuses a type that the code has no register for, and takes a `bool` and a `char`.
+    const k = code.Integer.of(queue.ts, t) catch return null;
+    return @intCast((numbers.Integer{ .bits = k.bits, .signed = k.signed }).wrap(bits));
 }
 
 /// Use the IR meaning when it is known so vector optimizations see the operands.

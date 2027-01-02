@@ -3,6 +3,7 @@ const std = @import("std");
 const reads = @import("../types/reads.zig");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const Def = @import("../ids.zig").Def;
 const items_api = @import("../types/query.zig");
 const Adt = items_api.Adt;
@@ -15,9 +16,7 @@ const Metadata = @FieldType(Layout, "metadata");
 
 pub fn length(types: ty.Types, term: ty.Const) !u64 {
     if (types.tag(term) != .ct_int) return error.GapArrayLength;
-    const n = types.get(term).ct_int;
-    if (n.w2 != 0 or n.w3 != 0) return error.ArrayLengthOverflow;
-    return @as(u64, n.w1) << 32 | n.w0;
+    return std.math.cast(u64, numbers.bitsOf(types.get(term).ct_int)) orelse error.ArrayLengthOverflow;
 }
 
 /// What the fields of a coroutine are; see `flow/graph.zig`. The first is its state.
@@ -42,22 +41,6 @@ pub const Normalizer = struct {
         }.run };
     }
 };
-
-fn integer(n: anytype) u128 {
-    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
-}
-
-pub fn signedInteger(ts: ty.Types, n: anytype) !i128 {
-    const shift: u7 = switch (if (ty.primOf(n.ty)) |p| ty.Ty.prim(ts.fixed(p)) else n.ty) {
-        ty.Ty.prim(.i8) => 120,
-        ty.Ty.prim(.i16) => 112,
-        ty.Ty.prim(.i32) => 96,
-        ty.Ty.prim(.i64) => 64,
-        ty.Ty.prim(.i128) => 0,
-        else => return std.math.cast(i128, integer(n)) orelse error.GapWideDiscriminant,
-    };
-    return @as(i128, @bitCast(integer(n) << shift)) >> shift;
-}
 
 pub fn Cache(comptime Q: type) type {
     return struct {
@@ -300,7 +283,8 @@ pub fn Cache(comptime Q: type) type {
         /// The declared value of each variant.
         pub fn discriminants(self: *Self, a: Allocator, def: *const Adt) anyerror![]const i128 {
             const values = try a.alloc(i128, def.variants.len);
-            var next: i128 = 0;
+            // One more than the last has to fit too.
+            var next: i130 = 0;
             for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
                     const term = try self.types.make(.{ .ct_unevaluated = .{
@@ -309,10 +293,10 @@ pub fn Cache(comptime Q: type) type {
                     } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
-                    next = try signedInteger(self.types, self.types.get(value).ct_int);
+                    next = numbers.value(self.types, self.types.get(value).ct_int);
                 }
-                out.* = next;
-                next = try std.math.add(i128, next, 1);
+                out.* = std.math.cast(i128, next) orelse return error.GapWideDiscriminant;
+                next += 1;
             }
             return values;
         }
@@ -338,17 +322,16 @@ pub fn Cache(comptime Q: type) type {
 
         fn interval(self: *Self, t: ty.Ty, base: Layout) !Range {
             const p = self.types.get(t).pattern;
-            const prim = self.types.get(p.ty).prim;
             const max = layout.mask(@intCast(base.size));
-            const signed = switch (prim) {
-                .i8, .i16, .i32, .i64, .i128, .isize => true,
-                else => false,
-            };
-            const lowest: u128 = if (signed) (max >> 1) + 1 else 0;
-            const highest: u128 = if (signed) max >> 1 else if (prim == .char) 0x10ffff else max;
-            const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start) & max;
+            const all: numbers.Span = if (numbers.integer(self.types, p.ty)) |k|
+                k.range()
+            else
+                .{ .lo = 0, .end = if (p.ty == ty.Ty.prim(.char)) 0x110000 else @as(i130, max) + 1 };
+            const lowest = numbers.twosComplement(all.lo) & max;
+            const highest = numbers.twosComplement(all.last()) & max;
+            const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start);
             if (p.end == ty.Term.no_args) return .{ .start = start, .end = highest };
-            const end = try self.bits(p.end) & max;
+            const end = try self.bits(p.end);
             return switch (p.kind) {
                 .closed => .{ .start = start, .end = end },
                 .half_open => .{ .start = start, .end = (end -% 1) & max },
@@ -374,7 +357,8 @@ pub fn Cache(comptime Q: type) type {
         fn bits(self: *Self, term: ty.Const) !u128 {
             const value = try self.normal(term);
             if (self.types.tag(value) != .ct_int) return error.GapPatternBound;
-            return integer(self.types.get(value).ct_int);
+            const n = self.types.get(value).ct_int;
+            return numbers.lowBits(self.types, n.ty, numbers.bitsOf(n));
         }
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
@@ -661,10 +645,7 @@ test "rust.layout pattern types leave the values outside their ranges free" {
     var cache: Cache(*const Database) = .{ .arena = arena.allocator(), .types = ts, .items = &db };
     const make = struct {
         fn int(types: ty.Types, p: ty.Prim, v: i32) !ty.Const {
-            // Literals keep the sign in every word.
-            const low: u32 = @bitCast(v);
-            const high: u32 = if (v < 0) 0xffffffff else 0;
-            return types.make(.{ .ct_int = .{ .ty = .prim(p), .w0 = low, .w1 = high, .w2 = high, .w3 = high } });
+            return numbers.integerTerm(types, .prim(p), @bitCast(@as(i128, v)));
         }
 
         fn range(types: ty.Types, p: ty.Prim, start: ?i32, end: ?i32, closed: bool) !ty.Ty {

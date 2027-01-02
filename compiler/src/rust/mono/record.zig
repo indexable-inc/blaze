@@ -139,11 +139,7 @@ pub const Code = struct {
 
 pub const Failure = struct {
     err: anyerror,
-    step: ?mono.Step,
-    text: ?S,
-    flow_site: ?constants.Site,
-    member: S,
-    constant: ids.Def,
+    said: mono.Product.Said,
     fault: ?cache.Fault,
 };
 
@@ -645,11 +641,7 @@ pub const Lane = struct {
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
-        l.out.fault = null;
-        l.out.flow_site = null;
-        l.out.step = null;
-        l.out.member = "";
-        l.out.constant = ids.Def.none;
+        l.out.said = .{};
         queue.outside = false;
         queue.opened = null;
         var made: ?struct { id: u32, function: ssa.Function } = null;
@@ -683,11 +675,7 @@ pub const Lane = struct {
             w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
-                .step = l.out.step,
-                .text = l.out.fault,
-                .flow_site = l.out.flow_site,
-                .member = l.out.member,
-                .constant = l.out.constant,
+                .said = l.out.said.take(),
                 .fault = q.behind(err),
             } } };
             const done = made.?;

@@ -173,7 +173,7 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
         "trait Out<'a>{type O;} impl<'a> Out<'a> for u8{type O=&'a u8;} trait Lend{type L<'a>; fn lend<'a>(self,x:&'a u8)->Self::L<'a>;} impl Lend for u8{type L<'a>=&'a u8; fn lend<'a>(self,x:&'a u8)->&'a u8{x}} " ++
         "fn ptr(p:for<'a> fn(&'a u8)-><u8 as Out<'a>>::O)->for<'a> fn(&'a u8)->&'a u8{p} fn open<T:for<'a> Out<'a>>(p:for<'a> fn(&'a T)-><T as Out<'a>>::O,x:&T){p(x);} fn pick(x:&u8)->&u8{x} fn wide(x:&u8)->&bool{loop{}} " ++
         "struct Two{a:u8,b:bool} impl D for Two{fn d()->Two{loop{}}} unsafe fn risky()->u8{1} " ++
-        "#[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} enum Sign{Up=7,Down=-3} struct Of<const Which:Sign>; trait Is<T>{} impl<T> Is<T> for T{} fn same<T,U:Is<T>>(){} ";
+        "#[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} enum Sign{Up=7,Down=-3} struct Of<const Which:Sign>; struct Num<const N:i8>; struct Wide<const N:isize>; const LOW:i8=-128; trait Is<T>{} impl<T> Is<T> for T{} fn same<T,U:Is<T>>(){} ";
     const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
         .{ "C(R(&1)).map(|x|{let y:u8=x;})", null },
         .{ "C(R(&1)).map(|x|{let y:bool=x;})", .mismatched_types },
@@ -194,6 +194,10 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
         .{ "let x:&u8=1u8.lend(&1);", null },
         .{ "same::<Of<{Sign::Down}>,Of<{Sign::Down}>>()", null },
         .{ "same::<Of<{Sign::Down}>,Of<{Sign::Up}>>()", .unsatisfied_bound },
+        .{ "same::<Num<{-1}>,Num<-1>>()", null },
+        .{ "same::<Num<-128>,Num<LOW>>()", null },
+        .{ "same::<Wide<{-1}>,Wide<-1>>()", null },
+        .{ "same::<Num<{-1}>,Num<1>>()", .unsatisfied_bound },
     };
     inline for (cases) |case| {
         errdefer debug.print("{s}\n", .{case[0]});

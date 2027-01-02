@@ -89,10 +89,7 @@ pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
     for (places) |p| {
         const src = &buffers[@backingInt(p.buffer)];
         const t = &src.tree;
-        if (t.tag(p.node) != .attr) continue;
-        const path = t.as(.path, t.as(.attr, p.node).path);
-        if (path.segments.len != 1 or path.global != .no) continue;
-        const word = @backingInt(src.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))));
+        const word = @backingInt(src.tokens.text.at(@backingInt(t.attributeWord(p.node) orelse continue)));
         if (word < Asked.of.len) if (Asked.of[word]) |m| out.insert(m);
     }
     return out;
@@ -205,6 +202,11 @@ fn eq(a: Str, b: Str) bool {
     return mem.eql(u8, a, b);
 }
 
+/// The path of an attribute, if that is one word.
+pub fn wordOf(c: *const Crate, at: Place) ?ids.Symbol {
+    return c.symbol(at, c.ast(at.buffer).attributeWord(at.node) orelse return null);
+}
+
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
     return readIn(c, place, list, null, null, false);
 }
@@ -237,9 +239,8 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
             continue;
         }
         const attr = t.as(.attr, n);
-        const path = t.as(.path, attr.path);
-        if (path.global == .no and path.segments.len == 1) {
-            const start = @backingInt(t.token(t.list(path.segments)[0]));
+        if (t.attributeWord(n)) |first| {
+            const start = @backingInt(first);
             const word = v.tokens.text.at(start);
             if (word == known("cfg") or word == known(cfg_attr)) {
                 const name = v.word(start);
@@ -357,15 +358,7 @@ pub fn readIn(
                 if (given.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
                 continue;
             }
-            if (helpers.count() != 0) {
-                const path = t.as(.path, t.as(.attr, at.node).path);
-                if (path.global == .no and
-                    path.segments.len == 1 and
-                    helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0]))))
-                {
-                    continue;
-                }
-            }
+            if (wordOf(c, at)) |name| if (helpers.contains(name)) continue;
         }
         if (c.macros.refused_attrs.contains(at)) continue;
         if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
@@ -418,13 +411,10 @@ pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
     var at: usize = 0;
     while (mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
         at = i + 1;
-        const x = t.as(.attr, @fromBackingInt(@as(u32, @intCast(i))));
-        const path = t.as(.path, x.path);
-        if (path.segments.len != 1 or
-            v.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))) != known(cfg_attr))
-        {
-            continue;
-        }
+        const node: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
+        const word = t.attributeWord(node) orelse continue;
+        if (v.tokens.text.at(@backingInt(word)) != known(cfg_attr)) continue;
+        const x = t.as(.attr, node);
         n += mem.countScalar(
             @import("../syntax/tokens.zig").Tag,
             v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)],
@@ -693,8 +683,11 @@ fn inspect(
         for (crate.unkeyed.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
         } else return crate.fault(attr_place, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
-    } else if (shapes.check(token_view, name, start, end, &crate.unchecked_lints)) |code| {
-        return crate.fault(attr_place, code, name);
+    } else {
+        var lints: shapes.Lints = .{};
+        if (shapes.check(token_view, name, start, end, &lints)) |code| return crate.fault(attr_place, code, name);
+        if (lints.unchecked) crate.unchecked_lints = true;
+        if (lints.overflowing) |level| try crate.overflow_levels.put(crate.a, attr_place, level);
     }
     const transparency = word == known("rustc_macro_transparency");
     const limit = word == known("recursion_limit") and
@@ -1123,12 +1116,10 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
     var seen: std.EnumSet(Name) = .empty;
     for (m.places) |at| {
         const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr) continue;
+        const word = t.attributeWord(at.node) orelse continue;
         const attr = t.as(.attr, at.node);
-        const path = t.as(.path, attr.path);
-        if (path.global != .no or path.segments.len != 1) continue;
         const v = c.view(at.buffer);
-        const name = v.word(@backingInt(t.token(t.list(path.segments)[0])));
+        const name = v.word(@backingInt(word));
         const lang = eq(name, lang_word);
         const names = meta.stringToEnum(Name, name);
         if (!lang and names == null and !eq(name, "rustc_diagnostic_item")) continue;

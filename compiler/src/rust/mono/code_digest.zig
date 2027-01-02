@@ -67,7 +67,7 @@ pub fn of(queue: *Queue, t: T) anyerror!Digest {
     var w: Walk = .{ .queue = queue, .a = queue.scratch, .site = undefined };
     w.hash.update(domain);
     const root = try item(queue.ts, t) orelse {
-        queue.out.fault = try fmt.allocPrint(
+        queue.out.said.fault = try fmt.allocPrint(
             queue.a,
             "`code_digest` needs a function or a closure, and `{s}` does not say which one runs",
             .{try intrinsics.typeName(queue, t)},
@@ -77,7 +77,7 @@ pub fn of(queue: *Queue, t: T) anyerror!Digest {
     w.site = dispatch.definitionSite(queue.q, queue.ts.get(root).fn_def.def);
     try w.function(root);
     if (w.nodes.count() == 0) {
-        queue.out.fault = try fmt.allocPrint(
+        queue.out.said.fault = try fmt.allocPrint(
             queue.a,
             "`code_digest` needs one function, and `{s}` asks an object which one runs",
             .{try intrinsics.typeName(queue, t)},
@@ -866,7 +866,7 @@ const Walk = struct {
         }
         const root = try w.shown(0);
         const where = try @import("locations.zig").Locations.shown(queue, place);
-        queue.out.fault = if (at == by)
+        queue.out.said.fault = if (at == by)
             try fmt.allocPrint(queue.a, "the code of `{s}` is not all known: `{s}` {s}, at {s}", .{
                 root,
                 try w.shown(at),

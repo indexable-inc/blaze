@@ -135,6 +135,16 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:[bool;2]) {match x {[true,..] | [false,true] | [false,false]=>()}}", null },
         .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>(),[_,_,..]=>()}}", null },
         .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>()}}", .non_exhaustive },
+        // Only the low bits of a number count, so these are the 0 and the least number that stand in the other arm.
+        .{
+            "#[allow(overflowing_literals)] fn f(x:usize)->u8 {match x {0..=0xffff_ffff_ffff_ffff=>1,0x1_0000_0000_0000_0000=>2}}",
+            .non_exhaustive,
+        },
+        .{
+            "#[allow(overflowing_literals)] fn f(x:isize)->u8 {match x {-0x8000_0000_0000_0000..=0x7fff_ffff_ffff_ffff=>1,0x8000_0000_0000_0000=>2}}",
+            .non_exhaustive,
+        },
+        .{ "#[allow(overflowing_literals)] fn f(x:usize)->u8 {match x {1.. =>1,0x1_0000_0000_0000_0000=>2}}", null },
         .{ "fn f(p:(bool,u8))->u8 {let g=||{let (_,last)=p;last};g()}", null },
         .{ "fn f(p:P)->u8 {let g=||{let P{last,..}=p;last};g()} struct P{first:bool,last:u8}", null },
         // An overloaded dereference borrows the whole field, and a box is a place of its own.

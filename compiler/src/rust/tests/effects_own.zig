@@ -42,7 +42,7 @@ fn expect(case: Case) !void {
     defer arena.deinit();
     const a = arena.allocator();
     var out: mono.Product = .{ .audit_rows = true };
-    errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.fault orelse "" });
+    errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.said.fault orelse "" });
     const result = rust.compile.singleEdition(a, try mem.concat(a, u8, &.{ header, case[0] }), null, &out, .blaze);
     switch (case[1]) {
         .row => |bits| {
@@ -52,7 +52,7 @@ fn expect(case: Case) !void {
         .fault => |text| {
             try testing.expectError(error.EffectViolation, result);
             // The place of a limit is said behind it. It moves with the lines above.
-            const said = out.fault.?;
+            const said = out.said.fault.?;
             try testing.expectEqualStrings(text, said[0 .. mem.find(u8, said, " (limit at ") orelse said.len]);
         },
     }
@@ -256,6 +256,10 @@ test "rust.ext_effects a panic that constants rule out is none" {
         .{
             bounds ++ "fn f()->i32 / {} { match LEAST { -128 => booms(), _ => 3 } } " ++ entry ++ "{ f() }",
             .{ .fault = "Forbidden effect panic in f -> booms -> boom" },
+        },
+        .{
+            bounds ++ "fn f()->i32 / {} { match LEAST { -128 => 3, _ => booms() } } " ++ entry ++ "{ f() }",
+            .{ .row = 0 },
         },
         // The last value before the look counts, and not the first.
         .{
@@ -795,7 +799,7 @@ test "rust.ext_effects a call of what was handed in stays, and two of them are t
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer std.debug.print("optimized {}: {s}\n", .{ optimized, out.fault orelse "" });
+        errdefer std.debug.print("optimized {}: {s}\n", .{ optimized, out.said.fault orelse "" });
         try rust.compile.singleEdition(a, header ++ source, null, &out, .blaze);
         if (optimized) try @import("../../codegen/tests/calling.zig").optimize(a, &out.module);
         var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
@@ -876,7 +880,7 @@ test "rust.ext_effects a trusted function is not folded, moved or dropped as a p
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.fault orelse "" });
+        errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.said.fault orelse "" });
         try rust.compile.singleEdition(a, try mem.concat(a, u8, &.{ header, case[0] }), null, &out, .blaze);
         const view = try @import("../../codegen/native.zig").optimized(a, t.allocator, &out.module, .speed);
         var left: usize = 0;

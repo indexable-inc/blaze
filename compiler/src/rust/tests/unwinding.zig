@@ -294,7 +294,7 @@ pub fn run(a: mem.Allocator, case: []const u8, want: Machine.Error!i32, optimize
     const entry =
         "fn got(p:*mut i32,e:*mut u8){if e as usize==0x1234 {unsafe{*p=*p+1000000}}} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,got) {if n<1000000 {n=-1}}} n}";
     var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
-    errdefer debug.print("fault {?s}\n", .{product.fault});
+    errdefer debug.print("fault {?s}\n", .{product.said.fault});
     const compiled = compile.single(a, try mem.concat(a, u8, &.{ prelude, case, entry }), null, &product);
     if (no_runtime) {
         // How many bodies came before the refusal does not matter.
@@ -385,7 +385,7 @@ fn checkEnd(library: []const u8, src: []const u8, want: u64) !void {
     try compiled;
     try ssa.validateModule(a, &product.module);
     compiled catch |err| {
-        debug.print("{?s}\n", .{product.fault});
+        debug.print("{?s}\n", .{product.said.fault});
         return err;
     };
     try ssa.validateModule(a, &product.module);

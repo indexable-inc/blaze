@@ -85,13 +85,13 @@ test "rust.body modes a look leaves each part available to the next use" {
             defer arena.deinit();
             const a = arena.allocator();
             var out: mono.Product = .{};
-            errdefer std.debug.print("{t} {s} {?s}\n", .{ ed, row[0], out.fault });
+            errdefer std.debug.print("{t} {s} {?s}\n", .{ ed, row[0], out.said.fault });
             const older = try std.mem.concat(a, u8, &.{ @import("../programs.zig").items, defs, row[0] });
             const source = try @import("../../syntax/spelled.zig").spelled(a, ed, older);
             const result = @import("../../compile.zig").singleEdition(a, source, null, &out, ed);
             if (if (ed == .blaze2027) row[1] else row[2]) |want| {
                 try testing.expectError(error.FlowFault, result);
-                try testing.expectEqualStrings(want, out.fault orelse "no flow diagnostic");
+                try testing.expectEqualStrings(want, out.said.fault orelse "no flow diagnostic");
             } else try result;
         }
     }

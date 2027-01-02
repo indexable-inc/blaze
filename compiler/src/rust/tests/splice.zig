@@ -111,7 +111,7 @@ test "rust.code splice charges panic to its function, and the closure and even u
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var out: mono.Product = .{};
-    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    errdefer std.debug.print("fault {?s}\n", .{out.said.fault});
     try compile.singleEdition(arena.allocator(), source, null, &out, .blaze);
     try testing.expectEqual(effect.bit(.io) | effect.bit(.block) | effect.bit(.panic), out.effects[out.entry]);
 }
@@ -149,7 +149,10 @@ fn reject(marked: []const u8, result: []const u8, words: []const u8) !void {
         \\}
     });
     var out: mono.Product = .{};
-    const got = if (compile.single(a, source, null, &out)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+    const got = if (compile.single(a, source, null, &out)) |_|
+        "accepted"
+    else |err|
+        out.said.fault orelse @errorName(err);
     const expected = try std.fmt.allocPrint(a, "bad_code at byte {d}: ", .{pos});
     errdefer std.debug.print("{s}: expected {s}reason, got {s}\n", .{ marked, expected, got });
     try testing.expect(mem.startsWith(u8, got, expected) and got.len > expected.len);

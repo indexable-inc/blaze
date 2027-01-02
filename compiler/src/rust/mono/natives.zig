@@ -109,7 +109,7 @@ pub const Natives = struct {
 
     fn refuse(_: *Natives, queue: anytype, err: anyerror, name: S, text: S) anyerror {
         if (err == error.OutOfMemory) return err;
-        queue.out.fault = try std.fmt.allocPrint(queue.a, "{t} {s}{s}{s}", .{
+        queue.out.said.fault = try std.fmt.allocPrint(queue.a, "{t} {s}{s}{s}", .{
             err,  name, if (text.len == 0) "" else ": ",
             text,
         });
@@ -419,7 +419,7 @@ pub const Natives = struct {
                     else
                         link.apply(queue, x, home, r, &pointers);
                     made catch |err| {
-                        if (queue.out.fault != null) return err;
+                        if (queue.out.said.fault != null) return err;
                         const what = switch (r.target) {
                             .symbol => |i| x.object.symbols[i].name,
                             .section => |to| x.object.sections[to.index].name,

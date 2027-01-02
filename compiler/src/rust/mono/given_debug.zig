@@ -3,6 +3,7 @@ const g = @import("../flow/graph.zig");
 const ids = @import("../ids.zig");
 const derive = @import("../names/builtin/derive.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const T = ty.Ty;
 
 fn shared(ts: ty.Types, t: T) !T {
@@ -33,7 +34,7 @@ fn unsize(b: anytype, ref: g.Local, dest: T) !g.Operand {
 
 fn slice(b: anytype, ts: ty.Types, start: u32, elem: T, dest: T) !g.Operand {
     const n: u32 = @intCast(b.operands.items.len - start);
-    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    const len = try numbers.integerTerm(ts, .usize, n);
     const array = try b.local(try ts.make(.{ .array = .{ .len = len, .elem = elem } }));
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(array), .value = .{ .aggregate = .{
         .kind = .{ .array = elem },

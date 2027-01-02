@@ -8,6 +8,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const debug = std.debug;
 
 threadlocal var text: S = "";
 
@@ -39,9 +40,9 @@ fn report(a: mem.Allocator, more: S, source: S) !check.Report {
 /// The codes, in the order of the reports.
 fn expectCodes(a: mem.Allocator, more: S, source: S, want: []const u16) !void {
     const t = testing;
-    errdefer std.debug.print("{s}\n", .{source});
+    errdefer debug.print("{s}\n", .{source});
     const found = try report(a, more, source);
-    errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+    errdefer for (found.faults) |f| debug.print("{t} {s}\n", .{ f.cause, f.reason });
     var codes: std.ArrayList(u16) = .empty;
     // `cut` repeats that a body was refused.
     for (found.faults) |f| if (f.cause != .cut) try codes.appendSlice(a, if (f.codes.len == 0) &.{0} else f.codes);
@@ -60,6 +61,245 @@ test "rust.mono a failed associated constant names the dependency and cause" {
     const reason = found.faults[0].reason;
     try testing.expect(mem.startsWith(u8, reason, "E0080 "));
     try testing.expect(mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
+}
+
+test "rust.mono a called function whose value moves twice is named, and the constant that calls it" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = try report(
+        arena.allocator(),
+        "",
+        "struct N; const fn two(a: N) -> u8 { let _b = a; let _c = a; 1 } " ++
+            "struct R; impl R { const X: u8 = two(N); } static S: u8 = two(N); const C: u8 = R::X;",
+    );
+    var reasons: [2]bool = @splat(false);
+    for (found.faults) |f| {
+        const one = mem.eql(u8, f.reason, "moved while evaluating `two`");
+        const both = mem.eql(u8, f.reason, "moved while evaluating `two` while evaluating `X`");
+        if (one or both) try testing.expectEqual(.wrong, f.state);
+        if (one) reasons[0] = true;
+        if (both) reasons[1] = true;
+    }
+    try testing.expectEqual(.{ true, true }, .{ reasons[0], reasons[1] });
+}
+
+test "rust.mono an argument, a length and a number of a variant say what is wrong with a move in them, once" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const moves = "{ let a = N; let _b = a; let _c = a; 1 }";
+    for ([_]struct { S, []const u16 }{
+        .{ "fn f(_: K<" ++ moves ++ ">) {}", &.{382} },
+        .{ "struct B { x: K<" ++ moves ++ "> }", &.{382} },
+        .{ "struct B { x: [u8; " ++ moves ++ "] }", &.{382} },
+        .{ "#[repr(u8)] enum E { V = " ++ moves ++ " }", &.{382} },
+        .{ "const fn two(a: N) -> u8 { let _b = a; let _c = a; 1 } fn f(_: K<{ two(N) }>) {}", &.{ 382, 382 } },
+        // A constant inside others, which do not say it again.
+        .{ "fn f(_: [u8; { let _k: [u8; " ++ moves ++ "] = [0; 1]; 1 }]) {}", &.{382} },
+        .{
+            "struct B { x: [u8; { let _k: [u8; { let _k: [u8; " ++ moves ++ "] = [0; 1]; 1 }] = [0; 1]; 1 }] }",
+            &.{382},
+        },
+        .{ "const A: u8 = { let _k: [u8; " ++ moves ++ "] = [0; 1]; 1 }; fn f(_: K<A>) {}", &.{382} },
+        // One with a name inside such a constant, and a function.
+        .{ "fn f(_: K<{ const B: u8 = " ++ moves ++ "; B }>) {}", &.{382} },
+        .{ "fn f(_: K<{ const fn two(a: N) -> u8 { let _b = a; let _c = a; 1 } two(N) }>) {}", &.{382} },
+        .{ "const A: u8 = { const B: u8 = { const C: u8 = " ++ moves ++ "; C }; B };", &.{382} },
+        .{ "fn f(_: K<{ const B: u8 = " ++ moves ++ "; const Z: u8 = B; Z }>) {}", &.{382} },
+        // In each of these the constant and something inside it have an error of their own, in the same words.
+        .{ "const A: N<u8> = { const B: N<u8> = N; N };", &.{ 107, 107 } },
+        .{ "impl N { const V: u8 = 1 / 0; } const A: u8 = { const B: u8 = 1 / 0; N::V };", &.{ 80, 80 } },
+        .{ "impl N { const V: u8 = 1 / 0; } fn f(_: K<{ const B: u8 = 1 / 0; N::V }>) {}", &.{ 80, 80 } },
+        .{ "const A: N<u8> = { impl N { fn a(_: N<u8>) {} } N };", &.{ 107, 107 } },
+        .{ "trait Of<T> {} const A: N<u8> = { impl Of<N<u8>> for N {} N };", &.{ 107, 107 } },
+        .{ "const A: u8 = { const B: u8 = { let z = 0u8; 1 / z }; let z = 0u8; 2 / z };", &.{ 80, 80 } },
+        .{ "impl N { const B: u8 = 1 / 0; } const A: u8 = { const B: u8 = 1 / 0; N::B };", &.{ 80, 80 } },
+        .{ "const A: N<u8> = { let _k: [u8; { let _v: N<u8> = N; 1 }] = [0; 1]; N };", &.{ 107, 107 } },
+        // What is inside fails because of the constant around it, which has to say so.
+        .{ "const A: N<u8> = { let _c = || { let _x = A; }; N };", &.{107} },
+        .{ "impl N { const A: N<u8> = { let _c = || { let _x = Self::A; }; N }; }", &.{107} },
+        .{ "static F: fn() -> N<u8> = || { let _g = F; N };", &.{107} },
+        .{ "const A: N<u8> = { let _k: [u8; { let _x = &A; 1 }] = [0; 1]; N };", &.{ 107, 107 } },
+    }) |case| try expectCodes(arena.allocator(), "struct N; struct K<const M: u8>;", case[0], case[1]);
+}
+
+test "rust.mono the error of a length names the type that needs it, and not a part of that" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = try report(
+        arena.allocator(),
+        "#[rustc_intrinsic] const fn size_of<T>() -> usize;",
+        "struct T { inner: [u8; { let _v: u8 = 256; 3 }] } struct S { y: [u8; size_of::<T>()] } " ++
+            "enum E { V { inner: [u8; { let _v: u8 = 256; 3 }] } } struct Q { y: [u8; size_of::<E>()] } " ++
+            "struct P<const inner: u8 = { let _v: u8 = 256; 3 }>; struct R { y: [u8; size_of::<P>()] } " ++
+            "struct G<inner = [u8; { let _v: u8 = 256; 3 }]>(inner); struct U { y: [u8; size_of::<G>()] }",
+    );
+    var named: [4]bool = @splat(false);
+    for (found.faults) |f| {
+        try testing.expect(!mem.endsWith(u8, f.reason, "`inner`"));
+        for ([_]S{ "`T`", "`E`", "`P`", "`G`" }, &named) |name, *yes| {
+            if (mem.endsWith(u8, f.reason, name)) yes.* = true;
+        }
+    }
+    try testing.expectEqual(@as([4]bool, @splat(true)), named);
+}
+
+test "rust.mono an error in a called function names that, also from a closure or a block with items in it" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]S{
+        "let _c = [0u8; { 1 / 0 }];",
+        "let _c = || [0u8; { 1 / 0 }];",
+        "{ struct Q; let _c = [0u8; { 1 / 0 }]; }",
+        "let _c = || { struct Q; [0u8; { 1 / 0 }] };",
+    }) |body| {
+        errdefer debug.print("{s}\n", .{body});
+        const found = try report(
+            arena.allocator(),
+            "",
+            try fmt.allocPrint(arena.allocator(), "const fn g() -> u8 {{ {s} 1 }} const A: u8 = g();", .{body}),
+        );
+        var named: usize = 0;
+        for (found.faults) |f| named += @intFromBool(mem.endsWith(u8, f.reason, "while evaluating `g`"));
+        try testing.expectEqual(1, named);
+    }
+}
+
+test "rust.mono a number that no type can hold is told once" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = try report(
+        arena.allocator(),
+        "",
+        "struct K<const N: u8>; type A = K<0x1_0000_0000_0000_0000_0000_0000_0000_0000>;",
+    );
+    try testing.expectEqual(1, found.faults.len);
+    try testing.expectEqualStrings("overflowing integer constant", found.faults[0].reason);
+}
+
+test "rust.mono a constant of the wrong type in a type or an enum is told once" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const more = "struct K<const N: u8>; struct B<const N: bool>;";
+    for ([_]S{
+        // A literal at an item, which is also evaluated on its own.
+        "struct A { x: K<1i16> }",
+        "struct A { x: [u8; 'a'] }",
+        "struct P<const N: u8 = 1i16>;",
+        "enum E { V = 1u8 }",
+        "#[repr(u8)] enum E { V = true }",
+        "static A: K<-1i16> = K;",
+        "fn f(_: K<-1i16>) {}",
+        "fn f(_: K<-'a'>) {}",
+        "fn f(_: B<-1>) {}",
+        "fn f(_: K<\"a\">) {}",
+        "fn f(_: K<b\"a\">) {}",
+        "fn f(_: K<1.5>) {}",
+        "fn f() { let _x: K<\"a\"> = K; }",
+        // A length that is checked with the body around it.
+        "fn f() { let _x = [0u8; { let _v: u8 = \"1\"; 1 }]; }",
+        "fn f() { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; }",
+        "fn f() { let _c = || [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; }",
+        "const A: usize = { let _x = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 };",
+        "fn f(_: K<{ const { let _v: u8 = \"1\"; } 1 }>) {}",
+        "struct A { x: [u8; { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; 1 }]; 1 }] }",
+    }) |source| try expectCodes(a, more, source, &.{308});
+    // The body around a constant gives it its type. One that is right says nothing of another that is not.
+    const method = "struct S; impl S { fn m<const N: u8>(&self) {} } impl S { const X: usize = 1 / 0; }";
+    for ([_]struct { S, []const u16 }{
+        .{ "fn f() { let _x = [0u8; { let a = S; let _b = a; let _c = a; 1 }]; S.m::<{ 2 + 3 }>(); }", &.{382} },
+        .{ "fn f() { S.m::<{ let _v: u8 = \"1\"; 1 }>(); S.m::<{ 2 + 3 }>(); S.m::<{ 2 + 4 }>(); }", &.{308} },
+        .{ "fn f() { let _c = || S.m::<{ let _v: u8 = \"1\"; 1 }>(); S.m::<{ 2 + 3 }>(); }", &.{308} },
+        .{ "fn f() { let _x = [0u8; -1]; S.m::<{ 2 + 3 }>(); }", &.{600} },
+        .{ "fn f() { let _x = [0u8; S::X]; S.m::<{ 2 + 3 }>(); }", &.{80} },
+        .{ "fn f() { const A: u8 = 1 / 0; S.m::<{ A }>(); S.m::<{ 2 + 3 }>(); }", &.{80} },
+        // What is wrong with the second is told once the first is right. rustc tells both.
+        .{ "fn f() { S.m::<{ 1 / 0 }>(); S.m::<{ 2 / 0 }>(); }", &.{80} },
+    }) |case| try expectCodes(a, method, case[0], case[1]);
+    // In lengths, each error of its own is told.
+    try expectCodes(
+        a,
+        more,
+        "fn f() { let _x = [0u8; { let _y = [0u8; { let _v: u8 = \"1\"; 1 }]; let _v: u8 = \"2\"; 1 }]; let _v: u8 = \"3\"; }",
+        &.{ 308, 308, 308 },
+    );
+}
+
+test "rust.mono the lint for a number in a type is heard as rustc hears it" {
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const more = "struct K<const N: u8>; impl K<0> { fn same() {} }";
+    // The greatest numbers of a type fit, and what is allowed wraps.
+    for ([_]S{
+        "#[repr(i128)] enum E { A = 170141183460469231731687303715884105727 } fn f() -> [u8; (E::A as i128 >> 126) as usize] { [0] }",
+        "#[repr(u128)] enum E { A = 0xffffffff_ffffffff_ffffffff_ffffffff }",
+        "#[allow(overflowing_literals)] #[repr(usize)] enum E { A = 0x1_0000_0000_0000_0005 } fn f() -> [u8; E::A as usize] { [0; 5] }",
+        "#[allow(overflowing_literals)] #[repr(u8)] enum E { A = 0x105 } fn f() -> [u8; E::A as usize] { [0; 5] }",
+        "mod m { #![allow(overflowing_literals)] fn f() -> [u8; 0x1_0000_0000_0000_0005] { [0; 5] } }",
+        "mod m { #![allow(overflowing_literals)] struct P<const N: u8 = 256>; impl P<0> { fn same() {} } fn f() { <P>::same() } }",
+        "fn f() { #[allow(overflowing_literals)] let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
+        "fn f() { #[allow(overflowing_literals)] <K<256>>::same(); }",
+        "#[warn(unused, overflowing_literals, reason = \"range\")] fn f() { <K<256>>::same(); }",
+        "fn f() { #[allow(unused, overflowing_literals)] let _: (K<256>, u8) = (K, 256); }",
+        "fn f() { #[allow(overflowing_literals)] <K<{ 256 }>>::same(); }",
+        "fn f() { #[deny(overflowing_literals)] { #[allow(overflowing_literals)] <K<256>>::same(); } }",
+        "fn f() { #[cfg_attr(all(), allow(overflowing_literals))] let _: (K<256>, u8) = (K, 256); }",
+        "fn f() { match 1u8 { #[allow(overflowing_literals)] 1 => <K<256>>::same(), _ => () } }",
+        // A literal in such a field hears nothing: `tests/body/integers.zig`.
+        "struct S { x: K<0>, y: u8 } fn f(s: S) { match s { S { #[allow(overflowing_literals)] x: K::<256> {}, y: _ } => {} } }",
+        "fn f() { #[allow(overflowing_literals)] { static W: u8 = 256; fn g() { <K<256>>::same() } } }",
+        "macro_rules! t { () => { <K<256>>::same() } } fn f() { #[allow(overflowing_literals)] { t!(); } }",
+        "fn g(#[allow(overflowing_literals)] K::<256> {}: &K<0>) {}",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: K<256>, _y: K<256>) -> K<256>; }",
+        "trait T { fn g(#[allow(unused)] _x: u8, #[allow(overflowing_literals)] _y: K<256>); }",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: K<256>, #[cfg(any())] _y: u8); }",
+        "unsafe extern \"C\" { fn g(#[allow(overflowing_literals)] _x: *const K<256>); }",
+        "unsafe extern \"C\" { fn g(#[allow(overflowing_literals)] _x: *const K<256>, #[allow(unused)] ...); }",
+        "fn f() { let _x = 0 as *const fn(#[allow(overflowing_literals)] K<256>); }",
+        "trait T { fn g(#[cfg_attr(all(), allow(overflowing_literals))] _x: K<256>, _y: K<0>); fn h(#[cfg_attr(all(), allow(overflowing_literals))] _x: K<256>, _y: K<0>); }",
+        "struct P<#[allow(overflowing_literals)] const N: u8 = 256>;",
+    }) |source| try expectCodes(a, more, source, &.{});
+    for ([_]S{
+        "#[repr(u8)] enum E { A = 0x105 }",
+        "struct P<const N: u8 = 256>;",
+        "type A = K<256>;",
+        "#[forbid(unused, overflowing_literals)] #[allow(overflowing_literals)] type A = K<256>;",
+        "fn f() { #[cfg_attr(any(), allow(overflowing_literals))] <K<256>>::same(); }",
+        "fn f() { #[cfg_attr(all(), allow(clippy::overflowing_literals))] <K<256>>::same(); }",
+        "fn f() { #[forbid(overflowing_literals)] { #[allow(overflowing_literals)] <K<256>>::same(); } }",
+        "fn f() { let _: [u8; 0x1_0000_0000_0000_0005] = [0; 5]; }",
+        "fn f() { let _ = [0u8; 0x1_0000_0000_0000_0005]; }",
+        "fn f() { #[allow(overflowing_literals)] let _y = 1; <K<256>>::same(); }",
+        "fn f() { #[allow(overflowing_literals)] { #[deny(overflowing_literals)] <K<256>>::same(); } }",
+        "#[allow(overflowing_literals)] #[deny(overflowing_literals)] static W: u8 = 256;",
+        "macro_rules! t { () => { <K<256>>::same() } } fn f() { #[allow(overflowing_literals)] t!(); }",
+        "macro_rules! t { () => { <K<256>>::same() } } fn f() { #[allow(overflowing_literals)] t!() }",
+        "macro_rules! u { () => { 256u8 } } fn f() { #[allow(overflowing_literals)] u!(); }",
+        "macro_rules! u { () => { 256u8 } } fn f() { let _ = [#[allow(overflowing_literals)] u!()]; }",
+        "fn g(#[allow(overflowing_literals)] _: K<256>) {}",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: u8, #[deny(overflowing_literals)] _y: K<256>); }",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: u8); fn h(_x: K<256>); }",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: K<256>, #[allow(unused)] _y: u8); }",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: u8, #[cfg(all())] _y: u8) -> K<256>; }",
+        "trait T { fn g(#[allow(overflowing_literals)] _x: K<256>, #[cfg_attr(any(), allow(unused))] _y: u8); }",
+        "type A = fn(#[allow(overflowing_literals)] K<256>, #[allow(unused)] u8);",
+        "unsafe extern \"C\" { fn g(_: *const K<256>, #[allow(overflowing_literals)] ...); }",
+        "struct P<#[allow(overflowing_literals)] T = K<256>>(T);",
+    }) |source| {
+        errdefer debug.print("{s}\n", .{source});
+        var told: usize = 0;
+        for ((try report(a, more, source)).faults) |f| {
+            const code: check.BodyCode = switch (f.cause) {
+                .cut => continue,
+                .typed => |code| .{ .typed = code },
+                else => if (f.within) |x| x.code else return error.OtherFault,
+            };
+            try testing.expectEqual(check.BodyCode{ .typed = .integer_out_of_range }, code);
+            told += 1;
+        }
+        try testing.expectEqual(1, told);
+    }
 }
 
 test "rust.mono every constant and static has a value, used or not" {

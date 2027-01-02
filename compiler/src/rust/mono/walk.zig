@@ -15,6 +15,7 @@
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const types = @import("../types/mod.zig");
 const graft = @import("graft.zig");
 const thread = @import("thread.zig");
@@ -733,7 +734,7 @@ const Walks = struct {
         const frame: graft.Frame = .{ .state = state, .captured = parts, .kept = kept };
         const start: g.Operand = .{ .constant = .{
             .ty = shape.fields[0],
-            .value = .{ .term = try g.integerTerm(w.ts, shape.fields[0], 0) },
+            .value = .{ .term = try numbers.integerTerm(w.ts, shape.fields[0], 0) },
         } };
 
         var all: List(g.Statement) = .empty;

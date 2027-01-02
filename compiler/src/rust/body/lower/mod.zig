@@ -105,6 +105,8 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                             if (p.ty == .none and x.flags.variadic) break :binding try b.pushPat(param, .wild);
                             return error.UnknownParameter;
                         };
+                        const outside = b.heed(param);
+                        defer b.wraps = outside;
                         const pat = try b.pat(written, .{ .param = true, .look = look });
                         if (look != .moves and !b.simple(pat)) {
                             if (looks == null) {
@@ -329,14 +331,14 @@ fn Builder(comptime Names: type) type {
             return &b.source().tree;
         }
 
-        /// Reads the attributes of a part of the body. The caller puts `wraps` back after it.
-        fn heed(b: *B, attrs: t.List) void {
-            if (attrs.len == 0) return;
-            const src = b.source();
-            b.wraps = overflow.Level.scoped(
-                b.wraps,
-                overflow.said(b.symbols, &src.tokens, &src.tree, src.tree.list(attrs)),
-            );
+        /// Reads the attributes of `n`, a part of the body. The caller puts the answer back into `wraps` after it.
+        pub fn heed(b: *B, n: I) ?overflow.Level {
+            const outside = b.wraps;
+            if (comptime @TypeOf(b.names.*) == crate.Crate) {
+                if (b.tree().leveling(n).len != 0)
+                    b.wraps = overflow.Level.scoped(outside, b.names.overflow_levels.get(b.placeOf(n)));
+            }
+            return outside;
         }
 
         pub fn placeOf(b: *B, i: I) Place {
@@ -808,9 +810,9 @@ fn Builder(comptime Names: type) type {
             defer b.a.free(entries);
             for (nodes, entries[0..nodes.len], 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
-                const outside = b.wraps;
+                // The field of a pattern sets no level here either: see `.pat_struct`.
+                const outside = if (T == P) b.wraps else b.heed(n);
                 defer b.wraps = outside;
-                b.heed(f.attrs);
                 const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
                 entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };
             }
@@ -1012,6 +1014,8 @@ fn Builder(comptime Names: type) type {
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const f = tr.as(.pat_field, n);
+                        // As in rustc, the attributes of a field set no level for the literals in it. A const argument
+                        // in it hears them, from the walk in `names/late.zig`.
                         const v = try b.pat(f.pat, context);
                         b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = v };
                     }
@@ -1039,9 +1043,8 @@ fn Builder(comptime Names: type) type {
 
         pub fn statements(b: *B, i: I, x: @FieldType(t.Node, "block")) Error!E {
             const id = try b.push(i, .err);
-            const outside = b.wraps;
+            const outside = b.heed(i);
             defer b.wraps = outside;
-            b.heed(x.attrs);
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
             const mark = b.pending_stmts.items.len;
             defer b.pending_stmts.shrinkRetainingCapacity(mark);
@@ -1094,7 +1097,7 @@ fn Builder(comptime Names: type) type {
             if (stmts.len == 0 and r.terminated) closed.* = true;
             for (stmts, 0..) |n, j| {
                 const last = j + 1 == stmts.len;
-                const outside = b.wraps;
+                const outside = b.heed(n);
                 defer b.wraps = outside;
                 const stmt: h.Stmt = switch (tr.get(n)) {
                     .stmt_empty => {
@@ -1102,7 +1105,6 @@ fn Builder(comptime Names: type) type {
                         continue;
                     },
                     .stmt_let => |s| blk: {
-                        b.heed(s.attrs);
                         var init: h.Opt(E) = .none;
                         var look: h.Look = .moves;
                         if (s.init != .none) {
@@ -1151,7 +1153,6 @@ fn Builder(comptime Names: type) type {
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
-                        if (!is_macro) b.heed(tr.as(.stmt_expr, n).attrs);
                         const semi = (last and r.terminated) or
                             (if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes);
                         const v = if (is_macro) expanded: {
@@ -1224,6 +1225,8 @@ fn Builder(comptime Names: type) type {
             const start = try reserve(h.FieldInit, b.a, &b.fields, @intCast(enabled.len));
             for (enabled, start..) |n, j| {
                 const f = b.tree().as(.expr_struct_field, n);
+                const outside = b.heed(n);
+                defer b.wraps = outside;
                 const v = try b.expr(f.value);
                 b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
             }
@@ -1622,9 +1625,8 @@ fn Builder(comptime Names: type) type {
                 },
                 .expr_paren => |x| return b.expression(x.value, condition),
                 .expr_attrs => |x| {
-                    const outside = b.wraps;
+                    const outside = b.heed(i);
                     defer b.wraps = outside;
-                    b.heed(x.attrs);
                     return b.expression(x.value, condition);
                 },
                 .expr_path => |x| try b.pathExpr(x.path),
@@ -1703,9 +1705,8 @@ fn Builder(comptime Names: type) type {
                     const start = try reserve(h.Arm, b.a, &b.arms, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const arm = tr.as(.arm, n);
-                        const outside = b.wraps;
+                        const outside = b.heed(n);
                         defer b.wraps = outside;
-                        b.heed(arm.attrs);
                         const v: h.Arm = .{
                             .pat = try b.pat(arm.pat, .{ .look = look }),
                             .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)),

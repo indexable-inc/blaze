@@ -9,6 +9,7 @@ const std = @import("std");
 const g = @import("../graph.zig");
 const validate = @import("../validate.zig").validate;
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const layout = @import("../../layout/mod.zig");
 const Order = @import("../order.zig").Order;
 const Work = @import("../order.zig").Work;
@@ -177,7 +178,7 @@ const Machine = struct {
     }
 
     fn number(s: *Machine, t: T, n: u32) !g.Operand {
-        const k = try s.ts.make(.{ .ct_int = .{ .ty = t, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+        const k = try numbers.integerTerm(s.ts, t, n);
         return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
     }
 

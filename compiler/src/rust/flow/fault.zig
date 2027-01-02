@@ -143,6 +143,8 @@ pub const Code = enum(u16) {
     /// Some fields moved out, and the others have no end of their own.
     linear_divided = 9011,
 
+    pub const stage = .flow;
+
     /// Flow reports what it does not support as an error, and as a fault only where it knows the place.
     pub fn state(c: Code) State {
         return switch (c) {

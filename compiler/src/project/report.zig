@@ -2,6 +2,7 @@
 const std = @import("std");
 const Rows = @import("rows.zig").Rows;
 const check = @import("../rust/check.zig");
+const typed_tree = @import("../rust/body/typed.zig");
 const names = @import("../rust/names/crate.zig");
 const files = @import("files.zig");
 const paths = @import("../rust/paths.zig");
@@ -13,6 +14,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const debug = std.debug;
 
 pub const Line = struct {
     fault: *const check.Fault,
@@ -599,6 +601,20 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     }
 }
 
+/// Whether `sentence` needs only the code and `left`. An item that needs a refused body keeps no more of its fault.
+fn complete(code: check.BodyCode) bool {
+    return switch (code) {
+        .typed => |t| switch (t) {
+            .unproved, .counterexample, .bad_code, .gap => false,
+            else => true,
+        },
+        .flow => |f| switch (f) {
+            .arithmetic_may_overflow, .arithmetic_always_overflows => false,
+            else => true,
+        },
+    };
+}
+
 fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
     if (fault.record_hint.len != 0) return w.writeAll(fault.record_hint);
     switch (fault.cause) {
@@ -776,7 +792,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     w.print("`{s}` has no such method", .{l})
                 else
                     w.writeAll("there is no such method"),
-                .newer_method => return w.writeAll(l),
+                .newer_method => return w.writeAll(if (one)
+                    l
+                else
+                    "this method is newer than the crate's `rust-version`"),
                 .not_callable => return if (one)
                     w.print("a `{s}` cannot be called", .{l})
                 else
@@ -830,12 +849,18 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     w.print("a slice pattern needs an array or a slice, not `{s}`", .{l})
                 else
                     w.writeAll("a slice pattern needs an array or a slice"),
-                .no_object => return w.print("`{s}` is not dyn compatible", .{l}),
+                .no_object => return if (one)
+                    w.print("`{s}` is not dyn compatible", .{l})
+                else
+                    w.writeAll("this trait is not dyn compatible"),
                 .opaque_parameters => return w.writeAll(
                     "an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others",
                 ),
                 .unproved, .counterexample => return w.writeAll(fault.reason),
-                .literal_panic => return w.print("the literal constructor panicked with {s}", .{fault.reason}),
+                .literal_panic => return if (one)
+                    w.print("the literal constructor panicked with {s}", .{l})
+                else
+                    w.writeAll("the literal constructor panicked"),
                 .bad_code => return w.print("cannot run this quoted code ({s})", .{fault.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
                 .added_auto_trait => return w.writeAll("a pointer cast cannot add an auto trait to a trait object"),
@@ -861,7 +886,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 .object_return => return w.writeAll(
                     "a function cannot return a trait object by value: its size is not known",
                 ),
-                .unsized_move => return w.print("a value of type `{s}` cannot be moved: its size is not known", .{l}),
+                .unsized_move => return if (one)
+                    w.print("a value of type `{s}` cannot be moved: its size is not known", .{l})
+                else
+                    w.writeAll("a value cannot be moved if its size is not known"),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
                 .yield_outside_walk => return w.writeAll(
@@ -888,15 +916,17 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 .named_destructor => return w.writeAll(
                     "a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`",
                 ),
-                .fallible_static => return w.print(
-                    "ending this static can return `{s}`. Keep the value in a function that handles the error or use a type with `End<Error = !>`",
-                    .{l},
-                ),
-                .end_error => {
-                    try w.print(
-                        "ending this value can return `{s}`. Include it in the return type or use `Result<T, _>`, or ",
-                        .{l},
+                .fallible_static => {
+                    try w.writeAll("ending this static can return ");
+                    try if (one) w.print("`{s}`", .{l}) else w.writeAll("an error");
+                    return w.writeAll(
+                        ". Keep the value in a function that handles the error or use a type with `End<Error = !>`",
                     );
+                },
+                .end_error => {
+                    try w.writeAll("ending this value can return ");
+                    try if (one) w.print("`{s}`", .{l}) else w.writeAll("an error");
+                    try w.writeAll(". Include it in the return type or use `Result<T, _>`, or ");
                     if (r.len == 0) return w.writeAll("name the value and handle `value.end()` here");
                     return w.print("handle `{s}.end()` before leaving this scope", .{r});
                 },
@@ -1054,6 +1084,16 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
             .code_effect => "call the code parameter before any other effect or loop",
         }),
         .item => {
+            if (fault.within) |x| {
+                if (complete(x.code)) {
+                    var body = fault;
+                    body.cause = x.code.cause();
+                    body.left = x.left;
+                    try sentence(w, body);
+                    if (x.evaluated.len != 0) try w.print(", while evaluating {s}", .{x.evaluated});
+                    return;
+                }
+            }
             const code = if (fault.codes.len == 1) fault.codes[0] else 0;
             // The evaluator says why after the number.
             if (code == 38 and mem.eql(u8, fault.reason, "E0038 callback")) {
@@ -1061,8 +1101,9 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                     "a method compiled per callback cannot be called through `dyn`. Use a concrete receiver",
                 );
             }
-            if (code == 80 and fault.reason.len > "E0080 ".len) {
-                return w.print("this cannot be evaluated: {s}", .{fault.reason["E0080 ".len..]});
+            if (code == 80) {
+                const why = mem.cutPrefix(u8, fault.reason, "E0080 ") orelse "";
+                if (why.len != 0) return w.print("this cannot be evaluated: {s}", .{why});
             }
             if (code == 282) {
                 return w.writeAll(
@@ -1362,6 +1403,21 @@ test "project. a constant without a value is told with what its evaluation did" 
     try testing.expectEqualStrings("this cannot be evaluated: a division by zero", w.buffered());
 }
 
+test "project. the error of a body is told in full where only its code is known" {
+    inline for (.{ "typed", "flow" }) |step| {
+        for (std.enums.values(@FieldType(check.BodyCode, step))) |code| {
+            const body = @unionInit(check.BodyCode, step, code);
+            if (!complete(body)) continue;
+            var buffer: [400]u8 = undefined;
+            var w: Io.Writer = .fixed(&buffer);
+            errdefer debug.print("{t}: {s}\n", .{ code, w.buffered() });
+            try sentence(&w, .{ .cause = body.cause(), .state = .wrong, .reason = "REASON", .at = null });
+            try testing.expect(w.buffered().len != 0);
+            for ([_]S{ "REASON", "``" }) |part| try testing.expectEqual(null, mem.find(u8, w.buffered(), part));
+        }
+    }
+}
+
 test "project. a failed field bound names the field and its type" {
     var buffer: [200]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
@@ -1517,7 +1573,7 @@ test "project one overlap names both impls across crates" {
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     try t.expectEqual(1, rows.items.items.len);
     const row = rows.items.items[0];
     try t.expectEqualStrings("E0119", row.code);
@@ -1529,22 +1585,24 @@ test "project one overlap names both impls across crates" {
 
 /// The rows of a crate whose root is `source`. `read` gives its other files.
 fn expectRows(
+    edition: @FieldType(names.Options, "edition"),
     read: fn (A, S) anyerror!S,
     source: S,
-    expected: []const struct { file: S = "lib.rs", line: usize, code: S, says: []const S = &.{} },
+    expected: []const struct { file: ?S = null, line: usize, code: S, says: []const S = &.{} },
 ) !void {
     const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const file: S = if (edition.isBlaze()) "src/lib.bl" else "src/lib.rs";
     const app = try front.add(.{
         .symbols = front.symbols,
         .id = @fromBackingInt(0),
         .name = "app",
-        .file = "src/lib.rs",
+        .file = file,
         .read = read,
-        .edition = .rust2021,
+        .edition = edition,
         .source = source,
     });
     var db = try front.queries(1);
@@ -1552,12 +1610,12 @@ fn expectRows(
     var rows: Rows = .{ .a = a };
     var out = Io.Writer.Allocating.init(a);
     try writeRows(a, &out.writer, ".", "app", report, &rows);
-    errdefer std.debug.print("{s}", .{out.written()});
+    errdefer debug.print("{s}", .{out.written()});
     try t.expectEqual(1, report.status());
     try t.expectEqual(expected.len, rows.items.items.len);
     for (expected, rows.items.items) |want, row| {
         try t.expectEqualStrings(want.code, row.code);
-        try t.expect(mem.endsWith(u8, row.file, want.file));
+        try t.expect(mem.endsWith(u8, row.file, want.file orelse file));
         try t.expectEqual(want.line, row.line);
         for (want.says) |words| try t.expect(mem.find(u8, row.message, words) != null);
     }
@@ -1567,8 +1625,25 @@ fn noOther(_: A, _: S) !S {
     return error.FileNotFound;
 }
 
+test "project a literal panic keeps its message in a constant that calls the function" {
+    const message = "the literal constructor panicked with expected a relative path";
+    try expectRows(.blaze2027, noOther,
+        \\#[lang="sized"] trait Sized {}
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="panic_display"] #[rustc_do_not_const_check] const fn fail<T>(_: &T)->! {loop{}}
+        \\type Path()
+        \\impl Path { #[blaze::literal] const fn parse(_: &'static str)->Self { fail(&"expected a relative path") } }
+        \\const fn bad() -> Path { "/etc" }
+        \\const ROOT: Path = bad();
+    , &.{
+        .{ .line = 7, .code = "E0080", .says = &.{message} },
+        .{ .line = 8, .code = "E0080", .says = &.{message ++ ", while evaluating `bad`"} },
+    });
+}
+
 test "project a wrong field of a literal is reported at the field" {
-    try expectRows(noOther,
+    try expectRows(.rust2021, noOther,
         \\#![feature(no_core, lang_items)]
         \\#![no_core]
         \\#[lang = "sized"] pub trait Sized {}
@@ -1593,7 +1668,7 @@ test "project a wrong field of a literal is reported at the field" {
 
 test "project a bound where none can stand is reported at the bound" {
     const value = "a trait object gives an associated type a value: `X = T`, not a bound";
-    try expectRows(noOther,
+    try expectRows(.rust2021, noOther,
         \\#![feature(no_core, lang_items)]
         \\#![no_core]
         \\#[lang = "sized"] pub trait Sized {}
@@ -1626,6 +1701,7 @@ test "project a second definition is reported at its own place, and names the fi
     };
     // `Other` is a type and a constructor both times: one line for each place.
     try expectRows(
+        .rust2021,
         inner.read,
         "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] pub trait Sized {}\nmod inner;\n",
         &.{
@@ -1665,7 +1741,7 @@ const Example = struct {
     left: S = "",
 };
 
-fn typed(code: @import("../rust/body/typed.zig").Code, source: S) Example {
+fn typed(code: typed_tree.Code, source: S) Example {
     return .{ .code = @backingInt(code), .cause = .{ .typed = code }, .source = source };
 }
 

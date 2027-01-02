@@ -6,33 +6,6 @@ const ids = @import("../ids.zig");
 const hir = @import("hir.zig");
 const written = @import("written.zig");
 pub const Level = @import("../package/model.zig").Overflowing;
-const Tokens = @import("../syntax/tokens.zig").Tokens;
-const tree = @import("../syntax/tree.zig");
-const Symbols = @import("../symbols.zig").Symbols;
-
-/// The level set by the attributes, or null if none names the lint.
-pub fn said(symbols: *const Symbols, tokens: *const Tokens, t: *const tree.Tree, attrs: []const tree.Index) ?Level {
-    var out: ?Level = null;
-    for (attrs) |n| {
-        if (t.tag(n) != .attr) continue;
-        const attr = t.as(.attr, n);
-        const path = t.as(.path, attr.path);
-        if (path.segments.len != 1 or path.global != .no) continue;
-        const name = symbols.get(tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))));
-        const level: Level = switch (std.meta.stringToEnum(enum { allow, warn, expect, deny, forbid }, name) orelse
-            continue) {
-            .allow, .warn, .expect => .allowed,
-            .deny => .wrong,
-            .forbid => .forbidden,
-        };
-        for (@backingInt(attr.args.start)..@backingInt(attr.args.end)) |i| {
-            if (std.mem.eql(u8, symbols.get(tokens.text.at(i)), @import("../package/model.zig").overflowing_lint)) {
-                out = Level.scoped(out, level);
-            }
-        }
-    }
-    return out;
-}
 
 /// Whether the literal at `o` in the body of `owner` wraps. `inner` is what the attributes inside the body say.
 pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
@@ -54,10 +27,12 @@ pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
     // A definition lies in one with a lower number, up to the root of the crate.
     var d: ?ids.Def = owner;
     while (d) |at| : (d = q.parent(at)) {
-        for (q.attrs(at)) |p| {
-            const src = q.src(at, p);
-            const outer = said(c.view(p.buffer).symbols, &src.tokens, &src.tree, &.{p.node});
-            effective = Level.scoped(outer, effective);
+        // One of a type parameter sets no level for its default.
+        if (q.kind(at) == .param_type) continue;
+        // The last attribute wins unless an outer `forbid` prevents the change.
+        var attrs = std.mem.reverseIterator(q.attrs(at));
+        while (attrs.next()) |p| {
+            effective = Level.scoped(c.overflow_levels.get(p), effective);
         }
     }
     return Level.scoped(level, effective) == .allowed;

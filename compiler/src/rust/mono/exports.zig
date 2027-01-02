@@ -80,6 +80,6 @@ fn seen(queue: *mono.Queue, name: []const u8, t: ty.Ty, result: bool) !ssa.IrTyp
 }
 
 fn refuse(queue: *mono.Queue, name: []const u8, why: []const u8, err: anyerror) anyerror {
-    queue.out.fault = try std.fmt.allocPrint(queue.a, "{t} `{s}` {s}", .{ err, name, why });
+    queue.out.said.fault = try std.fmt.allocPrint(queue.a, "{t} `{s}` {s}", .{ err, name, why });
     return err;
 }

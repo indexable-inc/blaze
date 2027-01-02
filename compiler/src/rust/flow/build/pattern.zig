@@ -3,6 +3,7 @@
 const nesting = @import("../../nesting.zig");
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const g = @import("../graph.zig");
 const adjust = @import("adjust.zig");
 const Fakes = @import("fake.zig").Fakes;
@@ -300,7 +301,7 @@ const Subject = struct {
             return text(s, o, self.value, try s.operand(e), mark, yes, no);
         }
         try scalar(s, self.t);
-        if (try literal(s, self.t, e)) |bits| {
+        if (try literal(s, e)) |bits| {
             try s.branch(self.value, self.t, bits, yes, no, o);
         } else {
             try self.compare(s, o, .eq, e, yes, no);
@@ -345,7 +346,7 @@ const Subject = struct {
         no: g.Block,
     ) anyerror!void {
         const mark = s.active.items.len;
-        const rhs = if (try literal(s, self.t, e)) |bits| try s.integer(self.t, bits) else try s.operand(e);
+        const rhs = if (try literal(s, e)) |bits| try s.integer(self.t, bits) else try s.operand(e);
         const flag = try s.temp(.bool, o);
         try s.assign(flag, .{ .binary = .{ .op = op, .lhs = self.value, .rhs = rhs } }, o);
         try settle(s, o, flag, mark, yes, no);
@@ -623,9 +624,8 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
         else => return error.GapConstantPatternPart,
     };
     if (k == .ct_int) {
-        const n = k.ct_int;
         const next = try s.block();
-        const bits = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
+        const bits = numbers.bitsOf(k.ct_int);
         const base = s.ts.bare(t);
         if (s.ts.tag(base) == .ptr) {
             // A switch takes a number.
@@ -1099,10 +1099,14 @@ const Matched = struct {
     }
 };
 
+fn literalNumber(s: anytype, t: ty.Ty, e: hir.Expr) !?i130 {
+    return numbers.numberOf(s.ts, t, try literal(s, e) orelse return null);
+}
+
 /// Whether at most one of these can match: numbers and texts that differ, ranges without a common number, or variants.
 fn separate(s: anytype, alts: []const hir.Pat) !bool {
     const std = @import("std");
-    const Range = struct { lo: u128, hi: u128 };
+    const Range = struct { lo: i130, hi: i130 };
     var ranges: std.ArrayList(Range) = .empty;
     var seen: @import("../../map.zig").Map(u32, void) = .empty;
     for (alts) |p| {
@@ -1118,13 +1122,12 @@ fn separate(s: anytype, alts: []const hir.Pat) !bool {
                     },
                     else => {},
                 };
-                const v = try literal(s, t, e) orelse return false;
+                const v = try literalNumber(s, t, e) orelse return false;
                 try ranges.append(s.a, .{ .lo = v, .hi = v });
             },
             .range => |x| {
-                const lo = try literal(s, t, x.start.unwrap() orelse return false) orelse return false;
-                const hi = try literal(s, t, x.end.unwrap() orelse return false) orelse return false;
-                // A negative number is above the others here.
+                const lo = try literalNumber(s, t, x.start.unwrap() orelse return false) orelse return false;
+                const hi = try literalNumber(s, t, x.end.unwrap() orelse return false) orelse return false;
                 if (lo > hi or !x.closed and lo == hi) return false;
                 try ranges.append(s.a, .{ .lo = lo, .hi = if (x.closed) hi else hi - 1 });
             },
@@ -1152,33 +1155,23 @@ fn divided(s: anytype, p: hir.Pat) bool {
     return false;
 }
 
-/// Those of a number in its type, and zeros above them.
-fn lowBits(ts: ty.Types, t: ty.Ty, magnitude: u128, negated: bool) !u128 {
-    const k = @import("../../types/numbers.zig").integer(ts, t) orelse return error.GapNonIntegerPattern;
-    return k.stored(magnitude, negated) & (@as(
-        u128,
-        @import("std").math.maxInt(u128),
-    ) >> @intCast(128 - @as(u32, k.bits)));
-}
-
-/// The bits of a literal; null for a named constant and for a float.
-fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
+/// The bits of a literal as it is written, of which only the low ones count, as many as its type has. Null for a named
+/// constant and for a float.
+fn literal(s: anytype, e: hir.Expr) !?u128 {
     const node = s.h.exprs[@backingInt(e)];
-    if (node == .unary and node.unary.op == .neg) {
-        const v = s.h.exprs[@backingInt(node.unary.value)];
-        if (v == .lit and v.lit == .float) return null;
-        if (v != .lit or v.lit != .int) return error.GapPatternExpression;
-        return try lowBits(s.ts, t, v.lit.int.value, true);
-    }
-    if (node == .path) return null;
-    if (node != .lit) return error.GapPatternExpression;
-    return switch (node.lit) {
-        .int => |v| try lowBits(s.ts, t, v.value, false),
-        .byte => |v| v,
-        .char => |v| v,
-        .bool => |v| @intFromBool(v),
-        .float => null,
-        .str, .byte_str, .c_str => error.GapNonIntegerPattern,
+    if (hir.integerBits(s.h.exprs, node)) |bits| return bits;
+    return switch (node) {
+        // Behind a minus only a float is left.
+        .unary, .path => null,
+        .lit => |lit| switch (lit) {
+            .int => unreachable,
+            .byte => |v| v,
+            .char => |v| v,
+            .bool => |v| @intFromBool(v),
+            .float => null,
+            .str, .byte_str, .c_str => error.GapNonIntegerPattern,
+        },
+        else => error.GapPatternExpression,
     };
 }
 

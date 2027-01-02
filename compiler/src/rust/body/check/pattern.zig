@@ -6,6 +6,7 @@ const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const unions = @import("../../types/unions.zig");
@@ -520,13 +521,7 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
             }
             // `let [a, b] = x.next_chunk()?`: the pattern says how many there are.
             if (c.ts.tag(length) == .ct_infer and rest == null) {
-                const count = try c.ts.make(.{ .ct_int = .{
-                    .ty = .usize,
-                    .w0 = @intCast(required),
-                    .w1 = 0,
-                    .w2 = 0,
-                    .w3 = 0,
-                } });
+                const count = try numbers.integerTerm(c.ts, .usize, required);
                 if (!try eq(&c.table, length, count)) return error.ArrayPatternLength;
                 length = count;
             }
@@ -534,26 +529,20 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
             if (n == .ct_param and rest == null) return report(c, p, .mismatched_types, t, .err);
             if (n == .ct_infer or n == .ct_param) return report(c, p, .array_pattern_open, t, .err);
             if (n != .ct_int) return error.SymbolicArrayPattern;
-            var size = n.ct_int;
+            const size = n.ct_int;
             if (size.w1 | size.w2 | size.w3 != 0) return error.LargeArrayPattern;
             if (rest == null and required != size.w0) return report(c, p, .array_pattern_length, t, .err);
             if (required > size.w0) return report(c, p, .array_pattern_minimum, t, .err);
             if (rest != null) {
-                size.w0 -= @intCast(required);
-                middle = try c.ts.make(.{ .array = .{ .len = try c.ts.make(.{ .ct_int = size }), .elem = arr.elem } });
+                const left = try numbers.integerTerm(c.ts, .usize, size.w0 - required);
+                middle = try c.ts.make(.{ .array = .{ .len = left, .elem = arr.elem } });
             }
             break :blk arr.elem;
         },
         // `let [a, b] = x.try_into()?`: a pattern that must match every value can only be an array's.
         .infer => blk: {
             if (!c.irrefutable or rest != null) return error.UnknownSlicePattern;
-            const count = try c.ts.make(.{ .ct_int = .{
-                .ty = .usize,
-                .w0 = @intCast(required),
-                .w1 = 0,
-                .w2 = 0,
-                .w3 = 0,
-            } });
+            const count = try numbers.integerTerm(c.ts, .usize, required);
             const each = try c.fresh(.general);
             try expect(c, p, t, try c.ts.make(.{ .array = .{ .len = count, .elem = each } }));
             break :blk each;

@@ -279,6 +279,15 @@ pub const LocalInfo = struct {
     through: bool = false,
 };
 
+/// The low bits of an integer literal, or of one behind a minus, as it is written. Its type says how many count.
+pub fn integerBits(exprs: []const Node, n: Node) ?u128 {
+    if (n == .unary and n.unary.op == .neg) {
+        const x = exprs[@backingInt(n.unary.value)];
+        return if (x == .lit and x.lit == .int) 0 -% x.lit.int.value else null;
+    }
+    return if (n == .lit and n.lit == .int) n.lit.int.value else null;
+}
+
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
     pub const InputBound = struct { pat: Pat, limit: Expr };

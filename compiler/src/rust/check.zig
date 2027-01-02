@@ -11,6 +11,8 @@ const items = @import("items/mod.zig");
 const ty = @import("types/ty.zig");
 const Def = @import("ids.zig").Def;
 const State = @import("state.zig").State;
+const Refusal = @import("state.zig").Refusal;
+const FlowCode = @import("flow/fault.zig").Code;
 const Database = @import("session.zig").Database;
 const reuse = @import("reuse.zig");
 const reads = @import("types/reads.zig");
@@ -18,6 +20,7 @@ const Team = @import("../fast/team.zig").Team;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
 const Crate = names.Crate;
+const IdMap = @import("map.zig").Map;
 const A = std.mem.Allocator;
 const S = []const u8;
 const builtin = @import("names/builtin.zig");
@@ -25,6 +28,7 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const mem = std.mem;
 const testing = std.testing;
+const heap = std.heap;
 
 /// rustc gives this error no number: "lifetime may not live long enough".
 pub const lifetime = 1;
@@ -39,7 +43,7 @@ pub const Cause = union(enum) {
     /// The reason is rustc's code or the name of an error.
     item,
     typed: typed_tree.Code,
-    flow: @import("flow/fault.zig").Code,
+    flow: FlowCode,
     /// The step failed without a fault of its own.
     failed: anyerror,
     /// The body or item uses something that was refused, and has no such fault of its own. Once for a definition.
@@ -100,6 +104,46 @@ pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file:
     return fixes;
 }
 
+/// What the body of a constant that an `item` needs was refused with.
+pub const Within = struct {
+    code: BodyCode,
+    left: S,
+    evaluated: S,
+
+    fn read(q: *Database.Worker, kept: ?Refusal) ?Within {
+        const r = kept orelse return null;
+        const code: BodyCode = switch (r.code) {
+            .typed => |n| .{ .typed = @fromBackingInt(n) },
+            .flow => |n| .{ .flow = @fromBackingInt(n) },
+        };
+        return .{ .code = code, .left = q.text(r.left), .evaluated = q.text(r.evaluated) };
+    }
+};
+
+pub const BodyCode = union(std.meta.Tag(Refusal.Code)) {
+    typed: typed_tree.Code,
+    flow: FlowCode,
+
+    comptime {
+        for (std.meta.fieldNames(BodyCode)) |name| {
+            std.debug.assert(@FieldType(BodyCode, name).stage == @field(std.meta.Tag(BodyCode), name));
+        }
+    }
+
+    pub fn cause(x: BodyCode) Cause {
+        return switch (x) {
+            inline else => |code, step| @unionInit(Cause, @tagName(step), code),
+        };
+    }
+
+    fn codes(x: BodyCode, a: A) A.Error![]const u16 {
+        return switch (x) {
+            .typed => |code| typedCodes(a, code),
+            .flow => |code| flowCodes(a, code),
+        };
+    }
+};
+
 pub const Fault = struct {
     copy: ?@import("flow/fault.zig").Copy = null,
     wrapper: bodies.stored.Wrapper = .none,
@@ -110,9 +154,13 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
+    /// Of an item and a cut: the definition that `at` is about, and `from` as in `types/cache.Fault`.
+    def: Def = Def.none,
+    from: Def = Def.none,
     related: ?Site = null,
     implied_by: ?Site = null,
-    /// The types that `typed` is about, the temporary to name, or why a script has no output.
+    within: ?Within = null,
+    /// The type, name or literal panic message, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
     field: S = "",
@@ -277,7 +325,9 @@ fn counted(q: *Database.Worker, d: Def) !void {
             }
             var owner = q.parent(d) orelse return;
             // An enum is asked for its variants.
-            if (q.kind(owner) == .variant or q.node(d) == .lit) return;
+            if (q.kind(owner) == .variant) return;
+            // Its use says all of a literal but this.
+            if (q.node(d) == .lit and !try @import("items/lower.zig").refused(q, d)) return;
             if (q.kind(owner) == .param_const or q.kind(owner) == .param_type) owner = q.parent(owner) orelse return;
             // Nobody evaluates what an alias says before something uses it, but its types have to be right.
             if (q.kind(owner) == .type_alias) {
@@ -294,6 +344,8 @@ fn counted(q: *Database.Worker, d: Def) !void {
 pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable, counted };
 
 pub const hasBody = @import("names/bodies.zig").hasBody;
+const encloses = @import("names/bodies.zig").encloses;
+const nearestNamed = @import("names/bodies.zig").nearestNamed;
 
 /// A crate to check. It is not `whole` when a build script's output is missing for it, and `why` can say more.
 /// `known` when an earlier check of the same crate on the same crates was `Report.clean`.
@@ -303,16 +355,16 @@ const Lane = struct {
     q: Database.Worker,
     /// Answers and faults live as long as the session.
     keep: A,
-    scratch: std.heap.ArenaAllocator,
+    scratch: heap.ArenaAllocator,
     local: ty.Types.Local = undefined,
     ts: ty.Types = undefined,
     cache: flows.Cache = .{},
     /// The large ones of `cache`.
-    tables: std.heap.ArenaAllocator,
+    tables: heap.ArenaAllocator,
     depth: Depth,
     faults: ArrayList(Fault) = .empty,
-    /// Bodies whose own faults are in `faults`. Who asks for such a body leaves its first reason at the item too.
-    refused: ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
+    /// Definitions with a fault in their body.
+    in_body: ArrayList(Def) = .empty,
     checked: usize = 0,
     watched: usize = 0,
     typed_ns: u64 = 0,
@@ -335,13 +387,16 @@ const Lane = struct {
         try l.queries();
         // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
         // drops this where the reason stands at the same place.
-        if (err == error.Reported or err == error.Cycle)
+        if (err == error.Reported or err == error.Cycle) {
             return l.faults.append(l.keep, .{
                 .cause = .cut,
                 .state = .gap,
                 .reason = "uses a refused item",
                 .at = at,
+                .def = d,
+                .from = if (l.q.behind(err)) |f| f.def else Def.none,
             });
+        }
         try l.faults.append(l.keep, .{
             .cause = .{ .failed = err },
             .state = .of(err),
@@ -357,12 +412,17 @@ const Lane = struct {
             var place = c.column(f.def, .place);
             if (f.node != .none) place.node = f.node;
             const other = f.other_impl;
+            const reason = l.q.text(f.reason);
+            const within = Within.read(&l.q, f.within);
             try l.faults.append(l.keep, .{
                 .cause = .item,
                 .state = f.state,
-                .codes = try numbered(l.keep, l.q.text(f.reason)),
-                .reason = l.q.text(f.reason),
+                .codes = if (within) |x| try x.code.codes(l.keep) else try numbered(l.keep, reason),
+                .reason = reason,
+                .within = within,
                 .at = .{ .crate = c, .place = place },
+                .def = f.def,
+                .from = f.from,
                 .related = if (other == Def.none) null else .{
                     .crate = l.q.db.crates.forReport(other.crate),
                     .place = l.q.db.crates.forReport(other.crate).column(other, .place),
@@ -571,11 +631,8 @@ const Lane = struct {
                 if (l.faults.items.len == before) l.checked += 1 else if (watched) l.watched += 1;
             },
             .typed => |fs| {
-                try l.refused.append(l.keep, .{
-                    .crate = @backingInt(c.options.id),
-                    .place = c.column(d, .place),
-                    .reason = @tagName(fs[0].code),
-                });
+                try l.in_body.append(l.keep, d);
+                for (fs) |f| if (f.body != d) try l.in_body.append(l.keep, f.body);
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
                     .fixes = if (f.code == .end_error)
@@ -586,7 +643,7 @@ const Lane = struct {
                         &.{},
                     .state = f.code.state(),
                     .codes = try typedCodes(l.keep, f.code),
-                    .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
+                    .reason = if (f.code == .literal_panic) f.left else @tagName(f.code),
                     .at = if (fieldAt(c, f)) |at| .{
                         .crate = c,
                         .place = at,
@@ -610,50 +667,53 @@ const Lane = struct {
                         null,
                 });
             },
-            .flow => |f| try l.faults.append(l.keep, .{
-                .cause = .{ .flow = f.code },
-                .field = try l.candidates(c, f),
-                .copy = f.copy,
-                .state = f.code.state(),
-                .codes = try flowCodes(l.keep, f.code),
-                .left = if (f.code == .head_temporary)
-                    try headText(l.keep, c, f.origin)
-                else if (providerFault(f))
-                    try l.provider(c, f.related, f.through)
-                else
-                    "",
-                .right = if (f.lengths) |pair|
-                    try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right })
-                else if (f.code == .index_may_be_outside)
-                    try indexGuard(l.keep, c, f.origin)
-                else if (providerFault(f))
-                    try l.provider(c, f.taken, f.moved_name)
-                else
-                    "",
-                .through = if (f.through == .empty) "" else l.q.text(f.through),
-                .look_param = f.look_param,
-                .operation = f.operation,
-                .limit = if (f.code == .arithmetic_may_overflow or
-                    f.code == .divisor_may_be_zero or
-                    f.code == .index_may_be_outside)
-                blk: {
-                    var text: ArrayList(u8) = .empty;
-                    try @import("items/effects.zig").describeLimit(
-                        &l.q,
-                        d,
-                        @import("effect.zig").bit(.panic),
-                        &text,
-                        l.keep,
-                    );
-                    break :blk text.items;
-                } else "",
-                .related = if (f.related) |at|
-                    .{ .crate = c, .place = at.place, .token = @backingInt(at.token) }
-                else
-                    null,
-                .reason = @tagName(f.code),
-                .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
-            }),
+            .flow => |f| {
+                try l.in_body.append(l.keep, d);
+                try l.faults.append(l.keep, .{
+                    .cause = .{ .flow = f.code },
+                    .field = try l.candidates(c, f),
+                    .copy = f.copy,
+                    .state = f.code.state(),
+                    .codes = try flowCodes(l.keep, f.code),
+                    .left = if (f.code == .head_temporary)
+                        try headText(l.keep, c, f.origin)
+                    else if (providerFault(f))
+                        try l.provider(c, f.related, f.through)
+                    else
+                        "",
+                    .right = if (f.lengths) |pair|
+                        try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right })
+                    else if (f.code == .index_may_be_outside)
+                        try indexGuard(l.keep, c, f.origin)
+                    else if (providerFault(f))
+                        try l.provider(c, f.taken, f.moved_name)
+                    else
+                        "",
+                    .through = if (f.through == .empty) "" else l.q.text(f.through),
+                    .look_param = f.look_param,
+                    .operation = f.operation,
+                    .limit = if (f.code == .arithmetic_may_overflow or
+                        f.code == .divisor_may_be_zero or
+                        f.code == .index_may_be_outside)
+                    blk: {
+                        var text: ArrayList(u8) = .empty;
+                        try @import("items/effects.zig").describeLimit(
+                            &l.q,
+                            d,
+                            @import("effect.zig").bit(.panic),
+                            &text,
+                            l.keep,
+                        );
+                        break :blk text.items;
+                    } else "",
+                    .related = if (f.related) |at|
+                        .{ .crate = c, .place = at.place, .token = @backingInt(at.token) }
+                    else
+                        null,
+                    .reason = @tagName(f.code),
+                    .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                });
+            },
         }
     }
 };
@@ -929,6 +989,45 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
     fixes[0] = .{ .name = if (call) "call directly" else "use an ordinary function", .kind = .choice, .edits = edits };
     return fixes;
 }
+
+/// Which definitions have a fault that the report shows. A constant that has no value because of one that stands in it
+/// says nothing new, and neither does an item about a fault that its body shows. The body around a constant can give it
+/// its type, so one without a name fails too where another in that body does.
+const Repeats = struct {
+    q: *Database.Worker,
+    in_body: IdMap(Def, void) = .empty,
+    /// Those with a fault at the item.
+    at_item: IdMap(Def, void) = .empty,
+    /// Those that are cut because of one of the others. The report shows that one. If it stands around the cut, it can
+    /// come from the cut and has to stay, so such a cut is not here.
+    cut: IdMap(Def, void) = .empty,
+
+    /// All lanes are done.
+    fn init(a: A, lanes: []Lane) A.Error!Repeats {
+        var r: Repeats = .{ .q = &lanes[0].q };
+        for (lanes) |*lane| {
+            for (lane.in_body.items) |d| try r.in_body.put(a, d, {});
+            for (lane.faults.items) |f| if (f.cause == .item) try r.at_item.put(a, f.def, {});
+        }
+        for (lanes) |*lane| {
+            for (lane.faults.items) |f| {
+                if (f.cause != .cut or !r.shows(f.from) or f.from == f.def or encloses(r.q, f.from, f.def)) continue;
+                try r.cut.put(a, f.def, {});
+            }
+        }
+        return r;
+    }
+
+    fn shows(r: Repeats, d: Def) bool {
+        return r.in_body.contains(d) or r.at_item.contains(d);
+    }
+
+    fn told(r: Repeats, f: Fault) bool {
+        if (f.from == Def.none) return false;
+        if (f.from == f.def) return r.in_body.contains(f.def);
+        return (r.shows(f.from) or r.cut.contains(f.from)) and encloses(r.q, nearestNamed(r.q, f.def), f.from);
+    }
+};
 
 fn either(
     a: A,
@@ -1249,40 +1348,32 @@ fn either(
             past.?.lanes = all_reads;
         }
     }
-    // A body that two lanes read gives its reason to both.
+    for (lanes) |*lane| try lane.queries();
+    const repeats: Repeats = try .init(a, lanes);
     var told: std.StringHashMapUnmanaged(void) = .empty;
-    for (lanes) |*lane| {
-        for (lane.refused.items) |r| {
-            try told.put(
-                a,
-                try fmt.allocPrint(a, "{d} {d} {d} {s}", .{ r.crate, r.place.buffer, r.place.node, r.reason }),
-                {},
-            );
-        }
-    }
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
-    var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
+    var spots: IdMap(Spot, void) = .empty;
     var cuts: ArrayList(Fault) = .empty;
     const unsettled = try a.alloc(bool, db.offsets.len);
     @memset(unsettled, false);
     for (lanes) |*lane| {
-        try lane.queries();
         report.checked += lane.checked;
         report.watched += lane.watched;
         report.typed_ns += lane.typed_ns;
         report.flow_ns += lane.flow_ns;
         for (lane.faults.items) |problem| {
+            const site = problem.at.?;
             if (problem.cause == .item) {
-                const location = problem.at.?;
+                if (repeats.told(problem)) continue;
+                // A body that two lanes read gives its reason to both.
                 const key = try fmt.allocPrint(a, "{d} {d} {d} {s}", .{
-                    location.crate.options.id,
-                    location.place.buffer,
-                    location.place.node,
+                    site.crate.options.id,
+                    site.place.buffer,
+                    site.place.node,
                     problem.reason,
                 });
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
-            const site = problem.at.?;
             if (problem.watched) {
                 unsettled[@backingInt(site.crate.options.id)] = true;
             } else {
@@ -1302,8 +1393,8 @@ fn either(
                 {},
             );
             var fault = problem;
-            const from = states[@backingInt(problem.at.?.crate.options.id)];
-            fault.certain = problem.state == .wrong and from.root and from.whole and switch (problem.cause) {
+            const crate = states[@backingInt(site.crate.options.id)];
+            fault.certain = problem.state == .wrong and crate.root and crate.whole and switch (problem.cause) {
                 .names, .typed, .flow => true,
                 // Without a number it can be a rule of our own that broke.
                 .item => problem.codes.len != 0,
@@ -1333,10 +1424,8 @@ fn either(
     return report;
 }
 
-/// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
-/// which types can follow.
+/// Item queries write rustc's code in the reason, unless a body they need gave it: see `Within`.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
-    if (std.meta.stringToEnum(typed_tree.Code, mem.sliceTo(reason, ' '))) |code| return typedCodes(a, code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
@@ -1410,22 +1499,60 @@ fn typedCodes(a: A, code: typed_tree.Code) A.Error![]const u16 {
     };
 }
 
-fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
+fn flowCodes(a: A, code: FlowCode) A.Error![]const u16 {
     return switch (code) {
         .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
 }
 
-test "rust.check a fault of an item has a number, also when it comes from a body" {
+test "rust.check a fault of an item has the number that its reason starts with" {
     const t = testing;
     for ([_]struct { S, []const u16 }{
-        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{308} },
+        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{} },
         .{ "GapOpenInstance", &.{} }, .{ "other", &.{} },         .{ "E02045", &.{} },
     }) |case| {
         const got = try numbered(t.allocator, case[0]);
         defer t.allocator.free(got);
         try t.expectEqualSlices(u16, case[1], got);
+    }
+}
+
+test "rust.check a repeated body fault keeps its code, type and evaluation context" {
+    const Kept = @import("state.zig").Kept;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("session.zig").Session.init(a, &.{});
+    var db = try session.queries(1);
+    var q = db.worker(a, 0);
+    const d = Def.fromRaw(0);
+    const left = "K<\"a while evaluating b\">";
+    for ([_]struct { BodyCode, S, S, []const S }{
+        .{ .{ .typed = .mismatched_types }, "", "", &.{} },
+        .{ .{ .typed = .integer_out_of_range }, "u8", "", &.{} },
+        .{ .{ .typed = .mismatched_types }, "&mut i64", "`X`", &.{"X"} },
+        .{ .{ .typed = .mismatched_types }, left, "`X`", &.{"X"} },
+        .{ .{ .typed = .no_method }, "&str", "`f` while evaluating `X`", &.{ "f", "X" } },
+        .{ .{ .typed = .no_method }, "", "`f`", &.{"f"} },
+        .{ .{ .flow = .mismatched }, "", "", &.{} },
+        .{ .{ .flow = .moved }, "", "`two`", &.{"two"} },
+    }) |case| {
+        const code, const ty_text, const context, const calls = case;
+        var kept = switch (code) {
+            inline else => |c| try Kept.inBody(&q, d, c, ty_text),
+        };
+        for (calls) |name| kept = try kept.during(&q, a, name);
+        try testing.expectEqual(error.Reported, q.repeat(d, kept));
+        const found = q.behind(error.Reported).?.kept();
+        try testing.expectEqualDeep(
+            Within{ .code = code, .left = ty_text, .evaluated = context },
+            Within.read(&q, found.within).?,
+        );
+    }
+    for ([_]S{ "moved", "bound lifetimes of a trait", "E0204" }) |reason| {
+        try testing.expectEqual(error.Reported, q.fail(d, reason));
+        try testing.expectEqual(null, q.behind(error.Reported).?.within);
     }
 }
 
@@ -1447,7 +1574,7 @@ test "rust.check a check pauses only where a crate ends" {
 fn checkUnderPressure(backing: A) !void {
     // Rebuild the session each time so interning and cached queries cannot
     // remove an allocation from the next replay. Scratch uses backing directly.
-    var arena = std.heap.ArenaAllocator.init(backing);
+    var arena = heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
     var session = try @import("session.zig").Session.init(a, &.{});

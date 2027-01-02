@@ -2,6 +2,8 @@
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
+const numbers = @import("../types/numbers.zig");
+const around = @import("../names/bodies.zig").around;
 const Def = @import("../ids.zig").Def;
 const T = ty.Term;
 const mem = std.mem;
@@ -24,22 +26,6 @@ pub fn Printer(comptime Queue: type) type {
 
         const Self = @This();
 
-        /// The definition around `d`. A block that has items is none: what it holds is inside the body, closure or
-        /// constant around it.
-        fn parent(p: *Self, d: Def) ?Def {
-            const q = p.queue.q;
-            q.read(d, .shell);
-            var at = q.parent(d) orelse return null;
-            while (q.kind(at) == .module and q.name(at) == .empty) {
-                q.read(at, .shell);
-                at = switch (q.column(at, .const_context)) {
-                    .block => |body| body,
-                    else => q.parent(at) orelse return at,
-                };
-            }
-            return at;
-        }
-
         /// Whether the body of `d` is a future's: that of an `async fn` or an async closure. An `async` block is one
         /// itself.
         fn deferred(p: *Self, d: Def) bool {
@@ -59,7 +45,7 @@ pub fn Printer(comptime Queue: type) type {
             const q = p.queue.q;
             q.read(d, .shell);
             if (q.kind(d) == .impl) return p.impl(d, args);
-            const up = p.parent(d) orelse return p.w.writeAll(q.text(q.name(d)));
+            const up = around(q, d) orelse return p.w.writeAll(q.text(q.name(d)));
             if (p.omit_arguments) return p.simple(d, up, &.{});
             const g = try q.generics(d);
             if (try p.own(g, args)) |shown| {
@@ -173,10 +159,10 @@ pub fn Printer(comptime Queue: type) type {
                 given = try p.queue.normalized(given, with);
             }
             const trait: ?Def = if (said.trait) |tr| tr.def else null;
-            const home = p.parent(d) orelse return error.ImplWithoutParent;
+            const home = around(q, d) orelse return error.ImplWithoutParent;
             const near = blk: {
-                if (try p.characteristic(self)) |named| if (p.parent(named) == home) break :blk true;
-                if (trait) |tr| if (p.parent(tr) == home) break :blk true;
+                if (try p.characteristic(self)) |named| if (around(q, named) == home) break :blk true;
+                if (trait) |tr| if (around(q, tr) == home) break :blk true;
                 break :blk false;
             };
             if (near) return p.qualified(self, trait, p.ts.items(given));
@@ -277,10 +263,7 @@ pub fn Printer(comptime Queue: type) type {
                 .param => try w.writeByte('_'),
                 .re_static, .re_erased, .re_param, .re_bound => try w.writeAll("'_"),
                 .ct_param => |x| try w.writeAll(q.text(x.name)),
-                .ct_int => |x| try p.number(
-                    x.ty,
-                    @as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | (@as(u64, x.w1) << 32 | x.w0),
-                ),
+                .ct_int => |x| try p.number(x.ty, numbers.value(p.ts, x)),
                 .ct_tree => |x| try p.tree(x.ty, p.ts.items(x.fields)),
                 .ct_str => |x| try p.quoted(q.text(x.text)),
                 // rustc shows the text of the expression.
@@ -418,31 +401,21 @@ pub fn Printer(comptime Queue: type) type {
             return out.items;
         }
 
-        fn number(p: *Self, t: T, bits: u128) anyerror!void {
+        fn number(p: *Self, t: T, x: i130) anyerror!void {
             const w = p.w;
-            if (t == T.bool) return w.writeAll(if (bits != 0) "true" else "false");
+            if (t == T.bool) return w.writeAll(if (x != 0) "true" else "false");
             if (t == T.prim(.char)) {
                 try w.writeByte('\'');
-                try p.escaped(@intCast(bits), '\'');
+                try p.escaped(@intCast(x), '\'');
                 return w.writeByte('\'');
             }
-            const int = try @import("bits.zig").int(p.ts, t);
-            const unused: u7 = @intCast(128 - @as(u8, int.bits));
-            const top = @as(u128, std.math.maxInt(u128)) >> unused;
-            if (int.signed) {
-                const x = @as(i128, @bitCast(bits << unused)) >> unused;
-                const most: i128 = @intCast(top >> 1);
-                if (x == most or x == -most - 1) {
-                    try p.term(t);
-                    return w.writeAll(if (x == most) "::MAX" else "::MIN");
-                }
+            const int = numbers.integer(p.ts, t) orelse return error.GapNonInteger;
+            const all = int.range();
+            const name = if (x == all.last()) "::MAX" else if (int.signed and x == all.lo) "::MIN" else {
                 return w.print("{d}", .{x});
-            }
-            if (bits == top) {
-                try p.term(t);
-                return w.writeAll("::MAX");
-            }
-            return w.print("{d}", .{bits});
+            };
+            try p.term(t);
+            return w.writeAll(name);
         }
 
         fn quoted(p: *Self, text: []const u8) anyerror!void {

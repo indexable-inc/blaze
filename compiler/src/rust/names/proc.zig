@@ -6,6 +6,7 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const tt = @import("tt.zig");
 const defs = @import("defs.zig");
+const attributes = @import("attrs.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
 const Crate = @import("crate.zig").Crate;
@@ -219,7 +220,11 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
     var before = true;
     for (places) |own| {
         if (meta.eql(own, at)) before = false;
-        if (meta.eql(own, at) or inside(t, own.node) or word(c, own) == known("cfg") or (before and expanded(c, own))) {
+        if (meta.eql(own, at) or
+            inside(t, own.node) or
+            attributes.wordOf(c, own) == known("cfg") or
+            (before and expanded(c, own)))
+        {
             continue;
         }
         try w.attribute(own.node);
@@ -326,21 +331,12 @@ pub fn fields(t: *const tree.Tree, data: tree.Index) tree.List {
 /// Expansion has used these up by the time a later attribute runs.
 fn expanded(c: *const Crate, at: Place) bool {
     if (c.builtins.attributes.derives.contains(at)) return true;
-    const name = word(c, at) orelse return false;
+    const name = attributes.wordOf(c, at) orelse return false;
     return name == known("cfg") or name == known("derive") or name == known("derive_const");
 }
 
 fn clause(t: *const tree.Tree, n: tree.Index) bool {
     return t.tag(n) == .clause or t.tag(n) == .condition;
-}
-
-/// The path of an attribute, if that is one word.
-fn word(c: *const Crate, at: Place) ?Symbol {
-    const t = c.ast(at.buffer);
-    if (t.tag(at.node) != .attr) return null;
-    const path = t.as(.path, t.as(.attr, at.node).path);
-    if (path.global == .yes or path.segments.len != 1) return null;
-    return c.symbol(at, t.token(t.list(path.segments)[0]));
 }
 
 /// The token after the item that starts, with its attributes, at `first`.

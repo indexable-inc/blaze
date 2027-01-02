@@ -326,7 +326,7 @@ test "project.archives only the declared host symbol can link without a definiti
     const a = arena.allocator();
     var unsupported: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "windows" }} };
     try t.expectError(error.NameFault, compile.single(a, source ++ "fn main() {}", null, &unsupported));
-    try t.expectEqualStrings("invalid_attribute", unsupported.fault.?);
+    try t.expectEqualStrings("invalid_attribute", unsupported.said.fault.?);
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     inline for (.{ false, true }) |extra| {
         var out: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "macos" }} };

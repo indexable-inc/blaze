@@ -11,7 +11,7 @@ const S = []const u8;
 
 fn complete(c: *const names.Crate, out: *Product) !void {
     if (c.faults().len != 0) {
-        out.fault = @tagName(c.faults()[0].code);
+        out.said.fault = @tagName(c.faults()[0].code);
         return error.NameFault;
     }
     if (c.resolved != c.total) return error.UnresolvedNames;

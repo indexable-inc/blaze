@@ -1,6 +1,10 @@
 //! What a refusal says. Every fault enum answers `state()`, item queries say it where they report,
 //! and an error is a gap when `Gap` lists it. Whatever nobody declared a gap counts as wrong.
 const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const Def = @import("ids.zig").Def;
+const Symbol = @import("ids.zig").Symbol;
 
 pub const State = enum(u8) {
     /// We say that we do not support the construct.
@@ -23,9 +27,55 @@ pub const Reason = struct { state: State, text: []const u8 };
 
 /// A refusal that an answer keeps. Answers outlive the lane, and in a library the program, that met the refusal, so
 /// the words are a symbol: every layer has the same symbols, and they outlive all layers.
-pub const Kept = struct { state: State, reason: @import("ids.zig").Symbol };
+pub const Kept = struct {
+    state: State,
+    reason: Symbol,
+    /// As in `types/cache.Fault`.
+    from: Def = Def.none,
+    within: ?Refusal = null,
 
-/// Errors that name a construct we do not support. The test below keeps the list complete.
+    pub fn inBody(
+        q: anytype,
+        from: Def,
+        code: anytype,
+        left: []const u8,
+    ) Allocator.Error!Kept {
+        const word = @tagName(code);
+        const reason = if (left.len == 0) word else try mem.concat(q.a, u8, &.{ word, " ", left });
+        return .{
+            .state = code.state(),
+            .from = from,
+            .reason = try q.symbol(reason),
+            .within = .{
+                .code = @unionInit(Refusal.Code, @tagName(@TypeOf(code).stage), @backingInt(code)),
+                .left = try q.symbol(left),
+            },
+        };
+    }
+
+    pub fn during(k: Kept, q: anytype, a: Allocator, name: []const u8) Allocator.Error!Kept {
+        const quoted = try mem.concat(a, u8, &.{ "`", name, "`" });
+        var out = k;
+        out.reason = try appendName(q, a, k.reason, quoted);
+        if (out.within) |*r| r.evaluated = try appendName(q, a, r.evaluated, quoted);
+        return out;
+    }
+
+    fn appendName(q: anytype, a: Allocator, before: Symbol, quoted: []const u8) Allocator.Error!Symbol {
+        if (before == .empty) return q.symbol(quoted);
+        return q.symbol(try mem.concat(a, u8, &.{ q.text(before), " while evaluating ", quoted }));
+    }
+};
+
+/// The backing values of `body/typed.Code` and `flow/fault.Code` can be the same.
+pub const Refusal = struct {
+    pub const Code = union(enum) { typed: u16, flow: u16 };
+    code: Code,
+    left: Symbol,
+    evaluated: Symbol = .empty,
+};
+
+/// Errors that name a construct we do not support.
 pub const Gap = error{
     GapAbi,
     GapAdditionalModule,
@@ -171,6 +221,7 @@ pub const Gap = error{
     GapFloatLiteral,
     GapFloatRoutine,
     GapFloatRvalue,
+    GapFlow,
     GapForeignAbi,
     GapForeignName,
     GapForeignPointer,

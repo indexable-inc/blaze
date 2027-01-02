@@ -288,7 +288,7 @@ pub const Dispatch = struct {
             else
                 true;
             if (!library) {
-                queue.out.fault = try fmt.allocPrint(
+                queue.out.said.fault = try fmt.allocPrint(
                     queue.a,
                     "a module allocates and panics as the program does, so it cannot define `{s}` itself",
                     .{q.text(wanted.name)},
@@ -367,7 +367,11 @@ pub const Dispatch = struct {
         errdefer _ = self.rules.remove(d);
         slot.value_ptr.* = intrinsics.find(queue.q, d) catch |err| {
             if (err == error.GapIntrinsic) {
-                queue.out.fault = try fmt.allocPrint(queue.a, "GapIntrinsic {s}", .{queue.q.text(queue.q.name(d))});
+                queue.out.said.fault = try fmt.allocPrint(
+                    queue.a,
+                    "GapIntrinsic {s}",
+                    .{queue.q.text(queue.q.name(d))},
+                );
             }
             return err;
         };
@@ -742,12 +746,12 @@ pub fn unwritten(queue: anytype, method: ids.Def, args: T, comptime err: anytype
 pub fn missing(queue: anytype, goal: T, what: T, comptime err: anytype) anyerror {
     const waits = @import("../items/wf.zig").unexpanded(queue.q, queue.ts, goal) catch |e| return e;
     const name = if (waits) "GapUnexpandedMacro" else @errorName(err);
-    queue.out.fault = fmt.allocPrint(queue.a, "{s} {s}", .{
+    queue.out.said.fault = fmt.allocPrint(queue.a, "{s} {s}", .{
         name,
         intrinsics.typeName(queue, what) catch |e| return e,
     }) catch |e| return e;
     if (!waits) return err;
-    queue.out.step = .items;
+    queue.out.said.step = .items;
     return error.GapUnexpandedMacro;
 }
 
@@ -801,7 +805,7 @@ pub fn resolveLinkName(queue: anytype, d: ids.Def) ![]const u8 {
         {
             return err;
         }
-        queue.out.step = .items;
+        queue.out.said.step = .items;
         return error.GapUnexpandedMacro;
     };
     return normalize(queue.out.target, raw);
@@ -875,12 +879,10 @@ fn attributeText(a: A, q: *Worker, d: ids.Def, key: []const u8) !?[]const u8 {
     for (q.attrs(d)) |place| {
         const home = q.fact(d, .shell);
         const tree = &q.src(d, place).tree;
-        if (tree.tag(place.node) != .attr) continue;
+        const word = tree.attributeWord(place.node) orelse continue;
         const attr = tree.as(.attr, place.node);
-        const segments = tree.list(tree.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
         const v = home.view(place.buffer);
-        if (!mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), key)) continue;
+        if (!mem.eql(u8, v.word(@backingInt(word)), key)) continue;
         const i = @backingInt(attr.args.start);
         if (result != null or @backingInt(attr.args.end) - i != 2 or v.tokens.tags[i] != .eq) {
             return error.GapForeignName;

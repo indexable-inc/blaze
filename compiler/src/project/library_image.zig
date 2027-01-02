@@ -174,7 +174,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             var product: mono.Product = .{
                 .target = @import("../codegen/executable.zig").Target.aarch64_macos.convention(),
             };
-            errdefer std.debug.print("{s}: {?s}\n", .{ program, product.fault });
+            errdefer std.debug.print("{s}: {?s}\n", .{ program, product.said.fault });
             const text = try std.mem.concat(
                 mem,
                 u8,

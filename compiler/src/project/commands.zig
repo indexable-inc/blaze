@@ -3629,7 +3629,7 @@ fn checkedProgram(
     } else null;
     if (refused) |err| {
         if (entry != null or optimization.function != null) {
-            try diagnostics.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
+            try diagnostics.print("not built: {s}\n", .{product.said.fault orelse @errorName(err)});
             if (product.at != Def.none and !product.at.isMade()) {
                 if (try db.crates.unkept[product.at.crate].find(
                     db.crates.unkept[product.at.crate].row(product.at).place,
@@ -3641,7 +3641,7 @@ fn checkedProgram(
             }
             return null;
         }
-        try missing(a, target, db, root, workers, diagnostics, product.fault orelse @errorName(err), stopped);
+        try missing(a, target, db, root, workers, diagnostics, product.said.fault orelse @errorName(err), stopped);
         return null;
     }
     if (policy) |limits| {
@@ -3928,7 +3928,7 @@ fn missing(
         .coverage = &coverage,
         .from = .entry,
     }) catch |err| {
-        return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
+        return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.said.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
     const Cause = struct {
@@ -4183,6 +4183,58 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         .{ .src = "pub fn f() { let x: u8; let y = x; }", .code = 1, .text = "error[E0381]: " },
         .{ .src = "pub enum E { A = 1isize, B = -2 } pub fn f() {}", .code = 0, .text = "" },
         .{ .src = "pub enum E { A = 1i64 } pub fn f() {}", .code = 1, .text = "error[E0308]: " },
+        .{
+            .src = "pub struct K<const N: u8>; pub fn f(_: K<256>) {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`",
+        },
+        .{
+            .src = "pub type A = [u8; 0x1_0000_0000_0000_0005]; pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `usize`",
+        },
+        .{
+            .src = "struct R; impl R { const X: u8 = 256; } pub const A: u8 = R::X; pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`, while evaluating `X`",
+        },
+        .{
+            .src = "pub struct K<const N: usize>; pub fn f(_: K<-1>) {}",
+            .code = 1,
+            .text = "due to 1 error",
+        },
+        // Its item and its body say the same of it.
+        .{
+            .src = "pub struct K<const N: u8>; pub struct S { pub x: K<256> } pub fn f() {}",
+            .code = 1,
+            .text = "due to 1 error",
+        },
+        // So do the constants around it.
+        .{
+            .src = "pub struct K<const N: u8>; pub fn g(_: K<{ let _k: K<256>; 1 }>) {} pub fn f() {}",
+            .code = 1,
+            .text = "due to 1 error",
+        },
+        .{
+            .src = "pub const fn bad() -> u8 { 256 } pub struct K<const N: u8>; pub fn f(_: K<{ bad() }>) {}",
+            .code = 1,
+            .text = "this number does not fit in `u8`, while evaluating `bad`",
+        },
+        .{
+            .src = "pub const fn bad() -> u8 { 256 } pub static W: u8 = bad(); pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`, while evaluating `bad`",
+        },
+        .{
+            .src = "struct R; impl R { const X: u8 = 256; } pub struct K<const N: u8>; pub fn f(_: K<{ R::X }>) {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`, while evaluating `X`",
+        },
+        .{
+            .src = "struct R; impl R { const X: u8 = 256; } #[repr(u8)] pub enum E { A = R::X } pub fn f() {}",
+            .code = 1,
+            .text = "error: this number does not fit in `u8`, while evaluating `X`",
+        },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
