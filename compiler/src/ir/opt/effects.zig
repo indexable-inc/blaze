@@ -44,8 +44,12 @@ pub const Cache = struct {
     in_cycle: ArrayListUnmanaged(bool) = .empty,
     /// Previous DFS entry node of `u`'s cyclic SCC (or `NONE_U32` when acyclic).
     scc_entry: ArrayListUnmanaged(u32) = .empty,
+    /// Previous `0..n-1` DFS root that first discovered `u`'s cyclic SCC (or `NONE_U32` when acyclic).
+    scc_root: ArrayListUnmanaged(u32) = .empty,
     /// Previous structural digest of `u`'s cyclic SCC members and intra-SCC edges.
     scc_sig: ArrayListUnmanaged(u64) = .empty,
+    /// Optional per-function mask of Build-1 cyclic SCC entry nodes preserved during cross-round replay.
+    replay_scc_seed: []const bool = &.{},
     callers_offsets: []usize = &.{},
     callers_data: []u32 = &.{},
     callers_dirty: bool = true,
@@ -92,17 +96,20 @@ pub const Cache = struct {
             try c.was_residual.ensureTotalCapacity(ca, n);
             try c.in_cycle.ensureTotalCapacity(ca, n);
             try c.scc_entry.ensureTotalCapacity(ca, n);
+            try c.scc_root.ensureTotalCapacity(ca, n);
             try c.scc_sig.ensureTotalCapacity(ca, n);
             c.facts.items.len = n;
             c.callees.items.len = n;
             c.was_residual.items.len = n;
             c.in_cycle.items.len = n;
             c.scc_entry.items.len = n;
+            c.scc_root.items.len = n;
             c.scc_sig.items.len = n;
             @memset(c.callees.items[old_n..n], &.{});
             @memset(c.was_residual.items[old_n..n], false);
             @memset(c.in_cycle.items[old_n..n], false);
             @memset(c.scc_entry.items[old_n..n], math.maxInt(u32));
+            @memset(c.scc_root.items[old_n..n], math.maxInt(u32));
             @memset(c.scc_sig.items[old_n..n], 0);
             for (funcs[old_n..n], c.facts.items[old_n..n]) |*f, *out| out.* = baseAttr(f);
             c.callers_dirty = true;
@@ -112,6 +119,7 @@ pub const Cache = struct {
             c.was_residual.items.len = n;
             c.in_cycle.items.len = n;
             c.scc_entry.items.len = n;
+            c.scc_root.items.len = n;
             c.scc_sig.items.len = n;
             c.callers_dirty = true;
         }
@@ -460,16 +468,20 @@ pub const Cache = struct {
         // 1. Lightweight edge-only `0..n-1` DFS over `in_res` to record exact discovery rank
         // (determines the exact entry node of every cyclic SCC as in full `infer()`).
         const disc_rank = try s.alloc(u32, n);
+        const disc_root = try s.alloc(u32, n);
         @memset(disc_rank, NONE_U32);
+        @memset(disc_root, NONE_U32);
         {
             const Frame = struct { id: u32, next: usize = 0 };
             const stack = try s.alloc(Frame, res_count);
             var next_rank: u32 = 0;
             for (0..n) |root| {
                 if (!in_res[root] or disc_rank[root] != NONE_U32) continue;
+                const root_u32: u32 = @intCast(root);
                 disc_rank[root] = next_rank;
+                disc_root[root] = root_u32;
                 next_rank += 1;
-                stack[0] = .{ .id = @intCast(root) };
+                stack[0] = .{ .id = root_u32 };
                 var depth: usize = 1;
                 while (depth != 0) {
                     const top = &stack[depth - 1];
@@ -479,6 +491,7 @@ pub const Cache = struct {
                         top.next += 1;
                         if (!in_res[v] or disc_rank[v] != NONE_U32) continue;
                         disc_rank[v] = next_rank;
+                        disc_root[v] = root_u32;
                         next_rank += 1;
                         stack[depth] = .{ .id = v };
                         depth += 1;
@@ -549,18 +562,25 @@ pub const Cache = struct {
                     const start: u32 = @intCast(scc_members.items.len);
                     var best_entry: u32 = u;
                     var best_rank: u32 = disc_rank[u];
+                    var seeded_entry: u32 = NONE_U32;
+                    var seeded_count: u32 = 0;
                     while (true) {
                         ts_len -= 1;
                         const w = tarjan_stack[ts_len];
                         on_stack[w] = false;
                         scc_of[w] = cid;
                         scc_members.appendAssumeCapacity(w);
+                        if (w < c.replay_scc_seed.len and c.replay_scc_seed[w]) {
+                            seeded_entry = w;
+                            seeded_count += 1;
+                        }
                         if (disc_rank[w] < best_rank) {
                             best_rank = disc_rank[w];
                             best_entry = w;
                         }
                         if (w == u) break;
                     }
+                    if (seeded_count == 1) best_entry = seeded_entry;
                     const end: u32 = @intCast(scc_members.items.len);
                     var is_cyc = (end - start) > 1;
                     if (!is_cyc) {
@@ -667,6 +687,7 @@ pub const Cache = struct {
                         need_eval[u] = true;
                         c.in_cycle.items[u] = false;
                         c.scc_entry.items[u] = NONE_U32;
+                        c.scc_root.items[u] = NONE_U32;
                         c.scc_sig.items[u] = 0;
                     }
                     if (need_eval[u]) {
@@ -700,6 +721,7 @@ pub const Cache = struct {
                     }
                     c.in_cycle.items[u] = true;
                     c.scc_entry.items[u] = entry;
+                    c.scc_root.items[u] = disc_root[entry];
                     c.scc_sig.items[u] = sig;
                 }
                 if (!eval_cyc) continue;

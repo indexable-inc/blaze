@@ -1983,14 +1983,15 @@ test "cross-round speed cache restores unchanged functions without opening opt-1
         }
     }
 
-    // 3. 1-line leaf edit restores all 18 untouched helpers via Tier 2 without opening `opt-1`, bit-identical to cold.
+    // 3. 1-line leaf edit restores all 20 untouched functions (`edited_leaf` is `.never` opaque barrier)
+    //    via Tier 2 without opening `opt-1`, bit-identical to cold.
     const edit_mod = try buildMod(a, 29, false);
     {
         var s: Session = .{ .home = home, .io = t.io, .target = "x86_64_linux", .cpu = .{}, .options = opts };
         defer s.deinit();
         const actual = try optimizeCached(a, t.allocator, &edit_mod.m, .speed, executable.host_vectors, &s, false);
         const expected = try optimized(a, t.allocator, &edit_mod.m, .speed);
-        try t.expectEqual(@as(usize, 19), s.cross_round_hits);
+        try t.expectEqual(@as(usize, 20), s.cross_round_hits);
         try t.expect(!s.pack_loaded);
         for (expected.functions.items, actual.functions.items) |*x, *y| {
             try t.expectEqual(digest.of(x), digest.of(y));

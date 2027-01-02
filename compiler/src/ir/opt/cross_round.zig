@@ -48,9 +48,10 @@ const driver = @import("driver.zig");
 const loop_lanes = @import("loop_lanes.zig");
 const loop_unroll = @import("loop_unroll.zig");
 const slp = @import("slp.zig");
+const hash = std.hash;
 
 const snapshot_magic = [4]u8{ 'B', 'X', 'R', '1' };
-const snapshot_version: u32 = 13;
+const snapshot_version: u32 = 14;
 const max_fixed_nodes: usize = 256;
 const max_fixed_depth: u8 = 8;
 const max_use_fixpoint_iters: usize = 16;
@@ -77,6 +78,8 @@ pub const PreFn = struct {
     absent: bool = true,
     local_hash: [32]u8 = @splat(0),
     name_hash: u64 = 0,
+    /// Exact digest of callee-visible signature/attributes/profile/root-pin metadata for barrier matching.
+    sig_hash: u64 = 0,
     ref_fns_start: u32 = 0,
     ref_fns_len: u32 = 0,
     effects_scc_entry: u32 = NONE,
@@ -89,6 +92,9 @@ pub const PreFn = struct {
     active_rounds: u32 = 0,
     r0_effects: ssa.Attributes = .{},
     root_pinned: bool = false,
+    init_silent: bool = false,
+    /// True when `peval`'s interpreter ever entered this function in Build 1.
+    peval_attempted: bool = false,
     needs_cone: bool = false,
     /// True when a `Clean_inside` caller calling this function still needs it in `Cone(Dirty)`
     /// even without inlining (cyclic SCC, changing `effects`, or changing `silentBody`).
@@ -129,6 +135,7 @@ pub const SurvFn = struct {
     mid_global_overlap: u64,
     final_rodata_overlap: u64,
     final_global_overlap: u64,
+    tail_cycle_hit: bool = false,
 };
 
 pub const Snapshot = struct {
@@ -168,6 +175,8 @@ pub const Snapshot = struct {
     pre_ref_fns: []const u32 = &.{},
     edge_deltas: []const inliner.InlineHook.EdgeDelta = &.{},
     inlined_edges: []const inliner.InlineHook.InlinedEdge = &.{},
+    scc_entries: []const inliner.InlineHook.SccEntry = &.{},
+    effects_scc_entries: []const inliner.InlineHook.SccEntry = &.{},
     sensitive_fns: []const u32 = &.{},
     round_growth: []const inliner.InlineHook.RoundGrowth = &.{},
     rodata_witnesses: []const OffsetWitness = &.{},
@@ -203,8 +212,10 @@ pub const Recorder = struct {
     post_final_effects: []ssa.Attributes = &.{},
     first_round_effects: []ssa.Attributes = &.{},
     effects_changed_in_rounds: []bool = &.{},
+    effects_scc_entries: ArrayListUnmanaged(inliner.InlineHook.SccEntry) = .empty,
     pre_silent: []bool = &.{},
     peval_modified: []bool = &.{},
+    tail_cycle_modified: []bool = &.{},
     num_rounds: u16 = 0,
 
     pub fn initInPlace(
@@ -230,7 +241,9 @@ pub const Recorder = struct {
             .pre_call_off = pre_index.pre_call_off,
             .pre_call_data = pre_index.pre_call_data,
         };
-        self.peval_hook = .{ .mode = .record, .a = a };
+        const peval_attempted = try a.alloc(u8, self.n_pre);
+        @memset(peval_attempted, 0);
+        self.peval_hook = .{ .mode = .record, .a = a, .attempted_fns = peval_attempted };
         self.cmp_info = .{};
         self.abi_hook = .{ .mode = .record, .a = a };
         self.short_copies_masks_rel_off = NONE;
@@ -244,11 +257,13 @@ pub const Recorder = struct {
         self.post_final_effects = &.{};
         self.first_round_effects = &.{};
         self.effects_changed_in_rounds = &.{};
+        self.effects_scc_entries = .empty;
         self.pre_silent = try a.alloc(bool, self.n_pre);
         for (module.functions.items, self.pre_silent) |*f, *dst| {
             dst.* = !f.absent() and f.machine == null and inliner.silentBody(module, f);
         }
         self.peval_modified = &.{};
+        self.tail_cycle_modified = &.{};
         self.num_rounds = 0;
     }
 
@@ -333,20 +348,38 @@ pub const Recorder = struct {
         }
     }
 
-    /// Tracks whether any function's `effects` changed across `rounds 0..K`.
-    pub fn noteRoundEffects(self: *Recorder, facts: ssa.CalleeFacts) !void {
+    /// Tracks whether any function's `effects` changed across `rounds 0..K` and records cyclic SCC entry nodes.
+    pub fn noteRoundEffects(self: *Recorder, round: usize, cache: *const effects.Cache) !void {
         const a = self.arena.allocator();
+        const facts = cache.facts.items;
         const lim = @min(facts.len, self.n_pre);
         if (self.first_round_effects.len == 0) {
             self.first_round_effects = try a.dupe(ssa.Attributes, facts[0..lim]);
             self.effects_changed_in_rounds = try a.alloc(bool, self.n_pre);
             @memset(self.effects_changed_in_rounds, false);
-            return;
+        } else {
+            const n = @min(lim, self.first_round_effects.len);
+            for (0..n) |i| {
+                if (!meta.eql(facts[i], self.first_round_effects[i])) self.effects_changed_in_rounds[i] = true;
+            }
         }
-        const n = @min(lim, self.first_round_effects.len);
-        for (0..n) |i| {
-            if (!meta.eql(facts[i], self.first_round_effects[i])) self.effects_changed_in_rounds[i] = true;
+        const round_u16: u16 = @intCast(@min(round, math.maxInt(u16)));
+        const cyc_lim = @min(cache.in_cycle.items.len, @min(cache.scc_entry.items.len, cache.scc_root.items.len));
+        for (0..cyc_lim) |u| {
+            if (cache.in_cycle.items[u] and cache.scc_entry.items[u] == u) {
+                const root = cache.scc_root.items[u];
+                try self.effects_scc_entries.append(a, .{
+                    .round = round_u16,
+                    .entry = @intCast(u),
+                    .root = if (root < cyc_lim) root else @intCast(u),
+                });
+            }
         }
+    }
+
+    pub fn noteTailCycle(self: *Recorder, mod: []const bool) !void {
+        const a = self.arena.allocator();
+        self.tail_cycle_modified = try a.dupe(bool, mod);
     }
 
     /// Captures exact `effects` at each Phase 2 boundary (`post_mid`, `pre_final`, `post_final`).
@@ -530,6 +563,7 @@ pub const Recorder = struct {
                     final_gl_ov,
                 .final_rodata_overlap = final_ro_ov,
                 .final_global_overlap = final_gl_ov,
+                .tail_cycle_hit = i < self.tail_cycle_modified.len and self.tail_cycle_modified[i],
             });
         }
 
@@ -564,6 +598,8 @@ pub const Recorder = struct {
             pf.r0_meta_insts = if (i < r0_meta_insts.len) r0_meta_insts[i] else pf.r0_insts;
             pf.active_rounds = if (i < active_rounds.len) active_rounds[i] else 0;
             pf.r0_effects = if (i < self.first_round_effects.len) self.first_round_effects[i] else .{};
+            pf.init_silent = i < self.pre_silent.len and self.pre_silent[i];
+            pf.peval_attempted = i < self.peval_hook.attempted_fns.len and self.peval_hook.attempted_fns[i] != 0;
             const survived_mid = i < module.functions.items.len and !module.functions.items[i].absent();
             const sil_diff = (i < sil_chg.len and sil_chg[i]) or
                 (i < self.pre_silent.len and i < init_sil.len and self.pre_silent[i] != init_sil[i]);
@@ -573,7 +609,8 @@ pub const Recorder = struct {
                 (i < ever_rec.len and ever_rec[i]) or
                 sil_diff or
                 (i < prof_chg.len and prof_chg[i]) or
-                (i < eff_chg.len and eff_chg[i]);
+                (i < eff_chg.len and eff_chg[i]) or
+                pf.peval_attempted;
             pf.edge_must_follow = must_follow;
             pf.peval_hit = i < self.peval_modified.len and self.peval_modified[i];
             pf.needs_cone = must_follow or
@@ -642,6 +679,8 @@ pub const Recorder = struct {
             .pre_ref_fns = self.pre_index.ref_fns,
             .edge_deltas = self.inline_hook.edge_deltas.items,
             .inlined_edges = self.inline_hook.inlined_edges.items,
+            .scc_entries = self.inline_hook.scc_entries.items,
+            .effects_scc_entries = self.effects_scc_entries.items,
             .sensitive_fns = self.inline_hook.sensitive_fns.items,
             .round_growth = self.inline_hook.round_growth.items,
             .rodata_witnesses = rodata_witnesses,
@@ -1170,7 +1209,7 @@ fn rodataOverlapHash(scratch: Allocator, f: *const Function) Allocator.Error!u64
             return if (x.off != y.off) x.off < y.off else x.local < y.local;
         }
     }.less);
-    var h = std.hash.Wyhash.init(0);
+    var h = hash.Wyhash.init(0);
     var overlaps: u32 = 0;
     for (spans, 0..) |x, idx| {
         for (spans[idx + 1 ..]) |y| {
@@ -1205,7 +1244,7 @@ fn globalOverlapHash(
             return x.off < y.off;
         }
     }.less);
-    var h = std.hash.Wyhash.init(0);
+    var h = hash.Wyhash.init(0);
     var overlaps: u32 = 0;
     for (entries, 0..) |x, idx| {
         const piece_a = if (pieces.len != 0) findGlobalPiece(pieces, x.off) else null;
@@ -1340,13 +1379,24 @@ fn buildPreIndex(a: Allocator, m: *const Module, team: ?*ssa.jobs.Team) !PreInde
             const m_ptr = self.module;
             const f = &m_ptr.functions.items[id];
             self.pre_fns[id].absent = false;
-            self.pre_fns[id].name_hash = std.hash.Wyhash.hash(0, f.name);
+            self.pre_fns[id].name_hash = hash.Wyhash.hash(0, f.name);
+            var sh = hash.Wyhash.init(0);
+            digest.add(&sh, .{
+                f.machine != null,
+                f.param_count,
+                f.ret_type,
+                f.convention,
+                f.attrs.cold,
+                f.attrs.noreturn_,
+                f.attrs.inlining,
+                f.profile_count,
+                f.profile_cold,
+                self.root_flags[id],
+            });
+            digest.add(&sh, f.param_types[0..f.param_count]);
+            self.pre_fns[id].sig_hash = sh.final();
             self.pre_fns[id].root_pinned = self.root_flags[id] != 0;
             if (f.machine) |mach| {
-                if (mach.fields.len != 0) {
-                    self.uncacheable[id] = true;
-                    return;
-                }
                 var refs: LocalRefs = .{};
                 var h = Hash.init(.{});
                 digest.add(&h, @as(u8, 1));
@@ -1371,6 +1421,7 @@ fn buildPreIndex(a: Allocator, m: *const Module, team: ?*ssa.jobs.Team) !PreInde
                     mach.one,
                     mach.cfi.len,
                     mach.refs.len,
+                    mach.fields.len,
                 });
                 digest.add(&h, mach.code);
                 for (mach.cfi) |c| {
@@ -1397,15 +1448,35 @@ fn buildPreIndex(a: Allocator, m: *const Module, team: ?*ssa.jobs.Team) !PreInde
                         },
                     }
                 }
+                for (mach.fields) |field| {
+                    digest.add(&h, .{ field.data, field.kind, field.addend, meta.activeTag(field.target) });
+                    if (field.data) {
+                        digest.add(&h, try refs.globals.intern(scratch, field.at));
+                    } else {
+                        digest.add(&h, field.at);
+                    }
+                    switch (field.target) {
+                        .code => |off| digest.add(&h, off),
+                        .global => |off| digest.add(&h, try refs.globals.intern(scratch, off)),
+                        .absolute => |val| digest.add(&h, val),
+                        .symbol => |sym| {
+                            if (sym >= m_ptr.extern_syms.items.len) {
+                                self.uncacheable[id] = true;
+                                return;
+                            }
+                            digest.add(&h, try refs.externs.intern(scratch, sym));
+                            digest.add(&h, m_ptr.extern_syms.items[sym]);
+                        },
+                        .thread => |th| {
+                            digest.add(&h, try refs.threads.intern(scratch, th.number));
+                            digest.add(&h, th.offset);
+                        },
+                        .tls_index => {},
+                    }
+                }
                 h.final(&self.pre_fns[id].local_hash);
                 const fns_slice = refs.fns.slice();
                 if (fns_slice.len != 0) self.fn_refs_fns[id] = try out_a.dupe(u32, fns_slice);
-                const ro_slice = refs.rodata.slice();
-                if (ro_slice.len != 0) self.fn_rodata_refs[id] = try out_a.dupe(u32, ro_slice);
-                const gl_slice = refs.globals.slice();
-                if (gl_slice.len != 0) self.fn_global_refs[id] = try out_a.dupe(u32, gl_slice);
-                const th_slice = refs.threads.slice();
-                if (th_slice.len != 0) self.fn_thread_refs[id] = try out_a.dupe(u32, th_slice);
                 return;
             }
             if (f.insts.len == 0) {
@@ -1533,7 +1604,7 @@ fn buildPreIndex(a: Allocator, m: *const Module, team: ?*ssa.jobs.Team) !PreInde
         pre_fns[i].ref_fns_len = @intCast(s.len);
         @memcpy(ref_fns[cursor..][0..s.len], s);
         cursor += s.len;
-        if (uncacheable[i] or pre_fns[i].absent) continue;
+        if (uncacheable[i] or pre_fns[i].absent or m.functions.items[i].machine != null) continue;
         for (fn_rodata_refs[i], 0..) |off, idx| {
             const gop = try rodata_owners.getOrPut(a, off);
             if (!gop.found_existing) gop.value_ptr.* = .{};
@@ -1910,6 +1981,8 @@ fn encodeSnapshot(w: *squeeze.Writer, s: *const Snapshot) Allocator.Error!void {
     try w.all(s.pre_ref_fns);
     try writeSlice(w, inliner.InlineHook.EdgeDelta, s.edge_deltas);
     try writeSlice(w, inliner.InlineHook.InlinedEdge, s.inlined_edges);
+    try writeSlice(w, inliner.InlineHook.SccEntry, s.scc_entries);
+    try writeSlice(w, inliner.InlineHook.SccEntry, s.effects_scc_entries);
     const sflen: u32 = @intCast(s.sensitive_fns.len);
     try w.one(u32, &sflen);
     try w.all(s.sensitive_fns);
@@ -1937,6 +2010,7 @@ fn encodeSnapshot(w: *squeeze.Writer, s: *const Snapshot) Allocator.Error!void {
         try w.one(u64, &sv.mid_global_overlap);
         try w.one(u64, &sv.final_rodata_overlap);
         try w.one(u64, &sv.final_global_overlap);
+        try w.one(bool, &sv.tail_cycle_hit);
     }
     const plen: u32 = @intCast(s.abi_witness_pool.len);
     try w.one(u32, &plen);
@@ -2003,6 +2077,8 @@ fn decodeSnapshot(a: Allocator, bytes: []const u8) !Snapshot {
     s.pre_ref_fns = rbuf;
     s.edge_deltas = try readSlice(&r, a, inliner.InlineHook.EdgeDelta);
     s.inlined_edges = try readSlice(&r, a, inliner.InlineHook.InlinedEdge);
+    s.scc_entries = try readSlice(&r, a, inliner.InlineHook.SccEntry);
+    s.effects_scc_entries = try readSlice(&r, a, inliner.InlineHook.SccEntry);
     const sflen = try r.one(a, u32);
     const sfbuf = try a.alloc(u32, sflen);
     try r.all(u32, sfbuf);
@@ -2032,6 +2108,7 @@ fn decodeSnapshot(a: Allocator, bytes: []const u8) !Snapshot {
         sv.mid_global_overlap = try r.one(a, u64);
         sv.final_rodata_overlap = try r.one(a, u64);
         sv.final_global_overlap = try r.one(a, u64);
+        sv.tail_cycle_hit = try r.one(a, bool);
     }
     s.surviving = sbuf;
     const plen = try r.one(a, u32);
@@ -2080,23 +2157,41 @@ fn decodeSnapshot(a: Allocator, bytes: []const u8) !Snapshot {
         if (pf.order_scc_entry != NONE and pf.order_scc_entry >= s.n_pre) return error.OutOfStep;
     }
     var prev_delta_round: u16 = 0;
-    var prev_edge_cnt: AutoHashMapUnmanaged(u64, u8) = .empty;
+    var prev_edge_state: AutoHashMapUnmanaged(u64, u8) = .empty;
     for (s.edge_deltas, 0..) |d, idx| {
         if (idx != 0 and d.round < prev_delta_round) return error.OutOfStep;
         prev_delta_round = d.round;
         if (d.caller >= n_with_clones or d.callee >= n_with_clones) return error.OutOfStep;
-        if (d.old_cnt > 2 or d.new_cnt > 2 or d.old_cnt == d.new_cnt) return error.OutOfStep;
+        if (d.old_cnt > 2 or d.new_cnt > 2) return error.OutOfStep;
+        if (d.old_cnt == d.new_cnt and d.old_direct == d.new_direct) return error.OutOfStep;
+        if ((d.old_cnt == 0 and d.old_direct) or (d.new_cnt == 0 and d.new_direct)) return error.OutOfStep;
         const edge_key: u64 = (@as(u64, d.caller) << 32) | d.callee;
-        const cur_cnt: u8 = prev_edge_cnt.get(edge_key) orelse 0;
-        if (d.old_cnt != cur_cnt) return error.OutOfStep;
-        if (d.new_cnt != 0) {
-            try prev_edge_cnt.put(a, edge_key, d.new_cnt);
+        const old_state: u8 = d.old_cnt | (@as(u8, @intFromBool(d.old_direct)) << 2);
+        const new_state: u8 = d.new_cnt | (@as(u8, @intFromBool(d.new_direct)) << 2);
+        const cur_state: u8 = prev_edge_state.get(edge_key) orelse 0;
+        if (old_state != cur_state) return error.OutOfStep;
+        if (new_state != 0) {
+            try prev_edge_state.put(a, edge_key, new_state);
         } else {
-            _ = prev_edge_cnt.remove(edge_key);
+            _ = prev_edge_state.remove(edge_key);
         }
     }
     for (s.inlined_edges) |e| {
         if (e.caller >= n_with_clones or e.callee >= n_with_clones) return error.OutOfStep;
+    }
+    for ([_][]const inliner.InlineHook.SccEntry{ s.scc_entries, s.effects_scc_entries }) |scc_list| {
+        var prev_scc_round: u16 = 0;
+        var seen_scc: AutoHashMapUnmanaged(u64, void) = .empty;
+        for (scc_list, 0..) |se, idx| {
+            if (se.round >= s.num_rounds) return error.OutOfStep;
+            if (idx != 0 and se.round < prev_scc_round) return error.OutOfStep;
+            prev_scc_round = se.round;
+            const id_lim = if (se.round == 0) s.n_pre else n_with_clones;
+            if (se.entry >= id_lim or se.root >= id_lim) return error.OutOfStep;
+            const skey: u64 = (@as(u64, se.round) << 32) | se.entry;
+            const gop = try seen_scc.getOrPut(a, skey);
+            if (gop.found_existing) return error.OutOfStep;
+        }
     }
     for (s.surviving) |sv| {
         if (sv.fn_id >= s.n_post) return error.OutOfStep;
@@ -2206,12 +2301,29 @@ const HashBucket = struct { first: u32 = NONE };
 const MatchState = struct {
     match_2_to_1: []u32,
     match_1_to_2: []u32,
+    barrier_2_to_1: []u32,
+    barrier_1_to_2: []u32,
+    /// `0` = not a barrier, `1` = `fn_ptr`-only barrier, `2` = full opaque callee barrier.
+    barrier_kind: []u8,
+    /// True for `Clean` nodes that transitively reach an active barrier (must be pulled into `Cone(Dirty)` if called by `Dirty`).
+    barrier_ancestors: []bool,
     is_dirty: []bool,
     in_cone: []bool,
     dirty_count: usize = 0,
     cone_count: usize = 0,
     live_count: usize = 0,
+    barrier_count: usize = 0,
+    /// Minimum `id2` of any `Clean` ancestor of an active barrier (`NONE` when no active barriers).
+    min_barrier_anc: u32 = NONE,
 };
+
+fn hasPreCall(pre2: *const PreIndex, caller2: u32, callee2: u32) bool {
+    if (caller2 + 1 >= pre2.pre_call_off.len) return false;
+    for (pre2.pre_call_data[pre2.pre_call_off[caller2]..pre2.pre_call_off[caller2 + 1]]) |c| {
+        if (c == callee2) return true;
+    }
+    return false;
+}
 
 fn refsCompatible(
     s1: *const Snapshot,
@@ -2585,6 +2697,14 @@ fn matchAndClose(
     @memset(match_2_to_1, NONE);
     const match_1_to_2 = try scratch.alloc(u32, n1);
     @memset(match_1_to_2, NONE);
+    const barrier_2_to_1 = try scratch.alloc(u32, n2);
+    @memset(barrier_2_to_1, NONE);
+    const barrier_1_to_2 = try scratch.alloc(u32, n1);
+    @memset(barrier_1_to_2, NONE);
+    const barrier_kind = try scratch.alloc(u8, n2);
+    @memset(barrier_kind, 0);
+    const barrier_ancestors = try scratch.alloc(bool, n2);
+    @memset(barrier_ancestors, false);
 
     const live_count = try seedStructuralMatching(
         scratch,
@@ -2596,6 +2716,153 @@ fn matchAndClose(
         match_2_to_1,
         match_1_to_2,
     );
+
+    const can_barriers = canPruneCleanEdges(s1) and forced_dirty_1.len == 0;
+    const barrier_blocked_1 = try scratch.alloc(bool, n1);
+    @memset(barrier_blocked_1, !can_barriers);
+    var b1_direct_edges: AutoHashMapUnmanaged(u64, void) = .empty;
+    if (can_barriers) {
+        for (s1.pre_fns, 0..) |pf1, i| {
+            barrier_blocked_1[i] = pf1.absent or
+                forced_1[i] or
+                pf1.peval_attempted or
+                pf1.effects_scc_entry != NONE or
+                pf1.order_scc_entry != NONE;
+        }
+        if (s1.has_personality and s1.personality_id < n1) barrier_blocked_1[s1.personality_id] = true;
+        for (s1.clones[0..s1.clone_count]) |cl| {
+            if (cl.creator < n1) barrier_blocked_1[cl.creator] = true;
+            if (cl.key.target < n1) barrier_blocked_1[cl.key.target] = true;
+        }
+        for (s1.redirects) |redir| {
+            if (redir.caller < n1) barrier_blocked_1[redir.caller] = true;
+        }
+        for (s1.blocked_specs) |bs| {
+            if (bs.caller < n1) barrier_blocked_1[bs.caller] = true;
+            if (bs.target < n1) barrier_blocked_1[bs.target] = true;
+        }
+        for (s1.peval_tables) |pt| {
+            if (pt.fn_id < n1) barrier_blocked_1[pt.fn_id] = true;
+        }
+        for (s1.edge_deltas) |d| {
+            if (d.new_direct and d.caller < n1 and d.callee < n1) {
+                try b1_direct_edges.put(scratch, (@as(u64, d.caller) << 32) | d.callee, {});
+            }
+        }
+    }
+
+    const devirt_target_2 = try scratch.alloc(bool, n2);
+    @memset(devirt_target_2, false);
+    for (module.devirt.targets) |t| {
+        if (t.callee < n2) devirt_target_2[t.callee] = true;
+    }
+
+    const Barrier = struct {
+        fn classify(
+            mod: *const Module,
+            snap: *const Snapshot,
+            pre: *const PreIndex,
+            blocked_1: []const bool,
+            devirt_2: []const bool,
+            id2: u32,
+            id1: u32,
+        ) u8 {
+            if (id1 >= snap.n_pre or id2 >= pre.pre_fns.len or blocked_1[id1]) return 0;
+            const pf2 = pre.pre_fns[id2];
+            const pf1 = snap.pre_fns[id1];
+            if (pf2.absent or pre.uncacheable[id2]) return 0;
+            const f2 = &mod.functions.items[id2];
+            if (f2.machine != null or f2.insts.len == 0 or f2.blocks.items.len == 0) return 0;
+            if (pf2.effects_scc_entry != NONE or pf2.order_scc_entry != NONE) return 0;
+            if (pf2.sig_hash != pf1.sig_hash) return 0;
+            if (!pf1.needs_cone and inliner.silentBody(mod, f2) == pf1.init_silent) return 2;
+            if (devirt_2[id2]) return 0;
+            return 1;
+        }
+    };
+
+    // Seed barriers for directly edited functions via 1-to-1 caller reference-slot consensus
+    // (works even when function names are empty/stripped), falling back to unique non-empty `name_hash`.
+    if (can_barriers) {
+        const AMBIG: u32 = NONE - 1;
+        const cand_2_to_1 = try scratch.alloc(u32, n2);
+        @memset(cand_2_to_1, NONE);
+        const cand_1_to_2 = try scratch.alloc(u32, n1);
+        @memset(cand_1_to_2, NONE);
+        for (0..n2) |i| {
+            const c1 = match_2_to_1[i];
+            if (c1 == NONE) continue;
+            const pf2 = pre2.pre_fns[i];
+            const pf1 = s1.pre_fns[c1];
+            if (pf2.ref_fns_len != pf1.ref_fns_len) continue;
+            const refs2 = pre2.ref_fns[pf2.ref_fns_start..][0..pf2.ref_fns_len];
+            const refs1 = s1.pre_ref_fns[pf1.ref_fns_start..][0..pf1.ref_fns_len];
+            for (refs2, refs1) |v2, v1| {
+                if (v2 >= n2 or v1 >= n1) continue;
+                if (pre2.pre_fns[v2].absent or s1.pre_fns[v1].absent) continue;
+                if (match_2_to_1[v2] != NONE or match_1_to_2[v1] != NONE) continue;
+                if (cand_2_to_1[v2] == NONE) {
+                    cand_2_to_1[v2] = v1;
+                } else if (cand_2_to_1[v2] != v1) {
+                    cand_2_to_1[v2] = AMBIG;
+                }
+                if (cand_1_to_2[v1] == NONE) {
+                    cand_1_to_2[v1] = v2;
+                } else if (cand_1_to_2[v1] != v2) {
+                    cand_1_to_2[v1] = AMBIG;
+                }
+            }
+        }
+        for (0..n2) |i| {
+            const id2: u32 = @intCast(i);
+            const id1 = cand_2_to_1[id2];
+            if (id1 >= n1 or cand_1_to_2[id1] != id2) continue;
+            const bk = Barrier.classify(module, s1, pre2, barrier_blocked_1, devirt_target_2, id2, id1);
+            if (bk != 0) {
+                barrier_2_to_1[id2] = id1;
+                barrier_1_to_2[id1] = id2;
+                barrier_kind[id2] = bk;
+            }
+        }
+
+        const empty_name_hash = hash.Wyhash.hash(0, "");
+        var s1_by_name: AutoHashMapUnmanaged(u64, u32) = .empty;
+        try s1_by_name.ensureTotalCapacity(scratch, n1);
+        for (s1.pre_fns, 0..) |pf1, i| {
+            if (pf1.absent or pf1.name_hash == empty_name_hash) continue;
+            const gop = s1_by_name.getOrPutAssumeCapacity(pf1.name_hash);
+            if (gop.found_existing) {
+                gop.value_ptr.* = NONE;
+            } else {
+                gop.value_ptr.* = @intCast(i);
+            }
+        }
+        var m2_by_name: AutoHashMapUnmanaged(u64, u32) = .empty;
+        try m2_by_name.ensureTotalCapacity(scratch, n2);
+        for (pre2.pre_fns, 0..) |pf2, i| {
+            if (pf2.absent or pf2.name_hash == empty_name_hash) continue;
+            const gop = m2_by_name.getOrPutAssumeCapacity(pf2.name_hash);
+            if (gop.found_existing) {
+                gop.value_ptr.* = NONE;
+            } else {
+                gop.value_ptr.* = @intCast(i);
+            }
+        }
+        for (pre2.pre_fns, 0..) |pf2, i| {
+            if (pf2.absent or pf2.name_hash == empty_name_hash) continue;
+            const id2: u32 = @intCast(i);
+            if (match_2_to_1[id2] != NONE or barrier_2_to_1[id2] != NONE) continue;
+            if ((m2_by_name.get(pf2.name_hash) orelse NONE) != id2) continue;
+            const id1 = s1_by_name.get(pf2.name_hash) orelse NONE;
+            if (id1 == NONE or match_1_to_2[id1] != NONE or barrier_1_to_2[id1] != NONE) continue;
+            const bk = Barrier.classify(module, s1, pre2, barrier_blocked_1, devirt_target_2, id2, id1);
+            if (bk != 0) {
+                barrier_2_to_1[id2] = id1;
+                barrier_1_to_2[id1] = id2;
+                barrier_kind[id2] = bk;
+            }
+        }
+    }
 
     // Build CSR adjacency of all `(caller -> callee)` edges from `s1.edge_deltas` (covers all
     // devirt/vtable/fn_ptr-promoted direct calls made by `Clean_inside` functions in Build 1).
@@ -2671,8 +2938,14 @@ fn matchAndClose(
                             break;
                         }
                     } else if (match_2_to_1[v2] != v1) {
-                        ok = false;
-                        break;
+                        const b_ok = barrier_2_to_1[v2] == v1 and
+                            (barrier_kind[v2] == 2 or
+                                (!hasPreCall(pre2, id2, v2) and
+                                    !b1_direct_edges.contains((@as(u64, id1) << 32) | v1)));
+                        if (!b_ok) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -2692,17 +2965,42 @@ fn matchAndClose(
             if (!ok) {
                 match_2_to_1[id2] = NONE;
                 match_1_to_2[id1] = NONE;
+                if (can_barriers and barrier_2_to_1[id2] == NONE and barrier_1_to_2[id1] == NONE) {
+                    const bk = Barrier.classify(module, s1, pre2, barrier_blocked_1, devirt_target_2, id2, id1);
+                    if (bk != 0) {
+                        barrier_2_to_1[id2] = id1;
+                        barrier_1_to_2[id1] = id2;
+                        barrier_kind[id2] = bk;
+                    }
+                }
                 try queue.append(scratch, id2);
             }
         }
         var qh: usize = 0;
         while (qh < queue.items.len) : (qh += 1) {
             const v2 = queue.items[qh];
+            const vk = barrier_kind[v2];
+            if (vk == 2) continue;
+            const v1 = barrier_2_to_1[v2];
             for (rev_data[rev_off[v2]..rev_off[v2 + 1]]) |caller2| {
                 const c1 = match_2_to_1[caller2];
                 if (c1 == NONE) continue;
+                if (vk == 1 and v1 != NONE and
+                    !hasPreCall(pre2, caller2, v2) and
+                    !b1_direct_edges.contains((@as(u64, c1) << 32) | v1))
+                {
+                    continue;
+                }
                 match_2_to_1[caller2] = NONE;
                 match_1_to_2[c1] = NONE;
+                if (can_barriers and barrier_2_to_1[caller2] == NONE and barrier_1_to_2[c1] == NONE) {
+                    const bk = Barrier.classify(module, s1, pre2, barrier_blocked_1, devirt_target_2, caller2, c1);
+                    if (bk != 0) {
+                        barrier_2_to_1[caller2] = c1;
+                        barrier_1_to_2[c1] = caller2;
+                        barrier_kind[caller2] = bk;
+                    }
+                }
                 try queue.append(scratch, caller2);
             }
         }
@@ -2739,11 +3037,16 @@ fn matchAndClose(
                 return .{
                     .match_2_to_1 = match_2_to_1,
                     .match_1_to_2 = match_1_to_2,
+                    .barrier_2_to_1 = barrier_2_to_1,
+                    .barrier_1_to_2 = barrier_1_to_2,
+                    .barrier_kind = barrier_kind,
+                    .barrier_ancestors = barrier_ancestors,
                     .is_dirty = is_dirty,
                     .in_cone = in_cone,
                     .dirty_count = 0,
                     .cone_count = 0,
                     .live_count = live_count,
+                    .barrier_count = 0,
                 };
             }
         }
@@ -2789,6 +3092,15 @@ fn matchAndClose(
                                 try q.append(a, v2);
                             }
                         }
+                        const pf1 = snap.pre_fns[id1];
+                        for (snap.pre_ref_fns[pf1.ref_fns_start..][0..pf1.ref_fns_len]) |v1| {
+                            if (v1 >= snap.n_pre or !snap.pre_fns[v1].peval_attempted) continue;
+                            const v2 = m1to2[v1];
+                            if (v2 != NONE and v2 < n2_lim and !pre.pre_fns[v2].absent and !cone[v2]) {
+                                cone[v2] = true;
+                                try q.append(a, v2);
+                            }
+                        }
                         return;
                     }
                     for (b1_i_data[b1_i_off[id1]..b1_i_off[id1 + 1]]) |v1| {
@@ -2800,6 +3112,17 @@ fn matchAndClose(
                     }
                     for (b1_data[b1_off[id1]..b1_off[id1 + 1]]) |v1| {
                         if (!snap.pre_fns[v1].edge_must_follow) continue;
+                        const v2 = m1to2[v1];
+                        if (v2 != NONE and v2 < n2_lim and !pre.pre_fns[v2].absent and !cone[v2]) {
+                            cone[v2] = true;
+                            try q.append(a, v2);
+                        }
+                    }
+                    // Also follow pre-round-0 edges to `peval_attempted` callees, since `peval` runs
+                    // before `inliner` in round 0 and may fold away a call before `edge_deltas` sees it.
+                    const pf1 = snap.pre_fns[id1];
+                    for (snap.pre_ref_fns[pf1.ref_fns_start..][0..pf1.ref_fns_len]) |v1| {
+                        if (v1 >= snap.n_pre or !snap.pre_fns[v1].peval_attempted) continue;
                         const v2 = m1to2[v1];
                         if (v2 != NONE and v2 < n2_lim and !pre.pre_fns[v2].absent and !cone[v2]) {
                             cone[v2] = true;
@@ -2975,6 +3298,23 @@ fn matchAndClose(
             while (di < s1.edge_deltas.len and s1.edge_deltas[di].round == cur_round) : (di += 1) {
                 const d = s1.edge_deltas[di];
                 if (d.callee >= n1) continue;
+                if (d.new_direct) {
+                    const b2 = barrier_1_to_2[d.callee];
+                    if (b2 != NONE and barrier_kind[b2] == 1) {
+                        if (d.caller < n1) {
+                            const w2 = match_1_to_2[d.caller];
+                            if (w2 != NONE) try to_unmatch.append(scratch, w2);
+                        } else if (d.caller < n1 + s1.clone_count) {
+                            const cl = s1.clones[d.caller - n1];
+                            if (cl.creator < n1 and cl.key.target < n1 and
+                                match_1_to_2[cl.creator] != NONE and match_1_to_2[cl.key.target] != NONE)
+                            {
+                                logTimes("matchAndClose: clone direct call to fn_ptr barrier c1={}", .{d.callee});
+                                return null;
+                            }
+                        }
+                    }
+                }
                 tot_cnt[d.callee] = tot_cnt[d.callee] + d.new_cnt - d.old_cnt;
                 if (d.caller < n1) {
                     const w2 = match_1_to_2[d.caller];
@@ -3003,7 +3343,7 @@ fn matchAndClose(
                 // called `c1` in Build 1 and `Dirty_M2` stopped calling `c1`). Any `1 <-> 2` flip on
                 // a callee inside `Cone(Dirty)` is caught exactly at runtime during Phase 1.
                 if (tot_cnt[c1] == 1 or !s1.pre_fns[c1].needs_cone) continue;
-                const c2 = match_1_to_2[c1];
+                const c2 = if (match_1_to_2[c1] != NONE) match_1_to_2[c1] else barrier_1_to_2[c1];
                 if (c2 != NONE and in_cone[c2]) continue;
                 if (clean_clone_cnt[c1] != 0) {
                     logTimes("matchAndClose: clone sole caller c1={}", .{c1});
@@ -3020,18 +3360,93 @@ fn matchAndClose(
             if (sc1 != NONE) {
                 match_2_to_1[sole_w2] = NONE;
                 match_1_to_2[sc1] = NONE;
+                if (can_barriers and barrier_2_to_1[sole_w2] == NONE and barrier_1_to_2[sc1] == NONE) {
+                    const bk = Barrier.classify(module, s1, pre2, barrier_blocked_1, devirt_target_2, sole_w2, sc1);
+                    if (bk != 0) {
+                        barrier_2_to_1[sole_w2] = sc1;
+                        barrier_1_to_2[sc1] = sole_w2;
+                        barrier_kind[sole_w2] = bk;
+                    }
+                }
                 newly_unmatched = true;
             }
         }
         if (!newly_unmatched) {
+            // Keep only active barriers actually referenced by at least one `Clean` function,
+            // and compute their `Clean` reverse-reachable ancestors to guard against post-devirt cycles.
+            // Track the minimum `Clean` ancestor of `bk=2` (direct-call) barriers separately, since
+            // `bk=1` (`fn_ptr`-only) barriers are never entered from `Clean_outside` via direct-call DFS.
+            var barrier_count: usize = 0;
+            @memset(barrier_ancestors, false);
+            var anc_q: ArrayListUnmanaged(u32) = .empty;
+            var full_anc_seen = try scratch.alloc(bool, n2);
+            @memset(full_anc_seen, false);
+            var full_anc_q: ArrayListUnmanaged(u32) = .empty;
+            for (0..n2) |i| {
+                const bk = barrier_kind[i];
+                if (bk == 0) continue;
+                const id2: u32 = @intCast(i);
+                var used_by_clean = false;
+                for (rev_data[rev_off[id2]..rev_off[id2 + 1]]) |caller2| {
+                    if (match_2_to_1[caller2] != NONE) {
+                        used_by_clean = true;
+                        if (!barrier_ancestors[caller2]) {
+                            barrier_ancestors[caller2] = true;
+                            try anc_q.append(scratch, caller2);
+                        }
+                        if (bk == 2 and !full_anc_seen[caller2]) {
+                            full_anc_seen[caller2] = true;
+                            try full_anc_q.append(scratch, caller2);
+                        }
+                    }
+                }
+                if (used_by_clean) {
+                    barrier_count += 1;
+                } else {
+                    const b1 = barrier_2_to_1[id2];
+                    if (b1 != NONE) barrier_1_to_2[b1] = NONE;
+                    barrier_2_to_1[id2] = NONE;
+                    barrier_kind[id2] = 0;
+                }
+            }
+            var ah: usize = 0;
+            while (ah < anc_q.items.len) : (ah += 1) {
+                const cur = anc_q.items[ah];
+                for (rev_data[rev_off[cur]..rev_off[cur + 1]]) |caller2| {
+                    if (match_2_to_1[caller2] != NONE and !barrier_ancestors[caller2]) {
+                        barrier_ancestors[caller2] = true;
+                        try anc_q.append(scratch, caller2);
+                    }
+                }
+            }
+            var fh: usize = 0;
+            while (fh < full_anc_q.items.len) : (fh += 1) {
+                const cur = full_anc_q.items[fh];
+                for (rev_data[rev_off[cur]..rev_off[cur + 1]]) |caller2| {
+                    if (match_2_to_1[caller2] != NONE and !full_anc_seen[caller2]) {
+                        full_anc_seen[caller2] = true;
+                        try full_anc_q.append(scratch, caller2);
+                    }
+                }
+            }
+            var min_barrier_anc: u32 = NONE;
+            for (full_anc_q.items) |anc| {
+                if (anc < min_barrier_anc) min_barrier_anc = anc;
+            }
             return .{
                 .match_2_to_1 = match_2_to_1,
                 .match_1_to_2 = match_1_to_2,
+                .barrier_2_to_1 = barrier_2_to_1,
+                .barrier_1_to_2 = barrier_1_to_2,
+                .barrier_kind = barrier_kind,
+                .barrier_ancestors = barrier_ancestors,
                 .is_dirty = is_dirty,
                 .in_cone = in_cone,
                 .dirty_count = dirty_count,
                 .cone_count = cone_queue.items.len,
                 .live_count = live_count,
+                .barrier_count = barrier_count,
+                .min_barrier_anc = min_barrier_anc,
             };
         }
     }
@@ -3079,7 +3494,7 @@ fn computeExtUsesForRound(
     for (running_clean_cnt, running_tot_cnt, 0..) |cnt, tot, c1| {
         if (c1 >= fn_map.len) break;
         const c2 = fn_map[c1];
-        if (c2 == NONE or c2 >= n2 or c2 >= in_cone.len or !in_cone[c2]) continue;
+        if (c2 == NONE or c2 >= n2) continue;
         ext[c2] = @intCast(@min(2, cnt));
         was_sole[c2] = tot == 1;
     }
@@ -3092,6 +3507,7 @@ fn buildRebindMaps(
     pre2: *const PreIndex,
     module: *const Module,
     match_1_to_2: []const u32,
+    barrier_1_to_2: []const u32,
     new_tables_start: u32,
     new_masks_off: u32,
     cmp_helper_2: u32,
@@ -3099,10 +3515,13 @@ fn buildRebindMaps(
     const n1 = s1.n_pre;
     const n2: u32 = @intCast(pre2.pre_fns.len);
 
-    // Function ID map: `0..n_pre_1`, clones `n_pre_1..n_pre_1+clone_count`, optional `cmp_helper`.
+    // Function ID map: `0..n_pre_1` (clean + active barriers), clones `n_pre_1..n_pre_1+clone_count`, optional `cmp_helper`.
     const fn_map = try scratch.alloc(u32, s1.n_post);
     @memset(fn_map, NONE);
-    for (0..n1) |id1| fn_map[id1] = match_1_to_2[id1];
+    for (0..n1) |id1| {
+        const m2 = match_1_to_2[id1];
+        fn_map[id1] = if (m2 != NONE) m2 else if (id1 < barrier_1_to_2.len) barrier_1_to_2[id1] else NONE;
+    }
     for (0..s1.clone_count) |j| {
         if (n1 + j < fn_map.len) fn_map[n1 + j] = n2 + @as(u32, @intCast(j));
     }
@@ -3320,7 +3739,12 @@ fn tryReplayOnce(
         break :blk initial_matched;
     } else initial_matched;
     timer.lap("cross_round match");
-    logTimes("match dirty={} cone={} live={}", .{ matched.dirty_count, matched.cone_count, matched.live_count });
+    logTimes("match dirty={} cone={} live={} barriers={}", .{
+        matched.dirty_count,
+        matched.cone_count,
+        matched.live_count,
+        matched.barrier_count,
+    });
     if (matched.live_count > 16 and matched.cone_count * 100 > matched.live_count * max_cone_percent) {
         logTimes("fallback (cone cap cone={} live={})", .{ matched.cone_count, matched.live_count });
         return .fallback;
@@ -3383,8 +3807,10 @@ fn tryReplayOnce(
     }
 
     // Capture full rollback state and isolate `Cone(Dirty)` with deep clones before any mutation of `module`
-    // so `rollback.apply(module)` always restores untouched original function columns on retry or fallback.
+    // so `rollback.apply(module)` always restores untouched original function columns on error, retry, or fallback.
     const rollback = try ModuleRollback.capture(scratch, module);
+    var committed = false;
+    errdefer if (!committed) rollback.apply(module);
     const n_pre_2: usize = module.functions.items.len;
     for (0..n_pre_2) |id2| {
         if (matched.in_cone[id2] and !module.functions.items[id2].absent()) {
@@ -3419,6 +3845,7 @@ fn tryReplayOnce(
         pre2,
         module,
         matched.match_1_to_2,
+        matched.barrier_1_to_2,
         new_tables_start,
         NONE,
         NONE,
@@ -3481,7 +3908,7 @@ fn tryReplayOnce(
             if (id1 != NONE) {
                 if (!matched.in_cone[id2]) {
                     clean_out_mask[id2] = true;
-                    outside_needs_cone[id2] = s1.pre_fns[id1].needs_cone;
+                    outside_needs_cone[id2] = s1.pre_fns[id1].needs_cone or matched.barrier_ancestors[id2];
                     outside_must_follow[id2] = if (prune_clean_edges)
                         s1.pre_fns[id1].edge_must_follow
                     else
@@ -3705,7 +4132,7 @@ fn tryReplayOnce(
                 if (fn2 == NONE or matched.in_cone[fn2]) continue;
                 const start: u32 = @intCast(replay_r0_call_pool.items.len);
                 for (s1.r0_call_pool[ov.start..][0..ov.len]) |callee1| {
-                    const callee2 = matched.match_1_to_2[callee1];
+                    const callee2 = pre_maps.fn_map[callee1];
                     if (callee2 == NONE) {
                         logTimes("fallback (r0_call_override dirty callee={})", .{callee1});
                         rollback.apply(module);
@@ -3720,6 +4147,23 @@ fn tryReplayOnce(
                     .len = ov.len,
                 });
             }
+        }
+    }
+
+    const barrier_r0_meta_insts = try scratch.alloc(u32, if (matched.barrier_count != 0) n_pre_2 else 0);
+    const barrier_init_silent = try scratch.alloc(bool, if (matched.barrier_count != 0) n_pre_2 else 0);
+    const barrier_r0_noreturn = try scratch.alloc(bool, if (matched.barrier_count != 0) n_pre_2 else 0);
+    if (matched.barrier_count != 0) {
+        @memset(barrier_r0_meta_insts, 0);
+        @memset(barrier_init_silent, false);
+        @memset(barrier_r0_noreturn, false);
+        for (0..n_pre_2) |id2| {
+            if (matched.barrier_kind[id2] == 0) continue;
+            const id1 = matched.barrier_2_to_1[id2];
+            assert(id1 != NONE);
+            barrier_r0_meta_insts[id2] = s1.pre_fns[id1].r0_meta_insts;
+            barrier_init_silent[id2] = s1.pre_fns[id1].init_silent;
+            barrier_r0_noreturn[id2] = module.functions.items[id2].attrs.noreturn_;
         }
     }
 
@@ -3739,6 +4183,10 @@ fn tryReplayOnce(
         .outside_needs_cone = outside_needs_cone,
         .outside_must_follow = outside_must_follow,
         .outside_r0_meta_insts = outside_r0_meta_insts,
+        .barrier_kind = if (matched.barrier_count != 0) matched.barrier_kind else &.{},
+        .barrier_r0_meta_insts = barrier_r0_meta_insts,
+        .barrier_init_silent = barrier_init_silent,
+        .barrier_r0_noreturn = barrier_r0_noreturn,
         .seeded_clones = seeded_clones[0..s1.clone_count],
         .replay_clones = replay_clones[0..s1.clone_count],
         .replay_redirects = replay_redirects,
@@ -3762,6 +4210,80 @@ fn tryReplayOnce(
     const running_tot_cnt = try scratch.alloc(u32, n_with_clones);
     @memset(running_tot_cnt, 0);
     var delta_cursor: usize = 0;
+    var scc_cursor: usize = 0;
+    var eff_scc_cursor: usize = 0;
+    var round_scc_cands: ArrayListUnmanaged(inliner.InlineHook.SccEntry) = .empty;
+    var clean_monotone = true;
+    {
+        var prev_clean_id2: u32 = 0;
+        var have_clean = false;
+        for (0..s1.n_pre) |id1| {
+            const id2 = matched.match_1_to_2[id1];
+            if (id2 != NONE) {
+                if (have_clean and id2 <= prev_clean_id2) {
+                    clean_monotone = false;
+                    break;
+                }
+                prev_clean_id2 = id2;
+                have_clean = true;
+            }
+        }
+    }
+    const scc_allow_seed = clean_monotone and !pre2.has_profile;
+    const min_dirty_anc = try scratch.alloc(u32, changes.len);
+    const anc_worklist = try scratch.alloc(u32, changes.len + 1);
+    const in_anc_wl = try scratch.alloc(bool, changes.len);
+    const effects_scc_seed = try scratch.alloc(bool, changes.len);
+
+    // Computes for every node `u` in `Cone(Dirty)` the smallest effective Cold-Build-2 discovery root
+    // among all `Dirty` nodes (including `Clean` ancestors of active barriers) that reach `u` via direct calls.
+    const MinDirtyAnc = struct {
+        fn compute(
+            funcs: []const Function,
+            cone: []const bool,
+            dirty: []const bool,
+            bkind: []const u8,
+            min_b_anc: u32,
+            out: []u32,
+            wl: []u32,
+            in_wl: []bool,
+        ) void {
+            const lim = funcs.len;
+            const cap = wl.len;
+            @memset(out[0..lim], NONE);
+            @memset(in_wl[0..lim], false);
+            var head: usize = 0;
+            var tail: usize = 0;
+            for (0..lim) |i| {
+                if (!cone[i] or !dirty[i]) continue;
+                var eff_id: u32 = @intCast(i);
+                if (i < bkind.len and bkind[i] == 2 and min_b_anc < eff_id) eff_id = min_b_anc;
+                out[i] = eff_id;
+                wl[tail] = @intCast(i);
+                tail += 1;
+                in_wl[i] = true;
+            }
+            while (head != tail) {
+                const u = wl[head];
+                head = (head + 1) % cap;
+                in_wl[u] = false;
+                const val = out[u];
+                const f = &funcs[u];
+                if (f.absent() or f.machine != null) continue;
+                var edges = ssa.remap.Edges{ .ops = f.insts.items(.op) };
+                while (edges.next(false)) |site| {
+                    const v = f.insts.items(.aux)[site];
+                    if (v >= lim or !cone[v] or val >= out[v]) continue;
+                    out[v] = val;
+                    if (!in_wl[v]) {
+                        wl[tail] = v;
+                        tail = (tail + 1) % cap;
+                        in_wl[v] = true;
+                    }
+                }
+            }
+        }
+    };
 
     // Never open the per-round `opt-1` pack during speculative cross-round replay.
     const runs = passes.runs;
@@ -3772,17 +4294,95 @@ fn tryReplayOnce(
         while (true) : (round += 1) {
             const funcs = module.functions.items;
             const modified = changes[0..funcs.len];
-            _ = try each_fn(.release, allocator, module, modified, team, .{
-                .kept = null,
-                .stage = .{ .round = round },
-                .layout = opts.hot_cold_layout,
-                .borrowed = round == 0,
-                .last = false,
-                .vectors = opts.vectors,
-                .effects_cache = effects_cache,
-                .effects_dirty = effects_dirty,
-                .effects_restrict = cone_mask[0..funcs.len],
-            });
+            const round_u16: u16 = @intCast(@min(round, math.maxInt(u16)));
+            if (s1.effects_scc_entries.len != 0) {
+                @memset(effects_scc_seed[0..funcs.len], false);
+                while (eff_scc_cursor < s1.effects_scc_entries.len and
+                    s1.effects_scc_entries[eff_scc_cursor].round < round_u16)
+                {
+                    eff_scc_cursor += 1;
+                }
+                var any_eff_seed = false;
+                if (eff_scc_cursor < s1.effects_scc_entries.len and
+                    s1.effects_scc_entries[eff_scc_cursor].round == round_u16)
+                {
+                    MinDirtyAnc.compute(
+                        funcs,
+                        cone_mask,
+                        dirty_mask,
+                        matched.barrier_kind,
+                        matched.min_barrier_anc,
+                        min_dirty_anc,
+                        anc_worklist,
+                        in_anc_wl,
+                    );
+                    while (eff_scc_cursor < s1.effects_scc_entries.len and
+                        s1.effects_scc_entries[eff_scc_cursor].round == round_u16) : (eff_scc_cursor += 1)
+                    {
+                        const se = s1.effects_scc_entries[eff_scc_cursor];
+                        const e2 = if (se.entry < pre_maps.fn_map.len) pre_maps.fn_map[se.entry] else NONE;
+                        if (e2 == NONE or e2 >= funcs.len or !cone_mask[e2] or dirty_mask[e2]) continue;
+                        const r2 = if (se.root < pre_maps.fn_map.len) pre_maps.fn_map[se.root] else NONE;
+                        const root_outside = r2 != NONE and r2 < funcs.len and !cone_mask[r2];
+                        if (root_outside) {
+                            if (clean_monotone and min_dirty_anc[e2] > r2) {
+                                effects_scc_seed[e2] = true;
+                                any_eff_seed = true;
+                            } else {
+                                logTimes("fallback (effects scc entry unproved round={} e2={} r2={} mono={} mda={})", .{
+                                    round,
+                                    e2,
+                                    r2,
+                                    clean_monotone,
+                                    min_dirty_anc[e2],
+                                });
+                                rollback.apply(module);
+                                return .fallback;
+                            }
+                        } else if (!clean_monotone) {
+                            logTimes("fallback (effects scc non-monotone round={} e2={})", .{ round, e2 });
+                            rollback.apply(module);
+                            return .fallback;
+                        }
+                    }
+                }
+                effects_cache.replay_scc_seed = if (any_eff_seed) effects_scc_seed[0..funcs.len] else &.{};
+            } else {
+                effects_cache.replay_scc_seed = &.{};
+            }
+            {
+                defer effects_cache.replay_scc_seed = &.{};
+                _ = try each_fn(.release, allocator, module, modified, team, .{
+                    .kept = null,
+                    .stage = .{ .round = round },
+                    .layout = opts.hot_cold_layout,
+                    .borrowed = round == 0,
+                    .last = false,
+                    .vectors = opts.vectors,
+                    .effects_cache = effects_cache,
+                    .effects_dirty = effects_dirty,
+                    .effects_restrict = cone_mask[0..funcs.len],
+                });
+            }
+            if (matched.barrier_count != 0) {
+                for (0..@min(funcs.len, n_pre_2)) |id2| {
+                    if (matched.barrier_kind[id2] != 2) continue;
+                    const id1 = matched.barrier_2_to_1[id2];
+                    const got_eff: ssa.Attributes = if (id2 < effects_cache.facts.items.len)
+                        effects_cache.facts.items[id2]
+                    else
+                        .{};
+                    if (!meta.eql(got_eff, s1.pre_fns[id1].r0_effects)) {
+                        logTimes("fallback (barrier r0_effects changed round={} id2={} name={s})", .{
+                            round,
+                            id2,
+                            funcs[id2].name,
+                        });
+                        rollback.apply(module);
+                        return .fallback;
+                    }
+                }
+            }
             const peval_mod = try scratch.alloc(bool, funcs.len);
             @memcpy(peval_mod, modified);
             peval_hook.round = @intCast(@min(round, math.maxInt(u16)));
@@ -3792,7 +4392,12 @@ fn tryReplayOnce(
             else
                 0;
             if (peval_hook.aborted) {
-                logTimes("fallback (peval_hook aborted round={})", .{round});
+                logTimes("fallback (peval_hook aborted round={} reason={s} caller={} callee={})", .{
+                    round,
+                    @tagName(peval_hook.abort_reason),
+                    peval_hook.abort_caller,
+                    peval_hook.abort_callee,
+                });
                 rollback.apply(module);
                 return .fallback;
             }
@@ -3838,6 +4443,24 @@ fn tryReplayOnce(
             inline_hook.b1_was_sole = use_info.b1_was_sole;
             inline_hook.in_cone = cone_mask[0..funcs.len];
             inline_hook.is_dirty = dirty_mask[0..funcs.len];
+            round_scc_cands.clearRetainingCapacity();
+            while (scc_cursor < s1.scc_entries.len and s1.scc_entries[scc_cursor].round < inline_hook.round) {
+                scc_cursor += 1;
+            }
+            while (scc_cursor < s1.scc_entries.len and
+                s1.scc_entries[scc_cursor].round == inline_hook.round) : (scc_cursor += 1)
+            {
+                const se = s1.scc_entries[scc_cursor];
+                const e2 = if (se.entry < pre_maps.fn_map.len) pre_maps.fn_map[se.entry] else NONE;
+                const r2 = if (se.root < pre_maps.fn_map.len) pre_maps.fn_map[se.root] else NONE;
+                if (e2 != NONE and e2 < funcs.len and cone_mask[e2] and !dirty_mask[e2]) {
+                    try round_scc_cands.append(scratch, .{ .round = se.round, .entry = e2, .root = r2 });
+                }
+            }
+            inline_hook.replay_scc_candidates = round_scc_cands.items;
+            inline_hook.replay_scc_monotone = clean_monotone;
+            inline_hook.replay_scc_allow_seed = scc_allow_seed;
+            inline_hook.replay_min_barrier_anc = matched.min_barrier_anc;
 
             const pre_sub_clean = s1.budget_refused and
                 !tail_budget_mode and
@@ -4446,6 +5069,44 @@ fn tryReplayOnce(
 
     // Run real `reach_mid` on the merged module (exact live set + unlinked vtable_entries/data_pointers).
     try reach.run(allocator, module, .functions);
+    if (matched.barrier_count != 0) {
+        // Verify every active barrier survived identically to Build 1 (`reach_mid` + `post_mid_effects`).
+        var any_full_opaque = false;
+        for (0..n_pre_2) |id2| {
+            const bk = matched.barrier_kind[id2];
+            if (bk == 0) continue;
+            const id1 = matched.barrier_2_to_1[id2];
+            const b1_surv = surv_by_id[id1] != null;
+            const b2_surv = !module.functions.items[id2].absent();
+            if (b1_surv != b2_surv) {
+                logTimes("fallback (barrier reach_mid mismatch id2={} b1={} b2={})", .{ id2, b1_surv, b2_surv });
+                rollback.apply(module);
+                return .fallback;
+            }
+            if (bk == 2 and b2_surv) any_full_opaque = true;
+        }
+        if (any_full_opaque) {
+            for (0..module.functions.items.len) |id2| {
+                effects_dirty[id2] = id2 < dirty_mask.len and dirty_mask[id2];
+            }
+            const mid_eff = try effects_cache.refreshRestricted(
+                module,
+                effects_dirty,
+                cone_mask[0..module.functions.items.len],
+                team,
+            );
+            for (0..n_pre_2) |id2| {
+                if (matched.barrier_kind[id2] != 2 or module.functions.items[id2].absent()) continue;
+                const id1 = matched.barrier_2_to_1[id2];
+                const sv = s1.surviving[surv_by_id[id1].?];
+                if (id2 >= mid_eff.len or !meta.eql(mid_eff[id2], sv.post_mid_effects)) {
+                    logTimes("fallback (barrier post_mid_effects mismatch id2={})", .{id2});
+                    rollback.apply(module);
+                    return .fallback;
+                }
+            }
+        }
+    }
     timer.lap("cross_round restore+reach");
 
     // ========================================================================
@@ -4475,7 +5136,7 @@ fn tryReplayOnce(
     const orig_surv_clean_count = surv_clean_count;
     const orig_surv_dirty_count = surv_dirty_count;
 
-    if (try canRunTier2(
+    if (matched.barrier_count == 0 and try canRunTier2(
         scratch,
         s1,
         module,
@@ -4494,6 +5155,7 @@ fn tryReplayOnce(
             s1,
             pre2,
             matched.match_1_to_2,
+            matched.barrier_1_to_2,
             new_tables_start,
             surv_by_id,
             surv_clean,
@@ -4514,13 +5176,15 @@ fn tryReplayOnce(
                 surv_dirty_count,
             });
             store.calls.report(store.context, surv_clean_count, surv_dirty_count);
+            committed = true;
             return .complete;
         }
     }
 
     // When `canRunTier2`'s conservative ABI witness check over-promoted callers of `abi_changed` helpers,
-    // run exact `tail_cycle` + `comparisons` + `internal_abi` (~40 ms) and diff each function's `FnPlan`
-    // hash against Build 1 so `PostBatch` + `final_each` + `stack_coloring` still run only on `Surv_dirty`.
+    // or when active barriers are present, run exact `tail_cycle` + `comparisons` + `internal_abi` (~40 ms)
+    // and diff each function's `FnPlan` hash against Build 1 so `PostBatch` + `final_each` + `stack_coloring`
+    // still run only on `Surv_dirty`.
     if (orig_surv_dirty_count != 0) {
         var pa_clean_count = orig_surv_clean_count;
         var pa_dirty_count = orig_surv_dirty_count;
@@ -4532,6 +5196,8 @@ fn tryReplayOnce(
             s1,
             pre2,
             matched.match_1_to_2,
+            matched.barrier_1_to_2,
+            matched.barrier_kind,
             pre_maps.fn_map,
             new_tables_start,
             surv_by_id,
@@ -4555,6 +5221,7 @@ fn tryReplayOnce(
                 pa_dirty_count,
             });
             store.calls.report(store.context, pa_clean_count, pa_dirty_count);
+            committed = true;
             return .complete;
         }
         logTimes("tier1 post-abi hit dirty={} cone={} live={} restored_p1={} surv_dirty={}", .{
@@ -4564,7 +5231,10 @@ fn tryReplayOnce(
             restored_phase1,
             pa_dirty_count,
         });
+        effects_cache.initialized = false;
+        @memset(effects_dirty[0..module.functions.items.len], true);
         store.calls.report(store.context, restored_phase1, matched.dirty_count);
+        committed = true;
         return .post_abi_only;
     }
 
@@ -4580,6 +5250,7 @@ fn tryReplayOnce(
     @memset(changes[0..module.functions.items.len], false);
     @memset(effects_dirty[0..module.functions.items.len], true);
     store.calls.report(store.context, restored_phase1, matched.dirty_count);
+    committed = true;
     return .phase1_only;
 }
 
@@ -4591,6 +5262,8 @@ fn runTier2PostAbi(
     s1: *const Snapshot,
     pre2: *const PreIndex,
     match_1_to_2: []const u32,
+    barrier_1_to_2: []const u32,
+    barrier_kind: []const u8,
     pre_fn_map: []const u32,
     new_tables_start: u32,
     surv_by_id: []const ?usize,
@@ -4608,17 +5281,38 @@ fn runTier2PostAbi(
     const n_mid = module.functions.items.len;
 
     // 1. Run exact `tail_cycle`, `comparisons`, and `internal_abi` (recording per-function `FnPlan` hashes).
-    @memset(changes[0..n_mid], false);
-    @memset(effects_dirty[0..n_mid], false);
-    try seedEffectsCache(effects_cache, module, s1, pre_fn_map, surv_by_id, init_clean, NONE, .post_mid);
-    for (0..n_mid) |id2| {
-        if (init_dirty[id2]) effects_dirty[id2] = true;
-    }
+    //    Never return `false` before all three finish, since callers return `.post_abi_only` on `false`.
+    //    Reset `effects_cache` upfront so `internal_abi` (and any `.post_abi_only` fallback) has complete
+    //    callee dependency edges across all surviving functions.
+    @memset(changes, false);
+    @memset(effects_dirty[0..n_mid], true);
+    effects_cache.initialized = false;
 
+    var tail_cycle_abort = false;
     if (runs(.tail_cycles)) {
         try tail_cycle.run(allocator, scratch, module, changes);
         for (changes[0..n_mid], 0..) |c, i| {
-            if (c) effects_dirty[i] = true;
+            if (c) {
+                effects_dirty[i] = true;
+                if (barrier_kind.len != 0 and
+                    (init_clean[i] or (i < barrier_kind.len and barrier_kind[i] != 0)))
+                {
+                    tail_cycle_abort = true;
+                }
+            }
+        }
+        if (barrier_kind.len != 0 and !tail_cycle_abort) {
+            for (0..s1.n_pre + s1.clone_count) |id1| {
+                const sv_idx = surv_by_id[id1] orelse continue;
+                if (!s1.surviving[sv_idx].tail_cycle_hit) continue;
+                const id2 = pre_fn_map[id1];
+                if (id2 != NONE and id2 < n_mid and
+                    (init_clean[id2] or (id2 < barrier_kind.len and barrier_kind[id2] != 0)))
+                {
+                    tail_cycle_abort = true;
+                    break;
+                }
+            }
         }
     }
     var cmp_info_2: transfers.ComparisonInfo = .{};
@@ -4629,7 +5323,6 @@ fn runTier2PostAbi(
         const after_cmp = module.functions.items.len;
         if (after_cmp > before_cmp) {
             cmp_helper_2 = @intCast(before_cmp);
-            @memset(changes[before_cmp..after_cmp], false);
             @memset(effects_dirty[before_cmp..after_cmp], true);
         }
         for (changes[0..after_cmp], 0..) |c, i| {
@@ -4650,9 +5343,15 @@ fn runTier2PostAbi(
         );
     }
 
-    // 2. Verify `comparisons` helper parity and diff every `Surv_clean` function's `internal_abi` `FnPlan` hash.
+    // 2. Verify `tail_cycle` barrier isolation, `comparisons` helper parity, and `internal_abi` `FnPlan` hashes.
+    if (tail_cycle_abort) {
+        logTimes("runTier2PostAbi: tail_cycle touched clean or barrier fn", .{});
+        effects_cache.initialized = false;
+        return false;
+    }
     if (opts.vectors and runs(.transfers) and cmp_info_2.chosen_sig != s1.cmp_info.chosen_sig) {
         logTimes("runTier2PostAbi: cmp_sig mismatch", .{});
+        effects_cache.initialized = false;
         return false;
     }
     const n_final = module.functions.items.len;
@@ -4713,7 +5412,8 @@ fn runTier2PostAbi(
 
     var promo_q: ArrayListUnmanaged(u32) = .empty;
     for (0..n_final) |id2| {
-        if (!surv_clean[id2]) continue;
+        const is_barrier = id2 < barrier_kind.len and barrier_kind[id2] != 0;
+        if (!surv_clean[id2] and !is_barrier) continue;
         const id1 = rev_id1[id2];
         const sv_idx = if (id1 != NONE and id1 < surv_by_id.len) (surv_by_id[id1] orelse null) else null;
         var changed_abi = sv_idx == null;
@@ -4723,10 +5423,12 @@ fn runTier2PostAbi(
         }
         if (!changed_abi) continue;
         var qh = promo_q.items.len;
-        surv_clean[id2] = false;
-        surv_dirty[id2] = true;
-        surv_clean_count.* -= 1;
-        surv_dirty_count.* += 1;
+        if (surv_clean[id2]) {
+            surv_clean[id2] = false;
+            surv_dirty[id2] = true;
+            surv_clean_count.* -= 1;
+            surv_dirty_count.* += 1;
+        }
         try promo_q.append(scratch, @intCast(id2));
         while (qh < promo_q.items.len) : (qh += 1) {
             const cur = promo_q.items[qh];
@@ -4758,8 +5460,31 @@ fn runTier2PostAbi(
     }
 
     // 4. Restore all remaining `Surv_clean` functions from `final_bytes` and run `PostBatch`..`stack_coloring`
-    //    only on `Surv_dirty`.
+    //    only on `Surv_dirty`. When full opaque barriers are active, isolate `Surv_dirty` with clones so
+    //    `pre_final`/`post_final` effects mismatches roll back losslessly to `.post_abi_only`.
     const rollback_pb = try ModuleRollback.capture(scratch, module);
+    const saved_changes = try scratch.dupe(bool, changes[0..n_final]);
+    var committed_pb = false;
+    errdefer if (!committed_pb) {
+        rollback_pb.apply(module);
+        @memcpy(changes[0..n_final], saved_changes);
+        effects_cache.initialized = false;
+    };
+    var has_full_opaque = false;
+    for (0..@min(n_final, barrier_kind.len)) |id2| {
+        if (barrier_kind[id2] == 2 and !module.functions.items[id2].absent()) {
+            has_full_opaque = true;
+            break;
+        }
+    }
+    if (has_full_opaque) {
+        for (0..n_final) |id2| {
+            if (surv_dirty[id2] and !module.functions.items[id2].absent()) {
+                const cloned = try module.functions.items[id2].clone(allocator);
+                module.functions.items[id2] = cloned;
+            }
+        }
+    }
     var new_masks_off: u32 = NONE;
     if (s1.short_copies_masks_rel_off != NONE) {
         new_masks_off = try module.addAlignedRodata(allocator, &short_copies.ones_and_zeros, 16);
@@ -4780,12 +5505,15 @@ fn runTier2PostAbi(
         pre2,
         module,
         match_1_to_2,
+        barrier_1_to_2,
         new_tables_start,
         new_masks_off,
         cmp_helper_2,
     )) orelse {
         logTimes("runTier2PostAbi: final_maps fail", .{});
         rollback_pb.apply(module);
+        @memcpy(changes[0..n_final], saved_changes);
+        effects_cache.initialized = false;
         return false;
     };
     const pieces = try collectGlobalPieces(scratch, module);
@@ -4795,6 +5523,8 @@ fn runTier2PostAbi(
         if (module.functions.items[id2].machine != null) continue;
         const sv_idx = surv_by_id[id1] orelse {
             rollback_pb.apply(module);
+            @memcpy(changes[0..n_final], saved_changes);
+            effects_cache.initialized = false;
             return false;
         };
         const sv = s1.surviving[sv_idx];
@@ -4810,6 +5540,8 @@ fn runTier2PostAbi(
         )) orelse {
             logTimes("runTier2PostAbi: restoreFunc fail id1={} id2={}", .{ id1, id2 });
             rollback_pb.apply(module);
+            @memcpy(changes[0..n_final], saved_changes);
+            effects_cache.initialized = false;
             return false;
         };
         module.functions.items[id2] = restored;
@@ -4876,30 +5608,71 @@ fn runTier2PostAbi(
     }
 
     const again = mem.findScalar(bool, changes[0..n_final], true) != null;
-    if (again) {
+    if (again or has_full_opaque) {
         updateCleanEffects(effects_cache, s1, final_maps.fn_map, surv_by_id, surv_clean, cmp_helper_2, .pre_final);
         for (0..n_final) |id2| {
             effects_dirty[id2] = surv_dirty[id2];
         }
-        _ = try each_fn(.release, allocator, module, changes[0..n_final], team, .{
-            .kept = null,
-            .stage = .final,
-            .settled = settled,
-            .layout = opts.hot_cold_layout,
-            .vectors = opts.vectors,
-            .effects_cache = effects_cache,
-            .effects_dirty = effects_dirty,
-            .effects_restrict = dirty_restrict,
-        });
+        if (has_full_opaque) {
+            const pre_eff = try effects_cache.refreshRestricted(module, effects_dirty, dirty_restrict, team);
+            for (0..@min(n_final, barrier_kind.len)) |id2| {
+                if (barrier_kind[id2] != 2 or module.functions.items[id2].absent()) continue;
+                const id1 = rev_id1[id2];
+                const sv_idx = if (id1 != NONE and id1 < surv_by_id.len) (surv_by_id[id1] orelse null) else null;
+                if (sv_idx == null or
+                    id2 >= pre_eff.len or
+                    !meta.eql(pre_eff[id2], s1.surviving[sv_idx.?].pre_final_effects))
+                {
+                    logTimes("runTier2PostAbi: barrier pre_final_effects mismatch id2={}", .{id2});
+                    rollback_pb.apply(module);
+                    @memcpy(changes[0..n_final], saved_changes);
+                    effects_cache.initialized = false;
+                    return false;
+                }
+            }
+            for (0..n_final) |id2| effects_dirty[id2] = surv_dirty[id2];
+        }
+        if (again) {
+            _ = try each_fn(.release, allocator, module, changes[0..n_final], team, .{
+                .kept = null,
+                .stage = .final,
+                .settled = settled,
+                .layout = opts.hot_cold_layout,
+                .vectors = opts.vectors,
+                .effects_cache = effects_cache,
+                .effects_dirty = effects_dirty,
+                .effects_restrict = dirty_restrict,
+            });
+        }
     }
-    if (runs(.stack_coloring)) {
+    if (runs(.stack_coloring) or has_full_opaque) {
         updateCleanEffects(effects_cache, s1, final_maps.fn_map, surv_by_id, surv_clean, cmp_helper_2, .post_final);
         for (0..n_final) |id2| {
             effects_dirty[id2] = surv_dirty[id2];
         }
         const callees = try effects_cache.refreshRestricted(module, effects_dirty, dirty_restrict, team);
-        _ = try stack_coloring.runModuleRestricted(allocator, module, callees, opts.borrowed, dirty_restrict, team);
+        if (has_full_opaque) {
+            for (0..@min(n_final, barrier_kind.len)) |id2| {
+                if (barrier_kind[id2] != 2 or module.functions.items[id2].absent()) continue;
+                const id1 = rev_id1[id2];
+                const sv_idx = if (id1 != NONE and id1 < surv_by_id.len) (surv_by_id[id1] orelse null) else null;
+                if (sv_idx == null or
+                    id2 >= callees.len or
+                    !meta.eql(callees[id2], s1.surviving[sv_idx.?].post_final_effects))
+                {
+                    logTimes("runTier2PostAbi: barrier post_final_effects mismatch id2={}", .{id2});
+                    rollback_pb.apply(module);
+                    @memcpy(changes[0..n_final], saved_changes);
+                    effects_cache.initialized = false;
+                    return false;
+                }
+            }
+        }
+        if (runs(.stack_coloring)) {
+            _ = try stack_coloring.runModuleRestricted(allocator, module, callees, opts.borrowed, dirty_restrict, team);
+        }
     }
+    committed_pb = true;
     return true;
 }
 
@@ -5183,6 +5956,7 @@ fn runTier2(
     s1: *const Snapshot,
     pre2: *const PreIndex,
     match_1_to_2: []const u32,
+    barrier_1_to_2: []const u32,
     new_tables_start: u32,
     surv_by_id: []const ?usize,
     surv_clean: []const bool,
@@ -5228,6 +6002,7 @@ fn runTier2(
         pre2,
         module,
         match_1_to_2,
+        barrier_1_to_2,
         new_tables_start,
         new_masks_off,
         cmp_helper_2,
@@ -5448,18 +6223,21 @@ fn seedEffectsCache(
     ec.was_residual.items.len = 0;
     ec.in_cycle.items.len = 0;
     ec.scc_entry.items.len = 0;
+    ec.scc_root.items.len = 0;
     ec.scc_sig.items.len = 0;
     try ec.facts.resize(ca, n);
     try ec.callees.resize(ca, n);
     try ec.was_residual.resize(ca, n);
     try ec.in_cycle.resize(ca, n);
     try ec.scc_entry.resize(ca, n);
+    try ec.scc_root.resize(ca, n);
     try ec.scc_sig.resize(ca, n);
     @memset(ec.facts.items, .{});
     @memset(ec.callees.items, &.{});
     @memset(ec.was_residual.items, false);
     @memset(ec.in_cycle.items, false);
     @memset(ec.scc_entry.items, math.maxInt(u32));
+    @memset(ec.scc_root.items, math.maxInt(u32));
     @memset(ec.scc_sig.items, 0);
     updateCleanEffects(ec, s1, fn_map, surv_by_id, surv_clean, cmp_helper_2, stage);
     ec.callers_dirty = true;
@@ -6561,5 +7339,481 @@ test "cross_round prunes Clean_inside under saturated specialization and catches
             try t.expectEqual(want.absent(), got.absent());
             if (!want.absent()) try t.expect(sameFunction(want, got));
         }
+    }
+}
+
+const BarrierTestStore = struct {
+    alloc: Allocator,
+    bytes: ?[]const u8 = null,
+    restored: usize = 0,
+
+    fn load(ctx: *anyopaque, alloc: Allocator, _: *const Module, _: ?*ssa.jobs.Team) anyerror!?[]const u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return if (self.bytes) |b| try alloc.dupe(u8, b) else null;
+    }
+
+    fn save(ctx: *anyopaque, _: *const Module, data: []const u8, _: ?*ssa.jobs.Team) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.bytes = try self.alloc.dupe(u8, data);
+    }
+
+    fn report(ctx: *anyopaque, restored: usize, _: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.restored = restored;
+    }
+
+    fn noopOpen(
+        _: *anyopaque,
+        _: driver.Kept.Stage,
+        _: *const Module,
+        _: ssa.CalleeFacts,
+        _: []const u64,
+        _: bool,
+        _: ?[]const bool,
+        _: ?*ssa.jobs.Team,
+    ) anyerror!void {}
+
+    fn noopTake(_: *anyopaque, _: Allocator, _: Allocator, _: usize, _: *Function, _: bool) anyerror!driver.Kept.Hit {
+        return .miss;
+    }
+
+    fn noopClose(_: *anyopaque, _: *const Module, _: []const bool) anyerror!void {}
+
+    fn kept(self: *@This()) driver.Kept {
+        return .{
+            .context = self,
+            .calls = &.{ .open = noopOpen, .take = noopTake, .close = noopClose },
+            .cross_round = .{
+                .context = self,
+                .calls = &.{ .load = load, .save = save, .report = report },
+            },
+        };
+    }
+};
+
+fn expectBitExactParity(want_mod: *const Module, got_mod: *const Module) !void {
+    const t = std.testing;
+    try t.expectEqualSlices(u8, want_mod.rodata.items, got_mod.rodata.items);
+    try t.expectEqualSlices(u8, want_mod.globals.items, got_mod.globals.items);
+    try t.expectEqual(want_mod.functions.items.len, got_mod.functions.items.len);
+    for (want_mod.functions.items, got_mod.functions.items) |*want, *got| {
+        try t.expectEqual(want.absent(), got.absent());
+        try t.expectEqual(want.profile_count, got.profile_count);
+        try t.expectEqual(want.profile_cold, got.profile_cold);
+        try t.expectEqual(want.machine != null, got.machine != null);
+        if (!want.absent()) try t.expect(sameFunction(want, got));
+    }
+}
+
+test "cross_round opaque full barrier hit and fallback controls" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // f0 -> f1 -> ... -> f19 (clean chain, 20 functions) -> f20 (non-inlinable opaque barrier, empty name) -> f21
+    // (leaf). f22 pins f1..f20 so none is sole-use.
+    const makeMod = struct {
+        fn build(alloc: Allocator, barrier_tag: u64, leaf_tag: u64, barrier_writes_global: bool) !Module {
+            var m: Module = .{};
+            try m.globals.appendSlice(alloc, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+            for (0..20) |fid| {
+                var b = try ssa.SsaBuilder.init(alloc, if (fid == 0) "root" else "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                const r = try b.call(@intCast(fid + 1), .u64, &.{p});
+                try b.ret(try b.add(r, try b.constU64(@as(u64, fid) + 7)));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            // f20: empty-name opaque barrier calling inlinable leaf f21 and non-inlinable helper f23
+            // (so `silentBody` stays `false` even after `f21` inlines into `f20`, while Case C drops the
+            // global store to change `r0_effects`).
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                var out = try b.call(21, .u64, &.{p});
+                out = try b.add(out, try b.call(23, .u64, &.{out}));
+                out = try b.add(out, try b.constU64(barrier_tag));
+                for (0..10) |k| {
+                    out = try b.add(try b.mul(out, out), try b.constU64(@as(u64, k) + 3));
+                }
+                if (!barrier_writes_global) {
+                    try b.store64(try b.globalAddr(0), out, 0);
+                }
+                try b.ret(out);
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            // f21: small inlinable leaf under opaque barrier f20
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "leaf", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                try b.ret(try b.add(p, try b.constU64(leaf_tag)));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f22: secondary caller pinning f1..f20
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "pin", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                var acc = try b.param(0);
+                for (1..21) |fid| {
+                    acc = try b.add(acc, try b.call(@intCast(fid), .u64, &.{acc}));
+                }
+                try b.ret(acc);
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f23: clean non-inlinable helper called by f20 so `silentBody(f20)` stays `false`
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "aux_keep", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                try b.ret(try b.add(p, try b.constU64(42)));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            m.entries = try alloc.dupe(ssa.FnId, &.{ 0, 22 });
+            return m;
+        }
+    }.build;
+
+    var store: BarrierTestStore = .{ .alloc = a };
+    {
+        var m1 = try makeMod(a, 100, 1, false);
+        _ = try driver.rounds(a, &m1, .{ .level = .release, .kept = store.kept() }, null);
+    }
+    const snap = try decodeSnapshot(a, store.bytes.?);
+
+    // Case A: Edit leaf f21 under unmodified opaque barrier f20 -> f20 stops dirty propagation (`bk=2`).
+    {
+        var m2_match = try makeMod(a, 100, 2, false);
+        const pre2 = try buildPreIndex(a, &m2_match, null);
+        const matched = try matchAndClose(a, &m2_match, &snap, &pre2, &.{}, &.{}) orelse
+            return error.TestUnexpectedResult;
+        try t.expectEqual(@as(u8, 2), matched.barrier_kind[20]);
+        try t.expectEqual(@as(usize, 1), matched.barrier_count);
+        try t.expect(matched.cone_count <= 2);
+        for (0..20) |fid| try t.expectEqual(false, matched.in_cone[fid]);
+
+        store.restored = 0;
+        var m2_inc = try makeMod(a, 100, 2, false);
+        _ = try driver.rounds(a, &m2_inc, .{ .level = .release, .kept = store.kept() }, null);
+        try t.expect(store.restored >= 19);
+
+        var m2_cold = try makeMod(a, 100, 2, false);
+        _ = try driver.rounds(a, &m2_cold, .{ .level = .release }, null);
+        try expectBitExactParity(&m2_cold, &m2_inc);
+    }
+
+    // Case B: Directly edit empty-name barrier f20 -> caller reference-slot consensus seeds `bk=2` barrier.
+    {
+        var m3_match = try makeMod(a, 200, 1, false);
+        const pre3 = try buildPreIndex(a, &m3_match, null);
+        const matched = try matchAndClose(a, &m3_match, &snap, &pre3, &.{}, &.{}) orelse
+            return error.TestUnexpectedResult;
+        try t.expectEqual(@as(u8, 2), matched.barrier_kind[20]);
+        try t.expectEqual(@as(usize, 1), matched.barrier_count);
+        for (0..20) |fid| try t.expectEqual(false, matched.in_cone[fid]);
+
+        store.restored = 0;
+        var m3_inc = try makeMod(a, 200, 1, false);
+        _ = try driver.rounds(a, &m3_inc, .{ .level = .release, .kept = store.kept() }, null);
+        try t.expect(store.restored >= 19);
+
+        var m3_cold = try makeMod(a, 200, 1, false);
+        _ = try driver.rounds(a, &m3_cold, .{ .level = .release }, null);
+        try expectBitExactParity(&m3_cold, &m3_inc);
+    }
+
+    // Case C: Barrier gains a global store (changes `r0_effects`) -> replay must reject and match cold parity.
+    {
+        store.restored = 0;
+        var m4_inc = try makeMod(a, 100, 1, true);
+        _ = try driver.rounds(a, &m4_inc, .{ .level = .release, .kept = store.kept() }, null);
+        try t.expectEqual(@as(usize, 0), store.restored);
+
+        var m4_cold = try makeMod(a, 100, 1, true);
+        _ = try driver.rounds(a, &m4_cold, .{ .level = .release }, null);
+        try expectBitExactParity(&m4_cold, &m4_inc);
+    }
+}
+
+test "cross_round fn_ptr-only barrier hit and devirt exclusion" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // f0..f19 clean chain; f19 takes `fn_ptr(20)` and calls it indirectly (never a direct call).
+    // f20 is a small normal-inlining callee that grows past `inline_max_insts` (155) in Build 2.
+    const makeMod = struct {
+        fn build(alloc: Allocator, extra_adds: usize, add_devirt: bool) !Module {
+            var m: Module = .{};
+            try m.globals.appendSlice(alloc, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+            for (0..19) |fid| {
+                var b = try ssa.SsaBuilder.init(alloc, if (fid == 0) "entry" else "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                const r = try b.call(@intCast(fid + 1), .u64, &.{p});
+                try b.ret(try b.add(r, try b.constU64(@as(u64, fid) + 3)));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            // f19: stores `fn_ptr(20)` into global slot (genuine fn_ptr-only reference, never direct-called)
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "dispatch", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                try b.store64(try b.globalAddr(0), try b.fnPtr(20), 0);
+                try b.ret(try b.add(p, try b.constU64(19)));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            // f20: small inlinable fn_ptr target (empty name, grows past 155 insts when `extra_adds > 0`)
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                var acc = try b.param(0);
+                acc = try b.add(acc, try b.constU64(11));
+                for (0..extra_adds) |k| {
+                    acc = try b.add(try b.mul(acc, acc), try b.constU64(@as(u64, k) + 1));
+                }
+                try b.ret(acc);
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f21: pins f1..f19 and invokes the stored function pointer indirectly
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "pin", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                var acc = try b.param(0);
+                for (1..20) |fid| {
+                    acc = try b.add(acc, try b.call(@intCast(fid), .u64, &.{acc}));
+                }
+                const fp = try b.load64(try b.globalAddr(0), 0);
+                const r = try b.callIndirect(fp, .u64, &.{acc});
+                try b.ret(try b.add(acc, r));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            m.entries = try alloc.dupe(ssa.FnId, &.{ 0, 21 });
+            if (add_devirt) {
+                m.devirt.targets = try alloc.dupe(ssa.Devirt.Target, &.{.{
+                    .vtable_offset = 0,
+                    .span_offset = 0,
+                    .span_len = 0,
+                    .callee = 20,
+                    .type_digest = 1,
+                    .impl_crate = 0,
+                }});
+            }
+            return m;
+        }
+    }.build;
+
+    var store: BarrierTestStore = .{ .alloc = a };
+    {
+        var m1 = try makeMod(a, 0, false);
+        _ = try driver.rounds(a, &m1, .{ .level = .release, .kept = store.kept() }, null);
+    }
+    const snap = try decodeSnapshot(a, store.bytes.?);
+
+    // 1. Growing `f20` past 155 insts still hits `bk=1` (`fn_ptr`-only) barrier with bit-exact parity.
+    {
+        var m2_match = try makeMod(a, 120, false);
+        const pre2 = try buildPreIndex(a, &m2_match, null);
+        const matched = try matchAndClose(a, &m2_match, &snap, &pre2, &.{}, &.{}) orelse
+            return error.TestUnexpectedResult;
+        try t.expectEqual(@as(u8, 1), matched.barrier_kind[20]);
+        try t.expectEqual(@as(usize, 1), matched.barrier_count);
+        for (0..20) |fid| try t.expectEqual(false, matched.in_cone[fid]);
+
+        store.restored = 0;
+        var m2_inc = try makeMod(a, 120, false);
+        _ = try driver.rounds(a, &m2_inc, .{ .level = .release, .kept = store.kept() }, null);
+        try t.expect(store.restored >= 19);
+
+        var m2_cold = try makeMod(a, 120, false);
+        _ = try driver.rounds(a, &m2_cold, .{ .level = .release }, null);
+        try expectBitExactParity(&m2_cold, &m2_inc);
+    }
+
+    // 2. Shrinking `f20` from >155 insts down to <=155 insts must abort `bk=1` replay (could newly enable
+    //    speculative devirtualization in a `Clean_outside` caller) and match cold parity.
+    {
+        var shrink_store: BarrierTestStore = .{ .alloc = a };
+        var m_big = try makeMod(a, 120, false);
+        _ = try driver.rounds(a, &m_big, .{ .level = .release, .kept = shrink_store.kept() }, null);
+
+        shrink_store.restored = 0;
+        var m_small_inc = try makeMod(a, 0, false);
+        _ = try driver.rounds(a, &m_small_inc, .{ .level = .release, .kept = shrink_store.kept() }, null);
+        try t.expectEqual(@as(usize, 0), shrink_store.restored);
+
+        var m_small_cold = try makeMod(a, 0, false);
+        _ = try driver.rounds(a, &m_small_cold, .{ .level = .release }, null);
+        try expectBitExactParity(&m_small_cold, &m_small_inc);
+    }
+
+    // 3. If `f20` is in `module.devirt.targets`, `bk=1` must reject it (`barrier_kind[20] == 0`).
+    {
+        var m3_match = try makeMod(a, 120, true);
+        const pre3 = try buildPreIndex(a, &m3_match, null);
+        const matched = try matchAndClose(a, &m3_match, &snap, &pre3, &.{}, &.{}) orelse
+            return error.TestUnexpectedResult;
+        try t.expectEqual(@as(u8, 0), matched.barrier_kind[20]);
+    }
+}
+
+test "cross_round cyclic clean_inside SCC preserves per-round DFS entry" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // f0 (`Clean_outside` driver, FnId 0) calls `f2` first, making `f2` the Build-1 DFS entry of cyclic
+    // SCC `{f1, f2}` (with `root = 0`). `f20` (`Dirty` caller, FnId 20 > 0) calls `f1`, pulling `{f1, f2}`
+    // into `Cone(Dirty)` as `Clean_inside` (`!is_dirty[1]`, `!is_dirty[2]`, `!in_cone[0]`).
+    // Without `scc_entries` / `effects_scc_entries`, replay without `f0` enters `{f1, f2}` at `f1`.
+    // f3..f19 provide clean-outside bulk so cone stays well under 50%.
+    const makeMod = struct {
+        fn build(alloc: Allocator, dirty_tag: u64) !Module {
+            var m: Module = .{};
+            // f0: Clean_outside driver (FnId 0) entering SCC `{f1, f2}` at `f2`
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "driver_entry", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                var acc = try b.call(2, .u64, &.{p});
+                for (3..20) |fid| {
+                    acc = try b.add(acc, try b.call(@intCast(fid), .u64, &.{acc}));
+                }
+                try b.ret(acc);
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            // f1: Clean_inside SCC member A (lower FnId than f2) calling f2
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "scc_a", &.{.u64}, .u64);
+                defer b.deinit();
+                const entry = try b.createBlock();
+                const rec = try b.createBlock();
+                const base = try b.createBlock();
+                b.switchToBlock(entry);
+                const p = try b.param(0);
+                try b.branch(try b.cmp(.cmp_ult, try b.constU64(0), p), rec, base);
+                b.switchToBlock(rec);
+                const d = try b.sub(p, try b.constU64(1));
+                const r = try b.call(2, .u64, &.{d});
+                try b.ret(try b.add(r, try b.constU64(5)));
+                b.switchToBlock(base);
+                try b.ret(try b.add(p, try b.constU64(7)));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f2: Clean_inside SCC member B (higher FnId, Build-1 DFS entry via f0) calling f1
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "scc_b", &.{.u64}, .u64);
+                defer b.deinit();
+                const entry = try b.createBlock();
+                const rec = try b.createBlock();
+                const base = try b.createBlock();
+                b.switchToBlock(entry);
+                const p = try b.param(0);
+                try b.branch(try b.cmp(.cmp_ult, try b.constU64(1), p), rec, base);
+                b.switchToBlock(rec);
+                const d = try b.sub(p, try b.constU64(1));
+                const r = try b.call(1, .u64, &.{d});
+                try b.ret(try b.add(r, try b.constU64(9)));
+                b.switchToBlock(base);
+                try b.ret(try b.add(p, try b.constU64(13)));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f3..f19: clean-outside helpers
+            for (3..20) |fid| {
+                var b = try ssa.SsaBuilder.init(alloc, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                try b.ret(try b.add(try b.param(0), try b.constU64(@as(u64, fid) * 17)));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            // f20: Dirty entry (FnId 20 > 0) calling `f1`, pulling `{f1, f2}` into `Cone(Dirty)` as `Clean_inside`
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "dirty_caller", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                const r = try b.call(1, .u64, &.{p});
+                try b.ret(try b.add(r, try b.constU64(dirty_tag)));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            m.entries = try alloc.dupe(ssa.FnId, &.{ 0, 20 });
+            return m;
+        }
+    }.build;
+
+    var store: BarrierTestStore = .{ .alloc = a };
+    {
+        var m1 = try makeMod(a, 1);
+        _ = try driver.rounds(a, &m1, .{ .level = .release, .kept = store.kept() }, null);
+    }
+    const snap = try decodeSnapshot(a, store.bytes.?);
+    try t.expect(snap.scc_entries.len >= 1);
+    try t.expect(snap.effects_scc_entries.len >= 1);
+    try t.expectEqual(@as(u32, 2), snap.scc_entries[0].entry);
+    try t.expectEqual(@as(u32, 0), snap.scc_entries[0].root);
+
+    // Edit f20: verify `{f1, f2}` are `Clean_inside`, `f0` is `Clean_outside`, replay hits with bit-exact parity.
+    {
+        var m2_match = try makeMod(a, 2);
+        const pre2 = try buildPreIndex(a, &m2_match, null);
+        const matched = try matchAndClose(a, &m2_match, &snap, &pre2, &.{}, &.{}) orelse
+            return error.TestUnexpectedResult;
+        try t.expectEqual(false, matched.in_cone[0]);
+        try t.expectEqual(true, matched.in_cone[1]);
+        try t.expectEqual(true, matched.in_cone[2]);
+        try t.expectEqual(false, matched.is_dirty[1]);
+        try t.expectEqual(false, matched.is_dirty[2]);
+        try t.expectEqual(true, matched.is_dirty[20]);
+    }
+    store.restored = 0;
+    var m2_inc = try makeMod(a, 2);
+    _ = try driver.rounds(a, &m2_inc, .{ .level = .release, .kept = store.kept() }, null);
+    try t.expect(store.restored >= 18);
+
+    var m2_cold = try makeMod(a, 2);
+    _ = try driver.rounds(a, &m2_cold, .{ .level = .release }, null);
+    try expectBitExactParity(&m2_cold, &m2_inc);
+
+    // Corrupt `scc_entries` (out-of-range entry, bad round, duplicate entry) must be rejected with `error.OutOfStep`.
+    for ([_][]const inliner.InlineHook.SccEntry{
+        &.{.{ .round = 0, .entry = snap.n_pre + snap.clone_count + 5, .root = 0 }},
+        &.{.{ .round = snap.num_rounds, .entry = 2, .root = 0 }},
+        &.{ .{ .round = 0, .entry = 2, .root = 0 }, .{ .round = 0, .entry = 2, .root = 0 } },
+    }) |bad_entries| {
+        var bad_snap = snap;
+        bad_snap.scc_entries = bad_entries;
+        var out: squeeze.Writer = .{ .by = {}, .a = a };
+        try encodeSnapshot(&out, &bad_snap);
+        try t.expectError(error.OutOfStep, decodeSnapshot(a, out.bytes.items));
     }
 }
