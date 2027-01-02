@@ -512,6 +512,7 @@ pub const Win = struct {
     pub extern "kernel32" fn SetConsoleOutputCP(page: u32) callconv(.winapi) W.BOOL;
     pub extern "kernel32" fn CancelSynchronousIo(thread: W.HANDLE) callconv(.winapi) W.BOOL;
     pub extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+    pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
     pub const open_socket = @extern(*const fn (
         family: i32,
         kind: i32,
