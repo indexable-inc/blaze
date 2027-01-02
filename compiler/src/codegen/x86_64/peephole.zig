@@ -1649,10 +1649,18 @@ fn writeLeaBase(it: *Inst, width32: bool, dst: u4, base: u4, disp: i32) void {
     writeEncodedInst(it, buf.items);
 }
 
-fn writeLeaIndexed(it: *Inst, width32: bool, dst: u4, base: u4, index: u4) void {
+fn writeLeaIndexedScaled(
+    it: *Inst,
+    width32: bool,
+    dst: u4,
+    base: u4,
+    index: u4,
+    scale: x86.enc.Scale,
+    disp: i32,
+) void {
     assert(dst != 4);
-    assert(base != 4);
     assert(index != 4);
+    if (width32) assert(base != 4);
     var stack: [16]u8 = undefined;
     var fba = heap.FixedBufferAllocator.init(&.{});
     var buf = ArrayListUnmanaged(u8).initBuffer(&stack);
@@ -1660,11 +1668,144 @@ fn writeLeaIndexed(it: *Inst, width32: bool, dst: u4, base: u4, index: u4) void 
     const b: x86.Reg = @fromBackingInt(base);
     const x: x86.Reg = @fromBackingInt(index);
     if (width32) {
-        x86.enc.leaIndexed32(&buf, fba.allocator(), d, b, x, .x1, 0) catch unreachable;
+        x86.enc.leaIndexed32(&buf, fba.allocator(), d, b, x, scale, disp) catch unreachable;
     } else {
-        x86.enc.leaIndexed64(&buf, fba.allocator(), d, b, x, .x1, 0) catch unreachable;
+        x86.enc.leaIndexed64(&buf, fba.allocator(), d, b, x, scale, disp) catch unreachable;
     }
     writeEncodedInst(it, buf.items);
+}
+
+fn writeLeaIndexed(it: *Inst, width32: bool, dst: u4, base: u4, index: u4) void {
+    assert(base != 4);
+    writeLeaIndexedScaled(it, width32, dst, base, index, .x1, 0);
+}
+
+fn matchPlainShlScale(it: *const Inst) ?struct { dst: u4, scale: x86.enc.Scale, wide: bool } {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 3 or it.len > 4) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        at = 1;
+    }
+    if ((rex & 6) != 0 or at + 3 != it.len) return null;
+    if (it.bytes[at] != 0xc1) return null;
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3 or ((modrm >> 3) & 7) != 4) return null;
+    const cnt = it.bytes[at + 2];
+    if (cnt < 1 or cnt > 3) return null;
+    const dst: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+    if (dst == 4) return null;
+    return .{
+        .dst = dst,
+        .scale = @fromBackingInt(@as(u2, @intCast(cnt))),
+        .wide = (rex & 8) != 0,
+    };
+}
+
+fn matchPlainAddReg(it: *const Inst) ?struct { dst: u4, src: u4, wide: bool } {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2 or it.len > 3) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        at = 1;
+    }
+    if ((rex & 2) != 0 or at + 2 != it.len) return null;
+    if (it.bytes[at] != 0x01) return null;
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3) return null;
+    const dst: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+    const src: u4 = @intCast(((modrm >> 3) & 7) | (((rex >> 2) & 1) << 3));
+    if (dst == 4) return null;
+    return .{ .dst = dst, .src = src, .wide = (rex & 8) != 0 };
+}
+
+/// Folds adjacent address arithmetic into single `lea` instructions before `foldLeaAndSpillLoadPass`:
+/// 1. `shl dst, 1|2|3; add dst, base` -> `lea dst, [base + dst * (1<<k)]` (when flags are dead).
+/// 2. `lea dst, [base + disp]; add dst, idx` -> `lea dst, [base + idx + disp]` (when flags are dead).
+/// 3. `mov dst, src; lea dst, [...dst...]` -> `lea dst, [...src...]` (collapsing 3-op `mov+shl+add`).
+fn combineLeaPass(
+    items: []Inst,
+    landing_pads: []u32,
+    tables: []DecodedTable,
+    incoming: []u32,
+) void {
+    recomputeIncoming(items, landing_pads, tables, incoming);
+    for (items, 0..) |*it, i| {
+        if (it.dead or it.pinned or it.kind != .normal or it.ref_idx != NONE) continue;
+        const next = nextLive(items, i);
+        if (next >= items.len or incoming[next] != 0) continue;
+        const n_it = &items[next];
+        if (n_it.pinned or n_it.kind != .normal or n_it.ref_idx != NONE) continue;
+
+        if (matchPlainShlScale(it)) |sh| {
+            if (matchPlainAddReg(n_it)) |ad| {
+                if (ad.wide == sh.wide and
+                    ad.dst == sh.dst and
+                    ad.src != sh.dst and
+                    (sh.wide or ad.src != 4) and
+                    flagsDead(items, nextLive(items, next)))
+                {
+                    writeLeaIndexedScaled(n_it, !sh.wide, sh.dst, ad.src, sh.dst, sh.scale, 0);
+                    killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        if (isLea64(it) and !isRipRelative(it.bytes[0..it.len])) {
+            if (matchAddrProducer(it)) |addr| {
+                if (!addr.needs_dead_flags and addr.index == null) {
+                    if (matchPlainAddReg(n_it)) |ad| {
+                        if (ad.wide and
+                            ad.dst == addr.dst and
+                            ad.src != addr.dst and
+                            flagsDead(items, nextLive(items, next)))
+                        {
+                            if (math.cast(i32, addr.disp)) |disp| {
+                                var base = addr.base;
+                                var idx = ad.src;
+                                if (idx == 4) {
+                                    if (base == 4) continue;
+                                    idx = base;
+                                    base = 4;
+                                }
+                                writeLeaIndexedScaled(n_it, false, addr.dst, base, idx, .x1, disp);
+                                killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (items, 0..) |*it, i| {
+        if (it.dead or it.pinned or it.kind != .normal or it.ref_idx != NONE) continue;
+        const m = matchMov64(it) orelse continue;
+        if (m.dst == m.src) continue;
+        const next = nextLive(items, i);
+        if (next >= items.len or incoming[next] != 0) continue;
+        const n_it = &items[next];
+        if (n_it.pinned or !isLea64(n_it) or isRipRelative(n_it.bytes[0..n_it.len])) continue;
+        const addr = matchAddrProducer(n_it) orelse continue;
+        if (addr.needs_dead_flags or addr.dst != m.dst) continue;
+        const disp = math.cast(i32, addr.disp) orelse continue;
+        if (addr.index) |idx| {
+            const new_base = if (addr.base == m.dst) m.src else addr.base;
+            const new_idx = if (idx == m.dst) m.src else idx;
+            if (new_base != addr.base or new_idx != idx) {
+                writeLeaIndexedScaled(n_it, false, m.dst, new_base, new_idx, addr.scale, disp);
+                killAndRedirect(items, landing_pads, tables, incoming, i, next);
+            }
+        } else if (addr.base == m.dst) {
+            writeLeaBase(n_it, false, m.dst, m.src, disp);
+            killAndRedirect(items, landing_pads, tables, incoming, i, next);
+        }
+    }
 }
 
 const AddrExpr = struct {
@@ -4529,6 +4670,7 @@ pub fn optimize(
     try deadSpillStorePass(scratch, items, landing_pads, tables, incoming, patches.spill_start, patches.spill_end);
     redundantZeroAndCopyPass(items, landing_pads, tables, incoming);
     deadMovePass(items, landing_pads, tables, incoming, patches.win);
+    combineLeaPass(items, landing_pads, tables, incoming);
     foldLeaAndSpillLoadPass(items, landing_pads, tables, incoming, patches.win);
     setccFlagReusePass(items, landing_pads, tables, incoming, patches.win);
     try redundantTestPass(scratch, items, landing_pads, tables, incoming);
@@ -9246,5 +9388,125 @@ test "peephole folds dead-destination mov into adjacent reg/imm cmp and test" {
         const before_l = try arena.allocator().dupe(u8, live_dst.items);
         try optimize(arena.allocator(), a, &live_dst, .{}, .strict, .{ .win = false });
         try testing.expectEqualSlices(u8, before_l, live_dst.items);
+    }
+}
+
+test "x86 peephole folds shl+add, lea+add, and mov+lea chains into indexed lea and memory ops" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. 64-bit & 32-bit `shl dst, 1|2|3; add dst, base; ret` -> `lea dst, [base + dst * scale]; ret`
+    //    (including `base == rsp` and `base == rbp` in 64-bit mode).
+    {
+        var c64: ArrayListUnmanaged(u8) = .empty;
+        defer c64.deinit(a);
+        try x86.enc.shlImm64(&c64, a, .rax, 3);
+        try x86.enc.addReg64(&c64, a, .rax, .rbp);
+        try x86.enc.ret(&c64, a);
+        var w64: ArrayListUnmanaged(u8) = .empty;
+        defer w64.deinit(a);
+        try x86.enc.leaIndexed64(&w64, a, .rax, .rbp, .rax, .x8, 0);
+        try x86.enc.ret(&w64, a);
+        try optimize(arena.allocator(), a, &c64, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w64.items, c64.items);
+
+        var c_rsp: ArrayListUnmanaged(u8) = .empty;
+        defer c_rsp.deinit(a);
+        try x86.enc.shlImm64(&c_rsp, a, .rax, 3);
+        try x86.enc.addReg64(&c_rsp, a, .rax, .rsp);
+        try x86.enc.ret(&c_rsp, a);
+        var w_rsp: ArrayListUnmanaged(u8) = .empty;
+        defer w_rsp.deinit(a);
+        try x86.enc.leaIndexed64(&w_rsp, a, .rax, .rsp, .rax, .x8, 0);
+        try x86.enc.ret(&w_rsp, a);
+        try optimize(arena.allocator(), a, &c_rsp, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w_rsp.items, c_rsp.items);
+
+        var c32: ArrayListUnmanaged(u8) = .empty;
+        defer c32.deinit(a);
+        try x86.enc.shlImm32(&c32, a, .rax, 2);
+        try x86.enc.addReg32(&c32, a, .rax, .rsi);
+        try x86.enc.ret(&c32, a);
+        var w32: ArrayListUnmanaged(u8) = .empty;
+        defer w32.deinit(a);
+        try x86.enc.leaIndexed32(&w32, a, .rax, .rsi, .rax, .x4, 0);
+        try x86.enc.ret(&w32, a);
+        try optimize(arena.allocator(), a, &c32, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w32.items, c32.items);
+    }
+
+    // 2. `lea rax, [rsp + 16]; add rax, rdi; ret` and `rsp` index swap (`lea rax, [rdi + 16]; add rax, rsp; ret`).
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.leaBase64(&c, a, .rax, .rsp, 16);
+        try x86.enc.addReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.leaIndexed64(&w, a, .rax, .rsp, .rdi, .x1, 16);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+
+        var c_swap: ArrayListUnmanaged(u8) = .empty;
+        defer c_swap.deinit(a);
+        try x86.enc.leaBase64(&c_swap, a, .rax, .rdi, 16);
+        try x86.enc.addReg64(&c_swap, a, .rax, .rsp);
+        try x86.enc.ret(&c_swap, a);
+        try optimize(arena.allocator(), a, &c_swap, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c_swap.items);
+    }
+
+    // 3. Full 4-instruction chain: `mov rdi, r8; shl rdi, 3; add rdi, rsi; mov rax, [rdi]; ret`
+    //    collapses all the way to `mov rax, [rsi + r8*8]; ret`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.movReg64(&c, a, .rdi, .r8);
+        try x86.enc.shlImm64(&c, a, .rdi, 3);
+        try x86.enc.addReg64(&c, a, .rdi, .rsi);
+        try x86.enc.loadBase64(&c, a, .rax, .rdi, 0);
+        try x86.enc.ret(&c, a);
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.loadIndexed64(&w, a, .rax, .rsi, .r8, .x8, 0);
+        try x86.enc.ret(&w, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+
+    // 4. Negative controls: live flags (`setb`) block `shl+add` and `lea+add`; self-add `shl rax, 1; add rax, rax`
+    //    must NOT become `lea [rax + rax*2]`.
+    {
+        var live_flags: ArrayListUnmanaged(u8) = .empty;
+        defer live_flags.deinit(a);
+        try x86.enc.shlImm64(&live_flags, a, .rax, 3);
+        try x86.enc.addReg64(&live_flags, a, .rax, .rsi);
+        try x86.enc.setccReg(&live_flags, a, .b, .rax);
+        try x86.enc.ret(&live_flags, a);
+        const before_f = try arena.allocator().dupe(u8, live_flags.items);
+        try optimize(arena.allocator(), a, &live_flags, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_f, live_flags.items);
+
+        var lea_flags: ArrayListUnmanaged(u8) = .empty;
+        defer lea_flags.deinit(a);
+        try x86.enc.leaBase64(&lea_flags, a, .rax, .rsp, 16);
+        try x86.enc.addReg64(&lea_flags, a, .rax, .rdi);
+        try x86.enc.setccReg(&lea_flags, a, .b, .rax);
+        try x86.enc.ret(&lea_flags, a);
+        const before_lf = try arena.allocator().dupe(u8, lea_flags.items);
+        try optimize(arena.allocator(), a, &lea_flags, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_lf, lea_flags.items);
+
+        var self_add: ArrayListUnmanaged(u8) = .empty;
+        defer self_add.deinit(a);
+        try x86.enc.shlImm64(&self_add, a, .rax, 1);
+        try x86.enc.addReg64(&self_add, a, .rax, .rax);
+        try x86.enc.ret(&self_add, a);
+        const before_s = try arena.allocator().dupe(u8, self_add.items);
+        try optimize(arena.allocator(), a, &self_add, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_s, self_add.items);
     }
 }
