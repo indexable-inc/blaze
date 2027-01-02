@@ -29,6 +29,7 @@ const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const mem = std.mem;
 const heap = std.heap;
+const math = std.math;
 
 const max_domain: usize = 16;
 
@@ -286,6 +287,8 @@ pub const RodataHook = struct {
         bytes: []const u8,
     };
 
+    pub const AbortReason = enum(u8) { none, dirty_place, mismatch_place, disallowed_call };
+
     mode: enum { record, replay },
     round: u16 = 0,
     a: Allocator,
@@ -294,7 +297,11 @@ pub const RodataHook = struct {
     expected_pos: usize = 0,
     is_dirty: []const bool = &.{},
     in_cone: ?[]const bool = null,
+    attempted_fns: []u8 = &.{},
     aborted: bool = false,
+    abort_reason: AbortReason = .none,
+    abort_caller: u32 = math.maxInt(u32),
+    abort_callee: u32 = math.maxInt(u32),
 
     fn place(self: *RodataHook, a: Allocator, module: *Module, fn_idx: usize, bytes: []const u8) !u32 {
         switch (self.mode) {
@@ -311,6 +318,7 @@ pub const RodataHook = struct {
             .replay => {
                 if (fn_idx < self.is_dirty.len and self.is_dirty[fn_idx]) {
                     self.aborted = true;
+                    self.abort_reason = .dirty_place;
                     return error.CrossRoundAborted;
                 }
                 while (self.expected_pos < self.expected.len) {
@@ -326,6 +334,7 @@ pub const RodataHook = struct {
                     break;
                 }
                 self.aborted = true;
+                self.abort_reason = .mismatch_place;
                 return error.CrossRoundAborted;
             },
         }
@@ -432,8 +441,25 @@ fn hasEligibleCall(module: *const Module, f: *const Function, fn_idx: usize) boo
     return false;
 }
 
+const ProbeAbort = struct {
+    const empty: u64 = (@as(u64, math.maxInt(u32)) << 32) | math.maxInt(u32);
+    pair: u64 = empty,
+
+    fn record(self: *ProbeAbort, caller: u32, callee: u32) void {
+        const packed_val: u64 = (@as(u64, caller) << 32) | callee;
+        _ = @cmpxchgStrong(u64, &self.pair, empty, packed_val, .monotonic, .monotonic);
+    }
+};
+
 /// Read-only probe returning true iff `partialEvalFunc` will fold at least one call in `fn_idx`.
-fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize, allowed_fns: ?[]const bool) !bool {
+fn probeFunc(
+    scratch: Allocator,
+    module: *const Module,
+    fn_idx: usize,
+    allowed_fns: ?[]const bool,
+    touched_fns: ?[]u8,
+    abort_info: ?*ProbeAbort,
+) !bool {
     const f = &module.functions.items[fn_idx];
     if (f.machine != null or
         f.attrs.cold or
@@ -481,6 +507,7 @@ fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize, allowed_f
         for (0..dom.count) |k| {
             var interp = env.interp;
             interp.allowed_fns = allowed_fns;
+            interp.touched_fns = touched_fns;
             var run_args: [ssa.MAX_PARAMS + 1]Val = undefined;
             if (is_pair) {
                 run_args[0] = .{ .slot = interp.allocate(16, 16) catch {
@@ -496,7 +523,10 @@ fn probeFunc(scratch: Allocator, module: *const Module, fn_idx: usize, allowed_f
             }
             if (!all_ok) break;
             const ret = interp.call(target, run_args[0..cargs.len]) catch {
-                if (interp.disallowed_call != null) return error.CrossRoundAborted;
+                if (interp.disallowed_call) |dc| {
+                    if (abort_info) |ai| ai.record(@intCast(fn_idx), dc);
+                    return error.CrossRoundAborted;
+                }
                 all_ok = false;
                 break;
             };
@@ -576,9 +606,14 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
         var res1: [max_domain]u64 = undefined;
         var all_ok = true;
         const allowed_fns: ?[]const bool = if (rodata_hook) |h| (if (h.mode == .replay) h.in_cone else null) else null;
+        const touched_fns: ?[]u8 = if (rodata_hook) |h|
+            (if (h.mode == .record and h.attempted_fns.len != 0) h.attempted_fns else null)
+        else
+            null;
         for (0..dom.count) |k| {
             var interp = env.interp;
             interp.allowed_fns = allowed_fns;
+            interp.touched_fns = touched_fns;
             var run_args: [ssa.MAX_PARAMS + 1]Val = undefined;
             if (is_pair) {
                 run_args[0] = .{ .slot = interp.allocate(16, 16) catch {
@@ -594,8 +629,13 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
             }
             if (!all_ok) break;
             const ret = interp.call(target, run_args[0..cargs.len]) catch {
-                if (interp.disallowed_call != null) {
-                    if (rodata_hook) |h| h.aborted = true;
+                if (interp.disallowed_call) |dc| {
+                    if (rodata_hook) |h| {
+                        h.aborted = true;
+                        h.abort_reason = .disallowed_call;
+                        h.abort_caller = @intCast(fn_idx);
+                        h.abort_callee = dc;
+                    }
                     return error.CrossRoundAborted;
                 }
                 all_ok = false;
@@ -732,31 +772,53 @@ pub fn runModuleTracked(
     const hits = try s.alloc(bool, n);
     @memset(hits, false);
     const allowed_fns: ?[]const bool = if (rodata_hook) |h| (if (h.mode == .replay) h.in_cone else null) else null;
+    const touched_fns: ?[]u8 = if (rodata_hook) |h|
+        (if (h.mode == .record and h.attempted_fns.len != 0) h.attempted_fns else null)
+    else
+        null;
     const ProbeBatch = struct {
         module: *const Module,
         allowed_fns: ?[]const bool,
+        touched_fns: ?[]u8,
+        abort_info: *ProbeAbort,
         hits: []bool,
         failed: ssa.jobs.First(anyerror),
 
         fn run(self: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
             if (self.failed.skips(id)) return;
-            const ok = probeFunc(core.allocator(), self.module, id, self.allowed_fns) catch |err| {
+            const ok = probeFunc(
+                core.allocator(),
+                self.module,
+                id,
+                self.allowed_fns,
+                self.touched_fns,
+                self.abort_info,
+            ) catch |err| {
                 self.failed.put(lane, id, err);
                 return;
             };
             if (ok) self.hits[id] = true;
         }
     };
+    var probe_abort: ProbeAbort = .{};
     var batch: ProbeBatch = .{
         .module = module,
         .allowed_fns = allowed_fns,
+        .touched_fns = touched_fns,
+        .abort_info = &probe_abort,
         .hits = hits,
         .failed = try .init(s, team),
     };
     try ssa.jobs.each(team, module, active[0..active_n], &batch, ProbeBatch.run);
     batch.failed.check() catch |err| switch (err) {
         error.CrossRoundAborted => {
-            if (rodata_hook) |h| h.aborted = true;
+            if (rodata_hook) |h| {
+                h.aborted = true;
+                if (h.abort_reason == .none) h.abort_reason = .disallowed_call;
+                const pair = @atomicLoad(u64, &probe_abort.pair, .monotonic);
+                h.abort_caller = @truncate(pair >> 32);
+                h.abort_callee = @truncate(pair);
+            }
             return 0;
         },
         else => return err,
@@ -864,7 +926,7 @@ test "peval synthesizes a bitmask lookup for a pure loop callee over a constant 
 test "peval makes values on a line by arithmetic and no table" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_][2]u64{ .{ 0, 1 }, .{ 7, 1 }, .{ 5, 12 }, .{ 9, std.math.maxInt(u64) } }) |line| {
+    for ([_][2]u64{ .{ 0, 1 }, .{ 7, 1 }, .{ 5, 12 }, .{ 9, math.maxInt(u64) } }) |line| {
         var m: Module = .{};
         defer m.deinit(a);
         var cb = try ssa.SsaBuilder.init(a, "line", &.{.u64}, .u64);

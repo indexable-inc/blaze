@@ -438,7 +438,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 .effects_cache = &effects_cache,
                 .effects_dirty = effects_dirty,
             }));
-            if (recorder) |rec| try rec.noteRoundEffects(effects_cache.facts.items);
+            if (recorder) |rec| try rec.noteRoundEffects(round, &effects_cache);
             const peval_mod = try scratch.alloc(bool, funcs.len);
             @memcpy(peval_mod, modified);
             const peval_hook: ?*@import("peval.zig").RodataHook = if (recorder) |rec| blk: {
@@ -529,6 +529,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         }
         if (runs(.tail_cycles)) {
             try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
+            if (recorder) |rec| try rec.noteTailCycle(changes[0..module.functions.items.len]);
             for (changes[0..module.functions.items.len], 0..) |c, i| {
                 if (c) {
                     effects_dirty[i] = true;

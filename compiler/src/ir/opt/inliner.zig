@@ -1153,6 +1153,7 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
 const CallOrder = struct {
     ids: []const u32,
     uses: []const u32,
+    root_of: []const u32,
     size: usize,
 
     fn hotter(funcs: []const ssa.Function, lhs: u32, rhs: u32) bool {
@@ -1167,11 +1168,14 @@ const CallOrder = struct {
         any_profile: bool,
         work: ?*const call_graph.Work,
         restrict: ?[]const bool,
+        replay_scc_seeds: []const u32,
     ) !CallOrder {
         const roots_buf = try a.alloc(u32, funcs.len);
         const ids_buf = try a.alloc(u32, funcs.len);
         const uses = try a.alloc(u32, funcs.len);
+        const root_of = try a.alloc(u32, funcs.len);
         @memset(uses, 0);
+        @memset(root_of, ssa.NONE);
         var size: usize = 0;
         var root_n: usize = 0;
         for (funcs, 0..) |*f, i| {
@@ -1184,34 +1188,43 @@ const CallOrder = struct {
         if (any_profile) mem.sortUnstable(u32, roots, funcs, hotter);
 
         // Postorder without recursion. An address use also rules out sole use.
+        // In replay mode, `replay_scc_seeds` lists Build 1's per-round cyclic SCC DFS entry nodes
+        // in ascending Build-1 postorder rank so cyclic `Clean_inside` SCCs preserve Build 1's exact
+        // intra-SCC postorder even when `Clean_outside` ancestors are absent from `restrict`.
         const seen = try Bitset.init(a, funcs.len);
         var n: usize = 0;
         if (work) |w| {
             const Frame = struct { id: u32, pos: usize = 0 };
             const stack = try a.alloc(Frame, root_n);
-            for (roots) |root| {
-                if (seen.get(root)) continue;
-                seen.set(root);
-                stack[0] = .{ .id = root };
-                var depth: usize = 1;
-                while (depth != 0) {
-                    const top = &stack[depth - 1];
-                    const list = w.edges[top.id].items;
-                    if (top.pos < list.len) {
-                        const edge = list[top.pos];
-                        top.pos += 1;
-                        const id: u32 = edge.target;
-                        if (id >= funcs.len) continue;
-                        uses[id] +|= 1;
-                        if (restrict) |r| if (id >= r.len or !r[id]) continue;
-                        if (seen.get(id) or edge.kind == .fn_ptr) continue;
-                        seen.set(id);
-                        stack[depth] = .{ .id = id };
-                        depth += 1;
-                    } else {
-                        ids_buf[n] = top.id;
-                        n += 1;
-                        depth -= 1;
+            for ([_][]const u32{ replay_scc_seeds, roots }) |pass_roots| {
+                for (pass_roots) |root| {
+                    if (root >= funcs.len) continue;
+                    if (restrict) |r| if (root >= r.len or !r[root]) continue;
+                    if (seen.get(root)) continue;
+                    seen.set(root);
+                    root_of[root] = root;
+                    stack[0] = .{ .id = root };
+                    var depth: usize = 1;
+                    while (depth != 0) {
+                        const top = &stack[depth - 1];
+                        const list = w.edges[top.id].items;
+                        if (top.pos < list.len) {
+                            const edge = list[top.pos];
+                            top.pos += 1;
+                            const id: u32 = edge.target;
+                            if (id >= funcs.len) continue;
+                            uses[id] +|= 1;
+                            if (restrict) |r| if (id >= r.len or !r[id]) continue;
+                            if (seen.get(id) or edge.kind == .fn_ptr) continue;
+                            seen.set(id);
+                            root_of[id] = root;
+                            stack[depth] = .{ .id = id };
+                            depth += 1;
+                        } else {
+                            ids_buf[n] = top.id;
+                            n += 1;
+                            depth -= 1;
+                        }
                     }
                 }
             }
@@ -1245,7 +1258,7 @@ const CallOrder = struct {
             }
         }
         assert(n == root_n);
-        return .{ .ids = ids_buf[0..n], .uses = uses, .size = size };
+        return .{ .ids = ids_buf[0..n], .uses = uses, .root_of = root_of, .size = size };
     }
 
     fn at(order: CallOrder, rank: usize) usize {
@@ -1289,11 +1302,20 @@ pub const InlineHook = struct {
         callee: u32,
         old_cnt: u8,
         new_cnt: u8,
+        old_direct: bool = false,
+        new_direct: bool = false,
     };
 
     const PrevEdge = struct {
         callee: u32,
         cnt: u8,
+        direct: bool = false,
+    };
+
+    pub const SccEntry = struct {
+        round: u16,
+        entry: u32,
+        root: u32,
     };
 
     pub const RoundGrowth = struct {
@@ -1329,6 +1351,7 @@ pub const InlineHook = struct {
     sensitive_overflow: bool = false,
     round0_insts: []u32 = &.{},
     round0_meta_insts: []u32 = &.{},
+    scc_entries: ArrayListUnmanaged(SccEntry) = .empty,
     active_rounds: []u32 = &.{},
     clean_outside_r0_insts: u64 = 0,
     replay_budget_m2: u64 = 0,
@@ -1386,6 +1409,15 @@ pub const InlineHook = struct {
     outside_needs_cone: []const bool = &.{},
     outside_must_follow: []const bool = &.{},
     outside_r0_meta_insts: []const u32 = &.{},
+    replay_scc_candidates: []const SccEntry = &.{},
+    replay_scc_monotone: bool = false,
+    replay_scc_allow_seed: bool = false,
+    replay_min_barrier_anc: u32 = ssa.NONE,
+    /// Active barrier classification for `M2` functions (`0` = none, `1` = `fn_ptr`-only, `2` = full opaque callee).
+    barrier_kind: []const u8 = &.{},
+    barrier_r0_meta_insts: []const u32 = &.{},
+    barrier_init_silent: []const bool = &.{},
+    barrier_r0_noreturn: []const bool = &.{},
     seeded_clones: []const specialize_mod.Key = &.{},
     replay_clones: []const CloneRecord = &.{},
     replay_redirects: []const RedirectRecord = &.{},
@@ -1485,6 +1517,110 @@ pub const InlineHook = struct {
         try self.sensitive_fns.append(self.a, fn_id);
     }
 
+    pub fn recordRoundSccEntries(
+        self: *InlineHook,
+        scratch: Allocator,
+        n_fns: usize,
+        work: *const call_graph.Work,
+        order_ids: []const u32,
+        root_of: []const u32,
+    ) !void {
+        if (n_fns < 2) return;
+        const post_rank = try scratch.alloc(u32, n_fns);
+        @memset(post_rank, ssa.NONE);
+        for (order_ids, 0..) |oid, r| post_rank[oid] = @intCast(r);
+
+        const unvisited = ssa.NONE;
+        const idx_arr = try scratch.alloc(u32, n_fns);
+        @memset(idx_arr, unvisited);
+        const low_arr = try scratch.alloc(u32, n_fns);
+        var on_stk = try Bitset.init(scratch, n_fns);
+        const tarjan = try scratch.alloc(u32, n_fns);
+        var tarjan_len: usize = 0;
+        const TFrame = struct { id: u32, pos: usize = 0 };
+        const tstk = try scratch.alloc(TFrame, n_fns);
+        var next_idx: u32 = 0;
+        var entries: ArrayListUnmanaged(u32) = .empty;
+        for (0..n_fns) |start_usize| {
+            const start: u32 = @intCast(start_usize);
+            if (idx_arr[start] != unvisited) continue;
+            idx_arr[start] = next_idx;
+            low_arr[start] = next_idx;
+            next_idx += 1;
+            tarjan[tarjan_len] = start;
+            tarjan_len += 1;
+            on_stk.set(start);
+            tstk[0] = .{ .id = start };
+            var depth: usize = 1;
+            while (depth != 0) {
+                const top = &tstk[depth - 1];
+                const list = work.edges[top.id].items;
+                if (top.pos < list.len) {
+                    const edge = list[top.pos];
+                    top.pos += 1;
+                    if (edge.kind == .fn_ptr) continue;
+                    const to = edge.target;
+                    if (to >= n_fns) continue;
+                    if (idx_arr[to] == unvisited) {
+                        idx_arr[to] = next_idx;
+                        low_arr[to] = next_idx;
+                        next_idx += 1;
+                        tarjan[tarjan_len] = to;
+                        tarjan_len += 1;
+                        on_stk.set(to);
+                        tstk[depth] = .{ .id = to };
+                        depth += 1;
+                    } else if (on_stk.get(to)) {
+                        low_arr[top.id] = @min(low_arr[top.id], idx_arr[to]);
+                    }
+                } else {
+                    const cur = top.id;
+                    if (low_arr[cur] == idx_arr[cur]) {
+                        const scc_end = tarjan_len;
+                        while (true) {
+                            tarjan_len -= 1;
+                            const m = tarjan[tarjan_len];
+                            on_stk.clear(m);
+                            if (m == cur) break;
+                        }
+                        const members = tarjan[tarjan_len..scc_end];
+                        if (members.len >= 2) {
+                            var best_id: u32 = ssa.NONE;
+                            var best_rank: u32 = 0;
+                            for (members) |m| {
+                                const rk = post_rank[m];
+                                if (rk != ssa.NONE and (best_id == ssa.NONE or rk > best_rank)) {
+                                    best_id = m;
+                                    best_rank = rk;
+                                }
+                            }
+                            if (best_id != ssa.NONE) try entries.append(scratch, best_id);
+                        }
+                    }
+                    depth -= 1;
+                    if (depth != 0) {
+                        const parent = tstk[depth - 1].id;
+                        low_arr[parent] = @min(low_arr[parent], low_arr[cur]);
+                    }
+                }
+            }
+        }
+        if (entries.items.len > 1) {
+            mem.sortUnstable(u32, entries.items, post_rank, struct {
+                fn less(ranks: []const u32, lhs: u32, rhs: u32) bool {
+                    return ranks[lhs] < ranks[rhs];
+                }
+            }.less);
+        }
+        for (entries.items) |e| {
+            try self.scc_entries.append(self.a, .{
+                .round = self.round,
+                .entry = e,
+                .root = if (e < root_of.len) root_of[e] else e,
+            });
+        }
+    }
+
     pub fn recordRoundUses(
         self: *InlineHook,
         scratch: Allocator,
@@ -1506,7 +1642,13 @@ pub const InlineHook = struct {
             if (raw.len != 0) {
                 try cur.ensureTotalCapacity(scratch, raw.len);
                 for (raw) |edge| {
-                    if (edge.target < n_fns) cur.appendAssumeCapacity(.{ .callee = edge.target, .cnt = 1 });
+                    if (edge.target < n_fns) {
+                        cur.appendAssumeCapacity(.{
+                            .callee = edge.target,
+                            .cnt = 1,
+                            .direct = edge.kind != .fn_ptr,
+                        });
+                    }
                 }
                 if (cur.items.len > 1) {
                     mem.sortUnstable(PrevEdge, cur.items, {}, struct {
@@ -1518,6 +1660,7 @@ pub const InlineHook = struct {
                     for (cur.items[1..]) |item| {
                         if (item.callee == cur.items[w - 1].callee) {
                             if (cur.items[w - 1].cnt < 2) cur.items[w - 1].cnt = 2;
+                            if (item.direct) cur.items[w - 1].direct = true;
                         } else {
                             cur.items[w] = item;
                             w += 1;
@@ -1538,6 +1681,8 @@ pub const InlineHook = struct {
                         .callee = prev[pi].callee,
                         .old_cnt = prev[pi].cnt,
                         .new_cnt = 0,
+                        .old_direct = prev[pi].direct,
+                        .new_direct = false,
                     });
                     changed = true;
                     pi += 1;
@@ -1548,17 +1693,21 @@ pub const InlineHook = struct {
                         .callee = cur.items[ci].callee,
                         .old_cnt = 0,
                         .new_cnt = cur.items[ci].cnt,
+                        .old_direct = false,
+                        .new_direct = cur.items[ci].direct,
                     });
                     changed = true;
                     ci += 1;
                 } else {
-                    if (prev[pi].cnt != cur.items[ci].cnt) {
+                    if (prev[pi].cnt != cur.items[ci].cnt or prev[pi].direct != cur.items[ci].direct) {
                         try self.edge_deltas.append(self.a, .{
                             .round = self.round,
                             .caller = c_id,
                             .callee = prev[pi].callee,
                             .old_cnt = prev[pi].cnt,
                             .new_cnt = cur.items[ci].cnt,
+                            .old_direct = prev[pi].direct,
+                            .new_direct = cur.items[ci].direct,
                         });
                         changed = true;
                     }
@@ -1899,7 +2048,84 @@ pub fn inlineActiveTracked(
     if (work) |w| {
         try w.syncEdgesRestricted(module.functions.items, pre_changed, restrict);
     }
-    const order = try CallOrder.init(scratch, module.functions.items, specialize and any_profile, work, restrict);
+    var replay_scc_seeds: []const u32 = &.{};
+    if (hook) |h| {
+        if (h.mode == .replay and h.replay_scc_candidates.len != 0) {
+            if (restrict) |r| {
+                const w = work orelse return 0;
+                const min_dirty = try scratch.alloc(u32, n_fns);
+                @memset(min_dirty, ssa.NONE);
+                const wl = try scratch.alloc(u32, n_fns + 1);
+                const in_wl = try scratch.alloc(bool, n_fns);
+                @memset(in_wl, false);
+                var head: usize = 0;
+                var tail: usize = 0;
+                for (0..n_fns) |i| {
+                    if (i >= r.len or !r[i] or i >= h.is_dirty.len or !h.is_dirty[i]) continue;
+                    var eff_id: u32 = @intCast(i);
+                    if (i < h.barrier_kind.len and h.barrier_kind[i] == 2 and h.replay_min_barrier_anc < eff_id) {
+                        eff_id = h.replay_min_barrier_anc;
+                    }
+                    min_dirty[i] = eff_id;
+                    wl[tail] = @intCast(i);
+                    tail += 1;
+                    in_wl[i] = true;
+                }
+                const cap = wl.len;
+                while (head != tail) {
+                    const u = wl[head];
+                    head = (head + 1) % cap;
+                    in_wl[u] = false;
+                    const val = min_dirty[u];
+                    for (w.edges[u].items) |edge| {
+                        if (edge.kind == .fn_ptr) continue;
+                        const v = edge.target;
+                        if (v >= n_fns or v >= r.len or !r[v] or val >= min_dirty[v]) continue;
+                        min_dirty[v] = val;
+                        if (!in_wl[v]) {
+                            wl[tail] = v;
+                            tail = (tail + 1) % cap;
+                            in_wl[v] = true;
+                        }
+                    }
+                }
+                var seeds: ArrayListUnmanaged(u32) = .empty;
+                for (h.replay_scc_candidates) |se| {
+                    const e2 = se.entry;
+                    if (e2 == ssa.NONE or e2 >= n_fns or e2 >= r.len or !r[e2]) continue;
+                    if (e2 < h.is_dirty.len and h.is_dirty[e2]) continue;
+                    const r2 = se.root;
+                    const root_outside = r2 != ssa.NONE and r2 < n_fns and (r2 >= r.len or !r[r2]);
+                    if (root_outside) {
+                        if (h.replay_scc_allow_seed and min_dirty[e2] > r2) {
+                            try seeds.append(scratch, e2);
+                        } else {
+                            h.aborted = true;
+                            h.abort_reason = 11;
+                            h.abort_id = e2;
+                            h.abort_target = r2;
+                            return 0;
+                        }
+                    } else if (!h.replay_scc_monotone) {
+                        h.aborted = true;
+                        h.abort_reason = 11;
+                        h.abort_id = e2;
+                        h.abort_target = r2;
+                        return 0;
+                    }
+                }
+                replay_scc_seeds = seeds.items;
+            }
+        }
+    }
+    const order = try CallOrder.init(
+        scratch,
+        module.functions.items,
+        specialize and any_profile,
+        work,
+        restrict,
+        replay_scc_seeds,
+    );
     if (hook) |h| {
         if (h.mode == .record and work != null) {
             if (specialize) {
@@ -1946,6 +2172,7 @@ pub fn inlineActiveTracked(
                 }
             }
             try h.recordRoundUses(scratch, n_fns, work.?);
+            try h.recordRoundSccEntries(scratch, n_fns, work.?, order.ids, order.root_of);
         } else if (h.mode == .replay and h.ext_uses.len != 0) {
             // Before mutating any function, check if any post-`each`/post-`devirt` direct `.call` in `Cone(Dirty)`
             // targets a `Clean_outside` function with `outside_needs_cone`. Collect ALL such targets at once
@@ -1996,8 +2223,8 @@ pub fn inlineActiveTracked(
                     return 0;
                 }
             }
-            for (order.ids) |id| {
-                if (id < h.ext_uses.len) @constCast(order.uses)[id] +|= h.ext_uses[id];
+            for (0..@min(n_fns, h.ext_uses.len)) |id| {
+                @constCast(order.uses)[id] +|= h.ext_uses[id];
             }
             // Verify no `Clean_outside` sole caller's `uses == 1` status flipped because of `Cone(Dirty)` in this
             // round.
@@ -2055,6 +2282,45 @@ pub fn inlineActiveTracked(
         if (h.mode == .record and h.ever_recursive.len != 0) {
             for (0..@min(n_fns, h.ever_recursive.len)) |fi| {
                 if (recursive.get(fi)) h.ever_recursive[fi] = true;
+            }
+        } else if (h.mode == .replay and h.barrier_kind.len != 0) {
+            const blim = @min(n_fns, h.barrier_kind.len);
+            for (0..blim) |fi| {
+                const bkind = h.barrier_kind[fi];
+                if (bkind == 0) continue;
+                const f_cur = &module.functions.items[fi];
+                var ok = !f_cur.absent() and
+                    f_cur.blocks.items.len != 0 and
+                    !recursive.get(fi);
+                if (ok and bkind == 1) {
+                    const r0_meta = h.barrier_r0_meta_insts[fi];
+                    const cur_meta = metas[fi].inst_len;
+                    // Growing past 155 cannot enable new speculative devirtualization, but shrinking
+                    // from >155 to <=155 could newly enable `devirt` speculation in a `Clean_outside` caller.
+                    ok = r0_meta <= 155 or cur_meta > 155;
+                } else if (ok and bkind == 2) {
+                    const r0_meta = h.barrier_r0_meta_insts[fi];
+                    const cur_meta = metas[fi].inst_len;
+                    const is_spec_cand = specialize and
+                        f_cur.param_count != 0 and
+                        f_cur.insts.len <= 128 and
+                        f_cur.blocks.items.len >= 2 and
+                        f_cur.blocks.items.len <= 16 and
+                        !f_cur.attrs.cold;
+                    ok = f_cur.attrs.noreturn_ == h.barrier_r0_noreturn[fi] and
+                        !eligible.get(fi) and
+                        graphs[fi].refused != null and
+                        !is_spec_cand and
+                        (cur_meta <= 155) == (r0_meta <= 155) and
+                        (cur_meta <= tiny_helper_insts) == (r0_meta <= tiny_helper_insts) and
+                        silentBody(module, f_cur) == h.barrier_init_silent[fi];
+                }
+                if (!ok) {
+                    h.aborted = true;
+                    h.abort_reason = 9;
+                    h.abort_id = @intCast(fi);
+                    return 0;
+                }
             }
         }
     }
@@ -2621,6 +2887,37 @@ pub fn inlineActiveTracked(
             }
             for (h.clones[0..h.clone_count]) |cl| {
                 if (cl.key.target < h.spec_candidate.len) h.spec_candidate[cl.key.target] = true;
+            }
+        } else if (h.mode == .replay and h.barrier_kind.len != 0) {
+            const blim = @min(n_fns, h.barrier_kind.len);
+            for (0..blim) |fi| {
+                const bkind = h.barrier_kind[fi];
+                if (bkind == 0) continue;
+                const f_cur = &module.functions.items[fi];
+                var ok = !f_cur.absent() and f_cur.blocks.items.len != 0;
+                if (ok and bkind == 1) {
+                    const r0_meta = h.barrier_r0_meta_insts[fi];
+                    ok = r0_meta <= 155 or f_cur.insts.len > 155;
+                } else if (ok and bkind == 2) {
+                    const r0_meta = h.barrier_r0_meta_insts[fi];
+                    const is_spec_cand = specialize and
+                        f_cur.param_count != 0 and
+                        f_cur.insts.len <= 128 and
+                        f_cur.blocks.items.len >= 2 and
+                        f_cur.blocks.items.len <= 16 and
+                        !f_cur.attrs.cold;
+                    ok = f_cur.attrs.noreturn_ == h.barrier_r0_noreturn[fi] and
+                        !is_spec_cand and
+                        (f_cur.insts.len <= 155) == (r0_meta <= 155) and
+                        (f_cur.insts.len <= tiny_helper_insts) == (r0_meta <= tiny_helper_insts) and
+                        silentBody(module, f_cur) == h.barrier_init_silent[fi];
+                }
+                if (!ok) {
+                    h.aborted = true;
+                    h.abort_reason = 10;
+                    h.abort_id = @intCast(fi);
+                    return 0;
+                }
             }
         }
     }
