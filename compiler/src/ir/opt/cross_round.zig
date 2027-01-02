@@ -50,7 +50,7 @@ const loop_unroll = @import("loop_unroll.zig");
 const slp = @import("slp.zig");
 
 const snapshot_magic = [4]u8{ 'B', 'X', 'R', '1' };
-const snapshot_version: u32 = 12;
+const snapshot_version: u32 = 13;
 const max_fixed_nodes: usize = 256;
 const max_fixed_depth: u8 = 8;
 const max_use_fixpoint_iters: usize = 16;
@@ -156,6 +156,10 @@ pub const Snapshot = struct {
     clone_count: u8 = 0,
     clones: [specialize.max_clones]inliner.InlineHook.CloneRecord = undefined,
     redirects: []const inliner.InlineHook.RedirectRecord = &.{},
+    blocked_specs_overflow: bool = false,
+    blocked_specs: []const inliner.InlineHook.BlockedSpec = &.{},
+    r0_call_overrides: []const inliner.InlineHook.CallOverride = &.{},
+    r0_call_pool: []const u32 = &.{},
     peval_tables: []const PevalTable = &.{},
     cmp_info: transfers.ComparisonInfo = .{},
     short_copies_masks_rel_off: u32 = NONE,
@@ -220,7 +224,12 @@ pub const Recorder = struct {
         self.has_profile = pre_index.has_profile;
         self.old_tables_start = @intCast(mem.alignForward(usize, module.rodata.items.len, 8));
         self.pre_index = pre_index;
-        self.inline_hook = .{ .mode = .record, .a = a };
+        self.inline_hook = .{
+            .mode = .record,
+            .a = a,
+            .pre_call_off = pre_index.pre_call_off,
+            .pre_call_data = pre_index.pre_call_data,
+        };
         self.peval_hook = .{ .mode = .record, .a = a };
         self.cmp_info = .{};
         self.abi_hook = .{ .mode = .record, .a = a };
@@ -618,6 +627,13 @@ pub const Recorder = struct {
             .clone_count = self.inline_hook.clone_count,
             .clones = self.inline_hook.clones,
             .redirects = self.inline_hook.redirects.items,
+            .blocked_specs_overflow = self.inline_hook.blocked_specs_overflow,
+            .blocked_specs = self.inline_hook.blocked_specs.items,
+            .r0_call_overrides = if (self.inline_hook.clone_count != 0)
+                self.inline_hook.r0_call_overrides.items
+            else
+                &.{},
+            .r0_call_pool = if (self.inline_hook.clone_count != 0) self.inline_hook.r0_call_pool.items else &.{},
             .peval_tables = peval_tables,
             .cmp_info = self.cmp_info,
             .short_copies_masks_rel_off = self.short_copies_masks_rel_off,
@@ -639,7 +655,7 @@ pub const Recorder = struct {
         var out: squeeze.Writer = .{ .by = {}, .a = a };
         try encodeSnapshot(&out, &snap);
         logTimes(
-            "saved v2 bytes={} surv={} budget_refused={} r0_budget={} spent={} fsr={} lcgr={} sens={} sens_ov={} min_hr={}",
+            "saved v2 bytes={} surv={} budget_refused={} r0_budget={} spent={} fsr={} lcgr={} sens={} sens_ov={} min_hr={} clones={} bspec={} ov={}",
             .{
                 out.bytes.items.len,
                 surv.items.len,
@@ -651,6 +667,9 @@ pub const Recorder = struct {
                 snap.sensitive_fns.len,
                 snap.sensitive_overflow,
                 snap.min_safe_headroom,
+                snap.clone_count,
+                snap.blocked_specs.len,
+                snap.r0_call_overrides.len,
             },
         );
         try store.calls.save(store.context, module, out.bytes.items, team);
@@ -1214,6 +1233,8 @@ const PreIndex = struct {
     fn_rodata_refs: [][]u32,
     fn_global_refs: [][]u32,
     fn_thread_refs: [][]u32,
+    pre_call_off: []u32,
+    pre_call_data: []u32,
     rodata_owners: AutoHashMapUnmanaged(u32, OwnerPair),
     global_owners: AutoHashMapUnmanaged(u32, OwnerPair),
     thread_owners: AutoHashMapUnmanaged(u32, OwnerPair),
@@ -1530,8 +1551,9 @@ fn buildPreIndex(a: Allocator, m: *const Module, team: ?*ssa.jobs.Team) !PreInde
         }
     }
 
-    // Compute exact cyclic SCC DFS entry nodes for round-0 `effects` and `CallOrder`.
-    try computeCyclicSccEntries(scratch_arena.allocator(), m, pre_fns, has_profile);
+    // Compute exact cyclic SCC DFS entry nodes for round-0 `effects` and `CallOrder`,
+    // and capture the deduplicated pre-`rounds` direct-call CSR for round-0 override diffing.
+    const pre_calls = try computeCyclicSccEntries(a, scratch_arena.allocator(), m, pre_fns, has_profile);
 
     var any_fixed_overflow = false;
     for (fixed_overflow) |ov| {
@@ -1547,6 +1569,8 @@ fn buildPreIndex(a: Allocator, m: *const Module, team: ?*ssa.jobs.Team) !PreInde
         .fn_rodata_refs = fn_rodata_refs,
         .fn_global_refs = fn_global_refs,
         .fn_thread_refs = fn_thread_refs,
+        .pre_call_off = pre_calls.offsets,
+        .pre_call_data = pre_calls.edges,
         .rodata_owners = rodata_owners,
         .global_owners = global_owners,
         .thread_owners = thread_owners,
@@ -1558,16 +1582,22 @@ fn buildPreIndex(a: Allocator, m: *const Module, team: ?*ssa.jobs.Team) !PreInde
 
 /// Computes exact cyclic SCC DFS entry nodes on direct `.call` edges for both `0..n-1` (`effects`)
 /// and hottest-first (`CallOrder` when PGO is active). Acyclic nodes get `NONE`.
-fn computeCyclicSccEntries(scratch: Allocator, m: *const Module, pre_fns: []PreFn, has_profile: bool) !void {
+fn computeCyclicSccEntries(
+    out_a: Allocator,
+    scratch: Allocator,
+    m: *const Module,
+    pre_fns: []PreFn,
+    has_profile: bool,
+) !struct { offsets: []u32, edges: []u32 } {
     const funcs = m.functions.items;
     const n = funcs.len;
-    if (n == 0) return;
+    if (n == 0) return .{ .offsets = &.{}, .edges = &.{} };
 
     // Build compact deduplicated direct-call CSR.
     const counts = try scratch.alloc(u32, n);
     @memset(counts, 0);
     var edges_buf: ArrayListUnmanaged(u32) = .empty;
-    const offsets = try scratch.alloc(u32, n + 1);
+    const offsets = try out_a.alloc(u32, n + 1);
     const seen_mark = try scratch.alloc(u32, n);
     @memset(seen_mark, 0);
     var epoch: u32 = 0;
@@ -1587,7 +1617,7 @@ fn computeCyclicSccEntries(scratch: Allocator, m: *const Module, pre_fns: []PreF
             const id = auxs[ci];
             if (id >= n or seen_mark[id] == epoch) continue;
             seen_mark[id] = epoch;
-            try edges_buf.append(scratch, id);
+            try edges_buf.append(out_a, id);
         }
     }
     offsets[n] = @intCast(edges_buf.items.len);
@@ -1692,6 +1722,7 @@ fn computeCyclicSccEntries(scratch: Allocator, m: *const Module, pre_fns: []PreF
         const ord_rank = try computeDfsRanks(scratch, n, roots, offsets, edges_buf.items);
         assignSccEntries(pre_fns, scc_offsets.items, scc_members.items, scc_cyclic.items, ord_rank, false);
     }
+    return .{ .offsets = offsets, .edges = edges_buf.items };
 }
 
 fn computeDfsRanks(scratch: Allocator, n: usize, roots: []const u32, offsets: []const u32, edges: []const u32) ![]u32 {
@@ -1856,6 +1887,12 @@ fn encodeSnapshot(w: *squeeze.Writer, s: *const Snapshot) Allocator.Error!void {
     try w.one(u8, &s.clone_count);
     for (s.clones[0..s.clone_count]) |*cl| try w.one(inliner.InlineHook.CloneRecord, cl);
     try writeSlice(w, inliner.InlineHook.RedirectRecord, s.redirects);
+    try w.one(bool, &s.blocked_specs_overflow);
+    try writeSlice(w, inliner.InlineHook.BlockedSpec, s.blocked_specs);
+    try writeSlice(w, inliner.InlineHook.CallOverride, s.r0_call_overrides);
+    const r0p_len: u32 = @intCast(s.r0_call_pool.len);
+    try w.one(u32, &r0p_len);
+    try w.all(s.r0_call_pool);
     const pt_len: u32 = @intCast(s.peval_tables.len);
     try w.one(u32, &pt_len);
     for (s.peval_tables) |pt| {
@@ -1939,6 +1976,13 @@ fn decodeSnapshot(a: Allocator, bytes: []const u8) !Snapshot {
     if (s.clone_count > specialize.max_clones) return error.OutOfStep;
     for (s.clones[0..s.clone_count]) |*cl| cl.* = try r.one(a, inliner.InlineHook.CloneRecord);
     s.redirects = try readSlice(&r, a, inliner.InlineHook.RedirectRecord);
+    s.blocked_specs_overflow = try r.one(a, bool);
+    s.blocked_specs = try readSlice(&r, a, inliner.InlineHook.BlockedSpec);
+    s.r0_call_overrides = try readSlice(&r, a, inliner.InlineHook.CallOverride);
+    const r0p_len = try r.one(a, u32);
+    const r0p_buf = try a.alloc(u32, r0p_len);
+    try r.all(u32, r0p_buf);
+    s.r0_call_pool = r0p_buf;
     const pt_len = try r.one(a, u32);
     const pt_buf = try a.alloc(PevalTable, pt_len);
     for (pt_buf) |*pt| {
@@ -2010,6 +2054,21 @@ fn decodeSnapshot(a: Allocator, bytes: []const u8) !Snapshot {
     }
     for (s.redirects) |redir| {
         if (redir.caller >= s.n_pre or redir.clone_idx >= s.clone_count) return error.OutOfStep;
+    }
+    for (s.blocked_specs) |bs| {
+        if (bs.caller >= s.n_pre or bs.target >= s.n_pre or bs.blocker_clone_idx >= s.clone_count) {
+            return error.OutOfStep;
+        }
+    }
+    var prev_ov_fn: u32 = 0;
+    for (s.r0_call_overrides, 0..) |ov, idx| {
+        if (ov.fn_id >= s.n_pre) return error.OutOfStep;
+        if (idx != 0 and ov.fn_id <= prev_ov_fn) return error.OutOfStep;
+        prev_ov_fn = ov.fn_id;
+        if (@as(u64, ov.start) + ov.len > s.r0_call_pool.len) return error.OutOfStep;
+    }
+    for (s.r0_call_pool) |callee| {
+        if (callee >= s.n_pre) return error.OutOfStep;
     }
     for (s.peval_tables) |pt| {
         if (pt.fn_id >= s.n_pre) return error.OutOfStep;
@@ -2469,18 +2528,11 @@ fn seedStructuralMatching(
     return live_count;
 }
 
-/// True when `Clean_inside` edge pruning is order-independent: neither global inline budget,
-/// global clone slots, nor any per-target 2-variant specialization limit saturated in Build 1,
-/// and all Build-1 rounds fit within the 32-bit `active_rounds` bitmask.
+/// True when `Clean_inside` edge pruning is order-independent: global inline budget did not
+/// saturate, all blocked specialization callers were recorded without overflow (verified via exact
+/// round-0 `post_rank` in `inliner.verifyReplaySpecOrder`), and all rounds fit in `active_rounds`.
 fn canPruneCleanEdges(s1: *const Snapshot) bool {
-    if (s1.budget_refused or s1.clone_count >= specialize.max_clones or s1.num_rounds > 32) return false;
-    const clones = s1.clones[0..s1.clone_count];
-    for (clones, 0..) |a, i| {
-        for (clones[i + 1 ..]) |b| {
-            if (a.key.target == b.key.target) return false;
-        }
-    }
-    return true;
+    return !s1.budget_refused and !s1.blocked_specs_overflow and s1.num_rounds <= 32;
 }
 
 fn matchAndClose(
@@ -2676,15 +2728,24 @@ fn matchAndClose(
             }
         }
         if (dirty_count == 0) {
-            return .{
-                .match_2_to_1 = match_2_to_1,
-                .match_1_to_2 = match_1_to_2,
-                .is_dirty = is_dirty,
-                .in_cone = in_cone,
-                .dirty_count = 0,
-                .cone_count = 0,
-                .live_count = live_count,
-            };
+            var any_b1_deleted = false;
+            for (s1.pre_fns, 0..) |pf1, id1| {
+                if (!pf1.absent and match_1_to_2[id1] == NONE) {
+                    any_b1_deleted = true;
+                    break;
+                }
+            }
+            if (!any_b1_deleted) {
+                return .{
+                    .match_2_to_1 = match_2_to_1,
+                    .match_1_to_2 = match_1_to_2,
+                    .is_dirty = is_dirty,
+                    .in_cone = in_cone,
+                    .dirty_count = 0,
+                    .cone_count = 0,
+                    .live_count = live_count,
+                };
+            }
         }
         if (live_count > 16 and dirty_count * 100 > live_count * max_dirty_percent) {
             var uncache_cnt: usize = 0;
@@ -3004,15 +3065,8 @@ fn computeExtUsesForRound(
             const w2 = fn_map[d.caller];
             break :blk w2 != NONE and w2 < in_cone.len and !in_cone[w2];
         } else if (d.caller < s1.n_pre + s1.clone_count) blk: {
-            const cl = s1.clones[d.caller - s1.n_pre];
-            const c2_cl = if (cl.creator < s1.n_pre) fn_map[cl.creator] else NONE;
-            const t2_cl = if (cl.key.target < s1.n_pre) fn_map[cl.key.target] else NONE;
-            break :blk c2_cl != NONE and
-                t2_cl != NONE and
-                c2_cl < in_cone.len and
-                t2_cl < in_cone.len and
-                !in_cone[c2_cl] and
-                !in_cone[t2_cl];
+            const clone_id2 = fn_map[d.caller];
+            break :blk clone_id2 != NONE and !(clone_id2 < in_cone.len and in_cone[clone_id2]);
         } else false;
         if (caller_clean_out) {
             running_clean_cnt[d.callee] = running_clean_cnt[d.callee] + d.new_cnt - d.old_cnt;
@@ -3594,58 +3648,77 @@ fn tryReplayOnce(
     else
         0;
 
-    // If Build 1 filled all `max_clones` specialization slots, compute which `Dirty` callers run
-    // strictly after the last clone creator in `M2`'s round-0 postorder (so they cannot steal a slot).
+    // Pre-map Build-1 clone records, redirects, blocked specialization sites, and `Clean_outside`
+    // round-0 direct-call overrides to `M2` FnIds so `inliner.verifyReplaySpecOrder` can verify
+    // exact post-`each_fn`/post-`devirt` round-0 postorder before mutating any function.
     const dirty_can_skip_spec = try scratch.alloc(bool, n_pre_2);
     @memset(dirty_can_skip_spec, false);
-    if (s1.clone_count == specialize.max_clones and !pre2.has_profile) {
-        const last_creator_1 = s1.clones[s1.clone_count - 1].creator;
-        const last_creator_2 = if (last_creator_1 < s1.n_pre) matched.match_1_to_2[last_creator_1] else NONE;
-        if (last_creator_2 != NONE and last_creator_2 < n_pre_2) {
-            // Postorder DFS from `0..n_pre_2` matching `CallOrder.init`.
-            const post_rank = try scratch.alloc(u32, n_pre_2);
-            @memset(post_rank, NONE);
-            const seen_dfs = try Bitset.init(scratch, n_pre_2);
-            const Frame = struct { id: u32, pos: usize = 0 };
-            const stk = try scratch.alloc(Frame, n_pre_2);
-            var cur_rank: u32 = 0;
-            for (0..n_pre_2) |root| {
-                if (seen_dfs.get(root)) continue;
-                seen_dfs.set(root);
-                stk[0] = .{ .id = @intCast(root) };
-                var depth: usize = 1;
-                while (depth != 0) {
-                    const top = &stk[depth - 1];
-                    const f = &module.functions.items[top.id];
-                    const ops = f.insts.items(.op);
-                    const auxs = f.insts.items(.aux);
-                    var pushed = false;
-                    while (top.pos < ops.len) {
-                        const i = top.pos;
-                        top.pos += 1;
-                        if (ops[i] == .call) {
-                            const callee = auxs[i];
-                            if (callee < n_pre_2 and !seen_dfs.get(callee)) {
-                                seen_dfs.set(callee);
-                                stk[depth] = .{ .id = callee };
-                                depth += 1;
-                                pushed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!pushed) {
-                        post_rank[top.id] = cur_rank;
-                        cur_rank += 1;
-                        depth -= 1;
-                    }
+    var replay_clones: [specialize.max_clones]inliner.InlineHook.CloneRecord = undefined;
+    var replay_redirects: []inliner.InlineHook.RedirectRecord = &.{};
+    var replay_blocked_specs: ArrayListUnmanaged(inliner.InlineHook.BlockedSpec) = .empty;
+    var replay_r0_override_idx: []u32 = &.{};
+    var replay_r0_overrides: ArrayListUnmanaged(inliner.InlineHook.CallOverride) = .empty;
+    var replay_r0_call_pool: ArrayListUnmanaged(u32) = .empty;
+    if (s1.clone_count != 0) {
+        if (s1.blocked_specs_overflow) {
+            logTimes("fallback (blocked_specs overflow)", .{});
+            rollback.apply(module);
+            return .fallback;
+        }
+        for (0..s1.clone_count) |j| {
+            replay_clones[j] = .{
+                .creator = matched.match_1_to_2[s1.clones[j].creator],
+                .key = seeded_clones[j],
+                .target_before_creator = s1.clones[j].target_before_creator,
+            };
+        }
+        replay_redirects = try scratch.alloc(inliner.InlineHook.RedirectRecord, s1.redirects.len);
+        for (s1.redirects, replay_redirects) |redir, *dst| {
+            dst.* = .{
+                .caller = matched.match_1_to_2[redir.caller],
+                .clone_idx = redir.clone_idx,
+                .target_before_caller = redir.target_before_caller,
+            };
+        }
+        for (s1.blocked_specs) |bs| {
+            const c2 = matched.match_1_to_2[bs.caller];
+            if (c2 != NONE) {
+                const t2 = matched.match_1_to_2[bs.target];
+                if (t2 == NONE) {
+                    logTimes("fallback (blocked_spec dirty target={})", .{bs.target});
+                    rollback.apply(module);
+                    return .fallback;
                 }
+                try replay_blocked_specs.append(scratch, .{
+                    .caller = c2,
+                    .target = t2,
+                    .blocker_clone_idx = bs.blocker_clone_idx,
+                    .target_before_caller = bs.target_before_caller,
+                });
             }
-            const cutoff = post_rank[last_creator_2];
-            for (0..n_pre_2) |id2| {
-                if (dirty_mask[id2] and id2 > last_creator_2 and post_rank[id2] > cutoff) {
-                    dirty_can_skip_spec[id2] = true;
+        }
+        if (s1.r0_call_overrides.len != 0) {
+            replay_r0_override_idx = try scratch.alloc(u32, n_pre_2);
+            @memset(replay_r0_override_idx, NONE);
+            for (s1.r0_call_overrides) |ov| {
+                const fn2 = matched.match_1_to_2[ov.fn_id];
+                if (fn2 == NONE or matched.in_cone[fn2]) continue;
+                const start: u32 = @intCast(replay_r0_call_pool.items.len);
+                for (s1.r0_call_pool[ov.start..][0..ov.len]) |callee1| {
+                    const callee2 = matched.match_1_to_2[callee1];
+                    if (callee2 == NONE) {
+                        logTimes("fallback (r0_call_override dirty callee={})", .{callee1});
+                        rollback.apply(module);
+                        return .fallback;
+                    }
+                    try replay_r0_call_pool.append(scratch, callee2);
                 }
+                replay_r0_override_idx[fn2] = @intCast(replay_r0_overrides.items.len);
+                try replay_r0_overrides.append(scratch, .{
+                    .fn_id = fn2,
+                    .start = start,
+                    .len = ov.len,
+                });
             }
         }
     }
@@ -3667,6 +3740,12 @@ fn tryReplayOnce(
         .outside_must_follow = outside_must_follow,
         .outside_r0_meta_insts = outside_r0_meta_insts,
         .seeded_clones = seeded_clones[0..s1.clone_count],
+        .replay_clones = replay_clones[0..s1.clone_count],
+        .replay_redirects = replay_redirects,
+        .replay_blocked_specs = replay_blocked_specs.items,
+        .replay_r0_override_idx = replay_r0_override_idx,
+        .replay_r0_overrides = replay_r0_overrides.items,
+        .replay_r0_call_pool = replay_r0_call_pool.items,
         .dirty_can_skip_spec = dirty_can_skip_spec,
     };
     var budget_underflow = false;
@@ -4033,6 +4112,17 @@ fn tryReplayOnce(
             if (peval_hits == 0 and inlined == 0 and !any_materialized and !pending_reactivation) break;
         }
     } else if (s1.clone_count != 0) {
+        if (!try inliner.verifyReplaySpecOrder(
+            scratch,
+            module.functions.items,
+            pre2.has_profile,
+            null,
+            &inline_hook,
+        )) {
+            logTimes("fallback (spec order cone=0)", .{});
+            rollback.apply(module);
+            return .fallback;
+        }
         try module.functions.ensureUnusedCapacity(allocator, s1.clone_count);
         for (0..s1.clone_count) |_| _ = try module.addFunction(allocator, .{ .name = "" });
     }
@@ -5431,7 +5521,7 @@ test "cross_round decodeSnapshot rejects structurally malformed snapshot ranges"
     };
     try t.expectError(error.OutOfStep, encodeAndDecode(a, &bad_ref));
 
-    // 3. Invalid `redirect.clone_idx >= clone_count` is rejected.
+    // 3. Invalid `redirect.clone_idx >= clone_count`, `blocked_specs`, and `r0_call_overrides` are rejected.
     const bad_redirs = [_]inliner.InlineHook.RedirectRecord{.{ .caller = 0, .clone_idx = 1 }};
     const bad_redir: Snapshot = .{
         .n_pre = 1,
@@ -5440,6 +5530,41 @@ test "cross_round decodeSnapshot rejects structurally malformed snapshot ranges"
         .redirects = &bad_redirs,
     };
     try t.expectError(error.OutOfStep, encodeAndDecode(a, &bad_redir));
+
+    const bad_bs = [_]inliner.InlineHook.BlockedSpec{.{ .caller = 0, .target = 0, .blocker_clone_idx = 0 }};
+    try t.expectError(error.OutOfStep, encodeAndDecode(a, &.{
+        .n_pre = 1,
+        .n_post = 1,
+        .pre_fns = &good_pre,
+        .blocked_specs = &bad_bs,
+    }));
+
+    const bad_ov = [_]inliner.InlineHook.CallOverride{.{ .fn_id = 0, .start = 0, .len = 2 }};
+    try t.expectError(error.OutOfStep, encodeAndDecode(a, &.{
+        .n_pre = 1,
+        .n_post = 1,
+        .pre_fns = &good_pre,
+        .r0_call_overrides = &bad_ov,
+    }));
+
+    const dup_ov = [_]inliner.InlineHook.CallOverride{
+        .{ .fn_id = 0, .start = 0, .len = 0 },
+        .{ .fn_id = 0, .start = 0, .len = 0 },
+    };
+    try t.expectError(error.OutOfStep, encodeAndDecode(a, &.{
+        .n_pre = 1,
+        .n_post = 1,
+        .pre_fns = &good_pre,
+        .r0_call_overrides = &dup_ov,
+    }));
+
+    const bad_pool = [_]u32{5};
+    try t.expectError(error.OutOfStep, encodeAndDecode(a, &.{
+        .n_pre = 1,
+        .n_post = 1,
+        .pre_fns = &good_pre,
+        .r0_call_pool = &bad_pool,
+    }));
 
     // 4. Out-of-bounds `abi_rec.witnesses_start + witnesses_len` is rejected.
     const bad_surv = [_]SurvFn{.{
@@ -6181,6 +6306,255 @@ test "cross_round prunes Clean_inside cone to Build-1 inlined edges and handles 
         try t.expect(!m3_inc.functions.items[2].absent());
 
         var m3_cold = try makeDeadPair(a, true);
+        _ = try driver.rounds(a, &m3_cold, .{ .level = .release }, null);
+        try t.expectEqual(m3_cold.functions.items.len, m3_inc.functions.items.len);
+        for (m3_cold.functions.items, m3_inc.functions.items) |*want, *got| {
+            try t.expectEqual(want.absent(), got.absent());
+            if (!want.absent()) try t.expect(sameFunction(want, got));
+        }
+    }
+}
+
+test "cross_round prunes Clean_inside under saturated specialization and catches postorder inversion" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const buildMid = struct {
+        fn build(alloc: Allocator, m: *Module, name: []const u8, next_id: ?ssa.FnId, salt: u64) !void {
+            var b = try ssa.SsaBuilder.init(alloc, name, &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const hot = try b.createBlock();
+            const done = try b.createBlock();
+            b.switchToBlock(entry);
+            const p = try b.param(0);
+            const cond = try b.cmp(.cmp_ne, p, try b.constU64(0));
+            try b.branch(cond, hot, done);
+            b.switchToBlock(hot);
+            var acc = p;
+            for (0..145) |k| {
+                const c = try b.constU64(salt +% @as(u64, k) *% 0x9e3779b97f4a7c15 +% 1);
+                acc = try b.bitXor(acc, c);
+                acc = try b.mul(acc, try b.constU64(0xbf58476d1ce4e5b9));
+            }
+            if (next_id) |nid| {
+                const r1 = try b.call(nid, .u64, &.{acc});
+                const r2 = try b.call(nid, .u64, &.{r1});
+                acc = try b.add(acc, r2);
+            }
+            try b.ret(acc);
+            b.switchToBlock(done);
+            try b.ret(try b.add(p, try b.constU64(salt +% 7)));
+            _ = try m.addFunction(alloc, try b.finish());
+        }
+    }.build;
+
+    // Layout:
+    //   f0: Dirty root (calls f1; when `pull_blocked` is true, also calls f23, pulling f23 ahead of f22!)
+    //   f1: Clean_inside calling f2 (inlined)
+    //   f2: Clean_inside calling f3 (non-inlined; f3..f19 form a 17-fn non-inlined chain)
+    //   f20: spec_target (never-inline, 2-block branch on param 0 -> qualifies for 2 specialization clones)
+    //   f21: creator_1 calling f20(1)
+    //   f22: creator_2 calling f20(2) (saturates per-target 2-variant limit on f20!)
+    //   f23: blocked_caller calling f20(3) (blocked by f22 in Build 1; steals clone slot 1 if pulled earlier!)
+    //   f24: pin_uses calling f3..f19 and f21, f22, f23
+    const makeSpecMod = struct {
+        fn build(alloc: Allocator, tag: u64, pull_blocked: bool) !Module {
+            var m: Module = .{};
+            // f0
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "root", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                var r = try b.call(1, .u64, &.{try b.add(p, try b.constU64(tag))});
+                if (pull_blocked) {
+                    const rb = try b.call(23, .u64, &.{p});
+                    r = try b.add(r, rb);
+                }
+                try b.ret(r);
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f1
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "mid_in", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const r = try b.call(2, .u64, &.{try b.param(0)});
+                try b.ret(try b.add(r, try b.constU64(1)));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f2
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "leaf_in", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                const r1 = try b.call(3, .u64, &.{p});
+                const r2 = try b.call(3, .u64, &.{r1});
+                try b.ret(try b.add(r1, r2));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f3..f19
+            for (3..20) |fid| {
+                const next_id: ?ssa.FnId = if (fid + 1 < 20) @intCast(fid + 1) else null;
+                try buildMid(alloc, &m, "", next_id, @as(u64, fid) * 19);
+            }
+            // f20: specialization target (marked `.never` so it goes through `variants.redirect`)
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "spec_target", &.{ .u64, .u64 }, .u64);
+                defer b.deinit();
+                const entry = try b.createBlock();
+                const yes = try b.createBlock();
+                const no = try b.createBlock();
+                b.switchToBlock(entry);
+                const p0 = try b.param(0);
+                const p1 = try b.param(1);
+                try b.branch(try b.cmp(.cmp_eq, p0, try b.constU64(3)), yes, no);
+                b.switchToBlock(yes);
+                try b.ret(try b.add(p1, try b.constU64(100)));
+                b.switchToBlock(no);
+                try b.ret(try b.add(p1, p0));
+                var f = try b.finish();
+                f.attrs.inlining = .never;
+                _ = try m.addFunction(alloc, f);
+            }
+            // f21, f22, f23: specialization callers passing 1, 2, 3
+            for ([_]u64{ 1, 2, 3 }) |k| {
+                var b = try ssa.SsaBuilder.init(alloc, "", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const p = try b.param(0);
+                try b.ret(try b.call(20, .u64, &.{ try b.constU64(k), p }));
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            // f24: pins uses >= 2 on f3..f19 and keeps f21..f23 reachable
+            {
+                var b = try ssa.SsaBuilder.init(alloc, "pin_all", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                var acc = try b.param(0);
+                for (3..20) |fid| {
+                    const r = try b.call(@intCast(fid), .u64, &.{acc});
+                    acc = try b.add(acc, r);
+                }
+                for ([_]ssa.FnId{ 21, 22, 23 }) |fid| {
+                    const r = try b.call(fid, .u64, &.{acc});
+                    acc = try b.add(acc, r);
+                }
+                try b.ret(acc);
+                _ = try m.addFunction(alloc, try b.finish());
+            }
+            m.entries = try alloc.dupe(ssa.FnId, &.{ 0, 24 });
+            return m;
+        }
+    }.build;
+
+    const MemStore = struct {
+        alloc: Allocator,
+        bytes: ?[]const u8 = null,
+        restored: usize = 0,
+
+        fn load(ctx: *anyopaque, alloc: Allocator, _: *const Module, _: ?*ssa.jobs.Team) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return if (self.bytes) |b| try alloc.dupe(u8, b) else null;
+        }
+
+        fn save(ctx: *anyopaque, _: *const Module, data: []const u8, _: ?*ssa.jobs.Team) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.bytes = try self.alloc.dupe(u8, data);
+        }
+
+        fn report(ctx: *anyopaque, restored: usize, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.restored = restored;
+        }
+
+        fn noopOpen(
+            _: *anyopaque,
+            _: driver.Kept.Stage,
+            _: *const Module,
+            _: ssa.CalleeFacts,
+            _: []const u64,
+            _: bool,
+            _: ?[]const bool,
+            _: ?*ssa.jobs.Team,
+        ) anyerror!void {}
+
+        fn noopTake(
+            _: *anyopaque,
+            _: Allocator,
+            _: Allocator,
+            _: usize,
+            _: *Function,
+            _: bool,
+        ) anyerror!driver.Kept.Hit {
+            return .miss;
+        }
+
+        fn noopClose(_: *anyopaque, _: *const Module, _: []const bool) anyerror!void {}
+
+        fn kept(self: *@This()) driver.Kept {
+            return .{
+                .context = self,
+                .calls = &.{ .open = noopOpen, .take = noopTake, .close = noopClose },
+                .cross_round = .{
+                    .context = self,
+                    .calls = &.{ .load = load, .save = save, .report = report },
+                },
+            };
+        }
+    };
+
+    var store: MemStore = .{ .alloc = a };
+    {
+        var m1 = try makeSpecMod(a, 1, false);
+        _ = try driver.rounds(a, &m1, .{ .level = .release, .kept = store.kept() }, null);
+    }
+    const snap = try decodeSnapshot(a, store.bytes.?);
+    try t.expectEqual(@as(u8, 2), snap.clone_count);
+    try t.expectEqual(@as(usize, 1), snap.blocked_specs.len);
+    try t.expectEqual(@as(u32, 23), snap.blocked_specs[0].caller);
+    try t.expectEqual(@as(u8, 1), snap.blocked_specs[0].blocker_clone_idx);
+    try t.expectEqual(true, canPruneCleanEdges(&snap));
+
+    // 1. Order-preserving leaf edit (`tag = 2`, `pull_blocked = false`):
+    //    `f3..f19` stay pruned out of `Cone(Dirty)` despite per-target clone saturation,
+    //    `cross_round` hits cleanly, and output matches cold `rounds()` bit-for-bit!
+    {
+        var m2_match = try makeSpecMod(a, 2, false);
+        const pre2 = try buildPreIndex(a, &m2_match, null);
+        const matched = try matchAndClose(a, &m2_match, &snap, &pre2, &.{}, &.{}) orelse
+            return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 3), matched.cone_count);
+        for (3..20) |fid| try t.expectEqual(false, matched.in_cone[fid]);
+
+        store.restored = 0;
+        var m2_inc = try makeSpecMod(a, 2, false);
+        _ = try driver.rounds(a, &m2_inc, .{ .level = .release, .kept = store.kept() }, null);
+        try t.expect(store.restored >= 17);
+
+        var m2_cold = try makeSpecMod(a, 2, false);
+        _ = try driver.rounds(a, &m2_cold, .{ .level = .release }, null);
+        try t.expectEqual(m2_cold.functions.items.len, m2_inc.functions.items.len);
+        for (m2_cold.functions.items, m2_inc.functions.items) |*want, *got| {
+            try t.expectEqual(want.absent(), got.absent());
+            if (!want.absent()) try t.expect(sameFunction(want, got));
+        }
+    }
+
+    // 2. Adversarial postorder inversion (`pull_blocked = true`): `f0` calls `f23` (the blocked caller),
+    //    pulling `f23` ahead of `f22` in round-0 postorder so `f23` steals clone slot 1 in full Build 2.
+    //    `verifyReplaySpecOrder` MUST reject replay and fall back cleanly to bit-exact cold output!
+    {
+        store.restored = 0;
+        var m3_inc = try makeSpecMod(a, 1, true);
+        _ = try driver.rounds(a, &m3_inc, .{ .level = .release, .kept = store.kept() }, null);
+        try t.expectEqual(@as(usize, 0), store.restored);
+
+        var m3_cold = try makeSpecMod(a, 1, true);
         _ = try driver.rounds(a, &m3_cold, .{ .level = .release }, null);
         try t.expectEqual(m3_cold.functions.items.len, m3_inc.functions.items.len);
         for (m3_cold.functions.items, m3_inc.functions.items) |*want, *got| {
