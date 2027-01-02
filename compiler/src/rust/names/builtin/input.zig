@@ -659,11 +659,10 @@ test "rust.builtin nested offset fields and pattern types" {
 pub const Position = struct { text: *const @import("../text.zig").Text, byte: u32, at: ids.Span };
 
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
-    const w = try c.whence(buf, at);
-    const starts = c.sources()[@backingInt(w.buffer)].tokens.starts orelse return error.MissingLocation;
-    const text = c.texts.getPtr(w.buffer) orelse return error.MissingLocation;
-    if (w.token >= starts.len() or starts.at(w.token) > text.len) return error.InvalidOffset;
-    return .{ .text = text, .byte = starts.at(w.token), .at = w };
+    const w = try c.writtenRange(.{ .buffer = buf, .token = at });
+    const text = c.texts.getPtr(w.span.buffer) orelse return error.MissingLocation;
+    if (w.offset > text.len) return error.InvalidOffset;
+    return .{ .text = text, .byte = w.offset, .at = w.span };
 }
 
 pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {

@@ -9,6 +9,7 @@ const tokens = @import("../syntax/tokens.zig");
 const Tag = tokens.Tag;
 const View = tt.View;
 const Symbol = ids.Symbol;
+const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
@@ -206,9 +207,9 @@ const Event = struct { pc: u32, prev: u32, start: u32, end: u32, tail: ?Tag = nu
 const State = struct { pc: u32, history: u32 };
 const States = ArrayList(State);
 
-fn record(a: A, events: *ArrayList(Event), state: State, start: u32, end: u32) !State {
+fn record(a: A, events: *ArrayList(Event), state: State, start: u32, end: u32, tail: ?Tag) !State {
     if (events.items.len >= std.math.maxInt(u32)) return error.MatcherTooLarge;
-    try events.append(a, .{ .pc = state.pc, .prev = state.history, .start = start, .end = end });
+    try events.append(a, .{ .pc = state.pc, .prev = state.history, .start = start, .end = end, .tail = tail });
     return .{ .pc = state.pc + 1, .history = @intCast(events.items.len) };
 }
 
@@ -364,7 +365,7 @@ pub const Matcher = struct {
                 if (visited[pc] == 2) continue;
                 visited[pc] += 1;
                 switch (code[pc]) {
-                    .enter, .exit => try ready.append(a, try record(a, &events, state, at, at)),
+                    .enter, .exit => try ready.append(a, try record(a, &events, state, at, at, null)),
                     .branch => |b| {
                         try ready.append(a, .{ .pc = b.left, .history = state.history });
                         if (b.left != b.right) try ready.append(a, .{ .pc = b.right, .history = state.history });
@@ -406,22 +407,20 @@ pub const Matcher = struct {
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
-                if (rest != null) return error.SplitFragmentStart;
-                whole.remainder = null;
-                const finish = try consume(whole, a, cap.kind, pattern.tokens.editionAt(cap.at), at, last, parse) orelse
-                    return null;
-                try next.append(a, try record(a, &events, state, at, finish));
-                rest = whole.remainder;
                 if (rest) |suffix| {
-                    if (finish >= last) return error.InvalidFragment;
-                    const event = &events.items[events.items.len - 1];
-                    event.tail = switch (input.tokens.tags[finish]) {
-                        .shr, .gt_eq => .gt,
-                        .shr_eq => if (suffix == .eq) .shr else .gt,
-                        else => return error.SplitFragmentEnd,
-                    };
+                    std.debug.assert(at < last);
+                    if (cap.kind != .tt) return error.SplitFragmentStart;
+                    try next.append(a, try record(a, &events, state, at, at, suffix));
+                    at += 1;
+                    rest = null;
+                } else {
+                    const edition = pattern.tokens.editionAt(cap.at);
+                    const bound = try consume(whole, a, cap.kind, edition, at, parse) orelse return null;
+                    const tail = if (bound.split) |split| split.taken else null;
+                    try next.append(a, try record(a, &events, state, at, bound.end, tail));
+                    at = bound.end;
+                    if (bound.split) |split| rest = split.left;
                 }
-                at = finish;
             } else if (done) |state| {
                 return try self.replay(a, events.items, state.history);
             } else if (at == last) return null else {
@@ -516,15 +515,17 @@ fn isLiteral(t: Tag) bool {
 fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
     if (t == .eof) return kind == .vis;
     if (t == .open_none) return switch (kind) {
-        // A captured literal or `-x` is no type, so the next arm gets it.
-        .ty => at + 1 < input.tokens.tags.len and canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition),
+        .ty => switch (input.origin(at).wrap) {
+            .ty, .path => true,
+            else => false,
+        },
         .tt, .expr, .expr_2021, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal, .vis => true,
         else => false,
     };
     if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;
     const ident = tt.ident(t);
     const path = ident or t == .colon_colon;
-    const ty = (path and beginsType(t, edition)) or switch (t) {
+    const type_prefix = switch (t) {
         .l_paren, .l_bracket, .bang, .star, .amp, .amp_amp, .lt, .shl, .question => true,
         else => false,
     };
@@ -534,12 +535,12 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
         .lifetime => t == .lifetime,
         .block => t == .l_brace,
         .path, .meta => path,
-        .vis => t == .comma or path or ty,
-        .ty => ty,
+        .vis => t == .comma or path or type_prefix,
+        .ty => type_prefix or t == .lifetime or (path and beginsType(&input.tokens, at)),
         .literal => t == .minus or isLiteral(t),
         .item, .stmt => true,
         .pat, .pat_param => path or
-            ty or
+            type_prefix or
             t == .minus or
             isLiteral(t) or
             t == .dot_dot or
@@ -549,7 +550,7 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
             if ((kind == .expr_2021 or @backingInt(edition) < @backingInt(ids.Edition.rust2024)) and
                 (t == .kw_const or (t == .ident and mem.eql(u8, input.word(at), "_")))) break :blk false;
             break :blk (path and beginsExpr(t, edition)) or
-                (ty and !path and t != .question) or
+                (type_prefix and t != .question) or
                 isLiteral(t) or
                 switch (t) {
                     .l_brace, .minus, .pipe, .pipe_pipe, .lifetime, .dot_dot, .dot_dot_eq, .pound => true,
@@ -561,7 +562,8 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
 
 /// Whether a name or a keyword begins a type. One that does not ends the arm: `const` is no type
 /// that fails to parse.
-fn beginsType(t: Tag, edition: ids.Edition) bool {
+fn beginsType(input: *const tokens.Tokens, at: u32) bool {
+    const t = input.classify(at);
     return switch (t) {
         .colon_colon,
         .kw_self,
@@ -575,7 +577,11 @@ fn beginsType(t: Tag, edition: ids.Edition) bool {
         .kw_extern,
         .kw_dyn,
         => true,
-        .kw_async, .kw_await => edition == .rust2015,
+        .kw_try, .kw_gen => false,
+        .ident => switch (input.text.at(at)) {
+            known("_"), known("typeof") => true,
+            else => |word| !tokens.reserved(word),
+        },
         else => tokens.isIdentLike(t),
     };
 }
@@ -618,7 +624,6 @@ pub const Input = struct {
     first: u32,
     last: u32,
     caller: ?*const @import("crate.zig").Crate = null,
-    remainder: ?Tag = null,
     projection: ?Projection = null,
 
     fn projected(self: *Input, a: A) !*Projection {
@@ -657,7 +662,7 @@ const Projection = struct {
 
     fn wrapper(v: View, i: u32) bool {
         const tag = v.tokens.tags[i];
-        return (tag == .open_none or tag == .close_none) and v.origin(i).wrap != .syntax;
+        return (tag == .open_none or tag == .close_none) and !v.origin(i).wrap.groups();
     }
 
     fn init(a: A, v: View, first: u32, last: u32) !Projection {
@@ -678,9 +683,12 @@ const Projection = struct {
         // and body arrived as separate opaque captures. End offsets include
         // trailing closing wrappers but never the next fragment's opener.
         back[0] = first;
+        var opaque_start = false;
         while (i < last) {
             if (wrapper(v, i)) {
                 forward[i - first] = n;
+                if (v.tokens.tags[i] == .open_none and v.mate(i) > i + 1 and v.origin(i).wrap != .path)
+                    opaque_start = true;
                 if (v.tokens.tags[i] == .close_none and v.mate(i) >= first and forward[v.mate(i) - first] < n) {
                     back[n] = i + 1;
                 }
@@ -695,6 +703,8 @@ const Projection = struct {
             tags[n] = v.tokens.tags[pos];
             text[n] = v.tokens.text.at(pos);
             origins[n] = v.origin(pos);
+            if (opaque_start) origins[n].wrap = .forward;
+            opaque_start = false;
             n += 1;
             back[n] = end;
             i = end;
@@ -718,39 +728,50 @@ const Projection = struct {
     }
 };
 
-fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, last: u32, parse: ?Parser) !?u32 {
+const Boundary = struct { end: u32, split: ?entry.Split = null };
+
+fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, parse: ?Parser) !?Boundary {
     const input = whole.view;
+    const last = whole.last;
     if ((kind == .item or kind == .stmt) and Projection.wrapper(input, at))
         return consumePlain(whole, a, kind, edition, at, last, parse);
     if (input.tokens.tags[at] == .open_none) switch (kind) {
         .literal, .vis, .path, .meta, .block, .item, .stmt => {
             const close = input.mate(at);
             if (close >= last) return null;
-            if (at + 1 == close) return if (kind == .vis) close + 1 else null;
+            if (at + 1 == close) return if (kind == .vis) .{ .end = close + 1 } else null;
             if (!canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition)) return null;
-            const end = try consumePlain(whole, a, kind, edition, at + 1, close, parse) orelse return null;
-            return if (end == close) close + 1 else null;
+            const inner = try consumePlain(whole, a, kind, edition, at + 1, close, parse) orelse return null;
+            return if (inner.end == close) .{ .end = close + 1 } else null;
         },
         else => {},
     };
     return consumePlain(whole, a, kind, edition, at, last, parse);
 }
 
-fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consumePlain(
+    whole: *Input,
+    a: A,
+    kind: Fragment,
+    edition: ids.Edition,
+    at: u32,
+    last: u32,
+    parse: ?Parser,
+) !?Boundary {
     const input = whole.view;
     const mode: entry.Entry = switch (kind) {
-        .ident, .lifetime => return at + 1,
+        .ident, .lifetime => return .{ .end = at + 1 },
         .tt => switch (input.tokens.tags[at]) {
             .l_paren, .l_brace, .l_bracket, .open_none => {
                 const close = input.mate(at);
-                return if (close > at and close < last) close + 1 else null;
+                return if (close > at and close < last) .{ .end = close + 1 } else null;
             },
-            else => return at + 1,
+            else => return .{ .end = at + 1 },
         },
-        .vis => if (at == last or input.tokens.tags[at] != .kw_pub) return at else .vis,
+        .vis => if (at == last or input.tokens.tags[at] != .kw_pub) return .{ .end = at } else .vis,
         .literal => {
             const pos = at + @as(u32, @intFromBool(input.tokens.tags[at] == .minus));
-            return if (pos < last and isLiteral(input.tokens.tags[pos])) pos + 1 else null;
+            return if (pos < last and isLiteral(input.tokens.tags[pos])) .{ .end = pos + 1 } else null;
         },
         .expr => if (@backingInt(edition) < @backingInt(ids.Edition.rust2024)) .expr_2021 else .expr,
         .pat => if (@backingInt(edition) < @backingInt(ids.Edition.rust2021)) .pat_no_top_alt else .pat,
@@ -767,7 +788,6 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     };
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
-    whole.remainder = parsed.remainder;
     if (parsed.tree.faults().len != 0 or parsed.end <= start) return error.InvalidFragment;
     const end = if (projection.back.len == 0)
         parsed.end
@@ -775,11 +795,14 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
         projection.back[parsed.end]
     else
         return error.InvalidFragment;
+    if (parsed.split != null and end >= last) return error.InvalidFragment;
     if (end > last) {
-        if (projection.forward.len != 0 and projection.forward[last - projection.first] == parsed.end) return last;
+        if (projection.forward.len != 0 and projection.forward[last - projection.first] == parsed.end) {
+            return .{ .end = last };
+        }
         return error.InvalidFragment;
     }
-    return end;
+    return .{ .end = end, .split = parsed.split };
 }
 
 test "rust.names a matcher holds crate and the arrow <- as tokens" {
@@ -884,7 +907,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
     try t.expect(try run(a, pattern, 0, end, single, 0, 1, null) == null);
     // A keyword that begins no type ends the arm, and a path or a pattern takes it as before.
     const parse = @import("../syntax/parse.zig").parse;
-    for ([_]struct { []const u8, []const u8, bool }{
+    for ([_]struct { []const u8, []const u8, error{InvalidFragment}!bool }{
         .{ "$ty:path { $($field:ident : $fty:ty),* $(,)? }", "Block(bytes: [u8; 16])", false },
         .{ "$ty:ident ( $($bind:ident : $fty:ty),* $(,)? )", "Block(bytes: [u8; 16])", true },
         .{ "$ty:path", "::m::Block(bytes: [u8; 16])", false },
@@ -894,6 +917,40 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         .{ "$x:ty : $y:ident", "Self: usize", true },
         .{ "$x:ty : $y:ident", "union: usize", true },
         .{ "$x:ty : $y:ident", "dyn A: usize", true },
+        .{ "$t:ty = $e:expr", "dyn A += 1", true },
+        .{ "$t:ty = $e:expr", "(A) += 1", true },
+        .{ "$t:ty = $e:expr", "<u8 as A>::B=0", true },
+        .{ "$t:ty = $e:expr", "<u8 as A>::B+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "(<T>::X)+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "(?<T>::X)+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "?<T>::X+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "A + <T>::X+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "dyn A + <T>::X+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "impl (<T>::X)+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "for<'a> <T>::X+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "dyn A<<T>::X>+=0", true },
+        .{ "$t:ty = $e:expr", "Fn() -> dyn A+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "Fn() -> (dyn A)+=0", true },
+        .{ "$t:ty = $e:expr", "Fn() -> <T>::X+=0", true },
+        .{ "$t:ty = $e:expr", "(for<'a> Fn(&'a u8))+=0", true },
+        .{ "$t:ty = $e:expr", "(?Sized) +=0", true },
+        .{ "$t:ty = $e:expr", "(dyn A)+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "(A + B)+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "(A +)+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "('a)+=0", error.InvalidFragment },
+        .{ "$t:ty = $e:expr", "u8 += 1", true },
+        .{ "$t:ty : $e:expr", "dyn A + : 1", true },
+        .{ "$t:ty [ $e:expr ]", "dyn A + [1]", true },
+        .{ "$t:ty [ const $b:block ]", "dyn A + [const { 1 }]", true },
+        .{ "$($n:tt : $t:ty)*", "x: u8 += : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: u8 += 1", false },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + yield : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + _ : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + <- : u8", true },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + r#yield : u8", false },
+        .{ "$($n:tt : $t:ty)*", "x: dyn A + + : u8", error.InvalidFragment },
+        .{ "$($n:tt : $t:ty)*", "x: A + += : u8", error.InvalidFragment },
+        .{ "$($n:tt : $t:ty)*", "x: &u8 + : u8", error.InvalidFragment },
         .{ "$x:expr", "const { 1 }", false },
         .{ "$x:expr", "if a {} else {}", true },
         .{ "$x:expr", "pub struct", false },
@@ -904,7 +961,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         errdefer std.debug.print("{s} on {s}\n", .{ case[0], case[1] });
         const rule = try tt.lex(a, symbols, case[0], .rust2021);
         const input = try tt.lex(a, symbols, case[1], .rust2021);
-        const caps = try run(
+        const caps = run(
             a,
             rule,
             0,
@@ -914,6 +971,8 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
             @intCast(input.tokens.tags.len - 1),
             parse,
         );
-        try t.expectEqual(case[2], caps != null);
+        if (case[2]) |expected| {
+            try t.expectEqual(expected, (try caps) != null);
+        } else |err| try t.expectError(err, caps);
     }
 }

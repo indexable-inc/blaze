@@ -4,6 +4,7 @@
 //!
 //! Faults are in `tree.errors`; the parser always ends and never skips silently.
 const tree = @import("tree.zig");
+const Tag = @import("tokens.zig").Tag;
 
 /// The first group reads all tokens. The second stops after one fragment, for
 /// macro matching and builtin macros, and leaves the rest to the caller.
@@ -41,13 +42,16 @@ pub const Entry = enum {
     literal,
 };
 
+/// The two halves of a joint token, as `>` and `=` of `>=`.
+pub const Split = struct { taken: Tag, left: Tag };
+
 pub const Parsed = struct {
     tree: tree.Tree,
     node: tree.Index,
     /// The first token not fully consumed.
     end: u32,
-    /// Remaining punctuation at end when a fragment consumed part of a joint token.
-    remainder: ?@import("tokens.zig").Tag = null,
+    /// Set where the fragment took only the first half of the token at `end`.
+    split: ?Split = null,
 };
 
 test {

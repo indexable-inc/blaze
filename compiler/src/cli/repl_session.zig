@@ -67,13 +67,13 @@ pub fn declaration(a: A, text: S) !?S {
         return null;
     }
     const item = try @import("../rust/syntax/parse.zig").parse(temp, &tokens, .item, 0);
-    if (item.node != .none and item.tree.faults().len == 0 and item.end < tags.len and item.remainder == null) {
+    if (item.node != .none and item.tree.faults().len == 0 and item.end < tags.len and item.split == null) {
         return null;
     }
     const whole = item.node != .none and
         item.tree.faults().len == 0 and
         item.end == tags.len and
-        item.remainder == null;
+        item.split == null;
     if (maybe and !whole) return null;
     if (item.node == .none or item.tree.faults().len != 0) return error.BrokenReplItem;
     if (!whole) return error.ExpectedOneReplItem;

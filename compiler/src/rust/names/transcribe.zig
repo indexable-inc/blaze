@@ -13,6 +13,7 @@ const Symbol = ids.Symbol;
 const View = tt.View;
 const heap = std.heap;
 const mem = std.mem;
+const parse = @import("../syntax/parse.zig").parse;
 const Row = struct { tag: Tag, text: Symbol, origin: Tokens.Origin };
 const Error = A.Error || error{
     InvalidTemplate,
@@ -272,32 +273,33 @@ const State = struct {
         if (!slot.found_existing) slot.value_ptr.* = variable;
     }
 
+    fn unwrappedRange(s: *const State, f: anytype) struct { u32, u32 } {
+        const whole = .{ f.start, f.end };
+        if (f.kind == .tt or f.tail != null or f.start >= f.end) return whole;
+        if (s.input.tokens.tags[f.start] != .open_none or s.input.mate(f.start) != f.end - 1) return whole;
+        return .{ f.start + 1, f.end - 1 };
+    }
+
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
         // Macro arguments preserve nonterminals. In ordinary syntax only
         // precedence-sensitive fragments still require invisible parentheses.
-        const grouping: enum { none, syntax, forward } = switch (f.kind) {
-            .tt, .lifetime, .ident => .none,
-            .expr, .expr_2021, .ty, .pat, .pat_param => .syntax,
-            .vis, .stmt, .block, .path, .meta, .literal, .item => .forward,
+        const wrap: ?Tokens.Wrap = switch (f.kind) {
+            .tt, .lifetime, .ident => null,
+            .expr, .expr_2021, .pat, .pat_param => .syntax,
+            .ty => .ty,
+            .path => .path,
+            .stmt => .statement,
+            .vis, .block, .meta, .literal, .item => .forward,
         };
-        var start = f.start;
-        var end = f.end;
-        if (f.tail == null and
-            f.kind != .tt and
-            start < end and
-            s.input.tokens.tags[start] == .open_none and
-            s.input.mate(start) == end - 1)
-        {
-            start += 1;
-            end -= 1;
-        }
+        const start, const end = s.unwrappedRange(f);
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
         // A statement keeps its group: no `;` has to follow it.
-        const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
+        const grouped = if (wrap) |w| forwarded or !w.forwardOnly() else false;
         var marker = try s.mark(i);
-        marker.wrap = if (f.kind == .stmt) .statement else if (grouping == .forward) .forward else .syntax;
+        marker.wrap = wrap orelse .syntax;
         if (grouped) try s.append(.open_none, .empty, marker);
+        const first = s.rows.len;
         // Of a tree in delimiters, those and not what is inside.
         if (start < end and (f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare))) {
             try s.note(s.input.origin(start), marker);
@@ -318,14 +320,12 @@ const State = struct {
             if (!forwarded and
                 k >= opaque_until and
                 (tags[k] == .open_none or tags[k] == .close_none) and
-                s.input.origin(k).wrap == .forward)
+                s.input.origin(k).wrap.forwardOnly())
             {
                 continue;
             }
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
-                var origin = s.input.origin(k + 1);
-                if (k + 3 >= end) origin.spacing = .alone;
-                try s.append(tags[k + 1], s.input.tokens.text.at(k + 1), origin);
+                try s.append(tags[k + 1], s.input.tokens.text.at(k + 1), s.input.origin(k + 1));
                 k += 2;
                 continue;
             }
@@ -339,13 +339,18 @@ const State = struct {
                 .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
                 else => {},
             };
-            if (f.kind != .tt and k + 1 == end) origin.spacing = if (f.kind == .ident) .captured else .alone;
             try s.append(s.input.tokens.tags[k], s.input.tokens.text.at(k), origin);
         }
-        if (f.tail) |prefix| {
+        if (f.tail) |part| {
             var origin = s.input.origin(end);
-            origin.joint = false;
-            try s.append(prefix, .empty, origin);
+            const len = tt.spelling(part).len;
+            const offset = if (f.kind == .tt) s.input.word(end).len - len else 0;
+            origin.span = tt.within(origin.span, tt.punctuationPart(s.input.tokens.tags[end], offset, len));
+            if (f.kind == .tt and !s.bare) try s.note(origin, marker);
+            try s.append(part, .empty, origin);
+        }
+        if (f.kind != .tt and s.rows.len != first) {
+            s.rows.items(.origin)[s.rows.len - 1].spacing = if (f.kind == .ident) .captured else .alone;
         }
         if (grouped) try s.append(.close_none, .empty, marker);
     }
@@ -445,8 +450,13 @@ const State = struct {
                 if (i == end) return error.InvalidConcat;
                 const value = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse
                     return error.UnknownMetavariable;
-                if (value != .fragment or value.fragment.end - value.fragment.start != 1) return error.InvalidConcat;
-                at = value.fragment.start;
+                if (value != .fragment) return error.InvalidConcat;
+                const f = value.fragment;
+                if (f.tail != null or f.end - f.start != 1) return error.InvalidConcat;
+                switch (f.kind) {
+                    .ident, .literal, .tt => at = f.start,
+                    else => return error.InvalidConcat,
+                }
                 view = s.input;
             }
             const tag = view.tokens.tags[at];
@@ -545,7 +555,6 @@ test "rust.names a captured path or name keeps that a macro from before 2021 put
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const parse = @import("../syntax/parse.zig").parse;
     const input = try tt.lex(a, symbols, "a::B", .rust2021);
     const name = try tt.lex(a, symbols, "B", .rust2021);
     // What rustc 1.101 takes for `&$x` of each kind, where the macro's crate is of the edition and `B` is a trait.
@@ -595,7 +604,6 @@ test "rust.names forward nonterminals and desugar documentation before matching"
     try symbols.init(a);
     defer symbols.deinit();
 
-    const parse = @import("../syntax/parse.zig").parse;
     const pattern = try tt.lex(a, symbols, "$( #[$m:meta] )* $v:vis fn $n:ident() $b:block $( $t:ty )*", .rust2021);
     const matcher = try matching.compile(a, a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
     const forward = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b $($t)* }", .rust2021);
@@ -698,6 +706,135 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
                 if (edition == .blaze2027) tree.Mode.change else tree.Mode.rust,
                 tr.as(.param, param).mode,
             );
+        }
+    }
+}
+
+test "rust.names concat refuses a type even when it ends inside a token" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const pattern = try tt.lex(a, symbols, "$t:ty = $e:expr", .rust2021);
+    const matcher = try matching.compile(a, a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
+    const template = try tt.lex(a, symbols, "${concat(A,$t)}", .rust2021);
+    const end: u32 = @intCast(template.tokens.tags.len - 1);
+    for ([_][]const u8{ "u8+=0", "u8+ =0", "u8=0" }) |src| {
+        const input = try tt.lex(a, symbols, src, .rust2021);
+        const last: u32 = @intCast(input.tokens.tags.len - 1);
+        const captures = (try matcher.match(a, input, 0, last, parse)).?;
+        try t.expectError(error.InvalidConcat, run(a, a, template, 0, end, input, captures, @fromBackingInt(1)));
+    }
+}
+
+test "rust.names split captures point at the source of each part" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const src =
+        \\macro_rules! sink { ($($x:tt)*) => {} }
+        \\macro_rules! rest { ($($n:tt : $t:ty)*) => { sink!{$($n $t)*} } }
+        \\rest!(é: u8+=:Vec<Vec<u8>>=:u8);
+    ;
+    const c = try @import("crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "example",
+        .file = src,
+        .read = @import("proc.zig").Fake.read,
+        .edition = .rust2021,
+    });
+    try t.expectEqual(0, c.faults().len);
+    const plus = mem.find(u8, src, "+=").?;
+    const angles = mem.find(u8, src, ">>=").?;
+    const file = c.view(@fromBackingInt(0));
+    const name = for (0..file.tokens.tags.len) |i| {
+        if (mem.eql(u8, file.word(@intCast(i)), "é")) break i;
+    } else return error.MissingName;
+    const offsets = [_]usize{ plus, plus + 1, angles, angles + 2 };
+    var seen: usize = 0;
+    for (c.sources(), 0..) |source, buffer| {
+        if (source.from != .call) continue;
+        const id: ids.Buffer = @fromBackingInt(@as(u32, @intCast(buffer)));
+        for (source.tokens.tags, 0..) |tag, at| {
+            if (tag != .plus and tag != .eq and tag != .shr) continue;
+            const spot = try c.find(.{ .buffer = id, .node = .none }, @intCast(at)) orelse return error.MissingLocation;
+            try t.expect(seen < offsets.len);
+            try t.expectEqual(offsets[seen], spot.offset);
+            const view = c.view(id);
+            try t.expectEqualStrings(view.word(@intCast(at)), src[spot.offset..][0..spot.len]);
+            const sent = try c.findSpan(view.origin(@intCast(at)).span) orelse return error.MissingLocation;
+            try t.expectEqual(spot.offset, sent.offset);
+            try t.expectEqual(spot.len, sent.len);
+            var synthetic = view.origin(@intCast(at)).span;
+            synthetic.token = @intCast(name);
+            const whole = try c.findSpan(synthetic) orelse return error.MissingLocation;
+            try t.expectEqualStrings("é", src[whole.offset..][0..whole.len]);
+            seen += 1;
+        }
+    }
+    try t.expectEqual(offsets.len, seen);
+}
+
+test "rust.names a capture that ends inside of a token prints as rustc prints it" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const one = .{ "$t:ty = $e:expr", "$t" };
+    const many = .{ "$($n:tt : $t:ty)*", "$($n$t)*" };
+    inline for (.{
+        .{ one, "dyn Send+=1", "dyn Send+", false },
+        .{ one, "dyn Send+=-1", "dyn Send+", true },
+        .{ one, "dyn Send + = 1", "dyn Send +", false },
+        .{ one, "Vec<u8>=1", "Vec<u8>", false },
+        .{ one, "Vec<Vec<u8>>= 1", "Vec<Vec<u8>>", false },
+        .{ many, "x : Vec<u8>=:u8", "x Vec<u8> =u8", true },
+        .{ many, "x : dyn Send+=:u8", "x dyn Send+ =u8", true },
+        .{ many, "x : Vec<Vec<u8>>= : u8", "x Vec<Vec<u8>> = u8", false },
+        .{ many, "x : u8 =:u8", "x u8 =u8", true },
+    }) |case| {
+        const pattern = try tt.lex(a, symbols, case[0][0], .rust2021);
+        const input = try tt.lex(a, symbols, case[1], .rust2021);
+        const captures = (try matching.run(
+            a,
+            pattern,
+            0,
+            @intCast(pattern.tokens.tags.len - 1),
+            input,
+            0,
+            @intCast(input.tokens.tags.len - 1),
+            parse,
+        )).?;
+        const template = try tt.lex(a, symbols, case[0][1], .rust2021);
+        const end: u32 = @intCast(template.tokens.tags.len - 1);
+        var variables: Variables = .empty;
+        var marks: std.ArrayList(ids.Mark) = .empty;
+        const context: ids.Context = @fromBackingInt(1);
+        const out = try marked(a, a, a, template, 0, end, input, captures, .{
+            .context = context,
+            .crate_keyword = context,
+            .dollar_crate = context,
+            .layers = .{ .macro = .none, .to = &marks, .transparent = false, .variables = &variables, .foreign = null },
+        });
+        const view = try tt.index(a, symbols, out, @fromBackingInt(1));
+        const text = try @import("builtin.zig").stringify(a, view, 0, @intCast(out.tags.len - 1));
+        try t.expectEqualStrings(case[2], text);
+        for (out.tags, 0..) |tag, i| {
+            if (tag != .plus and tag != .gt and tag != .shr and tag != .eq) continue;
+            const origin = out.origin.at(i);
+            try t.expectEqual(case[3], origin.joint);
+            if (tag == .eq) try t.expect(variables.contains(.{ .span = origin.span, .context = origin.context }));
         }
     }
 }

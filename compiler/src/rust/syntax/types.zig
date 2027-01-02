@@ -128,7 +128,10 @@ fn parse(p: *P, plus: bool) E!t.Index {
     const at = p.at();
     const bound = p.bound;
     p.bound = false;
+    const captured = p.tag() == .open_none;
     const base = try primary(p, plus);
+    // Bounds took every `+` that they can have. A captured type is whole, and what follows it is the macro's.
+    if (plus and !captured and p.begins(.plus)) return p.fail(expected_path);
     if (bound and p.tree.tag(base) == .ty_pattern) {
         return p.add(at, .{ .ty_pattern = .{
             .ty = .none,
@@ -259,17 +262,19 @@ fn primary(p: *P, plus: bool) E!t.Index {
         },
         .kw_impl => {
             _ = p.bump();
-            return p.add(at, .{ .ty_impl = .{ .bounds = try objectBounds(p, plus) } });
+            return p.add(at, .{ .ty_impl = .{ .bounds = try explicitBounds(p, plus) } });
         },
         .kw_unsafe => if (p.peek(1) == .lt) {
             _ = p.bump();
             const binder = try paths.params(p);
             return p.add(at, .{ .ty_unsafe_binder = .{ .binder = binder, .ty = try parse(p, plus) } });
         },
-        .lifetime, .question, .kw_async => return p.add(at, .{ .ty_dyn = .{
-            .bounds = try objectBounds(p, plus),
-            .bare = .yes,
-        } }),
+        .lifetime, .question, .kw_async => {
+            if (p.tag() == .lifetime and !p.beginsAt(1, .plus)) {
+                return p.fail("expected type, found lifetime");
+            }
+            return p.add(at, .{ .ty_dyn = .{ .bounds = try objectBounds(p, plus), .bare = .yes } });
+        },
         else => {},
     }
     if (p.word("_")) return p.add(p.bump(), .{ .ty_infer = .{} });
@@ -283,7 +288,7 @@ fn primary(p: *P, plus: bool) E!t.Index {
     if (p.tag() == .kw_dyn or (p.word("dyn") and dynIn2015(p.peek(1)))) {
         _ = p.bump();
         if (p.tag() == .star) return p.fail("unsupported dyn* type");
-        return p.add(at, .{ .ty_dyn = .{ .bounds = try objectBounds(p, plus), .bare = .no } });
+        return p.add(at, .{ .ty_dyn = .{ .bounds = try explicitBounds(p, plus), .bare = .no } });
     }
     const has_binder = p.tag() == .kw_for;
     const binder = if (has_binder) try paths.binder(p) else t.List{};
@@ -299,7 +304,10 @@ fn primary(p: *P, plus: bool) E!t.Index {
         const open = p.at();
         return p.add(at, .{ .ty_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
-    if (has_binder or (plus and p.tag() == .plus)) return bareObject(p, plus, at, path, binder);
+    if (has_binder or (plus and p.begins(.plus))) {
+        const bound = try paths.traitBound(p, at, .{ .binder = binder, .flags = .{}, .path = path });
+        return bareObject(p, plus, at, bound);
+    }
     return p.add(at, .{ .ty_path = .{ .path = path } });
 }
 
@@ -322,12 +330,12 @@ fn tuple(p: *P, plus: bool) E!t.Index {
     const at = p.bump();
     if (p.eat(.r_paren)) return p.add(at, .{ .ty_tuple = .{ .elems = .{} } });
     const first = try ty(p);
-    if (p.eat(.r_paren)) {
-        if (plus and p.tag() == .plus and p.tree.tag(first) == .ty_path) {
-            return bareObject(p, plus, at, p.tree.as(.ty_path, first).path, .{});
-        }
-        return p.add(at, .{ .ty_paren = .{ .ty = first } });
+    if (p.tag() == .r_paren and plus and p.beginsAt(1, .plus)) {
+        const bound = try parenthesizedBound(p, at, first);
+        _ = p.bump();
+        return bareObject(p, plus, at, bound);
     }
+    if (p.eat(.r_paren)) return p.add(at, .{ .ty_paren = .{ .ty = first } });
     const mark = p.mark();
     try p.push(first);
     while (p.eat(.comma) and p.tag() != .r_paren) try p.push(try ty(p));
@@ -335,10 +343,32 @@ fn tuple(p: *P, plus: bool) E!t.Index {
     return p.add(at, .{ .ty_tuple = .{ .elems = try p.finish(mark) } });
 }
 
-fn bareObject(p: *P, plus: bool, at: t.Token, path: t.Index, binder: t.List) E!t.Index {
-    const first = try p.add(at, .{ .bound_trait = .{ .binder = binder, .flags = .{}, .path = path } });
+const expected_path = "expected a path on the left-hand side of `+`";
+
+fn parenthesizedBound(p: *P, at: t.Token, inner: t.Index) E!t.Index {
+    if (p.tree.tag(inner) == .ty_path) {
+        const path = p.tree.as(.ty_path, inner).path;
+        return paths.traitBound(p, at, .{ .binder = .{}, .flags = .{}, .path = path });
+    }
+    if (p.tree.tag(inner) != .ty_dyn) return p.fail(expected_path);
+    const object = p.tree.as(.ty_dyn, inner);
+    // `(A +)` has one bound too, but the parentheses contain a list.
+    if (object.bare == .no or object.bounds.len != 1 or p.tokens.tags[p.pos - 1] == .plus)
+        return p.fail(expected_path);
+    const bound = p.tree.list(object.bounds)[0];
+    if (p.tree.tag(bound) != .bound_trait) return p.fail(expected_path);
+    return bound;
+}
+
+fn bareObject(p: *P, plus: bool, at: t.Token, first: t.Index) E!t.Index {
     const bounds = if (plus) try paths.moreBounds(p, first) else try p.tree.addList(p.a, &.{first});
     return p.add(at, .{ .ty_dyn = .{ .bounds = bounds, .bare = .yes } });
+}
+
+fn explicitBounds(p: *P, plus: bool) E!t.List {
+    const bounds = try objectBounds(p, plus);
+    if (!plus and p.begins(.plus)) return p.fail("ambiguous `+` in a type: put the type in parentheses");
+    return bounds;
 }
 
 fn objectBounds(p: *P, plus: bool) E!t.List {

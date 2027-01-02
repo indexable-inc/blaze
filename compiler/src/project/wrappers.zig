@@ -109,7 +109,7 @@ fn edit(
     const tag = tree.tag(expr);
     if (parsed.node == .none or
         parsed.tree.tag(parsed.node) != tag or
-        parsed.remainder != null or
+        parsed.split != null or
         parsed.end <= first)
     {
         return &.{};

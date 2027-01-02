@@ -208,13 +208,37 @@ fn argumentsFor(
     return q.types.list(all);
 }
 
-pub fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
-    switch (q.kind(target)) {
-        .trait, .trait_alias => {},
-        else => return q.fail(d, not_a_trait),
+const NamedTrait = struct {
+    def: Def,
+    segment: Index,
+
+    fn checked(q: anytype, d: Def, target: Def, segment: Index) Error!NamedTrait {
+        return switch (q.kind(target)) {
+            .trait, .trait_alias => .{ .def = target, .segment = segment },
+            else => q.failAt(d, segment, not_a_trait),
+        };
     }
-    const prefix = try q.types.list(&.{.of(.ty, subject)});
-    return .{ .def = target, .args = try args(q, d, c, target, segmentArgs(q, d, seg), prefix) };
+
+    fn resolve(q: anytype, d: Def, n: Index) Error!NamedTrait {
+        const tr = &q.source(d).tree;
+        const segments = tr.list(tr.as(.path, n).segments);
+        if (segments.len == 0) return q.fail(d, not_a_trait);
+        const segment = segments[segments.len - 1];
+        const r = try resolved(q, d, n, "unresolved trait");
+        if (r.res != .def or r.unresolved != 0) return q.failAt(d, segment, not_a_trait);
+        return checked(q, d, r.res.def, segment);
+    }
+
+    fn lower(named: NamedTrait, q: anytype, d: Def, c: *Context, subject: ty.Ty) Error!TraitRef {
+        const prefix = try q.types.list(&.{.of(.ty, subject)});
+        const given = segmentArgs(q, d, named.segment);
+        return .{ .def = named.def, .args = try args(q, d, c, named.def, given, prefix) };
+    }
+};
+
+pub fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
+    const named = try NamedTrait.checked(q, d, target, seg);
+    return named.lower(q, d, c, subject);
 }
 
 /// What the names step says of a path. `what` is for a path it does not know, which is a fault of ours.
@@ -224,11 +248,8 @@ pub fn resolved(q: anytype, d: Def, n: Index, what: []const u8) Error!@import(".
 }
 
 pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!TraitRef {
-    const tr = &q.source(d).tree;
-    const segments = tr.list(tr.as(.path, n).segments);
-    const r = try resolved(q, d, n, "unresolved trait");
-    if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.fail(d, not_a_trait);
-    return makeRef(q, d, c, r.res.def, segments[segments.len - 1], subject);
+    const named = try NamedTrait.resolve(q, d, n);
+    return named.lower(q, d, c, subject);
 }
 
 /// `list` without the binder around it, whose lifetimes join another binder after its first `into`.
@@ -430,18 +451,15 @@ pub const Search = struct {
     // Decide whether the trait contributes before lowering any argument.
     // Otherwise T: A<T::X> + B recurses into A while searching B for X.
     fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
-        const r = try resolved(q, d, n, "unresolved projection bound");
-        if (r.res != .def or r.unresolved != 0) return q.fail(d, not_a_trait);
-        const target = r.res.def;
-        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.fail(d, not_a_trait);
+        const named = try NamedTrait.resolve(q, d, n);
         var probe: Search = .{ .name = s.name };
-        try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
+        try probe.visit(q, d, .{ .def = named.def, .args = try q.identity(named.def) });
         if (probe.found == null) return;
-        const written = try traitRef(q, d, c, n, subject);
+        const written = try named.lower(q, d, c, subject);
         // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a
         // cycle.
         const tr = &q.source(d).tree;
-        const given = tr.lastArgs(n);
+        const given = tr.as(.segment, named.segment).args;
         if (given != .none and tr.tag(given) == .angle_args) {
             for (tr.list(tr.as(.angle_args, given).args)) |child| {
                 if (tr.tag(child) != .assoc_eq) continue;
@@ -664,7 +682,7 @@ pub fn pathTo(q: anytype, d: Def, c: *Context, n: Index, len: usize) Error!ty.Ty
             }
         } else {
             const part = try resolved(q, d, n, "unresolved qualified trait");
-            if (part.res != .def) return q.fail(d, not_a_trait);
+            if (part.res != .def) return q.failAt(d, segments[pos - 1], not_a_trait);
             var target = part.res.def;
             if (q.kind(target) == .assoc_type) {
                 target = q.parent(target) orelse return q.fail(d, "missing associated parent");

@@ -4,21 +4,16 @@ const P = @import("parse.zig").Parser;
 const E = @import("parse.zig").Error;
 const t = @import("tree.zig");
 const Tag = @import("tokens.zig").Tag;
+const reserved = @import("tokens.zig").reserved;
 const types = @import("types.zig");
 const expr = @import("expr.zig");
 const attrs = @import("attrs.zig").attrs;
 
 pub const Mode = enum { ty, expr, simple };
 
+/// Not `begins(.lt)`: after a type `<=` compares, as in `x as u8 <= y`.
 fn lt(tag: Tag) bool {
     return tag == .lt or tag == .shl or tag == .l_arrow;
-}
-
-fn gt(tag: Tag) bool {
-    return switch (tag) {
-        .gt, .gt_eq, .shr, .shr_eq => true,
-        else => false,
-    };
 }
 
 fn segmentName(p: *P) E!t.Token {
@@ -139,14 +134,14 @@ pub fn angles(p: *P) E!t.Index {
     defer p.leave();
     const at = try p.expect(.lt);
     const mark = p.mark();
-    while (!gt(p.tag())) {
+    while (!p.begins(.gt)) {
         try p.push(try argument(p));
         if (!p.eat(.comma)) break;
     }
     var length: t.Index = .none;
     if (p.mark() != mark and p.tag() == .semi and p.tokens.editionAt(p.pos) == .blaze2027) {
         _ = p.bump();
-        if (!p.ident() or !gt(p.peek(1))) return p.fail("expected a length name after `;`");
+        if (!p.ident() or !p.beginsAt(1, .gt)) return p.fail("expected a length name after `;`");
         length = try path(p, .simple);
     }
     _ = try p.expect(.gt);
@@ -228,7 +223,7 @@ pub fn params(p: *P) E!t.List {
     try p.enter();
     defer p.leave();
     const mark = p.mark();
-    while (!gt(p.tag())) {
+    while (!p.begins(.gt)) {
         try p.push(try parameter(p));
         if (!p.eat(.comma)) break;
     }
@@ -283,34 +278,41 @@ fn outlives(p: *P) E!t.List {
     return p.finish(mark);
 }
 
-fn endsBounds(p: *P) bool {
+fn beginsBound(p: *const P) bool {
+    if (p.tokens.origin != .file and p.tokens.origin.at(p.pos).wrap == .forward) return false;
     return switch (p.tag()) {
-        .comma,
-        .eq,
-        .semi,
-        .l_brace,
-        .r_brace,
-        .kw_where,
-        .r_paren,
-        .r_bracket,
-        .eof,
-        .fat_arrow,
-        .pipe,
-        .pipe_pipe,
+        .lt,
+        .shl,
+        .lifetime,
+        .l_paren,
+        .question,
+        .bang,
+        .tilde,
+        .colon_colon,
+        .kw_use,
+        .kw_for,
+        .kw_const,
+        .kw_async,
+        .kw_self,
+        .kw_Self,
+        .kw_super,
+        .kw_crate,
+        .raw_ident,
         => true,
-        else => gt(p.tag()),
+        .l_bracket => p.peek(1) == .kw_const and p.peek(2) == .r_bracket,
+        else => p.ident() and !reserved(p.tokens.text.at(p.pos)),
     };
 }
 
 pub fn bounds(p: *P) E!t.List {
-    if (endsBounds(p)) return .{};
+    if (!beginsBound(p)) return .{};
     return moreBounds(p, try singleBound(p));
 }
 
 pub fn moreBounds(p: *P, first: t.Index) E!t.List {
     const mark = p.mark();
     try p.push(first);
-    while (p.eat(.plus) and !endsBounds(p)) try p.push(try singleBound(p));
+    while (p.eat(.plus) and beginsBound(p)) try p.push(try singleBound(p));
     return p.finish(mark);
 }
 
@@ -322,7 +324,7 @@ pub fn singleBound(p: *P) E!t.Index {
     if (p.eat(.kw_use)) {
         _ = try p.expect(.lt);
         const mark = p.mark();
-        while (!gt(p.tag())) {
+        while (!p.begins(.gt)) {
             try p.push(if (p.tag() == .lifetime) try p.add(p.bump(), .{ .lifetime = .{} }) else try path(p, .simple));
             if (!p.eat(.comma)) break;
         }
@@ -347,7 +349,12 @@ pub fn singleBound(p: *P) E!t.Index {
     if (bind.len == 0 and p.tag() == .kw_for) bind = try binder(p);
     const trait = try path(p, .ty);
     if (paren) _ = try p.expect(.r_paren);
-    return p.add(at, .{ .bound_trait = .{ .binder = bind, .flags = flags, .path = trait } });
+    return traitBound(p, at, .{ .binder = bind, .flags = flags, .path = trait });
+}
+
+pub fn traitBound(p: *P, at: t.Token, bound: @FieldType(t.Node, "bound_trait")) E!t.Index {
+    if (p.tree.as(.path, bound.path).qself != .none) return p.fail("expected a trait path, found a qualified type");
+    return p.add(at, .{ .bound_trait = bound });
 }
 
 pub fn atUsing(p: *P) bool {

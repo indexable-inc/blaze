@@ -2393,6 +2393,103 @@ test "rust.body an object is called through a supertrait whose arguments bind a 
     try t.end();
 }
 
+test "rust.body a type capture starts with an unreserved name or a lifetime" {
+    var t: Table = .{ .before =
+        \\#[lang="sized"] trait Sized {}
+        \\macro_rules! choose {
+        \\    ($t:ty = $e:expr) => { 1 };
+        \\    ($($x:tt)*) => { 2 };
+        \\}
+        \\macro_rules! forward {
+        \\    (meta $x:meta) => { choose!($x += 1) };
+        \\    (expr $x:expr) => { choose!($x = 1) };
+        \\    (pat $x:pat) => { choose!($x = 1) };
+        \\    (ty $x:ty) => { choose!($x += 1) };
+        \\    (path $x:path) => { choose!($x += 1) };
+        \\    (whole $x:ty) => { choose!($x = 1) };
+        \\    (ident $x:ident) => { choose!($x += 1) };
+        \\    (lifetime $x:lifetime) => { choose!($x + Send += 1) };
+        \\}
+    };
+    t.row("const CHECK: [(); 2] = [(); choose!(yield += 1)];", null);
+    t.row("const CHECK: [(); 2] = [(); choose!(try += 1)];", null);
+    t.row("const CHECK: [(); 2] = [(); choose!(gen += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(r#yield += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(r#try += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Send + r#yield += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!('static += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!('static + Send += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Send + 'static += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Fn() -> 'static + Send += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(Fn() -> 'static += 1)];", null);
+    t.row("const CHECK: [(); 2] = [(); choose!('static = 1)];", error.NameFault);
+    t.row("const CHECK: [(); 2] = [(); forward!(meta x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(expr x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(pat x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(ty x)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(path x)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(whole x)];", null);
+    t.row("const CHECK: [(); 2] = [(); forward!(ident yield)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(ident r#yield)];", null);
+    t.row("const CHECK: [(); 1] = [(); forward!(lifetime 'a)];", null);
+    t.in.edition = .rust2021;
+    t.row("const CHECK: [(); 1] = [(); choose!(gen += 1)];", null);
+    t.in.edition = .rust2015;
+    t.row("const CHECK: [(); 1] = [(); choose!(try += 1)];", null);
+    try t.end();
+}
+
+test "rust.body a forwarded path but not metadata can extend a type bound" {
+    var t: Table = .{ .before =
+        \\#[lang="sized"] trait Sized {}
+        \\macro_rules! choose {
+        \\    ($t:ty = $e:expr) => { 1 };
+        \\    ($($x:tt)*) => { 2 };
+        \\}
+        \\macro_rules! forward {
+        \\    ($m:meta) => { choose!(Send + $m += 1) };
+        \\}
+        \\macro_rules! path {
+        \\    ($m:path) => { choose!(Send + $m += 1) };
+        \\}
+    };
+    t.row("const META: [(); 2] = [(); forward!(x)];", null);
+    t.row("const PATH: [(); 1] = [(); path!(x)];", null);
+    try t.end();
+}
+
+test "rust.body a forwarded statement cannot start a type capture" {
+    var t: Table = .{ .before =
+        \\#[lang="sized"] trait Sized {}
+        \\macro_rules! choose {
+        \\    ($t:ty = $e:expr) => { 1 };
+        \\    ($s:stmt) => { 2 };
+        \\}
+        \\macro_rules! forward {
+        \\    ($s:stmt) => { choose!($s) };
+        \\}
+    };
+    t.row("const CHECK: [(); 2] = [(); forward!(x += 1)];", null);
+    t.row("const CHECK: [(); 1] = [(); choose!(x += 1)];", null);
+    try t.end();
+}
+
+test "rust.body a list of bounds takes the `+` of a `+=`" {
+    var t: Table = .{
+        .before = "macro_rules! put{($t:ty=$e:expr)=>{{let x:P<$t>=$e;}}} ",
+        .after = " #[lang=\"sized\"] trait Z{} trait A{} impl A for u8{} struct P<T:?Z>(*const T);",
+    };
+    t.row("fn f(x:P<dyn A>){put!(dyn A+=x)}", null);
+    t.row("fn f(x:P<dyn A>){put!(dyn A+ =x)}", null);
+    t.row("fn f(){put!(&u8+=1)}", error.NameFault);
+    t.row("fn f(x:S)->u8{x.0} struct S<T:A+=u8>(T);", null);
+    t.row(
+        "fn f(){} macro_rules! rest{($($n:tt:$t:ty)*)=>{}} macro_rules! w{($t:ty)=>{rest!(x:$t+:u8);}} w!(u8);",
+        null,
+    );
+    try t.end();
+}
+
 test "rust.body what never ends takes the type its uses want, and a statement that never ends ends its block" {
     const P = "#[lang=\"sized\"] trait Z{} struct N(u8); fn r(n:&N)->u8{1} ";
     var t: Table = .{ .after = P };

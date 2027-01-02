@@ -32,7 +32,7 @@ const Emit = struct {
             // Preserve its precedence when the synthesized header is lexed.
             switch (e.v.tokens.tags[i]) {
                 .open_none, .close_none => |tag| {
-                    if (e.v.origin(i).wrap != .syntax or e.v.mate(i) < start or e.v.mate(i) >= end) continue;
+                    if (!e.v.origin(i).wrap.groups() or e.v.mate(i) < start or e.v.mate(i) >= end) continue;
                     try e.out.append(e.a, if (tag == .open_none) '(' else ')');
                 },
                 else => try e.token(i),
@@ -60,7 +60,7 @@ const Emit = struct {
                     }
                     angles -= count;
                 },
-                .comma, .eq => if (angles == 0) break,
+                .comma, .eq, .plus_eq => if (angles == 0) break,
                 .eof => return error.DeriveMissingParameterEnd,
                 else => {},
             }
@@ -282,8 +282,8 @@ const Projections = struct {
             defer path.tree.deinit(e.a);
             if (path.tree.faults().len != 0) return error.DeriveProjectionPath;
             try e.range(start, path.end);
-            if (path.remainder) |rest| {
-                if (rest != .gt) return error.DeriveProjectionDelimiter;
+            if (path.split) |split| {
+                if (split.left != .gt) return error.DeriveProjectionDelimiter;
                 try e.out.append(e.a, '>');
             }
         }
@@ -300,7 +300,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const tt = @import("../tt.zig");
     const fixture = struct {
         fn read(_: mem.Allocator, _: Str) anyerror!Str {
-            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
+            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, Q: D += u8, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
         }
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -336,7 +336,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const expected = try tt.lex(
         a,
         syms,
-        "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P",
+        "<'a,r#type:M+P+A<B<C>,X=u8>,Q:M+P+D,const N:usize> M for S<'a,r#type,Q,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P",
         .rust2021,
     );
     const actual = try tt.lex(a, syms, out.items, .rust2021);

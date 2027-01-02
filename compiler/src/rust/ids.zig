@@ -63,7 +63,27 @@ pub const Mark = struct { macro: Def, written: Context = .root };
 
 /// Where a token came from. Expanded tokens keep the span they had in the
 /// macro definition or the call.
-pub const Span = struct { buffer: Buffer, token: u32 };
+pub const Span = struct {
+    buffer: Buffer,
+    token: u32,
+    part: Part = .{},
+
+    /// For punctuation joined across tokens, last is the final token and
+    /// skip and cut trim the two ends in bytes. A zero last means one token.
+    /// A later split selects len bytes at offset only if whole still fits.
+    pub const Part = packed struct(u64) {
+        last: u32 = 0,
+        skip: u8 = 0,
+        cut: u8 = 0,
+        whole: u8 = 0,
+        offset: u4 = 0,
+        len: u4 = 0,
+
+        pub fn entire(p: Part) Part {
+            return .{ .last = p.last, .skip = p.skip, .cut = p.cut };
+        }
+    };
+};
 
 pub const Edition = @import("edition.zig").Edition;
 

@@ -82,8 +82,12 @@ fn run(
             break :blk t.Index.none;
         },
     };
-    const split = node != .none and p.pos < tokens.tags.len and p.current != p.classify(p.pos);
-    return .{ .tree = p.tree, .node = node, .end = p.pos, .remainder = if (split) p.current else null };
+    return .{
+        .tree = p.tree,
+        .node = node,
+        .end = p.pos,
+        .split = if (node != .none) p.split() else null,
+    };
 }
 
 pub const Parser = struct {
@@ -121,7 +125,7 @@ pub const Parser = struct {
         {
             return p.fail("invalid token range");
         }
-        p.current = p.classify(p.pos);
+        p.current = p.tokens.classify(p.pos);
         const n = switch (entry) {
             .file, .items, .trait_items, .impl_items, .foreign_items => blk: {
                 const start = p.at();
@@ -219,16 +223,7 @@ pub const Parser = struct {
         if (offset == 0) return p.current;
         const i = p.pos +| offset;
         if (i >= p.tokens.tags.len) return .eof;
-        return p.classify(i);
-    }
-
-    pub fn classify(p: *const Parser, i: u32) Tag {
-        const k = p.tokens.tags[i];
-        return switch (k) {
-            .kw_async, .kw_await, .kw_try, .kw_dyn => if (p.tokens.editionAt(i) == .rust2015) .ident else k,
-            .kw_gen => if (!@import("../edition.zig").enabled(.gen_keyword, p.tokens.editionAt(i))) .ident else k,
-            else => k,
-        };
+        return p.tokens.classify(i);
     }
 
     pub fn bump(p: *Parser) t.Token {
@@ -236,7 +231,7 @@ pub const Parser = struct {
         const tok = p.at();
         if (p.current != .eof) {
             p.pos += 1;
-            p.current = p.classify(p.pos);
+            p.current = p.tokens.classify(p.pos);
         }
         return tok;
     }
@@ -247,38 +242,49 @@ pub const Parser = struct {
             _ = p.bump();
             return true;
         }
-        p.current = switch (k) {
-            .lt => switch (got) {
-                .shl => .lt,
-                .lt_eq => .eq,
-                .l_arrow => .minus,
-                .shl_eq => .lt_eq,
-                else => return false,
-            },
-            .gt => switch (got) {
-                .shr => .gt,
-                .gt_eq => .eq,
-                .shr_eq => .gt_eq,
-                else => return false,
-            },
-            .amp => switch (got) {
-                .amp_amp => .amp,
-                .amp_eq => .eq,
-                else => return false,
-            },
-            .pipe => switch (got) {
-                .pipe_pipe => .pipe,
-                .pipe_eq => .eq,
-                else => return false,
-            },
-            .eq => switch (got) {
-                .eq_eq => .eq,
-                .fat_arrow => .gt,
-                else => return false,
-            },
-            else => return false,
-        };
+        p.current = remainderAfterSplit(got, k) orelse return false;
         return true;
+    }
+
+    const Parts = struct { first: Tag, rest: Tag, first_two: ?Tag = null };
+
+    const parts = std.enums.directEnumArrayDefault(Tag, ?Parts, @as(?Parts, null), 0, .{
+        .shl = .{ .first = .lt, .rest = .lt },
+        .lt_eq = .{ .first = .lt, .rest = .eq },
+        .l_arrow = .{ .first = .lt, .rest = .minus },
+        .shl_eq = .{ .first = .lt, .rest = .lt_eq, .first_two = .shl },
+        .shr = .{ .first = .gt, .rest = .gt },
+        .gt_eq = .{ .first = .gt, .rest = .eq },
+        .shr_eq = .{ .first = .gt, .rest = .gt_eq, .first_two = .shr },
+        .amp_amp = .{ .first = .amp, .rest = .amp },
+        .amp_eq = .{ .first = .amp, .rest = .eq },
+        .pipe_pipe = .{ .first = .pipe, .rest = .pipe },
+        .pipe_eq = .{ .first = .pipe, .rest = .eq },
+        .eq_eq = .{ .first = .eq, .rest = .eq },
+        .fat_arrow = .{ .first = .eq, .rest = .gt },
+        .plus_eq = .{ .first = .plus, .rest = .eq },
+    });
+
+    inline fn remainderAfterSplit(got: Tag, k: Tag) ?Tag {
+        const cut = parts[@backingInt(got)] orelse return null;
+        return if (cut.first == k) cut.rest else null;
+    }
+
+    fn split(p: *const Parser) ?en.Split {
+        if (p.pos >= p.tokens.tags.len or p.current == p.tokens.classify(p.pos)) return null;
+        const cut = parts[@backingInt(p.tokens.tags[p.pos])].?;
+        const taken = if (p.current == cut.rest) cut.first else cut.first_two.?;
+        return .{ .taken = taken, .left = p.current };
+    }
+
+    /// Whether `eat` takes `k` here.
+    pub inline fn begins(p: *const Parser, k: Tag) bool {
+        return p.beginsAt(0, k);
+    }
+
+    pub inline fn beginsAt(p: *const Parser, offset: u32, k: Tag) bool {
+        const got = p.peek(offset);
+        return got == k or remainderAfterSplit(got, k) != null;
     }
 
     pub fn expect(p: *Parser, k: Tag) Error!t.Token {
@@ -466,6 +472,10 @@ test "rust.syntax editions and unstable item and expression forms" {
             "fn f(x: A) -> B using mut log: &L, n: N; fn g<T>() where T: X using a: A {} fn f(){ let y = with log = L(1), mut n = 2 { f(x) }; with(y); with[1]; }",
         },
         .{ .blaze, "fn eat() using log:Log{} fn f()->i32{with log=l,{read(0)}} fn g(using:u8)->u8{ using+with}" },
+        .{
+            .rust2024,
+            "struct S<T: A += u8>(T); type X<T: 'static + ?B += Y<u8>> = T; trait C { type D: A += u8; } fn f(x: u8){ x += 1; }",
+        },
         .{ .rust2024, "fn f(){ let x: X<Y<T>>=z; let _ = &&x; let _ = |x||y| x+y; let _ = builtin # a(x); }" },
     };
     for (samples) |sample| {

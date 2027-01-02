@@ -29,6 +29,7 @@ const Crate = @import("../names/crate.zig").Crate;
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
+const TokenTag = @import("../syntax/tokens.zig").Tag;
 const Transcript = @import("records.zig").Transcript;
 const Location = host.server.Location;
 const S = []const u8;
@@ -359,7 +360,7 @@ const Run = struct {
         const input = try spans.encode(call.input);
         const args = if (call.args) |x| try spans.encode(x) else null;
         const empty = if (call.kind == .attribute and args == null) try spans.nothing() else null;
-        const variables = try spans.through(&r.c.macros.variables);
+        const variables = try spans.finish(r.c, &r.c.macros.variables);
         return .{
             .variables = variables,
             .call = at,
@@ -844,14 +845,14 @@ const Run = struct {
         const number = r.numbered(at);
         for (list, parts, w.origins, w.until, 1..) |*loc, *part, o, until, own| {
             const spot = (if (own > 3 and o.context == .root)
-                try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token)
+                try r.c.findSpan(o.span)
             else
                 null) orelse call;
             var end = spot.offset + spot.len;
             if (until != own) {
                 const last = w.origins[until - 1];
                 if (last.context == .root) {
-                    if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
+                    if (try r.c.findSpan(last.span)) |close| {
                         if (close.text == spot.text and close.offset >= spot.offset) {
                             end = close.offset + @max(1, close.len);
                         }
@@ -923,10 +924,12 @@ const Run = struct {
 const Spans = struct {
     const Variables = @import("../names/transcribe.zig").Variables;
     const Written = @import("../names/transcribe.zig").Written;
+    const Compound = struct { first: u32, tag: TokenTag };
 
     a: A,
     origins: ArrayList(Tokens.Origin) = .empty,
     until: ArrayList(u32) = .empty,
+    compounds: ArrayList(Compound) = .empty,
 
     fn add(s: *Spans, origin: Tokens.Origin) !b.Span {
         try s.origins.append(s.a, origin);
@@ -940,9 +943,19 @@ const Spans = struct {
         const spans = try s.a.alloc(expansion.InputSpan, input.last - input.first);
         var bytes: usize = 0;
         for (spans, input.first..) |*span, i| {
-            bytes += v.word(@intCast(i)).len;
-            span.* = .{ .token = try s.add(v.origin(@intCast(i))) };
-            if (v.mate(@intCast(i)) > i) span.entire = try s.add(v.origin(@intCast(i)));
+            const at: u32 = @intCast(i);
+            const len = v.word(at).len;
+            bytes += len;
+            const origin = v.origin(at);
+            span.* = .{ .token = try s.add(origin) };
+            const tag = v.tokens.tags[i];
+            if (v.mate(at) > i) {
+                span.entire = try s.add(origin);
+            } else if (len > 1 and tt.punctuation(tag)) {
+                span.by_char = true;
+                try s.compounds.append(s.a, .{ .first = @backingInt(span.token) - 1, .tag = tag });
+                for (1..len) |_| _ = try s.add(origin);
+            }
         }
         for (spans, input.first..) |span, i| {
             if (span.entire) |entire| {
@@ -951,6 +964,35 @@ const Spans = struct {
             }
         }
         return expansion.input(try s.a.alloc(u8, 64 + 128 * spans.len + 8 * bytes), v, input.first, spans);
+    }
+
+    fn finish(s: *Spans, c: *const Crate, known: *const Variables) ![]const u32 {
+        const variables = try s.through(known);
+        for (s.compounds.items) |op| {
+            const len = tt.spelling(op.tag).len;
+            for (s.origins.items[op.first..][0..len], 0..) |*o, i| {
+                o.span = tt.within(o.span, tt.punctuationPart(op.tag, i, 1));
+                if (o.context == .root and o.span.part.last != 0) o.span = try character(c, o.span);
+            }
+        }
+        return variables;
+    }
+
+    // A later macro may join this character to another token. Keep the character's source token
+    // when the joined operator has the same width as its written span.
+    fn character(c: *const Crate, span: ids.Span) !ids.Span {
+        const written = c.writtenRange(span) catch |err| return if (err == error.InvalidOffset) span else err;
+        if (written.len != 1) return span;
+        const src = written.span;
+        const tokens = c.view(src.buffer).tokens;
+        const starts = tokens.starts.?;
+        var at = src.token;
+        while (at < src.part.last and starts.at(at + 1) <= written.offset) at += 1;
+        const tag = tokens.tags[at];
+        if (!tt.punctuation(tag)) return span;
+        const offset = written.offset - starts.at(at);
+        if (offset >= tt.spelling(tag).len) return span;
+        return .{ .buffer = src.buffer, .token = at, .part = tt.punctuationPart(tag, offset, 1) };
     }
 
     /// Adds the variables that the tokens came through, each once.
@@ -979,8 +1021,158 @@ const Spans = struct {
     }
 };
 
+test "rust.host split captures send a source span for each punctuation character" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\macro_rules! sink { ($($x:tt)*) => {} }
+        \\macro_rules! rest { ($($n:tt : $t:ty)*) => { sink!{$($n $t)*} } }
+        \\rest!(x:Vec<u8>>=:Vec<Vec<u8>>=:u8);
+    ;
+    const c = try Fixture.example(a, src);
+    defer c.symbols.deinit();
+    const suffix = mem.find(u8, src, ">>=").? + 1;
+    const prefix = mem.findLast(u8, src, ">>=").?;
+    var seen: usize = 0;
+    for (c.sources(), 0..) |source, buffer| {
+        if (source.from != .call) continue;
+        const view = c.view(@fromBackingInt(@as(u32, @intCast(buffer))));
+        for (source.tokens.tags, 0..) |tag, i| {
+            if (tag != .gt_eq and tag != .shr) continue;
+            var spans: Spans = .{ .a = a };
+            const at: u32 = @intCast(i);
+            const marker = view.origin(0);
+            for (0..3) |_| _ = try spans.add(marker);
+            const token = view.origin(at);
+            var known: Spans.Variables = .empty;
+            try known.put(a, .{ .span = token.span, .context = token.context }, marker);
+            const frame = try spans.encode(.{ .view = view, .first = at, .last = at + 1 });
+            const variables = try spans.finish(&c, &known);
+            var storage: [2]b.Tree = undefined;
+            const trees = try b.decode(frame, &storage);
+            try t.expectEqual(2, trees.len);
+            for (trees, 0..) |tree, j| {
+                const punct = tree.punct;
+                const index = @backingInt(punct.span) - 1;
+                try t.expect(variables[index] != 0);
+                try t.expectEqualDeep(marker, spans.origins.items[variables[index] - 1]);
+                const origin = spans.origins.items[index];
+                const spot = try c.findSpan(origin.span) orelse return error.MissingLocation;
+                try t.expectEqual((if (tag == .gt_eq) suffix else prefix) + j, spot.offset);
+                try t.expectEqual(1, spot.len);
+                try t.expectEqual(src[spot.offset], punct.ch);
+                try t.expect(punct.joint);
+            }
+            const out = try expansion.tokens(a, c.symbols, frame, spans.origins.items, marker);
+            try t.expectEqual(tag, out.tags[0]);
+            try t.expectEqualDeep(token.span, out.origin.at(0).span);
+            seen += 1;
+        }
+    }
+    try t.expectEqual(2, seen);
+}
+
+test "rust.host reassembled punctuation spans the missing middle character" {
+    try checkReassembled(">=+", .fat_arrow, .{ 1, 0 }, ">=");
+    try checkReassembled(">>=", .gt_eq, .{ 0, 2 }, ">>=");
+    try checkReassembled(">> =", .gt_eq, .{ 0, 2 }, ">> =");
+    try checkReassembled(">> ==", .gt_eq, .{ 0, 2 }, ">> =");
+    try checkReassembled(">> /* a longer gap */ =", .gt_eq, .{ 0, 2 }, ">> /* a longer gap */ =");
+}
+
+test "rust.host reassembled punctuation spans two source tokens without whitespace" {
+    try checkReassembled("+==", .plus_eq, .{ 0, 2 }, "+==");
+    try checkReassembled("++=", .plus_eq, .{ 0, 2 }, "++=");
+    try checkReassembled("+==", .eq_eq, .{ 1, 2 }, "==");
+}
+
+test "rust.host reassembled punctuation keeps the narrower span after two macros" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "macro_rules! sink { ($($x:tt)*) => {} } sink!(+==>);";
+    const c = try Fixture.example(a, src);
+    defer c.symbols.deinit();
+    const file = c.view(@fromBackingInt(0));
+    const open: u32 = @intCast(mem.findLast(TokenTag, file.tokens.tags, &.{.l_paren}).?);
+    var input: proc.Input = .{ .view = file, .first = open + 1, .last = file.mate(open) };
+    for (1..3) |round| {
+        var spans: Spans = .{ .a = a };
+        const frame = try spans.encode(input);
+        _ = try spans.finish(&c, &.empty);
+        var storage: [4]b.Tree = undefined;
+        const trees = try b.decode(frame, &storage);
+        try t.expectEqual(5 - round, trees.len);
+        var bytes: [128]u8 = undefined;
+        const answer = try b.encode(&bytes, trees[1..]);
+        const out = try expansion.tokens(a, c.symbols, answer, spans.origins.items, file.origin(open));
+        const view = try tt.index(a, c.symbols, try out.keep(a), @fromBackingInt(@as(u32, @intCast(round))));
+        input = .{ .view = view, .first = 0, .last = @intCast(out.tags.len - 1) };
+    }
+    try t.expectEqual(TokenTag.fat_arrow, input.view.tokens.tags[0]);
+    const spot = try c.findSpan(input.view.origin(0).span) orelse return error.MissingLocation;
+    try t.expectEqualStrings("=>", src[spot.offset..][0..spot.len]);
+}
+
+fn checkReassembled(comptime original: S, expected: TokenTag, keep: [2]usize, source: S) !void {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "macro_rules! sink { ($($x:tt)*) => {} } sink!(" ++ original ++ ");";
+    const c = try Fixture.example(a, src);
+    defer c.symbols.deinit();
+    const file = c.view(@fromBackingInt(0));
+    const open: u32 = @intCast(mem.findLast(TokenTag, file.tokens.tags, &.{.l_paren}).?);
+    var first: Spans = .{ .a = a };
+    const frame = try first.encode(.{ .view = file, .first = open + 1, .last = file.mate(open) });
+    _ = try first.finish(&c, &.empty);
+    var storage: [4]b.Tree = undefined;
+    const trees = try b.decode(frame, &storage);
+    try t.expect(trees.len > keep[1]);
+    var bytes: [128]u8 = undefined;
+    const answer = try b.encode(&bytes, &.{ trees[keep[0]], trees[keep[1]] });
+    const out = try expansion.tokens(a, c.symbols, answer, first.origins.items, file.origin(open));
+    try t.expectEqual(expected, out.tags[0]);
+    const view = try tt.index(a, c.symbols, try out.keep(a), @fromBackingInt(1));
+    var second: Spans = .{ .a = a };
+    const next = try second.encode(.{ .view = view, .first = 0, .last = 1 });
+    _ = try second.finish(&c, &.empty);
+    const puncts = try b.decode(next, &storage);
+    try t.expectEqual(2, puncts.len);
+    for (puncts, tt.spelling(expected), 0..) |tree, ch, i| {
+        try t.expectEqual(ch, tree.punct.ch);
+        const origin = second.origins.items[@backingInt(tree.punct.span) - 1];
+        const spot = try c.findSpan(origin.span) orelse return error.MissingLocation;
+        const want = if (source.len == puncts.len) source[i..][0..1] else source;
+        try t.expectEqualStrings(want, src[spot.offset..][0..spot.len]);
+        const offset = mem.findLast(u8, src, source).?;
+        try t.expectEqual(if (source.len == puncts.len) offset + i else offset, spot.offset);
+    }
+}
+
 const Fixture = struct {
     const names = @import("../names/crate.zig");
+
+    fn example(a: A, src: S) !Crate {
+        const t = std.testing;
+        const symbols = try a.create(tt.Symbols);
+        try symbols.init(a);
+        errdefer symbols.deinit();
+        const c = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "example",
+            .file = src,
+            .read = proc.Fake.read,
+            .edition = .rust2021,
+        });
+        try t.expectEqual(0, c.faults().len);
+        return c;
+    }
 
     fn read(a: A, path: S) anyerror!S {
         return Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1 << 20));

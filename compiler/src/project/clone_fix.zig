@@ -110,7 +110,7 @@ fn edit(
         defer parsed.tree.deinit(a);
         if (parsed.node == .none or
             parsed.tree.tag(parsed.node) != tag or
-            parsed.remainder != null or
+            parsed.split != null or
             parsed.end <= first)
         {
             return &.{};

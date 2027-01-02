@@ -1617,6 +1617,40 @@ test "project a bound where none can stand is reported at the bound" {
     });
 }
 
+test "project a type where a trait belongs is reported at the type" {
+    try expectRows(noOther,
+        \\#![feature(no_core, lang_items)]
+        \\#![no_core]
+        \\#[lang = "sized"] pub trait Sized {}
+        \\pub struct P;
+        \\pub fn sum() {
+        \\    let _x:
+        \\        u32 += 1;
+        \\}
+        \\pub fn bound<T:
+        \\    P>() {}
+        \\pub fn projection() {
+        \\    let _x: <u8 as
+        \\        u32>::X;
+        \\}
+        \\pub fn member<T:
+        \\    P>(_: T::X) {}
+        \\pub fn primitive<T:
+        \\    u32>(_: T::X) {}
+        \\pub fn qualified() {
+        \\    let _x: <u8 as
+        \\        P>::X;
+        \\}
+    , &.{
+        .{ .line = 7, .code = "E0404" },
+        .{ .line = 10, .code = "E0404" },
+        .{ .line = 13, .code = "E0404" },
+        .{ .line = 16, .code = "E0404" },
+        .{ .line = 18, .code = "E0404" },
+        .{ .line = 21, .code = "E0404" },
+    });
+}
+
 test "project a second definition is reported at its own place, and names the first" {
     const inner = struct {
         fn read(_: A, path: S) !S {

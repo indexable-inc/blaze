@@ -95,6 +95,50 @@ pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
     return spec.tag;
 }
 
+fn joinPunctuation(first: ids.Span, next: ids.Span) ids.Span {
+    if (first.buffer != next.buffer) return first;
+    if (first.token != next.token or first.part.entire() != next.part.entire()) {
+        const left = extent(first);
+        const right = extent(next);
+        const begin = @min(first.token, next.token);
+        const last = @max(left.last, right.last);
+        return .{
+            .buffer = first.buffer,
+            .token = begin,
+            .part = .{
+                .last = last,
+                .skip = if (first.token == next.token)
+                    @min(left.skip, right.skip)
+                else if (begin == first.token)
+                    left.skip
+                else
+                    right.skip,
+                .cut = if (left.last == right.last)
+                    @min(left.cut, right.cut)
+                else if (last == left.last)
+                    left.cut
+                else
+                    right.cut,
+            },
+        };
+    }
+    if (first.part.len == 0 or first.part.whole != next.part.whole) return first;
+    const end = @max(first.part.offset + first.part.len, next.part.offset + next.part.len);
+    var joined = first;
+    joined.part.offset = @min(first.part.offset, next.part.offset);
+    joined.part.len = end - joined.part.offset;
+    if (joined.part.len == tt.spelling(@fromBackingInt(joined.part.whole)).len) joined.part = joined.part.entire();
+    return joined;
+}
+
+fn extent(span: ids.Span) ids.Span.Part {
+    const part = span.part;
+    if (part.last != 0) return part.entire();
+    if (part.len == 0) return .{ .last = span.token };
+    const len = tt.spelling(@fromBackingInt(part.whole)).len;
+    return .{ .last = span.token, .skip = part.offset, .cut = @intCast(len - part.offset - part.len) };
+}
+
 pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin, call: Tokens.Origin) !Tokens {
     var r = b.Reader{ .rest = frame };
     const n = try r.number(u64);
@@ -207,7 +251,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 first.joint = v.joint;
                 for (1..tok.end) |_| {
                     const part = (try r.tree()).punct;
-                    _ = try originFor(spans, part.span);
+                    first.span = joinPunctuation(first.span, (try originFor(spans, part.span)).span);
                     first.joint = part.joint;
                     consumed += 1;
                 }
@@ -218,7 +262,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
             .group => |g| {
                 const origin = try originFor(spans, g.open);
                 var group = g;
-                if (g.delimiter == .fragment and origin.wrap == .forward and consumed > arguments) {
+                if (g.delimiter == .fragment and origin.wrap.forwardOnly() and consumed > arguments) {
                     group.delimiter = .none;
                 }
                 try stack.push(group, consumed, count);
@@ -526,6 +570,7 @@ pub fn checkGenerated(a: A, frames: []const S) !void {
 pub const InputSpan = struct {
     token: b.Span,
     entire: ?b.Span = null,
+    by_char: bool = false,
 };
 
 /// Write a half-open token range. The caller supplies the entire group
@@ -589,15 +634,16 @@ pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan)
                 .span = span.token,
             } });
             count += 1;
-        } else if (@backingInt(tag) >= @backingInt(TokenTag.comma) and
-            @backingInt(tag) <= @backingInt(TokenTag.caret_eq))
-        {
+        } else if (tt.punctuation(tag)) {
             if (word.len == 0 or word.len > 3) return error.InvalidBridgePunctuation;
             for (word, 0..) |ch, j| {
                 try w.tree(.{ .punct = .{
                     .ch = ch,
-                    .joint = j + 1 < word.len or (n + 1 < spans.len and view.origin(i).joint),
-                    .span = span.token,
+                    .joint = j + 1 < word.len or view.origin(i).joint,
+                    .span = if (span.by_char)
+                        @fromBackingInt(@backingInt(span.token) + @as(u32, @intCast(j)))
+                    else
+                        span.token,
                 } });
             }
             count += @intCast(word.len - 1);
