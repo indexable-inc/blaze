@@ -4415,6 +4415,135 @@ fn swapCmpCc(cc: u4) ?u4 {
     };
 }
 
+const RmwAlu = union(enum) {
+    imm: struct { ext: u3, val: i32 },
+    reg: struct { rm_r_op: u8, src: u4 },
+};
+
+/// Matches a plain 32-bit or 64-bit register ALU instruction (`add`/`or`/`and`/`sub`/`xor`)
+/// updating `dst` with matching width, either against an immediate or another non-RSP GPR `src != dst`.
+fn matchRmwAlu(it: *const Inst, dst: u4, wide: bool) ?RmwAlu {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2 or it.len > 7) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        if ((rex & 2) != 0) return null;
+        at = 1;
+        if (at + 1 >= it.len) return null;
+    }
+    if (((rex & 8) != 0) != wide) return null;
+    const op = it.bytes[at];
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3) return null;
+    const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+    if ((op == 0x83 and at + 3 == it.len) or (op == 0x81 and at + 6 == it.len)) {
+        if ((rex & 4) != 0 or rm != dst) return null;
+        const ext: u3 = @intCast((modrm >> 3) & 7);
+        if (ext != 0 and ext != 1 and ext != 4 and ext != 5 and ext != 6) return null;
+        const val: i32 = if (op == 0x83)
+            @as(i8, @bitCast(it.bytes[at + 2]))
+        else
+            mem.readInt(i32, it.bytes[at + 2 ..][0..4], .little);
+        return .{ .imm = .{ .ext = ext, .val = val } };
+    }
+    if (at + 2 != it.len) return null;
+    const reg: u4 = @intCast(((modrm >> 3) & 7) | ((rex >> 2 & 1) << 3));
+    return switch (op) {
+        0x01, 0x09, 0x21, 0x29, 0x31 => if (rm == dst and reg != dst and reg != 4)
+            .{ .reg = .{ .rm_r_op = op, .src = reg } }
+        else
+            null,
+        else => null,
+    };
+}
+
+/// True when `st` is a plain 32/64-bit `mov [mem], src_reg` (`0x89`) with the exact same width
+/// and encoded memory operand (REX X/B, ModRM mod/rm, SIB, disp) as plain load `ld`.
+fn matchPlainGprStoreSameMem(st: *const Inst, ld: *const Inst, src_reg: u4, wide: bool) bool {
+    if (st.kind != .normal or st.ref_idx != NONE or st.len < 2) return false;
+    const s = st.step;
+    if (s.kind != .store or s.width != ld.step.width or s.rd != NO or s.rd2 != NO) return false;
+    if (s.flags_out or s.flags_in or s.flags_clobber) return false;
+    const st_has_rex = (st.bytes[0] & 0xf0) == 0x40;
+    const ld_has_rex = (ld.bytes[0] & 0xf0) == 0x40;
+    const st_rex: u8 = if (st_has_rex) st.bytes[0] else 0x40;
+    const ld_rex: u8 = if (ld_has_rex) ld.bytes[0] else 0x40;
+    const st_op_at: usize = @intFromBool(st_has_rex);
+    const ld_op_at: usize = @intFromBool(ld_has_rex);
+    if (st_op_at + 1 >= st.len or st.bytes[st_op_at] != 0x89) return false;
+    if (((st_rex & 8) != 0) != wide) return false;
+    const st_modrm = st.bytes[st_op_at + 1];
+    const st_reg: u4 = @intCast(((st_modrm >> 3) & 7) | ((st_rex >> 2 & 1) << 3));
+    if (st_reg != src_reg) return false;
+    if ((st_rex & 0x03) != (ld_rex & 0x03)) return false;
+    if ((st_modrm & 0xc7) != (ld.bytes[ld_op_at + 1] & 0xc7)) return false;
+    return mem.eql(u8, st.bytes[st_op_at + 2 .. st.len], ld.bytes[ld_op_at + 2 .. ld.len]);
+}
+
+fn writeMemRmwImm(dst_it: *Inst, load_it: *const Inst, wide: bool, ext: u3, imm: i32) bool {
+    const has_rex = (load_it.bytes[0] & 0xf0) == 0x40;
+    const modrm_at: usize = @as(usize, @intFromBool(has_rex)) + 1;
+    assert(modrm_at < load_it.len);
+    const addr_len: usize = load_it.len - modrm_at;
+    const old_rex: u8 = if (has_rex) load_it.bytes[0] else 0x40;
+    const new_rex: u8 = 0x40 | (old_rex & 0x03) | (if (wide) @as(u8, 0x08) else 0);
+    const new_op: u8, const imm_len: usize = if (math.cast(i8, imm) != null) .{ 0x83, 1 } else .{ 0x81, 4 };
+    const rex_len: usize = @intFromBool(new_rex != 0x40);
+    const total_len: usize = rex_len + 1 + addr_len + imm_len;
+    if (total_len > 15) return false;
+    var out: [15]u8 = undefined;
+    var p: usize = 0;
+    if (rex_len != 0) {
+        out[p] = new_rex;
+        p += 1;
+    }
+    out[p] = new_op;
+    p += 1;
+    @memcpy(out[p .. p + addr_len], load_it.bytes[modrm_at..load_it.len]);
+    out[p] = (out[p] & 0xc7) | (@as(u8, ext) << 3);
+    p += addr_len;
+    if (imm_len == 1) {
+        out[p] = @bitCast(@as(i8, @intCast(imm)));
+    } else {
+        mem.writeInt(i32, out[p..][0..4], imm, .little);
+    }
+    writeEncodedInst(dst_it, out[0..total_len]);
+    return true;
+}
+
+/// Folds dead-temporary `mov tmp, [mem]; add/or/and/sub/xor tmp, imm/reg; mov [mem], tmp` into a
+/// single memory-destination read-modify-write ALU instruction with identical flags and address.
+fn rmwMemAluPass(
+    items: []Inst,
+    landing_pads: []u32,
+    tables: []DecodedTable,
+    incoming: []u32,
+    win: bool,
+) void {
+    recomputeIncoming(items, landing_pads, tables, incoming);
+    for (items, 0..) |*it, i| {
+        if (it.dead or it.pinned) continue;
+        const ld = matchPlainGprLoad(it) orelse continue;
+        if (ld.dst == it.step.base or ld.dst == it.step.index) continue;
+        const mid = nextLive(items, i);
+        if (mid >= items.len or incoming[mid] != 0 or items[mid].pinned or items[mid].cold != it.cold) continue;
+        const alu = matchRmwAlu(&items[mid], ld.dst, ld.wide) orelse continue;
+        const st = nextLive(items, mid);
+        if (st >= items.len or incoming[st] != 0 or items[st].pinned or items[st].cold != it.cold) continue;
+        if (!matchPlainGprStoreSameMem(&items[st], it, ld.dst, ld.wide)) continue;
+        const after = nextLive(items, st);
+        if (after >= items.len or !gprDeadCfg(items, after, ld.dst, win)) continue;
+        const ok = switch (alu) {
+            .imm => |im| writeMemRmwImm(&items[st], it, ld.wide, im.ext, im.val),
+            .reg => |rg| rewriteMemAluCmp(&items[st], it, rg.rm_r_op, rg.src, ld.wide),
+        };
+        if (!ok) continue;
+        items[mid].dead = true;
+        killAndRedirect(items, landing_pads, tables, incoming, i, st);
+    }
+}
+
 /// Eliminates redundant `cmp` (`r64/r32` reg-reg and reg-imm, including swapped reg operands with
 /// swappable consumers) across flag-preserving instructions, `jcc` fallthrough, and
 /// single-predecessor forward `jcc`/`jmp` targets preceded by an unconditional terminator.
@@ -5132,6 +5261,7 @@ pub fn optimize(
     foldLeaAndSpillLoadPass(items, landing_pads, tables, incoming, patches.win);
     setccFlagReusePass(items, landing_pads, tables, incoming, patches.win);
     try redundantTestPass(scratch, items, landing_pads, tables, incoming);
+    rmwMemAluPass(items, landing_pads, tables, incoming, patches.win);
     try redundantCmpPass(scratch, items, landing_pads, tables, incoming);
     compactZeroMovPass(items, landing_pads, tables, incoming);
     var outlined = reordered_code;
@@ -11063,5 +11193,125 @@ test "foldByteExtractPass folds high-byte and shift-24 byte extracts and retarge
         defer a.free(orig_grow);
         try optimize(arena.allocator(), a, &c_grow, .{}, .strict, .{ .win = false });
         try testing.expectEqualSlices(u8, orig_grow, c_grow.items);
+    }
+}
+
+test "rmwMemAluPass folds dead-temp load+alu+store into memory-destination ALU and preserves flags" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. 64-bit Rc::drop pattern: `mov rsi, [rdi+8]; sub rsi, 1; mov [rdi+8], rsi; test rsi, rsi; jne +1; ret; ret` `redundantTestPass`
+    //    kills `test rsi, rsi`, then `rmwMemAluPass` folds into `sub qword ptr [rdi+8], 1; jne ...`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadBase64(&c, a, .rsi, .rdi, 8);
+        try x86.enc.subImm64(&c, a, .rsi, 1);
+        try x86.enc.storeBase64(&c, a, .rsi, .rdi, 8);
+        try x86.enc.testReg64(&c, a, .rsi, .rsi);
+        try x86.enc.jccRel8(&c, a, .ne, 1);
+        try x86.enc.ret(&c, a);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        // `48 83 6f 08 01` = `sub qword ptr [rdi+8], 1`, `75 01` = `jne +1`, `c3 c3`
+        try testing.expectEqualSlices(u8, &.{ 0x48, 0x83, 0x6f, 0x08, 0x01, 0x75, 0x01, 0xc3, 0xc3 }, c.items);
+    }
+    // 2. 64-bit imm32 on SIB addressing with high registers: `mov r9, [r8+r10*8+16]; add r9, 0x1000; mov [r8+r10*8+16],
+    //    r9; ret`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.loadIndexed64(&c, a, .r9, .r8, .r10, .x8, 16);
+        try x86.enc.addImm64(&c, a, .r9, 0x1000);
+        try x86.enc.storeIndexed64(&c, a, .r9, .r8, .r10, .x8, 16);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        // `4b 81 44 d0 10 00 10 00 00` = `add qword ptr [r8+r10*8+16], 0x1000`
+        try testing.expectEqualSlices(u8, &.{ 0x4b, 0x81, 0x44, 0xd0, 0x10, 0x00, 0x10, 0x00, 0x00, 0xc3 }, c.items);
+    }
+    // 3. 32-bit immediate and 64-bit register-source RMW (`xor [rdi], r9` and `and dword ptr [rdi+4], 0x7f`).
+    {
+        var c_reg: ArrayListUnmanaged(u8) = .empty;
+        defer c_reg.deinit(a);
+        try x86.enc.loadBase64(&c_reg, a, .rsi, .rdi, 0);
+        try x86.enc.xorReg64(&c_reg, a, .rsi, .r9);
+        try x86.enc.storeBase64(&c_reg, a, .rsi, .rdi, 0);
+        try x86.enc.ret(&c_reg, a);
+        try optimize(arena.allocator(), a, &c_reg, .{}, .strict, .{ .win = false });
+        // `4c 31 0f` = `xor qword ptr [rdi], r9`
+        try testing.expectEqualSlices(u8, &.{ 0x4c, 0x31, 0x0f, 0xc3 }, c_reg.items);
+
+        var c_32: ArrayListUnmanaged(u8) = .empty;
+        defer c_32.deinit(a);
+        try x86.enc.loadBase32(&c_32, a, .rsi, .rdi, 4);
+        try x86.enc.andImm32(&c_32, a, .rsi, 0x7f);
+        try x86.enc.storeBase32(&c_32, a, .rsi, .rdi, 4);
+        try x86.enc.ret(&c_32, a);
+        try optimize(arena.allocator(), a, &c_32, .{}, .strict, .{ .win = false });
+        // `83 67 04 7f` = `and dword ptr [rdi+4], 0x7f`
+        try testing.expectEqualSlices(u8, &.{ 0x83, 0x67, 0x04, 0x7f, 0xc3 }, c_32.items);
+    }
+    // 4. Negative controls: live temp (`rax` returned), `base == tmp`, mismatched offset, `src == tmp`, mixed width.
+    {
+        // Live temp (`rax` is live at `ret`).
+        var c_live: ArrayListUnmanaged(u8) = .empty;
+        defer c_live.deinit(a);
+        try x86.enc.loadBase64(&c_live, a, .rax, .rdi, 8);
+        try x86.enc.subImm64(&c_live, a, .rax, 1);
+        try x86.enc.storeBase64(&c_live, a, .rax, .rdi, 8);
+        try x86.enc.ret(&c_live, a);
+        const orig_live = try a.dupe(u8, c_live.items);
+        defer a.free(orig_live);
+        try optimize(arena.allocator(), a, &c_live, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_live, c_live.items);
+
+        // `base == tmp`: store targets updated `[rdi+8]`, not original `[rdi+8]`.
+        var c_base: ArrayListUnmanaged(u8) = .empty;
+        defer c_base.deinit(a);
+        try x86.enc.loadBase64(&c_base, a, .rdi, .rdi, 8);
+        try x86.enc.subImm64(&c_base, a, .rdi, 1);
+        try x86.enc.storeBase64(&c_base, a, .rdi, .rdi, 8);
+        try x86.enc.ret(&c_base, a);
+        const orig_base = try a.dupe(u8, c_base.items);
+        defer a.free(orig_base);
+        try optimize(arena.allocator(), a, &c_base, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_base, c_base.items);
+
+        // Mismatched displacement (`[rdi+8]` vs `[rdi+16]`).
+        var c_diff: ArrayListUnmanaged(u8) = .empty;
+        defer c_diff.deinit(a);
+        try x86.enc.loadBase64(&c_diff, a, .rsi, .rdi, 8);
+        try x86.enc.subImm64(&c_diff, a, .rsi, 1);
+        try x86.enc.storeBase64(&c_diff, a, .rsi, .rdi, 16);
+        try x86.enc.ret(&c_diff, a);
+        const orig_diff = try a.dupe(u8, c_diff.items);
+        defer a.free(orig_diff);
+        try optimize(arena.allocator(), a, &c_diff, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_diff, c_diff.items);
+
+        // Self-operand `add rsi, rsi`: `[mem] + [mem]` is not `add [mem], rsi`.
+        var c_self: ArrayListUnmanaged(u8) = .empty;
+        defer c_self.deinit(a);
+        try x86.enc.loadBase64(&c_self, a, .rsi, .rdi, 8);
+        try x86.enc.addReg64(&c_self, a, .rsi, .rsi);
+        try x86.enc.storeBase64(&c_self, a, .rsi, .rdi, 8);
+        try x86.enc.ret(&c_self, a);
+        const orig_self = try a.dupe(u8, c_self.items);
+        defer a.free(orig_self);
+        try optimize(arena.allocator(), a, &c_self, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_self, c_self.items);
+
+        // Mixed width: 32-bit load/store with 64-bit `sub` (64-bit flags differ from 32-bit).
+        var c_mix: ArrayListUnmanaged(u8) = .empty;
+        defer c_mix.deinit(a);
+        try x86.enc.loadBase32(&c_mix, a, .rsi, .rdi, 8);
+        try x86.enc.subImm64(&c_mix, a, .rsi, 1);
+        try x86.enc.storeBase32(&c_mix, a, .rsi, .rdi, 8);
+        try x86.enc.ret(&c_mix, a);
+        const orig_mix = try a.dupe(u8, c_mix.items);
+        defer a.free(orig_mix);
+        try optimize(arena.allocator(), a, &c_mix, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_mix, c_mix.items);
     }
 }
