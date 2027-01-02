@@ -5788,10 +5788,12 @@ test "project.world loops in a function that must not panic" {
     try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
 }
 
-test "project.world a function that takes a lock or first uses a value of its thread does no io" {
+test "project.world what the library does for itself does not count for the function that uses it" {
     if (comptime Target.host == null) return error.SkipZigTest;
     // Share the harness on each target. A lock can end the harness, and a
-    // thread-local destructor registers with the system. Neither is user IO.
+    // thread-local destructor registers with the system. On x86-64 Linux, a
+    // fused product calls through a pointer that the library keeps in a static.
+    // None of these is an effect of the function here.
     const source =
         \\#![feature(register_tool)] #![register_tool(blaze)]
         \\use std::sync::Mutex;
@@ -5802,6 +5804,16 @@ test "project.world a function that takes a lock or first uses a value of its th
         \\thread_local! { static SEEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) }; }
         \\#[blaze::limit(io)] fn note(x: u32) -> usize { SEEN.with_borrow_mut(|seen| { seen.push(x); seen.len() }) }
         \\#[test] fn thread_counts() { assert_eq!((note(1), note(2)), (1, 2)); }
+        \\
+        \\// If the product were rounded before the sum, both would be 0.
+        \\#[blaze::limit(panic, alloc, block, diverge, io, suspend, positions, unbounded, state, given)]
+        \\fn fused(x: f64, y: f32) -> (f64, f32) {
+        \\    (x.mul_add(x, -(1.0 + 2.0 * f64::EPSILON)), y.mul_add(y, -(1.0 + 2.0 * f32::EPSILON)))
+        \\}
+        \\#[test] fn fuses() {
+        \\    let (x, y) = std::hint::black_box((1.0 + f64::EPSILON, 1.0 + f32::EPSILON));
+        \\    assert_eq!(fused(x, y), (f64::EPSILON * f64::EPSILON, f32::EPSILON * f32::EPSILON));
+        \\}
         \\
     ;
     const t = testing;
@@ -5817,7 +5829,7 @@ test "project.world a function that takes a lock or first uses a value of its th
     var events: Io.Writer.Allocating = .init(a);
     errdefer debug.print("{s}", .{events.written()});
     try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .events = &events.writer }, &.{}, &out.writer));
-    try t.expectEqual(2, std.mem.count(u8, events.written(), "\"outcome\":\"ok\""));
+    try t.expectEqual(3, std.mem.count(u8, events.written(), "\"outcome\":\"ok\""));
     try t.expect(std.mem.find(u8, events.written(), "\"complete\":true") != null);
 
     // The Linux standard library reaches the system in different ways.

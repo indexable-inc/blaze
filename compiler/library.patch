@@ -1,16 +1,16 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..73880858581c3463c7d3c98bd6ee73415434a7b4
+index 0000000000000000000000000000000000000000..d14574a44ee2ec4d620b313d2acd674f08ae7640
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+cc8a2d4e2143cdab1828be7c6b5f845112baa5c25d0ba085931b5217c4e23157
++9b0378109a6fcf4e8c5aa9f90c61a3547a0f0c851906085c709f1f5ba76a9ee1
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
-index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
+index 0000000000000000000000000000000000000000..31514aa464ca916b210f96be9c7909e526453738
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,61 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -70,6 +70,8 @@ index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae36
 +# - core/src/iter/traits/walk.rs (new) is the lang trait `Walk`, unstable under `blaze_walk`: how an iterator runs a
 +#   `for` loop by itself. The adapters in core/src/iter/adapters, core/src/slice/iter.rs and core/src/str/iter.rs
 +#   implement it at the end of each file. Nothing in library/ calls it; the compiler puts it in place of `next`.
++# - compiler-builtins/libm/src/math/arch/x86/fma.rs says that `fma` and `fmaf` have no effect: they call through a
++#   pointer that `select_once` keeps in a static, and the effect check cannot see what runs there.
 diff --git a/alloc/src/rcs/arc.rs b/alloc/src/rcs/arc.rs
 index 227a8d935f7171fa91c9233518ff869aebfb17f4..a58b652e3feb4b8e790dfcf6a0b22676583704fd 100644
 --- a/alloc/src/rcs/arc.rs
@@ -481,6 +483,32 @@ index 0000000000000000000000000000000000000000..4b9860b4afdd6720fbceff3abc099126
 +        true
 +    }
 +}
+diff --git a/compiler-builtins/libm/src/math/arch/x86/fma.rs b/compiler-builtins/libm/src/math/arch/x86/fma.rs
+index 64957612d21d788f33c2a4141487784994655f27..4562a4dc5a1b278f253c3005acb442a125d82dee 100644
+--- a/compiler-builtins/libm/src/math/arch/x86/fma.rs
++++ b/compiler-builtins/libm/src/math/arch/x86/fma.rs
+@@ -7,6 +7,10 @@ use super::detect::{cpu_flags, get_cpu_features};
+ use crate::support::Round;
+ use crate::support::feature_detect::select_once;
+ 
++#[blaze::limit(
++    panic, alloc, block, diverge, io, suspend, positions, unbounded, state, given,
++    trusted = "it keeps which function fits the processor, and each only computes the same exact result, rounded once"
++)]
+ pub fn fma(x: f64, y: f64, z: f64) -> f64 {
+     // Skips runtime detection when a feature is enabled at compile time, so the call can be
+     // inlined.
+@@ -36,6 +40,10 @@ pub fn fma(x: f64, y: f64, z: f64) -> f64 {
+     }
+ }
+ 
++#[blaze::limit(
++    panic, alloc, block, diverge, io, suspend, positions, unbounded, state, given,
++    trusted = "it keeps which function fits the processor, and each only computes the same exact result, rounded once"
++)]
+ pub fn fmaf(x: f32, y: f32, z: f32) -> f32 {
+     // Skips runtime detection when a feature is enabled at compile time, so the call can be
+     // inlined.
 diff --git a/core/src/blaze.rs b/core/src/blaze.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033

@@ -290,7 +290,7 @@ digest=$(sed -n 's/^pub const library_digest = "\([a-f0-9]*\)";/\1/p' src/store/
 export BLAZE_STD="$HOME/.blaze/library/$digest/library"
 unset RUST_BACKTRACE RUST_LIB_BACKTRACE RUST_TEST_THREADS
 test -f "$BLAZE_STD/core/src/lib.rs" &&
-  zig build test-suite -j2 -Dfilter='project.world a function'
+  zig build test-suite -j2 -Dfilter='project.world'
 ```
 
 ### Audit subscript checks
