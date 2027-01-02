@@ -929,16 +929,31 @@ fn instruction(r: *Reader) ?Step {
             s.flags_out = true;
             return s;
         },
+        0x01, 0x09, 0x21, 0x29, 0x31 => if (rm == NO) {
+            if (prefix != .none or reg == SP) return null;
+            var s = m.store(reg, if (r.wide) 8 else 4) orelse return null;
+            s.mem_arith = .rmw_mem;
+            s.flags_out = true;
+            return s;
+        },
         0x81, 0x83 => if (rm == NO) {
-            if (prefix != .none or m.reg != 7) return null;
+            if (prefix != .none) return null;
             const load_w: u8 = if (r.wide) 8 else 4;
             const val: u64 = if (op == 0x83)
                 (if (r.wide) @bitCast(@as(i64, r.int(i8))) else @as(u32, @bitCast(@as(i32, r.int(i8)))))
             else
                 (if (r.wide) @bitCast(@as(i64, r.int(i32))) else r.int(u32));
-            var s = m.load(NO, load_w) orelse return null;
+            if (m.reg == 7) {
+                var s = m.load(NO, load_w) orelse return null;
+                s.imm = val;
+                s.mem_arith = .cmp_mem_imm;
+                s.flags_out = true;
+                return s;
+            }
+            if (m.reg != 0 and m.reg != 1 and m.reg != 4 and m.reg != 5 and m.reg != 6) return null;
+            var s = m.store(NO, load_w) orelse return null;
             s.imm = val;
-            s.mem_arith = .cmp_mem_imm;
+            s.mem_arith = .rmw_mem;
             s.flags_out = true;
             return s;
         },
