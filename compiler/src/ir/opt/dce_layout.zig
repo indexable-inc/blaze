@@ -1321,24 +1321,144 @@ pub fn orderBlocksWithProfile(
     return true;
 }
 
-/// The loads that another load of their block stands for if nobody reads them. A load whose result is dead may still
-/// fail, and that has to stay. It fails only where one of the same address that takes all of its bytes fails too, and
-/// between the two is nothing that anyone sees.
-fn coveredLoads(scratch: Allocator, func: *const Function, canonical: []const ValueId) !Bitset {
+const PeeledAddr = struct {
+    base: ValueId,
+    off: u64,
+};
+
+fn resolveCanon(canonical: []const ValueId, orig_n: usize, v_in: ValueId) ValueId {
+    var v = v_in;
+    var hops: usize = 0;
+    while (v < orig_n and canonical[v] != v and hops < 16) : (hops += 1) {
+        v = canonical[v];
+    }
+    return v;
+}
+
+fn readConstU64(func: *const Function, added: []const Added, canonical: []const ValueId, v_in: ValueId) ?u64 {
+    const orig_n = func.insts.len;
+    const v = resolveCanon(canonical, orig_n, v_in);
+    if (v >= orig_n + added.len) return null;
+    const inst = if (v < orig_n) func.insts.get(v) else added[v - orig_n].inst;
+    return if (inst.op == .const_u64) inst.constVal() else null;
+}
+
+/// Peels canonical copies and constant non-wrapping `add`/`gep` offsets from a load address.
+fn peelConstOffset(
+    func: *const Function,
+    added: []const Added,
+    canonical: []const ValueId,
+    ptr_in: ValueId,
+    off_in: u64,
+) PeeledAddr {
+    const orig_n = func.insts.len;
+    var ptr = resolveCanon(canonical, orig_n, ptr_in);
+    var off = off_in;
+    for (0..4) |_| {
+        if (ptr >= orig_n + added.len) break;
+        const inst = if (ptr < orig_n) func.insts.get(ptr) else added[ptr - orig_n].inst;
+        if (inst.ty != .ptr and inst.ty != .u64) break;
+        switch (inst.op) {
+            .add => {
+                if (readConstU64(func, added, canonical, inst.rhs)) |c| {
+                    const sum = @addWithOverflow(off, c);
+                    if (sum[1] != 0) break;
+                    off = sum[0];
+                    ptr = resolveCanon(canonical, orig_n, inst.lhs);
+                } else if (readConstU64(func, added, canonical, inst.lhs)) |c| {
+                    const sum = @addWithOverflow(off, c);
+                    if (sum[1] != 0) break;
+                    off = sum[0];
+                    ptr = resolveCanon(canonical, orig_n, inst.rhs);
+                } else break;
+            },
+            .gep => {
+                const idx = readConstU64(func, added, canonical, inst.rhs) orelse break;
+                const prod = @mulWithOverflow(idx, @as(u64, inst.aux));
+                if (prod[1] != 0) break;
+                const sum = @addWithOverflow(off, prod[0]);
+                if (sum[1] != 0) break;
+                off = sum[0];
+                ptr = resolveCanon(canonical, orig_n, inst.lhs);
+            },
+            else => break,
+        }
+    }
+    return .{ .base = ptr, .off = off };
+}
+
+/// The loads that another load stands for if nobody reads them. A load whose result is dead may still
+/// trap, and that has to stay unless an earlier load covering `[from, to)` of the same canonical base
+/// pointer already ran (with no potentially unmapping op in between) or a later load in the same block
+/// covers it with no intervening store, trap, or side effect.
+fn coveredLoads(
+    scratch: Allocator,
+    func: *const Function,
+    added: []const Added,
+    canonical: []const ValueId,
+    dom_opt: ?DomInfo,
+) !Bitset {
     const ops = func.insts.items(.op);
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const covered = try Bitset.init(scratch, ops.len);
-    const Near = struct { ptr: ValueId, from: u64, to: u64, id: ValueId };
-    for (func.blocks.items) |block| {
+    const Near = struct { ptr: ValueId, from: u64, to: u64, id: ValueId, can_kill_earlier: bool };
+    const BlockExit = struct { entries: [8]Near = undefined, len: u8 = 0, ready: bool = false };
+
+    const n_blks = func.blocks.items.len;
+    const use_cfg = dom_opt != null and n_blks > 1;
+    const exits: []BlockExit = if (use_cfg) try scratch.alloc(BlockExit, n_blks) else &.{};
+    if (use_cfg) @memset(exits, .{});
+
+    const order_len = if (use_cfg) dom_opt.?.rpo_order.len else n_blks;
+    for (0..order_len) |oi| {
+        const b_id: BlockId = if (use_cfg) dom_opt.?.rpo_order[oi] else @intCast(oi);
+        const block = func.blocks.items[b_id];
         var near: [8]Near = undefined;
         var len: usize = 0;
+
+        // Propagate covered ranges across single-predecessor forward edges (never across unwind edges
+        // or multi-predecessor merges); propagated entries can cover later loads but never kill earlier ones.
+        if (use_cfg and b_id != 0) {
+            const preds = func.predsOf(b_id);
+            if (preds.len == 1) {
+                const pred = preds[0];
+                if (pred < n_blks and exits[pred].ready) {
+                    const pblk = func.blocks.items[pred];
+                    if (pblk.inst_end > pblk.inst_start) {
+                        const pterm = ops[pblk.inst_end - 1];
+                        if (pterm == .jump or pterm == .branch) {
+                            len = exits[pred].len;
+                            @memcpy(near[0..len], exits[pred].entries[0..len]);
+                        }
+                    }
+                }
+            }
+        }
+
         for (block.inst_start..block.inst_end) |i| {
             const op = ops[i];
             switch (op) {
                 .load8, .load16, .load32, .load64, .load128 => {},
-                .memchr, .peek128, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem => {
-                    len = 0;
+                .block, .jump, .branch => continue,
+                .store8,
+                .store16,
+                .store32,
+                .store64,
+                .store128,
+                .sfi_store8,
+                .sfi_store64,
+                .memchr,
+                .peek128,
+                .sfi_load8,
+                .sfi_load64,
+                .udiv,
+                .sdiv,
+                .urem,
+                => {
+                    // Plain stores and local arithmetic/memory traps cannot unmap memory, so earlier
+                    // loads still prove later loads non-trapping, but later loads cannot kill earlier ones.
+                    for (near[0..len]) |*y| y.can_kill_earlier = false;
                     continue;
                 },
                 else => {
@@ -1346,13 +1466,17 @@ fn coveredLoads(scratch: Allocator, func: *const Function, canonical: []const Va
                     continue;
                 },
             }
+            const peeled = peelConstOffset(func, added, canonical, lhss[i], rhss[i]);
+            const end_ov = @addWithOverflow(peeled.off, @as(u64, op.accessWidth()));
+            if (end_ov[1] != 0) continue;
             const x: Near = .{
-                .ptr = canonical[lhss[i]],
-                .from = rhss[i],
-                .to = @as(u64, rhss[i]) + op.accessWidth(),
+                .ptr = peeled.base,
+                .from = peeled.off,
+                .to = end_ov[0],
                 .id = @intCast(i),
+                .can_kill_earlier = true,
             };
-            // Of two that cover each other the first one stays. So one is left of any number of them.
+            // Of two that cover each other the earlier one stays.
             const twice = for (near[0..len]) |y| {
                 if (y.ptr == x.ptr and y.from <= x.from and x.to <= y.to) break true;
             } else false;
@@ -1364,14 +1488,27 @@ fn coveredLoads(scratch: Allocator, func: *const Function, canonical: []const Va
             while (k < len) {
                 const y = near[k];
                 if (y.ptr == x.ptr and x.from <= y.from and y.to <= x.to) {
-                    covered.set(y.id);
+                    if (y.can_kill_earlier) covered.set(y.id);
                     len -= 1;
                     near[k] = near[len];
                 } else k += 1;
             }
-            if (len == near.len) len = 0;
+            if (len == near.len) {
+                for (1..near.len) |s| near[s - 1] = near[s];
+                len = near.len - 1;
+            }
             near[len] = x;
             len += 1;
+        }
+
+        if (use_cfg) {
+            exits[b_id].len = @intCast(len);
+            for (0..len) |k| {
+                var e = near[k];
+                e.can_kill_earlier = false;
+                exits[b_id].entries[k] = e;
+            }
+            exits[b_id].ready = true;
         }
     }
     return covered;
@@ -1420,7 +1557,7 @@ pub fn compactAndDce(
     // Slot ids and store ids are disjoint, so heads and links share one array.
     const links: []ValueId = if (has_stack_alloc) try scratch.alloc(ValueId, total_n) else &.{};
     @memset(links, NONE);
-    const covered = try coveredLoads(scratch, func, canonical);
+    const covered = try coveredLoads(scratch, func, added, canonical, dom_opt);
     // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
@@ -1443,12 +1580,16 @@ pub fn compactAndDce(
             .sfi_load8, .sfi_load64, .memchr, .peek128 => true,
             .load8, .load16, .load32, .load64, .load128 => blk: {
                 if (covered.get(i)) break :blk false;
-                const ptr = canonical[lhss[i]];
-                const width: u32 = op.accessWidth();
+                const peeled = peelConstOffset(func, added, canonical, lhss[i], rhss[i]);
+                const ptr = peeled.base;
+                const width: u64 = op.accessWidth();
                 if (ptr >= orig_n) break :blk true;
-                if (ops[ptr] == .stack_alloc) break :blk @as(u64, rhss[i]) + width > lhss[ptr];
-                if (ops[ptr] == .str_ptr) break :blk @as(u64, rhss[i]) + width > rhss[ptr];
-                break :blk true;
+                const bound: u64 = switch (ops[ptr]) {
+                    .stack_alloc => lhss[ptr],
+                    .str_ptr => rhss[ptr],
+                    else => break :blk true,
+                };
+                break :blk peeled.off > bound or width > bound - peeled.off;
             },
             .udiv, .urem, .sdiv => blk: {
                 const rhs = canonical[rhss[i]];
@@ -1825,7 +1966,15 @@ test "a load that nobody reads goes where another one fails for it" {
             defer f.deinit(a);
             _ = try @import("pipeline.zig").optimizeFunc(a, &f);
             const ops = f.insts.items(.op);
-            try t.expectEqual(@as(usize, if (between == .nothing) 0 else 1), mem.countScalar(ssa.Op, ops, .load32));
+            // When `wide` already ran before a plain store or local division, `[p+8, p+16)` is already
+            // proven readable (neither can unmap memory), so the later dead `load32(p, 12)` is eliminated;
+            // an earlier dead `load32(p, 12)` before a store/division or anything across a `call` stays.
+            const expect_load32: usize = if (between == .nothing or
+                (wide_first and (between == .store or between == .division)))
+                0
+            else
+                1;
+            try t.expectEqual(expect_load32, mem.countScalar(ssa.Op, ops, .load32));
             try t.expectEqual(2, mem.countScalar(ssa.Op, ops, .load64));
             try t.expectEqual(1, mem.countScalar(ssa.Op, ops, .load8));
         }
@@ -2374,5 +2523,89 @@ test "ext-tsp sinks 0-sample callee arm to cold tail in sampled callers without 
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(@as(BlockId, 1), f.terminator(0).aux);
         try t.expectEqual(ssa.Op.call, f.insts.get(f.bodyOf(1)).op);
+    }
+}
+
+test "compactAndDce eliminates dead loads across plain stores, single-pred edges, and const-offset stack slots" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const runDce = struct {
+        fn go(al: Allocator, f: *Function) !usize {
+            const n = f.insts.len;
+            const canon = try al.alloc(ValueId, n);
+            for (canon, 0..) |*c, i| c.* = @intCast(i);
+            const local = try Bitset.init(al, n);
+            const dom = try ssa.computeDominators(al, f);
+            var stats: OptStats = .{};
+            _ = try compactAndDce(al, al, f, local, &.{}, canon, false, &.{}, &.{}, dom, false, &stats, null);
+            var loads: usize = 0;
+            for (f.insts.items(.op)) |op| {
+                switch (op) {
+                    .load8, .load16, .load32, .load64, .load128 => loads += 1,
+                    else => {},
+                }
+            }
+            return loads;
+        }
+    }.go;
+
+    // 1. Dead load from `add(stack_alloc(24), 8) + 8` is in-bounds and removed; out-of-bounds `+ 16` stays.
+    {
+        var b = try ssa.SsaBuilder.init(a, "stack_off", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const slot = try b.stackAlloc(24, 8);
+        const p_in = try b.add(slot, try b.constU64(8));
+        _ = try b.load64(p_in, 8); // [16, 24) in bounds -> removed
+        const p_oob = try b.add(slot, try b.constU64(20));
+        _ = try b.load64(p_oob, 0); // [20, 28) out of bounds -> kept
+        try b.ret(try b.constU64(1));
+        var f = try b.finish();
+        try t.expectEqual(@as(usize, 1), try runDce(a, &f));
+    }
+
+    // 2. Earlier load covers later dead load across a plain `store64` AND across a single-predecessor branch,
+    //    but a `call` clears coverage so a dead load after `call` is preserved.
+    {
+        var b = try ssa.SsaBuilder.init(a, "store_and_branch", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const arm = try b.createBlock();
+        const other = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const cond = try b.param(2);
+        const v0 = try b.load64(p, 8);
+        try b.store64(q, v0, 0);
+        _ = try b.load64(try b.add(p, try b.constU64(8)), 0); // covered by `v0` across store -> removed
+        try b.branch(cond, arm, other);
+        b.switchToBlock(arm);
+        _ = try b.load32(p, 12); // single-pred covered by `v0` ([8,16)) -> removed
+        _ = try b.call(0, .u64, &.{v0});
+        _ = try b.load64(p, 8); // after call -> MUST stay
+        try b.ret(v0);
+        b.switchToBlock(other);
+        try b.ret(v0);
+        var f = try b.finish();
+        try t.expectEqual(@as(usize, 2), try runDce(a, &f));
+    }
+
+    // 3. Negative control: an earlier dead load before a plain store must NOT be killed by a later load.
+    {
+        var b = try ssa.SsaBuilder.init(a, "no_kill_before_store", &.{ .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        _ = try b.load32(p, 0); // dead before store -> must stay to preserve trap-before-store order
+        try b.store64(q, try b.constU64(7), 0);
+        const v = try b.load64(p, 0); // wider live load after store
+        try b.ret(v);
+        var f = try b.finish();
+        try t.expectEqual(@as(usize, 2), try runDce(a, &f));
     }
 }
