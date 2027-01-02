@@ -8,16 +8,16 @@
   restrict the domain to native requirements. Line 594 loses the distinction
   between enumerating that domain and deriving the result.
 - [Findings](/compiler/src/rust/body/contracts.zig#L5) already carry the
-  clause index, source, count and reduced call. [The law query](/compiler/src/project/bodies.zig#L29)
+  clause index, source, count and reduced call. [The law query](/compiler/src/project/bodies.zig#L35)
   projects one finding. [Diagnostics](/compiler/src/rust/check.zig#L433)
   consume the same rows.
 - [Guards](/compiler/src/rust/flow/build/mod.zig#L1399) and
   [caller bounds](/compiler/src/rust/flow/contracts.zig#L78) depend on
   Answer.proved. [Laws](/compiler/src/base/laws.zig#L9) already have a
   decision for permission to rewrite.
-- [The saved answer](/compiler/src/project/bodies.zig#L258) keys the whole
+- [The saved answer](/compiler/src/project/bodies.zig#L348) keys the whole
   contract file by compiler stage, layout, options and a
-  [transitive crate digest](/compiler/src/project/verdicts.zig#L253).
+  [transitive crate digest](/compiler/src/project/verdicts.zig#L482).
   A changed helper invalidates the file even if the clause is unchanged.
 - [World](/compiler/src/rust/world/mod.zig#L198) knows each item's dependencies.
   [Body facts](/compiler/src/rust/world/bodies.zig#L394) locate unsafe

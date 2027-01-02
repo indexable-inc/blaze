@@ -114,7 +114,8 @@ pub fn lang(c: *const Crate, h: *const Crate, word: Str) ?ids.Def {
     return null;
 }
 
-fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end: u32) !Tokens {
+fn legacyPanic(b: *Builder, h: *const Crate, key: Str, start: u32, end: u32) !void {
+    const c = b.c;
     const name = try c.intern(key);
     const id: Diagnostic = .{ .owner = h.options.id, .name = name };
     const d = c.builtins.legacy.get(id) orelse blk: {
@@ -125,7 +126,15 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end
         }
         return error.MissingEditionPanic;
     };
-    return @import("../collect.zig").declarative(c, d, v, start, end);
+    // The diagnostic item selects the macro. Its invocation is an expression even in statement position.
+    try b.one(.l_paren, .empty, start);
+    try c.direct.put(c.a, b.mark(), d);
+    try b.one(.ident, c.column(d, .name), start);
+    try b.one(.bang, .empty, start);
+    try b.one(.l_paren, .empty, start);
+    try b.copy(start, end);
+    try b.one(.r_paren, .empty, end);
+    try b.one(.r_paren, .empty, end);
 }
 
 pub fn expand(
@@ -154,7 +163,7 @@ pub fn expand(
             if (key == .global_asm) {
                 if (c.ast(p.buffer).tag(p.node) != .item_macro_call) return error.ExpectedGlobalAssemblyItem;
                 const tokens_out = try tt.index(c.work, c.symbols, try b.finish(end), target);
-                const out = try c.parse(tokens_out, "", .{ .call = p }, .whole_expr);
+                const out = try c.parse(tokens_out, p, .expansion, .whole_expr);
                 _ = try c.add(
                     .{
                         .kind = .global_asm,
@@ -188,7 +197,10 @@ pub fn expand(
                     .unreachable_ => "unreachable_2015_macro",
                     else => null,
                 };
-                if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end);
+                if (diagnostic) |item| {
+                    try legacyPanic(&b, h, item, start, end);
+                    return b.finish(end);
+                }
             }
             var msg = start;
             var predicate_end = start;
@@ -215,11 +227,7 @@ pub fn expand(
                 if (msg != end and (edition == .rust2015 or edition == .rust2018)) {
                     const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
-                    const expanded = try legacyPanic(c, provider, v, item, msg, end);
-                    const len = expanded.tags.len - 1;
-                    try b.tags.appendSlice(c.work, expanded.tags[0..len]);
-                    expanded.text.copy(try b.text.addManyAsSlice(c.work, len), 0);
-                    for (0..len) |i| try b.origins.append(c.work, expanded.origin.at(i));
+                    try legacyPanic(&b, provider, item, msg, end);
                     try b.one(.r_brace, .empty, start);
                     return b.finish(end);
                 }
@@ -313,9 +321,11 @@ pub fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
     return i;
 }
 
-/// The text that a builtin reads. `p` is the builtin's own call.
+/// The text of a builtin argument or attribute value. Only the builtin itself consumes a level.
 pub fn message(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32) !Str {
-    return part(c, scope, p, v, start, end, 0, false);
+    const depth = c.macroDepth(p.buffer);
+    const enclosing = if (c.ast(p.buffer).tag(p.node) == .attr) depth else depth + 1;
+    return part(c, scope, p, v, start, end, enclosing, false);
 }
 
 pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
@@ -404,7 +414,7 @@ pub const Variable = struct {
 
     pub fn required(v: Variable, c: *Crate, p: Place) !Str {
         if (v.value) |value| return value;
-        if (c.unkeyed.without.len != 0) return error.UndefinedEnvironmentVariable;
+        if (c.outside_body_key.without.len != 0) return error.UndefinedEnvironmentVariable;
         const reason = v.diagnostic orelse
             try std.fmt.allocPrint(c.a, "environment variable `{s}` is not defined", .{v.key});
         try c.fault(p, .missing_env, reason);
@@ -431,7 +441,7 @@ pub fn variable(
         if (optional or try delimiter(v, stop + 1, last) != last) return error.ExpectedLiteral;
         diagnostic = try part(c, scope, p, v, stop + 1, last, depth, false);
     }
-    const value = for (c.unkeyed.env) |entry| {
+    const value = for (c.outside_body_key.env) |entry| {
         if (mem.eql(u8, key, entry.key)) break entry.value;
     } else null;
     return .{ .key = key, .value = value, .diagnostic = diagnostic };
@@ -446,22 +456,11 @@ fn eager(
     first: u32,
     begin: u32,
     stop: u32,
-    nested: usize,
+    depth: usize,
     scalar: bool,
 ) anyerror!Str {
     // The last path segment precedes the bang and opening delimiter.
     if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
-    // Eager expansions have no source buffers of their own. Count the
-    // enclosing calls once, then charge only further invocations, not literals.
-    var depth = nested;
-    if (depth == 0) {
-        depth = 1;
-        var buffer = v.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
-            depth += 1;
-        }
-    }
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
     const name = if (c.home(d).metadata.items[d.index].builtin) |key|
         c.text(if (key == .empty) c.column(d, .name) else key)
@@ -470,11 +469,11 @@ fn eager(
     if (name.len == 0 or mem.eql(u8, name, "cfg_select") or (scalar and mem.eql(u8, name, "cfg"))) {
         var needs: @import("../cfg.zig").Needs = .{};
         const out = if (name.len != 0)
-            try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.unkeyed.cfg, .needs = &needs })
+            try builtin.run(c.work, name, v, begin, stop, .{ .cfg = c.outside_body_key.cfg, .needs = &needs })
         else if (proc.of(c, d, .function))
             try proc.nested(
                 c,
-                c.unkeyed.expander orelse return error.MissingMacroOutput,
+                c.outside_body_key.expander orelse return error.MissingMacroOutput,
                 d,
                 p,
                 v,
@@ -511,12 +510,7 @@ fn eager(
             false,
         );
         try c.raw.append(c.a, included.file);
-        const source = included.source;
-        var h = std.crypto.hash.Blake3.init(.{});
-        h.update(&c.included);
-        h.update(source);
-        h.final(&c.included);
-        return source;
+        return included.source;
     }
     if (begin != stop) return error.UnsupportedEagerMacro;
     if (mem.eql(u8, name, "module_path")) return builtin.moduleName(c, c.table.enclosingModule(c.scope(scope)));
@@ -562,7 +556,7 @@ pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin"))
         c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) }))
     {
         const operands = try slice(c.work, v, @backingInt(x.args.start), @backingInt(x.args.end));
-        return try c.parse(try tt.index(c.work, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
+        return try c.parse(try tt.index(c.work, c.symbols, operands, p.buffer), p, .fragment, .whole_expr);
     }
     const name = v.word(@backingInt(x.name));
     if (!mem.eql(u8, name, "offset_of")) {
@@ -613,7 +607,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
     }
     if (need) return error.MissingOffsetField;
     const ty = try tt.index(c.work, c.symbols, try slice(c.work, v, start, comma), p.buffer);
-    return .{ .ty = try c.parse(ty, "", .{ .call = p }, .whole_ty), .fields = fields.items };
+    return .{ .ty = try c.parse(ty, p, .fragment, .whole_ty), .fields = fields.items };
 }
 
 test "rust.builtin nested offset fields and pattern types" {
@@ -723,6 +717,103 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
         }
         try t.expectEqual(2, messages);
     }
+}
+
+test "rust.builtin legacy panic payloads count the diagnostic macro without charging the predicate" {
+    const front = @import("../crate.zig");
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const macros = try a.create(Crate);
+    macros.* = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "m",
+        .file = proc.Fake.macros,
+        .read = proc.Fake.read,
+        .edition = .rust2018,
+    });
+    try testing.expectEqual(0, macros.faults().len);
+    for ([_]Str{ "2", "3" }, [_]u32{ 1, 3 }) |limit, expected| {
+        var fake: proc.Fake = .{ .a = a };
+        const source = try mem.concat(a, u8, &.{
+            "#![recursion_limit = \"", limit, "\"]\n",
+            \\#[rustc_builtin_macro(std_panic)] pub macro stop($t:tt){}
+            \\#[rustc_builtin_macro(assert)] pub macro check($t:tt){}
+            \\#[rustc_diagnostic_item="std_panic_2015_macro"] pub macro old($x:expr){$x}
+            \\#[rustc_diagnostic_item="core_panic_2015_macro"] pub macro payload($x:expr){{let _=$x;}}
+            \\fn f(){
+            \\    macro_rules! old { ($e:expr) => {0} }
+            \\    macro_rules! payload { ($e:expr) => {0} }
+            \\    stop!(m::build!(7));
+            \\    check!(m::build!(true),m::build!(8));
+            \\}
+        });
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "sample",
+            .file = "lib.rs",
+            .source = source,
+            .read = proc.Fake.read,
+            .edition = .rust2018,
+            .deps = &.{.{ .name = "m", .crate = macros }},
+            .expander = .{ .context = &fake, .run = proc.Fake.run },
+        });
+        errdefer for (c.faults()) |fault| std.debug.print("{t} {s}\n", .{ fault.code, fault.text });
+        try testing.expectEqual(expected, fake.batches);
+        try testing.expectEqual(3 - expected, c.faults().len);
+        for (c.faults()) |fault| try testing.expectEqual(.recursion_limit, fault.code);
+        if (expected == 1) try testing.expectEqualStrings("true", fake.inputs.items[0]);
+    }
+}
+
+test "rust.builtin a wrapped legacy panic may use its unstable helper but a caller may not" {
+    const front = @import("../crate.zig");
+    const stability = @import("../stability.zig");
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const lib = try a.create(Crate);
+    lib.* = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "support",
+        .file = "support.rs",
+        .source =
+        \\#[rustc_builtin_macro(std_panic)] pub macro stop($t:tt){}
+        \\#[unstable(feature="edition_panic", issue="none")]
+        \\#[rustc_diagnostic_item="std_panic_2015_macro"] pub macro old($x:expr){$x}
+        ,
+        .read = proc.Fake.read,
+        .edition = .rust2018,
+    });
+    try testing.expectEqual(0, lib.faults().len);
+    const c = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "app",
+        .file = "lib.rs",
+        .source =
+        \\macro_rules! wrap { () => { support::stop!("oops") } }
+        \\fn f() { wrap!(); support::old!("direct"); }
+        ,
+        .read = proc.Fake.read,
+        .edition = .rust2018,
+        .deps = &.{.{ .name = "support", .crate = lib }},
+    });
+    try testing.expectEqual(0, c.faults().len);
+    var uses: ArrayList(stability.Use) = .empty;
+    try stability.uses(a, &c, &uses);
+    try testing.expectEqual(1, uses.items.len);
+    try testing.expectEqualStrings("edition_panic", c.text(uses.items[0].feature));
+    try testing.expectEqual(0, @backingInt(uses.items[0].place.buffer));
 }
 
 test "rust.builtin environment arguments expand keys and diagnostics before lookup" {

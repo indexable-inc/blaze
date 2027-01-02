@@ -7,6 +7,9 @@ const ids = @import("../ids.zig");
 const symbols = @import("../symbols.zig");
 const tokens = @import("tokens.zig");
 const Tag = tokens.Tag;
+const Room = tokens.Room;
+const dense = @import("../../store/dense.zig");
+const add = @import("../../store/file_hash.zig").add;
 const A = std.mem.Allocator;
 const mem = std.mem;
 
@@ -192,14 +195,15 @@ pub fn lexInto(
     };
 }
 
-/// Two files with one digest give the same tokens, which touch each other in the same places. Only where the tokens
-/// stand can differ. Null for a file that no crate can have.
+/// Two files with one digest give the same tokens with the same `Room` between them. Only where the tokens stand can
+/// differ. Null for a file that no crate can have.
 pub fn digest(scratch: A, bytes: []const u8) A.Error!?[32]u8 {
     if (bytes.len >= std.math.maxInt(u32)) return null;
     var result = try lexer.lex(scratch, bytes);
     defer result.deinit(scratch);
     var h = std.crypto.hash.Blake3.init(.{});
     var end: usize = 0;
+    var word: []const u8 = "";
     for (result.tokens.items(.tag), result.tokens.items(.start), result.tokens.items(.len), 0..) |tag, start, len, i| {
         // As `lexInto`, which looks at the first gap after the mark and the `#!` line.
         if (i == 0) {
@@ -215,18 +219,18 @@ pub fn digest(scratch: A, bytes: []const u8) A.Error!?[32]u8 {
             .outer, .inner => {
                 const text = comment(it.bytes, x.start);
                 h.update(&.{ 1, @backingInt(x.kind) });
-                h.update(mem.asBytes(&@as(u32, @intCast(text.len))));
-                h.update(text);
+                add(&h, text);
             },
         };
-        const Row = extern struct { len: u32, tag: u16, touches: u16 };
+        const Row = extern struct { len: u32, tag: u16, room: Room };
         h.update(&.{0});
-        h.update(mem.asBytes(&Row{
+        h.update(dense.one(&Row{
             .len = len,
             .tag = @backingInt(tag),
-            .touches = @intFromBool(i != 0 and start == end),
+            .room = if (i == 0) .other else .of(word, @intCast(start - end), @fromBackingInt(@backingInt(tag))),
         }));
-        h.update(bytes[start..][0..len]);
+        word = bytes[start..][0..len];
+        h.update(word);
         end = start + len;
     }
     var out: [32]u8 = undefined;
@@ -243,6 +247,10 @@ test "rust.syntax the digest of a file tells its tokens and nothing else" {
             "\xef\xbb\xbffn f() { a //// four\n += 1. /**/ } ",
             "#!/bin/x\nfn f() { a /*** three */ += 1. }\r\n",
         },
+        &.{ "a .b", "a  .b", "a\n.b" },
+        &.{ "fail .b", "fail\n.b" },
+        &.{ "r#fail .b", "r#fail  .b" },
+        &.{ "fail  .b", "fail/**/.b", "fail\n    .b", "fail\r\n.b" },
         &.{ "/// doc\nfn f() {}", "\n\n/// doc\n// plain\nfn f() {}", "/// doc\r\nfn f() {}" },
     };
     for (same) |list| {
@@ -252,7 +260,8 @@ test "rust.syntax the digest of a file tells its tokens and nothing else" {
         "a",              "b",        "a a",      "aa",              "a + = b",       "a += b", "a +/**/= b",
         "/// a\na",       "/// b\na", "//! a\na", "/** a */a",       "a /// a",       "r#a",    "\"a\"",
         "b\"a\"",         "'a",       "'a'",      "/// a\n/// a\na", "/// a/// a\na", "// a\n", "#![a]",
-        "#!/a\n#![a]\na", "x.0.1",    "x.0. 1",
+        "#!/a\n#![a]\na", "x.0.1",    "x.0. 1",   "a.b",             "a .b",          "fail.b", "fail .b",
+        "fail  .b",
     };
     // `+ =` and `+/**/=` are the same two tokens.
     for (all, 0..) |x, i| {

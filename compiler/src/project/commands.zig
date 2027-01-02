@@ -4435,9 +4435,12 @@ test "rust.check rust-version changes library method availability even with a wa
         \\pub fn internal(s:&Shelf) -> bool { s.recent() }
         \\#[macro_export] macro_rules! supplied { ($s:expr) => { $s.recent() } }
         \\#[macro_export] macro_rules! passed { ($e:expr) => { $e } }
+        \\#[macro_export] macro_rules! define { ($m:ident) => { macro_rules! $m { ($s:expr) => { $s.recent() } } } }
     });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
         \\use dep::Shelf;
+        \\dep::define!(own);
+        \\pub fn own(s:&Shelf) -> bool { own!(s) }
         \\pub fn caller(s:&Shelf) -> bool { dep::passed!(s.recent()) }
         \\pub fn supplied(s:&Shelf) -> bool { dep::supplied!(s) }
         \\pub fn early(s:&Shelf) -> bool { s.early() }

@@ -11,7 +11,7 @@ test {
 
 const std = @import("std");
 const ids = @import("../ids.zig");
-const paths = @import("../paths.zig");
+const file_hash = @import("../../store/file_hash.zig");
 const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
@@ -21,6 +21,7 @@ const modules = @import("modules.zig");
 const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
+pub const Printed = @import("printed.zig").Printed;
 const proc_mod = @import("proc.zig");
 const entry = @import("../syntax/entry.zig");
 const Lane = @import("../scratch.zig").Lane;
@@ -44,22 +45,8 @@ pub const Proc = struct {
     /// Non-null for additive derive outputs. Symbols belong to this session.
     derive_helpers: ?[]const Symbol = null,
 };
-pub const Printed = struct {
-    dir: Str,
-    /// Empty leaves the path below `dir`.
-    as: Str,
 
-    pub fn file(p: Printed, a: A, path: Str) !Str {
-        const below = paths.below(p.dir, path) orelse return path;
-        const rest = try paths.slashed(a, below);
-        if (p.as.len == 0) return rest;
-        defer a.free(rest);
-        return mem.concat(a, u8, &.{ p.as, "/", rest });
-    }
-};
-
-/// All that a crate is given beside its text. `settings.zig` splits it into what the later stages read, which is in the
-/// key of what they answer, and what only the expansion reads.
+/// Crate inputs. `settings.zig` separates those keyed per body from those tracked for the whole crate.
 pub const Options = struct {
     symbols: *Symbols,
     file: Str,
@@ -121,7 +108,7 @@ pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
         fn visit(w: *@This(), c: *const Crate) !void {
             if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
             for (c.options.deps) |dep| try w.visit(dep.crate);
-            for (c.unkeyed.without) |library| {
+            for (c.outside_body_key.without) |library| {
                 const slot = try w.found.getOrPut(w.a, library);
                 if (!slot.found_existing) slot.value_ptr.* = c.options.name;
             }
@@ -171,8 +158,7 @@ pub const Crate = struct {
     work: A,
     files: *files_mod.Files,
     options: @import("settings.zig").Settings,
-    /// Only for the stage that expands. No key has it, and `settings.zig` says who else may read it.
-    unkeyed: @import("settings.zig").Unkeyed,
+    outside_body_key: @import("settings.zig").OutsideBodyKey,
     symbols: *Symbols,
     table: imports.Table,
     discovery: ?*discovery_mod.Cache = null,
@@ -186,8 +172,6 @@ pub const Crate = struct {
     bytes: usize = 0,
     /// One of its files has no tree, so what else it seems to lack says nothing.
     lost: bool = false,
-    /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
-    included: [32]u8 = @splat(0),
     /// Files whose very text an `include` macro gave.
     raw: List(Str) = .empty,
     total: usize = 0,
@@ -195,7 +179,7 @@ pub const Crate = struct {
     buffers: List(defs.Source) = .empty,
     /// Of each buffer: where the other end of each delimiter is.
     mates: List(@FieldType(tt.View, "mates")) = .empty,
-    /// Of the buffers that were read from a file, by the crate or by `include!`.
+    /// Files read directly or through `include!`. Each `f"…"` buffer shares its source file's line data.
     texts: Map(ids.Buffer, Text) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Without `places` once the crate is built: those are in `written`. Most definitions share one.
@@ -288,7 +272,7 @@ pub const Crate = struct {
             .work = a,
             .files = undefined,
             .options = try .of(a, o),
-            .unkeyed = .of(o),
+            .outside_body_key = .of(o),
             .symbols = symbols,
             .table = undefined,
         };
@@ -307,6 +291,11 @@ pub const Crate = struct {
     /// where nobody knows it.
     pub fn placed(c: *const Crate, file: ids.Buffer) bool {
         return c.lines.contains(file) or c.texts.getPtr(file).?.placed.?.load(.monotonic);
+    }
+
+    /// Records a dependency on source locations or spacing. Macro output already carries spacing in its origins.
+    pub fn notePlaces(c: *const Crate, buffer: ids.Buffer) void {
+        if (c.texts.getPtr(buffer)) |text_| text_.notePlaces();
     }
 
     /// Makes what `other` declares readable, and its impls count here.
@@ -509,6 +498,31 @@ pub const Crate = struct {
         return c.buffers.items;
     }
 
+    /// Hashes the printed name of each file, and if asked the line and column of each of its tokens.
+    pub fn hashFiles(c: *const Crate, what: enum { names, names_and_lines }, h: anytype) void {
+        const dense = @import("../../store/dense.zig");
+        for (c.sources(), 0..) |s, i| {
+            const file = c.texts.getPtr(@fromBackingInt(@intCast(i))) orelse continue;
+            file_hash.number(h, i);
+            Printed.hash(c.options.printed, file.file, h);
+            if (what == .names) continue;
+            // The source file already accounts for the line data of its `f"…"` buffers.
+            if (s.tokens.origin == .file) file.hashLines(h);
+            // Rejected calls must leave no entry in `texts` without token offsets.
+            const starts = s.tokens.starts.?;
+            file_hash.number(h, starts.len());
+            for (0..starts.len()) |t| h.update(dense.one(&starts.at(t)));
+        }
+    }
+
+    pub fn hashFaults(c: *const Crate, h: anytype) void {
+        file_hash.number(h, c.faults().len);
+        for (c.faults()) |f| {
+            file_hash.number(h, @backingInt(f.code));
+            file_hash.add(h, f.text);
+        }
+    }
+
     pub fn view(c: *const Crate, b: ids.Buffer) tt.View {
         return .{
             .tokens = c.buffers.items[@backingInt(b)].tokens,
@@ -544,6 +558,19 @@ pub const Crate = struct {
 
     pub fn diagnosticItems(c: *const Crate) []const Item {
         return c.diagnostics.items;
+    }
+
+    /// Whether a macro of another crate wrote a token, directly or through macros that it called.
+    pub fn fromOutside(c: *const Crate, buffer: ids.Buffer, token: u32) bool {
+        var context = c.view(buffer).tokens.context(token);
+        // Each mark is older than the one that is written over it.
+        while (context != .root) {
+            const last = c.contexts.items[@backingInt(context) - 1];
+            if (last.macro.owner() != c.options.id) return true;
+            debug.assert(@backingInt(last.written) < @backingInt(context));
+            context = last.written;
+        }
+        return false;
     }
 
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
@@ -1258,7 +1285,16 @@ pub const Crate = struct {
         return d;
     }
 
-    pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
+    pub fn macroDepth(c: *const Crate, b: ids.Buffer) u32 {
+        return c.sources()[@backingInt(b)].macro_depth;
+    }
+
+    pub fn atMacroLimit(c: *const Crate, b: ids.Buffer) bool {
+        return c.macroDepth(b) >= @import("../recursion.zig").ofCrate(c);
+    }
+
+    pub fn parse(c: *Crate, v: tt.View, at: Place, origin: enum { expansion, fragment }, kind: entry.Entry) !Place {
+        debug.assert(origin == .fragment or !c.atMacroLimit(at.buffer));
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const top = c.scratch.mark();
@@ -1310,23 +1346,34 @@ pub const Crate = struct {
         return c.source(
             .{
                 .view = tokens,
-                .src = src,
+                .src = "",
                 .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)),
                 .node = parsed.node,
             },
-            from,
+            .{ .call = at },
+            c.macroDepth(at.buffer) + @as(u32, @intFromBool(origin == .expansion)),
         );
     }
 
     /// The next buffer of this crate.
-    pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
+    pub fn source(
+        c: *Crate,
+        parsed: files_mod.Parsed,
+        from: @FieldType(defs.Source, "from"),
+        macro_depth: u32,
+    ) !Place {
         var tokens = parsed.view;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
-        try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
+        try c.buffers.append(c.work, .{
+            .tokens = tokens.tokens,
+            .tree = kept,
+            .from = from,
+            .macro_depth = macro_depth,
+        });
         try c.mates.append(c.work, tokens.mates);
         if (from == .file) try c.texts.put(c.a, tokens.buffer, try .of(c.a, from.file, src));
         try c.owners.addBuffer(c.work, kept.capacity());
@@ -1534,7 +1581,7 @@ pub fn build(a: A, o: Options) !Crate {
         .work = work,
         .files = files,
         .options = try .of(a, o),
-        .unkeyed = .of(o),
+        .outside_body_key = .of(o),
         .symbols = o.symbols,
         .table = try .init(work, o.symbols, root),
     };
@@ -1560,7 +1607,7 @@ pub fn build(a: A, o: Options) !Crate {
         o.edition,
     );
     try files.ask(c.scratch, &first, .root(o.file));
-    const p = try c.source(first, .{ .file = o.file });
+    const p = try c.source(first, .{ .file = o.file }, 0);
     const node = c.ast(p.buffer).as(.root, p.node);
     // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
     const on = try attrs_mod.read(&c, p, node.attrs);
@@ -2068,23 +2115,6 @@ test "rust.names a path begins where the edition of the macro that wrote it says
             };
         }
     }
-}
-
-test "rust.names a printed path replaces only the directory it stands for" {
-    const t = testing;
-    const p: Printed = .{ .dir = "/a/library", .as = "/rustc/c0/library" };
-    inline for (.{
-        .{ "/a/library/core/src/lib.rs", "/rustc/c0/library/core/src/lib.rs" },
-        .{ "/a/library2/core.rs", "/a/library2/core.rs" },
-        .{ "src/lib.rs", "src/lib.rs" },
-    }) |case| {
-        const got = try p.file(t.allocator, case[0]);
-        defer if (got.ptr != @as(Str, case[0]).ptr) t.allocator.free(got);
-        try t.expectEqualStrings(case[1], got);
-    }
-    const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
-    defer t.allocator.free(own);
-    try t.expectEqualStrings("src/main.rs", own);
 }
 
 test "rust.names file!() is the printed path wherever it stands, and an include starts at the real one" {

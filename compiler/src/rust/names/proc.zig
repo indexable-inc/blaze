@@ -96,7 +96,7 @@ pub fn give(c: *Crate, by: Place, names: []const Symbol) !void {
 
 /// The helper attributes of `macro`. Null if it is no derive that this build can run.
 pub fn helpersOf(c: *const Crate, macro: Def) ?[]const Symbol {
-    if (c.unkeyed.expander == null or !of(c, macro, .derive)) return null;
+    if (c.outside_body_key.expander == null or !of(c, macro, .derive)) return null;
     return c.home(macro).metadata.items[macro.index].procedural.?.derive.helpers;
 }
 
@@ -575,6 +575,22 @@ pub const Fake = struct {
 test "rust.names procedural macros run in batches, and see their input after cfg" {
     const t = std.testing;
     const front = @import("crate.zig");
+    const generated_fn = " macro_rules! outer { () => { fn f() { struct Local; m::build!{} } } } outer!();";
+    const generated_expr = " macro_rules! outer { () => { fn f() -> u8 { m::build!(7) } } } outer!();";
+    const generated_mod = " macro_rules! outer { () => { mod child; } } outer!();";
+    const format_operand =
+        \\#[rustc_builtin_macro(format_args)] macro_rules! render { () => {} }
+        \\fn f() { let _ = render!("{}", { fn g() -> u8 { m::build!(7) } g() }); }
+    ;
+    const concatenate = " #[rustc_builtin_macro(concat)] macro_rules! join { () => {} }";
+    const eager_mod = " macro_rules! outer { () => { mod eager; } } outer!();";
+    const eager_operand = concatenate ++
+        \\#[rustc_builtin_macro(format_args)] macro_rules! render { () => {} }
+        \\fn f() { let _ = render!("{}", join!(m::build!(7))); }
+    ;
+    const lang_value = " #[lang = m::build!(\"thing\")] struct A;";
+    const generated_block =
+        " macro_rules! outer { () => {{ struct Local; m::build!{} }} } fn f() { let _ = outer!(); }";
     for ([_]struct { Str, u32, []const Str, []const Str }{
         .{ "use m::Show; #[derive(Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
         .{
@@ -913,7 +929,23 @@ test "rust.names procedural macros run in batches, and see their input after cfg
             &.{},
         },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
-        .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
+        .{ "#![recursion_limit = \"3\"] m::again!{}", 3, &.{ "", "", "" }, &.{"item macro call"} },
+        .{ "#![recursion_limit = \"1\"]" ++ generated_block, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ generated_block, 1, &.{""}, &.{} },
+        .{ "#![recursion_limit = \"1\"]" ++ generated_fn, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ generated_fn, 1, &.{""}, &.{} },
+        .{ "#![recursion_limit = \"1\"]" ++ generated_expr, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ generated_expr, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"1\"]" ++ format_operand, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ format_operand, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"1\"]" ++ generated_mod, 0, &.{}, &.{"macro call"} },
+        .{ "#![recursion_limit = \"2\"]" ++ generated_mod, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"2\"]" ++ eager_mod, 0, &.{}, &.{"concat"} },
+        .{ "#![recursion_limit = \"3\"]" ++ eager_mod, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"2\"]" ++ eager_operand, 0, &.{}, &.{"concat"} },
+        .{ "#![recursion_limit = \"3\"]" ++ eager_operand, 1, &.{"7"}, &.{} },
+        .{ "#![recursion_limit = \"0\"]" ++ lang_value, 0, &.{}, &.{"lang"} },
+        .{ "#![recursion_limit = \"1\"]" ++ lang_value, 1, &.{"\"thing\""}, &.{} },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -938,7 +970,14 @@ test "rust.names procedural macros run in batches, and see their input after cfg
             .id = @fromBackingInt(1),
             .name = "sample",
             .file = case[0],
-            .read = Fake.read,
+            .read = struct {
+                fn read(_: A, file: Str) !Str {
+                    if (mem.eql(u8, file, "child.rs")) return "pub fn f() -> u8 { m::build!(7) }";
+                    if (mem.eql(u8, file, "eager.rs")) return concatenate ++ "fn f() { let _ = join!(m::build!(7)); }";
+                    if (mem.endsWith(u8, file, "/mod.rs")) return error.FileNotFound;
+                    return file;
+                }
+            }.read,
             .edition = .rust2021,
             .deps = &.{.{ .name = "m", .crate = m }},
             .expander = .{ .context = &fake, .run = Fake.run },

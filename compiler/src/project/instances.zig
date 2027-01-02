@@ -7,6 +7,8 @@ const reuse = @import("../rust/reuse.zig");
 const names = @import("../rust/names/crate.zig");
 const mono = @import("../rust/mono/mod.zig");
 const publication = @import("../store/publication.zig");
+const add = @import("../store/file_hash.zig").add;
+const number = @import("../store/file_hash.zig").number;
 const Kept = @import("../rust/kept.zig").Kept;
 const Reads = @import("../rust/types/reads.zig").Reads;
 const os_fast = @import("../fast/os_fast.zig");
@@ -208,18 +210,17 @@ pub const Shelf = struct {
             null;
         var h = Blake3.init(.{});
         if (isolated) |iso| {
-            h.update("isolated instances 1");
+            h.update("isolated instances 2");
             h.update(&iso.sp.name);
             h.update(&iso.target);
         } else {
-            h.update("instances 1");
+            h.update("instances 2");
             h.update(&from.name);
         }
-        h.update(mem.asBytes(&@as(u64, root.options.name.len)));
-        h.update(root.options.name);
+        add(&h, root.options.name);
         // `facts.zig` hashes `d.crate - f.crates` into root definition names, so per-target files stay valid whenever
         // this target keeps its crate ID (e.g. adding/removing later siblings) and fall back to `lib-*` if shifted.
-        h.update(mem.asBytes(&@as(u32, @backingInt(root.options.id))));
+        number(&h, @backingInt(root.options.id));
         h.update(if (product.target) |t| @tagName(t) else "");
         const root_overflow = root.options.edition.isBlaze() or root.options.overflow;
         const panic_mode = try root.options.panics();

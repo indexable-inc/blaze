@@ -1,7 +1,8 @@
 //! One arena per plan. Unit numbers include build scripts and unrelated
 //! targets, so assign dense crate numbers only as dependencies become ready.
 const std = @import("std");
-const dense = @import("../store/dense.zig");
+const add = @import("../store/file_hash.zig").add;
+const number = @import("../store/file_hash.zig").number;
 const names = @import("names/crate.zig");
 const paths = @import("paths.zig");
 const files = @import("names/files.zig");
@@ -484,9 +485,8 @@ pub const Plan = struct {
         return c;
     }
 
-    /// By unit: its sources by their path, its configuration, what its script printed and the same of all that it
-    /// depends on. Equal keys build equal crates, so who keeps an expanded crate, or an answer about all of one, needs
-    /// these.
+    /// Each unit's plan key includes its paths, configuration, environment, script output and dependency keys.
+    /// Callers that reuse an expanded crate must also check the source contents.
     pub fn keys(p: *const Plan, a: A) ![]const Key {
         return p.digests(a, .exact);
     }
@@ -531,19 +531,9 @@ pub const Plan = struct {
             var h = crypto.hash.Blake3.init(.{});
             h.update(&.{@intFromBool(u.harness)});
             h.update(&compilerAbi(u.triple));
-            const put = struct {
-                fn text(to: *crypto.hash.Blake3, s: Str) void {
-                    number(to, s.len);
-                    to.update(s);
-                }
-
-                fn number(to: *crypto.hash.Blake3, n: u64) void {
-                    to.update(dense.one(&mem.nativeToLittle(u64, n)));
-                }
-            };
             if (mode == .exact) {
                 for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| {
-                    put.text(&h, s);
+                    add(&h, s);
                 }
             } else {
                 for ([_]Str{
@@ -555,50 +545,50 @@ pub const Plan = struct {
                     u.edition.name(),
                     @tagName(u.target.kind),
                 }) |s| {
-                    put.text(&h, s);
+                    add(&h, s);
                 }
                 h.update(&.{@intFromBool(u.package.checksum != null)});
                 if (u.package.checksum) |sum| h.update(&sum);
             }
-            put.number(&h, u.package.limit.bits);
+            number(&h, u.package.limit.bits);
             // A manifest edit alone can make a previously accepted literal an error.
-            put.number(&h, @backingInt(u.package.overflowLevel()));
+            number(&h, @backingInt(u.package.overflowLevel()));
             if (mode == .exact) {
                 // What a crate may name decides whether it has a fault.
-                put.text(&h, u.package.workspace orelse "");
+                add(&h, u.package.workspace orelse "");
             } else {
                 h.update(&.{@intFromBool(u.package.workspace != null)});
             }
             if (u.primary) {
                 if (p.rust_version) |v| {
-                    put.text(&h, "--rust-version");
-                    for (v) |number| put.number(&h, number);
+                    add(&h, "--rust-version");
+                    for (v) |part| number(&h, part);
                 }
             }
             for ([_][]const Str{ u.features, u.cfgs }) |list| {
-                put.number(&h, list.len);
-                for (list) |s| put.text(&h, s);
+                number(&h, list.len);
+                for (list) |s| add(&h, s);
             }
             if (mode == .exact) {
-                put.number(&h, u.env.len);
+                number(&h, u.env.len);
                 for (u.env) |v| {
-                    put.text(&h, v.name);
-                    put.text(&h, v.value);
+                    add(&h, v.name);
+                    add(&h, v.value);
                 }
             }
-            put.number(&h, if (u.build_script == null) 0 else if (p.missingOutput(i)) 1 else 2);
+            number(&h, if (u.build_script == null) 0 else if (p.missingOutput(i)) 1 else 2);
             if (mode == .exact) {
                 if (u.build_script) |script| {
                     if (!p.missingOutput(i)) {
                         h.update(&p.scripts[script].?.digest);
-                        put.text(&h, p.scripts[script].?.out_dir);
+                        add(&h, p.scripts[script].?.out_dir);
                     }
                 }
             }
-            put.number(&h, u.dependencies.len);
+            number(&h, u.dependencies.len);
             for (u.dependencies) |dep| {
                 if (dep.unit >= i) return error.InvalidBuildOrder;
-                put.text(&h, dep.extern_name);
+                add(&h, dep.extern_name);
                 h.update(&out[dep.unit]);
             }
             h.final(key);
@@ -625,8 +615,8 @@ pub const Plan = struct {
         const c = try a.create(Crate);
         c.* = try checked(a, o, p.units[index].triple);
         // It is the plan's.
-        c.unkeyed.expander = null;
-        c.unkeyed.lane = null;
+        c.outside_body_key.expander = null;
+        c.outside_body_key.lane = null;
         return c;
     }
 

@@ -283,8 +283,7 @@ fn docs(tokens: *const syntax.Tokens, src: Str, list: []const Body) u64 {
             next += 1;
         } else if (isDoc(tokens.tags[i])) {
             const text = source.comment(src, tokens.starts.?.at(i));
-            h.update(mem.asBytes(&text.len));
-            h.update(text);
+            @import("../../store/file_hash.zig").add(&h, text);
         }
     }
     return h.final();
@@ -395,7 +394,7 @@ pub fn into(
         .texts = .{ .kept = c.a },
         .symbols = c.symbols,
         .edition = c.options.edition,
-        .cfg = c.unkeyed.cfg,
+        .cfg = c.outside_body_key.cfg,
         .read = unread,
     };
     c.files = &files;
@@ -403,11 +402,11 @@ pub fn into(
     c.raw = .empty;
     c.reader = .items;
     c.options.read = unread;
-    c.unkeyed.queue = null;
-    c.unkeyed.expander = macros;
-    c.unkeyed.lane = null;
+    c.outside_body_key.queue = null;
+    c.outside_body_key.expander = macros;
+    c.outside_body_key.lane = null;
     defer {
-        c.unkeyed.expander = null;
+        c.outside_body_key.expander = null;
         c.work = undefined;
         c.table.a = undefined;
         c.table.noting = false;
@@ -415,7 +414,7 @@ pub fn into(
         c.files = undefined;
         c.splice = null;
     }
-    const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
+    const before = .{ .faults = c.issues.items.len, .open = c.total - c.resolved };
     const fresh = c.rows.len;
     const read_before: gates.From = try .now(a, c);
     var functions: ArrayList(Def) = .empty;
@@ -481,7 +480,6 @@ pub fn into(
     if (c.raw.items.len != 0 or
         c.lost or
         c.remembered or
-        !mem.eql(u8, &c.included, &before.included) or
         (faults.len == 0 and c.total - c.resolved != before.open))
         return error.NotSpliced;
     return .{
@@ -713,14 +711,13 @@ fn alike(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     return true;
 }
 
-/// And whether both touch what follows alike.
 fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     if (!try alike(old, new, src, i, j)) return false;
     const tag = old.tokens.tags[i];
     if (tag == .eof or isDoc(tag)) return true;
     const starts = .{ old.tokens.starts.?, new.tokens.starts.? };
     return starts[0].at(i + 1) - starts[0].at(i) == starts[1].at(j + 1) - starts[1].at(j) or
-        old.adjacent(i) == new.adjacent(j);
+        old.room(i) == new.room(j);
 }
 
 /// Puts the new tokens behind the file's, and says where each old one now stands. Gives the first new one.

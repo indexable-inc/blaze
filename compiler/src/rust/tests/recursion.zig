@@ -1,5 +1,5 @@
-//! `recursion_limit` decides how deep the solver and auto-deref go. Expected results are those of the pinned rustc
-//! (`dev rustc`): its default solver goes twice as deep as the one before it, which `-Znext-solver=no` asks for.
+//! `recursion_limit` decides how deep macros, the solver and auto-deref go. Expected results are those of the pinned
+//! rustc (`dev rustc`): its default solver goes twice as deep as the one before it, which `-Znext-solver=no` asks for.
 const std = @import("std");
 const compile = @import("../compile.zig");
 const mono = @import("../mono/mod.zig");
@@ -124,4 +124,56 @@ test "rust.mono constants that each need the next go as deep as the list of type
         "",
         "struct One<R>(R); trait List { const LEN: i32; } impl<R> List for R { const LEN: i32 = <One<R> as List>::LEN; } fn f() -> i32 { <i32 as List>::LEN }",
     );
+}
+
+test "rust.names a call beyond the recursion limit leaves nothing to the next one" {
+    const names = @import("../names/crate.zig");
+    const Str = []const u8;
+    const fixture = struct {
+        threadlocal var source: Str = "";
+
+        fn read(_: mem.Allocator, file: Str) !Str {
+            return if (mem.eql(u8, file, "lib.rs")) source else "include!(\"again.rs\");";
+        }
+    };
+    const include =
+        \\#![no_core] #![recursion_limit="4"] #[rustc_builtin_macro] macro_rules! include {()=>{}}
+        \\include!("again.rs");
+        \\
+    ;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { Str, []const @import("../names/defs.zig").Code }{
+        .{ include, &.{.recursion_limit} },
+        .{ include ++ "macro_rules! item { () => { pub fn f() {} } } item!();", &.{.recursion_limit} },
+        .{
+            \\#![no_core] #![recursion_limit="4"]
+            \\#[lang="Option"] pub enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) }
+            \\#[rustc_builtin_macro] macro_rules! option_env {()=>{}} macro_rules! last { () => { option_env!("X"); } }
+            \\macro_rules! a { () => { b!(); } } macro_rules! b { () => { c!(); } }
+            \\macro_rules! c { () => { last!(); } }
+            \\macro_rules! next { () => { absent } }
+            \\a!(); pub fn f() { let _ = next!(); }
+            ,
+            &.{ .recursion_limit, .unresolved_path },
+        },
+    }) |case| {
+        fixture.source, const codes = case;
+        errdefer std.debug.print("{s}\n", .{fixture.source});
+        const symbols = try a.create(names.Symbols);
+        try symbols.init(a);
+        const c = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "demo",
+            .file = "lib.rs",
+            .read = fixture.read,
+            .edition = .rust2024,
+        });
+        try t.expectEqual(codes.len, c.faults().len);
+        for (codes, c.faults()) |code, fault| try t.expectEqual(code, fault.code);
+        var texts = c.texts.keyIterator();
+        while (texts.next()) |buffer| try t.expect(c.sources()[@backingInt(buffer.*)].tokens.starts != null);
+    }
 }

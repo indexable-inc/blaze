@@ -12,6 +12,7 @@ const prelude = @import("programs.zig").items;
 const A = std.mem.Allocator;
 const S = []const u8;
 const heap = std.heap;
+const debug = std.debug;
 const ArrayList = std.ArrayList;
 
 threadlocal var text: S = "";
@@ -23,6 +24,7 @@ fn read(_: A, _: S) !S {
 const Left = struct { checked: []align(16) const u8 = &.{}, instances: []align(16) const u8 = &.{} };
 const Built = struct {
     code: S,
+    globals: S,
     /// The functions of which an instance was made, each once and in the order of their text.
     made: S,
     taken: usize,
@@ -66,7 +68,7 @@ const Built = struct {
             .graph,
             null,
         );
-        for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+        for (found.faults) |f| debug.print("{t} {s}\n", .{ f.cause, f.reason });
         try t.expectEqual(0, found.status());
         const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), last.instances, .{ .pool = pool });
         defer kept.close();
@@ -75,7 +77,7 @@ const Built = struct {
             .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
             .kept = if (mode == .instances) try kept.keeper() else null,
         };
-        errdefer std.debug.print("fault {?s}\n", .{product.fault});
+        errdefer debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, &db, c, pool, &product, null);
         kept.watch(if (mode == .omit_owners) &.{} else product.owners);
         _ = try kept.finish(mem);
@@ -107,6 +109,7 @@ const Built = struct {
         if (try kept.save(mem)) |parts| left.instances = try aligned(a, parts);
         return .{
             .code = try a.dupe(u8, code),
+            .globals = try a.dupe(u8, product.module.globals.items),
             .made = try std.mem.join(a, " ", names.keys()),
             .taken = taken,
             .left = left,
@@ -178,7 +181,7 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
         },
         .{ "apart(x) +", "apart(x) + apart(2) +", "start" },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, program, case[0]));
         const source = try std.mem.replaceOwned(u8, a, program, case[0], case[1]);
         const whole: Built = try .of(a, lease.pool, source, .{}, .asked);
@@ -189,6 +192,97 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
         try t.expect(again.taken != 0);
         const back: Built = try .of(a, lease.pool, program, again.left, .asked);
         try t.expectEqualSlices(u8, first.code, back.code);
+    }
+}
+
+test "rust.kept a program with the places of its calls is made again when a macro puts one of them elsewhere" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const head = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="panic_location"] struct Location<'a> { filename: &'a str, line: u32, col: u32 }
+        \\#[rustc_intrinsic] fn caller_location() -> &'static Location<'static>;
+        \\#[track_caller] fn column() -> u32 { caller_location().col }
+        \\
+    ;
+    // Neither edit moves a token of the file: one takes the other argument, one the other of two equal calls.
+    for ([_][2]S{
+        .{
+            \\macro_rules! pick { ($x:expr, $y:expr) => { $x } }
+            \\fn start(x: i32) -> i32 { x + pick!(column(), column()) as i32 }
+            ,
+            \\macro_rules! pick { ($x:expr, $y:expr) => { $y } }
+            \\fn start(x: i32) -> i32 { x + pick!(column(), column()) as i32 }
+        },
+        .{
+            \\macro_rules! own { () => { fn own() -> u32 { column() } } }
+            \\#[cfg(all())] own!(); #[cfg(any())] own!();
+            \\fn start(x: i32) -> i32 { x + own() as i32 }
+            ,
+            \\macro_rules! own { () => { fn own() -> u32 { column() } } }
+            \\#[cfg(any())] own!(); #[cfg(all())] own!();
+            \\fn start(x: i32) -> i32 { x + own() as i32 }
+        },
+    }) |case| {
+        errdefer debug.print("{s}\n", .{case[0]});
+        var arena: heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try std.mem.concat(a, u8, &.{ head, case[0] });
+        const other = try std.mem.concat(a, u8, &.{ head, case[1] });
+        const first: Built = try .of(a, lease.pool, source, .{}, .asked);
+        try t.expect((try Built.of(a, lease.pool, source, first.left, .asked)).held);
+        const fresh: Built = try .of(a, lease.pool, other, .{}, .asked);
+        const edited: Built = try .of(a, lease.pool, other, first.left, .asked);
+        try t.expect(!edited.held);
+        try t.expect(!std.mem.eql(u8, first.globals, fresh.globals));
+        try t.expectEqualSlices(u8, fresh.globals, edited.globals);
+        try t.expectEqualSlices(u8, fresh.code, edited.code);
+    }
+}
+
+test "rust.kept a message quotes the source as it is now, also where only the spaces or a macro changed" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const head = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="tuple_trait"] trait Tuple {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A: Tuple> {
+        \\    #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self, a: A) -> Self::Output;
+        \\}
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A: Tuple>: FnOnce<A> {}
+        \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A: Tuple>: FnMut<A> {}
+        \\#[rustc_diagnostic_item="blaze_assert"] fn assert<F: FnOnce() -> bool>(code holds: F) { holds(); }
+        \\#[rustc_diagnostic_item="blaze_assert_failed"] fn failed(text: &str, l: &i32, r: &i32) -> bool {
+        \\    unsafe { said(text) }
+        \\}
+        \\extern "C" { fn said(text: &str) -> bool; }
+        \\
+    ;
+    for ([_][3]S{
+        .{ "fn start(x: i32) -> i32 { assert(x+2 == 9); x }", "x+2", "x + 2" },
+        .{
+            "fn start(x: i32) -> i32 { assert(x+2 == 9 && { /** said */ fn g() {} true }); x }",
+            "x+2",
+            "x + 2",
+        },
+        .{
+            "macro_rules! pick { ($x:expr, $y:expr) => { assert($x) } } " ++
+                "fn start(x: i32) -> i32 { pick!(x+2 == 9, x + 2 == 9); x }",
+            "assert($x)",
+            "assert($y)",
+        },
+    }) |case| {
+        errdefer debug.print("{s}\n", .{case[0]});
+        var arena: heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try std.mem.concat(a, u8, &.{ head, case[0] });
+        const other = try std.mem.replaceOwned(u8, a, source, case[1], case[2]);
+        const first: Built = try .of(a, lease.pool, source, .{}, .asked);
+        const whole: Built = try .of(a, lease.pool, other, .{}, .asked);
+        try t.expect(!std.mem.eql(u8, first.code, whole.code));
+        try t.expectEqualSlices(u8, whole.code, (try Built.of(a, lease.pool, other, first.left, .asked)).code);
     }
 }
 

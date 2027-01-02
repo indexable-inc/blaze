@@ -1,7 +1,5 @@
-//! What a crate is given beside its text, in two parts. `Settings` is what the stages after its expansion read, and
-//! `reuse.zig` has all of it in the key of what it keeps. `Unkeyed` is what only the expansion reads, such as what a
-//! build script printed. All that it decided stands in the expanded crate, whose definitions are compared one by one:
-//! a script that prints another value changes what is made from that value, and nothing else.
+//! Body reuse and whole-crate verdicts both use `Settings.hash`. Whole-crate keys also use `OutsideBodyKey.hash`.
+//! A build script can change the crate's configuration while leaving most bodies reusable.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
@@ -20,11 +18,10 @@ fn Given(comptime name: Str) type {
 pub const Settings = struct {
     pub const unsaved = .{"read"};
     /// Not in the key: numbers, raw disk paths and stores of this run, and the crates around this one, which have keys
-    /// of their own. `printed_file` holds the portable root path, and where `printed` counts for locations, `kept.zig`
-    /// hashes each printed file name.
+    /// of their own. `printed_file` holds the portable root path, and where `printed` counts for locations,
+    /// `Crate.hashFiles` hashes each printed file name.
     pub const elsewhere = .{
-        "symbols", "file",    "id", "read", "deps", "prelude", "libraries", "again",
-        "shown",   "printed",
+        "symbols", "file", "id", "deps", "prelude", "libraries", "again", "shown", "printed",
     };
 
     symbols: Given("symbols"),
@@ -96,20 +93,8 @@ pub const Settings = struct {
     }
 
     /// By content, which is the same in the next run while no address is.
-    pub fn hash(s: *const Settings, h: *std.crypto.hash.Blake3) void {
-        inline for (comptime meta.fieldNames(Settings)) |name| {
-            if (comptime !apart(name)) {
-                const x = @field(s, name);
-                // Where a limit is written only a report says.
-                std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
-            }
-        }
-    }
-
-    fn apart(comptime name: Str) bool {
-        @setEvalBranchQuota(10_000);
-        for (elsewhere) |x| if (mem.eql(u8, x, name)) return true;
-        return false;
+    pub fn hash(s: *const Settings, h: anytype) void {
+        hashed(s, h);
     }
 
     pub fn panics(s: *const Settings) error{InvalidCfg}!@import("../package/cfg.zig").Panic {
@@ -123,9 +108,17 @@ pub const Settings = struct {
     }
 };
 
-/// No key has it, so an answer about the crate must not follow from it. The test below names who may read it.
-pub const Unkeyed = struct {
+/// The program's own bodies and instances depend on these inputs only through the expanded definitions they read.
+/// Crates below the program use the whole-crate key, which includes `cfg`.
+pub const OutsideBodyKey = struct {
     pub const unsaved = .{ "queue", "expander", "lane" };
+    /// New fields count toward the verdict unless listed here or in `unsaved`.
+    pub const elsewhere = .{
+        // The expanded crate and its files capture the effects of these inputs.
+        "source", "env",       "outputs", "without",
+        // Linker inputs and the unit's position in this plan do not affect the verdict.
+        "links",  "link_dirs", "unit",
+    };
 
     source: Given("source"),
     queue: Given("queue") = null,
@@ -140,23 +133,48 @@ pub const Unkeyed = struct {
     expander: Given("expander") = null,
     lane: Given("lane") = null,
 
-    pub fn of(o: Options) Unkeyed {
-        var u: Unkeyed = undefined;
-        inline for (comptime meta.fieldNames(Unkeyed)) |name| @field(u, name) = @field(o, name);
+    pub fn of(o: Options) OutsideBodyKey {
+        var u: OutsideBodyKey = undefined;
+        inline for (comptime meta.fieldNames(OutsideBodyKey)) |name| @field(u, name) = @field(o, name);
         return u;
+    }
+
+    /// `cfg` and `cfg_attr` can change which code or attributes apply without changing the tokens.
+    pub fn hash(u: *const OutsideBodyKey, h: anytype) void {
+        hashed(u, h);
     }
 };
 
+fn hashed(s: anytype, h: anytype) void {
+    const T = @TypeOf(s.*);
+    inline for (comptime meta.fieldNames(T)) |name| {
+        if (comptime !apart(T, name)) {
+            const x = @field(s, name);
+            // Only diagnostics use the location of a limit.
+            std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
+        }
+    }
+}
+
+fn apart(comptime T: type, comptime name: Str) bool {
+    @setEvalBranchQuota(10_000);
+    // Restoring an image drops unsaved fields and must preserve the key.
+    for (T.elsewhere ++ T.unsaved) |x| if (mem.eql(u8, x, name)) return true;
+    return false;
+}
+
 comptime {
-    for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(Unkeyed, name))
-        @compileError("an option is in the key or it is not: " ++ name);
+    for (.{ Settings, OutsideBodyKey }) |T| for (T.elsewhere ++ T.unsaved) |name| if (!@hasField(T, name))
+        @compileError("no such option: " ++ name);
+    for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(OutsideBodyKey, name))
+        @compileError("an option is in the key of a body or it is not: " ++ name);
 }
 
 /// To read the crate again.
 pub fn options(c: *const crate.Crate) Options {
     var o: Options = undefined;
     inline for (comptime meta.fieldNames(Options)) |name| {
-        @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.unkeyed, name);
+        @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.outside_body_key, name);
     }
     return o;
 }
@@ -205,7 +223,7 @@ test "rust.names the key of the settings has their content and no address" {
     defer arena.deinit();
     var given: Settings = undefined;
     inline for (comptime meta.fieldNames(Settings)) |name| {
-        if (comptime !Settings.apart(name)) {
+        if (comptime !apart(Settings, name)) {
             @field(given, name) = switch (@FieldType(Settings, name)) {
                 bool => false,
                 u8 => 8,
@@ -221,7 +239,7 @@ test "rust.names the key of the settings has their content and no address" {
     }
     const digest = Other.digest(given);
     inline for (comptime meta.fieldNames(Settings)) |name| {
-        if (comptime !Settings.apart(name)) {
+        if (comptime !apart(Settings, name)) {
             errdefer std.debug.print("{s}\n", .{name});
             var next = given;
             @field(next, name) = try Other.copy(arena.allocator(), @field(given, name));
@@ -232,12 +250,13 @@ test "rust.names the key of the settings has their content and no address" {
     }
 }
 
-test "rust.names only these files read what no key has" {
+test "rust.names only these files read what the key of a body lacks" {
     const t = std.testing;
     const readers = [_]struct { file: Str, why: Str }{
         .{ .file = "all_tests.zig", .why = "runs this test" },
         .{ .file = "rust/front.zig", .why = "gives it" },
         .{ .file = "project/recheck.zig", .why = "reads the crate again with an edit" },
+        .{ .file = "project/verdicts.zig", .why = "has the configuration in the key of a verdict" },
         .{ .file = "project/archives.zig", .why = "links, and looks for the archives in each build" },
         .{ .file = "rust/world/mod.zig", .why = "shows the configuration to a person" },
         .{ .file = "ladder/reduce.zig", .why = "makes a smaller program of the same configuration" },
@@ -253,8 +272,11 @@ test "rust.names only these files read what no key has" {
         const path = try @import("../paths.zig").slashed(arena.allocator(), entry.path);
         if (mem.startsWith(u8, path, "rust/names/")) continue;
         const text = try dir.readFileAlloc(t.io, entry.path, arena.allocator(), .limited(4 << 20));
-        if (mem.find(u8, text, "unkeyed") == null and mem.find(u8, text, "settings.zig") == null) continue;
-        errdefer std.debug.print("{s} reads what a build script printed, and no key says so\n", .{path});
+        if (mem.find(u8, text, "outside_body_key") == null and mem.find(u8, text, "settings.zig") == null) continue;
+        errdefer std.debug.print(
+            "{s} reads what a build script printed, and the key of a body does not say so\n",
+            .{path},
+        );
         for (readers) |r| {
             if (mem.eql(u8, r.file, path)) break;
         } else return error.ReadWithoutKey;

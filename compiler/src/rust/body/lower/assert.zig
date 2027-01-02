@@ -2,6 +2,7 @@
 const std = @import("std");
 const ids = @import("../../ids.zig");
 const I = @import("../../syntax/tree.zig").Index;
+const extent = @import("../../names/extent.zig");
 const h = @import("../hir.zig");
 const mod = @import("mod.zig");
 const Error = mod.Error;
@@ -24,29 +25,18 @@ pub fn body(b: anytype, arg: I, target: ids.Def) Error!h.Expr {
 // failing the assertion. Leave its comparisons and short circuit intact.
 fn clause(b: anytype, arg: I, failed: ids.Def) Error!h.Expr {
     const tree = b.tree();
-    var i = arg;
-    while (tree.tag(i) == .expr_paren) i = tree.as(.expr_paren, i).value;
-    if (tree.tag(i) != .expr_binary) return b.expr(arg);
+    const i = extent.comparisonOrAnd(tree, arg) orelse return b.expr(arg);
     const x = tree.as(.expr_binary, i);
-    switch (x.op) {
-        .and_ => {
-            if (b.depth >= @import("../../nesting.zig").limit) return error.BodyDepth;
-            b.depth += 1;
-            defer b.depth -= 1;
-            const lhs = try clause(b, x.lhs, failed);
-            const rhs = try clause(b, x.rhs, failed);
-            return b.push(i, .{ .binary = .{ .op = .and_, .lhs = lhs, .rhs = rhs } });
-        },
-        .eq, .ne, .lt, .le, .gt, .ge => {},
-        .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .or_ => return b.expr(arg),
+    if (x.op == .and_) {
+        if (b.depth >= @import("../../nesting.zig").limit) return error.BodyDepth;
+        b.depth += 1;
+        defer b.depth -= 1;
+        const lhs = try clause(b, x.lhs, failed);
+        const rhs = try clause(b, x.rhs, failed);
+        return b.push(i, .{ .binary = .{ .op = .and_, .lhs = lhs, .rhs = rhs } });
     }
     if (failed == ids.Def.none) return error.MissingDefinition;
-    const source = @import("../../names/extent.zig").expressionText(
-        b.a,
-        tree,
-        b.names.view(b.buffer),
-        arg,
-    ) catch |err| {
+    const source = extent.expressionText(b.a, tree, b.names.view(b.buffer), arg) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.ExpressionSyntax;
     };

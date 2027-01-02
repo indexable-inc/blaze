@@ -8,6 +8,7 @@ const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const heap_image = @import("../store/heap_image.zig");
 const dense = @import("../store/dense.zig");
+const add = @import("../store/file_hash.zig").add;
 const session = @import("../rust/session.zig");
 const library_names = @import("library_names.zig");
 const library_image = @import("library_image.zig");
@@ -34,7 +35,7 @@ const Names = struct {
     crates: []const *const Crate,
     /// The last number in the row of the library that has their symbols.
     on: u64,
-    /// `verdicts.content` of each.
+    /// `verdicts.publishedContent` of each.
     contents: []const verdicts.Key,
 };
 pub const NamesImage = heap_image.Image(Names, sources.names_errors || library_names.usual_errors, 2);
@@ -180,7 +181,7 @@ pub const Dependencies = struct {
                 out: []verdicts.Key,
 
                 fn one(s: @This(), _: usize, i: usize) void {
-                    s.out[i] = verdicts.content(s.crates[i]);
+                    s.out[i] = verdicts.publishedContent(s.crates[i]);
                 }
             };
             const hashed = try made.a.alloc(verdicts.Key, crates.len);
@@ -272,7 +273,7 @@ pub const Dependencies = struct {
     /// Where the answers on `names` lie. They point into it, so its bytes are part of their key.
     fn answers(d: *const Dependencies) Place {
         var h = Hash.init(.{});
-        text(&h, "answers of dependencies 1");
+        add(&h, "answers of dependencies 1");
         h.update(&d.below.key);
         h.update(dense.one(&d.names.?.identity()));
         var p = d.below;
@@ -407,26 +408,21 @@ fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.K
         std.mem.asBytes(&@import("../fast/shape.zig").all(&.{ Names, Root })),
         std.mem.asBytes(&library_image.shaped),
     }) |s| {
-        text(&h, s);
+        add(&h, s);
     }
-    for (keys, part) |*unit, in| if (in) text(&h, unit);
+    for (keys, part) |*unit, in| if (in) add(&h, unit);
     if (plan.macros) |m| {
         for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
             const macros = given orelse continue;
-            text(&h, macros.tools);
+            add(&h, macros.tools);
             for (part, 0..) |in, i| {
-                if (in) text(&h, if (i < macros.ids.len) (if (macros.ids[i]) |*id| id else "") else "none");
+                if (in) add(&h, if (i < macros.ids.len) (if (macros.ids[i]) |*id| id else "") else "none");
             }
         }
     }
     var out: heap_image.Key = undefined;
     h.final(&out);
     return out;
-}
-
-fn text(h: *Hash, s: S) void {
-    h.update(std.mem.asBytes(&@as(u64, s.len)));
-    h.update(s);
 }
 
 test "rust.mono an image of the dependencies answers as they do" {
@@ -565,12 +561,15 @@ test "rust.mono an image of the dependencies answers as they do" {
             var p = try project.Package.open(mem, &l, &cache, null, options);
             defer p.release();
             var db = try p.front.queries(2);
-            const team: Team = .{ .pool = pool };
-            const at: verdicts.At = .{ .home = root, .base = place.key };
-            const hashed = try verdicts.keys(mem, &p.plan, at, team);
-            var from = at;
-            if (l.dependencies) |d| from.contents = d.contents;
-            try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, from, team));
+            if (l.dependencies) |d| {
+                var published: usize = 0;
+                for (d.contents, p.plan.built) |kept, built| {
+                    const k = kept orelse continue;
+                    try t.expectEqual(verdicts.publishedContent(built.?), k);
+                    published += 1;
+                }
+                try t.expect(published != 0);
+            }
             const report = try checker.program(
                 mem,
                 t.allocator,

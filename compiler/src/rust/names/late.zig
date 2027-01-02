@@ -53,7 +53,12 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         .param_impl,
         => return,
     }
-    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place };
+    var w: Walk = .{
+        .a = a,
+        .c = c,
+        .owner = owner,
+        .at = row.place,
+    };
     defer {
         w.heads.deinit(a);
         w.stack.deinit(a);
@@ -127,7 +132,6 @@ pub const Walk = struct {
     fixed: bool = false,
     depth: u32 = 0,
     recursion: u32 = 0,
-    macro_depth: u32 = 0,
     canonical: ?struct { start: usize, end: usize } = null,
     /// Where the names of the pattern or parameter list being read begin: each is new there. Null: nothing binds.
     pattern: ?usize = null,
@@ -412,7 +416,7 @@ pub const Walk = struct {
                 const view = try @import("tt.zig").index(w.c.work, w.c.symbols, tokens, at.buffer);
                 const saved = w.at;
                 defer w.at = saved;
-                w.at = try w.c.parse(view, "", .{ .call = at }, .whole_expr);
+                w.at = try w.c.parse(view, at, .fragment, .whole_expr);
                 try w.visit(w.at.node);
             }
         }
@@ -710,11 +714,9 @@ pub const Walk = struct {
         in_condition: bool,
         kind: @import("../syntax/entry.zig").Entry,
     ) anyerror!void {
-        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) {
+        if (w.c.atMacroLimit(w.at.buffer)) {
             return w.c.fault(w.at, .recursion_limit, "macro call");
         }
-        w.macro_depth += 1;
-        defer w.macro_depth -= 1;
         const walked = w.c.output(w.at) != null;
         try w.expand(n, args, kind);
         const stmt = kind == .stmts;
@@ -760,9 +762,7 @@ pub const Walk = struct {
     fn declares(w: *Walk, list: tree.List) anyerror!bool {
         for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
         // `expansion` reports the limit.
-        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return false;
-        w.macro_depth += 1;
-        defer w.macro_depth -= 1;
+        if (w.c.atMacroLimit(w.at.buffer)) return false;
         const prev = w.at;
         defer w.at = prev;
         for (0..list.len) |i| {
@@ -797,9 +797,7 @@ pub const Walk = struct {
         if (try w.declares(list)) {
             const outer = w.owner;
             w.owner = try collect.block(w.c, outer, w.at, list, w);
-            if (w.owner != outer) {
-                w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
-            }
+            w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
         }
         try w.sequence(list);
     }

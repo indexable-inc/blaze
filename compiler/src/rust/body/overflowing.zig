@@ -42,14 +42,7 @@ pub fn wraps(q: anytype, owner: ids.Def, o: hir.Origin, inner: ?Level) bool {
     const level: Level = c.options.overflowing;
     if (level == .capped) return true;
     // Only the crate that has the macro can change the number.
-    var context = c.view(o.place.buffer).tokens.context(@backingInt(o.token));
-    // Each mark is older than the one that is written over it.
-    while (context != .root) {
-        const mark = c.contexts.items[@backingInt(context) - 1];
-        if (mark.macro.crate != owner.crate) return true;
-        std.debug.assert(@backingInt(mark.written) < @backingInt(context));
-        context = mark.written;
-    }
+    if (c.fromOutside(o.place.buffer, @backingInt(o.token))) return true;
     var effective = inner;
     // A definition lies in one with a lower number, up to the root of the crate.
     var d: ?ids.Def = owner;

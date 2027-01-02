@@ -23,24 +23,44 @@ flag would have to be repeated by everybody who builds, and would be forgotten.
 
 ## Answers of build scripts
 
-A script's output reaches the code only through expansion: a `cfg` that keeps an item, the text of `env!`, an included
-file. After it, the text of each function says all. So a kept check depends on the expanded function and not on what the
-script printed. A script that prints another hash at each edit then costs the function that reads the hash, not the crate.
+A build script can select an item with `cfg`, set the value of `env!` or write an included file. If a script prints a
+different hash after every edit, only bodies that depend on that hash need another check.
 
-There are two keys, and types keep them apart:
+The keys, by what they find:
 
-- A crate that is read from an image, and an answer about a whole crate, need equal *input*. `Plan.keys` has all of it,
-  what the script printed too.
-- The answers about single bodies are found by `Plan.asked`, which leaves that out. `rust/facts.zig` then compares the
-  definitions as they are after expansion. An answer stands while all that it read is equal.
+- `Plan.keys` identifies the build plan for each unit, including paths and script output. Reusing an image also
+  requires checking the source files. Editing a file in place can leave the plan key unchanged.
+- The verdict on a whole crate is found by `verdicts.keys`: `Plan.asked` and the crate after its macros. The key
+  also names what is stored about the bodies of a crate below the program. It has what decides about the crate and is
+  no text of a token:
+  - the configuration, because `cfg` and `cfg_attr` leave the same tokens whatever they decide
+  - the names that attributes give, as in `#[lang = env!("NAME")]`
+  - what a macro says of its tokens beside their text, such as whose name one is, its place and its edition
+  - the kinds of the nodes in the syntax tree, because in Blaze a blank can decide between two
+  - the decoded inputs of builtin macros such as `format_args!`
+  - the errors of the expansion
+  - for a published crate, the names and lines of its files, for its script picks which ones it reads and can write
+    some.
+- Where an answer follows from where a token stands, such as a constant that reads its own line or quotes source text
+  with its spaces, `verdicts.Exact` has the names and lines of the files of any other crate.
+- A program that was linked before is found by `Kept.layoutKey`: the names of its files and, if it names the places of
+  its calls, their lines, where each macro was called and where each of its tokens came from.
+- The answers about single bodies of the program's own crates are found by `Plan.asked`, which leaves out what the script
+  printed. `rust/facts.zig` then compares the definitions as they are after expansion. An answer stands while all that it
+  read is equal.
 
-The second is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the
-later stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest. A test names the few files that
-may read `unkeyed`: they expand, link, or show the configuration to a person. A stage that needs one more value gets it
-in `Settings`, and then the key has it by itself.
+Body checks read settings from `options`. To make another setting available to them, add it to `Settings` so that
+`Reuse.world` accounts for it. The remaining inputs live in `outside_body_key`. Expansion and linking can read them,
+and `OutsideBodyKey.hash` adds the configuration to the whole-crate verdict. A test limits which files can read
+these inputs directly.
 
 What a macro decided and no token of the item says is in the facts as well: a symbol from `#[export_name = env!(..)]`,
-the text of `global_asm!`, and the attribute that a `cfg_attr` gave.
+the text of `global_asm!`, and the attribute that a `cfg_attr` gave. Of each token it is whether a macro of another crate
+wrote it, because a number that is too large wraps there and is an error elsewhere, and whether a macro older than 2021
+took it for a path, where a trait is an object without `dyn`. Under `--rust-version` it is also whether the crate wrote
+the name of a method itself, because only then the method can be too new. The spaces of text that a message quotes count
+too: a `requires`, an `ensures`, and the argument of a `code` parameter if it is a comparison, or each side of an `&&`
+there that is one.
 
 ## The name of code
 

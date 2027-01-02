@@ -1,13 +1,21 @@
 //! Digests of values and of a file's bytes, read in parts.
 const std = @import("std");
+const dense = @import("dense.zig");
 pub const Digest = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 
-pub fn add(h: *Hash, bytes: []const u8) void {
-    var n: [8]u8 = undefined;
-    std.mem.writeInt(u64, &n, bytes.len, .little);
-    h.update(&n);
-    h.update(bytes);
+/// A slice with its length, so that it ends where the next one starts. `h` is a hasher with `update`.
+pub fn add(h: anytype, items: anytype) void {
+    number(h, items.len);
+    h.update(dense.bytes(items));
+}
+
+/// An unsigned number of up to 64 bits, by its value: its own memory can have bits that say nothing, and its width can
+/// differ between systems.
+pub fn number(h: anytype, n: u64) void {
+    var out: [8]u8 = undefined;
+    std.mem.writeInt(u64, &out, n, .little);
+    h.update(&out);
 }
 
 pub fn finish(h: *Hash) Digest {

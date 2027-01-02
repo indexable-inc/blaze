@@ -9,6 +9,7 @@ const Start = @import("imports.zig").Start;
 const Def = ids.Def;
 const ArrayList = std.ArrayList;
 const Allocator = std.mem.Allocator;
+const IdMap = @import("../map.zig").Map;
 
 pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
 
@@ -49,21 +50,40 @@ pub fn checkPath(c: *Crate, at: defs.Place, names: []const ids.Symbol, route: []
 
 pub fn associated(c: *const Crate, item: Def, at: defs.Place) ?Newer {
     if (at.node == .none) return null;
-    const t = c.ast(at.buffer);
-    const token = switch (t.get(at.node)) {
+    return newer(c, item, at, associatedToken(c.ast(at.buffer), at.node) orelse return null);
+}
+
+fn associatedToken(t: *const tree.Tree, node: tree.Index) ?tree.Token {
+    return switch (t.get(node)) {
         .expr_method => |method| method.name,
         .expr_path => |expr| blk: {
             const segments = t.list(t.as(.path, expr.path).segments);
-            if (segments.len == 0) return null;
-            break :blk t.token(segments[segments.len - 1]);
+            break :blk if (segments.len == 0) null else t.token(segments[segments.len - 1]);
         },
-        else => return null,
+        else => null,
     };
-    return newer(c, item, at, token);
 }
 
-/// In `foreign!(x.m())` the method belongs to the caller, in
-/// `foreign!(x)` the macro can supply its own.
+/// Whether the origin of a method or associated name exempts it from the caller's `rust_version` check.
+pub fn supplied(c: *const Crate, at: defs.Place, arguments: *Arguments) !bool {
+    if (c.options.rust_version == null) return false;
+    const token = associatedToken(c.ast(at.buffer), at.node) orelse return false;
+    return switch (marked(c, at.buffer, token)) {
+        .caller => false,
+        .macro => true,
+        .unresolved => !try arguments.hold(c, at.buffer, token),
+    };
+}
+
+const Origin = enum { caller, macro, unresolved };
+
+fn marked(c: *const Crate, buffer: ids.Buffer, token: tree.Token) Origin {
+    const source = &c.sources()[@backingInt(buffer)];
+    if (source.from == .file) return .caller;
+    if (c.fromOutside(buffer, @backingInt(token))) return .macro;
+    return if (source.tokens.context(@backingInt(token)) != .root) .caller else .unresolved;
+}
+
 fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
     const requested = c.options.rust_version orelse return null;
     if (item.owner() == c.options.id) return null;
@@ -72,12 +92,10 @@ fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
         else => return null,
     };
     if (std.mem.order(u16, &since, &requested) != .gt) return null;
-    const source = &c.sources()[@backingInt(at.buffer)];
-    if (source.from != .file) {
-        const context = @backingInt(source.tokens.context(@backingInt(token)));
-        if (context != 0 and context <= c.contexts.items.len) {
-            if (c.contexts.items[context - 1].macro.owner() != c.options.id) return null;
-        } else if (!passed(c, source, token)) return null;
+    switch (marked(c, at.buffer, token)) {
+        .caller => {},
+        .macro => return null,
+        .unresolved => if (!passed(c, at.buffer, token)) return null,
     }
     return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
 }
@@ -195,7 +213,7 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
     if (context != 0 and context <= c.contexts.items.len) {
         return allows(c, c.contexts.items[context - 1].macro, feature);
     }
-    if (passed(c, source, token)) return false;
+    if (passed(c, at.buffer, token)) return false;
     // An unmarked token is the caller's own, or output of a builtin. A builtin
     // attribute repeats only what the item itself holds.
     const path = switch (t.get(call.node)) {
@@ -209,20 +227,61 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
 }
 
 /// Whether an expansion holds this token because the call's arguments do.
-fn passed(c: *const Crate, source: *const defs.Source, token: tree.Token) bool {
+fn passed(c: *const Crate, buffer: ids.Buffer, token: tree.Token) bool {
+    const source = &c.sources()[@backingInt(buffer)];
     const i = @backingInt(token);
     if (source.tokens.origin == .file) return false;
     const span = source.tokens.origin.at(i).span;
-    const args = switch (c.ast(source.from.call.buffer).get(source.from.call.node)) {
-        inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.args,
-        else => return false,
-    };
+    const args = argumentsOf(c, source.from.call) orelse return false;
     const v = c.view(source.from.call.buffer);
     for (@backingInt(args.start)..@backingInt(args.end)) |n| {
         if (std.meta.eql(v.origin(@intCast(n)).span, span)) return v.tokens.text.at(n) == source.tokens.text.at(i);
     }
     return false;
 }
+
+fn argumentsOf(c: *const Crate, call: defs.Place) ?tree.Range {
+    return switch (c.ast(call.buffer).get(call.node)) {
+        inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.args,
+        else => null,
+    };
+}
+
+/// Caches the first spelling at each argument span, matching the search order in `passed`.
+pub const Arguments = struct {
+    arena: std.heap.ArenaAllocator,
+    calls: IdMap(Call, IdMap(ids.Span, ids.Symbol)) = .empty,
+
+    const Call = struct { crate: ids.Crate, place: defs.Place };
+
+    pub fn init(backing: Allocator) Arguments {
+        return .{ .arena = .init(backing) };
+    }
+
+    pub fn deinit(x: *Arguments) void {
+        x.arena.deinit();
+    }
+
+    fn hold(x: *Arguments, c: *const Crate, buffer: ids.Buffer, token: tree.Token) !bool {
+        const source = &c.sources()[@backingInt(buffer)];
+        if (source.tokens.origin == .file) return false;
+        const call = source.from.call;
+        const a = x.arena.allocator();
+        const known = try x.calls.getOrPut(a, .{ .crate = c.options.id, .place = call });
+        if (!known.found_existing) {
+            known.value_ptr.* = .empty;
+            const v = c.view(call.buffer);
+            if (argumentsOf(c, call)) |args| {
+                for (@backingInt(args.start)..@backingInt(args.end)) |n| {
+                    const first = try known.value_ptr.getOrPut(a, v.origin(@intCast(n)).span);
+                    if (!first.found_existing) first.value_ptr.* = v.tokens.text.at(n);
+                }
+            }
+        }
+        const i = @backingInt(token);
+        return known.value_ptr.get(source.tokens.origin.at(i).span) == source.tokens.text.at(i);
+    }
+};
 
 fn allows(c: *const Crate, macro: Def, feature: ids.Symbol) bool {
     const p = attribute(c, macro, "allow_internal_unstable") orelse return false;
@@ -244,4 +303,49 @@ pub fn attribute(c: *const Crate, d: Def, name: []const u8) ?defs.Place {
         if (path.len == 1 and std.mem.eql(u8, h.text(h.symbol(p, t.token(path[0]))), name)) return p;
     }
     return null;
+}
+
+test "rust.names the arguments of a call that are read once answer for each token as a look for that token does" {
+    const t = std.testing;
+    const names = @import("crate.zig");
+    const fixture = struct {
+        fn read(_: Allocator, _: []const u8) ![]const u8 {
+            return
+            \\#![no_core] #[rustc_builtin_macro] macro_rules! stringify {()=>{}}
+            \\#[rustc_builtin_macro] macro_rules! concat {()=>{}}
+            \\macro_rules! same { ($($x:tt)*) => { $($x)* } }
+            \\macro_rules! twice { ($e:expr) => { { let y = ($e, same!($e)); y.own() } } }
+            \\macro_rules! item { ($n:ident) => { fn $n(x: u8) { twice!(x.given()); same!(same!(x.$n())); } } }
+            \\item!(f); same! { item!(g); fn h(x: u8) { twice!(1); concat!("a", stringify!(x + 1)); } }
+            ;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(names.Symbols);
+    try symbols.init(a);
+    const c = try names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "demo",
+        .file = "lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
+    try t.expectEqual(0, c.faults().len);
+    var arguments: Arguments = .init(a);
+    var answers: [2]usize = @splat(0);
+    for (c.sources(), 0..) |*source, b| {
+        for (0..source.tokens.tags.len) |i| {
+            const token: tree.Token = @fromBackingInt(@as(u32, @intCast(i)));
+            const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
+            const held = try arguments.hold(&c, buffer, token);
+            try t.expectEqual(passed(&c, buffer, token), held);
+            answers[@intFromBool(held)] += 1;
+        }
+    }
+    // Both occur beyond the tokens of the file itself, which no call gave.
+    try t.expect(answers[1] > 20);
+    try t.expect(answers[0] > c.sources()[0].tokens.tags.len + 20);
 }

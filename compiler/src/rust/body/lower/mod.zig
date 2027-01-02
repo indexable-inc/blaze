@@ -223,27 +223,22 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     };
 }
 
-fn spelled(a: A, v: anytype, start: u32, end: u32) Error![]const u8 {
-    return @import("../../names/builtin.zig").stringify(a, v, start, end) catch |err|
-        if (err == error.OutOfMemory) error.OutOfMemory else error.ExpressionSyntax;
-}
-
 /// `requires x > 0`, also of the attribute, and `x is 0..100` of the type of a parameter.
 fn conditionText(b: anytype, n: I, ensures: bool) Error!ids.Symbol {
     const tr = b.tree();
     const v = b.names.view(b.buffer);
+    const words = @import("../../names/extent.zig").conditionWords(b.a, tr, v, n) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MissingTokenSpelling => error.ExpressionSyntax,
+    };
     if (tr.tag(n) == .condition) {
         const x = tr.as(.condition, n);
-        const start = @backingInt(tr.token(n));
-        const words = try spelled(b.a, v, start, @backingInt(x.end));
         const e = if (x.kind == .ensures) tr.as(.expr_closure, x.value).body else x.value;
         if (tr.tag(e) != .expr_within) return b.symbols.intern(words);
         const binding = tr.as(.expr_within, e).binding;
         const name = if (binding == .none) "result" else v.word(@backingInt(tr.token(binding)));
         return b.symbols.intern(try std.fmt.allocPrint(b.a, "{s} is {s}", .{ name, words }));
     }
-    const args = tr.as(.attr, n).args;
-    const words = try spelled(b.a, v, @backingInt(args.start) + 1, @backingInt(args.end) - 1);
     return b.symbols.intern(try std.fmt.allocPrint(b.a, "{s} {s}", .{ if (ensures) "ensures" else "requires", words }));
 }
 

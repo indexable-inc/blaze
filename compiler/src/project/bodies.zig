@@ -12,6 +12,7 @@ const flow = @import("../rust/flow/stored.zig");
 const heap_image = @import("../store/heap_image.zig");
 const publication = @import("../store/publication.zig");
 const gc = @import("../store/gc.zig");
+const add = @import("../store/file_hash.zig").add;
 const asked = @import("../rust/types/asked.zig");
 const Verdicts = @import("verdicts.zig").Verdicts;
 const sources = @import("sources");
@@ -852,10 +853,7 @@ fn kept(at: usize, db: *const session.Database) ?All {
 
 fn digest(pieces: []const []const u8) Key {
     var h = Blake3.init(.{});
-    for (pieces) |x| {
-        h.update(mem.asBytes(&@as(u64, x.len)));
-        h.update(x);
-    }
+    for (pieces) |x| add(&h, x);
     var out: Key = undefined;
     h.final(&out);
     return out;

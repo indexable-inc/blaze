@@ -50,6 +50,7 @@ const Case = struct {
 /// Adds `main` and sets `c.harness`. Every macro has run, so no more tests come.
 pub fn main(c: *Crate, walk: anytype) !void {
     const root: defs.Place = c.column(c.table.root, .place);
+    if (c.atMacroLimit(root.buffer)) return c.fault(root, .recursion_limit, "test harness");
     const lib = for (c.options.libraries) |l| {
         if (mem.eql(u8, l.options.name, "test")) break l;
     } else return c.fault(root, .gap, "tests without the library's `test`");
@@ -269,6 +270,8 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
             ;
             if (mem.eql(u8, file, "old")) return "";
             if (mem.eql(u8, file, "off")) return "#![cfg(absent)] mod missing; #[test] fn a(){}";
+            if (mem.eql(u8, file, "zero")) return "#![recursion_limit=\"0\"] fn f(){}";
+            if (mem.eql(u8, file, "one")) return "#![recursion_limit=\"1\"] fn f(){}";
             if (mem.eql(u8, file, "short")) return
             \\test z {}
             \\mod m { #[should_panic(expected="no")] test a {} #[ignore="later"] test b {} }
@@ -286,7 +289,7 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Str{ "client", "off", "old", "short" }) |file| {
+    for ([_]Str{ "client", "off", "old", "short", "one", "zero" }) |file| {
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
         defer syms.deinit();
@@ -311,6 +314,12 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
             .harness = true,
             .cfg = .{ .flags = &.{"test"} },
         });
+        if (mem.eql(u8, file, "zero")) {
+            try t.expectEqual(1, c.faults().len);
+            try t.expectEqual(.recursion_limit, c.faults()[0].code);
+            try t.expectEqual(Def.none, c.harness);
+            continue;
+        }
         if (mem.eql(u8, file, "old")) {
             try t.expectEqual(1, c.faults().len);
             try t.expectEqualStrings("`test` has no ExitCode", c.faults()[0].text);
@@ -321,16 +330,20 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
         const v = c.view(c.column(c.harness, .place).buffer);
         var said: std.ArrayList(u8) = .empty;
         for (v.tokens.tags, 0..) |tag, i| if (tag == .str_lit) try said.print(a, "{s} ", .{v.word(@intCast(i))});
-        if (mem.eql(u8, file, "off")) try t.expectEqualStrings("", said.items) else if (short) {
+        if (mem.eql(u8, file, "off") or mem.eql(u8, file, "one")) {
+            try t.expectEqualStrings("", said.items);
+        } else if (short) {
             try t.expectEqualStrings(
                 "\"m::a\" \"short\" \"no\" \"m::b\" \"later\" \"short\" \"z\" \"short\" ",
                 said.items,
             );
             try t.expect(c.lookup(c.table.root, .values, try c.intern("z")) == null);
-        } else try t.expectEqualStrings(
-            "\"m::a\" \"client\" \"no\" \"m::b\" \"later\" \"client\" \"z\" \"client\" ",
-            said.items,
-        );
+        } else {
+            try t.expectEqualStrings(
+                "\"m::a\" \"client\" \"no\" \"m::b\" \"later\" \"client\" \"z\" \"client\" ",
+                said.items,
+            );
+        }
     }
 }
 

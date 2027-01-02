@@ -144,8 +144,8 @@ const Walk = struct {
 
     fn visit(w: *Walk, c: *const names.Crate, missing: *?Missing) !void {
         if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
-        for (c.unkeyed.link_dirs) |dir| try w.dirs.append(w.a, place(dir) orelse continue);
-        each: for (c.unkeyed.links) |text| {
+        for (c.outside_body_key.link_dirs) |dir| try w.dirs.append(w.a, place(dir) orelse continue);
+        each: for (c.outside_body_key.links) |text| {
             if (Wanted.rawDylib(text)) |raw_name| {
                 try w.raw_dylibs.append(w.a, raw_name);
                 continue;
@@ -153,7 +153,7 @@ const Walk = struct {
             const wanted = Wanted.parse(text) orelse continue;
             const files = try archiveNames(w.a, w.target, wanted.name);
             if (wanted.kind == .any or wanted.kind == .static) {
-                for (c.unkeyed.link_dirs) |dir| {
+                for (c.outside_body_key.link_dirs) |dir| {
                     for (files) |file| {
                         const path = try std.fs.path.join(w.a, &.{ place(dir) orelse continue, file });
                         if ((try w.paths.getOrPut(w.a, path)).found_existing) continue :each;

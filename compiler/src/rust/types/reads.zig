@@ -47,7 +47,7 @@ pub fn Crates(comptime Names: type) type {
         }
 
         /// Reuse.world covers `options`, loaded crates, root attributes, name faults and language items. A body-only
-        /// splice cannot change these. What only the expansion of a crate reads is in no key.
+        /// splice cannot change these. Read the effects of build scripts through the facts of expanded definitions.
         pub inline fn inReuseKey(c: Self) []const *const Names {
             return c.unkept;
         }

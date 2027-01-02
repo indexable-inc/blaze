@@ -12,6 +12,7 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 const ArrayList = std.ArrayList;
 const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const mem = std.mem;
 const Decision = enum { keep, remove, ordinary };
 pub const Key = enum {
     derive,
@@ -70,11 +71,11 @@ pub const State = struct {
 };
 
 fn eq(a: Str, b: Str) bool {
-    return std.mem.eql(u8, a, b);
+    return mem.eql(u8, a, b);
 }
 
 pub fn testing(c: *const Crate) bool {
-    for (c.unkeyed.cfg.flags) |flag| if (eq(flag, "test")) return true;
+    for (c.outside_body_key.cfg.flags) |flag| if (eq(flag, "test")) return true;
     return false;
 }
 
@@ -203,7 +204,7 @@ pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
     }
     const t = c.ast(at.buffer);
     const q = t.as(.path, t.as(.attr, at.node).path);
-    if (c.unkeyed.expander != null and q.segments.len == 1 and q.global == .no) {
+    if (c.outside_body_key.expander != null and q.segments.len == 1 and q.global == .no) {
         try proc.candidate(c, item, at, entry.value);
     } else try c.fault(at, .gap, entry.value);
     return null;
@@ -275,7 +276,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
                 try c.fault(at, .invalid_attribute, name);
                 return .keep;
             }
-            for (c.unkeyed.cfg.flags) |flag| {
+            for (c.outside_body_key.cfg.flags) |flag| {
                 if (eq(flag, "contract_checks")) {
                     try c.fault(at, .gap, "runtime contract checks");
                     return .keep;
@@ -479,7 +480,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
         // Even without a proc-macro host, wait for imports to identify a refused call.
-        const resolve_macros = c.unkeyed.expander != null or
+        const resolve_macros = c.outside_body_key.expander != null or
             @import("../../edition.zig").enabled(
                 .no_user_macros,
                 c.view(at.buffer).tokens.editionAt(@backingInt(t.token(at.node))),
@@ -499,7 +500,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             }
             const r = found orelse blk: {
                 if (!last) {
-                    if (c.unkeyed.expander == null and c.options.edition != .blaze2027) continue;
+                    if (c.outside_body_key.expander == null and c.options.edition != .blaze2027) continue;
                     return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
                 }
                 if (c.options.edition != .blaze2027) continue;
@@ -525,7 +526,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
                 try c.macros.refused_attrs.put(c.work, at, {});
                 continue;
             }
-            if (!declarative and c.unkeyed.expander == null) continue;
+            if (!declarative and c.outside_body_key.expander == null) continue;
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
             if (d.owner() != c.options.id and c.home(d).table.sorts.get(d) == .both) {
                 try @import("scope.zig").requireAttribute(c, at);
@@ -813,7 +814,7 @@ pub fn finish(c: *Crate) !void {
         for (defs) |alias| {
             const owners = try state.opaque_owners.getOrPut(c.a, alias);
             if (!owners.found_existing) owners.value_ptr.* = .empty;
-            if (std.mem.indexOfScalar(ids.Def, owners.value_ptr.items, owner) == null) {
+            if (mem.indexOfScalar(ids.Def, owners.value_ptr.items, owner) == null) {
                 try owners.value_ptr.append(c.a, owner);
             }
         }
@@ -878,7 +879,7 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("missing")) == null);
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("private_item")) == null);
     try std.testing.expectEqual(1, c.builtins.attributes.opaque_defs.count());
-    try std.testing.expectEqual(4, std.mem.countScalar(@import("../defs.zig").Kind, c.rows.items(.kind), .impl));
+    try std.testing.expectEqual(4, mem.countScalar(@import("../defs.zig").Kind, c.rows.items(.kind), .impl));
     const failure = c.expansion(c.builtins.attributes.alloc_error.?) orelse return error.MissingShim;
     const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
     var uses: ArrayList(@import("../gates.zig").Use) = .empty;
@@ -925,18 +926,26 @@ test "rust.builtin attributes write the allocator shim of a static that a macro 
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
-    const c = try @import("../crate.zig").build(a, .{
+    const names = @import("../crate.zig");
+    var options: names.Options = .{
         .symbols = syms,
         .id = @fromBackingInt(0),
         .name = "sample",
         .file = "src/lib.rs",
         .read = fixture.read,
         .edition = .rust2024,
-    });
+    };
+    const c = try names.build(a, options);
     for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
     var uses: ArrayList(@import("../gates.zig").Use) = .empty;
     try @import("../gates.zig").uses(a, &c, &uses);
     for (uses.items) |use| if (use.feature) try std.testing.expect(use.place.buffer != b);
+
+    options.source = try mem.concat(a, u8, &.{ "#![recursion_limit=\"1\"]\n", try fixture.read(a, options.file) });
+    const limited = try names.build(a, options);
+    try std.testing.expectEqual(1, limited.faults().len);
+    try std.testing.expectEqual(.recursion_limit, limited.faults()[0].code);
+    try std.testing.expect(limited.expansion(limited.builtins.attributes.allocator.?) == null);
 }

@@ -2,6 +2,8 @@
 //! compiler change nothing here, so they have an image of their own, on which the answers lie; see library_image.zig.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
+const add = @import("../store/file_hash.zig").add;
+const number = @import("../store/file_hash.zig").number;
 const builtin = @import("builtin");
 const heap_image = @import("../store/heap_image.zig");
 const front = @import("../rust/front.zig");
@@ -115,19 +117,19 @@ pub const Place = struct {
         h.update("library names 2");
         // Not the program: another one with the same sources writes the same image.
         h.update(&sources.names);
-        text(&h, heap_image.layout_rules);
-        h.update(dense.one(&@as(u64, @import("../fast/shape.zig").all(&.{Root}))));
-        for ([_]S{ dir, scripts }) |s| text(&h, s);
+        add(&h, heap_image.layout_rules);
+        number(&h, @import("../fast/shape.zig").all(&.{Root}));
+        for ([_]S{ dir, scripts }) |s| add(&h, s);
         // Whoever adds an option need not know of this key.
         inline for (@typeInfo(graph.Options).@"struct".field_names) |field| {
             const value = @field(o, field);
             switch (@TypeOf(value)) {
-                S => text(&h, value),
+                S => add(&h, value),
                 bool => h.update(&.{@intFromBool(value)}),
-                @TypeOf(o.profile) => text(&h, @tagName(value)),
+                @TypeOf(o.profile) => add(&h, @tagName(value)),
                 []const S => {
-                    h.update(dense.one(&@as(u64, value.len)));
-                    for (value) |s| text(&h, s);
+                    number(&h, value.len);
+                    for (value) |s| add(&h, s);
                 },
                 else => |T| @compileError("the key of the names cannot hold " ++ @typeName(T)),
             }
@@ -136,11 +138,6 @@ pub const Place = struct {
         var key: heap_image.Key = undefined;
         h.final(&key);
         return .{ .io = io, .home = home, .key = key, .owner = try image_room.builder(a, io) };
-    }
-
-    fn text(h: *crypto.hash.Blake3, s: S) void {
-        h.update(dense.one(&@as(u64, s.len)));
-        h.update(s);
     }
 
     pub const Name = struct { bytes: [80]u8 = undefined };

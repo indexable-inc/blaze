@@ -2,7 +2,8 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tt = @import("tt.zig");
-const Crate = @import("crate.zig").Crate;
+const front = @import("crate.zig");
+const Crate = front.Crate;
 const Place = @import("defs.zig").Place;
 const Str = []const u8;
 const A = std.mem.Allocator;
@@ -146,6 +147,7 @@ fn valid(c: *Crate, p: Place, args: @import("../syntax/tree.zig").Range) !bool {
 
 pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
     if (c.output(p) != null) return;
+    if (c.atMacroLimit(p.buffer)) return c.fault(p, .recursion_limit, "macro call");
     const v = c.view(p.buffer);
     const token = @backingInt(c.ast(p.buffer).token(p.node));
     const call = split(c.work, v.word(token)) catch |err| return switch (err) {
@@ -200,7 +202,7 @@ fn parseCall(c: *Crate, p: Place, token: u32, call: Call) !?Place {
     near.* = try .of(c.a, starts);
     out.tokens.starts = near;
     out.tokens.origin = .{ .loose = origins };
-    const invocation = try c.parse(out, "", .{ .call = p }, .whole_expr);
+    const invocation = try c.parse(out, p, .fragment, .whole_expr);
     // Macro arguments retain these spans through both format! and format_args!.
     if (spot) |s| {
         var text = s.text.*;
@@ -222,35 +224,72 @@ test "rust.names text holes preserve expressions and leave escapes for format_ar
     , call.bytes);
 }
 
-test "rust.names text expands at the literal through the library macro and builtin" {
-    const fixture = struct {
-        fn read(_: A, file: Str) !Str {
-            if (mem.eql(u8, file, "lib")) return
-            \\#![no_core] pub mod pre { pub mod rust_2024 {} }
-            \\#[prelude_import] use crate::pre::rust_2024::*;
-            \\#[macro_export] macro_rules! shadow { ($($x:tt)*) => { absent } }
-            \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
-            \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
-            \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
-            ;
-            return file;
+const fixture = struct {
+    fn read(_: A, file: Str) !Str {
+        if (mem.eql(u8, file, "lib")) return
+        \\#![no_core] pub mod pre { pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
+        \\#[macro_export] macro_rules! shadow { ($($x:tt)*) => { absent } }
+        \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
+        \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
+        ;
+        return file;
+    }
+
+    fn library(a: A) !Crate {
+        const symbols = try a.create(tt.Symbols);
+        try symbols.init(a);
+        return front.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "std",
+            .file = "lib",
+            .read = read,
+            .edition = .rust2024,
+        });
+    }
+};
+
+test "rust.names the hash of the places in a file takes its lines once, however many texts have holes" {
+    const Count = struct {
+        bytes: usize = 0,
+
+        pub fn update(n: *@This(), bytes: Str) void {
+            n.bytes += bytes.len;
         }
     };
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const symbols = try a.create(tt.Symbols);
-    try symbols.init(a);
-    const front = @import("crate.zig");
-    const lib = try front.build(a, .{
-        .symbols = symbols,
-        .id = @fromBackingInt(0),
-        .name = "std",
-        .file = "lib",
-        .read = fixture.read,
-        .edition = .rust2024,
-    });
+    const lib = try fixture.library(a);
+    var counts: [2]Count = @splat(.{});
+    for (&counts, [_]usize{ 100, 200 }) |*count, lines| {
+        var source: std.ArrayList(u8) = .empty;
+        for (0..lines) |i| try source.print(a, "fn f{d}(n: u8) {{ f\"{{n}}\"; }}\n", .{i});
+        const c = try front.build(a, .{
+            .symbols = lib.symbols,
+            .id = @fromBackingInt(1),
+            .name = "client",
+            .file = "client",
+            .source = source.items,
+            .read = fixture.read,
+            .edition = .blaze2027,
+            .libraries = &.{&lib},
+        });
+        try t.expectEqual(0, c.faults().len);
+        c.hashFiles(.names_and_lines, count);
+    }
+    try t.expect(counts[1].bytes < 3 * counts[0].bytes);
+}
+
+test "rust.names text expands at the literal through the library macro and builtin" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lib = try fixture.library(a);
     try t.expectEqual(0, lib.faults().len);
     const Case = struct {
         source: Str,
@@ -260,6 +299,7 @@ test "rust.names text expands at the literal through the library macro and built
         library: bool = true,
     };
     for ([_]Case{
+        .{ .source = "#![recursion_limit = \"0\"] fn f(){f\"x\";}", .code = .recursion_limit, .message = "macro call" },
         .{ .source =
         \\use std::shadow as format;
         \\mod m { pub fn id(x:u8)->u8{x} }
@@ -277,7 +317,7 @@ test "rust.names text expands at the literal through the library macro and built
         .{ .source = "fn f(){f\"x\";}", .library = false, .edition = .blaze, .code = .syntax },
     }) |case| {
         const c = try front.build(a, .{
-            .symbols = symbols,
+            .symbols = lib.symbols,
             .id = @fromBackingInt(1),
             .name = "client",
             .file = case.source,
@@ -291,6 +331,10 @@ test "rust.names text expands at the literal through the library macro and built
             const fault = c.faults()[0];
             try t.expectEqual(code, fault.code);
             if (case.message) |message| try t.expectEqualStrings(message, fault.text);
+            if (code == .recursion_limit) {
+                try t.expectEqual(1, c.faults().len);
+                try t.expect(c.output(fault.place) == null);
+            }
             if (code == .unresolved_path) {
                 const spot = try c.find(fault.place, @backingInt(fault.token)) orelse return error.NoHoleSpan;
                 try t.expectEqual(mem.indexOf(u8, case.source, "missing").?, spot.offset);

@@ -3,6 +3,7 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const Str = []const u8;
+const mem = std.mem;
 
 pub const Text = struct {
     pub const unsaved = .{ "bytes", "placed" };
@@ -15,8 +16,8 @@ pub const Text = struct {
     lines: []const u32,
     /// The bytes that continue a character.
     rest: []const u32,
-    /// Set once somebody but those of `Crate.lines` asked for a line or column, so an answer can follow from where a
-    /// token stands. Null in an image.
+    /// Set once somebody but those of `Crate.lines` asked for a line, a column or the spaces between tokens, so an
+    /// answer can follow from where a token stands. Null in an image.
     placed: ?*std.atomic.Value(bool) = null,
     /// For `splice.zig`: no edit can be put in, and what its comments on items say.
     fixed: bool = false,
@@ -28,7 +29,7 @@ pub const Text = struct {
         lines[0] = 0;
         var at: usize = 0;
         for (lines[1..]) |*start| {
-            at = std.mem.findScalarPos(u8, bytes, at, '\n').? + 1;
+            at = mem.findScalarPos(u8, bytes, at, '\n').? + 1;
             start.* = @intCast(at);
         }
         var rest: std.ArrayList(u32) = .empty;
@@ -57,6 +58,14 @@ pub const Text = struct {
         };
     }
 
+    /// Hashes all that the line and column of a byte are computed from.
+    pub fn hashLines(t: *const Text, h: anytype) void {
+        const file_hash = @import("../../store/file_hash.zig");
+        file_hash.number(h, t.len);
+        file_hash.add(h, t.lines);
+        file_hash.add(h, t.rest);
+    }
+
     /// How many of `list`, which rises, are at most `at`.
     fn upTo(list: []const u32, at: u32) usize {
         return std.sort.upperBound(u32, list, at, struct {
@@ -66,9 +75,14 @@ pub const Text = struct {
         }.order);
     }
 
+    /// Notes that an answer can follow from where the tokens stand.
+    pub fn notePlaces(t: *const Text) void {
+        if (t.placed) |placed| placed.store(true, .monotonic);
+    }
+
     /// From 1.
     pub fn line(t: *const Text, offset: u32) u32 {
-        if (t.placed) |placed| placed.store(true, .monotonic);
+        t.notePlaces();
         return @intCast(upTo(t.lines, offset));
     }
 
@@ -76,7 +90,7 @@ pub const Text = struct {
 
     /// Both from 1; columns count characters.
     pub fn place(t: *const Text, offset: u32) At {
-        if (t.placed) |placed| placed.store(true, .monotonic);
+        t.notePlaces();
         return t.noted(offset);
     }
 

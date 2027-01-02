@@ -131,6 +131,31 @@ pub fn expressionText(a: A, t: *const tree.Tree, view: tt.View, body: tree.Index
     return @import("builtin.zig").stringify(a, view, extent.first, end);
 }
 
+/// The comparison or the `&&` in the argument of a `code` parameter, without the parentheses around it. The message of
+/// an `assert` quotes each comparison that is reached through these, with its parentheses, and nothing else.
+pub fn comparisonOrAnd(t: *const tree.Tree, arg: tree.Index) ?tree.Index {
+    var node = arg;
+    while (t.tag(node) == .expr_paren) node = t.as(.expr_paren, node).value;
+    if (t.tag(node) != .expr_binary) return null;
+    return switch (t.as(.expr_binary, node).op) {
+        .and_, .eq, .ne, .lt, .le, .gt, .ge => node,
+        .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .or_ => null,
+    };
+}
+
+/// The words of a `requires`, an `ensures` or the range of a parameter, for messages. `node` is the condition or the
+/// attribute.
+pub fn conditionWords(a: A, t: *const tree.Tree, view: tt.View, node: tree.Index) ![]const u8 {
+    const start, const end = switch (t.get(node)) {
+        .condition => |x| .{ @backingInt(t.token(node)), @backingInt(x.end) },
+        .attr => |x| .{ @backingInt(x.args.start) + 1, @backingInt(x.args.end) - 1 },
+        else => unreachable,
+    };
+    // An attribute without a condition was refused.
+    std.debug.assert(start < end);
+    return @import("builtin.zig").stringify(a, view, start, end);
+}
+
 /// Past a token, or past all that its bracket opens. A closing one is left: what a macro gave can begin inside a group.
 pub fn after(v: tt.View, i: u32) u32 {
     return @max(v.mate(i), i) + 1;

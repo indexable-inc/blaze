@@ -4,9 +4,13 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const lexer = @import("lexer.zig");
+const symbol_table = @import("../symbols.zig");
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
+const mem = std.mem;
+const add = @import("../../store/file_hash.zig").add;
+const number = @import("../../store/file_hash.zig").number;
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
@@ -20,11 +24,26 @@ pub fn isIdentLike(tag: Tag) bool {
         @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isIdentLike();
 }
 
+/// What is between two tokens of a file, as far as it decides what they mean. All who ask whether two texts mean the
+/// same compare this.
+pub const Room = enum(u16) {
+    touches,
+    /// One blank between `fail` and `.`: `fail .a` fails with a variant. A line feed is one too, and `\r\n` is two.
+    fail_dot,
+    other,
+
+    /// `gap` bytes are between the token that is spelled `word` and `next`.
+    pub fn of(word: []const u8, gap: u32, next: Tag) Room {
+        if (gap == 0) return .touches;
+        return if (gap == 1 and next == .dot and mem.eql(u8, word, "fail")) .fail_dot else .other;
+    }
+};
+
 /// Parallel columns, ended by one `eof`.
 pub const Tokens = struct {
     tags: []const Tag,
     /// Set by source lexing and token-tree indexing for spelling-dependent syntax.
-    symbols: ?*const @import("../symbols.zig").Symbols = null,
+    symbols: ?*const symbol_table.Symbols = null,
     /// Identifiers, lifetimes and literals: their exact text. Others: `.empty`.
     /// A raw identifier drops `r#` and keeps the tag `raw_ident`.
     text: Words,
@@ -57,7 +76,7 @@ pub const Tokens = struct {
 
         /// Whether a token here is written so.
         pub fn has(w: Words, s: ids.Symbol) bool {
-            return std.mem.findScalar(ids.Symbol, switch (w) {
+            return mem.findScalar(ids.Symbol, switch (w) {
                 .all => |x| x,
                 .few => |x| x.words.present(),
             }, s) != null;
@@ -152,8 +171,25 @@ pub const Tokens = struct {
             };
         }
 
+        /// By content, which is the same in the next run while no address is. Equal origins hash differently as `loose`
+        /// and as `kept`, but `keep` picks one of the two by their content alone.
+        pub fn hash(o: Origins, h: anytype) void {
+            number(h, @backingInt(std.meta.activeTag(o)));
+            switch (o) {
+                .file => {},
+                .loose => |x| {
+                    number(h, x.len);
+                    for (x) |origin| std.hash.autoHash(h, origin);
+                },
+                .kept => |k| {
+                    add(h, k.runs);
+                    add(h, k.words);
+                },
+            }
+        }
+
         /// As small as they get. `a` keeps them.
-        fn keep(o: Origins, a: A) A.Error!Origins {
+        pub fn keep(o: Origins, a: A) A.Error!Origins {
             const from = switch (o) {
                 .loose => |x| x,
                 else => return o,
@@ -262,6 +298,11 @@ pub const Tokens = struct {
         };
     }
 
+    /// Whether a macro older than 2021 took this name for a path, where a trait is an object without `dyn`.
+    pub fn bareAt(self: *const Tokens, token: u32) bool {
+        return self.origin != .file and self.origin.at(token).wrap == .bare;
+    }
+
     /// For the one-byte markers `?` and `f` with a following token.
     /// Macro templates retain punctuation joints even when spacing is lost.
     pub fn touchesNext(self: *const Tokens, pos: u32) bool {
@@ -273,12 +314,15 @@ pub const Tokens = struct {
         return offsets.at(pos + 1) -% offsets.at(pos) == 1;
     }
 
-    /// Whether one blank separates the token from the next one, in a file. A macro's output keeps no spacing.
-    pub fn blankAfter(self: *const Tokens, pos: u32) bool {
+    /// Only file tokens can form `fail .Variant`. Macro spacing does not establish the required one-byte gap.
+    pub fn failDot(self: *const Tokens, pos: u32) bool {
+        const word = "fail";
+        std.debug.assert(self.tags[pos] != .raw_ident);
+        std.debug.assert(self.text.at(pos) == comptime symbol_table.known(word));
         if (self.origin != .file) return false;
         const offsets = self.starts orelse return false;
-        const symbols = self.symbols orelse return false;
-        return offsets.at(pos + 1) -% offsets.at(pos) == symbols.get(self.text.at(pos)).len + 1;
+        const gap = offsets.at(pos + 1) -% offsets.at(pos) -% @as(u32, word.len);
+        return Room.of(word, gap, self.tags[pos + 1]) == .fail_dot;
     }
 
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {

@@ -139,6 +139,22 @@ pub const Attrs = struct {
 
     const single = .{ "places", path_word, "macro_names", "features", "procedural", "no_given" };
 
+    const symbol_fields = blk: {
+        var list: []const Str = &.{};
+        for (meta.fieldNames(Attrs)) |name| {
+            if (@FieldType(Attrs, name) == ?ids.Symbol) list = list ++ .{name};
+        }
+        break :blk list;
+    };
+
+    /// The names that attributes give, always in the same places. A macro can make one, as in
+    /// `#[lang = env!("NAME")]`, and then no token of the attribute has it.
+    pub fn names(m: *const Attrs) [symbol_fields.len]?ids.Symbol {
+        var out: [symbol_fields.len]?ids.Symbol = undefined;
+        inline for (symbol_fields, &out) |field, *name| name.* = @field(m, field);
+        return out;
+    }
+
     /// Whether other definitions can have the same but for `places`.
     fn common(m: *const Attrs) bool {
         return m.path == null and
@@ -250,7 +266,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                     v,
                     start,
                     @backingInt(attr.args.end),
-                    c.unkeyed.cfg,
+                    c.outside_body_key.cfg,
                     &ranges,
                     &needs,
                 ) catch |err| {
@@ -287,7 +303,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                     v,
                     @backingInt(attr.args.start),
                     @backingInt(attr.args.end),
-                    c.unkeyed.cfg,
+                    c.outside_body_key.cfg,
                     &needs,
                 ) catch |err| {
                     try c.fault(at, cfg.code(err), v.word(start));
@@ -690,7 +706,7 @@ fn inspect(
     if (eq(name, "link") and shapes.hostLink(token_view, start, end)) {
         if (place.node == .none or crate.ast(place.buffer).tag(place.node) != .item_foreign_mod)
             return crate.fault(attr_place, .invalid_attribute, "host symbols require an extern block");
-        for (crate.unkeyed.cfg.values) |fact| {
+        for (crate.outside_body_key.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
         } else return crate.fault(attr_place, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
     } else if (shapes.check(token_view, name, start, end, &crate.unchecked_lints)) |code| {
@@ -885,7 +901,7 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
     const tag = c.ast(p.buffer).tag(p.node);
     if (tag == .item_struct or tag == .item_enum or tag == .item_union)
         return c.builtins.attributes.unresolved.put(c.a, at, name);
-    if (c.unkeyed.expander != null and
+    if (c.outside_body_key.expander != null and
         (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
         return proc.candidate(c, p, at, name);
     if (tag == .item_foreign_mod) {
@@ -1151,6 +1167,10 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
         const value = @import("builtin/input.zig").message(c, c.scope(d), at, v, r.start, r.end) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.BuiltinReported) continue;
+            if (err == error.EagerRecursionLimit) {
+                try c.fault(at, .recursion_limit, name);
+                continue;
+            }
             try c.fault(at, .gap, @errorName(err));
             continue;
         };

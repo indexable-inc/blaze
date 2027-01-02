@@ -11,7 +11,6 @@ const reads = @import("types/reads.zig");
 const reuse = @import("reuse.zig");
 const record = @import("mono/record.zig");
 const defs = @import("names/defs.zig");
-const paths = @import("paths.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
 const LockedAllocator = @import("../fast/sync.zig").LockedAllocator;
@@ -1505,43 +1504,15 @@ pub const Kept = struct {
         return key;
     }
 
-    /// Hashes the filename as `locations.zig` prints it, without the worktree prefix.
-    fn hashPrinted(h: *crypto.hash.sha2.Sha256, printed: ?@import("names/crate.zig").Printed, file: S) void {
-        const add = ssa.digest.add;
-        if (printed) |p| {
-            if (paths.below(p.dir, file)) |rel| {
-                const sep_len: usize = @intFromBool(p.as.len != 0);
-                add(h, p.as.len + sep_len + rel.len);
-                if (p.as.len != 0) {
-                    h.update(p.as);
-                    h.update("/");
-                }
-                if (std.fs.path.sep == '/') {
-                    h.update(rel);
-                } else {
-                    for (rel) |c| {
-                        const ch: [1]u8 = .{if (c == std.fs.path.sep) '/' else c};
-                        h.update(&ch);
-                    }
-                }
-                return;
-            }
-        }
-        add(h, file);
-    }
-
     fn hashLayoutCrate(h: *crypto.hash.sha2.Sha256, c: *const @import("names/crate.zig").Crate, positions: bool) void {
         const add = ssa.digest.add;
         add(h, c.sources().len);
-        for (c.sources(), 0..) |src, i| {
-            const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
-            add(h, i);
-            hashPrinted(h, c.options.printed, text.file);
-            if (!positions) continue;
-            add(h, .{ text.lines, text.rest, text.len });
-            if (src.tokens.starts) |starts| {
-                add(h, starts.len());
-                for (0..starts.len()) |j| add(h, starts.at(@intCast(j)));
+        c.hashFiles(if (positions) .names_and_lines else .names, h);
+        // What a macro passed on stands where it took it from, and what it wrote itself at its call.
+        if (positions) {
+            for (c.sources()) |*source| {
+                source.tokens.origin.hash(h);
+                add(h, if (source.from == .call) @as(?defs.Place, source.from.call) else null);
             }
         }
     }
@@ -2738,25 +2709,6 @@ pub const Kept = struct {
         }
     }
 };
-
-test "rust.reuse kept layout path hashing strips worktree prefix and preserves relative identity" {
-    const t = std.testing;
-    const Printed = @import("names/crate.zig").Printed;
-    const hash = struct {
-        fn run(printed: ?Printed, file: S) [32]u8 {
-            var h = crypto.hash.sha2.Sha256.init(.{});
-            Kept.hashPrinted(&h, printed, file);
-            return h.finalResult();
-        }
-    }.run;
-    const wt_a = hash(.{ .dir = "/tmp/wt-a", .as = "" }, "/tmp/wt-a/src/lib.rs");
-    const wt_b = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/lib.rs");
-    const other_file = hash(.{ .dir = "/other/wt-b", .as = "" }, "/other/wt-b/src/main.rs");
-    const prefixed = hash(.{ .dir = "/lib", .as = "/rustc/abc/library" }, "/lib/src/lib.rs");
-    try t.expectEqual(wt_a, wt_b);
-    try t.expect(!mem.eql(u8, &wt_a, &other_file));
-    try t.expect(!mem.eql(u8, &wt_a, &prefixed));
-}
 
 test "rust.kept WantedOne zeroes unused operand slots and rejects out-of-range counts" {
     const t = std.testing;

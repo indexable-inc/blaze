@@ -431,10 +431,12 @@ const Rig = struct {
         };
     }
 
-    /// `edited` is null for a check that did not use the image, and `bodies` is how many it asked for.
+    /// `edited` is null for a check that did not use the image, and `bodies` is how many it asked for. `settled` is
+    /// whether the record of the check before was enough.
     const Said = struct {
         text: S,
         faults: bool = true,
+        settled: bool = false,
         edited: ?usize = null,
         refused: ?anyerror = null,
         bodies: usize = 0,
@@ -469,13 +471,11 @@ const Rig = struct {
         const ready: project.Ready = try .of(mem, &cache, null, options);
         var witness: files.Witness = .{ .a = mem, .io = t.io };
         var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null, "");
-        const compared: ?Settled.Compared = if (keeping)
-            switch (try record.holds(mem, rig.root, ready.reader(t.io), .{ .pool = rig.pool })) {
-                .no, .yes => null,
-                .edited => |x| x,
-            }
-        else
-            null;
+        const before = if (keeping) try record.holds(mem, rig.root, ready.reader(t.io), .{ .pool = rig.pool }) else .no;
+        const compared: ?Settled.Compared = switch (before) {
+            .no, .yes => null,
+            .edited => |x| x,
+        };
         var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
         defer program.close();
         if (keeping) options.program = &program;
@@ -521,6 +521,7 @@ const Rig = struct {
         return .{
             .text = out.written(),
             .faults = report.status() != 0,
+            .settled = before == .yes,
             .edited = if (program.own.edit) |e| e.edited.len else null,
             .refused = program.refused,
             .bodies = bodies,
@@ -784,19 +785,20 @@ test "rust.reuse a check of new functions in the image of a program says the sam
     });
 }
 
+const line_head =
+    "#![feature(lang_items,intrinsics)] pub mod part; #[lang=\"panic_location\"] pub struct Location<'a> {filename:&'a str,pub line:u32,col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;\n";
+const line_constant = "pub const LINE:usize=caller_location().line as usize;";
+
 test "rust.reuse a constant that reads its own line is evaluated again when that line moves" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head =
-        "#![feature(lang_items,intrinsics)] mod part; #[lang=\"panic_location\"] pub struct Location<'a> {filename:&'a str,pub line:u32,col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;\n";
-    // Line 2 of the first, and what needs it to be that.
-    const line = "pub const LINE:usize=caller_location().line as usize;";
-    const own = head ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}";
+    // Both two-element arrays require the constant to stay on line 2.
+    const own = line_head ++ line_constant ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}";
     const other = "use app::LINE; const HERE:[i32;LINE]=[1,2]; fn main() {}";
     try compareSteps(4, &.{
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{
-            .lib = head ++ "// said\n" ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}",
+            .lib = line_head ++ "// said\n" ++ line_constant ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}",
             .part = "",
             .edited = null,
             .faults = true,
@@ -804,24 +806,58 @@ test "rust.reuse a constant that reads its own line is evaluated again when that
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{ .lib = "// said\n" ++ own, .part = "", .edited = null, .faults = true },
         // Only the crate above is wrong then.
-        .{ .lib = head ++ line, .part = "", .main = other, .edited = null, .faults = false },
-        .{ .lib = head ++ "\n" ++ line, .part = "", .main = other, .edited = null, .faults = true },
-        .{ .lib = head ++ line ++ " // said", .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = line_head ++ line_constant, .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = line_head ++ "\n" ++ line_constant, .part = "", .main = other, .edited = null, .faults = true },
         .{
-            .lib = head ++ line ++ " // said\n\n",
+            .lib = line_head ++ line_constant ++ " // said",
+            .part = "",
+            .main = other,
+            .edited = null,
+            .faults = false,
+        },
+        .{
+            .lib = line_head ++ line_constant ++ " // said\n\n",
             .part = "pub fn g()->i32 {1}",
             .main = other,
             .edited = null,
             .faults = false,
         },
         .{
-            .lib = head ++ "\n" ++ line ++ " // said\n\n",
+            .lib = line_head ++ "\n" ++ line_constant ++ " // said\n\n",
             .part = "pub fn g()->i32 {2}",
             .main = other,
             .edited = null,
             .faults = true,
         },
     });
+}
+
+test "rust.reuse a file that no constant reads its line in stays settled after an edit of another crate" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const part = "pub fn inner()->i32 {1}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = line_head ++ line_constant });
+    for ([_]struct { S, S, bool }{
+        .{ "fn main() {}", part, false },
+        // Rebuilding the image still needs per-body reads after a whole-crate hit.
+        .{ "fn main() {app::part::inner();}", part, false },
+        .{ "fn main() {app::part::inner();}", part ++ "// said\n", true },
+    }, 0..) |step, n| {
+        const main, const other, const settled = step;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = main });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/part.rs", .data = other });
+        const said = try rig.check(a, true);
+        errdefer debug.print("step {d}\n{s}\n", .{ n, said.text });
+        try t.expect(!said.faults);
+        try t.expectEqual(settled, said.settled);
+    }
 }
 
 test "rust.reuse a body is edited too when a line that it names moves" {
