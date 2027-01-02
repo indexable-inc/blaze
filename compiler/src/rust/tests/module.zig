@@ -22,7 +22,7 @@ const Outcome = struct { text: S, failed: ?anyerror, functions: [2]u32 };
 fn build(a: mem.Allocator, source: S) !Outcome {
     var out: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
     var session = try @import("../session.zig").Session.init(a, &.{});
-    errdefer debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
+    errdefer debug.print("{s}\n{s}\n", .{ source, out.said.fault orelse "" });
     const edition: rust.ids.Edition = if (mem.find(u8, source, "/ {") != null) .blaze2027 else .rust2024;
     const text = try @import("../syntax/spelled.zig").spelled(a, edition, try mem.concat(a, u8, &.{ header, source }));
     const c = try rust.compile.add(&session, text, &out, edition, &.{});
@@ -39,7 +39,7 @@ fn build(a: mem.Allocator, source: S) !Outcome {
         failed = err;
     };
     return .{
-        .text = if (failed != null) out.fault orelse "" else out.module.rodata.items,
+        .text = if (failed != null) out.said.fault orelse "" else out.module.rodata.items,
         .failed = failed,
         .functions = out.loads.?.functions,
     };

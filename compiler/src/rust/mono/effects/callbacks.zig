@@ -32,7 +32,7 @@ pub fn check(queue: *Queue) !void {
             const forbidden = (try callbackRow(queue, args[i].term())) & ~allowed;
             if (forbidden == 0) continue;
             const bit: effect.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
-            queue.out.fault = try std.fmt.allocPrint(queue.a, "Forbidden effect {s} in callback to {s}", .{
+            queue.out.said.fault = try std.fmt.allocPrint(queue.a, "Forbidden effect {s} in callback to {s}", .{
                 effect.word(bit),
                 q.text(q.name(f.def)),
             });
@@ -43,8 +43,7 @@ pub fn check(queue: *Queue) !void {
 
 fn callbackRow(queue: *Queue, given: T) !effect.Row {
     const ts = queue.ts;
-    var arg = ts.get(given);
-    while (arg == .ref) arg = ts.get(arg.ref.ty);
+    const arg = ts.get(ts.peeled(given));
     if (arg == .fn_ptr and ts.get(arg.fn_ptr.sig).sig.flags.pure) return 0;
     if (arg != .closure and arg != .fn_def) return effect.all;
     const key = if (arg == .closure)

@@ -51,7 +51,7 @@ const prelude =
 
 fn compile(a: mem.Allocator, source: []const u8, product: *mono.Product) !void {
     product.* = .{ .target = .sysv, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
-    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    errdefer std.debug.print("fault {?s}\n", .{product.said.fault});
     const whole = try mem.concat(
         a,
         u8,

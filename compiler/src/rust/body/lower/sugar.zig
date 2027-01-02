@@ -338,6 +338,8 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const pats = try b.a.alloc(P, nodes.len);
     for (nodes, params, pats) |n, *out, *pat| {
         const p = b.tree().as(.param, n);
+        const outside = b.heed(n);
+        defer b.wraps = outside;
         pat.* = try b.pat(p.pat, .{ .param = true });
         out.ty = try b.optType(p.ty);
     }
@@ -464,7 +466,6 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
             if (try @import("../../syntax/scale.zig").parse(raw)) |value|
                 return .{ .int = .{ .value = value, .suffix = null } };
             const number = defs.number(raw, tag);
-            const base = number.base;
             const end = number.end;
             const suffix = number.primitive;
             if (tag == .float_lit or (suffix != null and @tagName(suffix.?)[0] == 'f')) {
@@ -483,18 +484,8 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                 }
                 return .{ .float = .{ .text = try symbols.intern(text[0..n]), .suffix = suffix } };
             }
-            const width = number.width;
-            var value: u128 = 0;
-            var any = false;
-            for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
-                if (ch == '_') continue;
-                const d = std.fmt.charToDigit(ch, base) catch return error.InvalidLiteral;
-                value = math.mul(u128, value, base) catch return error.InvalidLiteral;
-                value = math.add(u128, value, d) catch return error.InvalidLiteral;
-                any = true;
-            }
-            if (!any) return error.InvalidLiteral;
-            return .{ .int = .{ .value = value, .suffix = suffix, .width = width } };
+            const value = number.magnitude(raw) catch return error.InvalidLiteral;
+            return .{ .int = .{ .value = value, .suffix = suffix, .width = number.width } };
         },
         .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit => {
             const bytes = try lexer.unescapeStringLit(a, raw, @fromBackingInt(@backingInt(tag)));

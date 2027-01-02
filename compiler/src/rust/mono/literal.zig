@@ -37,12 +37,8 @@ pub fn evaluate(
         ),
     };
     const stored = try Stored.of(a, a, a, body, &.{});
-    const prior = .{ queue.out.fault, queue.out.flow_site, queue.out.step, queue.out.constant };
-    defer {
-        queue.out.fault, queue.out.flow_site, queue.out.step, queue.out.constant = prior;
-    }
-    queue.out.fault = null;
-    queue.out.flow_site = null;
+    const prior = queue.out.said.take();
+    defer queue.out.said = prior;
     const asks = queue.mute();
     defer queue.asks = asks;
     var message: ?ids.Symbol = null;

@@ -791,10 +791,10 @@ test "rust.ext_safe a function with a row does not panic unless the row says so"
             &out,
             .blaze,
         );
-        errdefer debug.print("{s}\n{s}\n", .{ case[0], out.fault orelse "" });
+        errdefer debug.print("{s}\n{s}\n", .{ case[0], out.said.fault orelse "" });
         if (case[1]) try result else {
             try t.expectError(error.EffectViolation, result);
-            try t.expect(mem.indexOf(u8, out.fault.?, "panic") != null);
+            try t.expect(mem.indexOf(u8, out.said.fault.?, "panic") != null);
         }
     }
 }
@@ -818,7 +818,7 @@ fn ends(a: Allocator, source: []const u8) !u8 {
 fn endsHolding(a: Allocator, source: []const u8, words: []const u8) !u8 {
     const fork = @import("../../codegen/executable_memory.zig").fork;
     var out: rust.mono.Product = .{};
-    errdefer debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
+    errdefer debug.print("{s}\n{s}\n", .{ source, out.said.fault orelse "" });
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
     try rust.compile.singleEdition(a, try mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
     if (mem.indexOf(u8, out.module.rodata.items, words) == null) return error.NoSuchWords;
@@ -1119,7 +1119,7 @@ fn execute(a: Allocator, src: []const u8) !i32 {
     const mono = rust.mono;
     const head = mono.fixture[0..mem.indexOf(u8, mono.fixture, "fn leaf").?];
     var out: mono.Product = .{};
-    errdefer debug.print("{s}\n{s}\n", .{ src, out.fault orelse "" });
+    errdefer debug.print("{s}\n{s}\n", .{ src, out.said.fault orelse "" });
     try rust.compile.singleEdition(
         a,
         try mem.concat(

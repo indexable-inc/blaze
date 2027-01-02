@@ -188,6 +188,9 @@ pub const Typed = struct {
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
 pub const Fault = struct {
     origin: hir.Origin,
+    /// The definition whose body has it: the one that is checked, or a constant that is checked with it. The check
+    /// fills it in, also for what a pass finds.
+    body: Def = .none,
     code: Code,
     a: ty.Term = .err,
     b: ty.Term = .err,
@@ -212,13 +215,13 @@ pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reaso
         const at = s.text.place(s.offset);
         break :blk print(queue.scratch, " ({s}:{d}:{d})", .{ s.file, at.line, at.column }) catch |err| return err;
     } else "";
-    queue.out.fault = print(queue.a, "{s} at byte {d}: {s}{s}", .{
+    queue.out.said.fault = print(queue.a, "{s} at byte {d}: {s}{s}", .{
         @tagName(Code.bad_code),
         pos,
         reason,
         location,
     }) catch |err| return err;
-    queue.out.step = .bodies;
+    queue.out.said.step = .bodies;
     return error.BodyFault;
 }
 
@@ -382,6 +385,8 @@ pub const Code = enum(u16) {
             else => false,
         };
     }
+
+    pub const stage = .typed;
 
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {

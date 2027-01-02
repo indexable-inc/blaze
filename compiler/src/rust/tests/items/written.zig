@@ -674,6 +674,105 @@ test "rust.items a constant parameter has a type that values of it can be compar
     }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
 }
 
+test "rust.items a byte const argument must fit before it becomes a number" {
+    const prefix = lang ++ "struct K<const N:u8>; fn f(_:K<";
+    try expectItems(.rust2024, prefix ++ "b'\\xff'>){}", null);
+    try expectItems(.rust2024, prefix ++ "b'\\u{100}'>){}", "invalid character literal");
+    try expectItems(.rust2024, prefix ++ "{b'\\u{100}'}>){}", "InvalidLiteral");
+}
+
+test "rust.items const arguments use the declared integer width" {
+    inline for (.{
+        .{ "i24", "-1", null },
+        .{ "i24", "-8388608i24", null },
+        .{ "i24", "-8388609", "integer_out_of_range i24" },
+        .{ "u7", "127u7", null },
+        .{ "i7", "-0i7", null },
+        .{ "u7", "-0u7", "unary_operand u7" },
+        .{ "u7", "{-0u7}", "unary_operand u7" },
+        .{ "u7", "128", "integer_out_of_range u7" },
+        .{ "u7", "1i7", "mismatched_types i7" },
+        .{ "u7", "1u3", "mismatched_types u3" },
+        .{ "u127", "0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_u127", null },
+    }) |row| try expectItems(
+        .blaze,
+        lang ++ "struct K<const N:" ++ row[0] ++ ">; fn f(_:K<" ++ row[1] ++ ">){}",
+        row[2],
+    );
+    try t.expectEqual(null, try source.checkIn(
+        .blaze,
+        "fn f(x: K<-1>) -> K<{-1i24}> { x } struct K<const N: i24>;" ++ lang,
+    ));
+}
+
+// rustc refuses the same ones by the lint `overflowing_literals`, and so does the evaluation of the argument. The
+// number of the last row is too large for every type: rustc refuses it whatever the lint says, and here it is "not
+// checked".
+test "rust.items a number written as a const argument fits its type" {
+    inline for (.{
+        .{ "u8", "255", null },
+        .{ "u8", "256", "integer_out_of_range u8" },
+        .{ "i8", "127", null },
+        .{ "i8", "-128", null },
+        .{ "i8", "-129", "integer_out_of_range i8" },
+        .{ "i8", "128", "integer_out_of_range i8" },
+        .{ "usize", "0xffff_ffff_ffff_ffff", null },
+        .{ "usize", "0x1_0000_0000_0000_0005", "integer_out_of_range usize" },
+        .{ "isize", "0x7fff_ffff_ffff_ffff", null },
+        .{ "isize", "0x8000_0000_0000_0000", "integer_out_of_range isize" },
+        .{ "isize", "-0x8000_0000_0000_0000", null },
+        .{ "i128", "0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", null },
+        .{ "i128", "-0x8000_0000_0000_0000_0000_0000_0000_0000", null },
+        .{ "i128", "0x8000_0000_0000_0000_0000_0000_0000_0000", "integer_out_of_range i128" },
+        .{ "u128", "0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", null },
+        .{ "u128", "0x1_0000_0000_0000_0000_0000_0000_0000_0000", "overflowing integer constant" },
+    }) |row| try expectItems(
+        .rust2024,
+        lang ++ "struct K<const N:" ++ row[0] ++ ">; fn f(_:K<" ++ row[1] ++ ">){}",
+        row[2],
+    );
+    // An array length is one too, wherever its type stands.
+    inline for (.{
+        "static X:[u8;0x1_0000_0000_0000_0005]=[0;5];",
+        "fn f(_:[u8;0x1_0000_0000_0000_0005]){}",
+        "type A=[u8;0x1_0000_0000_0000_0005]; fn f(_:A){}",
+    }) |text| try expectItems(.rust2024, lang ++ text, "integer_out_of_range usize");
+    // Not so the bound of a range, which wraps in rustc if the lint is allowed.
+    inline for (.{ "u8 is 0..=300", "i8 is -129..=3", "u8 is (0..=1 | 3..=300)" }) |bound| try expectItems(
+        .rust2024,
+        lang ++ "#[rustc_builtin_macro(pattern_type)] macro_rules! refined{($($t:tt)*)=>{}} struct S(refined!(" ++
+            bound ++ "));",
+        "range bound that is too large for its type",
+    );
+    // One of another type is an error, and so is a minus on what has none, as in rustc.
+    inline for (.{
+        .{ "u32 is 'a'..", "E0308" },
+        .{ "u32 is b'a'..", "E0308" },
+        .{ "u32 is true..", "E0308" },
+        .{ "u32 is 1.5..", "E0308" },
+        .{ "u8 is 1u16..=9", "E0308" },
+        .{ "u32 is 1u8..=5", "E0308" },
+        .{ "char is 1..='z'", "E0308" },
+        .{ "i32 is -1i8..", "E0308" },
+        .{ "u32 is -1i8..", "E0308" },
+        .{ "u32 is -1.5..", "E0308" },
+        .{ "u32 is -1..", "E0600" },
+        .{ "i32 is -'a'..", "E0600" },
+        .{ "i32 is -true..", "E0600" },
+    }) |row| try expectItems(
+        .rust2024,
+        lang ++ "#[rustc_builtin_macro(pattern_type)] macro_rules! refined{($($t:tt)*)=>{}} struct S(refined!(" ++
+            row[0] ++ "));",
+        row[1],
+    );
+    // A suffix that scales a number does not hide its size.
+    inline for (.{
+        "struct K<const N:u8>; fn f(_:K<1k>){}",
+        "struct K<const N:u8>; type A=K<1.5k>; fn f(_:A){}",
+    }) |text|
+        try expectItems(.rust2024, lang ++ text, "integer_out_of_range u8");
+}
+
 // Every row was run through rustc.
 test "rust.items a program needs a main that the runtime can call" {
     const defs = lang ++

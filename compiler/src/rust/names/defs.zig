@@ -824,6 +824,20 @@ pub const Number = struct {
     end: usize,
     primitive: ?Prim = null,
     width: ?@FieldType(Res, "arbitrary_int") = null,
+
+    pub fn magnitude(n: Number, raw: []const u8) error{ Overflow, InvalidCharacter }!u128 {
+        const start: usize = if (n.base == 10) 0 else 2;
+        var seen = false;
+        var value: u128 = 0;
+        for (raw[start..n.end]) |ch| {
+            if (ch == '_') continue;
+            const digit = try std.fmt.charToDigit(ch, n.base);
+            value = try math.add(u128, try math.mul(u128, value, n.base), digit);
+            seen = true;
+        }
+        if (!seen) return error.InvalidCharacter;
+        return value;
+    }
 };
 
 pub fn number(raw: []const u8, tag: tokens.Tag) Number {

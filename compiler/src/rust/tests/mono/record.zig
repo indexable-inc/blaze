@@ -180,7 +180,7 @@ const Library = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var product: mono.Product = .{ .compare = true };
-        errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
+        errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.said.fault });
         try l.program(a, source, &product);
         var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
         defer code.deinit();

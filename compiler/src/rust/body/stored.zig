@@ -19,6 +19,7 @@
 const std = @import("std");
 const hir = @import("hir.zig");
 const typed = @import("typed.zig");
+const diagnostic = @import("../state.zig");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
@@ -203,6 +204,8 @@ pub const Checked = union(enum) {
     /// `typed.Fault` with its types as text, because they can name variables of the check.
     pub const Fault = struct {
         origin: hir.Origin,
+        /// `typed.Fault.body`.
+        body: Def,
         record_hint: Str = "",
         replacement: ids.Symbol = .empty,
         code: typed.Code,
@@ -213,6 +216,11 @@ pub const Checked = union(enum) {
         implied_by: Def = .none,
         wrapper: Wrapper = .none,
         capture: ?ty.Ty = null,
+
+        /// For who asks for the body and leaves this at its own definition.
+        pub fn refusal(f: Fault, q: *Worker) A.Error!diagnostic.Kept {
+            return .inBody(q, f.body, f.code, f.left);
+        }
     };
     pub const Refused = struct {
         err: anyerror,
@@ -244,7 +252,7 @@ pub const Checked = union(enum) {
             q.why = r.blame();
             const cause = r.cause orelse return;
             for (q.faults.items) |f| {
-                if (f.def == cause.def and f.state == cause.state and f.reason == cause.reason) return;
+                if (f.same(cause)) return;
             }
             try q.note(cause);
         }
@@ -523,7 +531,10 @@ test "record field errors list omissions and suggest a transposition" {
 }
 
 fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
-    if (f.code == .sealed_field or f.code == .private_type or f.code == .newer_method) return q.text(f.name);
+    switch (f.code) {
+        .sealed_field, .private_type, .newer_method, .literal_panic => return q.text(f.name),
+        else => {},
+    }
     const shown = try text(q, ts, f.a);
     if (f.code == .unsatisfied_bound and ts.tag(f.a) == .each_field) {
         const base = ts.items(ts.get(f.a).each_field.args)[0].term();
@@ -536,10 +547,12 @@ fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
 fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
     for (out, faults) |*to, f| {
+        std.debug.assert(f.body != Def.none);
         const left = try leftText(q, ts, f);
         const right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b);
         to.* = .{
             .origin = f.origin,
+            .body = f.body,
             .code = f.code,
             .left = left,
             .record_hint = try recordHint(q, ts, f, left, right),
@@ -570,7 +583,10 @@ pub fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
     };
     const list = switch (found) {
         .errors => |list| list,
-        .faults => |faults| return q.report(d, faults[0].code.state(), @tagName(faults[0].code)),
+        .faults => |fs| {
+            const f = fs[0];
+            return q.repeat(d, try .inBody(q, f.body, f.code, try leftText(q, at.ts, f)));
+        },
     };
     for (list) |t| if (try nameless(at.room.arena.allocator(), at.ts, t))
         return q.failAt(
@@ -919,7 +935,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
-        .faults => |fs| q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
+        .faults => |fs| q.repeat(owner, try fs[0].refusal(q)),
         .refused => |r| r.answer(q, owner),
     };
 }
@@ -1024,7 +1040,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
-        .faults => |fs| return q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
+        .faults => |fs| return q.repeat(owner, try fs[0].refusal(q)),
         .refused => |r| return r.answer(q, owner),
     }
     return error.GapOpaqueDefinition;

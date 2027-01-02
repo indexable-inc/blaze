@@ -49,6 +49,16 @@ pub const Overflowing = enum {
     capped,
     forbidden,
 
+    /// The level that the attribute `word` sets, or null if it sets none. A manifest has the same words except `expect`.
+    pub fn of(word: S) ?Overflowing {
+        const Word = enum { allow, warn, expect, deny, forbid };
+        return switch (std.meta.stringToEnum(Word, word) orelse return null) {
+            .allow, .warn, .expect => .allowed,
+            .deny => .wrong,
+            .forbid => .forbidden,
+        };
+    }
+
     /// The nearest level wins unless an enclosing scope forbids a change.
     pub fn scoped(outer: ?Overflowing, inner: ?Overflowing) ?Overflowing {
         if (outer == .forbidden or outer == .capped or inner == null) return outer;

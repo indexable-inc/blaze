@@ -639,6 +639,7 @@ fn Walk(comptime To: type) type {
             const input = 8;
             const definition = 9;
             const found = 10;
+            const overflow = 11;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -730,6 +731,10 @@ fn Walk(comptime To: type) type {
             }
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
+            if (c.overflow_levels.get(p)) |level| {
+                w.out.word(marks.overflow);
+                w.out.word(@backingInt(level));
+            }
             if (c.owners.path(p)) |x| try w.partial(x);
             if (c.found_paths.count() != 0) {
                 if (c.found_paths.get(p)) |paths| {
@@ -1066,6 +1071,10 @@ test "rust.facts another environment or configuration changes the parts that it 
         .{ .source = "fn one() -> &'static str { concat!(\"a\", env!(\"X\")) }", .changes = "b.one" },
         .{ .source = "fn one() -> (&'static str, i32) { own!(env!(\"X\")) }", .changes = "b.one" },
         .{ .source = "fn one() -> bool { cfg!(on) }", .changes = "b.one" },
+        .{
+            .source = "fn one() { #[cfg_attr(on, allow(overflowing_literals))] let _: u8 = 256; }",
+            .changes = "b.one",
+        },
         .{ .source = "const ONE: &str = env!(\"X\"); fn two() -> &'static str { ONE }", .changes = "b.ONE" },
         .{ .source = "fn one(#[cfg(on)] x: u8) {}", .changes = "s.one" },
         .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One c.One" },

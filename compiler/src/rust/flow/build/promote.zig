@@ -4,12 +4,12 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const typed = @import("../../body/typed.zig");
 const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
 const g = @import("../graph.zig");
 const patterns = @import("../../body/passes/patterns.zig");
-const layout = @import("../../layout/mod.zig");
 const adjust = @import("adjust.zig");
 const Facts = @import("facts.zig").Facts;
 const E = hir.Expr;
@@ -246,7 +246,7 @@ fn Search(comptime S: type) type {
             const t = w.solver.ts.get(w.t.expr_ty[@backingInt(e)]);
             if (node != .path or res != .item or !w.facts.constants.contains(res.item.def) or t != .array) return false;
             const len = w.solver.ts.get(t.array.len);
-            return len == .ct_int and len.ct_int.w0 | len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 == 0;
+            return len == .ct_int and numbers.bitsOf(len.ct_int) == 0;
         }
 
         fn empty(w: *W, e: E) bool {
@@ -319,9 +319,9 @@ fn Search(comptime S: type) type {
                 },
                 .index => |x| blk: {
                     const len = ts.get(ts.get(adjust.resultType(w.t, x.value)).array.len);
-                    if (len != .ct_int or len.ct_int.w2 | len.ct_int.w3 != 0) return false;
+                    if (len != .ct_int) return false;
                     const at = try w.known(x.index) orelse return false;
-                    if (at < 0 or at >= @as(u64, len.ct_int.w0) | @as(u64, len.ct_int.w1) << 32) return false;
+                    if (at < 0 or at >= numbers.bitsOf(len.ct_int)) return false;
                     break :blk x.value;
                 },
                 else => unreachable,
@@ -458,22 +458,17 @@ fn Search(comptime S: type) type {
 
         fn arithmetic(w: *W, b: @FieldType(hir.Node, "binary"), depth: usize) anyerror!bool {
             const ts = w.solver.ts;
-            const k = ts.get(adjust.resultType(w.t, b.lhs));
+            const t = adjust.resultType(w.t, b.lhs);
             // Comparing addresses is no work for a constant.
-            if (k != .prim or b.op == .and_ or b.op == .or_) return false;
+            if (ts.tag(t) != .prim or b.op == .and_ or b.op == .or_) return false;
             if (!try w.adjusted(b.lhs, depth) or !try w.adjusted(b.rhs, depth)) return false;
-            const signed = switch (k.prim) {
-                .i8, .i16, .i32, .i64, .i128, .isize => true,
-                .u8, .u16, .u32, .u64, .u128, .usize => false,
-                .f16, .f32, .f64, .f128, .bool, .char, .str, .never => return true,
-            };
+            const int = numbers.integer(ts, t) orelse return true;
             switch (b.op) {
                 .div, .rem => {
                     const by = try w.known(b.rhs) orelse return false;
                     if (by == 0) return false;
-                    if (signed and by == -1) {
-                        const least = -(@as(i130, 1) << @intCast(layout.primitive(k.prim, ts.word()).size * 8 - 1));
-                        if ((try w.known(b.lhs) orelse return false) == least) return false;
+                    if (int.signed and by == -1) {
+                        if ((try w.known(b.lhs) orelse return false) == int.range().lo) return false;
                     }
                 },
                 .add, .sub, .mul, .shl, .shr => w.traps = true,
@@ -488,13 +483,8 @@ fn Search(comptime S: type) type {
             const ts = w.solver.ts;
             const i = @backingInt(e);
             const node = w.h.exprs[i];
-            if (node == .lit) return if (node.lit == .int) try w.number(w.t.expr_ty[i], node.lit.int.value) else null;
-            if (node == .unary and node.unary.op == .neg and w.t.resolution[i] == .builtin) {
-                const inner = w.h.exprs[@backingInt(node.unary.value)];
-                return if (inner == .lit and inner.lit == .int)
-                    try w.number(w.t.expr_ty[i], 0 -% inner.lit.int.value)
-                else
-                    null;
+            if (node == .lit or w.t.resolution[i] == .builtin) {
+                return numbers.numberOf(ts, w.t.expr_ty[i], hir.integerBits(w.h.exprs, node) orelse return null);
             }
             if (node != .path or
                 w.t.resolution[i] != .item or
@@ -504,11 +494,6 @@ fn Search(comptime S: type) type {
             }
             const v = try patterns.Constants.value(ts, w.h, w.t, w.solver.q, e) orelse return null;
             return if (ts.tag(v) == .ct_int) patterns.position(ts, v) else null;
-        }
-
-        fn number(w: *W, t: ty.Ty, bits: u128) !i130 {
-            const v = try g.integerTerm(w.solver.ts, t, bits);
-            return patterns.position(w.solver.ts, v);
         }
 
         fn inert(w: *W, e: E, depth: usize) anyerror!bool {

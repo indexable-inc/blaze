@@ -848,13 +848,11 @@ pub fn readable(gpa: Allocator, symbol: S) !S {
 }
 
 const escapes = [_][2]S{
-    .{ "$LT$", "<" },  .{ "$GT$", ">" },   .{ "$RF$", "&" },  .{ "$BP$", "*" },  .{ "$LP$", "(" },
-    .{ "$RP$", ")" },  .{ "$C$", "," },    .{ "$u20$", " " }, .{ "$u27$", "'" }, .{ "$u7b$", "{" },
-    .{ "$u7d$", "}" }, .{ "$u5b$", "[" },  .{ "$u5d$", "]" }, .{ "$u3b$", ";" }, .{ "$u23$", "#" },
-    .{ "$u2b$", "+" }, .{ "$u22$", "\"" }, .{ "..", "::" },
+    .{ "$SP$", "@" }, .{ "$BP$", "*" }, .{ "$RF$", "&" }, .{ "$LT$", "<" }, .{ "$GT$", ">" },
+    .{ "$LP$", "(" }, .{ "$RP$", ")" }, .{ "$C$", "," },  .{ "..", "::" },
 };
 
-/// A word of the old way without its escapes.
+/// A word of the old way without its escapes, which `escape` in `src/rust/mono/symbols.zig` writes.
 fn spelled(gpa: Allocator, word: S, out: *ArrayList(u8)) !void {
     var rest = if (mem.startsWith(u8, word, "_$")) word[1..] else word;
     next: while (rest.len > 0) {
@@ -865,9 +863,27 @@ fn spelled(gpa: Allocator, word: S, out: *ArrayList(u8)) !void {
                 continue :next;
             }
         }
+        if (numbered(rest)) |escape| {
+            if (@import("rust_escape").visible(escape.char))
+                try out.print(gpa, "{u}", .{escape.char})
+            else
+                try out.appendSlice(gpa, rest[0..escape.len]);
+            rest = rest[escape.len..];
+            continue;
+        }
         try out.append(gpa, rest[0]);
         rest = rest[1..];
     }
+}
+
+/// The character that `text` starts with, where its number stands for it: `$u2d$` is `-`.
+fn numbered(text: S) ?struct { char: u21, len: usize } {
+    if (!mem.startsWith(u8, text, "$u")) return null;
+    var end: usize = 2;
+    while (end < text.len and std.ascii.isHex(text[end])) end += 1;
+    if (end == 2 or end == text.len or text[end] != '$') return null;
+    const char = std.fmt.parseUnsigned(u21, text[2..end], 16) catch return null;
+    return if (std.unicode.utf8ValidCodepoint(char)) .{ .char = char, .len = end + 1 } else null;
 }
 
 const digits_62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -880,6 +896,14 @@ test "names lose what a compiler adds" {
     try testing.expectEqualStrings("rows::sum_rows", try readable(a, "_RNvCs8agbAogSGIG_4rows8sum_rows"));
     const old = "_ZN42_$LT$core..fmt..Formatter$u20$as$u20$X$GT$3fmt28_$u7b$$u7b$closure$u7d$$u7d$17h0000000000000001E";
     try testing.expectEqualStrings("<core::fmt::Formatter as X>::fmt::{{closure}}", try readable(a, old));
+    try testing.expectEqualStrings("K<-1>::'\\\u{e9}@", try readable(a, "_ZN15K$LT$$u2d$1$GT$20_$u27$$u5c$$ue9$$SP$E"));
+    try testing.expectEqualStrings("$ua$", try readable(a, "_ZN4$ua$E"));
+    try testing.expectEqualStrings("$u1b$::$u85$::$u2028$", try readable(a, "_ZN5$u1b$5$u85$7$u2028$E"));
+    try testing.expectEqualStrings("$u202e$::$u200b$::$u301$", try readable(a, "_ZN7$u202e$7$u200b$6$u301$E"));
+    try testing.expectEqualStrings("x$u4_1$::x$u+41$::xA", try readable(a, "_ZN7x$u4_1$7x$u+41$6x$u41$E"));
+    try testing.expectEqualStrings("$u2_d$::$u+2d$::-", try readable(a, "_ZN6$u2_d$6$u+2d$5$u2d$E"));
+    // No character has these numbers.
+    try testing.expectEqualStrings("$u$ud800$$uzz$", try readable(a, "_ZN15_$u$ud800$$uzz$E"));
     try testing.expectEqualStrings("rows::main::{closure}", try readable(a, "_RNCNvCs8agbAogSGIG_4rows4main0B3_"));
     try testing.expectEqualStrings("sum_rows", try readable(a, "sum_rows"));
     try testing.expectEqualStrings("Rows", try readable(a, "Rows"));

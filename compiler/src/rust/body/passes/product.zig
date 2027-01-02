@@ -8,7 +8,7 @@ const A = std.mem.Allocator;
 const patterns = @import("patterns.zig");
 const Span = patterns.Span;
 const Matrix = patterns.Matrix;
-const bounds = patterns.bounds;
+const domain = patterns.domain;
 const flat = patterns.flat;
 const unions = @import("../unions.zig");
 const ids = @import("../../ids.zig");
@@ -77,7 +77,7 @@ pub const Product = struct {
             try patterns.hollows(z.a, z.ts, q, z.b.owner, t, &z.gone);
             c.gone = .{ .start = start, .len = @intCast(z.gone.items.len - start) };
         }
-        try z.testField(col, try bounds(z.ts, z.b, q, t), .{ .lo = v, .end = @as(i130, v) + 1 });
+        try z.testField(col, (try domain(z.ts, z.b, q, t)).span, .{ .lo = v, .end = @as(i130, v) + 1 });
     }
 
     /// Whether no value lies in what is left of `col`.
@@ -178,12 +178,12 @@ pub const Product = struct {
     fn scalar(z: *Product, q: anytype, p: hir.Pat, col: u32, t: ty.Ty, depth: u32) !void {
         const m = &z.scratch;
         if (patterns.parts(m, p)) |v| return z.tree(q, v, col, depth);
-        m.bounds = try bounds(z.ts, z.b, q, t);
+        m.domain = try domain(z.ts, z.b, q, t);
         m.pieces.clearRetainingCapacity();
         m.cuts.clearRetainingCapacity();
         try flat(m, z.ts, z.t, p, z.arm, depth);
         if (m.pieces.items.len == 0) return z.code.append(z.a, .no);
-        try z.testField(col, m.bounds, m.pieces.items[0].span);
+        try z.testField(col, m.domain.span, m.pieces.items[0].span);
     }
 
     /// Tests a value with the parts of a constant, as a pattern that spells it out would.
@@ -191,9 +191,10 @@ pub const Product = struct {
         if (depth > nesting.limit) return error.PatternDepth;
         if (z.ts.tag(v) == .ct_int) {
             // As a literal of such a type, it covers nothing that can be listed.
-            if (!patterns.listed(z.ts, z.ts.field(v, .ct_int, .ty))) return z.code.append(z.a, .no);
+            if (!patterns.listable(z.ts, z.ts.field(v, .ct_int, .ty))) return z.code.append(z.a, .no);
             const n = patterns.position(z.ts, v);
-            return z.testField(col, try bounds(z.ts, z.b, q, z.ts.field(v, .ct_int, .ty)), .{ .lo = n, .end = n + 1 });
+            const all = try domain(z.ts, z.b, q, z.ts.field(v, .ct_int, .ty));
+            return z.testField(col, all.span, .{ .lo = n, .end = n + 1 });
         }
         if (z.ts.tag(v) != .ct_tree) return error.GapConstantPatternPart;
         const t = z.ts.field(v, .ct_tree, .ty);
@@ -209,7 +210,7 @@ pub const Product = struct {
                 return z.tree(q, parts[0].term(), col, depth + 1);
             },
             .slice => {
-                try z.testField(col, try bounds(z.ts, z.b, q, t), .{ .lo = parts.len, .end = parts.len + 1 });
+                try z.testField(col, (try domain(z.ts, z.b, q, t)).span, .{ .lo = parts.len, .end = parts.len + 1 });
                 for (parts, 0..) |part, i| {
                     z.front(col, i);
                     try z.tree(q, part.term(), try z.project(col, 0, i), depth + 1);
@@ -259,7 +260,7 @@ pub const Product = struct {
         const minimum = ps.len - @intFromBool(!fixed);
         const array = z.ts.tag(t) == .array;
         const len = if (array) z.ts.field(z.ts.field(t, .array, .len), .ct_int, .w0) else minimum;
-        const all = try bounds(z.ts, z.b, q, t);
+        const all = (try domain(z.ts, z.b, q, t)).span;
         if (array) {
             try z.code.append(z.a, .yes);
         } else {

@@ -6,8 +6,10 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
 const collect = @import("collect.zig");
+const attributes = @import("attrs.zig");
 const Crate = @import("crate.zig").Crate;
 const known = @import("../symbols.zig").known;
+const Overflowing = @import("../package/model.zig").Overflowing;
 const A = std.mem.Allocator;
 const Index = tree.Index;
 const Token = tree.Token;
@@ -16,6 +18,7 @@ const Res = d.Res;
 const ArrayList = std.ArrayList;
 const meta = std.meta;
 const testing = std.testing;
+const mem = std.mem;
 
 pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     const row = c.row(owner);
@@ -111,6 +114,8 @@ pub const Walk = struct {
     enclosing: ?ids.Def = null,
     /// Those before the closure that comes next.
     attrs: []const Place = &.{},
+    /// Nested definitions inherit the winning attribute from the crate's expanded list.
+    lint: ?struct { level: Overflowing, attr: *const [1]Place } = null,
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: ArrayList(Entry) = .empty,
@@ -224,8 +229,8 @@ pub const Walk = struct {
         const tok = token orelse return w.set(.inferred_lifetime);
         const k = w.key(tok, .lifetime);
         const word = w.c.symbols.get(k.name);
-        if (std.mem.eql(u8, word, "'_")) return w.set(.inferred_lifetime);
-        if (std.mem.eql(u8, word, "'static")) return w.set(.static_lifetime);
+        if (mem.eql(u8, word, "'_")) return w.set(.inferred_lifetime);
+        if (mem.eql(u8, word, "'static")) return w.set(.static_lifetime);
         if (w.heads.get(k)) |idx| {
             const e = w.stack.items[idx];
             if (e.res == .bound_lifetime) {
@@ -356,7 +361,27 @@ pub const Walk = struct {
         }
     }
 
+    /// Reads the attributes of the parameters of a signature without a body. As in rustc, what the last parameter with
+    /// an attribute says of a lint counts for all of it, and what those before it say does not. rustc then forgets
+    /// those of the function too, which is not copied.
+    fn heedSignature(w: *Walk, params: tree.List) !void {
+        const around = w.lint;
+        for (0..params.len) |i| {
+            // The attributes that a `cfg_attr` gives can move the lists.
+            const n = w.ast().list(params)[i];
+            const written = w.ast().leveling(n);
+            if (written.len == 0) continue;
+            const place: Place = .{ .buffer = w.at.buffer, .node = n };
+            const attrs = try w.enabled(place, written) orelse continue;
+            // rustc drops the `...` of a declaration.
+            if (w.ast().tag(n) == .param and w.ast().as(.param, n).ty == .none) continue;
+            w.lint = around;
+            try w.heed(place, attrs);
+        }
+    }
+
     fn function(w: *Walk, f: @FieldType(tree.Node, "item_fn")) !void {
+        if (f.body == .none) try w.heedSignature(f.params);
         // A lifetime used only in the output, or in a predicate, is early-bound.
         // Delay recording signature uses until the last constraint has been seen.
         if (f.generics != .none and w.ast().tag(f.generics) == .generics) {
@@ -543,7 +568,7 @@ pub const Walk = struct {
         if (r.res == .def and w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n))) == .blaze2027) {
             const home = w.c.home(r.res.def);
             for (home.langItems()) |item| {
-                if (item.def != r.res.def or !std.mem.eql(u8, home.text(item.name), "pin")) continue;
+                if (item.def != r.res.def or !mem.eql(u8, home.text(item.name), "pin")) continue;
                 try w.c.fault(
                     w.at,
                     .syntax,
@@ -770,7 +795,7 @@ pub const Walk = struct {
             w.at.node = w.ast().list(list)[i];
             switch (w.ast().get(w.at.node)) {
                 inline .stmt_macro, .item_macro_call => |x| {
-                    if (!try w.enabled(w.at, x.attrs)) continue;
+                    if (try w.enabled(w.at, x.attrs) == null) continue;
                     try w.expand(x.path, x.args, .stmts);
                 },
                 else => continue,
@@ -786,11 +811,27 @@ pub const Walk = struct {
         try w.visit(n);
     }
 
-    fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
-        if (l.len == 0) return true;
-        if (try @import("attrs.zig").read(w.c, p, l) != null) return true;
+    /// The attributes of a part of the body. Null if they leave it out.
+    fn enabled(w: *Walk, p: Place, l: tree.List) !?[]const Place {
+        if (l.len == 0) return &.{};
+        if (try attributes.read(w.c, p, l)) |found| return found.places;
         try w.c.inactive.put(w.c.work, p, {});
-        return false;
+        return null;
+    }
+
+    fn heed(w: *Walk, place: Place, attrs: []const Place) !void {
+        var level: ?Overflowing = null;
+        for (attrs, 0..) |at, i| {
+            const inner = w.c.overflow_levels.get(at) orelse continue;
+            level = Overflowing.scoped(level, inner);
+            if (w.lint == null or Overflowing.scoped(w.lint.?.level, inner) == inner)
+                w.lint = .{ .level = inner, .attr = attrs[i..][0..1] };
+        }
+        if (level) |local| try w.c.overflow_levels.put(w.c.a, place, local);
+    }
+
+    pub fn leveled(w: *const Walk) attributes.Attrs {
+        return if (w.lint) |lint| .{ .places = lint.attr } else .{};
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
@@ -840,10 +881,10 @@ pub const Walk = struct {
     }
 
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
-        return w.attributed(n, kind, .{});
+        return w.attributed(n, kind, if (kind == .anon_const) w.leveled() else .{});
     }
 
-    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: @import("attrs.zig").Attrs) !ids.Def {
+    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: attributes.Attrs) !ids.Def {
         return w.c.add(
             .{
                 .kind = kind,
@@ -959,6 +1000,8 @@ pub const Walk = struct {
         defer walker.barrier = barrier;
         const constants = walker.constants;
         defer walker.constants = constants;
+        const lint = walker.lint;
+        defer walker.lint = lint;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -1016,24 +1059,28 @@ pub const Walk = struct {
             },
             else => {},
         }
-        switch (node) {
-            inline .param,
-            .param_self,
-            .stmt_let,
+        const attrs: []const Place = switch (node) {
+            inline .param, .param_self => |x| if (walker.pattern != null)
+                try walker.enabled(walker.at, x.attrs) orelse return
+            else
+                // `heedSignature` has read them, and a `cfg_attr` has room for one time.
+                &.{},
+            inline .stmt_let,
             .stmt_expr,
             .stmt_macro,
             .arm,
             .pat_field,
             .expr_struct_field,
             .block,
-            => |x| if (!try walker.enabled(walker.at, x.attrs)) return,
-            .expr_attrs => |x| {
-                const attrs = try @import("attrs.zig").read(walker.c, walker.at, x.attrs) orelse
-                    return walker.c.inactive.put(walker.c.work, walker.at, {});
-                if (t.tag(x.value) == .expr_closure) walker.attrs = attrs.places;
+            .expr_attrs,
+            => |x| part: {
+                const found = try walker.enabled(walker.at, x.attrs) orelse return;
+                if (t.leveling(node_index).len != 0) try walker.heed(walker.at, found);
+                break :part found;
             },
-            else => {},
-        }
+            else => &.{},
+        };
+        if (node == .expr_attrs and t.tag(node.expr_attrs.value) == .expr_closure) walker.attrs = attrs;
         switch (node) {
             .item_fn,
             .item_struct,
@@ -1159,7 +1206,11 @@ pub const Walk = struct {
                 try walker.visit(p.ty);
                 try walker.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
-                if (walker.pattern != null) try walker.visit(p.pat);
+                if (walker.pattern != null) {
+                    // Its attributes are for its pattern.
+                    try walker.heed(walker.at, attrs);
+                    try walker.visit(p.pat);
+                }
             },
             .param_self => |p| {
                 if (p.by_ref == .yes) try walker.lifetime(p.lifetime.unwrap());
@@ -1240,6 +1291,7 @@ pub const Walk = struct {
                 defer walker.restore(checkpoint);
                 walker.barrier += 1;
                 defer walker.barrier -= 1;
+                if (tag == .ty_fn) try walker.heedSignature(p.params);
                 try walker.binder(p.binder);
                 try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {

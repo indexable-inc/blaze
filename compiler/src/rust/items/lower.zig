@@ -3,6 +3,7 @@ const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
@@ -438,7 +439,16 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (n == .none) return .no_args;
     const src = q.source(d);
     const tr = &src.tree;
-    if (tr.tag(n) == .pat_lit) return constant(q, d, c, tr.as(.pat_lit, n).value, base);
+    if (tr.tag(n) == .pat_lit) {
+        const value = tr.as(.pat_lit, n).value;
+        if (tr.tag(value) == .block) return constant(q, d, c, value, base);
+        // Nothing evaluates a bound, so it says here what the evaluation of a constant would say.
+        return try literal(q, d, value, base) catch |why| switch (why) {
+            error.TooLarge => q.gap(d, "range bound that is too large for its type"),
+            error.NoMinus => q.fail(d, "E0600"),
+            error.Mismatch => q.fail(d, mismatched_types),
+        };
+    }
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
     const p = try paths.resolved(q, d, path, "unresolved range pattern endpoint");
@@ -471,8 +481,11 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
-        .lit => return literal(q, d, value, expected, false),
-        .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
+        // One that the type refuses is evaluated below, which says why and hears the lint `overflowing_literals`.
+        .lit => if (try literal(q, d, value, expected)) |term| return term else |_| {},
+        .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) {
+            if (try literal(q, d, value, expected)) |term| return term else |_| {}
+        },
         .ty_path, .expr_path, .path => {
             const p = switch (tr.get(value)) {
                 inline .ty_path, .expr_path => |x| x.path,
@@ -518,82 +531,92 @@ fn braced(q: anytype, d: Def, n: Index) Index {
     return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
-fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
+/// Why a type refuses a literal. `NoMinus` is a minus for a type without one, or before what is no number.
+const Refused = error{ TooLarge, NoMinus, Mismatch };
+
+/// What a type makes of a literal, or of one behind a minus, or why it refuses it.
+fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty) Error!(Refused!ty.Const) {
+    return switch (bits(q, d, n, expected)) {
+        .value => |value| try numbers.integerTerm(q.types, expected, value),
+        .refused => |why| @as(Refused!ty.Const, why),
+        .invalid => |err| switch (err) {
+            error.Overflow => q.fail(d, "overflowing integer constant"),
+            error.InvalidCharacter => q.fail(d, "invalid integer constant"),
+            error.InvalidLiteral => q.fail(d, "invalid character literal"),
+            error.Untyped => q.fail(d, "unresolved integer constant type"),
+            error.NotScalar => q.gap(d, "non-scalar const literal"),
+        },
+    };
+}
+
+/// Only a typed refusal needs evaluation. The use reports an invalid literal directly.
+pub fn refused(q: anytype, d: Def) Error!bool {
+    return bits(q, d, q.column(d, .place).node, try q.typeOf(d)) == .refused;
+}
+
+const Bits = union(enum) {
+    value: u128,
+    refused: Refused,
+    invalid: error{ Overflow, InvalidCharacter, InvalidLiteral, Untyped, NotScalar },
+};
+
+fn bits(q: anytype, d: Def, n: Index, expected: ty.Ty) Bits {
+    const kind = q.types.get(expected);
+    const scalar = kind == .prim or kind == .arbitrary_int;
     const src = q.source(d);
-    const tok = @backingInt(src.tree.token(n));
+    const negative = src.tree.tag(n) == .expr_unary;
+    const tok = @backingInt(src.tree.token(if (negative) src.tree.as(.expr_unary, n).value else n));
     const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
-    const scaled = if (tag == .int_lit or tag == .float_lit)
-        @import("../syntax/scale.zig").parse(text) catch return q.fail(d, "invalid integer constant")
-    else
-        null;
-    var value: u128 = scaled orelse switch (tag) {
+    const parsed = magnitude(tag, text, kind) catch |err| return switch (err) {
+        error.Mismatch => .{ .refused = error.Mismatch },
+        else => |why| .{ .invalid = why },
+    };
+    if (parsed) |value| {
+        if (!scalar) return .{ .invalid = error.Untyped };
+        const int = numbers.integer(q.types, expected) orelse return .{ .refused = error.Mismatch };
+        if (negative and !int.signed) return .{ .refused = error.NoMinus };
+        if (!int.fits(value, negative)) return .{ .refused = error.TooLarge };
+        return .{ .value = if (negative) 0 -% value else value };
+    }
+    if (negative and tag != .float_lit) return .{ .refused = error.NoMinus };
+    const own: ty.Prim = switch (tag) {
+        .kw_true, .kw_false => .bool,
+        .char_lit => .char,
+        .byte_lit => .u8,
+        else => return if (scalar) .{ .refused = error.Mismatch } else .{ .invalid = error.NotScalar },
+    };
+    if (expected != ty.Term.prim(own)) return .{ .refused = error.Mismatch };
+    const value: u128 = switch (tag) {
         .kw_true => 1,
         .kw_false => 0,
-        .int_lit => number(text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {
-            error.Overflow => "overflowing integer constant",
-            error.InvalidCharacter => "invalid integer constant",
-            error.Mismatch => mismatched_types,
-        }),
-        .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse
-            return q.fail(d, "invalid character literal"),
-        else => return q.gap(d, "non-scalar const literal"),
+        else => @import("../syntax/lexer.zig").charValue(text) orelse return .{ .invalid = error.InvalidLiteral },
     };
-    if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, mismatched_types);
-    if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, mismatched_types);
-    if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, mismatched_types);
-    if (tag == .int_lit or scaled != null) {
-        const kind = q.types.get(expected);
-        if (kind != .prim) return q.fail(d, "unresolved integer constant type");
-        const width: u8 = switch (kind.prim) {
-            .u8, .i8 => 8,
-            .u16, .i16 => 16,
-            .u32, .i32 => 32,
-            .u64, .i64 => 64,
-            .u128, .i128 => 128,
-            .usize, .isize => 0,
-            else => return q.fail(d, mismatched_types),
-        };
-        const signed = @tagName(kind.prim)[0] == 'i';
-        if (negative and !signed) return q.fail(d, "E0600");
-        if (width != 0) {
-            const mask = @as(u128, math.maxInt(u128)) >> @as(u7, @intCast(128 - width));
-            const max = if (signed) (mask >> 1) + @as(u128, @intFromBool(negative)) else mask;
-            if (value > max) return q.fail(d, "overflowing integer constant");
-        }
-        if (negative) value = 0 -% value;
-    } else if (negative) return q.fail(d, "E0600");
-    return q.types.make(.{ .ct_int = .{
-        .ty = expected,
-        .w0 = @truncate(value),
-        .w1 = @truncate(value >> 32),
-        .w2 = @truncate(value >> 64),
-        .w3 = @truncate(value >> 96),
-    } });
+    return .{ .value = value };
+}
+
+/// The number that the text of a literal says, before a minus. Null for a literal that is no integer.
+fn magnitude(
+    tag: @import("../syntax/tokens.zig").Tag,
+    text: []const u8,
+    expected: ty.Kind,
+) error{ Overflow, InvalidCharacter, Mismatch }!?u128 {
+    if (tag != .int_lit and tag != .float_lit) return null;
+    if (@import("../syntax/scale.zig").parse(text) catch return error.InvalidCharacter) |n| return n;
+    return if (tag == .int_lit) try number(text, expected) else null;
 }
 
 fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter, Mismatch }!u128 {
-    const suffix = mem.findAny(u8, text, "ui") orelse text.len;
-    if (suffix != text.len and (expected != .prim or !mem.eql(u8, text[suffix..], @tagName(expected.prim)))) {
-        return error.Mismatch;
+    const n = @import("../names/defs.zig").number(text, .int_lit);
+    if (n.primitive) |p| {
+        if (expected != .prim or expected.prim != p) return error.Mismatch;
     }
-    const digits = text[0..suffix];
-    const base: u8 = if (digits.len > 1 and digits[0] == '0') switch (digits[1]) {
-        'x' => 16,
-        'b' => 2,
-        'o' => 8,
-        else => 10,
-    } else 10;
-    var seen = false;
-    var value: u128 = 0;
-    for (digits[if (base == 10) @as(usize, 0) else 2..]) |ch| {
-        if (ch == '_') continue;
-        const digit = try std.fmt.charToDigit(ch, base);
-        value = try math.add(u128, try math.mul(u128, value, base), digit);
-        seen = true;
+    if (n.width) |width| {
+        if (expected != .arbitrary_int) return error.Mismatch;
+        const want = expected.arbitrary_int.value;
+        if (width.bits != want.bits or width.signed != want.signed) return error.Mismatch;
     }
-    if (!seen) return error.InvalidCharacter;
-    return value;
+    return n.magnitude(text);
 }
 
 const Captures = struct {

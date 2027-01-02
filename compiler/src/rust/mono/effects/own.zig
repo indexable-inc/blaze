@@ -205,7 +205,7 @@ pub const Definitions = struct {
             const left = rows[i] & ~sum;
             if (left == 0) continue;
             queue.out.at = f.def;
-            queue.out.fault = try std.fmt.allocPrint(queue.a, "Nobody answers for {s} in {s}", .{
+            queue.out.said.fault = try std.fmt.allocPrint(queue.a, "Nobody answers for {s} in {s}", .{
                 row.word(@fromBackingInt(@intCast(@ctz(left)))),
                 queue.q.text(queue.q.name(f.def)),
             });
@@ -243,12 +243,8 @@ pub const Definitions = struct {
     fn find(context: *anyopaque, t: T) error{OutOfMemory}!?u32 {
         const queue: *Queue = @ptrCast(@alignCast(context));
         // A name that means nothing here is no fault of the program.
-        const fault = queue.out.fault;
-        const step = queue.out.step;
-        defer {
-            queue.out.fault = fault;
-            queue.out.step = step;
-        }
+        const prior = queue.out.said.take();
+        defer queue.out.said = prior;
         return numbered(queue, t) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
     }
 

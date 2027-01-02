@@ -3,6 +3,8 @@
 const std = @import("std");
 const ty = @import("ty.zig");
 const ids = @import("../ids.zig");
+const numbers = @import("numbers.zig");
+const escape = @import("escape.zig");
 const Def = ids.Def;
 const Term = ty.Term;
 const Io = std.Io;
@@ -210,18 +212,16 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) Io.Writer.Error!voi
         .re_bound => |x| try w.print("'b{d}.{d}", .{ x.depth, x.index }),
         .re_placeholder => |x| try w.print("'!{d}", .{x.index}),
         .ct_int => |x| {
-            const low = @as(u64, x.w1) << 32 | x.w0;
-            if (x.w2 | x.w3 == 0) {
-                try w.print("{d}", .{low});
-            } else {
-                try w.print("0x{x}", .{@as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | low});
-            }
+            const number = numbers.value(ts, x);
+            if (x.ty == Term.bool) return w.print("{}", .{number != 0});
+            if (x.ty == Term.prim(.char)) return escape.character(w, @intCast(number));
+            try w.print("{d}", .{number});
         },
         .ct_tree => |x| {
             try term(w, ts, q, x.ty, n);
             try generics(w, ts, q, ts.items(x.fields), n);
         },
-        .ct_str => |x| try w.print("\"{s}\"", .{q.text(x.text)}),
+        .ct_str => |x| try escape.string(w, q.text(x.text)),
         .ct_unevaluated => |x| {
             const word = q.text(q.name(x.def));
             try w.print("const {s}", .{if (word.len == 0) "{..}" else word});
@@ -317,27 +317,28 @@ fn list(w: W, ts: ty.Types, q: anytype, args: []const ty.Arg, n: u32) !void {
     }
 }
 
+const TestNames = struct {
+    pub fn text(_: @This(), s: ids.Symbol) []const u8 {
+        return switch (@backingInt(s)) {
+            1 => "Map",
+            2 => "Iterator",
+            3 => "Item",
+            4 => "a \"b\"\n",
+            else => "T",
+        };
+    }
+
+    pub fn name(_: @This(), d: Def) ids.Symbol {
+        return @fromBackingInt(d.index);
+    }
+
+    pub fn parent(_: @This(), _: Def) ?Def {
+        return .{ .crate = 0, .index = 2 };
+    }
+};
+
 test "rust.types.show prints predicates with generics and leaves erased regions out" {
     const t = std.testing;
-    const Symbol = ids.Symbol;
-    const Q = struct {
-        pub fn text(_: @This(), s: Symbol) []const u8 {
-            return switch (@backingInt(s)) {
-                1 => "Map",
-                2 => "Iterator",
-                3 => "Item",
-                else => "T",
-            };
-        }
-
-        pub fn name(_: @This(), d: Def) Symbol {
-            return @fromBackingInt(d.index);
-        }
-
-        pub fn parent(_: @This(), _: Def) ?Def {
-            return .{ .crate = 0, .index = 2 };
-        }
-    };
     const global = try t.allocator.create(ty.Global);
     defer t.allocator.destroy(global);
     try global.init(t.allocator);
@@ -362,7 +363,7 @@ test "rust.types.show prints predicates with generics and leaves erased regions 
     try write(
         &out.writer,
         ts,
-        Q{},
+        TestNames{},
         try ts.make(.{ .is_projection = .{
             .regions = 1,
             .def = .{ .crate = 0, .index = 3 },
@@ -374,7 +375,7 @@ test "rust.types.show prints predicates with generics and leaves erased regions 
     try write(
         &out.writer,
         ts,
-        Q{},
+        TestNames{},
         try ts.make(.{ .is_trait = .{
             .regions = 0,
             .trait = .{ .crate = 0, .index = 2 },
@@ -387,4 +388,36 @@ test "rust.types.show prints predicates with generics and leaves erased regions 
         "for<1> <Map<&mut ?int> as Iterator>::Item == (); Map<&mut ?int>: [const] Iterator",
         out.written(),
     );
+}
+
+test "rust.types.show prints a const argument as it is written" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    var out = Io.Writer.Allocating.init(a);
+    const small = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 7, .signed = true } } });
+    const most = std.math.maxInt(u128);
+    for ([_]struct { Term, u128, []const u8 }{
+        .{ .prim(.i8), most, "-1" },
+        .{ .prim(.i8), 5, "5" },
+        .{ small, most, "-1" },
+        .{ .prim(.isize), most, "-1" },
+        .{ .prim(.i128), 1 << 127, "-170141183460469231731687303715884105728" },
+        .{ .prim(.u128), most, "340282366920938463463374607431768211455" },
+        .{ .prim(.char), '\n', "'\\n'" },
+        .{ .bool, 1, "true" },
+        .{ .bool, 0, "false" },
+    }) |case| {
+        const of, const bits, const expected = case;
+        out.clearRetainingCapacity();
+        try write(&out.writer, ts, TestNames{}, try numbers.integerTerm(ts, of, bits));
+        try t.expectEqualStrings(expected, out.written());
+    }
+    out.clearRetainingCapacity();
+    try write(&out.writer, ts, TestNames{}, try ts.make(.{ .ct_str = .{ .text = @fromBackingInt(4) } }));
+    try t.expectEqualStrings("\"a \\\"b\\\"\\n\"", out.written());
 }

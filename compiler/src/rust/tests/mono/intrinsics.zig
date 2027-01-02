@@ -535,7 +535,7 @@ test "rust.code a type's identity does not depend on what else a build holds" {
         const main =
             " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{struct L; id::<(W<inner::Deep>,&'static (dyn Shape+X+Y),L,Opt<u8>)>() as i32}";
         var product: mono.Product = .{};
-        errdefer debug.print("{?s}: {s}\n", .{ product.fault, items });
+        errdefer debug.print("{?s}: {s}\n", .{ product.said.fault, items });
         try @import("../../compile.zig").single(
             a,
             try mem.concat(a, u8, &.{ core, items, reflective, main }),
@@ -676,7 +676,7 @@ test "rust.code refuses the filled values that rustc refuses" {
             const got = if (@import("../../compile.zig").single(a, text, null, &product)) true else |err| switch (err) {
                 error.UnreachableExecuted => false,
                 else => {
-                    debug.print("{t} {?s}: {s} {s}\n", .{ err, product.fault, name, case[0] });
+                    debug.print("{t} {?s}: {s} {s}\n", .{ err, product.said.fault, name, case[0] });
                     failed += 1;
                     continue;
                 },

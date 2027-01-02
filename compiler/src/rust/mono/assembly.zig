@@ -6,6 +6,7 @@ const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const code = @import("../code/lower.zig");
@@ -239,7 +240,7 @@ pub const Block = struct {
             else outside: {
                 const name = b.o.outside.items[ref.symbol - b.o.symbols];
                 break :outside try provided(queue, name, depth) orelse {
-                    queue.out.fault = try fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
+                    queue.out.said.fault = try fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
                     return error.GapExternalAssemblySymbol;
                 };
             };
@@ -270,7 +271,7 @@ pub const Block = struct {
 /// The text says which instruction or operand the assembler does not know.
 pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    queue.out.fault = try fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{
+    queue.out.said.fault = try fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{
         @errorName(err),
         if (o.fault.len == 0) "" else ": ",
         o.fault,
@@ -356,7 +357,7 @@ pub const Globals = struct {
         // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
         for (b.o.weak.items) |name| {
             if (!Sections.bounds(queue.q.db.crates.inReuseKey()[d.crate], name)) {
-                queue.out.fault = try fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
+                queue.out.said.fault = try fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
                 return error.GapAssembly;
             }
         }
@@ -374,7 +375,7 @@ pub const Globals = struct {
     }
 
     fn duplicate(queue: anytype, name: []const u8) anyerror {
-        queue.out.fault = try fmt.allocPrint(queue.a, "DuplicateAssemblySymbol {s}", .{name});
+        queue.out.said.fault = try fmt.allocPrint(queue.a, "DuplicateAssemblySymbol {s}", .{name});
         return error.DuplicateAssemblySymbol;
     }
 
@@ -424,15 +425,8 @@ pub fn slot(queue: anytype, all: T, index: u32) !maker.Slot {
 
 fn digits(a: Allocator, ts: ty.Types, t: T, bits: u128) ![]const u8 {
     if (ts.tag(t) != .prim) return error.GapAssemblyConstant;
-    return switch (ts.get(t).prim) {
-        .i8 => fmt.allocPrint(a, "{d}", .{@as(i8, @bitCast(@as(u8, @truncate(bits))))}),
-        .i16 => fmt.allocPrint(a, "{d}", .{@as(i16, @bitCast(@as(u16, @truncate(bits))))}),
-        .i32 => fmt.allocPrint(a, "{d}", .{@as(i32, @bitCast(@as(u32, @truncate(bits))))}),
-        .i64, .isize => fmt.allocPrint(a, "{d}", .{@as(i64, @bitCast(@as(u64, @truncate(bits))))}),
-        .i128 => fmt.allocPrint(a, "{d}", .{@as(i128, @bitCast(bits))}),
-        .u8, .u16, .u32, .u64, .u128, .usize => fmt.allocPrint(a, "{d}", .{bits}),
-        else => error.GapAssemblyConstant,
-    };
+    const int = numbers.integer(ts, t) orelse return error.GapAssemblyConstant;
+    return fmt.allocPrint(a, "{d}", .{int.wrap(bits)});
 }
 
 const Symbol = union(enum) {

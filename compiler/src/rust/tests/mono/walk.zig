@@ -190,7 +190,7 @@ test "rust.code nothing asks for the next value in a loop over a walk" {
         defer arena.deinit();
         const a = arena.allocator();
         var product: mono.Product = .{};
-        errdefer std.debug.print("fault {?s}\n", .{product.fault});
+        errdefer std.debug.print("fault {?s}\n", .{product.said.fault});
         try compile.singleEdition(
             a,
             try std.mem.concat(a, u8, &.{ prelude, src, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" }),

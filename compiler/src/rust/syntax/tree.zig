@@ -724,6 +724,23 @@ pub const Tree = struct {
         return n;
     }
 
+    /// The attributes of `n` that can set the level of a lint for what is in it. Those of a macro call set none.
+    pub fn leveling(self: *const Tree, n: Index) List {
+        return switch (self.get(n)) {
+            .stmt_macro => .{},
+            inline .stmt_expr, .expr_attrs => |x| if (self.tag(x.value) == .expr_macro) .{} else x.attrs,
+            inline else => |x| if (@hasField(@TypeOf(x), "attrs")) x.attrs else .{},
+        };
+    }
+
+    /// The path of the attribute `n`, if that is one word.
+    pub fn attributeWord(self: *const Tree, n: Index) ?Token {
+        if (self.tag(n) != .attr) return null;
+        const path = self.as(.path, self.as(.attr, n).path);
+        if (path.global == .yes or path.segments.len != 1) return null;
+        return self.token(self.list(path.segments)[0]);
+    }
+
     pub fn list(self: *const Tree, l: List) []const Index {
         return self.lists.items[l.start..][0..l.len];
     }

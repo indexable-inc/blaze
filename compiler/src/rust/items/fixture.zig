@@ -228,8 +228,9 @@ pub const Crate = struct {
         for (tree.list(list)) |n| {
             if (tree.tag(n) != .attr) continue;
             try c.entries.items[d.index].attrs.append(c.a, place(n));
+            const word = tree.attributeWord(n) orelse continue;
+            if (!mem.eql(u8, c.symbols.get(c.sym(word)), "lang")) continue;
             const attr = tree.as(.attr, n);
-            if (!mem.eql(u8, c.symbols.get(c.sym(tree.token(attr.path))), "lang")) continue;
             const start = @backingInt(attr.args.start);
             if (start + 2 != @backingInt(attr.args.end)) return error.BadLang;
             const value = c.symbols.get(c.source.tokens.text.at(start + 1));

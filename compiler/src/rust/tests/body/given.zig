@@ -32,7 +32,7 @@ test "rust.ext_types a using parameter comes from its scope or is refused" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer std.debug.print("{s}\n{?s}\n", .{ case[0], out.fault });
+        errdefer std.debug.print("{s}\n{?s}\n", .{ case[0], out.said.fault });
         const r = @import("../../compile.zig").singleEdition(
             a,
             try std.mem.concat(a, u8, &.{ head, case[0], prelude, main }),
@@ -42,7 +42,7 @@ test "rust.ext_types a using parameter comes from its scope or is refused" {
         );
         if (case[1]) |want| {
             if (r) |_| return error.Accepted else |_| {}
-            try testing.expect(std.mem.startsWith(u8, out.fault orelse "", want));
+            try testing.expect(std.mem.startsWith(u8, out.said.fault orelse "", want));
         } else try r;
     }
 }

@@ -352,7 +352,7 @@ const Domain = struct {
         const p = ty.primOf(t) orelse return null;
         if (p == .char) return null;
         const r = primRange(p, word) orelse return null;
-        return .{ .lo = r.lo, .hi = r.hi, .boolean = p == .bool };
+        return .{ .lo = r.lo, .hi = r.last(), .boolean = p == .bool };
     }
 
     fn fit(d: Domain, x: Int) ?Int {

@@ -96,6 +96,9 @@ test "rust.body the lint for numbers that do not fit is heard as rustc hears it"
         .{ "#[warn(overflowing_literals)] fn f()->u8{256}", true },
         .{ "#[allow(unused, overflowing_literals, reason=\"x\")] fn f()->u8{256}", true },
         .{ "#[allow(unused)] fn f()->u8{256}", false },
+        .{ "#[allow(clippy::overflowing_literals)] fn f()->u8{256}", false },
+        .{ "fn f(){#[cfg_attr(all(),allow(clippy::overflowing_literals))] let _:u8=256;}", false },
+        .{ "#[allow(clippy::other,overflowing_literals)] fn f()->u8{256}", true },
         .{ "#![allow(overflowing_literals)] fn f()->i32{0xffff_ffff}", true },
         .{ "#![allow(overflowing_literals)] #[deny(overflowing_literals)] fn f()->i32{0xffff_ffff}", false },
         .{ "#![deny(overflowing_literals)] #[allow(overflowing_literals)] fn f()->u8{256}", true },
@@ -119,6 +122,24 @@ test "rust.body the lint for numbers that do not fit is heard as rustc hears it"
         .{ "fn f(x:u8)->u8{match x{#[allow(overflowing_literals)] 0=>256,_=>0}}", true },
         .{ "fn f(x:u8)->u8{match x{#[allow(overflowing_literals)] 0=>1,_=>256}}", false },
         .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{256=>1,_=>0}}", true },
+        .{ "fn f(#[allow(overflowing_literals)] (_|256):u8){}", true },
+        .{ "fn f(#[allow(overflowing_literals)] _:u8,(_|256):u8){}", false },
+        .{ "fn f(){let _=|#[allow(overflowing_literals)] (_|256):u8|{};}", true },
+        .{ "fn f(){let _=|#[allow(overflowing_literals)] _:u8|256u8;}", false },
+        .{ "fn f()->S{S{#[allow(overflowing_literals)] x:256,y:0}} struct S{x:u8,y:u8}", true },
+        .{ "fn f()->S{S{#[allow(overflowing_literals)] x:0,y:256}} struct S{x:u8,y:u8}", false },
+        .{ "fn f(){#[cfg_attr(all(),allow(overflowing_literals))] let _:u8=256;}", true },
+        .{ "fn f(){#[cfg_attr(any(),allow(overflowing_literals))] let _:u8=256;}", false },
+        .{
+            "fn f()->S{S{#[allow(overflowing_literals)] #[cfg_attr(all(),deny(overflowing_literals))] x:256}} struct S{x:u8}",
+            false,
+        },
+        .{
+            "fn f()->S{S{#[allow(overflowing_literals)] #[cfg_attr(any(),deny(overflowing_literals))] x:256}} struct S{x:u8}",
+            true,
+        },
+        // One on the field of a pattern does not count for a literal, as in rustc.
+        .{ "fn f(s:S){match s{S{#[allow(overflowing_literals)] x:256}=>{},_=>{}}} struct S{x:u8}", false },
         // A range is not a matter of a lint.
         .{ "#[allow(overflowing_literals)] fn f(x:u8)->u8{match x{0..=256=>1,_=>0}}", false },
         .{ "macro_rules! big{()=>{256}} fn f()->u8{big!()}", false },
@@ -164,7 +185,7 @@ test "rust.ext_types scaled literals run natively" {
         const a = arena.allocator();
         const source = try mem.concat(a, u8, &.{ header, case[1], entry, case[2], " }" });
         var out: rust.mono.Product = .{};
-        errdefer debug.print("{s} {s}: {?s}\n", .{ case[1], case[2], out.fault });
+        errdefer debug.print("{s} {s}: {?s}\n", .{ case[1], case[2], out.said.fault });
         try rust.compile.single(a, source, null, &out);
         const code = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);

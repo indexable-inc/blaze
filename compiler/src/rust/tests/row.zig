@@ -74,7 +74,7 @@ test "rust.ext_row a field argument to a non-callable parameter is a type mismat
     const got = if (rust.compile.single(arena.allocator(), source, null, &out)) |_|
         "accepted"
     else |err|
-        out.fault orelse @errorName(err);
+        out.said.fault orelse @errorName(err);
     try std.testing.expectEqualStrings(
         "mismatched_types",
         got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len],

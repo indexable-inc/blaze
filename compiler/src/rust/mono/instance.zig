@@ -350,8 +350,8 @@ fn value(queue: *Queue, generic: *const Stored, k: *const cfg.Constant, args: T,
     if (queue.ts.tag(k.ty) == .fn_def and try queue.dispatch.intrinsic(queue, k.ty)) return;
     switch (k.value) {
         .item => |key| if (key.promoted != null) {
-            errdefer if (queue.out.constant == @TypeOf(key.def).none) {
-                queue.out.constant = key.def;
+            errdefer if (queue.out.said.constant == @TypeOf(key.def).none) {
+                queue.out.said.constant = key.def;
             };
             std.debug.assert(key.args == args);
             try queue.promote(generic, key, depth);

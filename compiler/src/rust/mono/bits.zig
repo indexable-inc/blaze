@@ -2,6 +2,7 @@
 //! machine instruction, so every back end and the evaluator agree on them.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const g = @import("../flow/graph.zig");
 const T = ty.Term;
 
@@ -10,28 +11,16 @@ pub const Op = @import("../code/lanes.zig").Bit;
 const Int = struct { bits: u8, signed: bool, unsigned: T };
 
 pub fn int(ts: ty.Types, t: T) !Int {
-    if (ts.tag(t) == .arbitrary_int) {
-        const v = ts.get(t).arbitrary_int.value;
-        return .{
-            .bits = v.bits,
-            .signed = v.signed,
-            .unsigned = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = v.bits, .signed = false } } }),
-        };
-    }
-    if (ts.tag(t) != .prim) return error.GapNonInteger;
-    return switch (ts.fixed(ts.get(t).prim)) {
-        .u8 => .{ .bits = 8, .signed = false, .unsigned = t },
-        .u16 => .{ .bits = 16, .signed = false, .unsigned = t },
-        .u32 => .{ .bits = 32, .signed = false, .unsigned = t },
-        .u64 => .{ .bits = 64, .signed = false, .unsigned = t },
-        .u128 => .{ .bits = 128, .signed = false, .unsigned = t },
-        .i8 => .{ .bits = 8, .signed = true, .unsigned = .prim(.u8) },
-        .i16 => .{ .bits = 16, .signed = true, .unsigned = .prim(.u16) },
-        .i32 => .{ .bits = 32, .signed = true, .unsigned = .prim(.u32) },
-        .i64 => .{ .bits = 64, .signed = true, .unsigned = .prim(.u64) },
-        .i128 => .{ .bits = 128, .signed = true, .unsigned = .prim(.u128) },
-        .bool, .char, .str, .never, .f16, .f32, .f64, .f128, .isize, .usize => error.GapNonInteger,
+    const k = numbers.integer(ts, t) orelse return error.GapNonInteger;
+    const unsigned: T = if (!k.signed) t else switch (k.bits) {
+        8 => .prim(.u8),
+        16 => .prim(.u16),
+        32 => .prim(.u32),
+        64 => .prim(.u64),
+        128 => .prim(.u128),
+        else => try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = @intCast(k.bits), .signed = false } } }),
     };
+    return .{ .bits = k.bits, .signed = k.signed, .unsigned = unsigned };
 }
 
 /// The back end has its own rotation of two machine words.

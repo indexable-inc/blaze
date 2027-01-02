@@ -75,7 +75,7 @@ const Built = struct {
             .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
             .kept = if (mode == .instances) try kept.keeper() else null,
         };
-        errdefer std.debug.print("fault {?s}\n", .{product.fault});
+        errdefer std.debug.print("fault {?s}\n", .{product.said.fault});
         try mono.fromDatabase(mem, &db, c, pool, &product, null);
         kept.watch(if (mode == .omit_owners) &.{} else product.owners);
         _ = try kept.finish(mem);

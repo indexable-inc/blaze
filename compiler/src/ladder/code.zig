@@ -69,9 +69,9 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
     const start = now();
     var out: mono.Product = .{};
     compile.single(a, src, null, &out) catch |err| {
-        if (out.constant != ids.Def.none) try w.print("constant {d} used by ", .{out.constant.index});
+        if (out.said.constant != ids.Def.none) try w.print("constant {d} used by ", .{out.said.constant.index});
         if (out.at != ids.Def.none) try w.print("definition {d}: ", .{out.at.index});
-        try w.print("{s}\n", .{out.fault orelse @errorName(err)});
+        try w.print("{s}\n", .{out.said.fault orelse @errorName(err)});
         return 1;
     };
     var hits: usize = 0;
@@ -209,7 +209,7 @@ const Batch = struct {
         if (!mem.eql(u8, src, f.source)) return error.GapConfinedRunner;
         var product: mono.Product = .{};
         compile.single(a, f.source, null, &product) catch |err| {
-            try w.print("{s} at definition {d}\n", .{ product.fault orelse @errorName(err), product.at.index });
+            try w.print("{s} at definition {d}\n", .{ product.said.fault orelse @errorName(err), product.at.index });
             return err;
         };
         const image = try pipeline.emit(a, .aarch64_macos, &product.module, .build);

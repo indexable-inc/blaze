@@ -226,3 +226,44 @@ test "rust.flow a head borrowing a guard names the guard, a vector of integers c
         try std.testing.expect(found);
     }
 }
+
+test "rust.flow a switch tests a constant's number as it tests a literal's" {
+    const std = @import("std");
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "(-1,true)", "LOW" }) |pattern| {
+        const text = try std.fmt.allocPrint(
+            a,
+            "fn f(x:(i8,bool))->u8{{match x {{{s}=>1,_=>0}}}} const LOW:(i8,bool)=(-1,true); #[lang=\"sized\"] trait S{{}} #[lang=\"copy\"] trait C{{}}",
+            .{pattern},
+        );
+        const body = (try (try @import("../flow.zig").single(a, text)).out).body;
+        for (body.blocks) |block| {
+            if (block.terminator != .switch_int) continue;
+            try t.expectEqual(0xff, body.targets[block.terminator.switch_int.targets.start].value);
+            break;
+        } else return error.MissingSwitch;
+    }
+}
+
+test "rust.flow a guard behind ranges that share no number is made once, also where one of them crosses zero" {
+    const std = @import("std");
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var guards: [3]usize = @splat(0);
+    for ([_][]const u8{ "0..=1|5", "-1..=1|5", "-1..=5|5" }, &guards) |pattern, *n| {
+        const text = try std.fmt.allocPrint(
+            a,
+            "fn f(x:i32)->u8{{match x {{{s} if g()=>1,_=>0}}}} fn g()->bool{{true}} " ++
+                "#[lang=\"sized\"] trait S{{}} #[lang=\"copy\"] trait C{{}}",
+            .{pattern},
+        );
+        const body = (try (try @import("../flow.zig").single(a, text)).out).body;
+        for (body.blocks) |block| n.* += @intFromBool(block.terminator == .call);
+    }
+    try t.expectEqualSlices(usize, &.{ 1, 1, 2 }, &guards);
+}

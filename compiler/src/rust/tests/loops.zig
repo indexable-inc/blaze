@@ -40,7 +40,7 @@ fn vectors(source: []const u8) !usize {
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
-    errdefer std.debug.print("{s}\nfault {?s}\n", .{ source, product.fault });
+    errdefer std.debug.print("{s}\nfault {?s}\n", .{ source, product.said.fault });
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ let x=[9u8,8,7,6]; kept(&x,3) as i32 }";
     try compile.single(a, try std.mem.concat(a, u8, &.{ library, source, entry }), null, &product);
     _ = try opt.optimizeModuleWithOptions(a, &product.module, .{ .vectors = true });
@@ -101,7 +101,7 @@ test "rust.loops a walk by addresses gives what it did for every length" {
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
-    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    errdefer std.debug.print("fault {?s}\n", .{product.said.fault});
     try compile.single(a, library ++ source, null, &product);
     try @import("../../codegen/tests/calling.zig").optimize(a, &product.module);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);

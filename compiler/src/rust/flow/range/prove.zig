@@ -7,6 +7,7 @@ const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
+const numbers = @import("../../types/numbers.zig");
 const layout = @import("../../layout/mod.zig");
 const flow = @import("../fault.zig");
 const terms = @import("terms.zig");
@@ -83,19 +84,11 @@ pub const Clause = struct {
 
 const State = struct { cells: []Id, facts: terms.Facts };
 
-pub fn primRange(p: ty.Prim, word: u8) ?struct { lo: i130, hi: i130 } {
+pub fn primRange(p: ty.Prim, word: u8) ?numbers.Span {
     return switch (p) {
-        .bool => .{ .lo = 0, .hi = 1 },
-        .char => .{ .lo = 0, .hi = 0x10ffff },
-        .u8, .u16, .u32, .u64, .u128, .usize => .{
-            .lo = 0,
-            .hi = (@as(i130, 1) << @intCast(layout.primitive(p, word).size * 8)) - 1,
-        },
-        .i8, .i16, .i32, .i64, .i128, .isize => blk: {
-            const top = @as(i130, 1) << @intCast(layout.primitive(p, word).size * 8 - 1);
-            break :blk .{ .lo = -top, .hi = top - 1 };
-        },
-        .str, .never, .f16, .f32, .f64, .f128 => null,
+        .bool => .{ .lo = 0, .end = 2 },
+        .char => .{ .lo = 0, .end = 0x110000 },
+        else => (numbers.ofPrim(p, word) orelse return null).range(),
     };
 }
 
@@ -140,7 +133,7 @@ fn Walk(comptime Q: type) type {
 
         fn typeRange(w: *W, t: T) struct { lo: i130, hi: i130 } {
             if (w.ts.tag(t) == .prim) {
-                if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.hi };
+                if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.last() };
             }
             // Pointers, records and floats have identity, not order.
             return .{ .lo = math.minInt(i130), .hi = math.maxInt(i130) };
@@ -526,12 +519,7 @@ fn Walk(comptime Q: type) type {
             }
             if (term) |v| {
                 if (w.ts.tag(v) == .ct_int and w.integer(k.ty)) {
-                    const c = w.ts.get(v).ct_int;
-                    const bits = @as(u128, c.w0) |
-                        @as(u128, c.w1) << 32 |
-                        @as(u128, c.w2) << 64 |
-                        @as(u128, c.w3) << 96;
-                    return w.t.int(w.signed(k.ty, bits));
+                    return w.t.int(numbers.value(w.ts, w.ts.get(v).ct_int));
                 }
                 return w.t.make(.{ .kind = .constant, .a = @backingInt(v), .lo = r.lo, .hi = r.hi });
             }
@@ -540,15 +528,6 @@ fn Walk(comptime Q: type) type {
                 return w.t.make(.{ .kind = .fat, .a = @backingInt(try w.t.int(len)), .lo = r.lo, .hi = r.hi });
             }
             return w.t.make(.{ .kind = .free, .a = w.point, .b = none, .lo = r.lo, .hi = r.hi });
-        }
-
-        fn signed(w: *W, t: T, bits: u128) i130 {
-            const p = w.ts.get(t).prim;
-            const r = primRange(p, w.ts.word()).?;
-            if (r.lo == 0) return @min(@as(i130, bits), r.hi);
-            const width: u8 = @intCast(layout.primitive(p, w.ts.word()).size * 8);
-            const low = @as(i130, bits) & ((@as(i130, 1) << width) - 1);
-            return if (low > r.hi) low - (@as(i130, 1) << width) else low;
         }
 
         fn typeOf(w: *W, op: g.Operand) !T {
@@ -930,9 +909,9 @@ fn Walk(comptime Q: type) type {
             else
                 0;
             const hi = if (least == 0)
-                primRange(.usize, w.ts.word()).?.hi
+                primRange(.usize, w.ts.word()).?.last()
             else
-                @divTrunc(primRange(.isize, w.ts.word()).?.hi, @as(i130, @intCast(least)));
+                @divTrunc(primRange(.isize, w.ts.word()).?.last(), @as(i130, @intCast(least)));
             return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = hi });
         }
 
@@ -987,7 +966,7 @@ fn Walk(comptime Q: type) type {
                 const high: Id = @fromBackingInt(k.b);
                 w.t.ask();
                 if (w.t.gap(&w.now.facts, low, high, terms.Terms.deep) <= 0)
-                    return try w.t.op(.sub, high, low, 0, primRange(.usize, w.ts.word()).?.hi);
+                    return try w.t.op(.sub, high, low, 0, primRange(.usize, w.ts.word()).?.last());
             }
             return null;
         }
@@ -1376,11 +1355,10 @@ fn Walk(comptime Q: type) type {
                 .switch_int => |x| {
                     const v = try w.value(x.value);
                     const list = w.b.targets[x.targets.start..][0..x.targets.len];
-                    const number = w.integer(x.ty);
                     var rest: State = .{ .cells = w.now.cells, .facts = try w.now.facts.clone(w.a) };
                     var possible = true;
                     for (list) |to| {
-                        const n: N = if (number) w.signed(x.ty, to.value) else @intCast(to.value);
+                        const n: N = numbers.numberOf(w.ts, x.ty, to.value);
                         try w.edge(to.block, .{ .id = v, .value = n, .same = true });
                         w.t.ask();
                         possible = try w.t.assume(&rest.facts, v, n, false) and possible;

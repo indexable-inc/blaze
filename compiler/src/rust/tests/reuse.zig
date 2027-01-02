@@ -264,6 +264,13 @@ test "rust.reuse what a build script prints costs the bodies that read it, and n
         // Nothing reads it.
         .{ .below = "", .then = .{ .env = Printed.hash("xyz"), .flags = &.{"other"} }, .checked = "" },
         .{
+            .below = "fn small() { #[cfg_attr(on, allow(overflowing_literals))] let _: u8 = 256; }",
+            .first = .{ .flags = &.{"on"} },
+            .then = .{},
+            .checked = "small",
+            .right = false,
+        },
+        .{
             .below = "pub fn hash() -> &'static str { env!(\"HASH\") } pub fn uses() -> &'static str { hash() }",
             .above = "pub fn above() -> &'static str { dep::hash() }",
             .then = .{ .env = Printed.hash("longer") },
@@ -681,6 +688,8 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         \\const P: u8 = other::<u8, Tag>();
         \\static X: Link = Link { to: &Y, n: more(4) };
         \\static Y: Link = Link { to: &X, n: less(4) };
+        \\fn wide() { #[allow(overflowing_literals)] let _x: [u8; 0x1_0000_0000_0000_0005]; }
+        \\fn small() { #[cfg_attr(all(), allow(overflowing_literals))] let _: u8 = 256; }
         \\
     ;
     var arena: heap.ArenaAllocator = .init(t.allocator);
@@ -702,6 +711,8 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         .{ "n: less(4)", "n: less(0)", "X Y" },
         // Both name the same type, by different terms, so the second takes the form that the first made.
         .{ "type Of = u8", "type Of = u16", "O P" },
+        .{ "#[allow", "#[deny", "wide" },
+        .{ "cfg_attr(all()", "cfg_attr(any()", "small" },
     }) |case| {
         errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, constants, case[0]));
