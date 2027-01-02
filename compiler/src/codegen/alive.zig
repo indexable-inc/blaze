@@ -13,6 +13,7 @@ const Function = ssa.Function;
 const NONE = ssa.NONE;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const mem = std.mem;
+const heap = std.heap;
 
 pub const Span = struct {
     /// The moments `64 * chunk` to `64 * chunk + 63`.
@@ -77,14 +78,51 @@ pub const Alive = struct {
     }
 
     pub fn init(a: Allocator, f: *const Function) !Alive {
-        return initWith(a, f, false);
+        return initWith(a, f, false, false);
     }
 
     pub fn initTwoAddress(a: Allocator, f: *const Function) !Alive {
-        return initWith(a, f, true);
+        return initWith(a, f, true, false);
     }
 
-    fn initWith(a: Allocator, f: *const Function, comptime two_address: bool) !Alive {
+    pub fn initNativeTwoAddress(a: Allocator, f: *const Function) !Alive {
+        return initWith(a, f, true, true);
+    }
+
+    /// When `i` and `p = i - 1` form a same-block 64-bit unsigned add/sub overflow pair that native
+    /// x86-64 instruction selection fuses into a single flag-producing `add`/`sub` (`selectOverflow`
+    /// or `selectCarryChains`), returns the operand(s) read in hardware at `p` rather than `i` (both
+    /// operands for commutative `add`, only `lhs` for non-commutative `sub`) so the sum/difference
+    /// can coalesce with its dying input instead of forcing copies around the overflow check.
+    fn fusedOverflowReadsAtPrev(f: *const Function, block_start: u32, i: u32) ?[2]u32 {
+        if (i <= block_start + 1) return null;
+        const p = i - 1;
+        const ops = f.insts.items(.op);
+        if (ops[p] != .add and ops[p] != .sub) return null;
+        // Skip potential high limbs of a preceding multi-limb carry/borrow chain (`selectCarryChains`
+        // may fold `p` into an earlier `.adds_adc`/`.subs_sbc`, leaving `i` unfolded).
+        const scan_lo = if (p > block_start + 3) p - 3 else block_start + 1;
+        for (scan_lo..p) |k| {
+            switch (ops[k]) {
+                .cmp_ult, .cmp_ule, .adds_c, .subs_b => return null,
+                else => {},
+            }
+        }
+        const g = ssa.overflow.unsignedAddSub(f, p, i) orelse return null;
+        if (g.narrow32) return null;
+        for ([_]u32{ g.a, g.b }) |v| {
+            if (ops[v] == .stack_alloc or ops[v] == .argument_area) return null;
+        }
+        if (ops[g.a] == .const_u64 and ops[g.b] == .const_u64) return null;
+        return if (g.is_sub) .{ g.a, NONE } else .{ g.a, g.b };
+    }
+
+    fn initWith(
+        a: Allocator,
+        f: *const Function,
+        comptime two_address: bool,
+        comptime fuse_overflow: bool,
+    ) !Alive {
         const n = f.insts.len;
         const ops = f.insts.items(.op);
         const heads = try a.alloc(u32, n);
@@ -100,13 +138,22 @@ pub const Alive = struct {
         for (f.blocks.items, 0..) |block, b| {
             for (block.inst_start..block.inst_end) |i| {
                 home[i] = @intCast(b);
+                const fused_ovf: ?[2]u32 = if (fuse_overflow)
+                    fusedOverflowReadsAtPrev(f, block.inst_start, @intCast(i))
+                else
+                    null;
                 var inputs = f.operands(i);
                 while (inputs.next()) |x| {
                     if (x.value < n) {
                         const from: u32 = x.block orelse @intCast(b);
                         const at: u32 = if (ops[i] == .phi) f.blocks.items[from].inst_end - 1 else @intCast(i);
+                        const fused_at_prev = fused_ovf != null and
+                            (x.value == fused_ovf.?[0] or x.value == fused_ovf.?[1]);
                         // What leaves a block reads until the edge is taken.
-                        const end = 2 * at + @as(u32, if (ops[i] != .phi and readsFirst(ops[i], two_address)) 1 else 2);
+                        const end = if (fused_at_prev)
+                            2 * (at - 1) + 1
+                        else
+                            2 * at + @as(u32, if (ops[i] != .phi and readsFirst(ops[i], two_address)) 1 else 2);
                         try uses.append(a, .{ .block = from, .end = end, .next = heads[x.value] });
                         heads[x.value] = @intCast(uses.items.len - 1);
                         count[x.value] +|= 1;
@@ -327,7 +374,7 @@ pub fn holds(spans: []const Span, moment: u32) bool {
 
 test "a value is alive on the way to its uses and nowhere else" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "ways", &.{ .u64, .u64 }, .u64);
@@ -366,7 +413,7 @@ test "a value is alive on the way to its uses and nowhere else" {
 
 test "a parameter is alive from the start, also where its instruction stands in a later block" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "late", &.{ .u64, .u64 }, .u64);
@@ -401,7 +448,7 @@ test "joinInto matches join and a dense reference table on random spans" {
         var acc: ArrayListUnmanaged(Span) = .empty;
         defer acc.deinit(t.allocator);
         var dense: [max_chunks]u64 = @splat(0);
-        var ref_arena = std.heap.ArenaAllocator.init(t.allocator);
+        var ref_arena = heap.ArenaAllocator.init(t.allocator);
         defer ref_arena.deinit();
         var ref_spans: []const Span = &.{};
         for (0..24) |_| {
@@ -426,5 +473,111 @@ test "joinInto matches join and a dense reference table on random spans" {
             expected_len += 1;
         }
         try t.expectEqual(expected_len, acc.items.len);
+    }
+}
+
+test "initNativeTwoAddress ends checked unsigned add/sub inputs at the arithmetic op" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Checked unsigned add (`sum = add(x, c); ovf = cmp_ult(sum, x)`): `x` and `sum` do not interfere
+    //    under `initNativeTwoAddress`, while `initTwoAddress` (SFI) keeps them interfering.
+    {
+        var b = try ssa.SsaBuilder.init(a, "ovf_add_coalesce", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const trap = try b.createBlock();
+        const ok = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const x = try b.param(0);
+        const c5 = try b.constU64(5);
+        const sum = try b.add(x, c5);
+        const ovf = try b.cmp(.cmp_ult, sum, x);
+        try b.branch(ovf, trap, ok);
+        b.switchToBlock(trap);
+        try b.sealBlock(trap);
+        try b.trap();
+        b.switchToBlock(ok);
+        try b.sealBlock(ok);
+        try b.ret(sum);
+        const f = try b.finish();
+
+        const ops = f.insts.items(.op);
+        const x_id: u32 = @intCast(mem.findScalar(ssa.Op, ops, .param).?);
+        const sum_id: u32 = @intCast(mem.findScalar(ssa.Op, ops, .add).?);
+        const native = try Alive.initNativeTwoAddress(a, &f);
+        const sfi = try Alive.initTwoAddress(a, &f);
+        try t.expect(!meet(native.of(x_id), native.of(sum_id)));
+        try t.expect(meet(sfi.of(x_id), sfi.of(sum_id)));
+        try t.expectEqual(@as(u32, 2), native.count[x_id]);
+    }
+
+    // 2. Checked unsigned sub (`diff = sub(x, y); ovf = cmp_ult(x, y)`): `x` (lhs) does not interfere with
+    //    `diff`, while `y` (rhs) still interferes so `sub` never aliases its non-commutative rhs.
+    {
+        var b = try ssa.SsaBuilder.init(a, "ovf_sub_coalesce", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const trap = try b.createBlock();
+        const ok = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const diff = try b.sub(x, y);
+        const ovf = try b.cmp(.cmp_ult, x, y);
+        try b.branch(ovf, trap, ok);
+        b.switchToBlock(trap);
+        try b.sealBlock(trap);
+        try b.trap();
+        b.switchToBlock(ok);
+        try b.sealBlock(ok);
+        try b.ret(diff);
+        const f = try b.finish();
+
+        const ops = f.insts.items(.op);
+        const x_id: u32 = @intCast(mem.findScalar(ssa.Op, ops, .param).?);
+        const y_id: u32 = @intCast(mem.findScalarLast(ssa.Op, ops, .param).?);
+        const diff_id: u32 = @intCast(mem.findScalar(ssa.Op, ops, .sub).?);
+        const native = try Alive.initNativeTwoAddress(a, &f);
+        try t.expect(!meet(native.of(x_id), native.of(diff_id)));
+        try t.expect(meet(native.of(y_id), native.of(diff_id)));
+    }
+
+    // 3. High-limb checked add after a 128-bit carry chain (`lo = add(a_lo, b_lo); carry = cmp_ult(lo, a_lo);
+    //    hi = add(a_hi, carry); hi_ovf = cmp_ult(hi, a_hi)`) MUST NOT shorten liveness, because
+    //    `selectCarryChains` folds `hi` into `.adds_adc` and leaves `hi_ovf` unfolded.
+    {
+        var b = try ssa.SsaBuilder.init(a, "ovf_carry_guard", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const trap = try b.createBlock();
+        const ok = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const a_lo = try b.param(0);
+        const b_lo = try b.param(1);
+        const a_hi = try b.param(2);
+        const lo = try b.add(a_lo, b_lo);
+        const carry = try b.cmp(.cmp_ult, lo, a_lo);
+        const hi = try b.add(a_hi, carry);
+        const hi_ovf = try b.cmp(.cmp_ult, hi, a_hi);
+        try b.branch(hi_ovf, trap, ok);
+        b.switchToBlock(trap);
+        try b.sealBlock(trap);
+        try b.trap();
+        b.switchToBlock(ok);
+        try b.sealBlock(ok);
+        try b.ret(try b.bitXor(lo, hi));
+        const f = try b.finish();
+
+        const ops = f.insts.items(.op);
+        const hi_id: u32 = @intCast(mem.findScalarLast(ssa.Op, ops, .add).?);
+        const a_hi_id: u32 = f.insts.items(.lhs)[hi_id];
+        const native = try Alive.initNativeTwoAddress(a, &f);
+        try t.expect(meet(native.of(a_hi_id), native.of(hi_id)));
     }
 }
