@@ -153,7 +153,7 @@ pub fn build(
             merged.capacity = caps[dst_id];
         } else {
             const initial = webs.web[dst_id].spans;
-            try merged.ensureTotalCapacity(a, initial.len + webs.web[src_id].spans.len);
+            try merged.ensureTotalCapacityPrecise(a, initial.len + webs.web[src_id].spans.len);
             merged.appendSliceAssumeCapacity(initial);
         }
         try alive_.joinInto(a, &merged, webs.web[src_id].spans);
@@ -411,4 +411,32 @@ test "coalescing prefers a conditional loop back-edge phi over an in-block copy 
         }
     }
     try t.expect(saw_exit_wish);
+}
+
+test "webs of two values take no room to grow" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "pairs", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const x = try b.param(0);
+    var sum = x;
+    for (0..1024) |_| sum = try b.know(try b.add(sum, x), .{});
+    try b.ret(sum);
+    const f = try b.finish();
+    const alive = try Alive.init(a, &f);
+    const prof = try ssa.frequency.profile(a, &f, u32, &.{}, ssa.frequency.marked);
+    const alone = try a.alloc(bool, f.insts.len);
+    @memset(alone, false);
+    // Room to grow in each pair would add 144 KiB and not fit.
+    var small = heap.FixedBufferAllocator.init(try a.alloc(u8, 192 << 10));
+    var wishes: ArrayListUnmanaged(Wish) = .empty;
+    const webs = try build(small.allocator(), &f, &alive, prof.often, prof.edge_often, alone, &.{}, &wishes);
+    var pairs: usize = 0;
+    for (webs.of, 0..) |root, v| pairs += @intFromBool(root != v);
+    try t.expectEqual(1024, pairs);
 }
