@@ -672,6 +672,8 @@ fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !vo
 
 fn orderAt(s: *Store, x: Id, y: Id, gap: i128, signed: bool, at: Block, because: Because) !void {
     if (x == y or !s.word(x) or !s.word(y)) return;
+    const ops = s.f.insts.items(.op);
+    if (ops[x] == .const_u64 and ops[y] == .const_u64) return;
     const place = if (s.supposing) null else at;
     // Skip recent equal-or-weaker duplicates so repeated checks do not starve `Walk.fuel` or hide older orders.
     var next = s.first[x];
@@ -1540,18 +1542,23 @@ fn signedWalk(s: *const Store, x: Id, y: Id, gap: i128, left: u8, fuel: *u8) boo
     if (@as(i128, s.of(x).smax) - s.of(y).smin <= gap) return true;
     if (left == 0 or fuel.* == 0) return false;
     fuel.* -= 1;
+    const ops = s.f.insts.items(.op);
     const use_active = s.scoped;
-    var next = if (use_active) s.active_first[x] else s.first[x];
-    while (next != NONE) {
-        const o = s.orders.items[next];
-        next = if (use_active) o.active_next else o.next;
-        if (o.signed and s.holds(o, null) and s.signedWalk(o.b, y, gap - o.gap, left - 1, fuel)) return true;
+    if (ops[x] != .const_u64) {
+        var next = if (use_active) s.active_first[x] else s.first[x];
+        while (next != NONE) {
+            const o = s.orders.items[next];
+            next = if (use_active) o.active_next else o.next;
+            if (o.signed and s.holds(o, null) and s.signedWalk(o.b, y, gap - o.gap, left - 1, fuel)) return true;
+        }
     }
-    next = if (use_active) s.active_last[y] else s.last[y];
-    while (next != NONE) {
-        const o = s.orders.items[next];
-        next = if (use_active) o.active_before else o.before;
-        if (o.signed and s.holds(o, null) and s.signedWalk(x, o.a, gap - o.gap, left - 1, fuel)) return true;
+    if (ops[y] != .const_u64) {
+        var next = if (use_active) s.active_last[y] else s.last[y];
+        while (next != NONE) {
+            const o = s.orders.items[next];
+            next = if (use_active) o.active_before else o.before;
+            if (o.signed and s.holds(o, null) and s.signedWalk(x, o.a, gap - o.gap, left - 1, fuel)) return true;
+        }
     }
     return false;
 }
@@ -1575,22 +1582,26 @@ const Walk = struct {
         const l = if (at == null) s.of(x) else s.settled[x];
         const r = if (at == null) s.of(y) else s.settled[y];
         if (@as(i128, l.umax) - r.umin <= gap) return true;
+        const ops = s.f.insts.items(.op);
+        const y_const = ops[y] == .const_u64;
         const use_active = s.useActive(at);
-        const y_last = if (use_active) s.active_last[y] else s.last[y];
-        if (y_last != NONE or (at != null and s.dom_branch_mask[at.?] != 0)) {
+        const y_last = if (y_const) NONE else if (use_active) s.active_last[y] else s.last[y];
+        if (!y_const and (y_last != NONE or (at != null and s.dom_branch_mask[at.?] != 0))) {
             if (@as(i128, l.umax) - s.least(y, at) <= gap) return true;
         }
         if (at) |blk| if (s.dom_branch_mask[blk] != 0 and s.domEdgeHolds(x, y, gap, blk)) return true;
         if (left == 0 or w.fuel == 0) return false;
         w.fuel -= 1;
         if (w.cancel(x, y, gap, at, left)) return true;
-        var next = if (use_active) s.active_first[x] else s.first[x];
-        while (next != NONE) {
-            const o = s.orders.items[next];
-            next = if (use_active) o.active_next else o.next;
-            if (!o.signed and s.holds(o, at) and w.show(o.b, y, gap - o.gap, at, left - 1)) return true;
+        if (ops[x] != .const_u64) {
+            var next = if (use_active) s.active_first[x] else s.first[x];
+            while (next != NONE) {
+                const o = s.orders.items[next];
+                next = if (use_active) o.active_next else o.next;
+                if (!o.signed and s.holds(o, at) and w.show(o.b, y, gap - o.gap, at, left - 1)) return true;
+            }
         }
-        next = y_last;
+        var next = y_last;
         while (next != NONE) {
             const o = s.orders.items[next];
             next = if (use_active) o.active_before else o.before;
@@ -1967,6 +1978,7 @@ fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8, fuel: *u8) u64 {
     if (depth == 0 or fuel.* == 0 or id >= s.first.len) return @intCast(@max(all, 0));
     fuel.* -= 1;
     const v = s.f.insts.get(id);
+    if (v.op == .const_u64) return @intCast(@max(all, 0));
     if (v.op == .copy and s.word(v.lhs)) {
         all = @min(all, s.mostDepth(v.lhs, at, depth - 1, fuel));
     } else if (v.op == .sub and !s.wide(v) and s.word(v.lhs) and s.word(v.rhs)) {
@@ -1991,6 +2003,7 @@ fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8, fuel: *u8) u64 {
 
 /// The least that `id` can be there by what it is known to be above.
 fn least(s: *const Store, id: Id, at: ?Block) i128 {
+    if (id < s.f.insts.len and s.f.insts.items(.op)[id] == .const_u64) return s.f.constValueAt(id);
     var all: i128 = 0;
     const use_active = s.useActive(at);
     var next = if (id < s.last.len) (if (use_active) s.active_last[id] else s.last[id]) else NONE;
@@ -3399,4 +3412,103 @@ test "facts suppose transition invalidates cached comparison for same-block room
     // Exiting `suppose` must also bump `state_epoch` so `cmp_id` returns to undecided.
     try t.expect(st.state_epoch != epoch_in_suppose);
     try t.expectEqual(@as(?u64, null), st.knownCached(cmp_id));
+}
+
+test "facts skips shared const_u64 hubs during order walks without starving fuel" {
+    const t = std.testing;
+    const a = t.allocator;
+    const hi_val: u64 = @as(u64, 1) << 63;
+    var b = try ssa.SsaBuilder.init(a, "const_hub", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    const p0 = try b.param(0);
+    const p1 = try b.param(1);
+    const p2 = try b.param(2);
+    const c0_raw = try b.constU64(0);
+    const c100_raw = try b.constU64(100);
+    const hi_raw = try b.constU64(hi_val);
+    var acc = p0;
+    for (0..120) |_| {
+        acc = try b.bitXor(acc, p2);
+    }
+    const res = try b.add(acc, try b.add(p1, try b.add(c0_raw, try b.add(c100_raw, hi_raw))));
+    try b.ret(res);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+
+    var c0: Id = NONE;
+    var c100: Id = NONE;
+    var c_hi: Id = NONE;
+    var x: Id = NONE;
+    var y: Id = NONE;
+    var z: Id = NONE;
+    var noise: [120]Id = undefined;
+    var n_noise: usize = 0;
+    const ops = f.insts.items(.op);
+    for (0..ops.len) |i| {
+        const id: Id = @intCast(i);
+        switch (ops[i]) {
+            .const_u64 => {
+                const v = f.constValueAt(i);
+                if (v == 0) c0 = id else if (v == 100) c100 = id else if (v == hi_val) c_hi = id;
+            },
+            .param => {
+                const aux = f.insts.items(.aux)[i];
+                if (aux == 0) x = id else if (aux == 1) y = id else if (aux == 2) z = id;
+            },
+            .bit_xor => if (n_noise < noise.len) {
+                noise[n_noise] = id;
+                n_noise += 1;
+            },
+            else => {},
+        }
+    }
+    try t.expect(c0 != NONE and c100 != NONE and c_hi != NONE and x != NONE and y != NONE and z != NONE);
+    try t.expectEqual(@as(usize, 120), n_noise);
+
+    var st = try init(a, &f, &tree);
+    defer st.deinit();
+    st.scoped = true;
+    st.setBlock(entry);
+
+    // Const-vs-const orders are ignored; `most` and `least` return literal values directly (including high-bit u64).
+    try st.precede(c0, c100, -100, .operation);
+    try t.expectEqual(@as(usize, 0), st.orders.items.len);
+    try t.expectEqual(@as(u64, 100), st.most(c100, null));
+    try t.expectEqual(@as(i128, hi_val), st.least(c_hi, null));
+    try t.expectEqual(@as(i128, hi_val), st.least(c_hi, entry));
+
+    // Add 3-step unsigned and signed chains (`c0 < x < y < z` and `x < y < c100`), then flood `c0`/`c100` with
+    // 120 unrelated orders (> Walk.fuel 96 and signedWalk fuel 32).
+    try st.precede(c0, x, -1, .operation);
+    try st.precede(x, y, -1, .operation);
+    try st.precede(y, z, -1, .operation);
+    try st.precede(y, c100, -1, .operation);
+    try st.order(c0, x, -1, true, .operation);
+    try st.order(x, y, -1, true, .operation);
+    try st.order(y, z, -1, true, .operation);
+    try st.order(y, c100, -1, true, .operation);
+    for (noise) |v| {
+        try st.precede(c0, v, 0, .operation);
+        try st.precede(v, c100, 0, .operation);
+        try st.order(c0, v, 0, true, .operation);
+        try st.order(v, c100, 0, true, .operation);
+    }
+
+    // Walks reach the real chains from the non-constant endpoint without fanning out on `c0`/`c100`.
+    try t.expect(st.bounded(c0, z, -3));
+    try t.expect(!st.bounded(c0, z, -4));
+    try t.expect(st.bounded(x, c100, -2));
+    try t.expect(!st.bounded(x, c100, -3));
+    try t.expect(st.signedBounded(c0, z, -3));
+    try t.expect(!st.signedBounded(c0, z, -4));
+    try t.expect(st.signedBounded(x, c100, -2));
+    try t.expect(!st.signedBounded(x, c100, -3));
+    // Explicit-block walk (`at != null`) also succeeds without fanning out on `c0`.
+    var w: Walk = .{ .s = &st, .goal = z, .fuel = @intCast(choices.limits.proof) };
+    try t.expect(w.show(c0, z, -3, entry, @intCast(choices.limits.reach)));
 }
